@@ -25,8 +25,8 @@
 //!
 //! A case whose checks all ran is `passed`; one where some expectation could
 //! not be checked but the rest held is `partial`. Cases needing what this
-//! engine does not have (Lua, remote resources, GeoIP/ssdeep, PCRE-only
-//! syntax, audit-log files) are `unsupported`. Failures already reported are
+//! engine does not have (Lua, remote resources, legacy GeoIP databases,
+//! v3's debug log) are `unsupported`. Failures already reported are
 //! counted per file in [`KNOWN`] (a ratchet): a file failing more cases
 //! than its count fails the test; one failing fewer is printed so the count
 //! can come down.
@@ -262,9 +262,6 @@ fn unsupported(case: &Case, rules: &str) -> Option<String> {
             return Some(why.to_string());
         }
     }
-    if case.expected.audit_log.is_some() {
-        return Some("audit log contents".to_string());
-    }
     None
 }
 
@@ -287,6 +284,47 @@ fn localise(rules: &str, suite: &Path) -> String {
             "SecUploadDir /tmp",
             &format!("SecUploadDir {}", upload_dir().display()),
         )
+        .lines()
+        .map(|line| audit_path_line(line, suite))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// An audit log directive's path moved under this run's directory, one for
+/// each suite (the cases write to `/tmp`, and the suites run at once), any
+/// other line as it is.
+fn audit_path_line(line: &str, suite: &Path) -> String {
+    let trimmed = line.trim_start();
+    for directive in ["SecAuditLog2 ", "SecAuditLogStorageDir ", "SecAuditLog "] {
+        if let Some(path) = trimmed.strip_prefix(directive) {
+            let path = path.trim().trim_matches('"');
+            let local: String = path
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '.' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let dir = upload_dir()
+                .join("audit")
+                .join(suite.file_name().unwrap_or_default());
+            let _ = std::fs::create_dir_all(&dir);
+            return format!("{directive}{}", dir.join(local).display());
+        }
+    }
+    line.to_string()
+}
+
+/// The `SecAuditLog` file of `rules`, if they name one.
+fn audit_log_path(rules: &str) -> Option<PathBuf> {
+    rules.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix("SecAuditLog ")
+            .map(|p| PathBuf::from(p.trim()))
+    })
 }
 
 /// Where the cases' uploads go: a directory of this process's.
@@ -688,6 +726,14 @@ fn check(case: &Case, rules: &str) -> Outcome {
             expected.parser_error.as_deref().unwrap_or("")
         ));
     }
+    // The audit log holds this case's record only (v3's clearAuditLog).
+    let audit_log = audit_log_path(rules);
+    if let Some(path) = &audit_log {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path);
+    }
     let got = run(&engine, case, rules);
     let mut partial = Vec::new();
     let want = expected.http_code.unwrap_or(200);
@@ -747,6 +793,26 @@ fn check(case: &Case, rules: &str) -> Outcome {
                         log.trim_end().replace('\n', "\n      ")
                     ));
                 }
+            }
+        }
+    }
+    if let Some(pattern) = &expected.audit_log {
+        let content = audit_log
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        // v3 searches the log as it compiles patterns, `.` matching a line
+        // feed (DOTALL).
+        match search(&format!("(?s){pattern}"), &content) {
+            Some(true) => {}
+            None => partial.push("audit_log"),
+            Some(false) => {
+                return Outcome::Fail(format!(
+                    "audit log {:?} not found in:\n      {}",
+                    pattern,
+                    content.trim_end().replace('\n', "\n      ")
+                ));
             }
         }
     }

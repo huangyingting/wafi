@@ -84,6 +84,8 @@ pub enum Directive {
     SecCollectionTimeout(u64),
     /// SecPcreMatchLimit: the steps a backtracking regex search may take.
     SecPcreMatchLimit(u64),
+    /// One of the audit log directives (`SecAuditEngine`, `SecAuditLog`...).
+    Audit(AuditDirective),
     /// SecArgumentSeparator: the byte between arguments of a query string
     /// or a urlencoded body (`&` unless set).
     SecArgumentSeparator(u8),
@@ -304,4 +306,31 @@ pub enum BodyLimitAction {
     Reject,
     /// Inspect only the prefix fitting within the limit.
     ProcessPartial,
+}
+
+/// An audit log directive (crate::engine::audit).
+#[derive(Debug, Clone)]
+pub enum AuditDirective {
+    /// `SecAuditEngine`.
+    Engine(crate::engine::control::AuditEngineMode),
+    /// `SecAuditLog`.
+    Log(std::path::PathBuf),
+    /// `SecAuditLog2`.
+    Log2(std::path::PathBuf),
+    /// `SecAuditLogParts`.
+    Parts(String),
+    /// `SecAuditLogType`.
+    Type(crate::engine::audit::AuditLogType),
+    /// `SecAuditLogFormat`.
+    Format(crate::engine::audit::AuditLogFormat),
+    /// `SecAuditLogStorageDir`.
+    StorageDir(std::path::PathBuf),
+    /// `SecAuditLogRelevantStatus`.
+    RelevantStatus(String),
+    /// `SecAuditLogDirMode` (`None` for `default`).
+    DirMode(Option<u32>),
+    /// `SecAuditLogFileMode` (`None` for `default`).
+    FileMode(Option<u32>),
+    /// `SecAuditLogPrefix`.
+    Prefix(String),
 }

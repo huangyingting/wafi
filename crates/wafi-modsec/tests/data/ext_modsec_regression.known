@@ -13,7 +13,6 @@ modsecurity	action-msg.json	1	deviation	log or debug-log lines only, or variable
 modsecurity	action-multimatch-message-limit.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	action-multimatch.json	1	deviation	multiMatch: setvar and logging run once, for the first stage that matches; v3 runs them for every matching stage (v3-compatibility.md)
 modsecurity	action-xmlns.json	4	low	configuration errors v3 reports are not reported (or valid ones refused)
-modsecurity	actions.json	2	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	collection-case-insensitive.json	1	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
 modsecurity	collection-resource.json	1	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
 modsecurity	collection-tx-with-macro.json	4	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
@@ -32,7 +31,7 @@ modsecurity	issue-2099.json	3	deviation	drop answers 444 (v3.0.14 runner expecte
 modsecurity	misc-escaped-quote-after-macro-expansion.json	3	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
 modsecurity	operator-negation-blank.json	3	low	configuration errors v3 reports are not reported (or valid ones refused)
 modsecurity	operator-rx.json	6	deviation	@rx: regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_* stay 0; macro-expanded patterns; block without SecDefaultAction
-modsecurity	operator-rxGlobal.json	2	deviation	regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_LIMITS_EXCEEDED stays 0; PCRE-only syntax (\K, look-around, backreferences) is refused at load
+modsecurity	operator-rxGlobal.json	3	deviation	a pattern the linear-time engine runs has no match limit (SecPcreMatchLimit applies to backtracking patterns only); the audit log's match reference (offsets) is empty; after an empty match the search moves on a byte, where v3 first retries at the same place for a non-empty match
 modsecurity	operator-verify-pcre-limits.json	9	deviation	regexes run in linear time with no match limit, so a pattern PCRE gives up on (SecPcreMatchLimit) still matches and MSC_PCRE_LIMITS_EXCEEDED stays 0; PCRE-only syntax (\K, look-around, backreferences) is refused at load
 modsecurity	request-body-parser-argument-budget.json	1	low	XML namespace declarations are not ARGS here (SecParseXmlIntoArgs), so they are not charged
 modsecurity	request-body-parser-multipart-arguments-limit.json	2	low	SecArgumentsLimit / NoFilesLimit not applied to multipart fields, JSON or part headers; deviation: urlencoded arguments over SecArgumentsLimit are a body error (REQBODY_ERROR, as Coraza), where v3 drops them unreported
@@ -89,3 +88,11 @@ modsecurity	variable-RESPONSE_CONTENT_TYPE-whitespace.json	1	deviation	a malform
 modsecurity	request-body-parser-multipart-unquoted-boundary.json	1	deviation	a comma in an unquoted multipart boundary is a request body error here (fails closed, wave-21 Content-Type parsing); v3 accepts the boundary and only sets MULTIPART_INVALID_QUOTING
 modsecurity	variable-MULTIPART_STRICT_ERROR.json	1	deviation	a comma in an unquoted multipart boundary is a request body error here (fails closed, wave-21 Content-Type parsing); v3 accepts the boundary and only sets MULTIPART_INVALID_QUOTING
 modsecurity-v3.0.14	variable-MULTIPART_STRICT_ERROR.json	1	deviation	a comma in an unquoted multipart boundary is a request body error here (fails closed, wave-21 Content-Type parsing); v3 accepts the boundary and only sets MULTIPART_INVALID_QUOTING
+modsecurity	auditlog.json	3	deviation	a rule whose quoted actions are never closed on its line is refused (v3 loads it)
+modsecurity	operator-validate-byte-range.json	2	deviation	the audit log's match reference (offsets) is empty
+modsecurity	request-body-parser-multipart-crlf.json	1	low	a quoted operator argument that spans lines (a CR LF inside the quotes) is not read as v3 reads it
+modsecurity-v3.0.14	action-msg.json	1	deviation	log or debug-log lines only, or variables this engine does not fill (AUTH_TYPE, REMOTE_HOST, HIGHEST_SEVERITY, ...)
+modsecurity-v3.0.14	collection-case-insensitive.json	1	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
+modsecurity-v3.0.14	collection-resource.json	1	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
+modsecurity-v3.0.14	collection-tx-with-macro.json	4	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key
+modsecurity-v3.0.14	collection-tx.json	3	deviation	debug-log lines only: v3 logs every target value it reads (this engine skips a rule's values its prefilter rules out) and names whole-collection values with their record key

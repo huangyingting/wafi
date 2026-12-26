@@ -398,7 +398,11 @@ fn parse_action(input: &str) -> Result<Action> {
                 action: "redirect".to_string(),
                 message: "missing URL".to_string(),
             })?;
-            Ok(Action::Disruptive(DisruptiveAction::Redirect(url)))
+            // `redirect:'http://...'` is the URL without its quotes, as v3
+            // reads it.
+            Ok(Action::Disruptive(DisruptiveAction::Redirect(
+                single_quoted(&url).to_string(),
+            )))
         }
 
         // Flow actions

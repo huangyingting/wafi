@@ -71,6 +71,10 @@ impl Record for MessageRecord {
             accuracy: rule.accuracy,
             tags: rule.tags.clone(),
             no_audit_log: rule.no_audit_log,
+            rule_at: crate::engine::intervention::RulePlace(Some((
+                self.rule.phase,
+                self.rule.index,
+            ))),
         })
     }
 }

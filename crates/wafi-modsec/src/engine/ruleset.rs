@@ -30,6 +30,8 @@ use std::sync::Arc;
 /// A parsed SecRule ready for execution.
 #[derive(Clone)]
 pub struct CompiledRule {
+    /// The rule's file and line, for the audit log.
+    pub(crate) source: Option<(Arc<str>, usize)>,
     /// Rule ID.
     pub id: Option<String>,
     /// Rule phase.
@@ -321,6 +323,8 @@ pub struct CompiledRuleset {
     collection_timeout: Option<u64>,
     /// `SecPcreMatchLimit`, if set (crate::pcre).
     pcre_match_limit: Option<u64>,
+    /// The audit log (`SecAuditEngine` and the others), when on.
+    audit_log: Option<Arc<super::audit::AuditLog>>,
     /// The MaxMind DB `SecGeoLookupDb` names, read when the rules load.
     geo_db: Option<Arc<wafi_common::mmdb::Reader>>,
     /// `SecHttpBlKey`: the key httpbl.org's blocklist demands (`@rbl`).
@@ -363,6 +367,7 @@ impl CompiledRuleset {
             dns: std::sync::OnceLock::new(),
             collection_timeout: None,
             pcre_match_limit: None,
+            audit_log: None,
         }
     }
 
@@ -423,6 +428,7 @@ impl CompiledRuleset {
         // `skipAfter` that names a rule (Coraza): kept for a rule removed at
         // load too, whose place still ends the skip.
         let mut rule_starts: HashMap<String, [usize; 5]> = HashMap::new();
+        let mut audit_config = super::audit::AuditLogConfig::default();
         let mut in_chain = false;
         for (directive, excluded) in directives.into_iter().zip(excluded) {
             let actions = match &directive {
@@ -484,6 +490,23 @@ impl CompiledRuleset {
                     ruleset.geo_db = Some(Arc::new(reader));
                 }
                 Directive::SecPcreMatchLimit(limit) => ruleset.pcre_match_limit = Some(limit),
+                Directive::Audit(directive) => {
+                    use crate::parser::AuditDirective as A;
+                    let c = &mut audit_config;
+                    match directive {
+                        A::Engine(mode) => c.engine = Some(mode),
+                        A::Log(path) => c.path1 = Some(path),
+                        A::Log2(path) => c.path2 = Some(path),
+                        A::Parts(parts) => c.parts = Some(parts),
+                        A::Type(t) => c.log_type = Some(t),
+                        A::Format(f) => c.format = Some(f),
+                        A::StorageDir(dir) => c.storage_dir = Some(dir),
+                        A::RelevantStatus(status) => c.relevant_status = Some(status),
+                        A::DirMode(mode) => c.dir_mode = mode,
+                        A::FileMode(mode) => c.file_mode = mode,
+                        A::Prefix(prefix) => c.prefix = prefix,
+                    }
+                }
                 Directive::SecCollectionTimeout(seconds) => {
                     ruleset.collection_timeout = Some(seconds)
                 }
@@ -578,6 +601,7 @@ impl CompiledRuleset {
 
                     let tags = extract_tags(&rule.actions);
                     let compiled = CompiledRule {
+                        source: source_of(&rule.location),
                         id_number: id.as_deref().and_then(|id| id.trim().parse().ok()),
                         stage_pipelines: Box::default(),
                         id,
@@ -670,6 +694,7 @@ impl CompiledRuleset {
 
                     let tags = extract_tags(&sec_action.actions);
                     let compiled = CompiledRule {
+                        source: source_of(&sec_action.location),
                         id_number: id.as_deref().and_then(|id| id.trim().parse().ok()),
                         stage_pipelines: Box::default(),
                         id,
@@ -742,6 +767,19 @@ impl CompiledRuleset {
         apply_action_updates(&mut ruleset, updated_rules, unicode_map.as_ref());
         ruleset.rules.apply_chain_logging();
         ruleset.rules.resolve_skip_targets(&rule_starts);
+        // A rule that turns the audit log on makes it ready even while it
+        // is off (v3's m_ctlAuditEngineActive); CRS's `ctl:auditEngine=Off`
+        // does not.
+        let ctl_audit_engine = Phase::ALL.iter().any(|&phase| {
+            ruleset.rules.for_phase(phase).iter().any(|rule| {
+                rule.on_match.control_ops.iter().any(|op| {
+                    op.directive.trim().eq_ignore_ascii_case("auditEngine")
+                        && !op.value.trim().eq_ignore_ascii_case("off")
+                })
+            })
+        });
+        ruleset.audit_log =
+            super::audit::AuditLog::open(&audit_config, ctl_audit_engine)?.map(Arc::new);
         ruleset.rules.number_chains();
         report_unresolvable_operands(&unresolvable_operands);
 
@@ -835,6 +873,11 @@ impl CompiledRuleset {
         self.geo_db.as_deref()
     }
 
+    /// The audit log, when one is on.
+    pub(crate) fn audit_log(&self) -> Option<&super::audit::AuditLog> {
+        self.audit_log.as_deref()
+    }
+
     /// `SecPcreMatchLimit`, if set.
     pub fn pcre_match_limit(&self) -> Option<u64> {
         self.pcre_match_limit
@@ -902,6 +945,15 @@ fn rule_end(rules: &[CompiledRule], start: usize, id: &str) -> usize {
         end += 1;
     }
     end
+}
+
+/// A rule's file and line, as the audit log names them.
+fn source_of(location: &crate::error::SourceLocation) -> Option<(Arc<str>, usize)> {
+    let file = location.file.as_ref().map_or_else(
+        || Arc::from(""),
+        |f| Arc::from(f.to_string_lossy().as_ref()),
+    );
+    Some((file, location.line))
 }
 
 fn skip_after_marker(actions: &[Action]) -> Option<&str> {

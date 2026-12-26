@@ -29,8 +29,8 @@ pub use action::{
     MetadataAction, SetVarSpec, SetVarValue,
 };
 pub use directive::{
-    BodyLimitAction, Directive, RuleEngineMode, RuleIdSelector, SecAction, SecMarker, SecRule,
-    UnicodeMapFile, UpdateTargetById, UpdateTargetByMetadata, XmlArgsMode,
+    AuditDirective, BodyLimitAction, Directive, RuleEngineMode, RuleIdSelector, SecAction,
+    SecMarker, SecRule, UnicodeMapFile, UpdateTargetById, UpdateTargetByMetadata, XmlArgsMode,
 };
 pub use lexer::{Lexer, Token, TokenKind};
 pub use operator::{OperatorName, OperatorSpec};
@@ -652,6 +652,17 @@ impl Parser {
                         )
                     })
             }
+            "secauditengine"
+            | "secauditlog"
+            | "secauditlog2"
+            | "secauditlogparts"
+            | "secauditlogtype"
+            | "secauditlogformat"
+            | "secauditlogstoragedir"
+            | "secauditlogrelevantstatus"
+            | "secauditlogdirmode"
+            | "secauditlogfilemode"
+            | "secauditlogprefix" => self.parse_audit_directive(name, lexer),
             "secpcrematchlimit" => {
                 let value = lexer.remaining_argument();
                 value
@@ -804,6 +815,82 @@ impl Parser {
                 Ok(Directive::Unknown(name.to_string()))
             }
         }
+    }
+
+    /// An audit log directive (crate::engine::audit), as v3's parser takes
+    /// it: an unknown engine state, type or format, or a mode that is not
+    /// octal, is an error.
+    fn parse_audit_directive(&mut self, name: &str, lexer: &mut Lexer) -> Result<Directive> {
+        use crate::engine::audit::{AuditLogFormat, AuditLogType};
+        use crate::engine::control::AuditEngineMode;
+        let lower = name.to_ascii_lowercase();
+        let value = self.expect_argument(lexer, name)?;
+        self.skip_to_end_of_line(lexer);
+        let bad = |this: &Self| {
+            Err(Error::parse(
+                format!("{name}: invalid value '{value}'"),
+                this.location.to_string(),
+            ))
+        };
+        let mode = |value: &str| -> Option<Option<u32>> {
+            if value.eq_ignore_ascii_case("default") {
+                return Some(None);
+            }
+            u32::from_str_radix(value, 8)
+                .ok()
+                .filter(|m| *m <= 0o7777)
+                .map(Some)
+        };
+        let directive = match lower.as_str() {
+            "secauditengine" => AuditDirective::Engine(match value.to_ascii_lowercase().as_str() {
+                "on" => AuditEngineMode::On,
+                "off" => AuditEngineMode::Off,
+                "relevantonly" => AuditEngineMode::RelevantOnly,
+                _ => return bad(self),
+            }),
+            "secauditlog" => AuditDirective::Log(PathBuf::from(value)),
+            "secauditlog2" => AuditDirective::Log2(PathBuf::from(value)),
+            "secauditlogparts" => {
+                if value.is_empty()
+                    || !value
+                        .chars()
+                        .all(|c| crate::engine::audit::part_bit(c).is_some())
+                {
+                    return bad(self);
+                }
+                AuditDirective::Parts(value.to_ascii_uppercase())
+            }
+            "secauditlogtype" => AuditDirective::Type(match value.to_ascii_lowercase().as_str() {
+                "serial" => AuditLogType::Serial,
+                "concurrent" | "parallel" => AuditLogType::Concurrent,
+                "https" => {
+                    return Err(Error::parse(
+                        "SecAuditLogType HTTPS is not supported",
+                        self.location.to_string(),
+                    ))
+                }
+                _ => return bad(self),
+            }),
+            "secauditlogformat" => {
+                AuditDirective::Format(match value.to_ascii_lowercase().as_str() {
+                    "json" => AuditLogFormat::Json,
+                    "native" => AuditLogFormat::Native,
+                    _ => return bad(self),
+                })
+            }
+            "secauditlogstoragedir" => AuditDirective::StorageDir(PathBuf::from(value)),
+            "secauditlogrelevantstatus" => AuditDirective::RelevantStatus(value),
+            "secauditlogdirmode" => match mode(&value) {
+                Some(m) => AuditDirective::DirMode(m),
+                None => return bad(self),
+            },
+            "secauditlogfilemode" => match mode(&value) {
+                Some(m) => AuditDirective::FileMode(m),
+                None => return bad(self),
+            },
+            _ => AuditDirective::Prefix(value),
+        };
+        Ok(Directive::Audit(directive))
     }
 
     /// Parse `SecComponentSignature "<name>"`. v3's parser takes exactly one

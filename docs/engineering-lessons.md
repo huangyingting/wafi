@@ -67,6 +67,17 @@ something that went wrong or nearly did.
    release (ModSecurity v3.0.19, Coraza v3.9.0, CRS 4.32.0); both engines
    ship about monthly. Re-run the suites and the head-to-head on each new
    release rather than letting the pin age.
+10. **The reference has bugs of its own; switch them off, don't copy
+    them.** The backtracking regex matcher (#106) first differed from
+    libpcre2 on 0.02% of 1.3 million generated cases. Bisecting each to a
+    small pattern showed most were PCRE2 10.42's start-of-match
+    optimisations and auto-possessification missing matches
+    (`/(?=ab)b{0,2}+a/` on `aab`); the rest were real (a group's capture
+    is set when it closes, not when it opens; an empty pass of `X+` ends
+    the loop). With `PCRE2_NO_START_OPTIMIZE | PCRE2_NO_AUTO_POSSESS` in
+    the reference, every case agrees. Generate nested constructs, not
+    flat ones: the flat generator passed while nested ones found all
+    three bugs.
 
 ## 3. Several machines, one branch
 

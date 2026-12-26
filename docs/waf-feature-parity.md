@@ -50,7 +50,8 @@ Suites:
 | A cookie pair without `=` is also a value | `09d10b0` |
 | Coraza's `@validateSchema` with a JSON Schema; the JSON Schema validator moved to `wafi_common::json_schema` | `0c32eed` |
 | `@fuzzyHash` (ssdeep, in-house) | `c0d0c35` |
-| PCRE-only patterns on a backtracking matcher, `SecPcreMatchLimit`, MSC_PCRE_LIMITS_EXCEEDED (#106); the verify operators step as v3 for `\K` and `\G` | this change |
+| PCRE-only patterns on a backtracking matcher, `SecPcreMatchLimit`, MSC_PCRE_LIMITS_EXCEEDED (#106); the verify operators step as v3 for `\K` and `\G` | `b7579ce` |
+| The audit log (#105): SecAuditEngine and the other SecAuditLog directives, native and JSON, serial and concurrent; `redirect:'...'` without its quotes | this change |
 | Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | this change |
 
 ## Missing
@@ -95,9 +96,7 @@ and unused (v3 uses it only for its own temporary files).
 
 ### 5. ModSecurity audit and debug logs (both) (#105)
 
-- **Missing:** SecAuditEngine, SecAuditLog(2), SecAuditLogParts, SecAuditLogType, SecAuditLogFormat, SecAuditLogStorageDir, SecAuditLogRelevantStatus, SecAuditLogDirMode, SecAuditLogFileMode and SecAuditLogPrefix; SecDebugLog and SecDebugLogLevel; `ctl:debugLogLevel`.
-- **Today:** these are accepted and ignored. The gateway writes its own audit log instead.
-- **Plan:** ModSecurity's JSON and native formats, serial and concurrent, as an output, so tools that read ModSecurity audit logs work.
+Done: the audit log as v3 writes it (`engine/audit.rs`, `engine/transaction/audit.rs`): SecAuditEngine (On, RelevantOnly, Off), SecAuditLog, SecAuditLog2, SecAuditLogParts (A to K, Z), SecAuditLogType Serial and Concurrent (Parallel), SecAuditLogFormat Native and JSON, SecAuditLogStorageDir, SecAuditLogRelevantStatus (PCRE syntax, look-ahead included), SecAuditLogDirMode, SecAuditLogFileMode and SecAuditLogPrefix, with `ctl:auditEngine` and `ctl:auditLogParts`. A record is kept as v3 keeps it: with the engine On, or RelevantOnly and a relevant status or a message for the audit log. The parts and fields are v3's, the match text (`Matched "Operator ...`) included; times are UTC; the match reference (offsets) is empty. Files open when the rules load (a path that cannot be written fails the load); a concurrent record is a file under the storage directory, named by time and unique id (cut to safe characters), with an index line. Not done: v3's HTTPS type (refused at load), the debug log (SecDebugLog, SecDebugLogLevel, `ctl:debugLogLevel`, accepted and ignored). The gateway keeps its own log as well.
 
 ### 6. PCRE-only regular expressions (v3) (#106)
 

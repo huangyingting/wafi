@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod audit;
 mod initial;
 mod record;
 
@@ -405,6 +406,9 @@ pub struct Transaction {
     /// once it is over (the rule reads the request, so it cannot store
     /// into it).
     pending_effects: std::cell::RefCell<Vec<Effect>>,
+    /// The headers as sent, names in their case and in order, kept only
+    /// for an audit log (whose records list them so).
+    audit_headers: Option<Box<audit::AuditHeaders>>,
     /// ENV (what `setenv` set), HIGHEST_SEVERITY and the persistent
     /// collections named.
     vars: TransactionVars,
@@ -631,6 +635,7 @@ impl Transaction {
             messages: Records::default(),
             captures: Vec::new(),
             pending_effects: Default::default(),
+            audit_headers: None,
             vars: TransactionVars::default(),
             store: None,
             running_rule: None,
@@ -766,10 +771,9 @@ impl Transaction {
     /// Add a request header.
     pub fn add_request_header(&mut self, name: &str, value: &str) -> Result<()> {
         // The request's own text (crate::bytes)
-        self.request.add_header(
-            &crate::bytes::text_str(name),
-            &crate::bytes::text_str(value),
-        );
+        let (name, value) = (crate::bytes::text_str(name), crate::bytes::text_str(value));
+        self.keep_audit_header(true, &name, &value);
+        self.request.add_header(&name, &value);
         Ok(())
     }
 
@@ -781,10 +785,9 @@ impl Transaction {
     /// does not change the engine's internal string-based collections.
     pub fn add_request_header_bytes(&mut self, name: &[u8], value: &[u8]) -> Result<()> {
         // Made text once: add_request_header would escape the stand-ins again
-        self.request.add_header(
-            &crate::bytes::text_cow(name),
-            &crate::bytes::text_cow(value),
-        );
+        let (name, value) = (crate::bytes::text_cow(name), crate::bytes::text_cow(value));
+        self.keep_audit_header(true, &name, &value);
+        self.request.add_header(&name, &value);
         Ok(())
     }
 
@@ -1037,10 +1040,9 @@ impl Transaction {
     /// Add a response header.
     pub fn add_response_header(&mut self, name: &str, value: &str) -> Result<()> {
         // The response's own text (crate::bytes)
-        self.response.add_header(
-            &crate::bytes::text_str(name),
-            &crate::bytes::text_str(value),
-        );
+        let (name, value) = (crate::bytes::text_str(name), crate::bytes::text_str(value));
+        self.keep_audit_header(false, &name, &value);
+        self.response.add_header(&name, &value);
         Ok(())
     }
 
@@ -1053,11 +1055,9 @@ impl Transaction {
     pub fn add_response_header_bytes(&mut self, name: &[u8], value: &[u8]) -> Result<()> {
         // Made text once: add_response_header would escape the stand-ins again
         let invalid_utf8 = std::str::from_utf8(value).is_err();
-        self.response.add_header_raw(
-            &crate::bytes::text_cow(name),
-            &crate::bytes::text_cow(value),
-            invalid_utf8,
-        );
+        let (name, value) = (crate::bytes::text_cow(name), crate::bytes::text_cow(value));
+        self.keep_audit_header(false, &name, &value);
+        self.response.add_header_raw(&name, &value, invalid_utf8);
         Ok(())
     }
 
@@ -1194,6 +1194,11 @@ impl Transaction {
     pub fn process_logging(&mut self) -> Result<()> {
         self.phase = Phase::Logging;
         self.run_phase(Phase::Logging)?;
+        // The audit log, as v3's processLogging writes it, but with the
+        // rule engine off.
+        if self.engine_mode() != RuleEngineMode::Off {
+            self.write_audit_log();
+        }
         Ok(())
     }
 

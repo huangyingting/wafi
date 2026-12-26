@@ -1,5 +1,6 @@
 //! Transaction engine for ModSecurity rule processing.
 
+pub mod audit;
 pub mod body;
 pub mod chain;
 pub mod control;
