@@ -43,7 +43,6 @@ h3-quinn = "0.0.12"
 http-body = "1"
 http-body-util = "0.1"
 # Static files (ServeDir) and response compression.
-ipnet = "2"
 regex = "1"
 # The response cache (cache.rs): size-bounded, per-entry expiry.
 

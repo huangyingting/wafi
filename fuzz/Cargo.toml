@@ -58,6 +58,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "diff_ipnet"
+path = "fuzz_targets/diff_ipnet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "diff_json"
 path = "fuzz_targets/diff_json.rs"
 test = false

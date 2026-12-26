@@ -258,6 +258,9 @@ fn shared_subtrees_do_not_run_away() {
     });
     // Either refused or the whole space, aggregated.
     if let Ok(networks) = listed {
-        assert_eq!(networks, ["0.0.0.0/0".parse::<ipnet::IpNet>().unwrap()]);
+        assert_eq!(
+            networks,
+            ["0.0.0.0/0".parse::<wafi_common::ipnet::IpNet>().unwrap()]
+        );
     }
 }

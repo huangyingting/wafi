@@ -74,7 +74,7 @@ unsafe impl aya::Pod for ThrottleRate {}
 /// The source key of a throttled client's network (`a.b.c.d/32` or an
 /// IPv6 /64).
 fn source_of(cidr: &str) -> Option<Source> {
-    let net: ipnet::IpNet = cidr.parse().ok()?;
+    let net: wafi_common::ipnet::IpNet = cidr.parse().ok()?;
     let mut addr = [0u8; 16];
     match net.addr() {
         IpAddr::V4(v4) => {
@@ -111,7 +111,7 @@ fn parse_enforcement(body: &serde_json::Value) -> Enforcement {
         .flatten()
         .filter_map(|c| c.as_str())
     {
-        if let Ok(net) = cidr.parse::<ipnet::IpNet>() {
+        if let Ok(net) = cidr.parse::<wafi_common::ipnet::IpNet>() {
             add(&mut bans, net);
         }
     }
@@ -212,20 +212,20 @@ impl<const N: usize> Table<N> {
 type Prefixes = (HashSet<([u8; 4], u32)>, HashSet<([u8; 16], u32)>);
 
 /// One prefix, as [`add`] files it.
-fn one(net: ipnet::IpNet) -> Prefixes {
+fn one(net: wafi_common::ipnet::IpNet) -> Prefixes {
     let mut prefixes = Prefixes::default();
     add(&mut prefixes, net);
     prefixes
 }
 
-fn add(prefixes: &mut Prefixes, net: ipnet::IpNet) {
+fn add(prefixes: &mut Prefixes, net: wafi_common::ipnet::IpNet) {
     match net {
-        ipnet::IpNet::V4(n) => {
+        wafi_common::ipnet::IpNet::V4(n) => {
             prefixes
                 .0
                 .insert((n.network().octets(), n.prefix_len() as u32));
         }
-        ipnet::IpNet::V6(n) => match n.network().to_ipv4_mapped() {
+        wafi_common::ipnet::IpNet::V6(n) => match n.network().to_ipv4_mapped() {
             // IPv4-mapped entries match IPv4 packets.
             Some(v4) if n.prefix_len() >= 96 => {
                 prefixes.0.insert((v4.octets(), n.prefix_len() as u32 - 96));
@@ -852,7 +852,7 @@ fn apply_change(
     let cidr = || {
         change["cidr"]
             .as_str()
-            .and_then(|c| c.parse::<ipnet::IpNet>().ok())
+            .and_then(|c| c.parse::<wafi_common::ipnet::IpNet>().ok())
     };
     match change["type"].as_str() {
         Some("ban") => {

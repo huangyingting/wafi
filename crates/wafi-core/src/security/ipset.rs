@@ -77,16 +77,18 @@ impl IpSet {
             if entry.is_empty() {
                 continue;
             }
-            let net: ipnet::IpNet = match entry.parse() {
+            let net: wafi_common::ipnet::IpNet = match entry.parse() {
                 Ok(net) => net,
                 Err(_) => entry
                     .parse::<IpAddr>()
-                    .map(ipnet::IpNet::from)
+                    .map(wafi_common::ipnet::IpNet::from)
                     .with_context(|| format!("entry {}: not an IP address or CIDR", idx + 1))?,
             };
             match net {
-                ipnet::IpNet::V4(n) => v4.push((u32::from(n.network()), u32::from(n.broadcast()))),
-                ipnet::IpNet::V6(n) => {
+                wafi_common::ipnet::IpNet::V4(n) => {
+                    v4.push((u32::from(n.network()), u32::from(n.broadcast())))
+                }
+                wafi_common::ipnet::IpNet::V6(n) => {
                     v6.push((u128::from(n.network()), u128::from(n.broadcast())))
                 }
             }
@@ -141,20 +143,21 @@ impl IpSet {
     }
 
     /// The set as the fewest CIDR blocks (for kernel prefix tables).
-    pub fn to_cidrs(&self) -> Vec<ipnet::IpNet> {
+    pub fn to_cidrs(&self) -> Vec<wafi_common::ipnet::IpNet> {
         let mut out = Vec::new();
         for &(start, end) in &self.v4 {
             for (net, len) in range_cidrs(start as u128, end as u128, 32) {
                 let addr = std::net::Ipv4Addr::from(net as u32);
-                out.push(ipnet::IpNet::V4(
-                    ipnet::Ipv4Net::new(addr, len).expect("valid prefix"),
+                out.push(wafi_common::ipnet::IpNet::V4(
+                    wafi_common::ipnet::Ipv4Net::new(addr, len).expect("valid prefix"),
                 ));
             }
         }
         for &(start, end) in &self.v6 {
             for (net, len) in range_cidrs(start, end, 128) {
-                out.push(ipnet::IpNet::V6(
-                    ipnet::Ipv6Net::new(Ipv6Addr::from(net), len).expect("valid prefix"),
+                out.push(wafi_common::ipnet::IpNet::V6(
+                    wafi_common::ipnet::Ipv6Net::new(Ipv6Addr::from(net), len)
+                        .expect("valid prefix"),
                 ));
             }
         }

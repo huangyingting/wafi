@@ -12,6 +12,7 @@ pub mod ecma_regex;
 pub mod form;
 pub mod gateway;
 pub mod idna;
+pub mod ipnet;
 pub mod json_schema;
 pub mod lru;
 pub mod metrics;

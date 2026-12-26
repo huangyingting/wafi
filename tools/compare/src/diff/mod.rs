@@ -5,6 +5,7 @@
 
 pub mod codec;
 pub mod httpdate;
+pub mod ipnet;
 pub mod json;
 pub mod unicode;
 pub mod yaml;

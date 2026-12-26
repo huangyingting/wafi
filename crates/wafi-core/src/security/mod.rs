@@ -1292,7 +1292,7 @@ impl Security {
     }
 
     /// Whether a network holds a trusted proxy (never banned as a whole).
-    fn protects(&self, net: ipnet::IpNet) -> bool {
+    fn protects(&self, net: wafi_common::ipnet::IpNet) -> bool {
         self.client_ip
             .trusted
             .to_cidrs()
@@ -1318,7 +1318,7 @@ impl Security {
             } else {
                 esc.prefix_v6
             };
-            if let Ok(net) = ipnet::IpNet::new(ip, len).map(|n| n.trunc())
+            if let Ok(net) = wafi_common::ipnet::IpNet::new(ip, len).map(|n| n.trunc())
                 && !self.state.net_banned(net)
                 && !self.protects(net)
             {
@@ -1648,7 +1648,8 @@ impl Security {
     /// Threat intelligence: the networks of banned clients and of clients
     /// with a high score (never a trusted proxy's), sorted, one each.
     pub fn intel(&self, min_score: f64, include_bans: bool) -> Vec<String> {
-        let mut nets: std::collections::BTreeSet<ipnet::IpNet> = std::collections::BTreeSet::new();
+        let mut nets: std::collections::BTreeSet<wafi_common::ipnet::IpNet> =
+            std::collections::BTreeSet::new();
         if include_bans {
             nets.extend(self.state.bans().iter().map(|b| b.network()));
         }

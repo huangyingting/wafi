@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arc_swap::ArcSwapOption;
 use dashmap::DashMap;
-use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use wafi_common::ipnet::IpNet;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ban {
@@ -43,7 +43,7 @@ impl Ban {
 /// A client's network: an IPv4 address, or an IPv6 /64.
 pub fn client_net(ip: IpAddr) -> IpNet {
     match client_key(ip) {
-        IpAddr::V4(v4) => IpNet::V4(ipnet::Ipv4Net::from(v4)),
+        IpAddr::V4(v4) => IpNet::V4(wafi_common::ipnet::Ipv4Net::from(v4)),
         IpAddr::V6(v6) => IpNet::new(IpAddr::V6(v6), 64).expect("valid prefix"),
     }
 }

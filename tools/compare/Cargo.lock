@@ -3307,7 +3307,6 @@ dependencies = [
  "http-body",
  "http-body-util",
  "instant-acme",
- "ipnet",
  "libc",
  "quinn",
  "rcgen",

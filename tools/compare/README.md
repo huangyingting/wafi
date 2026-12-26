@@ -16,7 +16,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::yaml` | serde_yaml 0.9.34 | `yaml.rs` | `text` |
 | `wafi_common::{unicode, idna, ecma_regex}` | icu_normalizer 2.4.0, idna 1.1.0, jsonschema 0.67.0's formats; V8 for ECMA-262 | `unicode.rs` | `text` |
 | `wafi_common::unicode::{nfd, nfkc, skeleton, is_default_ignorable}` | unicode-normalization 0.1.26, unicode-security 0.1.4 | `nfkc_skeleton.rs` | `text` |
-| `wafi_core::json_schema` (validator and JSON reader) | jsonschema 0.67.0, serde_json 1.0.157 | `json_schema.rs`, `json.rs` | `json` |
+| `wafi_common::json_schema` (validator and JSON reader; re-exported by `wafi_core`) | jsonschema 0.67.0, serde_json 1.0.157 | `json_schema.rs`, `json.rs` | `json` |
 | `wafi_core::redis` (reply reader) | redis 1.8.5 | `resp.rs` | `io` |
 | `wafi_core::dns` (answer reader) | hickory-proto 0.26.4 (hickory-resolver's) | `dns.rs` | `io` |
 | `wafi_common::mmdb` (with `wafi_core::security::geo`) | maxminddb 0.34.1 | `geo.rs` | `io` |
@@ -33,6 +33,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_http::Body::from_channel` (bodies fed by a task) | tokio-stream 0.1.19 (`ReceiverStream`) | `crates/wafi-http/src/body.rs` | `http_client` |
 | `wafi_common::tar` (reading CRS releases) | tar 0.4.47 | `tar.rs` | `io` |
 | `wafi_common::multi_literal` (the WAF's literal prefilter, `@pm`, `@rx`'s required strings) | aho-corasick 1.1.5 | `multi_literal.rs` (random sets; the CRS's groups on captured values, `benches/data/`) | `modsec` |
+| `wafi_common::ipnet` (networks: allow/deny lists, bans, GeoIP networks) | ipnet 2.12.3 | `ipnet.rs` (text, networks, aggregation) | `tools` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 
 ## Running the differential tests

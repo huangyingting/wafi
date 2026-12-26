@@ -1,5 +1,5 @@
 //! wafi-common's tools against the crates they replaced: httpdate 1.0.4,
-//! glob 0.3.4, fastrand 2.5.0, subtle 2.6.1; the cases
+//! glob 0.3.4, fastrand 2.5.0, subtle 2.6.1, ipnet 2.12.3; the cases
 //! ~/wafi-work/perf-common measured.
 
 #[macro_use]
@@ -190,5 +190,73 @@ fn form(c: &mut Criterion) {
     g.finish();
 }
 
-bench_group!(benches, httpdate, glob, rand, ct_eq, form);
+/// Networks as allow lists and GeoIP feeds write them, and a list to
+/// aggregate (1,000 clustered IPv4 blocks).
+fn ipnet(c: &mut Criterion) {
+    for (name, text) in [
+        ("v4", "203.0.113.0/24"),
+        ("v6", "2001:db8:85a3::8a2e:370:7334/64"),
+        ("v4 in v6", "::ffff:198.51.100.7/128"),
+    ] {
+        let mut g = c.benchmark_group(format!("ipnet::parse/{name}"));
+        g.bench_function("ours", |b| {
+            b.iter(|| {
+                black_box(text)
+                    .parse::<wafi_common::ipnet::IpNet>()
+                    .unwrap()
+            })
+        });
+        g.bench_function("ipnet", |b| {
+            b.iter(|| black_box(text).parse::<::ipnet::IpNet>().unwrap())
+        });
+        g.finish();
+    }
+    let ours: wafi_common::ipnet::IpNet = "10.64.0.0/10".parse().unwrap();
+    let theirs: ::ipnet::IpNet = "10.64.0.0/10".parse().unwrap();
+    let addr: std::net::IpAddr = "10.99.1.2".parse().unwrap();
+    let mut g = c.benchmark_group("ipnet::contains");
+    g.bench_function("ours", |b| {
+        b.iter(|| black_box(&ours).contains(black_box(&addr)))
+    });
+    g.bench_function("ipnet", |b| {
+        b.iter(|| black_box(&theirs).contains(black_box(&addr)))
+    });
+    g.finish();
+    let mut rng = wafi_compare::rng("ipnet-aggregate-bench");
+    let texts: Vec<String> = (0..1000)
+        .map(|_| format!("10.{}.{}.0/{}", rng.u8(..16), rng.u8(..), rng.u8(20..=24)))
+        .collect();
+    let ours: Vec<wafi_common::ipnet::IpNet> = texts.iter().map(|t| t.parse().unwrap()).collect();
+    let theirs: Vec<::ipnet::IpNet> = texts.iter().map(|t| t.parse().unwrap()).collect();
+    let mut g = c.benchmark_group("ipnet::aggregate/1000 IPv4 blocks");
+    g.bench_function("ours", |b| {
+        b.iter(|| wafi_common::ipnet::IpNet::aggregate(black_box(&ours)).len())
+    });
+    g.bench_function("ipnet", |b| {
+        b.iter(|| ::ipnet::IpNet::aggregate(black_box(&theirs)).len())
+    });
+    g.finish();
+    let texts: Vec<String> = (0..1000)
+        .map(|_| {
+            format!(
+                "2001:db8:{:x}:{:x}::/{}",
+                rng.u8(..16),
+                rng.u16(..),
+                rng.u8(44..=64)
+            )
+        })
+        .collect();
+    let ours: Vec<wafi_common::ipnet::IpNet> = texts.iter().map(|t| t.parse().unwrap()).collect();
+    let theirs: Vec<::ipnet::IpNet> = texts.iter().map(|t| t.parse().unwrap()).collect();
+    let mut g = c.benchmark_group("ipnet::aggregate/1000 IPv6 blocks");
+    g.bench_function("ours", |b| {
+        b.iter(|| wafi_common::ipnet::IpNet::aggregate(black_box(&ours)).len())
+    });
+    g.bench_function("ipnet", |b| {
+        b.iter(|| ::ipnet::IpNet::aggregate(black_box(&theirs)).len())
+    });
+    g.finish();
+}
+
+bench_group!(benches, httpdate, glob, rand, ct_eq, form, ipnet);
 bench_main!(benches);

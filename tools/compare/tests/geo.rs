@@ -165,11 +165,20 @@ fn dbip_databases_agree() {
         (vec!["SG".to_string()], vec![13335, 8075, 16509]),
         (vec![], vec![4134]),
     ] {
-        assert_eq!(
-            ours.networks(&countries, &asns).unwrap(),
-            theirs.networks(&countries, &asns).unwrap(),
-            "{countries:?} {asns:?}"
-        );
+        // Compared as text: the two `IpNet` types are the two crates'.
+        let ours: Vec<String> = ours
+            .networks(&countries, &asns)
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let theirs: Vec<String> = theirs
+            .networks(&countries, &asns)
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(ours, theirs, "{countries:?} {asns:?}");
     }
 }
 
@@ -219,11 +228,16 @@ fn built_databases_agree() {
             }
             let countries: Vec<String> = COUNTRIES.iter().map(|c| c.to_string()).collect();
             let asns: Vec<u32> = entries.iter().map(|e| e.2).collect();
+            // Compared as text: the two `IpNet` types are the two crates'.
+            let text = |n: Vec<_>| -> Vec<String> { n.iter().map(ToString::to_string).collect() };
             same(
                 "networks",
-                ours.networks(&countries, &asns).map_err(|e| e.to_string()),
+                ours.networks(&countries, &asns)
+                    .map(text)
+                    .map_err(|e| e.to_string()),
                 theirs
                     .networks(&countries, &asns)
+                    .map(|n| n.iter().map(ToString::to_string).collect::<Vec<String>>())
                     .map_err(|e| e.to_string()),
             )
         },
