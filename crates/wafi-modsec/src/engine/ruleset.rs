@@ -319,6 +319,8 @@ pub struct CompiledRuleset {
     web_app_id: Arc<str>,
     /// `SecCollectionTimeout`, if set.
     collection_timeout: Option<u64>,
+    /// `SecPcreMatchLimit`, if set (crate::pcre).
+    pcre_match_limit: Option<u64>,
     /// The MaxMind DB `SecGeoLookupDb` names, read when the rules load.
     geo_db: Option<Arc<wafi_common::mmdb::Reader>>,
     /// `SecHttpBlKey`: the key httpbl.org's blocklist demands (`@rbl`).
@@ -360,6 +362,7 @@ impl CompiledRuleset {
             httpbl_key: None,
             dns: std::sync::OnceLock::new(),
             collection_timeout: None,
+            pcre_match_limit: None,
         }
     }
 
@@ -480,6 +483,7 @@ impl CompiledRuleset {
                     })?;
                     ruleset.geo_db = Some(Arc::new(reader));
                 }
+                Directive::SecPcreMatchLimit(limit) => ruleset.pcre_match_limit = Some(limit),
                 Directive::SecCollectionTimeout(seconds) => {
                     ruleset.collection_timeout = Some(seconds)
                 }
@@ -829,6 +833,11 @@ impl CompiledRuleset {
     /// The database `@geoLookup` reads (`SecGeoLookupDb`), if any.
     pub(crate) fn geo_db(&self) -> Option<&wafi_common::mmdb::Reader> {
         self.geo_db.as_deref()
+    }
+
+    /// `SecPcreMatchLimit`, if set.
+    pub fn pcre_match_limit(&self) -> Option<u64> {
+        self.pcre_match_limit
     }
 
     /// `SecCollectionTimeout`, if set.

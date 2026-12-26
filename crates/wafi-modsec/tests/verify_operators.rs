@@ -363,10 +363,10 @@ const OPERATORS: &[&str] = &["verifyCC", "verifySSN", "verifyCPF"];
 #[test]
 fn a_pattern_the_engine_cannot_compile_is_reported_and_never_matches() {
     for operator in OPERATORS {
-        // PCRE takes the look-behind; the `regex` crate does not
+        // An unbounded look-behind: neither engine takes it
         let rules = format!(
             "SecRuleEngine DetectionOnly\n\
-             SecRule ARGS:a \"!@{operator} (?<!\\d)\\d{{9}}\" \"id:3,phase:2,pass,t:none\"\n"
+             SecRule ARGS:a \"!@{operator} (?<!\\d+)\\d{{9}}\" \"id:3,phase:2,pass,t:none\"\n"
         );
         let (loaded, log) = common::capture_log(|| ModSecurity::from_string(&rules));
         let modsec = loaded.expect("the rest of the ruleset loads");

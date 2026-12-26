@@ -147,23 +147,13 @@ fn loading_continues_past_an_invalid_pattern() {
     assert!(!blocked(&msc, "/second"));
 }
 
-/// An empty pattern is handled the same way as any other unusable one.
-///
-/// It used to be the single case that failed the load, because it was the
-/// only one checked eagerly. Now that every unusable pattern is detected at
-/// load, they all behave alike: reported, rule kept, never matches. Treating
-/// this one differently would only be a leftover of when it was the only one
-/// we could see.
+/// An empty pattern matches every value, as v3's `@rx` does (`Rx::evaluate`
+/// returns true for it), not one that never matches.
 #[test]
-fn an_empty_pattern_is_reported_like_any_other_unusable_pattern() {
+fn an_empty_pattern_matches_everything_as_in_v3() {
     let rules = "SecRuleEngine On\n\
-         SecRule REQUEST_URI \"@rx \" \"id:1,phase:1,deny\"\n\
-         SecRule REQUEST_URI \"@rx /attack\" \"id:2,phase:1,deny\"";
-    let msc = load(rules).expect("an empty pattern should not stop the load");
-
-    assert!(
-        !blocked(&msc, "/harmless"),
-        "the empty-pattern rule must not match"
-    );
-    assert!(blocked(&msc, "/attack"), "the valid rule must still work");
+         SecRule REQUEST_URI \"@rx \" \"id:1,phase:1,deny\"";
+    let msc = load(rules).expect("an empty pattern loads");
+    assert!(blocked(&msc, "/harmless"));
+    assert!(blocked(&msc, "/"));
 }

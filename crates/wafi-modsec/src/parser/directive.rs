@@ -82,6 +82,8 @@ pub enum Directive {
     /// SecCollectionTimeout: seconds a persistent collection's record lives
     /// after it was last written.
     SecCollectionTimeout(u64),
+    /// SecPcreMatchLimit: the steps a backtracking regex search may take.
+    SecPcreMatchLimit(u64),
     /// SecArgumentSeparator: the byte between arguments of a query string
     /// or a urlencoded body (`&` unless set).
     SecArgumentSeparator(u8),

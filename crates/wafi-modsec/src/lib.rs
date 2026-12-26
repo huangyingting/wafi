@@ -53,6 +53,7 @@ pub mod libinjection;
 pub(crate) mod line_regex;
 pub mod operators;
 pub mod parser;
+pub(crate) mod pcre;
 pub mod transformations;
 pub mod variables;
 pub mod xml;

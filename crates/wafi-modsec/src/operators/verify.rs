@@ -13,6 +13,7 @@ use crate::line_regex::LineRegex;
 /// operators/verify_cc.cc.
 pub struct VerifyCcOperator {
     regex: LineRegex,
+    stepping: Stepping,
 }
 
 impl VerifyCcOperator {
@@ -20,7 +21,46 @@ impl VerifyCcOperator {
     pub fn new(pattern: &str) -> Result<Self> {
         Ok(Self {
             regex: compile_multi_line(pattern)?,
+            stepping: Stepping::of(pattern),
         })
+    }
+}
+
+/// How v3's verify operators move their search on (`src/utils/regex.h`):
+/// after a rejected candidate, one byte after its start, or one byte after
+/// the last search's offset for a pattern with `\K` or `\G`, whose match
+/// does not start where the search found it; after no match, they stop,
+/// but for `\G`, which matches at the offset only. A `(*UTF)` search does
+/// not start inside a character.
+#[derive(Clone, Copy)]
+struct Stepping {
+    by_byte: bool,
+    after_no_match: bool,
+    utf: bool,
+}
+
+impl Stepping {
+    fn of(pattern: &str) -> Self {
+        Self {
+            by_byte: pattern.contains("\\K") || pattern.contains("\\G"),
+            after_no_match: pattern.contains("\\G"),
+            utf: pattern.starts_with("(*UTF"),
+        }
+    }
+
+    /// The offset after `offset`, its search having found a rejected
+    /// candidate at `start`, or none (`None`).
+    fn next(self, haystack: &[u8], offset: usize, start: Option<usize>) -> Option<usize> {
+        let mut next = match start {
+            Some(start) if !self.by_byte => offset.max(start) + 1,
+            Some(_) => offset + 1,
+            None if self.after_no_match => offset + 1,
+            None => return None,
+        };
+        while self.utf && next < haystack.len() && (haystack[next] & 0xc0) == 0x80 {
+            next += 1;
+        }
+        Some(next)
     }
 }
 
@@ -37,13 +77,19 @@ impl Operator for VerifyCcOperator {
         let regex = self.regex.for_haystack(haystack);
         let mut offset = 0;
         while offset < haystack.len() {
-            let Some(candidate) = regex.find_at(haystack, offset) else {
+            let candidate = regex.find_at(haystack, offset);
+            if let Some(candidate) = candidate {
+                if luhn_verify(candidate.as_bytes()) {
+                    return OperatorResult::matched(crate::bytes::text(candidate.as_bytes()));
+                }
+            }
+            let Some(next) = self
+                .stepping
+                .next(haystack, offset, candidate.map(|c| c.start()))
+            else {
                 break;
             };
-            if luhn_verify(candidate.as_bytes()) {
-                return OperatorResult::matched(crate::bytes::text(candidate.as_bytes()));
-            }
-            offset = candidate.start() + 1;
+            offset = next;
         }
         OperatorResult::no_match()
     }
@@ -184,12 +230,12 @@ fn svnr_verify(number: &[u8]) -> bool {
 /// start; each match's groups that took part checked, the last first (as
 /// `Utils::Regex::searchOneMatch` lists them, reversed); after a match none
 /// of whose groups passes, the next search starts one byte after the
-/// match's start. The first to pass is the match, and `TX:0`. (v3 steps a
-/// byte at a time, or searches on after no match, for `\K`, `\G` and the
-/// backtracking verbs, which the regex engine here does not take.)
+/// match's start, as [`Stepping`] says. The first to pass is the match,
+/// and `TX:0`.
 struct Candidates {
     /// `None` for an empty pattern, which v3 never matches.
     regex: Option<LineRegex>,
+    stepping: Stepping,
 }
 
 impl Candidates {
@@ -198,6 +244,7 @@ impl Candidates {
             regex: (!pattern.is_empty())
                 .then(|| compile_multi_line(pattern))
                 .transpose()?,
+            stepping: Stepping::of(pattern),
         })
     }
 
@@ -216,16 +263,20 @@ impl Candidates {
         let mut locations = regex.capture_locations();
         let mut offset = 0;
         while offset < haystack.len() {
-            let found = regex.captures_read_at(&mut locations, haystack, offset)?;
-            let passing = (0..locations.len())
-                .rev()
-                .filter_map(|group| locations.get(group))
-                .map(|(start, end)| &haystack[start..end])
-                .find(|candidate| passes(candidate));
-            if passing.is_some() {
-                return passing;
+            let found = regex.captures_read_at(&mut locations, haystack, offset);
+            if found.is_some() {
+                let passing = (0..locations.len())
+                    .rev()
+                    .filter_map(|group| locations.get(group))
+                    .map(|(start, end)| &haystack[start..end])
+                    .find(|candidate| passes(candidate));
+                if passing.is_some() {
+                    return passing;
+                }
             }
-            offset = offset.max(found.start()) + 1;
+            offset = self
+                .stepping
+                .next(haystack, offset, found.map(|f| f.start()))?;
         }
         None
     }

@@ -68,19 +68,37 @@ impl RxOperator {
     /// compiler would, without building the automaton, so loading stays fast
     /// while a malformed pattern fails loudly at load instead of turning into
     /// a rule that can never match.
+    ///
+    /// A pattern the linear-time engine refuses for a construct only PCRE's
+    /// backtracking has (look-around, back-references, atomic groups,
+    /// possessive quantifiers, `\K`) runs on the backtracking matcher
+    /// (crate::pcre), bounded by `SecPcreMatchLimit`. An empty pattern
+    /// matches everything, as v3's `@rx` does.
     #[inline]
     pub fn new(pattern: &str) -> Result<Self> {
-        if pattern.is_empty() {
-            return Err(Error::RegexCompile {
-                pattern: pattern.to_string(),
-                source: regex::Error::Syntax("empty pattern".to_string()),
-            });
-        }
-
-        let (hir, syntax) = parse(pattern).map_err(|e| Error::RegexCompile {
-            pattern: pattern.to_string(),
-            source: regex::Error::Syntax(e),
-        })?;
+        let (hir, syntax) = match parse(pattern) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let Some(compiled) = LineRegex::backtrack(pattern, false) else {
+                    return Err(Error::RegexCompile {
+                        pattern: pattern.to_string(),
+                        source: regex::Error::Syntax(e),
+                    });
+                };
+                return Ok(Self {
+                    pattern_str: pattern.to_string(),
+                    compiled: OnceLock::from(Some(compiled)),
+                    syntax: Syntax {
+                        unicode: false,
+                        case_insensitive: false,
+                    },
+                    anchors: LineAnchors::none(),
+                    requirements: MatchRequirements::none(),
+                    literals: None,
+                    literal_search: OnceLock::new(),
+                });
+            }
+        };
 
         Ok(Self {
             pattern_str: pattern.to_string(),
@@ -350,8 +368,12 @@ pub(super) fn compile_multi_line(pattern: &str) -> Result<LineRegex> {
         pattern: pattern.to_string(),
         source,
     };
-    let (hir, syntax) = parse(pattern).map_err(|e| error(regex::Error::Syntax(e)))?;
-    compile(pattern, syntax, LineAnchors::of(&hir)).map_err(error)
+    match parse(pattern) {
+        Ok((hir, syntax)) => compile(pattern, syntax, LineAnchors::of(&hir)).map_err(error),
+        Err(e) => {
+            LineRegex::backtrack(pattern, false).ok_or_else(|| error(regex::Error::Syntax(e)))
+        }
+    }
 }
 
 /// The pattern with each `\x{HH}` of at most a byte's value written `\xHH`.
@@ -440,11 +462,15 @@ impl Operator for RxOperator {
         }
         let haystack = crate::bytes::request_bytes(value);
         let haystack = &*haystack;
+        let errors = crate::pcre::error_count();
+        let matched = !self.requirements.rule_out(haystack)
+            && self
+                .get_regex()
+                .is_some_and(|regex| regex.for_lines(false).is_match(haystack));
         OperatorResult {
-            matched: !self.requirements.rule_out(haystack)
-                && self
-                    .get_regex()
-                    .is_some_and(|regex| regex.for_lines(false).is_match(haystack)),
+            // A search past PCRE's limits neither matches nor fails, so the
+            // negation does not fire either (v3's #3123).
+            matched: matched || crate::pcre::error_count() != errors,
             ..OperatorResult::default()
         }
     }
@@ -464,8 +490,10 @@ impl Operator for RxOperator {
         let haystack = profile.bytes(value);
         if negated {
             // The whole value, as `execute_for_rule` says.
+            let errors = crate::pcre::error_count();
+            let matched = regex.for_lines(false).is_match(&haystack);
             return OperatorResult {
-                matched: regex.for_lines(false).is_match(&haystack),
+                matched: matched || crate::pcre::error_count() != errors,
                 ..OperatorResult::default()
             };
         }

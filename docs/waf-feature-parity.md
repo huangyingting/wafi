@@ -49,7 +49,8 @@ Suites:
 | Arguments and cookies found under their PHP names; `@pm` phrases that are not ASCII also in lower case; `lowercase`/`uppercase` change `A-Z`/`a-z` only and `removeWhitespace` drops v3's bytes (0xA0, 0xC2); `normalizePathWin` drops directory streams; `skipAfter` to a rule id; a `,` separates rule targets as v3's scanner reads it (`ARGS:a,ARGS:b` was one key) | `4b72d51` |
 | A cookie pair without `=` is also a value | `09d10b0` |
 | Coraza's `@validateSchema` with a JSON Schema; the JSON Schema validator moved to `wafi_common::json_schema` | `0c32eed` |
-| `@fuzzyHash` (ssdeep, in-house) | this change |
+| `@fuzzyHash` (ssdeep, in-house) | `c0d0c35` |
+| PCRE-only patterns on a backtracking matcher, `SecPcreMatchLimit`, MSC_PCRE_LIMITS_EXCEEDED (#106); the verify operators step as v3 for `\K` and `\G` | this change |
 | Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | this change |
 
 ## Missing
@@ -100,8 +101,7 @@ and unused (v3 uses it only for its own temporary files).
 
 ### 6. PCRE-only regular expressions (v3) (#106)
 
-- **What's refused:** look-around, backreferences, `\K`, atomic groups and possessive quantifiers. Our regexes are linear-time (RE2 syntax, as CRS 4 is written), so a rule using these is refused at load. MSC_PCRE_LIMITS_EXCEEDED never fires, because there is no match limit to reach.
-- **Plan:** a bounded backtracking matcher used only for patterns that need it, with a step limit that sets MSC_PCRE_LIMITS_EXCEEDED as PCRE's match limit does. Linear-time matching stays the default.
+Done: a pattern the linear-time engine refuses for a construct only PCRE's backtracking has (look-around, back-references, atomic groups, possessive quantifiers, `\K`, `\G`, `\Z`, `\h`, `\R`, `\Q...\E`, `(*UTF)`, `(*FAIL)`) runs on a backtracking matcher (`wafi-modsec/src/pcre.rs`), in `@rx`, `@rxGlobal`, the verify operators and key selectors. It matches as PCRE2 does, group for group: checked against libpcre2 on generated patterns (over a million cases, `scripts/testdata/pcre-ref.sh`). Its work is bounded: `SecPcreMatchLimit` steps (1,000,000 when unset; PCRE2's own default is ten times that) and 262,144 backtracking points; past them the rule neither matches nor fails, and MSC_PCRE_LIMITS_EXCEEDED and MSC_PCRE_ERROR are set, with their TX copies (v3's `reportRegexSearchError`; the recommended rule 200005 denies). Linear-time matching stays the default: CRS never reaches this matcher. Not done: recursion and subroutine calls, conditionals, callouts and the backtracking control verbs other than `(*FAIL)` (the pattern is reported at load and its rule never matches).
 
 ### 7. Configuration errors and remaining v3.0.19 suite gaps (#107)
 
@@ -128,7 +128,8 @@ Each is in the `.known` ratchets with its reason.
 
 | This engine | v3 / Coraza | Why |
 | --- | --- | --- |
-| Linear-time regexes; no PCRE match limit | PCRE with limits (v3), RE2 (Coraza) | no regex denial of service |
+| Linear-time regexes, but for the patterns only backtracking can run (#106), which stop at 1,000,000 steps when `SecPcreMatchLimit` is unset | PCRE with limits (v3, ten times that by default), RE2 (Coraza) | no regex denial of service |
+| An empty `@rx` pattern matches every value | as v3 (it was refused) | v3's `Rx::evaluate` |
 | ENV holds only what `setenv` set | v3 exposes the process environment | it holds the gateway's secrets |
 | `block` with no SecDefaultAction denies | both let it pass | a rule that says block should block (the owner's decision, 2026-12-26) |
 | Reading a whole persistent collection reads this transaction's record | v3 lists every record in the store | one client must not read another's |

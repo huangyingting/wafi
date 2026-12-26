@@ -652,6 +652,32 @@ impl Parser {
                         )
                     })
             }
+            "secpcrematchlimit" => {
+                let value = lexer.remaining_argument();
+                value
+                    .parse::<u64>()
+                    .map(Directive::SecPcreMatchLimit)
+                    .map_err(|_| {
+                        Error::parse(
+                            format!("SecPcreMatchLimit takes a number, not '{value}'"),
+                            self.location.to_string(),
+                        )
+                    })
+            }
+            // PCRE's recursion limit: the backtracking matcher keeps its
+            // points on the heap, bounded by its own stack limit.
+            "secpcrematchlimitrecursion" => {
+                let value = lexer.remaining_argument();
+                value
+                    .parse::<u64>()
+                    .map(|_| Directive::Unknown(name.to_string()))
+                    .map_err(|_| {
+                        Error::parse(
+                            format!("SecPcreMatchLimitRecursion takes a number, not '{value}'"),
+                            self.location.to_string(),
+                        )
+                    })
+            }
             "secwebappid" => Ok(Directive::SecWebAppId(lexer.remaining_argument())),
             "secuploaddir" => Ok(Directive::SecUploadDir(PathBuf::from(
                 lexer.remaining_argument(),

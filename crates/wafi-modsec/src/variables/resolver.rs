@@ -25,6 +25,9 @@ pub struct TransactionVars {
     /// `MSC_PCRE_ERROR`: a pattern a macro made did not compile (the only
     /// regex error here: matching has no limit to reach).
     pub regex_error: std::cell::Cell<bool>,
+    /// `MSC_PCRE_LIMITS_EXCEEDED`: a backtracking search (crate::pcre) went
+    /// past its limits.
+    pub pcre_limits_exceeded: std::cell::Cell<bool>,
     /// The persistent collections this transaction named (none until a
     /// rule does).
     pub persistent: Option<Box<PersistentVars>>,
@@ -63,6 +66,7 @@ impl Default for TransactionVars {
             env: None,
             highest_severity: Self::NO_SEVERITY,
             regex_error: std::cell::Cell::new(false),
+            pcre_limits_exceeded: std::cell::Cell::new(false),
             persistent: None,
         }
     }
@@ -851,8 +855,18 @@ impl<'a> VariableResolver<'a> {
                     "0"
                 },
             ),
-            // Regexes here run in linear time with no match limit to reach.
-            VariableName::MscPcreLimitsExceeded => scalar(visit, "MSC_PCRE_LIMITS_EXCEEDED", "0"),
+            VariableName::MscPcreLimitsExceeded => scalar(
+                visit,
+                "MSC_PCRE_LIMITS_EXCEEDED",
+                if self
+                    .context
+                    .is_some_and(|c| c.vars.pcre_limits_exceeded.get())
+                {
+                    "1"
+                } else {
+                    "0"
+                },
+            ),
             VariableName::HighestSeverity => scalar(
                 visit,
                 "HIGHEST_SEVERITY",

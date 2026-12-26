@@ -1263,6 +1263,8 @@ impl Transaction {
 
     /// Run rules for a specific phase.
     fn run_phase(&mut self, phase: Phase) -> Result<()> {
+        crate::pcre::set_match_limit(self.ruleset.pcre_match_limit());
+        crate::pcre::take_error();
         let mut open_record = None;
         let result = self.run_rules(phase, &mut open_record);
         self.close_rule(&mut open_record);
@@ -1490,6 +1492,17 @@ impl Transaction {
                 }
                 if rule.operand_has_macro && self.vars.regex_error.get() {
                     self.tx.set_str("MSC_PCRE_ERROR", "1".to_string());
+                }
+                // A backtracking search that stopped without an answer (v3's
+                // reportRegexSearchError): MSC_PCRE_ERROR, and for its limits
+                // MSC_PCRE_LIMITS_EXCEEDED, with their TX copies.
+                if let Some(error) = crate::pcre::take_error() {
+                    self.vars.regex_error.set(true);
+                    self.tx.set_str("MSC_PCRE_ERROR", "1".to_string());
+                    if error == crate::pcre::MatchError::Limit {
+                        self.vars.pcre_limits_exceeded.set(true);
+                        self.tx.set_str("MSC_PCRE_LIMITS_EXCEEDED", "1".to_string());
+                    }
                 }
             }
             let prepared = comparison.and_then(|comparison| comparison.record.as_ref());

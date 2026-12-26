@@ -63,6 +63,18 @@ impl MatchRequirements {
         (self.token_len, self.dotted_len, self.alphanumeric_len)
     }
 
+    /// No requirement: every value is searched (a pattern the backtracking
+    /// matcher runs).
+    pub(super) fn none() -> Self {
+        Self {
+            len: 0,
+            token_len: 0,
+            dotted_len: 0,
+            alphanumeric_len: 0,
+            byte: None,
+        }
+    }
+
     pub(super) fn of(pattern: &Hir) -> Self {
         Self {
             len: pattern.properties().minimum_len().unwrap_or(0),
