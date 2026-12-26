@@ -20,4 +20,5 @@ dns answer/8 A/	12945	9896
 safetensors/parse/	1954857	2848396
 md5/1024/	13669	11832
 sha1/1024/	25271	24796
+sha256/1024/	54786	58251
 htmlEntityDecode/some entities/	23547	85117

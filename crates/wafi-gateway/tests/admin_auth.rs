@@ -9,7 +9,6 @@ use std::time::Duration;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
-use sha2::Digest;
 use wafi_auth::keys::KeyStore;
 use wafi_core::config::{Config, SecurityConfig};
 use wafi_core::{admin_router, public_router};
@@ -81,7 +80,7 @@ impl Idp {
                         assert_eq!(get("client_id").as_deref(), Some(CLIENT));
                         let verifier = get("code_verifier").unwrap();
                         let expected = challenge.lock().unwrap().clone().unwrap();
-                        let computed = wafi_common::base64::encode_url(sha2::Sha256::digest(verifier.as_bytes()));
+                        let computed = wafi_common::base64::encode_url(wafi_common::sha256::Sha256::digest(verifier.as_bytes()));
                         if get("code").as_deref() != Some("good") || computed != expected {
                             return (http::StatusCode::BAD_REQUEST, wafi_http::router::Json(json!({"error": "invalid_grant"})));
                         }

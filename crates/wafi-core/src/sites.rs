@@ -75,9 +75,9 @@ impl Upstream {
         base: &str,
         bulkhead: Option<Arc<crate::bulkhead::Bulkhead>>,
     ) -> Arc<Self> {
-        use sha2::Digest;
         let base = base.trim_end_matches('/').to_string();
-        let id = wafi_common::hex::encode(&sha2::Sha256::digest(base.as_bytes())[..8]);
+        let id =
+            wafi_common::hex::encode(&wafi_common::sha256::Sha256::digest(base.as_bytes())[..8]);
         Arc::new(Self {
             origin: crate::upstream_pool::Origin::parse(&base).map(Arc::new),
             base,

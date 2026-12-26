@@ -29,10 +29,10 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use wafi_common::metrics::{
     HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
 };
+use wafi_common::sha256::Sha256;
 use wafi_core::App;
 use wafi_core::config::Config;
 use wafi_core::ext::{

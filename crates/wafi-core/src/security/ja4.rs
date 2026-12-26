@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use sha2::{Digest, Sha256};
+use wafi_common::sha256::Sha256;
 
 const MAX_HELLO: usize = 16 * 1024 + 5;
 

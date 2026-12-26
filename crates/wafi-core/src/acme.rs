@@ -279,9 +279,9 @@ impl Acme {
             .get_or_try_init(|| async {
                 let builder =
                     Account::builder_with_http(Box::new(AcmeHttp::new(self.ca_file.as_deref())?));
-                use sha2::Digest;
-                let digest =
-                    wafi_common::hex::encode(&sha2::Sha256::digest(self.directory.as_bytes())[..8]);
+                let digest = wafi_common::hex::encode(
+                    &wafi_common::sha256::Sha256::digest(self.directory.as_bytes())[..8],
+                );
                 let file = self.cache_dir.join(format!("account-{digest}.json"));
                 if let Ok(text) = std::fs::read_to_string(&file) {
                     let credentials: AccountCredentials =

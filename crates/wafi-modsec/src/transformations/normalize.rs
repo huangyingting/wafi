@@ -904,11 +904,8 @@ pub struct Sha256;
 
 impl Transformation for Sha256 {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        use sha2::{Digest, Sha256 as Sha256Hasher};
-        let mut hasher = Sha256Hasher::new();
-        hasher.update(crate::bytes::request_bytes(input));
-        let result = hasher.finalize();
-        Cow::Owned(wafi_common::hex::encode(result))
+        let digest = wafi_common::sha256::Sha256::digest(crate::bytes::request_bytes(input));
+        Cow::Owned(wafi_common::hex::encode(digest))
     }
 
     fn name(&self) -> &'static str {

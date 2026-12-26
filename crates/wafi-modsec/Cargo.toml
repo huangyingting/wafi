@@ -35,9 +35,6 @@ regex-automata = "0.4"
 # through regex.
 memchr = "2.7"
 
-# SHA-256 for t:sha256 (MD5 and SHA-1, for t:md5 and t:sha1, are ours:
-# src/transformations/digest.rs)
-sha2 = "0.10"
 
 # JSON request body processor
 serde = "1.0"

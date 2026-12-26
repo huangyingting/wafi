@@ -77,8 +77,7 @@ pub struct Distribution {
 }
 
 fn sha256(text: &str) -> String {
-    use sha2::Digest;
-    wafi_common::hex::encode(sha2::Sha256::digest(text.as_bytes()))
+    wafi_common::hex::encode(wafi_common::sha256::Sha256::digest(text.as_bytes()))
 }
 
 fn now() -> u64 {

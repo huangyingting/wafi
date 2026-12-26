@@ -47,6 +47,7 @@ CASES=(
   "io|safetensors/parse/|ours|safetensors|50"
   "modsec|md5/1024/|ours|md-5|2000"
   "modsec|sha1/1024/|ours|sha1|2000"
+  "modsec|sha256/1024/|ours|sha2|2000"
   "modsec|htmlEntityDecode/some entities/|ours|html-escape|1000"
 )
 

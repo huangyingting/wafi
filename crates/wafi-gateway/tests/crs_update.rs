@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use sha2::Digest;
 use wafi_auth::keys::KeyStore;
 use wafi_core::admin_router;
 use wafi_core::crs::{UpdateOptions, installed_version, rollback, update};
@@ -100,7 +99,7 @@ async fn releases(assets: Vec<(String, Vec<u8>)>) -> String {
                 "assets": [{
                     "name": name,
                     "browser_download_url": format!("{base}/download/{name}"),
-                    "digest": format!("sha256:{}", wafi_common::hex::encode(sha2::Sha256::digest(bytes))),
+                    "digest": format!("sha256:{}", wafi_common::hex::encode(wafi_common::sha256::Sha256::digest(bytes))),
                 }],
             }))
             .into_response()

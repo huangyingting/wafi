@@ -34,6 +34,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::tar` (reading CRS releases) | tar 0.4.47 | `tar.rs` | `io` |
 | `wafi_common::multi_literal` (the WAF's literal prefilter, `@pm`, `@rx`'s required strings) | aho-corasick 1.1.5 | `multi_literal.rs` (random sets; the CRS's groups on captured values, `benches/data/`) | `modsec` |
 | `wafi_common::ipnet` (networks: allow/deny lists, bans, GeoIP networks) | ipnet 2.12.3 | `ipnet.rs` (text, networks, aggregation) | `tools` |
+| `wafi_common::sha256` (`t:sha256`, fingerprints, PKCE, release digests; SHA-NI and Armv8 SHA2 kernels) | sha2 0.10.9 | `sha256.rs` | `modsec` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 
 ## Running the differential tests

@@ -11,7 +11,7 @@ use std::path::Path;
 
 use aws_lc_rs::hmac;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use wafi_common::sha256::Sha256;
 
 /// Where solutions are posted (handled by the gateway on every host).
 pub const PATH: &str = "/.wafi/challenge";

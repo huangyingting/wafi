@@ -52,6 +52,16 @@ fn digests(c: &mut Criterion) {
             b.iter(|| self::text(&sha1::Sha1::digest(black_box(text.as_bytes()))).len())
         });
         g.finish();
+        // SHA-256 itself (`t:sha256` and the gateway's fingerprints).
+        let mut g = c.benchmark_group(format!("sha256/{n}"));
+        g.throughput(Throughput::Bytes(n as u64));
+        g.bench_function("ours", |b| {
+            b.iter(|| wafi_common::sha256::Sha256::digest(black_box(text.as_bytes()))[0])
+        });
+        g.bench_function("sha2", |b| {
+            b.iter(|| sha2::Sha256::digest(black_box(text.as_bytes()))[0])
+        });
+        g.finish();
     }
 }
 

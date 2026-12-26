@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use wafi_common::sha256::Sha256;
 
 pub const KEY_PREFIX: &str = "sk-wafi-";
 

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
-use sha2::{Digest, Sha256};
+use wafi_common::sha256::Sha256;
 
 use crate::config::Config;
 use crate::waf::{RequestHead, Waf, WafConfig, WafMode};

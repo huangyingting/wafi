@@ -47,6 +47,7 @@ tokenizers = { version = "=0.23.2", default-features = false, features = ["unsta
 safetensors = "=0.8.0"
 md-5 = "=0.10.6"
 sha1 = "=0.10.7"
+sha2 = "=0.10.9"
 html-escape = "=0.2.15"
 url = "=2.5.9"
 quick-xml = "=0.41.0"
@@ -70,9 +71,9 @@ unicode-security = "=0.1.4"
 
 [features]
 # The replaced crates' portable code where they have other paths (sha1's
-# SHA-NI), for comparing portable with portable: `WAFI_SIMD=portable cargo
+# and sha2's SHA-NI), for comparing portable with portable: `WAFI_SIMD=portable cargo
 # bench --features soft`.
-soft = ["sha1/force-soft"]
+soft = ["sha1/force-soft", "sha2/force-soft"]
 
 [profile.release]
 debug = 1

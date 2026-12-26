@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use wafi_common::sha256::Sha256;
 
 use super::Mode;
 use super::normalize::{canonicalize_for_guards, is_latin_letter};
@@ -401,7 +401,7 @@ impl InjectionModel {
             GUARD_RESULTS.with_label_values(&["skipped"]).inc();
             return Verdict::Skipped;
         };
-        let key: [u8; 32] = Sha256::digest(to_score.as_bytes()).into();
+        let key: [u8; 32] = Sha256::digest(to_score.as_bytes());
         if let Some((p, truncated)) = self.cache.lock().unwrap().get(&key) {
             GUARD_RESULTS.with_label_values(&["cached"]).inc();
             return if truncated && !self.is_injection(p) {

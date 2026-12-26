@@ -15,7 +15,7 @@ use arc_swap::ArcSwap;
 use aws_lc_rs::signature::{self, UnparsedPublicKey, VerificationAlgorithm};
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use wafi_common::sha256::Sha256;
 
 use crate::config::{Entra, Introspection, OAuth};
 
@@ -651,7 +651,7 @@ impl Validator {
         token: &str,
         allowed_providers: Option<&[String]>,
     ) -> Result<Principal, TokenError> {
-        let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let key: [u8; 32] = Sha256::digest(token.as_bytes());
         let mut result = Err(TokenError::Malformed);
         for entry in self
             .entries

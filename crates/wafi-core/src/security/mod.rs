@@ -464,15 +464,13 @@ impl Security {
         trusted_refs: Option<&policy::TrustedPolicyRefs>,
         last_api_hash: Option<[u8; 32]>,
     ) -> anyhow::Result<Loaded> {
-        use sha2::Digest;
-
         let mut paths = Vec::new();
         let (file, from_api) = match &config.security.policy_file {
             Some(path) => {
                 paths.push(path.clone());
                 let text = std::fs::read_to_string(path)
                     .with_context(|| format!("reading {}", path.display()))?;
-                let digest: [u8; 32] = sha2::Sha256::digest(text.as_bytes()).into();
+                let digest: [u8; 32] = wafi_common::sha256::Sha256::digest(text.as_bytes());
                 let from_api = last_api_hash == Some(digest);
                 let parsed =
                     Policy::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -742,8 +740,6 @@ impl Security {
     /// Apply a published version here: validated, provenance persisted, written
     /// over the policy file, and reloaded under `reload_lock`; reported either way.
     pub async fn apply_version(self: &Arc<Self>, version: u64) -> anyhow::Result<()> {
-        use sha2::Digest;
-
         let distribution = self
             .distribution
             .as_ref()
@@ -756,7 +752,7 @@ impl Security {
             let text = found.text.context("the version has no text")?;
             let _guard = self.reload_lock.lock().await;
             self.validate_policy(&text).await?;
-            let digest: [u8; 32] = sha2::Sha256::digest(text.as_bytes()).into();
+            let digest: [u8; 32] = wafi_common::sha256::Sha256::digest(text.as_bytes());
             let trusted_snapshot = self.trusted_refs.lock().unwrap().clone();
             let prov = PolicyProvenance {
                 api_policy_sha256: digest,
@@ -1880,8 +1876,6 @@ mod tests {
 
     #[tokio::test]
     async fn pass6_alert13_api_policy_provenance_survives_restart() {
-        use sha2::Digest;
-
         let dir = std::env::temp_dir().join(format!("wafi-prov-{}", wafi_common::rand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         let policy_path = dir.join("policy.toml");
@@ -1922,7 +1916,7 @@ when = { path = ["/api-added"] }
                 .contains("https://partner.internal/feed")
         );
         let prov = PolicyProvenance {
-            api_policy_sha256: sha2::Sha256::digest(api_policy.as_bytes()).into(),
+            api_policy_sha256: wafi_common::sha256::Sha256::digest(api_policy.as_bytes()),
             trusted_refs: orig_trusted.clone(),
         };
         save_provenance(orig.provenance_file.as_ref(), &prov).unwrap();

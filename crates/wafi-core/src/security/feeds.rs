@@ -11,7 +11,6 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use futures_util::StreamExt;
-use sha2::Digest;
 
 use super::ipset::IpSet;
 
@@ -261,7 +260,9 @@ impl Feeds {
             return feed.clone();
         }
         let cache_file = self.cache_dir.as_ref().map(|dir| {
-            let digest = wafi_common::hex::encode(&sha2::Sha256::digest(url.as_bytes())[..12]);
+            let digest = wafi_common::hex::encode(
+                &wafi_common::sha256::Sha256::digest(url.as_bytes())[..12],
+            );
             dir.join(format!("feed-{digest}.txt"))
         });
         let cached = cache_file
