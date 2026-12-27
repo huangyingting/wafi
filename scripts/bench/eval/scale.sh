@@ -13,21 +13,31 @@ set -uo pipefail
 source "$(dirname "$0")/env.sh"
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
 CPUSETS=${CPUSETS:-0 0-1 0-3} SECS=${SECS:-30}
+validate_uint "$SECS" SECS
+for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
+for set in $CPUSETS; do
+  [[ "$set" =~ ^[0-9]+([,-][0-9]+)*$ ]] || { echo "invalid CPUSET: $set" >&2; exit 2; }
+done
 rig_up
 push_client
 for engine in "${ENGINES[@]}"; do
   one=
   for set in $CPUSETS; do
-    ssh -n "$PROXY" "sudo bench-proxy $engine $set < /dev/null" | tail -1
+    printf -v proxy_cmd 'sudo bench-proxy %q %q < /dev/null' "$engine" "$set"
+    ssh -n "$PROXY" "$proxy_cmd" | tail -1
     sleep 2
-    cores=$(ssh -n "$PROXY" "taskset -c $set nproc")
-    case $engine in *-waf) spec="waf get 256" ;; *) spec="h1 /1k 256" ;; esac
-    m=$(ssh -n "$CLIENT" "TARGET=$TARGET SECS=$SECS bench/load.sh scale $spec")
+    printf -v cores_cmd 'taskset -c %q nproc' "$set"
+    cores=$(ssh -n "$PROXY" "$cores_cmd")
+    validate_uint "$cores" cores
+    case $engine in *-waf) spec=(waf get 256) ;; *) spec=(h1 /1k 256) ;; esac
+    printf -v load_cmd 'TARGET=%q SECS=%q bench/load.sh scale %q %q %q' \
+      "$TARGET" "$SECS" "${spec[0]}" "${spec[1]}" "${spec[2]}"
+    m=$(ssh -n "$CLIENT" "$load_cmd")
     # Right after a switch, connections sometimes fail en masse (TCP state the
     # stopped proxy left): measure once more after a pause if over 1% failed.
     if [ "$(echo "$m" | jq '.errors > 0.01 * (.requests + 1)')" = true ]; then
       sleep 10
-      m=$(ssh -n "$CLIENT" "TARGET=$TARGET SECS=$SECS bench/load.sh scale $spec")
+      m=$(ssh -n "$CLIENT" "$load_cmd")
     fi
     rps=$(echo "$m" | jq .rps)
     [ -z "$one" ] && one=$rps

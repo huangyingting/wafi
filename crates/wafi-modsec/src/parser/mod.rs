@@ -1854,7 +1854,11 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 while i < bytes.len() {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
                         if bytes[i + 1] == b'\n' {
-                            if lexer::line_is_standalone_directive(&text[i + 2..], quote as char) {
+                            if lexer::line_is_standalone_directive_with_ctx(
+                                &text[i + 2..],
+                                quote as char,
+                                tokens.is_empty(),
+                            ) {
                                 i += 1;
                                 break;
                             }
@@ -1862,7 +1866,11 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                             continue;
                         }
                         if bytes[i + 1] == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
-                            if lexer::line_is_standalone_directive(&text[i + 3..], quote as char) {
+                            if lexer::line_is_standalone_directive_with_ctx(
+                                &text[i + 3..],
+                                quote as char,
+                                tokens.is_empty(),
+                            ) {
                                 i += 2;
                                 break;
                             }
@@ -2445,7 +2453,14 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     let is_midword_apostrophe = ch == '\''
                         && prev_char.is_some_and(|c| c.is_ascii_alphanumeric())
                         && next_ch.is_some_and(|c| c.is_ascii_alphanumeric());
-                    if !is_midword_apostrophe {
+                    let is_unquoted_action_val_apostrophe = ch == '\''
+                        && prefix.split_once(':').is_some_and(|(name, val)| {
+                            let name = name.trim();
+                            !name.is_empty()
+                                && action::is_known_action_name(name)
+                                && !val.trim().is_empty()
+                        });
+                    if !is_midword_apostrophe && !is_unquoted_action_val_apostrophe {
                         stray_quotes += 1;
                     }
                 }
@@ -2598,6 +2613,9 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         };
         if toks.len() == op_idx + 2 {
             if next_tok.1.is_some() {
+                if !next_tok.4 {
+                    return true;
+                }
                 let t = next_tok.0.trim_start();
                 return op_looks_like_non_op && (t.starts_with('@') || t.starts_with("!@"));
             }
@@ -2763,6 +2781,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 } else {
                     None
                 };
+                let mut alt_act_closes_cleanly = false;
                 if let Some(close_pos) = var_close_pos {
                     let res_op_is_quoted =
                         res.tokens.get(res_op_idx).is_some_and(|t| t.1.is_some());
@@ -2772,35 +2791,12 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                             s.starts_with('@') || s.starts_with("!@")
                         }
                     });
-                    // When `res` already has a quoted operator (`"@badop 1',"`,
-                    // `"@badop 1',`, `"foo',"`, or `"foo" bar'`), never rip open
-                    // a closed single-quoted variable unless `alt` upgrades a
-                    // non-`@` 3+-token rule into a genuine quoted `@op` (`"@rx a"`).
-                    if res_op_is_quoted
-                        && (res_has_at_op || res.tokens.len() == 2 || !alt_op_is_quoted_at)
-                    {
-                        continue;
-                    }
-                    // A broken `ARGS:'bad` stealing `'` from an action value
-                    // closes on a `:`-preceded opener (`msg:'`), or directly on
-                    // a quoted `@op` opener (`ARGS:'bad '@rx x'`); any other
-                    // closing `'` before trailing tokens (`chain'`, `chain'|ARGS:y`,
-                    // `... "id:...,chain"' foo`) is a genuine closed variable span.
-                    let alt_opens_quoted_op_at_close =
-                        alt_op_is_quoted_at && alt.tokens[alt_op_idx].2 == close_pos;
-                    if alt.tokens.last().is_some_and(|last| last.2 >= var_end)
-                        && !alt_opens_quoted_op_at_close
-                        && !text[pos + 1..close_pos].trim_end().ends_with(':')
-                    {
-                        continue;
-                    }
-                    // Even when `close_pos` follows `:` (e.g. `msg:'`), find
-                    // the actual `alt` unquoted token containing `close_pos`
+                    // Find the `alt` unquoted action token containing `close_pos`
                     // (which for operand-taking `@pm foo` is after `foo`, not
-                    // `alt_op_idx + 1`), and reject re-lexes that close `msg:'`
-                    // inside a quoted token of `res.tokens[1..]`, leave `msg:'`
-                    // unclosed without a quoted `@op`, or fail to reach EOL.
-                    let mut alt_act_closes_cleanly = false;
+                    // `alt_op_idx + 1`) before deciding whether `res`'s quoted
+                    // operator was actually embedded inside `msg:' "..."'`.
+                    let mut act_close_quote_pos: Option<usize> = None;
+                    let mut act_scan_failed = false;
                     if let Some(alt_act) = alt.tokens.get((alt_op_idx + 1)..).and_then(|slice| {
                         slice
                             .iter()
@@ -2808,25 +2804,107 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     }) {
                         let act_scan =
                             scan_raw_unquoted_actions(&text[alt_act.2..], true, alt_act.2);
-                        let closes_inside_res_quoted = act_scan
+                        let close_q = act_scan
                             .quoted_spans
                             .iter()
                             .find(|&&(qs, _)| alt_act.2 + qs == close_pos)
-                            .is_some_and(|&(_, qe)| {
-                                let abs_end = alt_act.2 + qe;
-                                res.tokens[1..]
-                                    .iter()
-                                    .any(|rt| rt.1.is_some() && abs_end > rt.2 && abs_end <= rt.3)
-                            });
+                            .map(|&(_, qe)| (alt_act.2 + qe).saturating_sub(1));
+                        let closes_inside_res_quoted = close_q.is_some_and(|cqp| {
+                            res.tokens[1..]
+                                .iter()
+                                .any(|rt| rt.1.is_some() && cqp > rt.2 && cqp < rt.3)
+                        });
                         if closes_inside_res_quoted
                             || !act_scan.reached_eol
                             || act_scan.bad_quote_close
                             || (!act_scan.closed_quotes && !alt_op_is_quoted_at)
                         {
-                            continue;
+                            act_scan_failed = true;
+                        } else {
+                            act_close_quote_pos = close_q;
+                            alt_act_closes_cleanly =
+                                act_scan.closed_quotes && act_scan.stray_quotes == 0;
                         }
-                        alt_act_closes_cleanly =
-                            act_scan.closed_quotes && act_scan.stray_quotes == 0;
+                    }
+                    let res_closes_as_sq_token = act_close_quote_pos.is_some_and(|cqp| {
+                        res.tokens[(res_op_idx + 1)..].iter().any(|rt| {
+                            (rt.1 == Some(b'\'') && rt.2 == cqp)
+                                || (rt.1.is_none()
+                                    && rt.2 < cqp
+                                    && cqp < rt.3
+                                    && text[cqp + 1..]
+                                        .trim_start_matches([' ', '\t'])
+                                        .strip_prefix(',')
+                                        .is_some_and(|after_comma| {
+                                            let s = after_comma.trim_start_matches([' ', '\t']);
+                                            let ne = s
+                                                .find(|c: char| {
+                                                    !(c.is_ascii_alphanumeric() || c == '_')
+                                                })
+                                                .unwrap_or(s.len());
+                                            let name = &s[..ne];
+                                            !name.is_empty()
+                                                && (action::is_known_action_name(name)
+                                                    || (in_chain
+                                                        && name.eq_ignore_ascii_case("chain")))
+                                        }))
+                        })
+                    });
+                    // When `res` already has a quoted operator (`"@badop 1',"`,
+                    // `"@badop 1',`, `"foo',"`, or `"foo" bar'`), never rip open
+                    // a closed single-quoted variable unless `res` itself has the
+                    // matching closing `'` right after the quoted token
+                    // (`msg:' "@rx foo"',chain` / `msg:' "foo"',chain`) or `alt`
+                    // upgrades a non-`@` 3+-token rule into a genuine quoted `@op`.
+                    if res_op_is_quoted
+                        && !res_closes_as_sq_token
+                        && (res_has_at_op || res.tokens.len() == 2 || !alt_op_is_quoted_at)
+                    {
+                        continue;
+                    }
+                    // A broken `ARGS:'bad` stealing `'` from an action value
+                    // closes on a `:`-preceded opener (`msg:'`), a literal
+                    // trailing apostrophe inside a known unquoted action value
+                    // (`tag:users',status:403,chain`), or directly on a quoted
+                    // `@op` opener (`ARGS:'bad '@rx x'`); any other closing `'`
+                    // before trailing tokens (`chain'`, `chain'|ARGS:y`,
+                    // `... "id:...,chain"' foo`) is a genuine closed variable span.
+                    let alt_opens_quoted_op_at_close =
+                        alt_op_is_quoted_at && alt.tokens[alt_op_idx].2 == close_pos;
+                    let is_action_val_literal_sq = text[close_pos + 1..]
+                        .trim_start_matches([' ', '\t'])
+                        .strip_prefix(',')
+                        .is_some_and(|after_comma| {
+                            let s = after_comma.trim_start_matches([' ', '\t']);
+                            let ne = s
+                                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .unwrap_or(s.len());
+                            let next_name = &s[..ne];
+                            let next_is_action = !next_name.is_empty()
+                                && (action::is_known_action_name(next_name)
+                                    || (in_chain && next_name.eq_ignore_ascii_case("chain")));
+                            next_is_action
+                                && text[pos + 1..close_pos]
+                                    .rsplit(|c: char| c == ',' || c.is_whitespace())
+                                    .next()
+                                    .is_some_and(|seg| {
+                                        seg.split_once(':').is_some_and(|(name, val)| {
+                                            !name.is_empty()
+                                                && action::is_known_action_name(name)
+                                                && !val.is_empty()
+                                                && !val.starts_with(['\'', '"'])
+                                        })
+                                    })
+                        });
+                    if alt.tokens.last().is_some_and(|last| last.2 >= var_end)
+                        && !alt_opens_quoted_op_at_close
+                        && !text[pos + 1..close_pos].trim_end().ends_with(':')
+                        && !is_action_val_literal_sq
+                    {
+                        continue;
+                    }
+                    if act_scan_failed {
+                        continue;
                     }
                     // Splitting a validly closed single-quoted variable span
                     // must never produce an unterminated quoted token in `alt`
@@ -2866,7 +2944,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                             scan.reached_eol && !scan.bad_quote_close
                         }
                     };
-                let alt_clean = !alt.has_unterminated_quote
+                let alt_clean = (!alt.has_unterminated_quote || alt_act_closes_cleanly)
                     && !alt.skipped_stray_backslash
                     && alt.tokens.len() >= 3
                     && !has_broken_exact_tail(&alt.tokens);
@@ -3047,7 +3125,15 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 return false;
             };
             let trimmed = raw.trim_start();
-            (!*closed || trimmed.is_empty() || trimmed.starts_with([',', '#', '\\']))
+            let looks_like_fragment = !*closed
+                || trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || (trimmed.starts_with([',', '\\'])
+                    && (raw.trim_end().ends_with(':') || {
+                        let s = summarize_action_slice(raw, Some(q));
+                        !(s.has_known_non_chain || (in_chain && s.has_chain && s.item_count == 1))
+                    }));
+            looks_like_fragment
                 && tokens[start..idx]
                     .iter()
                     .any(|t| t.1.is_none() && token_leaves_quote_open(&t.0, q as char))
@@ -3268,19 +3354,23 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     {
                         k -= 1;
                     }
-                    let closing_q = if tokens[k].1.is_none() {
-                        ['\'', '"']
-                            .into_iter()
-                            .find(|&q| token_closes_earlier_quote(&tokens[k].0, q))
-                    } else if !tokens[k].4 || {
-                        let trimmed = tokens[k].0.trim_start();
-                        trimmed.is_empty() || trimmed.starts_with([',', '#', '\\'])
-                    } {
-                        tokens[k].1.map(|q| q as char)
+                    let closing_qs: [Option<char>; 2] = if let Some(oq_byte) = tokens[k].1 {
+                        let other_q = if oq_byte == b'\'' { '"' } else { '\'' };
+                        let cand_other =
+                            token_closes_earlier_quote(&tokens[k].0, other_q).then_some(other_q);
+                        let cand_same = (!tokens[k].4 || {
+                            let trimmed = tokens[k].0.trim_start();
+                            trimmed.is_empty() || trimmed.starts_with([',', '#', '\\'])
+                        })
+                        .then_some(oq_byte as char);
+                        [cand_other, cand_same]
                     } else {
-                        None
+                        [
+                            token_closes_earlier_quote(&tokens[k].0, '\'').then_some('\''),
+                            token_closes_earlier_quote(&tokens[k].0, '"').then_some('"'),
+                        ]
                     };
-                    if let Some(q) = closing_q {
+                    if closing_qs.iter().any(Option::is_some) {
                         let mut m = k;
                         let mut found_open = None;
                         while m > j {
@@ -3288,7 +3378,11 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                             if tokens[m].1.is_some() {
                                 continue;
                             }
-                            if token_leaves_quote_open(&tokens[m].0, q) {
+                            if closing_qs
+                                .into_iter()
+                                .flatten()
+                                .any(|q| token_leaves_quote_open(&tokens[m].0, q))
+                            {
                                 found_open = Some(m);
                                 break;
                             }

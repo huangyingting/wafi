@@ -14,15 +14,20 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 VERSION=3.2.5
+COMMIT=4f17be931a9d60f3f987975aea8221f1a8eaf7aa
+SHA256=e1daa4b9136825d32e77a70cfc08faf95852a1862732e52b7bc1f6dd6d6f6c30
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
+for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 rig_up
-ssh -n "$CLIENT" "[ -x testssl.sh-$VERSION/testssl.sh ] || { curl -fsSL https://github.com/testssl/testssl.sh/archive/refs/tags/v$VERSION.tar.gz | tar -xz; }
-"
+printf -v install_cmd 'set -e; [ -x testssl.sh-%q/testssl.sh ] && exit 0; tmp=$(mktemp -d ./testssl.XXXXXX); trap '\''rm -rf "$tmp"'\'' EXIT; curl -fsSL %q -o "$tmp/testssl.tar.gz"; printf "%%s  %%s\\n" %q "$tmp/testssl.tar.gz" | sha256sum -c - > /dev/null; tar -xzf "$tmp/testssl.tar.gz" -C "$tmp"; mv "$tmp/testssl.sh-%q" "testssl.sh-%q"' \
+  "$COMMIT" "https://github.com/testssl/testssl.sh/archive/${COMMIT}.tar.gz" "$SHA256" "$COMMIT" "$COMMIT"
+ssh -n "$CLIENT" "$install_cmd" || { echo "failed to install testssl.sh" >&2; exit 1; }
 mkdir -p "$OUT/tls"
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"
-  ssh -n "$CLIENT" "rm -f tls-$engine.json; testssl.sh-$VERSION/testssl.sh --quiet --warnings off --color 0 \
-    --sneaky --jsonfile tls-$engine.json $TARGET:443 > /dev/null 2>&1; true"
+  printf -v scan_cmd 'rm -f %q; testssl.sh-%q/testssl.sh --quiet --warnings off --color 0 --sneaky --jsonfile %q %q > /dev/null 2>&1; true' \
+    "tls-$engine.json" "$COMMIT" "tls-$engine.json" "$TARGET:443"
+  ssh -n "$CLIENT" "$scan_cmd"
   scp -q "$CLIENT:tls-$engine.json" "$OUT/tls/$engine.json" 2> /dev/null || continue
   jq -c --arg e "$engine" '
     def cert: (.id | test("^(cert|chain_of_trust|intermediate|DNS_CAArecord|OCSP|trust|overall_grade|final_score|grade_cap)"; "i"));

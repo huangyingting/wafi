@@ -13,13 +13,20 @@ and max of the time to first token and of the gaps between tokens (ms).
 
 import asyncio
 import json
+import os
 import ssl
 import sys
 import time
 
 MODEL = "chat"
-BODY = json.dumps({"model": MODEL, "stream": True, "max_tokens": 64,
-                   "messages": [{"role": "user", "content": "Write a short note about shipping times."}]}).encode()
+
+
+def build_body(model):
+    return json.dumps({"model": model, "stream": True, "max_tokens": 64,
+                       "messages": [{"role": "user", "content": "Write a short note about shipping times."}]}).encode()
+
+
+BODY = build_body(MODEL)
 
 
 async def one(host, port, ctx, key, ttfts, gaps):
@@ -69,10 +76,12 @@ def pct(xs, p):
 
 async def main():
     host, port, use_tls, streams, secs = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1", int(sys.argv[4]), float(sys.argv[5])
-    key = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != "-" else None
+    key = os.environ.get("WAFI_LLM_KEY") or (sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != "-" else None)
+    if key is not None and ("\r" in key or "\n" in key):
+        raise ValueError("invalid API key")
     global BODY
     if len(sys.argv) > 7:
-        BODY = BODY.replace(b'"model": "chat"', b'"model": "' + sys.argv[7].encode() + b'"')
+        BODY = build_body(sys.argv[7])
     ctx = None
     if use_tls:
         ctx = ssl.create_default_context()

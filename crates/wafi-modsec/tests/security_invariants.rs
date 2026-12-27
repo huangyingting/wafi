@@ -2426,52 +2426,52 @@ fn pass11_parser_invariants() {
         "SecIgnoreRuleCompilationErrors On\n",
         // P11-B1b: Failed XML XPath with `#` inside `'a#b'` after `,` MUST keep
         // `"...,chain"` visible so the chained `allow` child is dropped.
-        r#"SecRule XML://*[contains(.,'a#b')] "@badop 1" "id:11102,phase:1,deny,chain""#,
+        r#"SecRule XML://*[contains(.,'a#b')] "@badop 1" "id:11102,phase:2,deny,chain""#,
         "\n",
         r#"    SecRule ARGS:b1b "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b1b "@streq 1" "id:11103,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b1b "@streq 1" "id:11103,phase:2,deny,status:403""#,
         "\n",
         // P11-B1c: Failed XML XPath union `XML:/a|/b[@x='a#b']` MUST keep
         // `"...,chain"` visible so the chained `allow` child is dropped.
-        r#"SecRule XML:/a|/b[@x='a#b'] "@badop 1" "id:11104,phase:1,deny,chain""#,
+        r#"SecRule XML:/a|/b[@x='a#b'] "@badop 1" "id:11104,phase:2,deny,chain""#,
         "\n",
         r#"    SecRule ARGS:b1c "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b1c "@streq 1" "id:11105,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b1c "@streq 1" "id:11105,phase:2,deny,status:403""#,
         "\n",
         // P11-B2a..d: Operator/operand positions (`!`, `@contains`, `@rx`,
         // `! @contains`, `@badop`) with `http:'bad` / `:'` must NOT swallow
         // `"...,chain"`; all chained `allow` children MUST be dropped.
-        r#"SecRule ARGS ! http:'bad "id:11201,phase:1,deny,chain""#,
+        r#"SecRule ARGS ! http:'bad "id:11201,phase:2,deny,chain""#,
         "\n",
         r#"    SecRule ARGS:b2a "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b2a "@streq 1" "id:11202,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b2a "@streq 1" "id:11202,phase:2,deny,status:403""#,
         "\n",
-        r#"SecRule ARGS @contains http:'bad "id:11203,phase:1,deny,chain""#,
+        r#"SecRule ARGS @contains http:'bad "id:11203,phase:2,deny,chain""#,
         "\n",
         r#"    SecRule ARGS:b2b "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b2b "@streq 1" "id:11204,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b2b "@streq 1" "id:11204,phase:2,deny,status:403""#,
         "\n",
-        r#"SecRule ARGS @rx :' "id:11205,phase:1,deny,chain""#,
+        r#"SecRule ARGS @rx :' "id:11205,phase:2,deny,chain""#,
         "\n",
         r#"    SecRule ARGS:b2c "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b2c "@streq 1" "id:11206,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b2c "@streq 1" "id:11206,phase:2,deny,status:403""#,
         "\n",
-        r#"SecRule ARGS ! @contains http:'bad "id:11207,phase:1,deny,chain""#,
+        r#"SecRule ARGS ! @contains http:'bad "id:11207,phase:2,deny,chain""#,
         "\n",
         r#"    SecRule ARGS:b2d "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b2d "@streq 1" "id:11208,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b2d "@streq 1" "id:11208,phase:2,deny,status:403""#,
         "\n",
-        r#"SecRule ARGS @badop http:'bad "id:11209,phase:1,deny,chain""#,
+        r#"SecRule ARGS @badop http:'bad "id:11209,phase:2,deny,chain""#,
         "\n",
         r#"    SecRule ARGS:b2e "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b2e "@streq 1" "id:11210,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b2e "@streq 1" "id:11210,phase:2,deny,status:403""#,
         "\n",
         // P11-B3a: `var_quote_broken` with `tokens.len() >= 3` must STILL
         // re-tokenize with `WordQuoteMode::None` so chained `allow` is dropped.
@@ -2479,28 +2479,28 @@ fn pass11_parser_invariants() {
         "\n",
         r#"    SecRule ARGS:b3a "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b3a "@streq 1" "id:11302,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b3a "@streq 1" "id:11302,phase:2,deny,status:403""#,
         "\n",
         // P11-B3b & c: Single-quoted operator (`dquotes == 0`) with unclosed
         // `ARGS:'bad` must drop chained `allow` child (both `@detectSQLi` and
         // `status:403` inside operator text).
-        r#"SecRule ARGS:'bad '@rx @detectSQLi foo' "id:11303,phase:1,deny,chain""#,
+        r#"SecRule ARGS:'bad '@rx @detectSQLi foo' "id:11303,phase:2,deny,chain""#,
         "\n",
         r#"    SecRule ARGS:b3b "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b3b "@streq 1" "id:11304,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b3b "@streq 1" "id:11304,phase:2,deny,status:403""#,
         "\n",
-        r#"SecRule ARGS:'bad '@contains foo status:403 bar' "id:11305,phase:1,deny,chain""#,
+        r#"SecRule ARGS:'bad '@contains foo status:403 bar' "id:11305,phase:2,deny,chain""#,
         "\n",
         r#"    SecRule ARGS:b3c "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b3c "@streq 1" "id:11306,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b3c "@streq 1" "id:11306,phase:2,deny,status:403""#,
         "\n",
         // P11-B3d: Non-chained failed `ARGS:'bad '@contains foo id:1,chain bar'`
         // must NOT drop the following standalone deny rule 11308.
-        r#"SecRule ARGS:'bad '@contains foo id:1,chain bar' "id:11307,phase:1,deny""#,
+        r#"SecRule ARGS:'bad '@contains foo id:1,chain bar' "id:11307,phase:2,deny""#,
         "\n",
-        r#"SecRule ARGS:b3d "@streq 1" "id:11308,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b3d "@streq 1" "id:11308,phase:2,deny,status:403""#,
         "\n",
         // P11-B4a: Balanced double quotes broken by `ARGS:'bad` single-quote
         // span must NOT let `skip_to_end_of_line` swallow rule 11402 across `\n`.
@@ -2508,25 +2508,25 @@ fn pass11_parser_invariants() {
         "\n",
         r#"    SecRule ARGS:b4a_child "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:b4a "@streq 1" "id:11402,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b4a "@streq 1" "id:11402,phase:2,deny,status:403""#,
         "\n",
         // P11-B4b: Direct unmatched double quote on failed rule must NOT
         // swallow standalone rule 11404 across `\n`.
         r#"SecRule BAD_VAR "@rx foo "id:11403,deny""#,
         "\n",
-        r#"SecRule ARGS:b4b "@streq 1" "id:11404,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b4b "@streq 1" "id:11404,phase:2,deny,status:403""#,
         "\n",
         // P11-B4c: Valid `\` line continuation on a failed chained rule with `#`
         // inside double quotes MUST still skip both lines and drop the child.
         "SecRule BAD_VAR \"@rx a#b\" \\\n",
-        "    \"id:11405,phase:1,deny,chain\"\n",
+        "    \"id:11405,phase:2,deny,chain\"\n",
         "    SecRule ARGS:b4c \"@streq 1\" \"allow\"\n",
-        r#"SecRule ARGS:b4c "@streq 1" "id:11406,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b4c "@streq 1" "id:11406,phase:2,deny,status:403""#,
         "\n",
         // P11-B4d: Trailing `\` inside a `#` comment on a failed rule must NOT
         // continue onto and swallow standalone rule 11408.
         "SecRule BAD_VAR # trailing \\\n",
-        r#"SecRule ARGS:b4d "@streq 1" "id:11408,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:b4d "@streq 1" "id:11408,phase:2,deny,status:403""#,
         "\n",
     ))
     .unwrap();
@@ -2541,6 +2541,9 @@ fn pass11_parser_invariants() {
         let mut tx = ms.new_transaction();
         tx.process_uri(&uri, "GET", "HTTP/1.1").unwrap();
         tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
         assert_eq!(
             tx.intervention().map(|i| i.status),
             Some(403),
@@ -3618,90 +3621,90 @@ fn pass17_parser_invariants() {
         "SecRuleEngine On\n",
         "SecIgnoreRuleCompilationErrors On\n",
         // P17-2a: Escaped `\'` before `chain` + later `logdata:'bar\''` -> IS a chain.
-        r#"SecRule ARGS:x "@badop 1" "id:17201,phase:1,deny,badact,msg:'foo\',chain,logdata:'bar\''""#,
+        r#"SecRule ARGS:x "@badop 1" "id:17201,phase:2,deny,badact,msg:'foo\',chain,logdata:'bar\''""#,
         "\n\t",
         r#"SecRule ARGS:c_p172a "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:c_p172a "@streq 1" "id:17211,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:c_p172a "@streq 1" "id:17211,phase:2,deny,status:403""#,
         "\n",
         // P17-2b: Escaped `\'` closes `msg`, `chain` is inside `logdata:'b,chain,c\''` -> NOT a chain.
-        r#"SecRule ARGS:x "@badop 1" "id:17202,phase:1,deny,badact,msg:'a\',logdata:'b,chain,c\''""#,
+        r#"SecRule ARGS:x "@badop 1" "id:17202,phase:2,deny,badact,msg:'a\',logdata:'b,chain,c\''""#,
         "\n",
-        r#"SecRule ARGS:k_p172b "@streq 1" "id:17212,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:k_p172b "@streq 1" "id:17212,phase:2,deny,status:403""#,
         "\n",
         // P17-2c: Escaped `\'` before `chain` + later bare apostrophe `tag:user's` -> IS a chain.
-        r#"SecRule ARGS:x "@badop 1" "id:17203,phase:1,deny,badact,msg:'foo\',chain,tag:user's""#,
+        r#"SecRule ARGS:x "@badop 1" "id:17203,phase:2,deny,badact,msg:'foo\',chain,tag:user's""#,
         "\n\t",
         r#"SecRule ARGS:c_p172c "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:c_p172c "@streq 1" "id:17213,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:c_p172c "@streq 1" "id:17213,phase:2,deny,status:403""#,
         "\n",
         // P17-2d: Single-quoted outer with `msg:"foo\",chain,logdata:"bar\""` -> IS a chain.
-        r#"SecRule ARGS:x "@badop 1" 'id:17204,phase:1,deny,badact,msg:"foo\",chain,logdata:"bar\""'"#,
+        r#"SecRule ARGS:x "@badop 1" 'id:17204,phase:2,deny,badact,msg:"foo\",chain,logdata:"bar\""'"#,
         "\n\t",
         r#"SecRule ARGS:c_p172d "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:c_p172d "@streq 1" "id:17214,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:c_p172d "@streq 1" "id:17214,phase:2,deny,status:403""#,
         "\n",
         // P17-2e: Escaped `\'` before `chain` + `tag:a,bad'` (intervening known `tag:`) -> IS a chain.
-        r#"SecRule ARGS:x "@badop 1" "id:17205,phase:1,deny,badact,msg:'foo\',chain,tag:a,bad'""#,
+        r#"SecRule ARGS:x "@badop 1" "id:17205,phase:2,deny,badact,msg:'foo\',chain,tag:a,bad'""#,
         "\n\t",
         r#"SecRule ARGS:c_p172e "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:c_p172e "@streq 1" "id:17215,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:c_p172e "@streq 1" "id:17215,phase:2,deny,status:403""#,
         "\n",
         // P17-3a: Unquoted `msg:'x` in `@pm` operand must NOT swallow trailing `"id:...,chain" # note'`.
-        r#"SecRule ARGS:x @pm msg:'x "id:17301,phase:1,deny,badact,chain" # note'"#,
+        r#"SecRule ARGS:x @pm msg:'x "id:17301,phase:2,deny,badact,chain" # note'"#,
         "\n\t",
         r#"SecRule ARGS:c_p173a "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:c_p173a "@streq 1" "id:17311,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:c_p173a "@streq 1" "id:17311,phase:2,deny,status:403""#,
         "\n",
         // P17-3b: Unquoted `msg:'x` must NOT swallow `id:17302,...,chain,tag:b'`.
-        r#"SecRule ARGS:x @pm msg:'x id:17302,phase:1,deny,badact,chain,tag:b'"#,
+        r#"SecRule ARGS:x @pm msg:'x id:17302,phase:2,deny,badact,chain,tag:b'"#,
         "\n\t",
         r#"SecRule ARGS:c_p173b "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:c_p173b "@streq 1" "id:17312,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:c_p173b "@streq 1" "id:17312,phase:2,deny,status:403""#,
         "\n",
         // P17-3c: Clean non-EOL `msg:'x ... msg:'` must NOT jump over enclosed `id:17303,...,chain`.
-        r#"SecRule ARGS:x @pm msg:'x id:17303,phase:1,deny,badact,msg:' foo',chain"#,
+        r#"SecRule ARGS:x @pm msg:'x id:17303,phase:2,deny,badact,msg:' foo',chain"#,
         "\n\t",
         r#"SecRule ARGS:c_p173c "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:c_p173c "@streq 1" "id:17313,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:c_p173c "@streq 1" "id:17313,phase:2,deny,status:403""#,
         "\n",
         // P17-3d: Unquoted `msg:'x` must NOT swallow standalone trailing quoted `"id:...,chain,msg:'a'"`.
-        r#"SecRule ARGS:x @pm msg:'x "id:17304,phase:1,deny,badact,chain,msg:'a'""#,
+        r#"SecRule ARGS:x @pm msg:'x "id:17304,phase:2,deny,badact,chain,msg:'a'""#,
         "\n\t",
         r#"SecRule ARGS:c_p173d "@streq 1" "allow""#,
         "\n",
-        r#"SecRule ARGS:c_p173d "@streq 1" "id:17314,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:c_p173d "@streq 1" "id:17314,phase:2,deny,status:403""#,
         "\n",
         // P17-4: Valid single-quoted variable key containing `"@rx b" "id:17401,chain"`
         // followed by a failed non-chain rule must NOT falsely mark it as chained.
-        r#"SecRule ARGS:'a "@rx b" "id:17401,phase:1,deny,chain"' "@badop 1" "id:17402,phase:1,deny""#,
+        r#"SecRule ARGS:'a "@rx b" "id:17401,phase:2,deny,chain"' "@badop 1" "id:17402,phase:2,deny""#,
         "\n",
-        r#"SecRule ARGS:k_p174 "@streq 1" "id:17403,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:k_p174 "@streq 1" "id:17403,phase:2,deny,status:403""#,
         "\n",
         // P17-8a: `# Security note \` at line start is NOT a `#Sec[A-Z]` directive comment.
         "# Security note \\\n",
-        r#"SecRule ARGS:k_p178a "@streq 1" "id:17801,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:k_p178a "@streq 1" "id:17801,phase:2,deny,status:403""#,
         "\n",
         // P17-8b: Mid-line `# SecRule \` does NOT continue onto the next rule.
         r#"SecAction "id:17802,phase:1,pass" # SecRule \"#,
         "\n",
-        r#"SecRule ARGS:k_p178b "@streq 1" "id:17803,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:k_p178b "@streq 1" "id:17803,phase:2,deny,status:403""#,
         "\n",
         // P17-8c: `skip_to_end_of_line` after a failed rule stays in sync on `# Security note \`.
-        r#"SecRule ARGS:x "@badop 1" "id:17804,phase:1,deny" # Security note \"#,
+        r#"SecRule ARGS:x "@badop 1" "id:17804,phase:2,deny" # Security note \"#,
         "\n",
-        r#"SecRule ARGS:k_p178c "@streq 1" "id:17805,phase:1,deny,status:403""#,
+        r#"SecRule ARGS:k_p178c "@streq 1" "id:17805,phase:2,deny,status:403""#,
         "\n",
     ))
     .unwrap();
 
-    // Every `c_p17*` had a dropped `allow` child followed by a standalone 403 rule;
+    // Every `c_p17*` had a dropped `allow` child followed by a standalone Phase-2 403 rule;
     // every `k_p17*` is a standalone 403 rule that must NOT be swallowed.
     for key in [
         "c_p172a", "k_p172b", "c_p172c", "c_p172d", "c_p172e", "c_p173a", "c_p173b", "c_p173c",
@@ -3711,6 +3714,9 @@ fn pass17_parser_invariants() {
         tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
             .unwrap();
         tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
         assert_eq!(
             tx.intervention().map(|i| i.status),
             Some(403),
@@ -3888,63 +3894,63 @@ fn pass18_parser_lexer_and_chain_invariants() {
             "SecRuleEngine On\n",
             "SecIgnoreRuleCompilationErrors On\n",
             // P18-4a: `\,` before `tag:` resets item name so `tag:` IS known (`msg:'b\'` closes -> IS a chain).
-            r#"SecRule ARGS:x "@badop 1" "id:18401,phase:1,deny,msg:'b\',chain,bad\,tag:x'""#,
+            r#"SecRule ARGS:x "@badop 1" "id:18401,phase:2,deny,msg:'b\',chain,bad\,tag:x'""#,
             "\n",
             r#"    SecRule ARGS:c_p184a "@streq 1" "allow""#,
             "\n",
-            r#"SecRule ARGS:c_p184a "@streq 1" "id:18402,phase:1,deny,status:403""#,
+            r#"SecRule ARGS:c_p184a "@streq 1" "id:18402,phase:2,deny,status:403""#,
             "\n",
             // P18-4b: `\`+LF+indent inside `t\<LF>   ag:` strips indent so `tag:` IS known (`msg:'b\'` closes -> IS a chain).
-            "SecRule ARGS:x \"@badop 1\" \"id:18403,phase:1,deny,msg:'b\\',chain,t\\\n   ag:x'\"\n",
+            "SecRule ARGS:x \"@badop 1\" \"id:18403,phase:2,deny,msg:'b\\',chain,t\\\n   ag:x'\"\n",
             r#"    SecRule ARGS:c_p184b "@streq 1" "allow""#,
             "\n",
-            r#"SecRule ARGS:c_p184b "@streq 1" "id:18404,phase:1,deny,status:403""#,
+            r#"SecRule ARGS:c_p184b "@streq 1" "id:18404,phase:2,deny,status:403""#,
             "\n",
             // P18-4c: `\\tag:x'` has item name `\tag` (unknown), so `x'` is a plain closer (`msg:'b\'` stays open -> NOT a chain).
-            r#"SecRule ARGS:x "@badop 1" "id:18405,phase:1,deny,msg:'b\',chain,\\tag:x'""#,
+            r#"SecRule ARGS:x "@badop 1" "id:18405,phase:2,deny,msg:'b\',chain,\\tag:x'""#,
             "\n",
-            r#"SecRule ARGS:k_p184c "@streq 1" "id:18406,phase:1,deny,status:403""#,
+            r#"SecRule ARGS:k_p184c "@streq 1" "id:18406,phase:2,deny,status:403""#,
             "\n",
             // P18-5a1: `@pm` decoy `msg:'x` enclosing non-`id:`-first `phase:1,id:18501,...,chain,tag:b'`.
-            "SecRule ARGS:x @pm foo msg:'x phase:1,id:18501,deny,badact,chain,tag:b'\n",
+            "SecRule ARGS:x @pm foo msg:'x phase:2,id:18501,deny,badact,chain,tag:b'\n",
             r#"    SecRule ARGS:c_p185a1 "@streq 1" "allow""#,
             "\n",
-            r#"SecRule ARGS:c_p185a1 "@streq 1" "id:18502,phase:1,deny,status:403""#,
+            r#"SecRule ARGS:c_p185a1 "@streq 1" "id:18502,phase:2,deny,status:403""#,
             "\n",
             // P18-5a2: `in_chain` middle link with `@pm` decoy `msg:'x` enclosing `t:none,badact,chain,tag:b'`.
-            r#"SecRule ARGS:x "@badop 1" "id:18503,phase:1,deny,chain""#,
+            r#"SecRule ARGS:x "@badop 1" "id:18503,phase:2,deny,chain""#,
             "\n",
             "    SecRule ARGS:y @pm foo msg:'x t:none,badact,chain,tag:b'\n",
             r#"    SecRule ARGS:c_p185a2 "@streq 1" "allow""#,
             "\n",
-            r#"SecRule ARGS:c_p185a2 "@streq 1" "id:18504,phase:1,deny,status:403""#,
+            r#"SecRule ARGS:c_p185a2 "@streq 1" "id:18504,phase:2,deny,status:403""#,
             "\n",
-            // P18-5b: Clean multi-item `phase:1,deny,msg:'see id:1,chain,tag:b'` is NOT a chain!
-            "SecRule ARGS:x @badop foo phase:1,deny,msg:'see id:1,chain,tag:b'\n",
-            r#"SecRule ARGS:k_p185b "@streq 1" "id:18505,phase:1,deny,status:403""#,
+            // P18-5b: Clean multi-item `phase:2,deny,msg:'see id:1,chain,tag:b'` is NOT a chain!
+            "SecRule ARGS:x @badop foo phase:2,deny,msg:'see id:1,chain,tag:b'\n",
+            r#"SecRule ARGS:k_p185b "@streq 1" "id:18505,phase:2,deny,status:403""#,
             "\n",
             // P18-5c1: 40 `msg:'a'x` decoys must not exhaust retry_budget before spaced unquoted chain.
-            "SecRule ARGS:x @pm {decoys_bad_close}id:18506,phase:1,deny,badact,msg:'hello world',chain\n",
+            "SecRule ARGS:x @pm {decoys_bad_close}id:18506,phase:2,deny,badact,msg:'hello world',chain\n",
             r#"    SecRule ARGS:c_p185c1 "@streq 1" "allow""#,
             "\n",
-            r#"SecRule ARGS:c_p185c1 "@streq 1" "id:18507,phase:1,deny,status:403""#,
+            r#"SecRule ARGS:c_p185c1 "@streq 1" "id:18507,phase:2,deny,status:403""#,
             "\n",
             // P18-5c2: 40 unclosed `msg:'a` decoys must still recover trailing spaced unquoted chain.
-            "SecRule ARGS:x @pm {decoys_unclosed}id:18508,phase:1,deny,badact,msg:'hello world',chain\n",
+            "SecRule ARGS:x @pm {decoys_unclosed}id:18508,phase:2,deny,badact,msg:'hello world',chain\n",
             r#"    SecRule ARGS:c_p185c2 "@streq 1" "allow""#,
             "\n",
-            r#"SecRule ARGS:c_p185c2 "@streq 1" "id:18509,phase:1,deny,status:403""#,
+            r#"SecRule ARGS:c_p185c2 "@streq 1" "id:18509,phase:2,deny,status:403""#,
             "\n",
             // P18-6a: Closed single-quoted var key with `#` before `'` + unclosed operator is NOT a chain.
-            "SecRule ARGS:'a \"@rx b\" \"id:18601,phase:1,deny,chain\"#' \"[unclosed\n",
-            r#"SecRule ARGS:k_p186a "@streq 1" "id:18602,phase:1,deny,status:403""#,
+            "SecRule ARGS:'a \"@rx b\" \"id:18601,phase:2,deny,chain\"#' \"[unclosed\n",
+            r#"SecRule ARGS:k_p186a "@streq 1" "id:18602,phase:2,deny,status:403""#,
             "\n",
             // P18-6b: Space-negated `! "@badop 1"` after unclosed single-quoted var key IS a chain.
-            r#"SecRule ARGS:'bad ! "@badop 1" "id:18603,phase:1,deny,chain""#,
+            r#"SecRule ARGS:'bad ! "@badop 1" "id:18603,phase:2,deny,chain""#,
             "\n",
             r#"    SecRule ARGS:c_p186b "@streq 1" "allow""#,
             "\n",
-            r#"SecRule ARGS:c_p186b "@streq 1" "id:18604,phase:1,deny,status:403""#,
+            r#"SecRule ARGS:c_p186b "@streq 1" "id:18604,phase:2,deny,status:403""#,
             "\n",
         ),
         decoys_bad_close = decoys_bad_close,
@@ -3965,6 +3971,9 @@ fn pass18_parser_lexer_and_chain_invariants() {
         tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
             .unwrap();
         tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
         assert_eq!(
             tx.intervention().map(|i| i.status),
             Some(403),
@@ -4162,39 +4171,39 @@ fn pass19_parser_and_lexer_invariants() {
             "SecRuleEngine On\n",
             "SecIgnoreRuleCompilationErrors On\n",
             // P19-6a: `foo'\\\n   bar` inside `"..."` is NOT a plain closer -> `chain` outside `msg` IS seen!
-            "SecRule ARGS:x \"@badop 1\" \"id:19601,phase:1,deny,msg:'a\\',chain,logdata:foo'\\\n",
+            "SecRule ARGS:x \"@badop 1\" \"id:19601,phase:2,deny,msg:'a\\',chain,logdata:foo'\\\n",
             "   bar\"\n",
             "    SecRule ARGS:c_p196a \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p196a \"@streq 1\" \"id:19602,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p196a \"@streq 1\" \"id:19602,phase:2,deny,status:403\"\n",
             // P19-6b: `msg:'a\\',chain'\\t` inside `"..."` decodes `\t` as whitespace delimiter -> NOT a chain!
-            "SecRule ARGS:x \"@badop 1\" \"id:19603,phase:1,deny,msg:'a\\',chain'\\t\"\n",
-            "SecRule ARGS:k_p196b \"@streq 1\" \"id:19604,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:x \"@badop 1\" \"id:19603,phase:2,deny,msg:'a\\',chain'\\t\"\n",
+            "SecRule ARGS:k_p196b \"@streq 1\" \"id:19604,phase:2,deny,status:403\"\n",
             // P19-7: `bad_quote_close` inside `msg:'a id:...,msg:'hello world',chain` must still record quoted_spans.
-            "SecRule ARGS:x @pm msg:'a id:19701,phase:1,deny,badact,msg:'hello world',chain\n",
+            "SecRule ARGS:x @pm msg:'a id:19701,phase:2,deny,badact,msg:'hello world',chain\n",
             "    SecRule ARGS:c_p197 \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p197 \"@streq 1\" \"id:19702,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p197 \"@streq 1\" \"id:19702,phase:2,deny,status:403\"\n",
             // P19-8a: Spaced `id: 100,badact,chain,tag:b'` inside single-item `msg:'...'`.
             "SecRule ARGS:x @pm msg:'a id: 19801,badact,chain,tag:b'\n",
             "    SecRule ARGS:c_p198a \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p198a \"@streq 1\" \"id:19802,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p198a \"@streq 1\" \"id:19802,phase:2,deny,status:403\"\n",
             // P19-8b: After retry_budget exhaustion, `, status:403` must walk left to `...,chain,`.
-            "SecRule ARGS:x @pm {decoys_unclosed}id:19803,phase:1,deny,badact,chain, status:403\n",
+            "SecRule ARGS:x @pm {decoys_unclosed}id:19803,phase:2,deny,badact,chain, status:403\n",
             "    SecRule ARGS:c_p198b \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p198b \"@streq 1\" \"id:19804,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p198b \"@streq 1\" \"id:19804,phase:2,deny,status:403\"\n",
             // P19-8c: After retry_budget exhaustion, multi-word `msg:'log pass ...'` must not burn tail_probes.
-            "SecRule ARGS:x @pm {decoys_unclosed}id:19805,phase:1,deny,badact,chain,msg:'log pass deny allow auditlog nolog status block t:none'\n",
+            "SecRule ARGS:x @pm {decoys_unclosed}id:19805,phase:2,deny,badact,chain,msg:'log pass deny allow auditlog nolog status block t:none'\n",
             "    SecRule ARGS:c_p198c \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p198c \"@streq 1\" \"id:19806,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p198c \"@streq 1\" \"id:19806,phase:2,deny,status:403\"\n",
             // P19-9a: Unclosed `ARGS:'bad` + real rule + `# users' rule` comment must recover `chain`.
-            "SecRule ARGS:'bad \"@badop 1\" \"id:19901,phase:1,deny,chain\" # users' rule\n",
+            "SecRule ARGS:'bad \"@badop 1\" \"id:19901,phase:2,deny,chain\" # users' rule\n",
             "    SecRule ARGS:c_p199a \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p199a \"@streq 1\" \"id:19902,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p199a \"@streq 1\" \"id:19902,phase:2,deny,status:403\"\n",
             // P19-9b: Closed single-quoted var key with `\ #'` before unclosed operator is NOT a chain.
-            "SecRule ARGS:'a \"@rx b\" \"id:19903,phase:1,deny,chain\" \\ #' \"[unclosed\n",
-            "SecRule ARGS:k_p199b \"@streq 1\" \"id:19904,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:'a \"@rx b\" \"id:19903,phase:2,deny,chain\" \\ #' \"[unclosed\n",
+            "SecRule ARGS:k_p199b \"@streq 1\" \"id:19904,phase:2,deny,status:403\"\n",
             // P19-9c: Closed single-quoted var key containing `@pm foo id:...,chain'` before real `"@badop 1"` is NOT a chain.
-            "SecRule ARGS:'a @pm foo id:19905,phase:1,deny,chain' \"@badop 1\"\n",
-            "SecRule ARGS:k_p199c \"@streq 1\" \"id:19906,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo id:19905,phase:2,deny,chain' \"@badop 1\"\n",
+            "SecRule ARGS:k_p199c \"@streq 1\" \"id:19906,phase:2,deny,status:403\"\n",
         ),
         decoys_unclosed = decoys_unclosed,
     );
@@ -4207,6 +4216,9 @@ fn pass19_parser_and_lexer_invariants() {
         tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
             .unwrap();
         tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
         assert_eq!(
             tx.intervention().map(|i| i.status),
             Some(403),
@@ -4344,37 +4356,37 @@ fn pass20_parser_and_lexer_invariants() {
             "SecIgnoreRuleCompilationErrors On\n",
             // P20-4a: `\`+LF continuation before `,` in `encloses_multi_action_starter`.
             "SecRule ARGS:x @pm msg:'a id:20401 \\\n",
-            ",phase:1,deny,badact,chain,tag:b'\n",
+            ",phase:2,deny,badact,chain,tag:b'\n",
             "    SecRule ARGS:c_p204a \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p204a \"@streq 1\" \"id:20411,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p204a \"@streq 1\" \"id:20411,phase:2,deny,status:403\"\n",
             // P20-4b: 32 unclosed `msg:'a` decoys + swallowed starter at `retry_budget == 0` breaks to `tail_probes`.
-            "SecRule ARGS:x @pm {decoys_32}msg:'a id:20402,phase:1,deny,badact,chain,msg:'hello world'\n",
+            "SecRule ARGS:x @pm {decoys_32}msg:'a id:20402,phase:2,deny,badact,chain,msg:'hello world'\n",
             "    SecRule ARGS:c_p204b \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p204b \"@streq 1\" \"id:20412,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p204b \"@streq 1\" \"id:20412,phase:2,deny,status:403\"\n",
             // P20-4c: `tail_probes` with trailing `,status:403` after `msg:'...'` and interior `don't`.
-            "SecRule ARGS:x @pm {decoys_32}id:20403,phase:1,deny,badact,chain,msg:'log pass deny allow auditlog nolog status block don't t:none',status:403\n",
+            "SecRule ARGS:x @pm {decoys_32}id:20403,phase:2,deny,badact,chain,msg:'log pass deny allow auditlog nolog status block don't t:none',status:403\n",
             "    SecRule ARGS:c_p204c \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p204c \"@streq 1\" \"id:20413,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p204c \"@streq 1\" \"id:20413,phase:2,deny,status:403\"\n",
             // P20-4d: `tail_probes` with multiple multi-word quoted values before `,status:403`.
-            "SecRule ARGS:x @pm {decoys_32}id:20404,phase:1,deny,badact,chain,msg:'a b',logdata:'log pass deny allow auditlog nolog don't t:none',status:403\n",
+            "SecRule ARGS:x @pm {decoys_32}id:20404,phase:2,deny,badact,chain,msg:'a b',logdata:'log pass deny allow auditlog nolog don't t:none',status:403\n",
             "    SecRule ARGS:c_p204d \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p204d \"@streq 1\" \"id:20414,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p204d \"@streq 1\" \"id:20414,phase:2,deny,status:403\"\n",
             // P20-4e: Single-item `msg:'x ...'` in `tail_probes` must not override multi-item `best_stray_eol`.
-            "SecRule ARGS:x @pm {decoys_32}msg:'x id:20405,phase:1,deny,badact,chain,tag:b'\n",
+            "SecRule ARGS:x @pm {decoys_32}msg:'x id:20405,phase:2,deny,badact,chain,tag:b'\n",
             "    SecRule ARGS:c_p204e \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p204e \"@streq 1\" \"id:20415,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p204e \"@streq 1\" \"id:20415,phase:2,deny,status:403\"\n",
             // P20-5a: Closed single-quoted var ending in `msg:'` before quoted `"@badop 1',"` is NOT a chain.
-            "SecRule ARGS:'a @pm foo id:20501,phase:1,deny,chain,msg:' \"@badop 1',\"\n",
-            "SecRule ARGS:k_p205a \"@streq 1\" \"id:20511,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo id:20501,phase:2,deny,chain,msg:' \"@badop 1',\"\n",
+            "SecRule ARGS:k_p205a \"@streq 1\" \"id:20511,phase:2,deny,status:403\"\n",
             // P20-5b: Closed single-quoted var with `|ARGS:y` suffix before `"@badop 1"` is NOT a chain.
-            "SecRule ARGS:'a @pm foo id:20502,phase:1,deny,chain'|ARGS:y \"@badop 1\"\n",
-            "SecRule ARGS:k_p205b \"@streq 1\" \"id:20512,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo id:20502,phase:2,deny,chain'|ARGS:y \"@badop 1\"\n",
+            "SecRule ARGS:k_p205b \"@streq 1\" \"id:20512,phase:2,deny,status:403\"\n",
             // P20-5c: Closed single-quoted var ending in `msg:'` before unquoted `@badop 1` (no closing `'`) is NOT a chain.
-            "SecRule ARGS:'a @pm foo id:20503,phase:1,deny,chain,msg:' @badop 1\n",
-            "SecRule ARGS:k_p205c \"@streq 1\" \"id:20513,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo id:20503,phase:2,deny,chain,msg:' @badop 1\n",
+            "SecRule ARGS:k_p205c \"@streq 1\" \"id:20513,phase:2,deny,status:403\"\n",
             // P20-5d: Closed 2-token `<var ending in msg:'> <closed quoted op>` is NOT a chain.
-            "SecRule ARGS:'a @pm foo id:20504,phase:1,deny,chain,msg:' \"foo',\"\n",
-            "SecRule ARGS:k_p205d \"@streq 1\" \"id:20514,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo id:20504,phase:2,deny,chain,msg:' \"foo',\"\n",
+            "SecRule ARGS:k_p205d \"@streq 1\" \"id:20514,phase:2,deny,status:403\"\n",
         ),
         decoys_32 = decoys_32,
     );
@@ -4387,6 +4399,9 @@ fn pass20_parser_and_lexer_invariants() {
         tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
             .unwrap();
         tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
         assert_eq!(
             tx.intervention().map(|i| i.status),
             Some(403),
@@ -4599,69 +4614,69 @@ fn pass21_parser_and_lexer_invariants() {
             "SecRuleEngine On\n",
             "SecIgnoreRuleCompilationErrors On\n",
             // P21-4a: Zero-decoy trailing-space `msg:'a ',status:403` drops chained allow.
-            "SecRule ARGS:x @pm foo id:21401,phase:1,deny,badact,chain,msg:'a ',status:403\n",
+            "SecRule ARGS:x @pm foo id:21401,phase:2,deny,badact,chain,msg:'a ',status:403\n",
             "    SecRule ARGS:c_p214a \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p214a \"@streq 1\" \"id:21421,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p214a \"@streq 1\" \"id:21421,phase:2,deny,status:403\"\n",
             // P21-4b: 32 decoys + `tail_probes` with `msg:'w1 ... w9 ',status:403`.
-            "SecRule ARGS:x @pm {decoys_32}id:21402,phase:1,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 ',status:403\n",
+            "SecRule ARGS:x @pm {decoys_32}id:21402,phase:2,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 ',status:403\n",
             "    SecRule ARGS:c_p214b \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p214b \"@streq 1\" \"id:21422,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p214b \"@streq 1\" \"id:21422,phase:2,deny,status:403\"\n",
             // P21-4c: 32 decoys + `tail_probes` with `msg:'w1 ... w9 '` (empty unterminated `'`).
-            "SecRule ARGS:x @pm {decoys_32}id:21403,phase:1,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 '\n",
+            "SecRule ARGS:x @pm {decoys_32}id:21403,phase:2,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 '\n",
             "    SecRule ARGS:c_p214c \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p214c \"@streq 1\" \"id:21423,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p214c \"@streq 1\" \"id:21423,phase:2,deny,status:403\"\n",
             // P21-4d1: Closed comma-prefixed fragment `msg:'a ',status:403,tag:'` (zero-decoy).
-            "SecRule ARGS:x @pm foo id:21404,phase:1,deny,badact,chain,msg:'a ',status:403,tag:'\n",
+            "SecRule ARGS:x @pm foo id:21404,phase:2,deny,badact,chain,msg:'a ',status:403,tag:'\n",
             "    SecRule ARGS:c_p214d1 \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p214d1 \"@streq 1\" \"id:21424,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p214d1 \"@streq 1\" \"id:21424,phase:2,deny,status:403\"\n",
             // P21-4d2: 32 decoys + multiple trailing-space quotes `msg:'... ',logdata:'... ',status:403`.
-            "SecRule ARGS:x @pm {decoys_32}id:21405,phase:1,deny,badact,chain,msg:'w1 w2 w3 w4 ',logdata:'w5 w6 w7 w8 w9 ',status:403\n",
+            "SecRule ARGS:x @pm {decoys_32}id:21405,phase:2,deny,badact,chain,msg:'w1 w2 w3 w4 ',logdata:'w5 w6 w7 w8 w9 ',status:403\n",
             "    SecRule ARGS:c_p214d2 \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p214d2 \"@streq 1\" \"id:21425,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p214d2 \"@streq 1\" \"id:21425,phase:2,deny,status:403\"\n",
             // P21-4e1: Comment-closed fragment `msg:'a ' # id:1,pass'` (zero-decoy).
-            "SecRule ARGS:x @pm foo id:21406,phase:1,deny,badact,chain,msg:'a ' # id:1,pass'\n",
+            "SecRule ARGS:x @pm foo id:21406,phase:2,deny,badact,chain,msg:'a ' # id:1,pass'\n",
             "    SecRule ARGS:c_p214e1 \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p214e1 \"@streq 1\" \"id:21426,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p214e1 \"@streq 1\" \"id:21426,phase:2,deny,status:403\"\n",
             // P21-4e2: 32 decoys + comment-closed fragment `msg:'w1 ... w9 ' # '`.
-            "SecRule ARGS:x @pm {decoys_32}id:21407,phase:1,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 ' # '\n",
+            "SecRule ARGS:x @pm {decoys_32}id:21407,phase:2,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 ' # '\n",
             "    SecRule ARGS:c_p214e2 \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p214e2 \"@streq 1\" \"id:21427,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p214e2 \"@streq 1\" \"id:21427,phase:2,deny,status:403\"\n",
             // P21-5a: Broken `ARGS:'bad` stealing `msg:'` before unquoted `@rx a'` drops chained allow.
-            "SecRule ARGS:'bad @pm foo id:21501,phase:1,deny,chain,msg:' @rx a'\n",
+            "SecRule ARGS:'bad @pm foo id:21501,phase:2,deny,chain,msg:' @rx a'\n",
             "    SecRule ARGS:c_p215a \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p215a \"@streq 1\" \"id:21521,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p215a \"@streq 1\" \"id:21521,phase:2,deny,status:403\"\n",
             // P21-5b1: Broken `ARGS:'bad` with multi-word `@rx a b'` inside `msg:'...'`.
-            "SecRule ARGS:'bad @pm foo id:21502,phase:1,deny,chain,msg:' @rx a b'\n",
+            "SecRule ARGS:'bad @pm foo id:21502,phase:2,deny,chain,msg:' @rx a b'\n",
             "    SecRule ARGS:c_p215b1 \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p215b1 \"@streq 1\" \"id:21522,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p215b1 \"@streq 1\" \"id:21522,phase:2,deny,status:403\"\n",
             // P21-5b2: Broken `ARGS:'bad` with negated `! @rx a'` inside `msg:'...'`.
-            "SecRule ARGS:'bad @pm foo id:21503,phase:1,deny,chain,msg:' ! @rx a'\n",
+            "SecRule ARGS:'bad @pm foo id:21503,phase:2,deny,chain,msg:' ! @rx a'\n",
             "    SecRule ARGS:c_p215b2 \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p215b2 \"@streq 1\" \"id:21523,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p215b2 \"@streq 1\" \"id:21523,phase:2,deny,status:403\"\n",
             // P21-5b3: Broken `ARGS:'bad` with `@rx a '` (trailing space before closing `'`).
-            "SecRule ARGS:'bad @pm foo id:21504,phase:1,deny,chain,msg:' @rx a '\n",
+            "SecRule ARGS:'bad @pm foo id:21504,phase:2,deny,chain,msg:' @rx a '\n",
             "    SecRule ARGS:c_p215b3 \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p215b3 \"@streq 1\" \"id:21524,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p215b3 \"@streq 1\" \"id:21524,phase:2,deny,status:403\"\n",
             // P21-5b4: Broken `ARGS:'bad` with `@rx a id:1,pass'` (fake action starter + trailing `'`).
-            "SecRule ARGS:'bad @pm foo id:21505,phase:1,deny,chain,msg:' @rx a id:1,pass'\n",
+            "SecRule ARGS:'bad @pm foo id:21505,phase:2,deny,chain,msg:' @rx a id:1,pass'\n",
             "    SecRule ARGS:c_p215b4 \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p215b4 \"@streq 1\" \"id:21525,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p215b4 \"@streq 1\" \"id:21525,phase:2,deny,status:403\"\n",
             // P21-5b5: Broken `ARGS:'bad` with quoted `"@rx a"` + `msg:' "foo"'` (trailing closing `'`).
-            "SecRule ARGS:'bad \"@rx a\" id:21506,phase:1,deny,chain,msg:' \"foo\"'\n",
+            "SecRule ARGS:'bad \"@rx a\" id:21506,phase:2,deny,chain,msg:' \"foo\"'\n",
             "    SecRule ARGS:c_p215b5 \"@streq 1\" \"allow\"\n",
-            "SecRule ARGS:c_p215b5 \"@streq 1\" \"id:21526,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:c_p215b5 \"@streq 1\" \"id:21526,phase:2,deny,status:403\"\n",
             // P21-5c: Closed single-quoted var ending in `"'` before unquoted `foo` is NOT a chain.
-            "SecRule ARGS:'a @pm foo \"id:21507,phase:1,deny,chain\"' foo\n",
-            "SecRule ARGS:k_p215c \"@streq 1\" \"id:21527,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo \"id:21507,phase:2,deny,chain\"' foo\n",
+            "SecRule ARGS:k_p215c \"@streq 1\" \"id:21527,phase:2,deny,status:403\"\n",
             // P21-5d: Closed single-quoted var ending in `msg:'` before 3-token `"foo" bar'` is NOT a chain.
-            "SecRule ARGS:'a @pm foo id:21508,phase:1,deny,chain,msg:' \"foo\" bar'\n",
-            "SecRule ARGS:k_p215d \"@streq 1\" \"id:21528,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo id:21508,phase:2,deny,chain,msg:' \"foo\" bar'\n",
+            "SecRule ARGS:k_p215d \"@streq 1\" \"id:21528,phase:2,deny,status:403\"\n",
             // P21-5e: Closed single-quoted var ending in `msg:'` before unclosed `"@badop 1',` is NOT a chain.
-            "SecRule ARGS:'a @pm foo id:21509,phase:1,deny,chain,msg:' \"@badop 1',\n",
-            "SecRule ARGS:k_p215e \"@streq 1\" \"id:21529,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo id:21509,phase:2,deny,chain,msg:' \"@badop 1',\n",
+            "SecRule ARGS:k_p215e \"@streq 1\" \"id:21529,phase:2,deny,status:403\"\n",
             // P21-5f: Closed single-quoted var ending in `msg:'` before unclosed `@rx a` (no `'`) is NOT a chain.
-            "SecRule ARGS:'a @pm foo id:21510,phase:1,deny,chain,msg:' @rx a\n",
-            "SecRule ARGS:k_p215f \"@streq 1\" \"id:21530,phase:1,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo id:21510,phase:2,deny,chain,msg:' @rx a\n",
+            "SecRule ARGS:k_p215f \"@streq 1\" \"id:21530,phase:2,deny,status:403\"\n",
         ),
         decoys_32 = decoys_32,
     );
@@ -4675,10 +4690,302 @@ fn pass21_parser_and_lexer_invariants() {
         tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
             .unwrap();
         tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
         assert_eq!(
             tx.intervention().map(|i| i.status),
             Some(403),
             "Pass-21 invariant failed for key {key}"
+        );
+    }
+}
+
+/// Pass-22 parser & lexer security invariants (Alerts 4, 5, 6, 7):
+/// - P22-4a..i: `SecRuleEngine Off` smuggling via backslash-prefixed default-`@rx`
+///   (`\d+`, `! \d+`, `#"! \d+`), adjacent 2-arg/3-arg unquoted operators in
+///   `SecRule`'s 1st arg (`#"foo`, `#"foo 'badact'`, `#"foo badact`,
+///   `#" foo '\\\n#pass'`, `#" ! foo 'badact'`, and continuation-trailing `'`)
+///   are all blocked.
+/// - P22-5a..d: Benign prose comments containing bare action words or `action: word`
+///   (`# enable "block attacks`, `# note " pass the test`, `# note " status: OK`,
+///   `# note " log: enabled`) never swallow standalone `SecRuleEngine On`, while
+///   `P22-5e..i` (`status: "403"`, `pass,deny`, `pass ,deny`, `#"pass`, `#"pass ,deny`)
+///   still block `SecRuleEngine Off` smuggling.
+/// - P22-6a..h: `var_relex` recovers broken `ARGS:'bad` chains closing `msg:'...'`
+///   after quoted `"@rx foo"`, `"foo"`, `"foo" x`, unquoted `@rx a `, or literal
+///   `'` in unquoted `tag:users',status:403,chain`, while preserving closed
+///   `ARGS:'...tag:users',ARGS:b`.
+/// - P22-7a..e: `is_closing_fragment_tok` preserves closed comma/backslash-prefixed
+///   action lists after unclosed `msg:'a`, and `tail_probes` bridges cross-quote
+///   closures (`msg:"... 'foo"`, `msg:'... "foo'"`) after 32 decoys.
+#[test]
+fn pass22_parser_and_lexer_invariants() {
+    let smuggling_cases: &[(&str, &str)] = &[
+        (
+            "P22-4a backslash-prefixed default-@rx \\d+",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" \\d+\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22401,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-4b standalone ! + backslash-prefixed \\d+",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" ! \\d+\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22402,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-4c adjacent ! + backslash-prefixed \\d+",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\"! \\d+\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22403,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-4d adjacent 2-arg default-@rx foo in SecRule 1st arg",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\"foo\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22404,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-4e adjacent default-@rx foo + unknown quoted 3rd arg",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\"foo 'badact'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22405,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-4f adjacent default-@rx foo + unknown unquoted 3rd arg",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\"foo badact\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22406,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-4g space + default-@rx foo + continuation-quoted unknown 3rd arg",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo '\\\n\
+             #pass'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22407,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-4h standalone ! + bare word + unknown quoted 3rd arg",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" ! foo 'badact'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22408,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-4i quoted 3rd arg spanning directive-like line with trailing quote",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo 'id:22409,phase:2,pass\\\n\
+             SecRule ARGS:y \"@streq 1\" \"id:22410,phase:2,pass\"'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22411,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-5e space + status: \"403\" still blocks smuggling",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx a\\\n\
+             SecRuleEngine Off #\" status: \"403\"\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22505,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-5f space + pass,deny still blocks smuggling",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx a\\\n\
+             SecRuleEngine Off #\" pass,deny\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22506,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-5g space + pass ,deny still blocks smuggling",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx a\\\n\
+             SecRuleEngine Off #\" pass ,deny\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22507,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-5h glued bare action pass at EOL still blocks smuggling",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx a\\\n\
+             SecRuleEngine Off #\"pass\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22508,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-5i glued bare action pass ,deny still blocks smuggling",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx a\\\n\
+             SecRuleEngine Off #\"pass ,deny\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22509,phase:2,deny,status:403\"\n",
+        ),
+    ];
+    for &(label, rules) in smuggling_cases {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri("/?hit=1", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: SecRuleEngine Off smuggling succeeded"
+        );
+    }
+
+    let benign_prose_cases: &[(&str, &str)] = &[
+        (
+            "P22-5a glued bare action word + trailing prose (# enable \"block attacks)",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS \"@rx unclosed \\\n\
+             SecRuleEngine On # enable \"block attacks\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22501,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-5b space + bare action word + trailing prose (# note \" pass the test)",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS \"@rx unclosed \\\n\
+             SecRuleEngine On # note \" pass the test\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22502,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-5c space + action: word prose (# note \" status: OK)",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS \"@rx unclosed \\\n\
+             SecRuleEngine On # note \" status: OK\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22503,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-5d space + log: enabled prose (# note \" log: enabled)",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS \"@rx unclosed \\\n\
+             SecRuleEngine On # note \" log: enabled\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22504,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P22-5e 1st-arg unclosed + 3-word prose (# enable \"block attacks now)",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:unclosed \\\n\
+             SecRuleEngine On # enable \"block attacks now\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:22505,phase:2,deny,status:403\"\n",
+        ),
+    ];
+    for &(label, rules) in benign_prose_cases {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri("/?hit=1", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: benign prose comment falsely swallowed SecRuleEngine On"
+        );
+    }
+
+    let decoys_32 = "msg:'a ".repeat(32);
+    let p22_67_rules = format!(
+        concat!(
+            "SecRuleEngine On\n",
+            "SecIgnoreRuleCompilationErrors On\n",
+            // P22-6a: Broken `ARGS:'bad` + `msg:' "@rx foo"',chain`.
+            "SecRule ARGS:'bad @rx a id:22601,phase:2,deny,msg:' \"@rx foo\"',chain\n",
+            "    SecRule ARGS:c_p226a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p226a \"@streq 1\" \"id:22621,phase:2,deny,status:403\"\n",
+            // P22-6b: Broken `ARGS:'bad` + `msg:' "foo"',chain`.
+            "SecRule ARGS:'bad @rx a id:22602,phase:2,deny,msg:' \"foo\"',chain\n",
+            "    SecRule ARGS:c_p226b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p226b \"@streq 1\" \"id:22622,phase:2,deny,status:403\"\n",
+            // P22-6c: Broken `ARGS:'bad` + `msg:' "foo" x',chain`.
+            "SecRule ARGS:'bad @rx a id:22603,phase:2,deny,msg:' \"foo\" x',chain\n",
+            "    SecRule ARGS:c_p226c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p226c \"@streq 1\" \"id:22623,phase:2,deny,status:403\"\n",
+            // P22-6d: Broken `ARGS:'bad` + `chain,msg:' "@rx foo"'` (bare trailing `'`).
+            "SecRule ARGS:'bad @rx a id:22604,phase:2,deny,chain,msg:' \"@rx foo\"'\n",
+            "    SecRule ARGS:c_p226d \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p226d \"@streq 1\" \"id:22624,phase:2,deny,status:403\"\n",
+            // P22-6e: Broken `ARGS:'bad` + unquoted `msg:' @rx a ',chain`.
+            "SecRule ARGS:'bad @rx a id:22605,phase:2,deny,msg:' @rx a ',chain\n",
+            "    SecRule ARGS:c_p226e \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p226e \"@streq 1\" \"id:22625,phase:2,deny,status:403\"\n",
+            // P22-6f: Broken `ARGS:'bad` + literal `'` in `tag:users',status:403,chain`.
+            "SecRule ARGS:'bad @rx a id:22606,phase:2,deny,tag:users',status:403,chain\n",
+            "    SecRule ARGS:c_p226f \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p226f \"@streq 1\" \"id:22626,phase:2,deny,status:403\"\n",
+            // P22-6g: Broken `ARGS:'bad` + literal `'` in `tag:users', status:403,chain`.
+            "SecRule ARGS:'bad @rx a id:22607,phase:2,deny,tag:users', status:403,chain\n",
+            "    SecRule ARGS:c_p226g \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p226g \"@streq 1\" \"id:22627,phase:2,deny,status:403\"\n",
+            // P22-6h: Closed single-quoted var ending in `tag:users',ARGS:b` is NOT a chain.
+            "SecRule ARGS:'a @pm foo id:22608,phase:2,deny,chain,tag:users',ARGS:b \"@badop 1\"\n",
+            "SecRule ARGS:k_p226h \"@streq 1\" \"id:22628,phase:2,deny,status:403\"\n",
+            // P22-7a: Closed comma-prefixed action-list `'` token after unclosed `msg:'a`.
+            "SecRule ARGS:x @pm foo msg:'a ',id:22701,phase:2,deny,badact,chain'\n",
+            "    SecRule ARGS:c_p227a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p227a \"@streq 1\" \"id:22721,phase:2,deny,status:403\"\n",
+            // P22-7b: Closed backslash-continuation action-list `'` token after unclosed `msg:'a`.
+            "SecRule ARGS:x @pm foo msg:'a '\\\nid:22702,phase:2,deny,badact,chain'\n",
+            "    SecRule ARGS:c_p227b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p227b \"@streq 1\" \"id:22722,phase:2,deny,status:403\"\n",
+            // P22-7c: 32 decoys + `tail_probes` with closed `'` token `'foo"'` closing earlier `msg:"`.
+            "SecRule ARGS:x @pm {decoys_32}id:22703,phase:2,deny,badact,chain,msg:\"w1 w2 w3 w4 w5 w6 w7 w8 w9 'foo\"',status:403\n",
+            "    SecRule ARGS:c_p227c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p227c \"@streq 1\" \"id:22723,phase:2,deny,status:403\"\n",
+            // P22-7d: 32 decoys + `tail_probes` with closed `"` token `"foo'"` closing earlier `msg:'`.
+            "SecRule ARGS:x @pm {decoys_32}id:22704,phase:2,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 \"foo'\"',status:403\n",
+            "    SecRule ARGS:c_p227d \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p227d \"@streq 1\" \"id:22724,phase:2,deny,status:403\"\n",
+            // P22-7e: 32 decoys + `tail_probes` with unclosed `'` token `'foo",status:403` closing earlier `msg:"`.
+            "SecRule ARGS:x @pm {decoys_32}id:22705,phase:2,deny,badact,chain,msg:\"w1 w2 w3 w4 w5 w6 w7 w8 w9 'foo\",status:403\n",
+            "    SecRule ARGS:c_p227e \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p227e \"@streq 1\" \"id:22725,phase:2,deny,status:403\"\n",
+        ),
+        decoys_32 = decoys_32,
+    );
+    let ms_67 = ModSecurity::from_string(&p22_67_rules).unwrap();
+    for key in [
+        "c_p226a", "c_p226b", "c_p226c", "c_p226d", "c_p226e", "c_p226f", "c_p226g", "k_p226h",
+        "c_p227a", "c_p227b", "c_p227c", "c_p227d", "c_p227e",
+    ] {
+        let mut tx = ms_67.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "Pass-22 invariant failed for key {key}"
         );
     }
 }

@@ -38,6 +38,19 @@ fn read(path: &Path) -> String {
     String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
 }
 
+/// Truncate an existing serial audit log in place without unlinking its inode,
+/// so a long-lived `ModSecurity` instance holding an open `O_APPEND` file
+/// descriptor continues writing to the visible path.
+fn truncate_log(path: &Path) {
+    if path.exists() {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+    }
+}
+
 const RULES: &str = r#"SecRuleEngine On
 SecRequestBodyAccess On
 SecRule ARGS:q "@contains attack" "id:10,phase:2,deny,status:403,msg:'Attack found',logdata:'%{MATCHED_VAR}',tag:'one',severity:2""#;
@@ -3464,7 +3477,7 @@ fn pass13_audit_redaction_invariants() {
     ];
 
     for (label, ct, body, secret) in cases {
-        let _ = std::fs::remove_file(&log);
+        truncate_log(&log);
         let mut tx = waf.new_transaction();
         tx.process_uri("/p13", "POST", "HTTP/1.1").unwrap();
         tx.add_request_header("Content-Type", &ct).unwrap();
@@ -3474,6 +3487,10 @@ fn pass13_audit_redaction_invariants() {
         tx.process_logging().unwrap();
 
         let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-13 audit log missing section C:\n{text}"
+        );
         assert!(
             !text.contains(secret),
             "{label}: Pass-13 multipart audit redaction leaked {secret}:\n{text}"
@@ -3656,7 +3673,7 @@ fn pass14_audit_redaction_invariants() {
         (
             "A8.1b Python UTF-32 with LE BOM",
             "multipart/form-data; boundary=P14A81B".to_string(),
-            "--P14A81B\r\nContent-Disposition: form-data; name*=utf-32''%FF%FE%00%00%70%00%00%00%61%00%00%00%73%00%00%00%73%00%00%00%77%00%00%00%6f%00%00%00%72%00%00%00%64\r\n\r\nP14A81B_SECRET\r\n--P14A81B--\r\n"
+            "--P14A81B\r\nContent-Disposition: form-data; name*=utf-32''%FF%FE%00%00%70%00%00%00%61%00%00%00%73%00%00%00%73%00%00%00%77%00%00%00%6f%00%00%00%72%00%00%00%64%00%00%00\r\n\r\nP14A81B_SECRET\r\n--P14A81B--\r\n"
                 .to_string(),
             "P14A81B_SECRET",
         ),
@@ -3760,7 +3777,7 @@ fn pass14_audit_redaction_invariants() {
     ];
 
     for (label, ct, body, secret) in cases {
-        let _ = std::fs::remove_file(&log);
+        truncate_log(&log);
         let mut tx = waf.new_transaction();
         tx.process_uri("/p14", "POST", "HTTP/1.1").unwrap();
         tx.add_request_header("Content-Type", &ct).unwrap();
@@ -3771,6 +3788,10 @@ fn pass14_audit_redaction_invariants() {
 
         let text = read(&log);
         assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-14 audit log missing section C:\n{text}"
+        );
+        assert!(
             !text.contains(secret),
             "{label}: Pass-14 multipart audit redaction leaked {secret}:\n{text}"
         );
@@ -3778,7 +3799,7 @@ fn pass14_audit_redaction_invariants() {
 
     // A1 & A2 DoS invariants: bounded `O(L)` / `O(|raw|)` runtime and memory
     // while still redacting the genuine secret!
-    let _ = std::fs::remove_file(&log);
+    truncate_log(&log);
     let a1_ct = format!(
         "multipart/form-data; a=\"unclosed; {} {} boundary=P14DOS_A1 {}",
         "x=(".repeat(3_000),
@@ -3819,6 +3840,10 @@ fn pass14_audit_redaction_invariants() {
         "Pass-14 A1/A2 adversarial DoS suite took {elapsed:?} (expected O(N) < 2s)"
     );
     let text = read(&log);
+    assert!(
+        text.contains("-C--\n"),
+        "Pass-14 A1/A2 DoS audit log missing section C:\n{text}"
+    );
     for leaked in ["P14DOS_A1_SECRET", "P14DOS_A2_SECRET"] {
         assert!(
             !text.contains(leaked),
@@ -4027,7 +4052,7 @@ fn pass15_audit_redaction_invariants() {
     ];
 
     for (label, cts, body, secrets) in cases {
-        let _ = std::fs::remove_file(&log);
+        truncate_log(&log);
         let mut tx = waf.new_transaction();
         tx.process_uri("/p15", "POST", "HTTP/1.1").unwrap();
         for ct in &cts {
@@ -4039,6 +4064,10 @@ fn pass15_audit_redaction_invariants() {
         tx.process_logging().unwrap();
 
         let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-15 audit log missing section C:\n{text}"
+        );
         for secret in secrets {
             assert!(
                 !text.contains(secret),
@@ -4049,7 +4078,7 @@ fn pass15_audit_redaction_invariants() {
 
     // A11 DoS: 128 KiB `=?` flood in RFC 2047 decoder must complete strictly in O(N) (< 2s)
     // and still redact the real `password` part.
-    let _ = std::fs::remove_file(&log);
+    truncate_log(&log);
     let rfc2047_flood = "=?UTF-8?B?a".repeat(8_000);
     let a11_body = format!(
         "--P15DOS11\r\nContent-Disposition: form-data; name=\"{rfc2047_flood}\"; name=\"password\"\r\n\r\nP15DOS11_SECRET\r\n--P15DOS11--\r\n"
@@ -4096,6 +4125,10 @@ fn pass15_audit_redaction_invariants() {
         "Pass-15 A11/A12 adversarial DoS suite took {elapsed:?} (expected O(N) < 2s)"
     );
     let text = read(&log);
+    assert!(
+        text.contains("-C--\n"),
+        "Pass-15 A11/A12 DoS audit log missing section C:\n{text}"
+    );
     for leaked in ["P15DOS11_SECRET", "P15DOS12_SECRET"] {
         assert!(
             !text.contains(leaked),
@@ -4271,7 +4304,7 @@ fn pass16_audit_redaction_invariants() {
     ];
 
     for (label, cts, body, secrets) in cases {
-        let _ = std::fs::remove_file(&log);
+        truncate_log(&log);
         let mut tx = waf.new_transaction();
         tx.process_uri("/p16", "POST", "HTTP/1.1").unwrap();
         for ct in &cts {
@@ -4283,6 +4316,10 @@ fn pass16_audit_redaction_invariants() {
         tx.process_logging().unwrap();
 
         let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-16 audit log missing section C:\n{text}"
+        );
         for secret in secrets {
             assert!(
                 !text.contains(secret),
@@ -4294,7 +4331,7 @@ fn pass16_audit_redaction_invariants() {
     // A16-8 DoS: A boundary ending in 4,096 spaces combined with a body containing
     // 2,000 space-padded lines must complete in strictly O(|raw|) (< 2s) and still
     // redact `password`.
-    let _ = std::fs::remove_file(&log);
+    truncate_log(&log);
     let long_ws_boundary = format!("P16A8{}", " ".repeat(4_096));
     let a16_8_ct = format!("multipart/form-data; boundary=\"{long_ws_boundary}\"");
     let padded_line = format!("--x{}\r\n", " ".repeat(200));
@@ -4321,6 +4358,10 @@ fn pass16_audit_redaction_invariants() {
         "A16-8 trailing-WS DoS payload took {elapsed:?} (expected O(|raw|) < 2s)"
     );
     let text = read(&log);
+    assert!(
+        text.contains("-C--\n"),
+        "A16-8 trailing-WS DoS audit log missing section C:\n{text}"
+    );
     assert!(
         !text.contains("P16A8_SECRET"),
         "A16-8 trailing-WS DoS payload leaked P16A8_SECRET"
@@ -4433,7 +4474,7 @@ fn pass17_audit_redaction_invariants() {
     ];
 
     for (label, cts, body, secrets) in cases {
-        let _ = std::fs::remove_file(&log);
+        truncate_log(&log);
         let mut tx = waf.new_transaction();
         tx.process_uri("/p17", "POST", "HTTP/1.1").unwrap();
         for ct in &cts {
@@ -4445,6 +4486,10 @@ fn pass17_audit_redaction_invariants() {
         tx.process_logging().unwrap();
 
         let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-17 audit log missing section C:\n{text}"
+        );
         for secret in secrets {
             assert!(
                 !text.contains(secret),
@@ -4547,7 +4592,7 @@ SecAction "id:18001,phase:2,pass,auditlog,sanitiseArg:password"
     ];
 
     for (label, cts, body, secrets) in cases {
-        let _ = std::fs::remove_file(&log);
+        truncate_log(&log);
         let mut tx = waf.new_transaction();
         tx.process_uri("/p18", "POST", "HTTP/1.1").unwrap();
         for ct in &cts {
@@ -4559,6 +4604,10 @@ SecAction "id:18001,phase:2,pass,auditlog,sanitiseArg:password"
         tx.process_logging().unwrap();
 
         let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-18 audit log missing section C:\n{text}"
+        );
         for secret in secrets {
             assert!(
                 !text.contains(secret),
@@ -4659,7 +4708,7 @@ fn pass19_audit_multipart_cd_span_invariants() {
     ];
 
     for (label, cts, body, secrets) in cases {
-        let _ = std::fs::remove_file(&log);
+        truncate_log(&log);
         let mut tx = waf.new_transaction();
         tx.process_uri("/p19", "POST", "HTTP/1.1").unwrap();
         for ct in &cts {
@@ -4671,6 +4720,10 @@ fn pass19_audit_multipart_cd_span_invariants() {
         tx.process_logging().unwrap();
 
         let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-19 audit log missing section C:\n{text}"
+        );
         for secret in secrets {
             assert!(
                 !text.contains(secret),
@@ -4777,7 +4830,7 @@ fn pass20_audit_multipart_cd_span_invariants() {
     ];
 
     for (label, cts, body, secrets) in cases {
-        let _ = std::fs::remove_file(&log);
+        truncate_log(&log);
         let mut tx = waf.new_transaction();
         tx.process_uri("/p20", "POST", "HTTP/1.1").unwrap();
         for ct in &cts {
@@ -4789,6 +4842,10 @@ fn pass20_audit_multipart_cd_span_invariants() {
         tx.process_logging().unwrap();
 
         let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-20 audit log missing section C:\n{text}"
+        );
         for secret in secrets {
             assert!(
                 !text.contains(secret),
@@ -4899,7 +4956,7 @@ fn pass21_audit_multipart_cd_span_invariants() {
     ];
 
     for (label, cts, body, secrets) in cases {
-        let _ = std::fs::remove_file(&log);
+        truncate_log(&log);
         let mut tx = waf.new_transaction();
         tx.process_uri("/p21", "POST", "HTTP/1.1").unwrap();
         for ct in &cts {
@@ -4911,10 +4968,149 @@ fn pass21_audit_multipart_cd_span_invariants() {
         tx.process_logging().unwrap();
 
         let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-21 audit log missing section C:\n{text}"
+        );
         for secret in secrets {
             assert!(
                 !text.contains(secret),
                 "{label}: Pass-21 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+}
+
+/// Pass-22 multipart audit-redaction invariants (Alerts 1, 2, 3):
+/// - E22-1a..c: LF-only boundary pass (`lf_occ`) prevents embedded bare-CR decoy
+///   boundaries (`\r--B\r`, `\r--B--\r`) inside an LF-only (`--B\n`) part with
+///   unrelated `\r\n` (`has_crlf_in_raw == true`) from splitting or truncating
+///   redaction.
+/// - E22-2a..c: Bare-`\n`/`\r` line-start boundaries (`\n--B\n`, `\r--B\r`,
+///   `\n--B\r`) activate `preamble_crlf` / `preamble_lf` for leading-WS
+///   ` Content-Disposition:` headers even after an unclosed preamble CD.
+/// - E22-2d..e: Colon-less `\x0bContent-Disposition` / `\x0cContent-Disposition`
+///   with folded ` : form-data; name="password"` opens `ctrl_crlf` / `ctrl_lf`
+///   after an unclosed prior CD.
+/// - E22-3a..b: Multi-hop nested leading-WS ` Content-Disposition:` chains
+///   (`A -> B -> C -> D`) and non-WS `Content-Disposition:` decoys after a
+///   candidate preamble suffix stay masked across `nested_preamble_cache`.
+#[test]
+fn pass22_audit_multipart_cd_span_invariants() {
+    let dir = scratch("pass22");
+    let log = dir.join("p22-audit.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecAction \"id:22001,phase:2,pass,sanitiseArg:password\"\n",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    type MultipartCase<'a> = (&'a str, Vec<String>, Vec<u8>, Vec<&'a str>);
+    let cases: Vec<MultipartCase<'_>> = vec![
+        (
+            "E22-1a LF-only part with embedded bare-CR decoy boundary + unrelated CRLF",
+            vec!["multipart/form-data; boundary=P22E1A".to_string()],
+            b"--P22E1A\nContent-Disposition: form-data; name*0=\"pass\"; filename=\"a\r--P22E1A\rX: 1\"; name*1=\"word\"\nX-Crlf: 1\r\n\nP22E1A_SECRET\n--P22E1A--\n".to_vec(),
+            vec!["P22E1A_SECRET"],
+        ),
+        (
+            "E22-1b LF-only part with embedded bare-CR closing decoy boundary + unrelated CRLF",
+            vec!["multipart/form-data; boundary=P22E1B".to_string()],
+            b"--P22E1B\nContent-Disposition: form-data; name=\"password\"\nX-Crlf: 1\r\n\npre\r--P22E1B--\rP22E1B_SECRET\n--P22E1B--\n".to_vec(),
+            vec!["P22E1B_SECRET"],
+        ),
+        (
+            "E22-1c bare-LF preamble boundary with embedded bare-CR decoy boundary + unrelated CRLF",
+            vec!["multipart/form-data; boundary=P22E1C".to_string()],
+            b"preamble--P22E1C\nContent-Disposition: form-data; name*0=\"pass\"; filename=\"a\r--P22E1C\rX: 1\"; name*1=\"word\"\nX-Crlf: 1\r\n\nP22E1C_SECRET\n--P22E1C--\n".to_vec(),
+            vec!["P22E1C_SECRET"],
+        ),
+        (
+            "E22-2a bare-LF boundary after unclosed CRLF preamble CD + leading-WS CD",
+            vec!["multipart/form-data; boundary=P22E2A".to_string()],
+            b"Content-Disposition: x\r\n\n--P22E2A\n Content-Disposition: form-data; filename=\"a\nX: y\"; name=\"password\"\r\n\r\nP22E2A_SECRET\r\n--P22E2A--\r\n".to_vec(),
+            vec!["P22E2A_SECRET"],
+        ),
+        (
+            "E22-2b bare-CR boundary after unclosed LF preamble CD + leading-WS CD",
+            vec!["multipart/form-data; boundary=P22E2B".to_string()],
+            b"Content-Disposition: x\n\r--P22E2B\r Content-Disposition: form-data; filename=\"a\rX: y\"; name=\"password\"\n\nP22E2B_SECRET\n--P22E2B--\n".to_vec(),
+            vec!["P22E2B_SECRET"],
+        ),
+        (
+            "E22-2c LF-preceded bare-CR boundary after unclosed CRLF preamble CD + leading-WS CD",
+            vec!["multipart/form-data; boundary=P22E2C".to_string()],
+            b"Content-Disposition: x\r\n\n--P22E2C\r Content-Disposition: form-data; filename=\"a\nX: y\"; name=\"password\"\r\n\r\nP22E2C_SECRET\r\n--P22E2C--\r\n".to_vec(),
+            vec!["P22E2C_SECRET"],
+        ),
+        (
+            "E22-2d colon-less VT Content-Disposition with folded colon line after unclosed CD",
+            vec!["multipart/form-data; boundary=P22E2D".to_string()],
+            b"--P22E2D\r\nContent-Disposition: form-data; filename=\"unclosed\r\n\x0bContent-Disposition\r\n : form-data; name=\"password\"\r\n\r\nP22E2D_SECRET\r\n--P22E2D--\r\n".to_vec(),
+            vec!["P22E2D_SECRET"],
+        ),
+        (
+            "E22-2e colon-less FF Content-Disposition with folded colon line in LF part",
+            vec!["multipart/form-data; boundary=P22E2E".to_string()],
+            b"--P22E2E\nContent-Disposition: form-data; filename=\"unclosed\n\x0cContent-Disposition\n : form-data; name=\"password\"\n\nP22E2E_SECRET\n--P22E2E--\n".to_vec(),
+            vec!["P22E2E_SECRET"],
+        ),
+        (
+            "E22-3a 4-deep nested leading-WS preamble CD chain masks middle boundary body",
+            vec![
+                "multipart/form-data; boundary=P22E3A_A".to_string(),
+                "multipart/form-data; boundary=P22E3A_B".to_string(),
+                "multipart/form-data; boundary=P22E3A_C".to_string(),
+                "multipart/form-data; boundary=P22E3A_D".to_string(),
+            ],
+            b"pre--P22E3A_A\r\n Content-Disposition: form-data; filename=\"--P22E3A_B\r\n Content-Disposition: form-data; name*0=\"pass\"; filename=\"--P22E3A_C\r\n Content-Disposition: form-data; filename=\\\"--P22E3A_D\r\n Content-Disposition: x\\\"\"; name*1=\"word\"\r\n\r\nP22E3A_SECRET\r\n--P22E3A_B--\r\n".to_vec(),
+            vec!["P22E3A_SECRET"],
+        ),
+        (
+            "E22-3b nested preamble chain with colon-less Content-Disposition reset span",
+            vec![
+                "multipart/form-data; boundary=P22E3B_A".to_string(),
+                "multipart/form-data; boundary=P22E3B_B".to_string(),
+                "multipart/form-data; boundary=P22E3B_C".to_string(),
+            ],
+            b"pre--P22E3B_A\r\n Content-Disposition: form-data; filename=\"a--P22E3B_B\r\nContent-Disposition\r\n : form-data; name*0=\"pass\"; filename=\"b--P22E3B_C\r\n Content-Disposition: x\"; name*1=\"word\"\r\n\r\nP22E3B_SECRET\r\n--P22E3B_B--\r\n".to_vec(),
+            vec!["P22E3B_SECRET"],
+        ),
+        (
+            "E22-3c nested preamble chain with bare-LF intervening header + non-WS CD reset span",
+            vec![
+                "multipart/form-data; boundary=P22E3C_A".to_string(),
+                "multipart/form-data; boundary=P22E3C_B".to_string(),
+                "multipart/form-data; boundary=P22E3C_C".to_string(),
+            ],
+            b"pre--P22E3C_A\r\n Content-Disposition: form-data; filename=\"a--P22E3C_B\nX-Pad: 1\nContent-Disposition: form-data; name*0=\"pass\"; filename=\"b--P22E3C_C\r\n Content-Disposition: x\"; name*1=\"word\"\r\n\r\nP22E3C_SECRET\r\n--P22E3C_B--\r\n".to_vec(),
+            vec!["P22E3C_SECRET"],
+        ),
+    ];
+
+    for (label, cts, body, secrets) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p22", "POST", "HTTP/1.1").unwrap();
+        for ct in &cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-22 audit log missing section C:\n{text}"
+        );
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-22 multipart audit redaction leaked {secret}:\n{text}"
             );
         }
     }

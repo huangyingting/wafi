@@ -22,6 +22,7 @@ validate_uint "$CONNS" CONNS
 validate_decimal "$STEP" STEP
 [ -n "${SLO_MS:-}" ] && validate_uint "$SLO_MS" SLO_MS
 [ -n "${START:-}" ] && validate_uint "$START" START
+[ -n "${WAF_START:-}" ] && validate_uint "$WAF_START" WAF_START
 for engine in "$@"; do validate_name "$engine" engine; done
 rig_up
 mkdir -p "$OUT/mix"

@@ -15,24 +15,31 @@
 # STREAMS ("100 1000 4000"), SECS (30), TTFT_MS (50), TPS (200).
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
-MOCK=$1
+MOCK=${1:-}
+[ -n "$MOCK" ] && [ -f "$MOCK" ] || { echo "usage: llm.sh <wafi-mock-llm binary>" >&2; exit 2; }
 STREAMS=${STREAMS:-100 1000 4000} SECS=${SECS:-30} TTFT_MS=${TTFT_MS:-50} TPS=${TPS:-200}
+validate_uint "$SECS" SECS
+validate_uint "$TTFT_MS" TTFT_MS
+validate_uint "$TPS" TPS
+for n in $STREAMS; do validate_uint "$n" STREAMS; done
 rig_up
 push_client
 scp -q "$MOCK" "$BACKEND:wafi-mock-llm"
-ssh -n "$BACKEND" "sudo systemctl stop bench-mock-llm 2> /dev/null
-  sudo systemd-run --quiet --unit=bench-mock-llm --collect -p LimitNOFILE=1000000 \$HOME/wafi-mock-llm --listen 0.0.0.0:8000 \
-    --model mock --ttft-ms $TTFT_MS --tokens-per-second $TPS --default-max-tokens 64 --max-running 1000000"
+printf -v mock_cmd 'sudo systemctl stop bench-mock-llm 2> /dev/null; sudo systemd-run --quiet --unit=bench-mock-llm --collect -p LimitNOFILE=1000000 "$HOME/wafi-mock-llm" --listen 0.0.0.0:8000 --model mock --ttft-ms %q --tokens-per-second %q --default-max-tokens 64 --max-running 1000000' \
+  "$TTFT_MS" "$TPS"
+ssh -n "$BACKEND" "$mock_cmd"
 # The gateway's LLM configuration, and a key for the client.
-key=$(ssh -n "$PROXY" "sudo sed -n '1,/^\[\[sites\]\]/p' /etc/bench/wafi.toml | grep -v '^\[\[sites\]\]' | sudo tee /etc/bench/wafi-llm.toml > /dev/null
-  printf '[[pools]]\nname = \"mock\"\nbackends = [\"http://$BACKEND_IP:8000\"]\n[[models]]\nname = \"chat\"\ntargets = [{ pool = \"mock\" }]\n' \
-    | sudo tee -a /etc/bench/wafi-llm.toml > /dev/null
-  sudo wafi-gateway check --config /etc/bench/wafi-llm.toml > /dev/null
-  sudo wafi-gateway keys --file /etc/bench/keys.json create --name eval-\$RANDOM --rpm 1000000000 --tpm 1000000000000 \
-    --max-concurrency 1000000 2> /dev/null | awk '/^secret:/ { print \$2 }'")
-[ -n "$key" ] || { echo "no API key" >&2; exit 1; }
+printf -v toml_snippet '[[pools]]\nname = "mock"\nbackends = ["http://%s:8000"]\n[[models]]\nname = "chat"\ntargets = [{ pool = "mock" }]\n' "$BACKEND_IP"
+printf -v llm_cfg_cmd 'sudo sed -n '\''1,/^\[\[sites\]\]/p'\'' /etc/bench/wafi.toml | grep -v '\''^\[\[sites\]\]'\'' | sudo tee /etc/bench/wafi-llm.toml > /dev/null
+printf '\''%%s'\'' %q | sudo tee -a /etc/bench/wafi-llm.toml > /dev/null
+sudo wafi-gateway check --config /etc/bench/wafi-llm.toml > /dev/null
+sudo wafi-gateway keys --file /etc/bench/keys.json create --name "eval-$RANDOM" --rpm 1000000000 --tpm 1000000000000 --max-concurrency 1000000 2> /dev/null | awk '\''/^secret:/ { print $2 }'\''' \
+  "$toml_snippet"
+key=$(ssh -n "$PROXY" "$llm_cfg_cmd")
+[[ "$key" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid API key" >&2; exit 1; }
 use_proxy wafi-llm
 CPUS=$(ssh -n "$PROXY" nproc)
+validate_uint "$CPUS" CPUS
 for n in $STREAMS; do
   for path in direct gateway; do
     # The streams spread over client processes (one per 50 streams, up to 16):
@@ -40,9 +47,17 @@ for n in $STREAMS; do
     # streams' events. Combined: sums, the median p50 and the highest p99/max.
     procs=$(( (n + 49) / 50 )); [ "$procs" -gt 16 ] && procs=16
     each=$(( n / procs ))
-    if [ "$path" = direct ]; then args="$BACKEND_IP 8000 0 $each $SECS - mock"; else args="$TARGET 443 1 $each $SECS $key"; fi
     sample_start $((SECS + 2)) "$OUT/.samples"
-    m=$(ssh -n "$CLIENT" "ulimit -n 1000000; for i in \$(seq $procs); do python3 -I eval/llm.py $args & done; wait" \
+    if [ "$path" = direct ]; then
+      printf -v client_cmd 'ulimit -n 1000000; for i in $(seq %q); do python3 -I eval/llm.py %q 8000 0 %q %q - mock < /dev/null & done; wait' \
+        "$procs" "$BACKEND_IP" "$each" "$SECS"
+      raw=$(ssh -n "$CLIENT" "$client_cmd")
+    else
+      printf -v client_cmd 'IFS= read -r WAFI_LLM_KEY; export WAFI_LLM_KEY; ulimit -n 1000000; for i in $(seq %q); do python3 -I eval/llm.py %q 443 1 %q %q - < /dev/null & done; wait' \
+        "$procs" "$TARGET" "$each" "$SECS"
+      raw=$(printf '%s\n' "$key" | ssh "$CLIENT" "$client_cmd")
+    fi
+    m=$(printf '%s\n' "$raw" \
       | jq -sc --argjson n "$n" 'def med: sort | .[length / 2 | floor];
           {streams: $n, seconds: .[0].seconds, processes: length,
            completions: (map(.completions) | add), failed: (map(.failed) | add),
