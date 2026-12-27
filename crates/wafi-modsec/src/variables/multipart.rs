@@ -160,6 +160,11 @@ pub struct Multipart {
     pub no_files_length: usize,
     /// The flags.
     pub flags: MultipartFlags,
+    /// Raw byte ranges `(field_name, value_range)` within the original request
+    /// body for every named part (including file uploads and unclosed trailing
+    /// parts), so audit redaction uses the exact spans parsed here with zero
+    /// parser differential.
+    pub value_spans: Vec<(String, std::ops::Range<usize>)>,
     /// The first error, for `REQBODY_ERROR_MSG`; any error sets `REQBODY_ERROR`.
     pub error: Option<String>,
 }
@@ -184,6 +189,13 @@ const MAX_HEADER: usize = 4096;
 /// v3's `kRequestBodyNoFilesDefaultLimit`, which bounds the copies of the
 /// part name that `MULTIPART_PART_HEADERS` stores, one per header line.
 pub const PART_HEADERS_NAME_LIMIT: usize = 1 << 20;
+
+/// Extract the boundary token from a `multipart/form-data` Content-Type using
+/// the exact same rules as [`parse`].
+pub(crate) fn extract_boundary(content_type: &str) -> Option<String> {
+    let content_type = content_type.trim_matches([' ', '\t']);
+    boundary(content_type, &mut MultipartFlags::default()).ok()
+}
 
 /// Parse a `multipart/form-data` body given its Content-Type, and
 /// `SecRequestBodyNoFilesLimit` if set.
@@ -379,6 +391,10 @@ struct Current {
     /// The header lines read
     lines: Vec<Vec<u8>>,
     value: Vec<u8>,
+    /// Byte offset inside the raw request body where this part's value begins
+    /// (`None` if no data line has been read yet) and ends (exclusive).
+    raw_value_start: Option<usize>,
+    raw_value_end: usize,
     in_headers: bool,
     /// A file part (a non-empty `filename`), whose content is not counted
     /// toward `SecRequestBodyNoFilesLimit`
@@ -485,9 +501,10 @@ impl<'a> Parser<'a> {
         }
         let mut pos = 0;
         while let Some(i) = memchr::memchr(b'\n', &body[pos..]) {
+            let line_start = pos;
             let line = &body[pos..=pos + i];
             pos += i + 1;
-            if !self.line(line) {
+            if !self.line(line, line_start) {
                 self.salvage();
                 return;
             }
@@ -496,7 +513,7 @@ impl<'a> Parser<'a> {
                 return;
             }
         }
-        self.finish(&body[pos..]);
+        self.finish(&body[pos..], pos);
     }
 
     /// The boundary-like line was not this body's: noted, and kept at 1 when
@@ -509,7 +526,7 @@ impl<'a> Parser<'a> {
     }
 
     /// One line, its LF included; false when parsing must stop.
-    fn line(&mut self, line: &[u8]) -> bool {
+    fn line(&mut self, line: &[u8], line_start: usize) -> bool {
         let (content, ending) = match line.strip_suffix(b"\r\n") {
             Some(c) => (c, Ending::Crlf),
             None => (&line[..line.len() - 1], Ending::Lf),
@@ -580,6 +597,10 @@ impl<'a> Parser<'a> {
                     }
                     current.value.extend_from_slice(self.held.bytes());
                     current.value.extend_from_slice(content);
+                    if current.raw_value_start.is_none() {
+                        current.raw_value_start = Some(line_start);
+                    }
+                    current.raw_value_end = line_start + content.len();
                     self.data_read = true;
                     self.held = ending;
                 }
@@ -661,6 +682,13 @@ impl<'a> Parser<'a> {
             self.mp.flags.invalid_part = true;
             return;
         }
+        if let Some(start) = c.raw_value_start {
+            if c.raw_value_end > start {
+                self.mp
+                    .value_spans
+                    .push((c.name.clone(), start..c.raw_value_end));
+            }
+        }
         // Only a non-empty `filename` makes a part a file (v3.0.19's
         // `process_part_header`); `FILES` then holds `filename*` and
         // `filename` both when they differ (`multipart_complete`)
@@ -676,22 +704,24 @@ impl<'a> Parser<'a> {
         // A form field sent quoted-printable or base64 is also inspected
         // decoded, as a backend that decodes it reads it (as Coraza does):
         // RFC 7578 deprecates the header, and it still sets the strict error.
-        let decoded = if filenames.is_empty() {
+        let decoded_views = if filenames.is_empty() {
             transfer_decoded(&c.headers, &c.value)
         } else {
-            None
+            Vec::new()
         };
-        if let Some(decoded) = decoded {
+        if !decoded_views.is_empty() {
             self.mp.parts.push(Part {
                 name: c.name.clone(),
                 filenames: Vec::new(),
                 value: c.value,
             });
-            self.mp.parts.push(Part {
-                name: c.name,
-                filenames,
-                value: decoded,
-            });
+            for decoded in decoded_views {
+                self.mp.parts.push(Part {
+                    name: c.name.clone(),
+                    filenames: Vec::new(),
+                    value: decoded,
+                });
+            }
             return;
         }
         self.mp.parts.push(Part {
@@ -709,6 +739,13 @@ impl<'a> Parser<'a> {
             return;
         };
         if !c.in_headers {
+            if !c.name.is_empty() {
+                if let Some(start) = c.raw_value_start {
+                    if c.raw_value_end > start {
+                        self.mp.value_spans.push((c.name, start..c.raw_value_end));
+                    }
+                }
+            }
             return;
         }
         let mut given = Vec::new();
@@ -895,7 +932,7 @@ impl<'a> Parser<'a> {
     /// boundary with no line ending after it is the end; anything else is
     /// an error, but not one of the strict checks (v3 computes
     /// `MULTIPART_STRICT_ERROR` before it looks).
-    fn finish(&mut self, rest: &[u8]) {
+    fn finish(&mut self, rest: &[u8], rest_start: usize) {
         // An unterminated line long enough for v3 to read some of it
         if rest.len() >= MAX_HEADER {
             match &self.current {
@@ -933,6 +970,17 @@ impl<'a> Parser<'a> {
             self.next_part(true);
             return;
         }
+        // Record the raw value span of an unclosed trailing part so audit
+        // redaction still masks any targeted field bytes before EOF.
+        if let Some(c) = &self.current {
+            if !c.in_headers && !c.name.is_empty() {
+                let start = c.raw_value_start.unwrap_or(rest_start);
+                let end = rest_start + rest.len();
+                if end > start {
+                    self.mp.value_spans.push((c.name.clone(), start..end));
+                }
+            }
+        }
         self.mp.fail("Multipart: Final boundary missing.");
     }
 }
@@ -955,39 +1003,62 @@ fn is_unquoted_value_char(c: u8) -> bool {
 }
 
 /// A part's value as its `Content-Transfer-Encoding` (quoted-printable or
-/// base64) decodes it, when it says one and that changes the value.
-fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Option<Vec<u8>> {
-    let encoding = headers
+/// base64) decodes it, returning distinct non-empty decoded views that differ
+/// from `value`.
+fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Vec<Vec<u8>> {
+    let Some(hdr) = headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(b"content-transfer-encoding"))?
-        .1
-        .trim_ascii()
-        .to_ascii_lowercase();
-    let decoded = match encoding.as_slice() {
-        b"quoted-printable" => quoted_printable(value),
-        b"base64" => lenient_base64(value)?,
-        _ => return None,
+        .find(|(name, _)| name.eq_ignore_ascii_case(b"content-transfer-encoding"))
+    else {
+        return Vec::new();
     };
-    (decoded != value).then_some(decoded)
+    let encoding = hdr.1.trim_ascii().to_ascii_lowercase();
+    let mut views = Vec::new();
+    let mut push_unique = |decoded: Vec<u8>| {
+        if !decoded.is_empty() && decoded != value && !views.contains(&decoded) {
+            views.push(decoded);
+        }
+    };
+    match encoding.as_slice() {
+        b"quoted-printable" => push_unique(quoted_printable(value)),
+        b"base64" => {
+            if let Some(v) = lenient_base64(value) {
+                push_unique(v);
+            }
+            if value.contains(&b'=') {
+                // PHP non-strict `base64_decode` ignores all `=` bytes and
+                // continues decoding subsequent Base64 characters.
+                if let Some(v) = base64_skip_padding(value) {
+                    push_unique(v);
+                }
+                // Streaming decoders (GNU `base64 -d`, OpenSSL) flush on valid
+                // padding and continue decoding concatenated Base64 blocks.
+                if let Some(v) = base64_concatenated(value) {
+                    push_unique(v);
+                }
+            }
+        }
+        _ => {}
+    }
+    views
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }
 
 /// Lenient MIME Base64 decoding (RFC 2045 §6.8 + unpadded inputs): ignores
 /// non-alphabet bytes, ignores stray `=` characters that do not form a valid
 /// end-of-quantum padding terminator (matching Python `binascii.a2b_base64`),
-/// accepts missing `=` padding, and ignores non-zero unused trailing bits so
-/// WAF inspection matches lenient backend decoders (Python, Node.js, PHP,
-/// Ruby, Java, Go).
+/// accepts missing `=` padding, and ignores non-zero unused trailing bits.
 fn lenient_base64(value: &[u8]) -> Option<Vec<u8>> {
-    let b64_val = |b: u8| -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
     let mut out = Vec::with_capacity(value.len() * 3 / 4);
     let mut q = [0u8; 4];
     let mut q_len = 0usize;
@@ -1019,6 +1090,98 @@ fn lenient_base64(value: &[u8]) -> Option<Vec<u8>> {
                         out.push((q[0] << 2) | (q[1] >> 4));
                         q_len = 0;
                         break;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if let Some(v) = b64_val(b) {
+            q[q_len] = v;
+            q_len += 1;
+            if q_len == 4 {
+                out.push((q[0] << 2) | (q[1] >> 4));
+                out.push((q[1] << 4) | (q[2] >> 2));
+                out.push((q[2] << 6) | q[3]);
+                q_len = 0;
+            }
+        }
+    }
+    match q_len {
+        2 => out.push((q[0] << 2) | (q[1] >> 4)),
+        3 => {
+            out.push((q[0] << 2) | (q[1] >> 4));
+            out.push((q[1] << 4) | (q[2] >> 2));
+        }
+        _ => {}
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// PHP non-strict `base64_decode` view: ignores all `=` and non-alphabet bytes
+/// so mid-stream `=` cannot hide trailing Base64 characters.
+fn base64_skip_padding(value: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(value.len() * 3 / 4);
+    let mut q = [0u8; 4];
+    let mut q_len = 0usize;
+    for &b in value {
+        if let Some(v) = b64_val(b) {
+            q[q_len] = v;
+            q_len += 1;
+            if q_len == 4 {
+                out.push((q[0] << 2) | (q[1] >> 4));
+                out.push((q[1] << 4) | (q[2] >> 2));
+                out.push((q[2] << 6) | q[3]);
+                q_len = 0;
+            }
+        }
+    }
+    match q_len {
+        2 => out.push((q[0] << 2) | (q[1] >> 4)),
+        3 => {
+            out.push((q[0] << 2) | (q[1] >> 4));
+            out.push((q[1] << 4) | (q[2] >> 2));
+        }
+        _ => {}
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Concatenated-block streaming Base64 view (GNU `base64 -d`, OpenSSL):
+/// flushes the partial quantum on valid `=`/`==` padding and resets `q_len`
+/// to keep decoding subsequent Base64 blocks.
+fn base64_concatenated(value: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(value.len() * 3 / 4);
+    let mut q = [0u8; 4];
+    let mut q_len = 0usize;
+    let mut i = 0;
+    while i < value.len() {
+        let b = value[i];
+        i += 1;
+        if b == b'=' {
+            match q_len {
+                3 => {
+                    out.push((q[0] << 2) | (q[1] >> 4));
+                    out.push((q[1] << 4) | (q[2] >> 2));
+                    q_len = 0;
+                }
+                2 => {
+                    let mut j = i;
+                    let mut second_pad = None;
+                    while j < value.len() {
+                        if value[j] == b'=' {
+                            second_pad = Some(j);
+                            break;
+                        }
+                        if b64_val(value[j]).is_some() {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if let Some(pad_idx) = second_pad {
+                        out.push((q[0] << 2) | (q[1] >> 4));
+                        q_len = 0;
+                        i = pad_idx + 1;
                     }
                 }
                 _ => {}

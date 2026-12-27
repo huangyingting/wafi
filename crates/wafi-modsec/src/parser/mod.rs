@@ -973,10 +973,18 @@ impl Parser {
                 self.location.to_string(),
             ));
         }
+        let own_phase = phase_of(&own);
+        if !self.dropping_chain
+            && self
+                .open_chain_phase
+                .is_some_and(|cp| own_phase.is_some_and(|p| p != cp))
+        {
+            self.open_chain_phase = None;
+        }
         let phase = self
             .open_chain_phase
             .take()
-            .or_else(|| phase_of(&own))
+            .or(own_phase)
             .unwrap_or(DEFAULT_PHASE);
         if own
             .iter()
@@ -1650,22 +1658,79 @@ fn glob_files(pattern: &str) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Unescape outer-quote backslash sequences (`\"` inside `"..."` or `\'`
+/// inside `'...'`) while preserving inner-quote escapes (`\'` inside `"..."`,
+/// `\"` inside `'...'`) and doubled backslashes before non-outer quotes.
+///
+/// Inside a raw string delimited by `quote`, any `quote` character is preceded
+/// by an odd number `2m + 1` of backslashes; outer lexing collapses those to
+/// `m` backslashes + `quote` (`\"` -> `"`, `\\\"` -> `\"`, `\\\\\"` -> `\\"`).
+fn unescape_outer_quote(raw: &str, quote: u8) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            let count = i - start;
+            if i < bytes.len() && bytes[i] == quote && count % 2 == 1 {
+                for _ in 0..(count - 1) / 2 {
+                    out.push('\\');
+                }
+                out.push(quote as char);
+                i += 1;
+            } else {
+                out.push_str(&raw[start..i]);
+            }
+        } else {
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Whether an unquoted operator word like `@contains` or `!@ipMatch` names a
+/// known operator that requires an operand (so a following 3rd token is its
+/// operand rather than an actions list).
+fn is_known_operand_operator(token: &str) -> bool {
+    let stripped = token.strip_prefix('!').unwrap_or(token);
+    let Some(name) = stripped.strip_prefix('@') else {
+        return false;
+    };
+    let Some(op) = OperatorName::from_str(name) else {
+        return false;
+    };
+    !matches!(
+        op,
+        OperatorName::DetectSqli
+            | OperatorName::DetectXss
+            | OperatorName::ValidateUrlEncoding
+            | OperatorName::ValidateUtf8Encoding
+            | OperatorName::NoMatch
+            | OperatorName::UnconditionalMatch
+    )
+}
+
 /// Whether a failed `SecRule`'s raw line declares the `chain` action in its
 /// actions argument (ignoring words inside `msg:`, operator operands, or
 /// trailing `#` comments). `SecAction` directives do not chain in this engine.
 ///
-/// Scans raw tokens without unescaping `\"`/`\'`/`\\` so backslash-escaped
-/// quotes inside `msg:` are preserved for `actions_declare_chain`, and picks
-/// the last quoted token after `variables` + `operator` so unquoted multi-word
-/// operators (`SecRule REMOTE_ADDR @ipMatch 10.0.0.1 "id:100,...,chain"` or
-/// `SecRule ARGS @contains chain "id:100,..."`) still inspect the real actions.
+/// Mirrors `Lexer::read_word` for unquoted tokens (joining `\\\n`/`\\\r\n`
+/// continuations and keeping `:'...'` quoted collection keys intact) and
+/// unescapes only the outer delimiter quote of a quoted actions argument so
+/// both `msg:'Don\'t, chain'` and `msg:\"bad,chain,more\"` are parsed accurately.
 fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
     if is_sec_action {
         return false;
     }
     let bytes = text.as_bytes();
     let mut i = 0;
-    let mut tokens: Vec<(String, bool)> = Vec::new();
+    let mut tokens: Vec<(String, Option<u8>)> = Vec::new();
     while i < bytes.len() {
         // Skip horizontal whitespace and backslash line continuations.
         while i < bytes.len() {
@@ -1695,36 +1760,64 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
                 }
                 i += 1;
             }
-            tokens.push((text[start..i].to_owned(), true));
+            tokens.push((text[start..i].to_owned(), Some(quote)));
             if i < bytes.len() && bytes[i] == quote {
                 i += 1;
             }
         } else {
-            let start = i;
-            while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'#') {
-                if bytes[i] == b'\\'
-                    && (bytes.get(i + 1) == Some(&b'\n')
-                        || (bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n')))
-                {
+            let mut word = String::new();
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                        i += 3;
+                        continue;
+                    }
+                }
+                if b == b'\'' && word.contains(':') {
+                    // Quoted collection key (`ARGS:'/foo bar/'`): stays part
+                    // of the same token until the closing `'` or line end.
+                    word.push('\'');
+                    i += 1;
+                    while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                        let ch = text[i..].chars().next().unwrap();
+                        word.push(ch);
+                        i += ch.len_utf8();
+                        if ch == '\'' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'#') {
                     break;
                 }
-                i += 1;
+                let ch = text[i..].chars().next().unwrap();
+                word.push(ch);
+                i += ch.len_utf8();
             }
-            tokens.push((text[start..i].to_owned(), false));
+            tokens.push((word, None));
         }
     }
-    let actions = if tokens.len() < 3 {
-        None
-    } else if tokens.len() == 3 {
-        Some(tokens[2].0.as_str())
-    } else {
-        tokens[2..]
-            .iter()
-            .rev()
-            .find(|(_, quoted)| *quoted)
-            .map(|(s, _)| s.as_str())
+    let actions = match tokens.len() {
+        0..=2 => None,
+        3 => {
+            if tokens[1].1.is_none() && is_known_operand_operator(&tokens[1].0) {
+                None
+            } else {
+                Some(&tokens[2])
+            }
+        }
+        _ => tokens.last(),
     };
-    actions.is_some_and(action::actions_declare_chain)
+    actions.is_some_and(|(raw, outer_quote)| match outer_quote {
+        Some(q) => action::actions_declare_chain(&unescape_outer_quote(raw, *q)),
+        None => action::actions_declare_chain(raw),
+    })
 }
 
 /// The phase ModSecurity assigns when a rule does not name one.

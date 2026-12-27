@@ -429,22 +429,39 @@ impl CompiledRuleset {
         // load too, whose place still ends the skip.
         let mut rule_starts: HashMap<String, [usize; 5]> = HashMap::new();
         let mut audit_config = super::audit::AuditLogConfig::default();
-        let mut in_chain = false;
+        let mut chain_phase: Option<Phase> = None;
         for (directive, excluded) in directives.into_iter().zip(excluded) {
-            let actions = match &directive {
-                Directive::SecRule(rule) => Some(&rule.actions),
-                Directive::SecAction(action) => Some(&action.actions),
-                _ => None,
-            };
-            if let Some(actions) = actions {
-                if !in_chain {
-                    if let Some(id) = extract_id(actions) {
+            match &directive {
+                Directive::SecMarker(_) => {
+                    chain_phase = None;
+                }
+                Directive::SecAction(action) => {
+                    // `SecAction` never continues or starts a chain.
+                    chain_phase = None;
+                    if let Some(id) = extract_id(&action.actions) {
                         let starts = Phase::ALL
                             .map(|phase| ruleset.rules.by_phase.get(&phase).map_or(0, Vec::len));
                         rule_starts.insert(id.trim().to_owned(), starts);
                     }
                 }
-                in_chain = matches!(&directive, Directive::SecRule(_)) && has_chain(actions);
+                Directive::SecRule(rule) => {
+                    if let Some(cp) = chain_phase {
+                        if explicit_phase(&rule.actions).is_some_and(|p| p != cp) {
+                            chain_phase = None;
+                        }
+                    }
+                    let phase = chain_phase.unwrap_or_else(|| extract_phase(&rule.actions));
+                    if chain_phase.is_none() {
+                        if let Some(id) = extract_id(&rule.actions) {
+                            let starts = Phase::ALL.map(|phase| {
+                                ruleset.rules.by_phase.get(&phase).map_or(0, Vec::len)
+                            });
+                            rule_starts.insert(id.trim().to_owned(), starts);
+                        }
+                    }
+                    chain_phase = has_chain(&rule.actions).then_some(phase);
+                }
+                _ => {}
             }
             if excluded {
                 continue;
@@ -553,11 +570,15 @@ impl CompiledRuleset {
                     ruleset.body_config.request_body_variable_always = always
                 }
                 Directive::SecRule(rule) => {
-                    // A chained rule inherits the phase of its chain starter.
-                    // ModSecurity does not allow a `phase` action on
-                    // continuation rules, so deriving it from the rule's own
-                    // actions would drop every continuation into the default
-                    // phase and split the chain across two phases.
+                    // A chained rule inherits the phase of its chain starter
+                    // unless it explicitly declares a different phase (which
+                    // means the preceding chain starter was dangling and this
+                    // rule begins an independent rule in its own phase).
+                    if let Some((chain_phase, _)) = pending_chain {
+                        if explicit_phase(&rule.actions).is_some_and(|p| p != chain_phase) {
+                            pending_chain = None;
+                        }
+                    }
                     let phase = match pending_chain {
                         Some((chain_phase, _)) => chain_phase,
                         None => extract_phase(&rule.actions),
@@ -970,14 +991,19 @@ fn skip_after_marker(actions: &[Action]) -> Option<&str> {
     }
 }
 
-/// Extract phase from actions, defaulting to Phase 2.
-fn extract_phase(actions: &[Action]) -> Phase {
+/// Extract an explicit `phase:` action from `actions`, if one is present.
+fn explicit_phase(actions: &[Action]) -> Option<Phase> {
     for action in actions {
         if let Action::Metadata(MetadataAction::Phase(p)) = action {
-            return Phase::from_number(*p).unwrap_or(Phase::RequestBody);
+            return Some(Phase::from_number(*p).unwrap_or(Phase::RequestBody));
         }
     }
-    Phase::RequestBody // ModSecurity default
+    None
+}
+
+/// Extract phase from actions, defaulting to Phase 2.
+fn extract_phase(actions: &[Action]) -> Phase {
+    explicit_phase(actions).unwrap_or(Phase::RequestBody)
 }
 
 /// Mark the rules removed by `SecRuleRemoveById`, `SecRuleRemoveByTag` and
@@ -1004,32 +1030,59 @@ fn excluded_rules(directives: &[Directive]) -> Vec<bool> {
     if ids.is_empty() && tags.is_empty() && msgs.is_empty() {
         return excluded;
     }
-    let mut child = false;
+    let matches_removal = |actions: &[Action]| -> bool {
+        extract_id(actions)
+            .and_then(|id| id.parse::<u64>().ok())
+            .is_some_and(|id| ids.iter().any(|selector| selector.matches(id)))
+            || actions
+                .iter()
+                .any(|a| matches!(a, Action::Metadata(MetadataAction::Tag(t)) if tags.contains(&t)))
+            || actions
+                .iter()
+                .rev()
+                .find_map(|a| match a {
+                    Action::Metadata(MetadataAction::Msg(m)) => Some(m),
+                    _ => None,
+                })
+                .is_some_and(|m| msgs.contains(&m))
+    };
+    let mut chain_phase: Option<Phase> = None;
     let mut remove = false;
     for (directive, excluded) in directives.iter().zip(&mut excluded) {
-        let actions = match directive {
-            Directive::SecRule(rule) => &rule.actions,
-            Directive::SecAction(action) => &action.actions,
-            _ => continue,
-        };
-        if !child {
-            remove = extract_id(actions)
-                .and_then(|id| id.parse::<u64>().ok())
-                .is_some_and(|id| ids.iter().any(|selector| selector.matches(id)))
-                || actions.iter().any(
-                    |a| matches!(a, Action::Metadata(MetadataAction::Tag(t)) if tags.contains(&t)),
-                )
-                || actions
-                    .iter()
-                    .rev()
-                    .find_map(|a| match a {
-                        Action::Metadata(MetadataAction::Msg(m)) => Some(m),
-                        _ => None,
-                    })
-                    .is_some_and(|m| msgs.contains(&m));
+        match directive {
+            Directive::SecMarker(_) => {
+                chain_phase = None;
+                remove = false;
+            }
+            Directive::SecAction(action) => {
+                // `SecAction` terminates any preceding dangling chain and never
+                // starts a chain of its own.
+                chain_phase = None;
+                remove = matches_removal(&action.actions);
+                *excluded = remove;
+                remove = false;
+            }
+            Directive::SecRule(rule) => {
+                if let Some(cp) = chain_phase {
+                    if explicit_phase(&rule.actions).is_some_and(|p| p != cp) {
+                        chain_phase = None;
+                        remove = false;
+                    }
+                }
+                let phase = chain_phase.unwrap_or_else(|| extract_phase(&rule.actions));
+                if chain_phase.is_none() {
+                    remove = matches_removal(&rule.actions);
+                }
+                *excluded = remove;
+                if has_chain(&rule.actions) {
+                    chain_phase = Some(phase);
+                } else {
+                    chain_phase = None;
+                    remove = false;
+                }
+            }
+            _ => {}
         }
-        *excluded = remove;
-        child = has_chain(actions);
     }
     excluded
 }

@@ -768,3 +768,355 @@ fn pass3_audit_sanitise_parser_differentials() {
         );
     }
 }
+
+#[test]
+fn pass4_audit_sanitise_completeness_invariants() {
+    let dir = scratch("pass4-audit-sanitise");
+
+    // P4-5: Multipart exact-span redaction covers missing `;`, comma/space/quote
+    // in boundary, comma-folded Content-Type, `\n\r\n` split, premature `--b--`
+    // data line, VT (`\x0b`) header folding, and malformed closing delimiter.
+    for (idx, (ct, body, secret, label)) in [
+        (
+            "multipart/form-data boundary=b5",
+            b"--b5\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP45_NO_SEMI\r\n--b5--\r\n".as_slice(),
+            "P45_NO_SEMI",
+            "missing semicolon before boundary",
+        ),
+        (
+            "multipart/form-data; boundary=a,b",
+            b"--a,b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP45_COMMA_B\r\n--a,b--\r\n".as_slice(),
+            "P45_COMMA_B",
+            "comma inside unquoted boundary",
+        ),
+        (
+            "text/plain, multipart/form-data; boundary=fold5",
+            b"--fold5\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP45_FOLD_CT\r\n--fold5--\r\n".as_slice(),
+            "P45_FOLD_CT",
+            "comma-folded Content-Type",
+        ),
+        (
+            "multipart/form-data; boundary=mix5",
+            b"--mix5\r\nContent-Disposition: form-data; name=\"password\"\n\r\nP45_MIX_EOL\r\n--mix5--\r\n".as_slice(),
+            "P45_MIX_EOL",
+            "mixed \\n\\r\\n header/body split",
+        ),
+        (
+            "multipart/form-data; boundary=vt5",
+            b"--vt5\r\nContent-Disposition: form-data;\r\n\x0bname=\"password\"\r\n\r\nP45_VT_FOLD\r\n--vt5--\r\n".as_slice(),
+            "P45_VT_FOLD",
+            "VT header continuation folding",
+        ),
+        (
+            "multipart/form-data; boundary=pre5",
+            b"--pre5\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n--pre5--\r\nP45_PREMATURE\r\n--pre5--\r\n".as_slice(),
+            "P45_PREMATURE",
+            "premature --b-- data line when !data_read",
+        ),
+        (
+            "multipart/form-data; boundary=junk5",
+            b"--junk5\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--junk5\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP45_TRAILING_JUNK\r\n--junk5--junk\r\n".as_slice(),
+            "P45_TRAILING_JUNK",
+            "malformed closing delimiter after password part",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let log = dir.join(format!("p45-{idx}.log"));
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /mp\" \"id:9450,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/mp", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains(secret),
+            "P4-5 ({label}) leaked secret {secret}:\n{text}"
+        );
+    }
+
+    // P4-6: `raw_values_for_var` case-insensitive header lookup for capitalized
+    // `REQUEST_HEADERS:Authorization` + `t:removeWhitespace` + `sanitiseMatched`.
+    {
+        let log = dir.join("p46-hdr-case.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_HEADERS:Authorization \"@rx ^Bearer\" \
+             \"id:9460,phase:1,pass,auditlog,t:removeWhitespace,sanitiseMatched,msg:'hdr=%{{REQUEST_HEADERS.Authorization}}'\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/auth", "GET", "HTTP/1.1").unwrap();
+        tx.add_request_header("Authorization", "Bearer   TOK_P46_SECRET")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("TOK_P46_SECRET"),
+            "P4-6 capitalized REQUEST_HEADERS:Authorization leaked raw value:\n{text}"
+        );
+    }
+
+    // P4-7: XML quote-/comment-aware `<!DOCTYPE ...>` skip + `{elem_path}.@{attr}` matching.
+    {
+        let log = dir.join("p47-xml-doctype.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\nSecParseXmlIntoArgs On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /xml\" \"id:9470,phase:2,pass,auditlog,\
+             sanitiseArg:xml.req.user.@secret,sanitiseArg:xml.req.token\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        for (idx, body) in [
+            b"<!DOCTYPE req SYSTEM \"http://x/a><!--\"><req><user secret=\"P47_ATTR_1\"/><token>P47_ELEM_1</token></req>".as_slice(),
+            b"<!DOCTYPE req [<!-- \" ]> -->]><req><user secret=\"P47_ATTR_2\"/><token>P47_ELEM_2</token></req>".as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sub_log = dir.join(format!("p47-{idx}.log"));
+            let sub_rules = rules.replace(&log.display().to_string(), &sub_log.display().to_string());
+            let sub_waf = ModSecurity::from_string(&sub_rules).unwrap();
+            let mut tx = sub_waf.new_transaction();
+            tx.process_uri("/xml", "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", "application/xml")
+                .unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+            let text = read(&sub_log);
+            assert!(
+                !text.contains("P47_ATTR_") && !text.contains("P47_ELEM_"),
+                "P4-7 XML DOCTYPE/attr redaction leaked secret (case {idx}):\n{text}"
+            );
+        }
+        let _ = waf;
+    }
+
+    // P4-8: Content-Type parameter substring (`text/plain; x=xml`) and empty
+    // `body_processor` body starting with `{` must still redact URL-encoded args.
+    for (idx, (ct, body, secret)) in [
+        (
+            "text/plain; x=xml",
+            b"password=P48_CT_PARAM_SECRET".as_slice(),
+            "P48_CT_PARAM_SECRET",
+        ),
+        (
+            "text/plain",
+            b"{=1&password=P48_EMPTY_PROC_BRACE".as_slice(),
+            "P48_EMPTY_PROC_BRACE",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let log = dir.join(format!("p48-{idx}.log"));
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /f\" \"id:9480,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/f", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains(secret),
+            "P4-8 Content-Type/fallback dispatch leaked secret ({ct}):\n{text}"
+        );
+    }
+
+    // P4-9: `XML:/*` and `XML://@*` with entity/CDATA encoding + `ARGS_PATH:` with `sanitiseMatched`.
+    {
+        let log = dir.join("p49-xml-matched.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule XML:/* \"@contains P49_XML\" \"id:9490,phase:2,pass,auditlog,sanitiseMatched\"\n\
+             SecRule XML://@* \"@contains P49_ATTR\" \"id:9493,phase:2,pass,auditlog,sanitiseMatched\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/x", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(
+            b"<req><secret>P49_&#x58;ML_ENTITY</secret><cd><![CDATA[P49_XML_CDATA]]></cd><u tok=\"P49_&#65;TTR_ENT\"/></req>",
+        )
+        .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("ML_ENTITY")
+                && !text.contains("&#x58;")
+                && !text.contains("XML_CDATA")
+                && !text.contains("TTR_ENT")
+                && !text.contains("&#65;"),
+            "P4-9 XML: sanitiseMatched leaked entity/CDATA-encoded secret:\n{text}"
+        );
+    }
+    // P4-9b: `sanitiseMatchedBytes` (needle-only path, no `sanitise.args` entry)
+    // redacts entity-encoded and CDATA-wrapped XML secrets via `decode_xml_with_spans`.
+    {
+        let log = dir.join("p49-xml-bytes.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule XML:/* \"@rx ^CARD_\" \"id:9494,phase:2,pass,auditlog,sanitiseMatchedBytes:0/4\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/xb", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(
+            b"<req><c>CARD_&#x39;999_4242</c><d><![CDATA[CARD_8888_4242]]></d></req>",
+        )
+        .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("&#x39;999") && !text.contains("8888") && text.contains("4242"),
+            "P4-9 XML sanitiseMatchedBytes failed on entity/CDATA:\n{text}"
+        );
+    }
+    {
+        let log = dir.join("p49-restpath.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@restpath /tokens/{{tok}}\" \"id:9491,phase:1,pass\"\n\
+             SecRule ARGS_PATH:tok \"@rx .\" \"id:9492,phase:1,pass,auditlog,sanitiseMatched\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/tokens/P49_PATH_TOKEN", "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("P49_PATH_TOKEN"),
+            "P4-9 ARGS_PATH sanitiseMatched leaked path token in URI/audit:\n{text}"
+        );
+    }
+
+    // P4-10: `php_name()` aliases (`?+password=`, `user.password=`, `password%00=`)
+    // and Unicode case folding (`pa%C5%BFsword=` -> `ſ` folds to `s`) for args & cookies.
+    {
+        let log = dir.join("p410-php-unicode.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@contains /\" \"id:94100,phase:1,pass,auditlog,\
+             sanitiseArg:password,sanitiseArg:user_password\"\n\
+             SecRule REQUEST_COOKIES:sid_tok \"@rx .\" \"id:94101,phase:1,pass,auditlog,sanitiseMatched\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri(
+            "/u?+password=P410_SPACE&user.password=P410_DOT&password%00=P410_NUL&pa%C5%BFsword=P410_UNI",
+            "GET",
+            "HTTP/1.1",
+        )
+        .unwrap();
+        tx.add_request_header("Cookie", "sid.tok=P410_COOKIE_DOT")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        for leaked in [
+            "P410_SPACE",
+            "P410_DOT",
+            "P410_NUL",
+            "P410_UNI",
+            "P410_COOKIE_DOT",
+        ] {
+            assert!(
+                !text.contains(leaked),
+                "P4-10 php_name/Unicode folding leaked {leaked}:\n{text}"
+            );
+        }
+    }
+
+    // P4-11: JSON `SecJsonArgNames V2` (`secrets.secrets`, `array.array`, `array.password`)
+    // and path-aware fallback past depth 128 + NDJSON.
+    {
+        let log = dir.join("p411-v2-ndjson.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\nSecJsonArgNames V2\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /v2\" \"id:94110,phase:2,pass,auditlog,\
+             sanitiseArg:secrets.secrets,sanitiseArg:array.password,sanitiseArg:json.auth.token\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        // Case A: structured V2 `secrets.secrets`
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/v2", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/json")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(br#"{"secrets":["P411_V2_ARR_1","P411_V2_ARR_2"]}"#)
+            .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("P411_V2_ARR_1") && !text.contains("P411_V2_ARR_2"),
+            "P4-11 V2 secrets.secrets leaked:\n{text}"
+        );
+
+        // Case B: NDJSON + >128 depth preserving full path `json.auth.token` and `array.array.password`
+        let log_nd = dir.join("p411-ndjson.log");
+        let rules_nd = rules.replace(&log.display().to_string(), &log_nd.display().to_string());
+        let waf_nd = ModSecurity::from_string(&rules_nd).unwrap();
+        let mut tx2 = waf_nd.new_transaction();
+        tx2.process_uri("/v2", "POST", "HTTP/1.1").unwrap();
+        tx2.add_request_header("Content-Type", "application/json")
+            .unwrap();
+        tx2.process_request_headers().unwrap();
+        let mut nd_body = Vec::new();
+        nd_body.extend(std::iter::repeat_n(b'[', 135));
+        nd_body.extend(std::iter::repeat_n(b']', 135));
+        nd_body.extend_from_slice(
+            br#"
+{"auth":{"token":"P411_ND_AUTH_TOK"}}
+[{"password":"P411_ND_ARR_PASS"}]"#,
+        );
+        tx2.append_request_body(&nd_body).unwrap();
+        tx2.process_request_body().unwrap();
+        tx2.process_logging().unwrap();
+        let text2 = read(&log_nd);
+        assert!(
+            !text2.contains("P411_ND_AUTH_TOK") && !text2.contains("P411_ND_ARR_PASS"),
+            "P4-11 NDJSON/deep-nesting path-aware fallback leaked:\n{text2}"
+        );
+    }
+}

@@ -77,6 +77,10 @@ pub struct RequestData {
     /// A multipart part's `filename` and `filename*` differ; the
     /// transaction sets `TX:MSC_MULTIPART_FILENAME_MISMATCH` from it.
     pub multipart_filename_mismatch: bool,
+    /// Exact `(field_name, value_byte_range)` spans inside `body` recorded by
+    /// `variables/multipart.rs` so audit-log redaction masks the exact parsed
+    /// part values with zero parser differential.
+    pub(crate) multipart_value_spans: Vec<(String, std::ops::Range<usize>)>,
     /// Identifier unique to this transaction. Backs `UNIQUE_ID`.
     pub unique_id: String,
     /// When the transaction was created. `DURATION` counts from here, on
@@ -509,6 +513,7 @@ impl RequestData {
     /// which `FILES_SIZES` and `FILES_COMBINED_SIZE` must report exactly.
     pub fn parse_multipart_body(&mut self, content_type: &str) -> bool {
         let mp = super::multipart::parse(content_type, &self.body, self.limits.no_files);
+        self.multipart_value_spans = mp.value_spans;
         for (name, line) in mp.part_headers {
             self.multipart_part_headers.add(name, line);
         }

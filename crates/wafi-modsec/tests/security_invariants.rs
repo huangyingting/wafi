@@ -1115,3 +1115,168 @@ fn pass3_multipart_base64_pcre_and_chain_invariants() {
         "matching dangling chain before SecAction or EOF must not deny or hijack SecAction"
     );
 }
+
+#[test]
+fn pass4_parser_chain_ruleset_and_base64_invariants() {
+    // P4-1: Outer quote unescaping in `failed_rule_declares_chain`:
+    //   - `msg:\"bad,chain,more\"` must NOT be treated as a chain (don't drop next rule)
+    //   - `msg:\"trusted (v1\",chain` MUST be treated as a chain (drop child rule)
+    //   - `msg:'a\\\\',chain` (even backslashes before closing `'`) MUST be treated as a chain
+    let ms_p4_1 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:x \"@unknownOp bad\" \"id:9410,phase:1,deny,msg:\\\"bad,chain,more\\\"\"\n\
+         SecRule ARGS:kept1 \"@streq boom\" \"id:9411,phase:1,deny,status:403\"\n\
+         SecRule ARGS:y \"@unknownOp bad\" \"id:9412,phase:1,deny,msg:\\\"trusted (v1\\\",chain\"\n\
+             SecRule ARGS:child1 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS:z \"@unknownOp bad\" \"id:9413,phase:1,deny,msg:'a\\\\\\\\',chain\"\n\
+             SecRule ARGS:child2 \"@streq ok\" \"t:none\"",
+    )
+    .unwrap();
+    let mut tx = ms_p4_1.new_transaction();
+    tx.process_uri("/?kept1=boom", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "P4-1: escaped double-quoted `,chain` in failed rule must not drop following rule"
+    );
+    for child_uri in ["/?child1=ok", "/?child2=ok"] {
+        let mut tx = ms_p4_1.new_transaction();
+        tx.process_uri(child_uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert!(
+            tx.intervention().is_none(),
+            "P4-1: child rule of failed chain must not promote to standalone deny ({child_uri})"
+        );
+    }
+
+    // P4-2: `failed_rule_declares_chain` tokenizer parity with `Lexer::read_word`:
+    //   - `\\\n` line continuation inside unquoted tokens
+    //   - quoted collection key `ARGS:'/foo bar/'`
+    //   - 3-token unquoted operand-taking operator `SecRule ARGS @contains chain` (no actions)
+    //   - 4-token unquoted action list `SecRule REMOTE_ADDR @ipMatch 10.0.0.1 id:...,chain`
+    let ms_p4_2 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS @contains chain\n\
+         SecRule ARGS:kept_after_3tok \"@streq boom\" \"id:9420,phase:1,deny,status:403\"\n\
+         SecRule REMOTE_ADDR @ipMatch 10.0.0.1 id:9421,phase:1,deny,status:403,chain\n\
+             SecRule ARGS:child_4tok \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS:'/foo bar/' \"@unknownOp bad\" \"id:9422,phase:1,deny,status:403,chain\"\n\
+             SecRule ARGS:child_quoted_var \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS:k\\\n\
+         ey \"@unknownOp bad\" \"id:9423,phase:1,deny,status:403,chain\"\n\
+             SecRule ARGS:child_cont \"@streq ok\" \"t:none\"",
+    )
+    .unwrap();
+    let mut tx = ms_p4_2.new_transaction();
+    tx.process_uri("/?kept_after_3tok=boom", "GET", "HTTP/1.1")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "P4-2: 3-token `SecRule ARGS @contains chain` must not drop following rule"
+    );
+    for child_uri in [
+        "/?child_4tok=ok",
+        "/?child_quoted_var=ok",
+        "/?child_cont=ok",
+    ] {
+        let mut tx = ms_p4_2.new_transaction();
+        tx.process_uri(child_uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert!(
+            tx.intervention().is_none(),
+            "P4-2: child of broken chain must be dropped ({child_uri})"
+        );
+    }
+
+    // P4-3: Ruleset companion loops (`rule_starts`, `excluded_rules`, cross-phase
+    // `pending_chain`) stay synchronized on `SecMarker`, `SecAction`, and explicit
+    // cross-phase `SecRule` after a dangling chain.
+    //  (a) `SecRuleRemoveById` on a dangling chain starter before `SecMarker`/`SecAction`
+    //      must NOT delete the unrelated rule after the marker/action.
+    let ms_p4_3_excl = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRule ARGS:a \"@streq 1\" \"id:9430,phase:1,pass,chain\"\n\
+         SecMarker M_BREAK\n\
+         SecRule ARGS:protect \"@streq evil\" \"id:9431,phase:1,deny,status:403\"\n\
+         SecRuleRemoveById 9430",
+    )
+    .unwrap();
+    let mut tx = ms_p4_3_excl.new_transaction();
+    tx.process_uri("/?protect=evil", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "P4-3: SecRuleRemoveById on dangling chain starter before SecMarker must not remove following rule"
+    );
+
+    //  (b) Explicit cross-phase rule after a dangling phase:1 chain breaks the
+    //      dangling chain instead of inheriting phase:1 or being hijacked.
+    let ms_p4_3_phase = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRule ARGS:never \"@streq nope\" \"id:9432,phase:1,deny,status:403,chain\"\n\
+         SecRule ARGS:p2 \"@streq evil\" \"id:9433,phase:2,deny,status:403\"\n\
+         SecRuleRemoveById 9432",
+    )
+    .unwrap();
+    let mut tx = ms_p4_3_phase.new_transaction();
+    tx.process_uri("/?p2=evil", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    assert!(
+        tx.intervention().is_none(),
+        "P4-3: explicit phase:2 rule after dangling phase:1 chain must not be moved to phase 1"
+    );
+    tx.process_request_body().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "P4-3: explicit phase:2 rule must still enforce in phase 2 (not removed with id 9432)"
+    );
+
+    // P4-4: Multipart Base64 CTE mid-stream `=`/`==` padding differentials:
+    //   - PHP `base64_decode` skips all `=` (`YW==PHNjcmlwdD4=` -> `a<script>` or `PHNj==cmlwdD4=` -> `<script>`)
+    //   - GNU `base64 -d`/OpenSSL decodes concatenated blocks (`YWI=PHNjcmlwdD4=` -> `ab<script>`)
+    let b64_ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule ARGS:payload \"@contains <script>\" \"id:9440,phase:2,deny,status:403\"",
+    )
+    .unwrap();
+    for (encoded, label) in [
+        ("PHNj==cmlwdD4=", "PHP skip-padding across mid-stream =="),
+        (
+            "YWI=PHNjcmlwdD4=",
+            "GNU/OpenSSL concatenated blocks with single =",
+        ),
+        (
+            "YQ==PHNjcmlwdD4=",
+            "GNU/OpenSSL concatenated blocks with ==",
+        ),
+        (
+            "PHN=jcmlwdD4=",
+            "PHP skip-padding across mid-stream = at quad_len 3",
+        ),
+    ] {
+        let body = format!(
+            "--b4\r\nContent-Disposition: form-data; name=\"payload\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--b4--\r\n"
+        );
+        let mut tx = b64_ms.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b4")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P4-4 multipart Base64 CTE mid-stream padding bypass failed for: {label}"
+        );
+    }
+}

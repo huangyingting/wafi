@@ -123,14 +123,14 @@ struct Flattener<'a> {
 /// reuse the array's key, so `{"a":{"b":1},"r":["x"],}` gives `a.b` and
 /// `r.r`; a top-level array is labelled `array`.
 #[derive(Default)]
-struct V2Names {
+pub(crate) struct V2Names {
     /// Keys of the open containers (the top-level hash is not one).
     stack: Vec<String>,
-    current: Option<String>,
+    pub(crate) current: Option<String>,
 }
 
 impl V2Names {
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         let key = self.current.as_deref().unwrap_or("");
         if self.stack.is_empty() {
             key.to_string()
@@ -140,7 +140,7 @@ impl V2Names {
     }
 
     /// A hash opens; returns whether it was pushed (top-level ones are not).
-    fn start_map(&mut self) -> bool {
+    pub(crate) fn start_map(&mut self) -> bool {
         match self.current.clone() {
             Some(key) => {
                 self.stack.push(key);
@@ -150,7 +150,7 @@ impl V2Names {
         }
     }
 
-    fn start_array(&mut self) {
+    pub(crate) fn start_array(&mut self) {
         let key = self
             .current
             .get_or_insert_with(|| "array".to_string())
@@ -159,7 +159,7 @@ impl V2Names {
     }
 
     /// A container closes: back to its key.
-    fn end(&mut self) {
+    pub(crate) fn end(&mut self) {
         if let Some(key) = self.stack.pop() {
             self.current = Some(key);
         }
