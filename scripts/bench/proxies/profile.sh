@@ -28,13 +28,16 @@ for spec in "${SPECS[@]}"; do
   name="$kind-${what//\//}"
   config=wafi; [ "$kind" = waf ] && config=wafi-waf
   echo "== $name"
+  # (The previous workload's unit stopped first: systemd-run refuses a unit
+  # name in use, and the old process would go on serving.)
   ssh -n "$PROXY" "sudo bench-proxy stop < /dev/null > /dev/null 2>&1
+    sudo systemctl stop bench-prof 2> /dev/null
     ulimit -n 1000000
     sudo systemd-run --quiet --unit=bench-prof --collect -p LimitNOFILE=1000000 \
       /usr/local/bin/wafi-gateway-prof serve --config /etc/bench/$config.toml
     for _ in \$(seq 50); do curl -sk -o /dev/null --resolve bench.test:443:127.0.0.1 https://bench.test/1k && break; sleep 0.2; done"
   ssh -n "$CLIENT" "SECS=32 bench/load.sh prof $kind $what $n" > "$OUT/$name.load.json" &
-  ssh -n "$PROXY" "sleep 9; pid=\$(pgrep -f 'wafi-gateway-prof serve' | head -1)
+  ssh -n "$PROXY" "sleep 9; pid=\$(systemctl show -p MainPID --value bench-prof)
     rm -rf prof && mkdir prof && cd prof
     sudo perf stat -e task-clock,context-switches,cpu-migrations,page-faults -p \$pid -o stat.txt -- sleep 8
     sudo perf record -F 1999 -g --call-graph dwarf,16384 -p \$pid -o perf.data -- sleep 8 2> /dev/null
