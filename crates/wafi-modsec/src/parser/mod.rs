@@ -433,17 +433,17 @@ impl Parser {
     }
 
     /// Add a parsed directive, unless it is a link of a chain a faulty rule
-    /// broke (`SecIgnoreRuleCompilationErrors`), which a marker ends.
+    /// broke (`SecIgnoreRuleCompilationErrors`), which a marker or `SecAction` ends.
     fn add_directive(&mut self, directive: Directive, in_chain: bool) {
-        let is_rule = matches!(directive, Directive::SecRule(_) | Directive::SecAction(_));
+        let is_sec_rule = matches!(directive, Directive::SecRule(_));
         if self.dropping_chain {
-            if is_rule {
+            if is_sec_rule {
                 if self.open_chain_phase.is_none() {
                     self.dropping_chain = false;
                 }
                 return;
             }
-            if matches!(directive, Directive::SecMarker(_)) {
+            if matches!(directive, Directive::SecMarker(_) | Directive::SecAction(_)) {
                 self.dropping_chain = false;
                 self.open_chain_phase = None;
                 self.chain_indices.clear();
@@ -451,7 +451,7 @@ impl Parser {
             self.directives.push(directive);
             return;
         }
-        if is_rule {
+        if is_sec_rule {
             if !in_chain {
                 self.chain_indices.clear();
             }
@@ -460,7 +460,7 @@ impl Parser {
             } else {
                 self.chain_indices.clear();
             }
-        } else if matches!(directive, Directive::SecMarker(_)) {
+        } else if matches!(directive, Directive::SecMarker(_) | Directive::SecAction(_)) {
             self.open_chain_phase = None;
             self.chain_indices.clear();
         }
@@ -1650,10 +1650,13 @@ fn glob_files(pattern: &str) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Whether a failed `SecRule` or `SecAction`'s raw line declares the `chain`
-/// action in its actions argument (ignoring words inside `msg:`, operator
-/// operands, or trailing `#` comments).
+/// Whether a failed `SecRule`'s raw line declares the `chain` action in its
+/// actions argument (ignoring words inside `msg:`, operator operands, or
+/// trailing `#` comments). `SecAction` directives do not chain in this engine.
 fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
+    if is_sec_action {
+        return false;
+    }
     let mut lexer = Lexer::new(text);
     let mut args = Vec::new();
     while let Some(token) = lexer.next_token() {
@@ -1667,46 +1670,8 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
             | TokenKind::Eof => break,
         }
     }
-    let actions = if is_sec_action {
-        args.first()
-    } else {
-        args.get(2)
-    };
-    let Some(actions) = actions else {
-        return false;
-    };
-    let mut start = 0;
-    let mut in_single = false;
-    let mut escaped = false;
-    let bytes = actions.as_bytes();
-    for i in 0..=bytes.len() {
-        let split = if i == bytes.len() {
-            true
-        } else {
-            let b = bytes[i];
-            if escaped {
-                escaped = false;
-                false
-            } else if b == b'\\' {
-                escaped = true;
-                false
-            } else if b == b'\'' {
-                in_single = !in_single;
-                false
-            } else {
-                b == b',' && !in_single
-            }
-        };
-        if split {
-            let part = actions[start..i].trim();
-            let name = part.split(':').next().unwrap_or("").trim();
-            if name.eq_ignore_ascii_case("chain") {
-                return true;
-            }
-            start = i + 1;
-        }
-    }
-    false
+    args.get(2)
+        .is_some_and(|actions| action::actions_declare_chain(actions))
 }
 
 /// The phase ModSecurity assigns when a rule does not name one.

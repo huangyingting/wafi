@@ -2992,13 +2992,15 @@ impl Graph {
                 }
                 true
             }),
-            // Subschemas of the value: a failing one fails the node, so
-            // only those that may fail alone are tracked apart.
-            Check::AllOf(nodes) => nodes.iter().all(|n| self.valid_tracked(*n, instance, e)),
-            Check::Ref(node) => self.valid_tracked(*node, instance, e),
+            // Subschemas of the value: each subschema evaluates in its own
+            // annotation scope (`valid_apart`) so parent keywords and earlier
+            // siblings never leak into a nested `unevaluatedProperties` /
+            // `unevaluatedItems` check.
+            Check::AllOf(nodes) => nodes.iter().all(|n| self.valid_apart(*n, instance, e)),
+            Check::Ref(node) => self.valid_apart(*node, instance, e),
             Check::DependentSchemas(deps) => instance.as_object().is_none_or(|map| {
                 deps.iter()
-                    .all(|(name, n)| !map.contains_key(name) || self.valid_tracked(*n, instance, e))
+                    .all(|(name, n)| !map.contains_key(name) || self.valid_apart(*n, instance, e))
             }),
             Check::AnyOf(nodes) => {
                 // Every passing branch counts for annotations.
@@ -3032,9 +3034,9 @@ impl Graph {
                 otherwise,
             } => {
                 if self.valid_apart(*test, instance, e) {
-                    then.is_none_or(|t| self.valid_tracked(t, instance, e))
+                    then.is_none_or(|t| self.valid_apart(t, instance, e))
                 } else {
-                    otherwise.is_none_or(|o| self.valid_tracked(o, instance, e))
+                    otherwise.is_none_or(|o| self.valid_apart(o, instance, e))
                 }
             }
             Check::UnevaluatedItems(node) => {

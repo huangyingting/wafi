@@ -360,13 +360,28 @@ impl RequestData {
                 continue;
             }
             match pair.split_once('=') {
-                Some((k, v)) => self.cookies.add(k.trim_start().to_string(), v.to_string()),
+                Some((k, v)) => {
+                    let raw = k.trim_start();
+                    let trimmed = raw.trim_end_matches([' ', '\t']);
+                    self.cookies.add(raw.to_string(), v.to_string());
+                    // Backends (Node/Express, Django, Flask, Rack, ASP.NET) trim
+                    // OWS before `=`; index the trimmed name too so rules
+                    // targeting `REQUEST_COOKIES:session` cannot be bypassed by
+                    // `Cookie: session =<payload>`.
+                    if trimmed != raw && !trimmed.is_empty() {
+                        self.cookies.add(trimmed.to_string(), v.to_string());
+                    }
+                }
                 // A name with no value (v3), and also a value under no name:
                 // backends disagree, and some read `{{payload}}` in
                 // `a=1; {{payload}}` as a value (as Coraza keeps it).
                 None => {
-                    self.cookies
-                        .add(pair.trim_start().to_string(), String::new());
+                    let raw = pair.trim_start();
+                    let trimmed = raw.trim_end_matches([' ', '\t']);
+                    self.cookies.add(raw.to_string(), String::new());
+                    if trimmed != raw && !trimmed.is_empty() {
+                        self.cookies.add(trimmed.to_string(), String::new());
+                    }
                     self.cookies.add(String::new(), pair.trim().to_string());
                 }
             }

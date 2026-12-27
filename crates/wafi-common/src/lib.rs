@@ -28,6 +28,8 @@ pub mod tools;
 pub mod unicode;
 #[allow(clippy::unreadable_literal)]
 mod unicode_data;
+#[cfg(unix)]
+pub mod unix_sys;
 pub mod util;
 pub mod yaml;
 

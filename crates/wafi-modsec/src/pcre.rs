@@ -340,6 +340,36 @@ impl<'p> Parser<'p> {
                 None | Some(b'|') | Some(b')') => break,
                 _ => {}
             }
+            // `\Q...\E` emits literal characters directly into the sequence so
+            // a trailing quantifier applies only to the final character (PCRE2),
+            // and rejects a quantifier after an empty `\Q\E`.
+            if self.peek() == Some(b'\\') && self.p.get(self.i + 1) == Some(&b'Q') {
+                self.i += 2;
+                let mut quoted = Vec::new();
+                while self.i < self.p.len() {
+                    if self.eat(b"\\E") {
+                        break;
+                    }
+                    quoted.push(self.literal());
+                }
+                if let Some(last) = quoted.pop() {
+                    items.extend(quoted);
+                    let last = self.parse_quantifier(last)?;
+                    items.push(last);
+                } else {
+                    self.skip_extended();
+                    let next_is_quant = matches!(self.peek(), Some(b'*' | b'+' | b'?')) || {
+                        let saved = self.i;
+                        let is_c = self.peek() == Some(b'{') && self.counted().is_some();
+                        self.i = saved;
+                        is_c
+                    };
+                    if next_is_quant {
+                        return self.err("quantifier does not follow a repeatable item");
+                    }
+                }
+                continue;
+            }
             let Some(atom) = self.parse_atom()? else {
                 continue;
             };
@@ -1210,29 +1240,111 @@ impl Class {
     }
 }
 
+/// If `p[i..]` starts a nested POSIX bracket item (`[:alpha:]`, `[.ch.]`,
+/// `[=a=]`) inside a character class, return the byte index past its closing
+/// `]`.
+pub(crate) fn posix_class_end(p: &[u8], i: usize) -> Option<usize> {
+    let delim = *p.get(i + 1)?;
+    if p.get(i) != Some(&b'[') || !matches!(delim, b':' | b'.' | b'=') {
+        return None;
+    }
+    let mut j = i + 2;
+    while j + 1 < p.len() {
+        let c = p[j];
+        if c == delim && p[j + 1] == b']' {
+            return Some(j + 2);
+        }
+        if matches!(c, b']' | b'[' | b'\n') {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// If `rest` (the slice immediately after `(`) is an inline option prefix
+/// (`(?x)`, `(?-x)`, `(?im-x:...)`, `(?^i:...)`), return
+/// `(x_flag_override, is_scoped_colon, bytes_consumed_after_lparen)`.
+pub(crate) fn scan_inline_x_flag(rest: &[u8]) -> Option<(Option<bool>, bool, usize)> {
+    if rest.first() != Some(&b'?') {
+        return None;
+    }
+    let mut j = 1;
+    let mut neg = false;
+    let mut x_change = None;
+    if rest.get(j) == Some(&b'^') {
+        x_change = Some(false);
+        j += 1;
+    }
+    let mut saw_flag = x_change.is_some();
+    while j < rest.len() {
+        match rest[j] {
+            b'-' if !neg => {
+                neg = true;
+                j += 1;
+            }
+            b'x' => {
+                x_change = Some(!neg);
+                saw_flag = true;
+                j += 1;
+            }
+            b'i' | b'm' | b's' | b'U' | b'n' | b'J' | b'a' | b'd' | b'u' => {
+                saw_flag = true;
+                j += 1;
+            }
+            b')' if saw_flag => return Some((x_change, false, j + 1)),
+            b':' if saw_flag => return Some((x_change, true, j + 1)),
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// How many capturing groups `pattern` opens, counted before it is parsed
 /// so that `\10` can be told from an octal escape, as PCRE2 does.
 pub(crate) fn count_groups(p: &[u8]) -> usize {
     let (mut i, mut n) = (0, 0);
     let mut in_class = false;
     let mut class_first = false;
+    let mut extended = false;
+    let mut x_stack: Vec<bool> = Vec::new();
     while i < p.len() {
+        if !in_class && extended && p[i] == b'#' {
+            match p[i + 1..].iter().position(|&c| c == b'\n') {
+                Some(nl) => i += nl + 2,
+                None => return n,
+            }
+            continue;
+        }
         match p[i] {
             b'\\' => {
                 if p[i + 1..].starts_with(b"Q") {
-                    match p[i..].windows(2).position(|w| w == b"\\E") {
-                        Some(e) if e > 0 => i += e + 1,
-                        _ => return n,
+                    match p[i + 2..].windows(2).position(|w| w == b"\\E") {
+                        Some(e) => i += e + 4,
+                        None => return n,
                     }
+                    if in_class {
+                        class_first = false;
+                    }
+                    continue;
                 }
                 if in_class {
                     class_first = false;
                 }
-                i += 1;
+                i += 2;
+                continue;
             }
             b'[' if !in_class => {
                 in_class = true;
                 class_first = true;
+            }
+            b'[' if in_class => {
+                if let Some(end) = posix_class_end(p, i) {
+                    class_first = false;
+                    i = end;
+                    continue;
+                }
+                class_first = false;
             }
             b'^' if in_class && class_first => {}
             b']' if in_class && !class_first => in_class = false,
@@ -1240,20 +1352,37 @@ pub(crate) fn count_groups(p: &[u8]) -> usize {
                 let rest = &p[i + 1..];
                 if rest.starts_with(b"?#") {
                     if let Some(close) = rest[2..].iter().position(|&c| c == b')') {
-                        i += 3 + close;
-                    } else {
-                        return n;
+                        i += 4 + close;
+                        continue;
                     }
-                } else {
-                    let plain = !rest.starts_with(b"?") && !rest.starts_with(b"*");
-                    let named = rest.starts_with(b"?<")
-                        && !rest.starts_with(b"?<=")
-                        && !rest.starts_with(b"?<!")
-                        || rest.starts_with(b"?'")
-                        || rest.starts_with(b"?P<");
-                    if plain || named {
-                        n += 1;
+                    return n;
+                }
+                if let Some((x_change, scoped, consumed)) = scan_inline_x_flag(rest) {
+                    if scoped {
+                        x_stack.push(extended);
+                        if let Some(x) = x_change {
+                            extended = x;
+                        }
+                    } else if let Some(x) = x_change {
+                        extended = x;
                     }
+                    i += 1 + consumed;
+                    continue;
+                }
+                x_stack.push(extended);
+                let plain = !rest.starts_with(b"?") && !rest.starts_with(b"*");
+                let named = rest.starts_with(b"?<")
+                    && !rest.starts_with(b"?<=")
+                    && !rest.starts_with(b"?<!")
+                    || rest.starts_with(b"?'")
+                    || rest.starts_with(b"?P<");
+                if plain || named {
+                    n += 1;
+                }
+            }
+            b')' if !in_class => {
+                if let Some(prev) = x_stack.pop() {
+                    extended = prev;
                 }
             }
             _ if in_class => class_first = false,

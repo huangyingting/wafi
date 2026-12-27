@@ -155,6 +155,8 @@ fn acts_on_tx(rule: &CompiledRule) -> bool {
         && on_match.env_ops.is_empty()
         // initcol, setsid, expirevar: persistent collections, not TX.
         && on_match.collection_ops.is_empty()
+        // sanitise* modifies Transaction::sanitise for audit-log redaction.
+        && on_match.sanitise_ops.is_empty()
         // HIGHEST_SEVERITY is transaction state too.
         && rule.metadata.severity.is_none()
         && rule.full_match_setvars.is_empty()

@@ -13,7 +13,7 @@ use wafi_common::mmdb::Reader;
 /// COUNTRY_CONTINENT, CITY, POSTAL_CODE, LATITUDE and LONGITUDE (the last
 /// two as C's `%f` writes them), each when the record has it.
 pub(crate) fn geo_lookup(db: &Reader, value: &str) -> Option<Vec<(&'static str, String)>> {
-    let ip: IpAddr = value.parse().ok()?;
+    let ip = value.trim().parse::<IpAddr>().ok()?.to_canonical();
     let record = db.record_of(ip).ok()??;
     let text = |path: &[&str]| db.get::<String>(record, path).ok().flatten();
     let number = |path: &[&str]| db.get::<f64>(record, path).ok().flatten();

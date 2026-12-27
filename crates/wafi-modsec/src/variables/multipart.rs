@@ -965,21 +965,49 @@ fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Option<Vec<
         .to_ascii_lowercase();
     let decoded = match encoding.as_slice() {
         b"quoted-printable" => quoted_printable(value),
-        b"base64" => {
-            let compact: Vec<u8> = value
-                .iter()
-                .copied()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect();
-            wafi_common::base64::decode(&compact).ok()?
-        }
+        b"base64" => lenient_base64(value)?,
         _ => return None,
     };
     (decoded != value).then_some(decoded)
 }
 
-/// Quoted-printable decoded (RFC 2045 6.7): `=XX` a byte, `=` at the end of
-/// a line a soft break, anything else as it is.
+/// Lenient MIME Base64 decoding (RFC 2045 §6.8 + unpadded inputs): ignores
+/// non-alphabet bytes (whitespace/line-breaks/stray bytes) and accepts missing
+/// `=` padding so WAF inspection matches lenient backend decoders (PHP, Ruby,
+/// Python, Java).
+fn lenient_base64(value: &[u8]) -> Option<Vec<u8>> {
+    let mut clean: Vec<u8> = Vec::with_capacity(value.len());
+    for &b in value {
+        if b == b'=' {
+            break;
+        }
+        if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' {
+            clean.push(b);
+        }
+    }
+    match clean.len() % 4 {
+        0 => {}
+        1 => {
+            clean.pop();
+        }
+        2 => {
+            clean.push(b'=');
+            clean.push(b'=');
+        }
+        3 => {
+            clean.push(b'=');
+        }
+        _ => unreachable!(),
+    }
+    if clean.is_empty() {
+        return None;
+    }
+    wafi_common::base64::decode(&clean).ok()
+}
+
+/// Quoted-printable decoded (RFC 2045 §6.7): `=XX` a byte, `=` followed by
+/// optional horizontal transport padding (`SP`/`HTAB`) and CRLF/LF a soft
+/// line break, anything else as it is.
 fn quoted_printable(value: &[u8]) -> Vec<u8> {
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(value.len());
@@ -993,13 +1021,19 @@ fn quoted_printable(value: &[u8]) -> Vec<u8> {
                     continue;
                 }
             }
-            match &value[i + 1..] {
+            // RFC 2045 §6.7 rule 5: soft line break permits trailing SP/HTAB
+            // transport padding between `=` and the line break.
+            let mut j = i + 1;
+            while matches!(value.get(j), Some(b' ' | b'\t')) {
+                j += 1;
+            }
+            match &value[j..] {
                 [b'\r', b'\n', ..] => {
-                    i += 3;
+                    i = j + 2;
                     continue;
                 }
                 [b'\n', ..] => {
-                    i += 2;
+                    i = j + 1;
                     continue;
                 }
                 _ => {}

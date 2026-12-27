@@ -101,8 +101,12 @@ pub struct AuditLog {
     pub(crate) prefix: String,
     relevant: Option<LineRegex>,
     storage_dir: Option<PathBuf>,
+    #[cfg(unix)]
+    storage_dir_fd: Option<wafi_common::unix_sys::DirFd>,
     dir_mode: u32,
+    explicit_dir_mode: Option<u32>,
     file_mode: u32,
+    explicit_file_mode: Option<u32>,
     path1: Option<SharedFile>,
     path2: Option<SharedFile>,
 }
@@ -125,7 +129,12 @@ struct SharedFile {
 }
 
 impl SharedFile {
-    fn open(path: &PathBuf, mode: u32, create_new: bool) -> Result<Self> {
+    fn open(
+        path: &PathBuf,
+        default_mode: u32,
+        explicit_mode: Option<u32>,
+        create_new: bool,
+    ) -> Result<Self> {
         let mut options = std::fs::OpenOptions::new();
         if create_new {
             options.write(true).create_new(true);
@@ -135,20 +144,25 @@ impl SharedFile {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
+            let mode = explicit_mode.unwrap_or(default_mode);
             options.mode(mode).custom_flags(libc::O_NOFOLLOW);
         }
         #[cfg(not(unix))]
-        let _ = mode;
+        let _ = (default_mode, explicit_mode);
         let file = options.open(path).map_err(|e| {
             Error::parse(
                 format!("SecAuditLog: cannot open {}: {e}", path.display()),
                 "",
             )
         })?;
+        // Only override process umask via `fchmod` when `SecAuditLogFileMode`
+        // was explicitly configured.
         #[cfg(unix)]
         if create_new {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+            if let Some(m) = explicit_mode {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(m));
+            }
         }
         Ok(Self {
             path: path.clone(),
@@ -205,9 +219,11 @@ impl AuditLog {
         let open = |path: &Option<PathBuf>| {
             path.as_ref()
                 .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| SharedFile::open(p, file_mode, false))
+                .map(|p| SharedFile::open(p, file_mode, config.file_mode, false))
                 .transpose()
         };
+        #[cfg(unix)]
+        let mut storage_dir_fd = None;
         let (path1, path2) = match log_type {
             AuditLogType::Serial => {
                 if config.path1.is_none() {
@@ -225,6 +241,19 @@ impl AuditLog {
                         "",
                     ));
                 };
+                #[cfg(unix)]
+                {
+                    let fd = wafi_common::unix_sys::DirFd::open_or_create_nofollow(
+                        dir,
+                        dir_mode,
+                        config.dir_mode,
+                    )
+                    .map_err(|e| {
+                        Error::parse(format!("audit log directory {}: {e}", dir.display()), "")
+                    })?;
+                    storage_dir_fd = Some(fd);
+                }
+                #[cfg(not(unix))]
                 create_dir(dir, dir_mode)?;
                 (open(&config.path1)?, open(&config.path2)?)
             }
@@ -240,8 +269,12 @@ impl AuditLog {
             prefix: config.prefix.clone(),
             relevant,
             storage_dir: config.storage_dir.clone(),
+            #[cfg(unix)]
+            storage_dir_fd,
             dir_mode,
+            explicit_dir_mode: config.dir_mode,
             file_mode,
+            explicit_file_mode: config.file_mode,
             path1,
             path2,
         }))
@@ -276,34 +309,71 @@ impl AuditLog {
                 let Some(dir) = &self.storage_dir else {
                     return;
                 };
-                let day = dir.join(format!(
-                    "{:04}{:02}{:02}",
-                    stamp.year, stamp.month, stamp.day
-                ));
-                let minute = day.join(format!(
+                let day_name = format!("{:04}{:02}{:02}", stamp.year, stamp.month, stamp.day);
+                let minute_name = format!(
                     "{:04}{:02}{:02}-{:02}{:02}",
                     stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute
-                ));
-                if ensure_real_dir(dir).is_err()
-                    || create_single_dir(&day, self.dir_mode).is_err()
-                    || create_single_dir(&minute, self.dir_mode).is_err()
-                {
-                    tracing::warn!(dir = %minute.display(), "audit log directory not created");
-                    return;
-                }
+                );
                 let safe_id: String = unique_id
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
                     .collect();
-                let path = minute.join(format!(
+                let file_name = format!(
                     "{:04}{:02}{:02}-{:02}{:02}{:02}-{safe_id}",
                     stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute, stamp.second
-                ));
-                match SharedFile::open(&path, self.file_mode, true) {
-                    Ok(file) => file.append(record),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "audit log file not written");
+                );
+                let path = dir.join(&day_name).join(&minute_name).join(&file_name);
+
+                #[cfg(unix)]
+                {
+                    let Some(root_fd) = &self.storage_dir_fd else {
                         return;
+                    };
+                    let Ok(day_fd) =
+                        root_fd.mkdir_open(&day_name, self.dir_mode, self.explicit_dir_mode)
+                    else {
+                        tracing::warn!(dir = %dir.join(&day_name).display(), "audit log directory not created");
+                        return;
+                    };
+                    let Ok(minute_fd) =
+                        day_fd.mkdir_open(&minute_name, self.dir_mode, self.explicit_dir_mode)
+                    else {
+                        tracing::warn!(dir = %dir.join(&day_name).join(&minute_name).display(), "audit log directory not created");
+                        return;
+                    };
+                    let mut file = match minute_fd.create_new_file(
+                        &file_name,
+                        self.file_mode,
+                        self.explicit_file_mode,
+                    ) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            tracing::warn!(path = %path.display(), error = %e, "audit log file not written");
+                            return;
+                        }
+                    };
+                    if let Err(e) = file.write_all(record) {
+                        tracing::warn!(path = %path.display(), error = %e, "audit log write failed");
+                        return;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let day = dir.join(&day_name);
+                    let minute = day.join(&minute_name);
+                    if ensure_real_dir(dir).is_err()
+                        || create_single_dir(&day, self.dir_mode).is_err()
+                        || create_single_dir(&minute, self.dir_mode).is_err()
+                    {
+                        tracing::warn!(dir = %minute.display(), "audit log directory not created");
+                        return;
+                    }
+                    match SharedFile::open(&path, self.file_mode, self.explicit_file_mode, true) {
+                        Ok(file) => file.append(record),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "audit log file not written");
+                            return;
+                        }
                     }
                 }
                 let digest = crate::transformations::digest::md5(record);
@@ -317,6 +387,7 @@ impl AuditLog {
     }
 }
 
+#[cfg(not(unix))]
 fn ensure_real_dir(dir: &std::path::Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(dir)
         .map_err(|e| Error::parse(format!("audit log directory {}: {e}", dir.display()), ""))?;
@@ -332,6 +403,7 @@ fn ensure_real_dir(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn create_single_dir(dir: &std::path::Path, mode: u32) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -354,14 +426,8 @@ fn create_single_dir(dir: &std::path::Path, mode: u32) -> Result<()> {
             ));
         }
     }
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(mode);
-    }
-    #[cfg(not(unix))]
     let _ = mode;
+    let builder = std::fs::DirBuilder::new();
     match builder.create(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ensure_real_dir(dir),
@@ -372,6 +438,7 @@ fn create_single_dir(dir: &std::path::Path, mode: u32) -> Result<()> {
     }
 }
 
+#[cfg(not(unix))]
 fn create_dir(dir: &PathBuf, mode: u32) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -394,15 +461,9 @@ fn create_dir(dir: &PathBuf, mode: u32) -> Result<()> {
             ));
         }
     }
+    let _ = mode;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(mode);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
     builder
         .create(dir)
         .map_err(|e| Error::parse(format!("audit log directory {}: {e}", dir.display()), ""))?;

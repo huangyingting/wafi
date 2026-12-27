@@ -106,6 +106,8 @@ SecRule GEO:LATITUDE "@beginsWith -8.05" "id:3,phase:1,pass""#,
     );
     let waf = ModSecurity::from_string(&rules).unwrap();
     assert_eq!(run(&waf, "200.249.12.31").0, ["1", "2", "3"]);
+    // P2-4: surrounding whitespace and IPv4-mapped IPv6 canonicalize to the IPv4 entry.
+    assert_eq!(run(&waf, "  ::ffff:200.249.12.31  ").0, ["1", "2", "3"]);
     // An address the database does not hold, and one that is no address.
     assert!(run(&waf, "10.0.0.1").0.is_empty());
     // No database, no match (as v3).

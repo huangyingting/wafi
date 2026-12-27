@@ -70,7 +70,12 @@ pub(crate) struct AuditHeaders {
 pub(crate) struct AuditSanitise {
     request_headers: HashSet<String>,
     response_headers: HashSet<String>,
+    /// Stored ASCII-lowercased so case-folded wire names and `json.<path>`
+    /// keys match consistently.
     args: HashSet<String>,
+    /// Cookie names (ASCII-lowercased) targeted by `sanitiseMatched` on
+    /// `REQUEST_COOKIES:<name>`.
+    cookies: HashSet<String>,
     /// Matched raw byte slices with `(keep_head, keep_tail)` unmasked bytes.
     matched_values: Vec<(Vec<u8>, usize, usize)>,
 }
@@ -86,11 +91,16 @@ impl AuditSanitise {
         if targeted {
             return vec![b'*'; raw.len().max(1)];
         }
-        self.mask_matched_slices(raw)
+        let intermediate = if request && lower == "cookie" && !self.cookies.is_empty() {
+            mask_cookie_header(raw, &self.cookies)
+        } else {
+            raw.to_vec()
+        };
+        self.mask_matched_slices(&intermediate)
     }
 
-    fn mask_uri(&self, raw: &[u8]) -> Vec<u8> {
-        let mut out = if self.args.is_empty() {
+    fn mask_uri(&self, raw: &[u8], separator: u8) -> Vec<u8> {
+        let out = if self.args.is_empty() {
             raw.to_vec()
         } else if let Some(q) = raw.iter().position(|&b| b == b'?') {
             let mut buf = Vec::with_capacity(raw.len());
@@ -100,29 +110,76 @@ impl AuditSanitise {
                 Some(f) => (&rest[..f], &rest[f..]),
                 None => (rest, &[][..]),
             };
-            buf.extend_from_slice(&mask_urlencoded_args(query, &self.args));
+            buf.extend_from_slice(&mask_urlencoded_args(query, &self.args, separator));
             buf.extend_from_slice(frag);
             buf
         } else {
             raw.to_vec()
         };
-        out = self.mask_matched_slices(&out);
-        out
+        self.mask_matched_slices(&out)
     }
 
-    fn mask_request_body(&self, raw: &[u8], content_type: Option<&str>) -> Vec<u8> {
-        let mut out = if self.args.is_empty() {
+    fn mask_request_body(&self, raw: &[u8], content_type: Option<&str>, separator: u8) -> Vec<u8> {
+        let out = if self.args.is_empty() {
             raw.to_vec()
         } else {
-            let ct = content_type.unwrap_or("").to_ascii_lowercase();
-            if ct.contains("json") || raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+            let ct_raw = content_type.unwrap_or("");
+            let ct = ct_raw.to_ascii_lowercase();
+            let first_non_ws = raw.iter().find(|b| !b.is_ascii_whitespace()).copied();
+            if ct.contains("multipart/form-data") {
+                mask_multipart_body(raw, ct_raw, &self.args)
+            } else if ct.contains("json") || matches!(first_non_ws, Some(b'{' | b'[')) {
                 mask_json_args(raw, &self.args)
             } else {
-                mask_urlencoded_args(raw, &self.args)
+                mask_urlencoded_args(raw, &self.args, separator)
             }
         };
-        out = self.mask_matched_slices(&out);
-        out
+        self.mask_matched_slices(&out)
+    }
+
+    fn mask_variable_value(
+        &self,
+        var_name: &str,
+        raw: &[u8],
+        content_type: Option<&str>,
+        separator: u8,
+    ) -> Vec<u8> {
+        let (prefix, key) = match var_name.split_once(':') {
+            Some((p, k)) => (p.to_ascii_uppercase(), Some(k)),
+            None => (var_name.to_ascii_uppercase(), None),
+        };
+        if let Some(k) = key {
+            let k_lower = k.to_ascii_lowercase();
+            match prefix.as_str() {
+                "REQUEST_HEADERS" => return self.mask_header_value(true, k, raw),
+                "RESPONSE_HEADERS" => return self.mask_header_value(false, k, raw),
+                "ARGS" | "ARGS_GET" | "ARGS_POST" => {
+                    let leaf = k_lower.rsplit('.').next().unwrap_or(&k_lower);
+                    if self.args.contains(&k_lower) || self.args.contains(leaf) {
+                        return vec![b'*'; raw.len().max(1)];
+                    }
+                }
+                "REQUEST_COOKIES" if self.cookies.contains(&k_lower) => {
+                    return vec![b'*'; raw.len().max(1)];
+                }
+                _ => {}
+            }
+        } else {
+            match prefix.as_str() {
+                "REQUEST_URI" | "REQUEST_URI_RAW" => return self.mask_uri(raw, separator),
+                "QUERY_STRING" => {
+                    let out = if self.args.is_empty() {
+                        raw.to_vec()
+                    } else {
+                        mask_urlencoded_args(raw, &self.args, separator)
+                    };
+                    return self.mask_matched_slices(&out);
+                }
+                "REQUEST_BODY" => return self.mask_request_body(raw, content_type, separator),
+                _ => {}
+            }
+        }
+        self.mask_matched_slices(raw)
     }
 
     fn mask_matched_slices(&self, raw: &[u8]) -> Vec<u8> {
@@ -131,43 +188,275 @@ impl AuditSanitise {
         }
         let mut out = raw.to_vec();
         for (needle, keep_head, keep_tail) in &self.matched_values {
-            if needle.is_empty() || needle.len() > out.len() {
-                continue;
-            }
-            let nlen = needle.len();
-            let (head, tail) = if keep_head.saturating_add(*keep_tail) >= nlen {
-                (0, 0)
-            } else {
-                (*keep_head, *keep_tail)
-            };
-            let mut i = 0;
-            while i + nlen <= out.len() {
-                if &out[i..i + nlen] == needle.as_slice() {
-                    for b in &mut out[i + head..i + nlen - tail] {
-                        *b = b'*';
-                    }
-                    i += nlen;
-                } else {
-                    i += 1;
-                }
-            }
+            mask_needle_in_bytes(&mut out, needle, *keep_head, *keep_tail);
         }
         out
     }
 }
 
-/// Mask `name=value` values in a query string or `application/x-www-form-urlencoded` body.
-fn mask_urlencoded_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
+/// Mask all case-insensitive direct, URL-encoded (`%XX`/`+`), and JSON-escaped
+/// (`\uXXXX`, `\"`, `\\`, ...) occurrences of `needle` inside `out`, keeping
+/// `keep_head` leading and `keep_tail` trailing decoded units unmasked.
+fn mask_needle_in_bytes(out: &mut [u8], needle: &[u8], keep_head: usize, keep_tail: usize) {
+    if needle.is_empty() || out.is_empty() {
+        return;
+    }
+    let nlen = needle.len();
+    let (head, tail) = if keep_head.saturating_add(keep_tail) >= nlen {
+        (0, 0)
+    } else {
+        (keep_head, keep_tail)
+    };
+    // 1. Direct ASCII case-insensitive substring match.
+    if nlen <= out.len() {
+        let mut i = 0;
+        while i + nlen <= out.len() {
+            if out[i..i + nlen].eq_ignore_ascii_case(needle) {
+                for b in &mut out[i + head..i + nlen - tail] {
+                    *b = b'*';
+                }
+                i += nlen;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    // 2. URL-encoded (`%XX` / `+`) wire representation match.
+    if out.iter().any(|&b| b == b'%' || b == b'+') {
+        let (decoded, spans) = decode_urlencoded_with_spans(out);
+        mask_via_decoded_spans(out, &decoded, &spans, needle, head, tail);
+    }
+    // 3. JSON-escaped (`\uXXXX` / `\"` / `\\` / ...) wire representation match.
+    if out.contains(&b'\\') {
+        let (decoded, spans) = decode_json_escapes_with_spans(out);
+        mask_via_decoded_spans(out, &decoded, &spans, needle, head, tail);
+    }
+}
+
+fn mask_via_decoded_spans(
+    out: &mut [u8],
+    decoded: &[u8],
+    spans: &[(usize, usize)],
+    needle: &[u8],
+    head: usize,
+    tail: usize,
+) {
+    let nlen = needle.len();
+    if nlen == 0 || nlen > decoded.len() {
+        return;
+    }
+    let mut i = 0;
+    while i + nlen <= decoded.len() {
+        if decoded[i..i + nlen].eq_ignore_ascii_case(needle) {
+            let mask_start = i + head;
+            let mask_end = i + nlen - tail;
+            if mask_start < mask_end {
+                let raw_start = spans[mask_start].0;
+                let raw_end = spans[mask_end - 1].1;
+                for b in &mut out[raw_start..raw_end] {
+                    *b = b'*';
+                }
+            }
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_urlencoded_with_spans(raw: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut spans = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'+' {
+            decoded.push(b' ');
+            spans.push((i, i + 1));
+            i += 1;
+        } else if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                decoded.push((hi << 4) | lo);
+                spans.push((i, i + 3));
+                i += 3;
+                continue;
+            }
+            decoded.push(raw[i]);
+            spans.push((i, i + 1));
+            i += 1;
+        } else {
+            decoded.push(raw[i]);
+            spans.push((i, i + 1));
+            i += 1;
+        }
+    }
+    (decoded, spans)
+}
+
+fn parse_u16_hex(slice: &[u8]) -> Option<u16> {
+    if slice.len() < 4 {
+        return None;
+    }
+    let a = u16::from(hex_val(slice[0])?);
+    let b = u16::from(hex_val(slice[1])?);
+    let c = u16::from(hex_val(slice[2])?);
+    let d = u16::from(hex_val(slice[3])?);
+    Some((a << 12) | (b << 8) | (c << 4) | d)
+}
+
+fn decode_json_escapes_with_spans(raw: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut spans = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            let start = i;
+            match raw[i + 1] {
+                b'"' => {
+                    decoded.push(b'"');
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    decoded.push(b'\\');
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                b'/' => {
+                    decoded.push(b'/');
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                b'b' => {
+                    decoded.push(0x08);
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                b'f' => {
+                    decoded.push(0x0c);
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                b'n' => {
+                    decoded.push(b'\n');
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    decoded.push(b'\r');
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    decoded.push(b'\t');
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                b'u' if i + 6 <= raw.len() => {
+                    if let Some(code) = parse_u16_hex(&raw[i + 2..i + 6]) {
+                        let (ch, end) = if (0xD800..=0xDBFF).contains(&code)
+                            && i + 12 <= raw.len()
+                            && &raw[i + 6..i + 8] == b"\\u"
+                        {
+                            if let Some(low) = parse_u16_hex(&raw[i + 8..i + 12]) {
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let cp = 0x10000
+                                        + ((u32::from(code) - 0xD800) << 10)
+                                        + (u32::from(low) - 0xDC00);
+                                    (char::from_u32(cp), i + 12)
+                                } else {
+                                    (char::from_u32(u32::from(code)), i + 6)
+                                }
+                            } else {
+                                (char::from_u32(u32::from(code)), i + 6)
+                            }
+                        } else {
+                            (char::from_u32(u32::from(code)), i + 6)
+                        };
+                        if let Some(c) = ch {
+                            let mut buf = [0u8; 4];
+                            for &b in c.encode_utf8(&mut buf).as_bytes() {
+                                decoded.push(b);
+                                spans.push((start, end));
+                            }
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        decoded.push(raw[i]);
+        spans.push((i, i + 1));
+        i += 1;
+    }
+    (decoded, spans)
+}
+
+fn unescape_json_string(raw: &[u8]) -> String {
+    let (decoded, _) = decode_json_escapes_with_spans(raw);
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Mask targeted cookie values inside a raw `Cookie:` header (`a=1; secret=val`).
+fn mask_cookie_header(raw: &[u8], cookies: &HashSet<String>) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
-    for (idx, part) in raw.split(|&b| b == b'&').enumerate() {
+    for (idx, pair) in raw.split(|&b| b == b';').enumerate() {
         if idx > 0 {
-            out.push(b'&');
+            out.push(b';');
+        }
+        if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+            let name_bytes = &pair[..eq];
+            let val_bytes = &pair[eq + 1..];
+            let name_lower = String::from_utf8_lossy(name_bytes)
+                .trim()
+                .to_ascii_lowercase();
+            if cookies.contains(&name_lower) {
+                out.extend_from_slice(name_bytes);
+                out.push(b'=');
+                out.resize(out.len() + val_bytes.len().max(1), b'*');
+            } else {
+                out.extend_from_slice(pair);
+            }
+        } else {
+            out.extend_from_slice(pair);
+        }
+    }
+    out
+}
+
+/// Mask `name=value` values in a query string or `application/x-www-form-urlencoded` body,
+/// respecting `SecArgumentSeparator`, URL-encoded keys, and ASCII case folding.
+fn mask_urlencoded_args(raw: &[u8], args: &HashSet<String>, separator: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, part) in raw.split(|&b| b == separator).enumerate() {
+        if idx > 0 {
+            out.push(separator);
         }
         if let Some(eq) = part.iter().position(|&b| b == b'=') {
             let key = &part[..eq];
             let val = &part[eq + 1..];
-            let key_str = String::from_utf8_lossy(key);
-            if args.contains(key_str.as_ref()) {
+            let raw_key_lower = String::from_utf8_lossy(key).to_ascii_lowercase();
+            let (decoded_key, _) = decode_urlencoded_with_spans(key);
+            let decoded_key_lower = String::from_utf8_lossy(&decoded_key).to_ascii_lowercase();
+            if args.contains(&raw_key_lower) || args.contains(&decoded_key_lower) {
                 out.extend_from_slice(key);
                 out.push(b'=');
                 out.resize(out.len() + val.len().max(1), b'*');
@@ -181,56 +470,247 @@ fn mask_urlencoded_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
     out
 }
 
-/// Mask `"key": "value"` / `"key": literal` values for targeted keys in JSON bodies.
-fn mask_json_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
-    let mut out = raw.to_vec();
-    let mut i = 0;
-    while i < out.len() {
-        if out[i] != b'"' {
-            i += 1;
+/// Extract the multipart boundary token from a `Content-Type` header value.
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    let lower = content_type.to_ascii_lowercase();
+    let idx = lower.find("boundary")?;
+    let mut rest = content_type[idx + "boundary".len()..].trim_start();
+    rest = rest.strip_prefix('=')?.trim_start();
+    let boundary = if let Some(after_quote) = rest.strip_prefix('"') {
+        let end = after_quote.find('"').unwrap_or(after_quote.len());
+        &after_quote[..end]
+    } else {
+        let end = rest
+            .find(|c: char| c == ';' || c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        &rest[..end]
+    };
+    if boundary.is_empty() {
+        None
+    } else {
+        Some(boundary.to_string())
+    }
+}
+
+/// Extract `name="..."` / `name=...` from a multipart part's header block.
+fn extract_multipart_field_name(headers: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(headers);
+    for line in text.lines() {
+        let Some((hdr_name, hdr_val)) = line.split_once(':') else {
+            continue;
+        };
+        if !hdr_name.trim().eq_ignore_ascii_case("content-disposition") {
             continue;
         }
-        let key_start = i + 1;
-        let Some(key_end) = find_json_string_end(&out, key_start) else {
-            break;
-        };
-        let key = String::from_utf8_lossy(&out[key_start..key_end]).into_owned();
-        let mut j = key_end + 1;
-        while j < out.len() && out[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j < out.len() && out[j] == b':' {
-            j += 1;
-            while j < out.len() && out[j].is_ascii_whitespace() {
-                j += 1;
+        for param in hdr_val.split(';').skip(1) {
+            let Some((k, v)) = param.split_once('=') else {
+                continue;
+            };
+            if !k.trim().eq_ignore_ascii_case("name") {
+                continue;
             }
-            if args.contains(&key) && j < out.len() {
-                if out[j] == b'"' {
-                    if let Some(val_end) = find_json_string_end(&out, j + 1) {
-                        for b in &mut out[j + 1..val_end] {
-                            *b = b'*';
+            let v = v.trim();
+            if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                let mut unescaped = String::with_capacity(inner.len());
+                let mut chars = inner.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        if let Some(n) = chars.next() {
+                            unescaped.push(n);
                         }
-                        i = val_end + 1;
-                        continue;
+                    } else {
+                        unescaped.push(c);
                     }
-                } else if !matches!(out[j], b'{' | b'[') {
-                    let val_start = j;
-                    while j < out.len()
-                        && !matches!(out[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-                    {
-                        j += 1;
-                    }
-                    for b in &mut out[val_start..j] {
-                        *b = b'*';
-                    }
-                    i = j;
-                    continue;
+                }
+                return Some(unescaped);
+            }
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// Mask body bytes of targeted field names inside a `multipart/form-data` body.
+fn mask_multipart_body(raw: &[u8], content_type: &str, args: &HashSet<String>) -> Vec<u8> {
+    let Some(boundary) = extract_multipart_boundary(content_type) else {
+        return raw.to_vec();
+    };
+    let mut delim = Vec::with_capacity(boundary.len() + 2);
+    delim.extend_from_slice(b"--");
+    delim.extend_from_slice(boundary.as_bytes());
+
+    let positions: Vec<usize> = memchr::memmem::find_iter(raw, &delim).collect();
+    if positions.is_empty() {
+        return raw.to_vec();
+    }
+
+    let mut out = raw.to_vec();
+    for (idx, &start) in positions.iter().enumerate() {
+        let after_delim = start + delim.len();
+        if raw.get(after_delim..after_delim + 2) == Some(b"--") {
+            break;
+        }
+        let part_start = if raw.get(after_delim..after_delim + 2) == Some(b"\r\n") {
+            after_delim + 2
+        } else if raw.get(after_delim) == Some(&b'\n') {
+            after_delim + 1
+        } else {
+            continue;
+        };
+        let next_boundary = positions.get(idx + 1).copied().unwrap_or(raw.len());
+        let part_end = if next_boundary >= part_start + 2
+            && &raw[next_boundary - 2..next_boundary] == b"\r\n"
+        {
+            next_boundary - 2
+        } else if next_boundary > part_start && raw[next_boundary - 1] == b'\n' {
+            next_boundary - 1
+        } else {
+            next_boundary
+        };
+        if part_start >= part_end {
+            continue;
+        }
+        let part = &raw[part_start..part_end];
+        let (hdr_len, body_rel) = if let Some(p) = memchr::memmem::find(part, b"\r\n\r\n") {
+            (p, p + 4)
+        } else if let Some(p) = memchr::memmem::find(part, b"\n\n") {
+            (p, p + 2)
+        } else {
+            continue;
+        };
+        if let Some(name) = extract_multipart_field_name(&part[..hdr_len]) {
+            if args.contains(&name.to_ascii_lowercase()) {
+                for b in &mut out[part_start + body_rel..part_end] {
+                    *b = b'*';
                 }
             }
         }
-        i = key_end + 1;
     }
     out
+}
+
+/// Mask values for targeted keys (`<leaf>` or `json.<path>`, case-insensitive,
+/// with `\uXXXX` and JSON escape decoding) across JSON objects and arrays,
+/// including nested objects/arrays under a targeted key.
+fn mask_json_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
+    let mut out = raw.to_vec();
+    let mut path = String::from("json");
+    let _ = mask_json_value(&mut out, 0, &mut path, args, false, 0);
+    out
+}
+
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn mask_json_value(
+    out: &mut [u8],
+    pos: usize,
+    path: &mut String,
+    args: &HashSet<String>,
+    mask_all: bool,
+    depth: usize,
+) -> Option<usize> {
+    if depth > 128 {
+        return None;
+    }
+    let i = skip_json_ws(out, pos);
+    let b = *out.get(i)?;
+    match b {
+        b'"' => match find_json_string_end(out, i + 1) {
+            Some(end) => {
+                if mask_all {
+                    for slot in &mut out[i + 1..end] {
+                        *slot = b'*';
+                    }
+                }
+                Some(end + 1)
+            }
+            None => {
+                if mask_all {
+                    for slot in &mut out[i + 1..] {
+                        *slot = b'*';
+                    }
+                }
+                None
+            }
+        },
+        b'{' => {
+            let mut cur = skip_json_ws(out, i + 1);
+            if out.get(cur) == Some(&b'}') {
+                return Some(cur + 1);
+            }
+            loop {
+                cur = skip_json_ws(out, cur);
+                if out.get(cur) != Some(&b'"') {
+                    return None;
+                }
+                let key_end = find_json_string_end(out, cur + 1)?;
+                let leaf_lower = unescape_json_string(&out[cur + 1..key_end]).to_ascii_lowercase();
+                let saved_len = path.len();
+                path.push('.');
+                path.push_str(&leaf_lower);
+                let matched =
+                    mask_all || args.contains(&leaf_lower) || args.contains(path.as_str());
+
+                cur = skip_json_ws(out, key_end + 1);
+                if out.get(cur) != Some(&b':') {
+                    path.truncate(saved_len);
+                    return None;
+                }
+                let next = mask_json_value(out, cur + 1, path, args, matched, depth + 1);
+                path.truncate(saved_len);
+                cur = skip_json_ws(out, next?);
+                match out.get(cur) {
+                    Some(&b',') => cur += 1,
+                    Some(&b'}') => return Some(cur + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            let mut cur = skip_json_ws(out, i + 1);
+            if out.get(cur) == Some(&b']') {
+                return Some(cur + 1);
+            }
+            let mut idx = 0usize;
+            loop {
+                cur = skip_json_ws(out, cur);
+                let saved_len = path.len();
+                {
+                    use std::fmt::Write;
+                    let _ = write!(path, ".{idx}");
+                }
+                let matched = mask_all || args.contains(path.as_str());
+                let next = mask_json_value(out, cur, path, args, matched, depth + 1);
+                path.truncate(saved_len);
+                cur = skip_json_ws(out, next?);
+                idx += 1;
+                match out.get(cur) {
+                    Some(&b',') => cur += 1,
+                    Some(&b']') => return Some(cur + 1),
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            let mut end = i;
+            while end < out.len()
+                && !matches!(out[end], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                end += 1;
+            }
+            if mask_all {
+                for slot in &mut out[i..end] {
+                    *slot = b'*';
+                }
+            }
+            Some(end)
+        }
+    }
 }
 
 fn find_json_string_end(bytes: &[u8], mut i: usize) -> Option<usize> {
@@ -246,6 +726,24 @@ fn find_json_string_end(bytes: &[u8], mut i: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Neutralize CR, LF, NUL, and control characters on a single native audit log
+/// line (Parts A, B, F) so attacker-controlled values can never forge new
+/// headers or section boundary markers (`--<boundary>-X--`).
+fn escape_native_line(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for &b in raw {
+        if (b < 0x20 && b != b'\t') || b == 0x7f {
+            use std::fmt::Write;
+            let mut tmp = String::with_capacity(4);
+            let _ = write!(tmp, "\\x{b:02x}");
+            out.extend_from_slice(tmp.as_bytes());
+        } else {
+            out.push(b);
+        }
+    }
+    out
 }
 
 /// Escape an unquoted space-delimited field for the concurrent audit index
@@ -301,7 +799,7 @@ impl Transaction {
                     sanitise.response_headers.insert(name.to_ascii_lowercase());
                 }
                 SanitiseOp::Arg(name) => {
-                    sanitise.args.insert(name.clone());
+                    sanitise.args.insert(name.to_ascii_lowercase());
                 }
                 SanitiseOp::Matched => {
                     for (var_name, value) in &self.matched_vars {
@@ -314,7 +812,9 @@ impl Transaction {
                             .or_else(|| var_name.strip_prefix("ARGS_GET:"))
                             .or_else(|| var_name.strip_prefix("ARGS_POST:"))
                         {
-                            sanitise.args.insert(arg.to_string());
+                            sanitise.args.insert(arg.to_ascii_lowercase());
+                        } else if let Some(cookie) = var_name.strip_prefix("REQUEST_COOKIES:") {
+                            sanitise.cookies.insert(cookie.to_ascii_lowercase());
                         }
                         let raw = bytes(value).into_owned();
                         if !raw.is_empty() {
@@ -334,10 +834,30 @@ impl Transaction {
         }
     }
 
+    fn audit_arg_separator(&self) -> u8 {
+        self.request.limits.argument_separator.unwrap_or(b'&')
+    }
+
+    fn audit_content_type(&self) -> Option<&str> {
+        self.request
+            .headers
+            .values("content-type")
+            .first()
+            .map(String::as_str)
+    }
+
     fn audit_uri(&self) -> Vec<u8> {
         let raw = bytes(&self.request.uri_raw);
         match &self.sanitise {
-            Some(s) => s.mask_uri(&raw),
+            Some(s) => s.mask_uri(&raw, self.audit_arg_separator()),
+            None => raw.into_owned(),
+        }
+    }
+
+    fn audit_path(&self) -> Vec<u8> {
+        let raw = bytes(&self.request.path);
+        match &self.sanitise {
+            Some(s) => s.mask_matched_slices(&raw),
             None => raw.into_owned(),
         }
     }
@@ -352,15 +872,11 @@ impl Transaction {
 
     fn audit_request_body(&self) -> Vec<u8> {
         match &self.sanitise {
-            Some(s) => {
-                let ct = self
-                    .request
-                    .headers
-                    .values("content-type")
-                    .first()
-                    .map(String::as_str);
-                s.mask_request_body(&self.request.body, ct)
-            }
+            Some(s) => s.mask_request_body(
+                &self.request.body,
+                self.audit_content_type(),
+                self.audit_arg_separator(),
+            ),
             None => self.request.body.clone(),
         }
     }
@@ -370,6 +886,89 @@ impl Transaction {
             Some(s) => s.mask_matched_slices(&self.response.body),
             None => self.response.body.clone(),
         }
+    }
+
+    /// Collect concrete secret values of any header, argument, or cookie
+    /// targeted by `sanitise*` actions on this transaction, longest first, so
+    /// rule messages (`msg`, `logdata`, `match`) never leak them unmasked.
+    fn targeted_secret_values(&self) -> Vec<Vec<u8>> {
+        let Some(s) = &self.sanitise else {
+            return Vec::new();
+        };
+        let mut secrets: Vec<Vec<u8>> = Vec::new();
+        for hdr in &s.request_headers {
+            for val in self.request.headers.values(hdr) {
+                let raw = bytes(val).into_owned();
+                if !raw.is_empty() {
+                    secrets.push(raw);
+                }
+            }
+        }
+        for hdr in &s.response_headers {
+            for val in self.response.headers.values(hdr) {
+                let raw = bytes(val).into_owned();
+                if !raw.is_empty() {
+                    secrets.push(raw);
+                }
+            }
+        }
+        if !s.args.is_empty() {
+            for (k, v) in self
+                .request
+                .args_get
+                .iter()
+                .chain(self.request.args_post.iter())
+            {
+                let k_lower = k.to_ascii_lowercase();
+                let leaf = k_lower.rsplit('.').next().unwrap_or(&k_lower);
+                if s.args.contains(&k_lower) || s.args.contains(leaf) {
+                    let raw = bytes(v).into_owned();
+                    if !raw.is_empty() {
+                        secrets.push(raw);
+                    }
+                }
+            }
+        }
+        if !s.cookies.is_empty() {
+            for (k, v) in self.request.cookies.iter() {
+                if s.cookies.contains(&k.to_ascii_lowercase()) {
+                    let raw = bytes(v).into_owned();
+                    if !raw.is_empty() {
+                        secrets.push(raw);
+                    }
+                }
+            }
+        }
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.dedup();
+        secrets
+    }
+
+    /// Mask an audit-log message string (`msg`, `data`, or matched value).
+    fn redact_audit_text(&self, text: &str, exact_var: Option<&str>) -> Vec<u8> {
+        let raw = bytes(text);
+        let Some(s) = &self.sanitise else {
+            return raw.into_owned();
+        };
+        let mut out = if let Some(var) = exact_var {
+            s.mask_variable_value(
+                var,
+                &raw,
+                self.audit_content_type(),
+                self.audit_arg_separator(),
+            )
+        } else {
+            s.mask_matched_slices(&raw)
+        };
+        for secret in self.targeted_secret_values() {
+            if out.eq_ignore_ascii_case(&secret) {
+                return vec![b'*'; out.len().max(1)];
+            }
+            if secret.len() >= 3 {
+                mask_needle_in_bytes(&mut out, &secret, 0, 0);
+            }
+        }
+        out
     }
 
     /// Keep a header as sent (`name` in its case), when the rule set has an
@@ -461,12 +1060,18 @@ impl Transaction {
     }
 
     fn host_name(&self) -> String {
-        self.request
+        let raw = self
+            .request
             .headers
             .values("host")
             .first()
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if raw.is_empty() {
+            raw
+        } else {
+            String::from_utf8_lossy(&self.audit_header_value(true, "host", &raw)).into_owned()
+        }
     }
 
     /// The rule behind `message`, if it is known.
@@ -476,7 +1081,8 @@ impl Transaction {
     }
 
     /// v3's `m_match` for `message`: what its rule's operator matched,
-    /// with the variable and value of its rule's first match.
+    /// with the variable and value of its rule's first match (masked per
+    /// `sanitise*`).
     fn match_text(&self, message: &RuleMessage) -> String {
         let Some(rule) = self.rule_of(message) else {
             return String::new();
@@ -493,11 +1099,20 @@ impl Transaction {
             .matched_data()
             .iter()
             .find(|d| d.rule_id.is_some() && d.rule_id == message.rule_id);
-        let (key, value) = matched.map_or(("", ""), |d| (d.variable.as_str(), d.value.as_str()));
-        let key = escape_quotes(&to_hex_if_needed(&bytes(key), false));
+        let (raw_key, raw_value) =
+            matched.map_or(("", ""), |d| (d.variable.as_str(), d.value.as_str()));
+        let key = escape_quotes(&to_hex_if_needed(&bytes(raw_key), false));
+        let masked_value = self.redact_audit_text(
+            raw_value,
+            if raw_key.is_empty() {
+                None
+            } else {
+                Some(raw_key)
+            },
+        );
         let value = escape_quotes(&String::from_utf8_lossy(&limit_to(
             100,
-            to_hex_if_needed(&bytes(value), false).as_bytes(),
+            to_hex_if_needed(&masked_value, false).as_bytes(),
         )));
         let param = String::from_utf8_lossy(&limit_to(200, rule.operator_spec.argument.as_bytes()))
             .into_owned();
@@ -505,6 +1120,24 @@ impl Transaction {
             "Matched \"Operator `{}' with parameter `{param}' against variable `{key}' (Value: `{value}' )",
             operator_name(rule.operator_spec.name)
         )
+    }
+
+    /// Build a `RuleMessage` copy with `msg` and `data` redacted per
+    /// `sanitise*` so Part H never leaks masked secrets.
+    fn redacted_message_log_line(&self, message: &RuleMessage) -> String {
+        if self.sanitise.is_none() {
+            return message.log_line();
+        }
+        let mut copy = message.clone();
+        if let Some(msg) = &message.msg {
+            let redacted = self.redact_audit_text(msg, None);
+            copy.msg = Some(crate::bytes::text(&redacted));
+        }
+        if let Some(data) = &message.data {
+            let redacted = self.redact_audit_text(data, None);
+            copy.data = Some(crate::bytes::text(&redacted));
+        }
+        copy.log_line()
     }
 
     /// v3's `RuleMessage::log(rm, 0, code)`: one line of printable ASCII.
@@ -527,8 +1160,8 @@ impl Transaction {
             .and_then(|r| r.source.clone())
             .map_or((String::new(), 0), |(file, line)| (file.to_string(), line));
         line.push_str(&format!(" [file \"{file}\"] [line \"{number}\"] "));
-        line.push_str(&message.log_line());
-        let uri = String::from_utf8_lossy(&limit_to(200, &bytes(&self.request.path))).into_owned();
+        line.push_str(&self.redacted_message_log_line(message));
+        let uri = String::from_utf8_lossy(&limit_to(200, &self.audit_path())).into_owned();
         line.push_str(&format!(
             " [hostname \"{}\"] [uri \"{}\"] [unique_id \"{}\"] [ref \"\"]",
             escape_quotes(&self.host_name()),
@@ -546,39 +1179,37 @@ impl Transaction {
         status: u16,
         messages: &[RuleMessage],
     ) -> Vec<u8> {
-        const ALPHANUM: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-        let boundary: String = (0..8)
-            .map(|_| char::from(ALPHANUM[wafi_common::rand::usize(..ALPHANUM.len())]))
-            .collect();
-        let trailer = format!("-{boundary}--");
         let prefix = audit.prefix.as_bytes();
-        let mut out = Vec::with_capacity(4096);
-        let line = |out: &mut Vec<u8>, text: &[u8]| {
-            out.extend_from_slice(prefix);
-            out.extend_from_slice(text);
-            out.push(b'\n');
+        let append_line = |buf: &mut Vec<u8>, text: &[u8]| {
+            buf.extend_from_slice(prefix);
+            buf.extend_from_slice(text);
+            buf.push(b'\n');
         };
-        let header = |out: &mut Vec<u8>, part: char| {
-            out.extend_from_slice(prefix);
-            out.extend_from_slice(format!("--{trailer}-{part}--\n").as_bytes());
+        let append_safe_line = |buf: &mut Vec<u8>, text: &[u8]| {
+            append_line(buf, &escape_native_line(text));
         };
+
+        let mut sections: Vec<(char, Vec<u8>)> = Vec::with_capacity(11);
         let request = &self.request;
-        header(&mut out, 'A');
-        line(
-            &mut out,
-            format!(
-                "{} {} {} {} {} {}",
-                stamp.bracketed(),
-                request.unique_id,
-                request.client_ip,
-                request.client_port,
-                request.server_addr,
-                request.server_port
-            )
-            .as_bytes(),
-        );
+        {
+            let mut body = Vec::new();
+            append_safe_line(
+                &mut body,
+                format!(
+                    "{} {} {} {} {} {}",
+                    stamp.bracketed(),
+                    request.unique_id,
+                    request.client_ip,
+                    request.client_port,
+                    request.server_addr,
+                    request.server_port
+                )
+                .as_bytes(),
+            );
+            sections.push(('A', body));
+        }
         if has('B') {
-            header(&mut out, 'B');
+            let mut body = Vec::new();
             let method = if request.method.is_empty() {
                 "-"
             } else {
@@ -588,62 +1219,97 @@ impl Transaction {
             first.push(b' ');
             first.extend_from_slice(&self.audit_uri());
             first.extend_from_slice(format!(" HTTP/{}", self.http_version()).as_bytes());
-            line(&mut out, &first);
+            append_safe_line(&mut body, &first);
             for (name, value) in self.sent_headers(true) {
                 let mut text = bytes(name).into_owned();
                 text.extend_from_slice(b": ");
                 text.extend_from_slice(&self.audit_header_value(true, name, value));
-                line(&mut out, &text);
+                append_safe_line(&mut body, &text);
             }
-            line(&mut out, b"");
+            append_line(&mut body, b"");
+            sections.push(('B', body));
         }
         if has('C') && !request.body.is_empty() {
-            header(&mut out, 'C');
-            line(&mut out, &self.audit_request_body());
-            line(&mut out, b"");
+            let mut body = Vec::new();
+            append_line(
+                &mut body,
+                to_hex_if_needed(&self.audit_request_body(), false).as_bytes(),
+            );
+            append_line(&mut body, b"");
+            sections.push(('C', body));
         }
         if has('D') {
-            header(&mut out, 'D');
-            line(&mut out, b"");
+            let mut body = Vec::new();
+            append_line(&mut body, b"");
+            sections.push(('D', body));
         }
         if has('E') && !self.response.body.is_empty() {
-            header(&mut out, 'E');
-            line(
-                &mut out,
+            let mut body = Vec::new();
+            append_line(
+                &mut body,
                 to_hex_if_needed(&self.audit_response_body(), false).as_bytes(),
             );
-            line(&mut out, b"");
+            append_line(&mut body, b"");
+            sections.push(('E', body));
         }
         if has('F') {
-            header(&mut out, 'F');
-            line(
-                &mut out,
+            let mut body = Vec::new();
+            append_safe_line(
+                &mut body,
                 format!("HTTP/{} {status}", self.http_version()).as_bytes(),
             );
             for (name, value) in self.sent_headers(false) {
                 let mut text = bytes(name).into_owned();
                 text.extend_from_slice(b": ");
                 text.extend_from_slice(&self.audit_header_value(false, name, value));
-                line(&mut out, &text);
+                append_safe_line(&mut body, &text);
+            }
+            append_line(&mut body, b"");
+            sections.push(('F', body));
+        } else {
+            // Preserve the trailing blank separator line after the last section
+            // before G/H/Z even when F is disabled.
+            if let Some((_, last)) = sections.last_mut() {
+                append_line(last, b"");
             }
         }
-        line(&mut out, b"");
         if has('G') {
-            header(&mut out, 'G');
-            out.push(b'\n');
+            sections.push(('G', vec![b'\n']));
         }
         if has('H') {
-            header(&mut out, 'H');
+            let mut body = Vec::new();
             for message in messages {
-                line(&mut out, self.message_line(message, status).as_bytes());
+                append_line(&mut body, self.message_line(message, status).as_bytes());
             }
-            line(&mut out, b"");
+            append_line(&mut body, b"");
+            sections.push(('H', body));
         }
         for part in ['I', 'J', 'K'] {
             if has(part) {
-                header(&mut out, part);
-                line(&mut out, b"");
+                let mut body = Vec::new();
+                append_line(&mut body, b"");
+                sections.push((part, body));
             }
+        }
+
+        // Generate a CSPRNG boundary guaranteed not to collide with any byte
+        // sequence inside the serialized record sections.
+        let boundary = loop {
+            let candidate = wafi_common::rand::csprng_alnum(8);
+            let needle = candidate.as_bytes();
+            if sections
+                .iter()
+                .all(|(_, body)| memchr::memmem::find(body, needle).is_none())
+            {
+                break candidate;
+            }
+        };
+        let trailer = format!("-{boundary}--");
+        let mut out = Vec::with_capacity(4096);
+        for (part, body) in sections {
+            out.extend_from_slice(prefix);
+            out.extend_from_slice(format!("--{trailer}-{part}--\n").as_bytes());
+            out.extend_from_slice(&body);
         }
         out.extend_from_slice(prefix);
         out.extend_from_slice(format!("--{trailer}-Z--\n\n").as_bytes());
@@ -771,11 +1437,9 @@ impl Transaction {
                 }
                 let rule = self.rule_of(message);
                 out.push(b'{');
-                field(
-                    &mut out,
-                    "message",
-                    &bytes(message.msg.as_deref().unwrap_or("")),
-                );
+                let redacted_msg =
+                    self.redact_audit_text(message.msg.as_deref().unwrap_or(""), None);
+                field(&mut out, "message", &redacted_msg);
                 key(&mut out, "details");
                 out.push(b'{');
                 field(&mut out, "match", &bytes(&self.match_text(message)));
@@ -790,11 +1454,12 @@ impl Transaction {
                     .map_or((String::new(), 0), |(file, line)| (file.to_string(), line));
                 field(&mut out, "file", file.as_bytes());
                 field(&mut out, "lineNumber", line.to_string().as_bytes());
+                let redacted_data =
+                    self.redact_audit_text(message.data.as_deref().unwrap_or(""), None);
                 field(
                     &mut out,
                     "data",
-                    to_hex_if_needed(&bytes(message.data.as_deref().unwrap_or("")), false)
-                        .as_bytes(),
+                    to_hex_if_needed(&redacted_data, false).as_bytes(),
                 );
                 field(
                     &mut out,

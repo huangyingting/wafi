@@ -811,3 +811,177 @@ SecRule ARGS:q "@rxGlobal (a+)+$" "id:9040,phase:1,pass,capture""#,
         );
     }
 }
+
+/// 7. Pass-2 security hardening invariants:
+///    - P2-3: `!@rxGlobal` whole-value matching (no multiline newline bypass)
+///    - P2-5: Multipart QP trailing SP/HTAB before soft breaks + lenient Base64
+///    - P2-6: Cookie names with trailing whitespace before `=`
+///    - P2-7: `@restpath` strips `#fragment` on `REQUEST_URI_RAW` and stops authority at `#`
+///    - P2-8: `@inspectFile` kills entire process group on timeout
+///    - P2-9: PCRE `(?x)` comments + POSIX `[[:...:]]` + `\Q...\E` quantifier binding
+///    - P2-13: `SecIgnoreRuleCompilationErrors` escaped/double quotes & `SecAction`
+#[test]
+fn modsec_pass2_operator_pcre_parser_and_cookie_invariants() {
+    // P2-3: `!@rxGlobal` must not split on newlines and let a second line smuggle a payload.
+    let ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRule ARGS:q \"!@rxGlobal ^[a-z]+$\" \"id:9200,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    let mut tx = ms.new_transaction();
+    tx.process_uri("/?q=good%0Aevil%3Cscript%3E", "GET", "HTTP/1.1")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "!@rxGlobal must evaluate whole value without line-splitting bypass"
+    );
+
+    // P2-5: Multipart QP trailing spaces before soft line break + unpadded Base64.
+    let ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule ARGS:p \"@contains ATTACK\" \"id:9210,phase:2,deny,status:403\"",
+    )
+    .unwrap();
+    let qp_body = concat!(
+        "--b1\r\n",
+        "Content-Disposition: form-data; name=\"p\"\r\n",
+        "Content-Transfer-Encoding: quoted-printable\r\n",
+        "\r\n",
+        "ATT=  \t\r\nACK\r\n",
+        "--b1--\r\n",
+    );
+    let mut tx = ms.new_transaction();
+    tx.process_uri("/u", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "multipart/form-data; boundary=b1")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(qp_body.as_bytes()).unwrap();
+    tx.process_request_body().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "multipart QP must strip RFC 2045 trailing SP/HTAB before soft line breaks"
+    );
+
+    // Unpadded Base64 ("ATTACK!" -> "QVRUQUNLIQ" without `==` padding, plus whitespace/junk).
+    let b64_body = concat!(
+        "--b1\r\n",
+        "Content-Disposition: form-data; name=\"p\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "QVRU\r\nQUNL IQ\r\n",
+        "--b1--\r\n",
+    );
+    let mut tx = ms.new_transaction();
+    tx.process_uri("/u", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "multipart/form-data; boundary=b1")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(b64_body.as_bytes()).unwrap();
+    tx.process_request_body().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "multipart Base64 must decode unpadded / MIME-wrapped bodies"
+    );
+
+    // P2-6: Cookie name with trailing space before `=` must still match REQUEST_COOKIES:session.
+    let ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRule REQUEST_COOKIES:session \"@contains evil\" \"id:9220,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    let mut tx = ms.new_transaction();
+    tx.process_uri("/", "GET", "HTTP/1.1").unwrap();
+    tx.add_request_header("Cookie", "session =evil_payload")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "Cookie: session =... must be inspectable under REQUEST_COOKIES:session"
+    );
+
+    // P2-7: `@restpath` against `REQUEST_URI_RAW` strips `#fragment` and stops authority at `#`.
+    let ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRule REQUEST_URI_RAW \"@restpath /users/{id}\" \"id:9230,phase:1,pass\"\n\
+         SecRule ARGS_PATH:id \"@streq admin\" \"id:9231,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    let mut tx = ms.new_transaction();
+    tx.process_uri("/users/admin#frag", "GET", "HTTP/1.1")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "@restpath on REQUEST_URI_RAW must strip #fragment"
+    );
+
+    // P2-9: PCRE `(?x)` `# (fake)` comments + POSIX `[[:alpha:](\x01)]` + `\Qabc\E+` binding.
+    use wafi_modsec::operators::Operator;
+    let rx_q = wafi_modsec::operators::RxOperator::new(r"\Qabc\E+").unwrap();
+    assert!(
+        rx_q.execute("abcc").matched,
+        r"\Qabc\E+ must apply `+` to `c` only (PCRE2 semantics)"
+    );
+    let rx_q_anchored = wafi_modsec::operators::RxOperator::new(r"^\Qabc\E+$").unwrap();
+    assert!(rx_q_anchored.execute("abccc").matched);
+    assert!(
+        !rx_q_anchored.execute("abcabc").matched,
+        r"^\Qabc\E+$ must not repeat whole quoted sequence"
+    );
+    assert!(
+        wafi_modsec::operators::RxOperator::new(r"(a)\1\Q\E+").is_err(),
+        r"quantifier after empty \Q\E must be rejected"
+    );
+    // `(?x)` comment containing `(` must not inflate group count and misparse `\10`.
+    let rx_x = wafi_modsec::operators::RxOperator::new("(?x)\n# ((((((((((\n(a)\\x08").unwrap();
+    assert!(rx_x.execute("a\x08").matched);
+    // Nested POSIX class `[[:alpha:]]` must not prematurely close `[...]` in byte_escapes/count_groups.
+    let rx_posix = wafi_modsec::operators::RxOperator::new(r"[[:alpha:]\x00](a)\1").unwrap();
+    assert!(rx_posix.execute("\x00aa").matched);
+    assert!(rx_posix.execute("zaa").matched);
+
+    // P2-13: `SecIgnoreRuleCompilationErrors On` with lexer-unescaped `\'`,
+    // double-quoted values containing `,chain`, and `SecAction` after a failed chain.
+    let ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:x \"@unknownOp bad\" \"id:9250,phase:1,deny,msg:'Don\\'t fail, chain'\"\n\
+         SecRule ARGS:a \"@streq hit1\" \"id:9251,phase:1,deny,status:403\"\n\
+         SecRule ARGS:y \"@unknownOp bad\" \"id:9252,phase:1,deny,msg:\\\"bad,chain\\\"\"\n\
+         SecRule ARGS:b \"@streq hit2\" \"id:9253,phase:1,deny,status:403\"\n\
+         SecRule ARGS:z \"@unknownOp bad\" \"id:9254,phase:1,pass,chain\"\n\
+         SecAction \"id:9255,phase:1,pass,setvar:tx.ran=1\"\n\
+         SecRule TX:ran \"@streq 1\" \"id:9256,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    for (uri, label) in [
+        (
+            "/?a=hit1",
+            "rule after failed rule with escaped quote + `, chain`",
+        ),
+        (
+            "/?b=hit2",
+            "rule after failed rule with double-quoted `,chain`",
+        ),
+        (
+            "/?c=1",
+            "SecAction and subsequent SecRule after failed chain",
+        ),
+    ] {
+        let mut tx = ms.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P2-13 failed for: {label}"
+        );
+    }
+}

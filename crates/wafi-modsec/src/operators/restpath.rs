@@ -55,7 +55,8 @@ impl RestPathOperator {
         let value = crate::bytes::request_bytes(value);
         match variable {
             VariableName::RequestUriRaw => {
-                groups(&self.target, &canonical_path(&origin_form(&value)), true)
+                let raw = strip_fragment(&value);
+                groups(&self.target, &canonical_path(&origin_form(&raw)), true)
             }
             VariableName::RequestUri | VariableName::RequestFilename => {
                 let raw = crate::bytes::request_bytes(raw_target);
@@ -331,14 +332,22 @@ fn origin_form(uri: &[u8]) -> Vec<u8> {
     let rooted = |s: &[u8]| [b"/".as_slice(), s].concat();
     let Some(authority) = rest.strip_prefix(b"//") else {
         // No authority: the path and query follow the scheme.
+        if rest.first() == Some(&b'#') {
+            return b"/".to_vec();
+        }
         return if rest.is_empty() || rest[0] == b'?' {
             rooted(rest)
         } else {
             rest.to_vec()
         };
     };
-    match authority.iter().position(|&b| b == b'/' || b == b'?') {
+    match authority
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+    {
         None => b"/".to_vec(),
+        // Fragment terminates authority before any path.
+        Some(at) if authority[at] == b'#' => b"/".to_vec(),
         // No path before the query: origin form has at least "/".
         Some(at) if authority[at] == b'?' => rooted(&authority[at..]),
         Some(at) => authority[at..].to_vec(),

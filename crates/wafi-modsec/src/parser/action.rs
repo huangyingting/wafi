@@ -318,6 +318,59 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     Ok(actions)
 }
 
+/// Whether an actions argument declares the `chain` flow action, using the
+/// exact same quote- and parenthesis-aware splitting as [`parse_actions`] so
+/// escaped quotes already consumed by the lexer (`msg:'Don\'t...'`) or
+/// double-quoted values (`msg:"bad,chain"`) cannot misclassify chain state.
+pub(crate) fn actions_declare_chain(input: &str) -> bool {
+    let normalized = normalize_line_continuations(input);
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut quote_char = '"';
+    let mut paren_depth: u32 = 0;
+
+    let is_chain = |item: &str| {
+        let trimmed = item.trim();
+        let name = trimmed.split(':').next().unwrap_or("").trim();
+        name.eq_ignore_ascii_case("chain")
+    };
+
+    for c in normalized.chars() {
+        match c {
+            '"' | '\'' if !in_quotes => {
+                let starts_quoted_value = current
+                    .find(':')
+                    .is_some_and(|i| current[i + 1..].trim().is_empty());
+                if starts_quoted_value {
+                    in_quotes = true;
+                    quote_char = c;
+                }
+                current.push(c);
+            }
+            c if in_quotes && c == quote_char => {
+                in_quotes = false;
+                current.push(c);
+            }
+            '(' if !in_quotes => {
+                paren_depth += 1;
+                current.push(c);
+            }
+            ')' if !in_quotes => {
+                paren_depth = paren_depth.saturating_sub(1);
+                current.push(c);
+            }
+            ',' if !in_quotes && paren_depth == 0 => {
+                if is_chain(&current) {
+                    return true;
+                }
+                current.clear();
+            }
+            _ => current.push(c),
+        }
+    }
+    is_chain(&current)
+}
+
 /// Parse a single action.
 ///
 /// An action that is accepted but not executed is warned about. `proxy`,

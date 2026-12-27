@@ -537,12 +537,11 @@ impl Number {
             return a % b == 0;
         }
         let (x, y) = (self.parts(), m.parts());
+        // Fail closed instead of falling back to lossy IEEE-754 f64 division,
+        // where subnormal underflow (`0.0 / y`) or 53-bit rounding would
+        // bypass `multipleOf` constraints.
         if x.digits.len() > EXACT_DIGITS || y.digits.len() > EXACT_DIGITS {
-            let (Some(x), Some(y)) = (self.as_f64(), m.as_f64()) else {
-                return false;
-            };
-            let q = x / y;
-            return q.is_finite() && q.fract() == 0.0;
+            return false;
         }
         let a = Big::from_digits(&x.digits);
         let b = Big::from_digits(&y.digits);

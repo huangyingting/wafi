@@ -352,3 +352,222 @@ fn audit_index_escaping_json_utf8_sanitise_and_symlink_hardening() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn audit_pass2_sanitise_completeness_and_native_injection_hardening() {
+    // P2-10 + P2-11 + P2-12:
+    //  - Unconditional/pass-only sanitise rule runs (not skipped by Initial::acts_on_tx)
+    //  - match_text, message.msg, message.data, and hostname are all redacted
+    //  - URL-encoded keys + SecArgumentSeparator + case-folded keys are redacted
+    //  - JSON `\uXXXX` keys, `json.<path>`, nested objects/arrays, top-level arrays are redacted
+    //  - Multipart form fields are redacted
+    //  - REQUEST_COOKIES:<name> via sanitiseMatched is redacted in Cookie header + messages
+    //  - Wire-encoded `%XX`/`+` & case-folded matched values are redacted
+    let dir = scratch("pass2-sanitise");
+
+    // (a) Pass-only sanitiseArg + match_text/msg/data/hostname redaction + URL-encoded/separator/cookie/wire-encoded.
+    for fmt in ["Native", "JSON"] {
+        let log = dir.join(format!("a-{fmt}.log"));
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\nSecArgumentSeparator ;\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogFormat {fmt}\nSecAuditLogParts ABCHZ\n\
+             SecAction \"id:1,phase:1,pass,nolog,sanitiseArg:password,sanitiseRequestHeader:Host\"\n\
+             SecRule REQUEST_COOKIES:sid \"@rx .\" \"id:2,phase:1,pass,log,sanitiseMatched,msg:'cookie %{{MATCHED_VAR}}',logdata:'%{{MATCHED_VAR}}'\"\n\
+             SecRule ARGS:tok \"@rx .\" \"id:3,phase:2,pass,t:lowercase,log,sanitiseMatched,msg:'tok %{{MATCHED_VAR}}',logdata:'%{{MATCHED_VAR}}'\"\n\
+             SecRule ARGS:password \"@rx .\" \"id:4,phase:2,pass,log,msg:'pw %{{ARGS.password}}',logdata:'%{{MATCHED_VAR}}'\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri(
+            "/login?%70assword=TopSecretPw99;tok=Wire%3DSecret+Token",
+            "POST",
+            "HTTP/1.1",
+        )
+        .unwrap();
+        tx.add_request_header("Host", "secret-tenant.internal")
+            .unwrap();
+        tx.add_request_header("Cookie", "a=1; sid=CookieSecretXYZ; b=2")
+            .unwrap();
+        tx.add_request_header("Content-Type", "application/x-www-form-urlencoded")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(b"Password=BodySecretPw88;tok=Wire%3DSecret+Token")
+            .unwrap();
+        tx.process_request_body().unwrap();
+        tx.set_response_status(200, "HTTP/1.1");
+        tx.process_response_headers().unwrap();
+        tx.process_response_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for secret in [
+            "TopSecretPw99",
+            "BodySecretPw88",
+            "secret-tenant.internal",
+            "CookieSecretXYZ",
+            "Wire=Secret Token",
+            "Wire%3DSecret+Token",
+        ] {
+            assert!(
+                !text.contains(secret),
+                "{fmt}: secret {secret:?} leaked in audit log:\n{text}"
+            );
+        }
+    }
+
+    // (b) JSON bodies: `\uXXXX` keys, `json.<path>`, nested objects/arrays, top-level arrays.
+    for (name, body) in [
+        (
+            "nested",
+            r#"{"user":{"pass\u0077ord":"JsonSecret1"},"auth":{"tok":"NestedSecret2","arr":["ArrSecret3"]}}"#,
+        ),
+        ("top_array", r#"[{"password":"TopArraySecret4"}]"#),
+    ] {
+        let log = dir.join(format!("json-{name}.log"));
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecRule REQUEST_HEADERS:Content-Type \"^application/json\" \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"\n\
+             SecAction \"id:2,phase:1,pass,nolog,sanitiseArg:json.user.password,sanitiseArg:auth,sanitiseArg:password\"\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/api", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Host", "api.example").unwrap();
+        tx.add_request_header("Content-Type", "application/json")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.set_response_status(200, "HTTP/1.1");
+        tx.process_response_headers().unwrap();
+        tx.process_response_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for secret in [
+            "JsonSecret1",
+            "NestedSecret2",
+            "ArrSecret3",
+            "TopArraySecret4",
+        ] {
+            assert!(
+                !text.contains(secret),
+                "JSON ({name}): secret {secret:?} leaked:\n{text}"
+            );
+        }
+    }
+
+    // (c) Multipart form body redaction.
+    {
+        let log = dir.join("multipart.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAction \"id:1,phase:1,pass,nolog,sanitiseArg:password\"\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Host", "up.example").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b9")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        let mp = b"--b9\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nMpSecret99\r\n--b9--\r\n";
+        tx.append_request_body(mp).unwrap();
+        tx.process_request_body().unwrap();
+        tx.set_response_status(200, "HTTP/1.1");
+        tx.process_response_headers().unwrap();
+        tx.process_response_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            !text.contains("MpSecret99"),
+            "multipart field secret leaked:\n{text}"
+        );
+    }
+
+    // (d) P2-14: Native audit record blocks CR/LF/boundary injection in headers & Part C body.
+    {
+        let log = dir.join("native-inject.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCFHZ\n\
+             SecAuditLogPrefix \"[waf] \"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/x", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Host", "a.example\r\nX-Forged: 1")
+            .unwrap();
+        tx.add_request_header("Content-Type", "text/plain").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(b"line1\n---deadbeef---Z--\n---deadbeef---A--\nforged")
+            .unwrap();
+        tx.process_request_body().unwrap();
+        tx.set_response_status(200, "HTTP/1.1");
+        tx.process_response_headers().unwrap();
+        tx.process_response_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            text.lines()
+                .all(|l| l.is_empty() || l.starts_with("[waf] ")),
+            "every non-empty line in native log must carry audit prefix:\n{text}"
+        );
+        assert!(
+            !text.contains("\nX-Forged:"),
+            "header CR/LF injection must be escaped:\n{text}"
+        );
+        let z_lines = text.lines().filter(|l| l.ends_with("-Z--")).count();
+        assert_eq!(z_lines, 1, "exactly one Part Z trailer expected:\n{text}");
+    }
+
+    // (e) P2-15 (Unix): Concurrent audit storage refuses symlinked date subdirectories.
+    #[cfg(unix)]
+    {
+        let dir = scratch("pass2-concurrent-symlink");
+        let index = dir.join("index.log");
+        let storage = dir.join("store");
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        // Pre-plant a symlink for today's YYYYMMDD directory inside storage.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let days = (now / 86_400) as i64;
+        // Howard Hinnant civil-from-days algorithm (UTC, matching Stamp::of).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + i64::from(m <= 2);
+        let day_name = format!("{year:04}{m:02}{d:02}");
+        std::os::unix::fs::symlink(&victim, storage.join(&day_name)).unwrap();
+
+        let rules = format!(
+            "SecRuleEngine On\nSecAuditEngine On\nSecAuditLogType Concurrent\n\
+             SecAuditLog {}\nSecAuditLogStorageDir {}",
+            index.display(),
+            storage.display()
+        );
+        request(&rules, "/buy", "q=ok");
+        assert!(
+            std::fs::read_dir(&victim).unwrap().next().is_none(),
+            "concurrent audit log must refuse symlinked date subdir and leave victim empty"
+        );
+    }
+}

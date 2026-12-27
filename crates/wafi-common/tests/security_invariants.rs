@@ -713,4 +713,86 @@ fn cyclic_json_schema_unevaluated_and_mmdb_overflow_invariants() {
         mmdb::Reader::from_bytes(mmdb_buf).is_err(),
         "MMDB reader must reject node_count > u32::MAX"
     );
+
+    // (c) P2-1: `Graph::valid_check_tracked` must isolate parent/sibling
+    //     annotations from child `allOf`, `$ref`, `dependentSchemas`, and
+    //     `if`/`then`/`else` subschemas so a child's `unevaluatedProperties: false`
+    //     cannot be bypassed by properties evaluated in a parent or sibling.
+    let allof_isolation = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": { "a": { "type": "integer" } },
+        "allOf": [{
+            "properties": { "b": { "type": "integer" } },
+            "unevaluatedProperties": false
+        }]
+    });
+    let v_allof = json_schema::Validator::new(&allof_isolation).unwrap();
+    assert!(
+        !v_allof.is_valid(&parse(r#"{"a": 1, "b": 2}"#)),
+        "parent property `a` must not leak into allOf child's unevaluatedProperties: false"
+    );
+
+    let ref_isolation = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": {
+            "strict": {
+                "properties": { "b": { "type": "integer" } },
+                "unevaluatedProperties": false
+            }
+        },
+        "properties": { "a": { "type": "integer" } },
+        "$ref": "#/$defs/strict"
+    });
+    let v_ref = json_schema::Validator::new(&ref_isolation).unwrap();
+    assert!(
+        !v_ref.is_valid(&parse(r#"{"a": 1, "b": 2}"#)),
+        "parent property `a` must not leak into $ref target's unevaluatedProperties: false"
+    );
+
+    let dep_isolation = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": { "trigger": { "type": "boolean" } },
+        "dependentSchemas": {
+            "trigger": {
+                "properties": { "b": { "type": "integer" } },
+                "unevaluatedProperties": false
+            }
+        }
+    });
+    let v_dep = json_schema::Validator::new(&dep_isolation).unwrap();
+    assert!(
+        !v_dep.is_valid(&parse(r#"{"trigger": true, "b": 2}"#)),
+        "parent property `trigger` must not leak into dependentSchemas' unevaluatedProperties: false"
+    );
+
+    let if_isolation = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": { "a": { "type": "integer" } },
+        "if": { "properties": { "a": { "const": 1 } } },
+        "then": {
+            "properties": { "b": { "type": "integer" } },
+            "unevaluatedProperties": false
+        }
+    });
+    let v_if = json_schema::Validator::new(&if_isolation).unwrap();
+    assert!(
+        !v_if.is_valid(&parse(r#"{"a": 1, "b": 2}"#)),
+        "parent/if property `a` must not leak into then branch's unevaluatedProperties: false"
+    );
+
+    // (d) P2-2: `multipleOf` on >4096-digit numbers must fail closed rather than
+    //     falling back to lossy f64 division (where odd 4100-digit integers round
+    //     to even floats and falsely pass `multipleOf: 2`).
+    let mult_schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "number",
+        "multipleOf": 2
+    });
+    let v_mult = json_schema::Validator::new(&mult_schema).unwrap();
+    let odd_huge = format!("{}1", "2".repeat(4100));
+    let parsed_huge = json_schema::Value::parse_bytes_unique(odd_huge.as_bytes()).unwrap();
+    assert!(
+        !v_mult.is_valid(&parsed_huge),
+        "4101-digit odd integer must fail closed on multipleOf: 2 (no lossy f64 fallback)"
+    );
 }

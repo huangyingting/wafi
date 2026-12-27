@@ -400,6 +400,8 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
     let mut in_class = false;
     let mut class_first = false;
     let mut in_quote = false;
+    let mut extended = false;
+    let mut x_stack: Vec<bool> = Vec::new();
     let mut i = 0;
     while i < b.len() {
         if in_quote {
@@ -414,14 +416,66 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
             i += c.len_utf8();
             continue;
         }
+        if !in_class && extended && b[i] == b'#' {
+            let end = b[i + 1..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map_or(b.len(), |nl| i + nl + 2);
+            out.push_str(&pattern[i..end]);
+            i = end;
+            continue;
+        }
         if b[i] != b'\\' || i + 1 >= b.len() {
             match b[i] {
                 b'[' if !in_class => {
                     in_class = true;
                     class_first = true;
                 }
+                b'[' if in_class => {
+                    if let Some(end) = crate::pcre::posix_class_end(b, i) {
+                        out.push_str(&pattern[i..end]);
+                        class_first = false;
+                        i = end;
+                        continue;
+                    }
+                    class_first = false;
+                }
                 b'^' if in_class && class_first => {}
                 b']' if in_class && !class_first => in_class = false,
+                b'(' if !in_class => {
+                    let rest = &b[i + 1..];
+                    if rest.starts_with(b"?#") {
+                        let end = rest[2..]
+                            .iter()
+                            .position(|&c| c == b')')
+                            .map_or(b.len(), |close| i + 4 + close);
+                        out.push_str(&pattern[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    if let Some((x_change, scoped, consumed)) =
+                        crate::pcre::scan_inline_x_flag(rest)
+                    {
+                        if scoped {
+                            x_stack.push(extended);
+                            if let Some(x) = x_change {
+                                extended = x;
+                            }
+                        } else if let Some(x) = x_change {
+                            extended = x;
+                        }
+                        let end = i + 1 + consumed;
+                        out.push_str(&pattern[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    x_stack.push(extended);
+                }
+                b')' if !in_class => {
+                    if let Some(prev) = x_stack.pop() {
+                        extended = prev;
+                    }
+                }
                 _ if in_class => class_first = false,
                 _ => {}
             }
@@ -645,21 +699,8 @@ impl RxGlobalOperator {
 /// The most captures a match records: TX:0 to TX:9.
 const GLOBAL_CAPTURES: usize = 10;
 
-impl Operator for RxGlobalOperator {
-    fn minimum_match_widths(&self) -> Option<(usize, usize, usize)> {
-        self.rx.minimum_match_widths()
-    }
-
-    fn execute(&self, value: &str) -> OperatorResult {
-        let haystack = crate::bytes::request_bytes(value);
-        let haystack = &*haystack;
-        if self.rx.requirements.rule_out(haystack) {
-            return OperatorResult::no_match();
-        }
-        let Some(regex) = self.rx.get_regex() else {
-            return OperatorResult::no_match();
-        };
-        let regex = regex.for_haystack(haystack);
+impl RxGlobalOperator {
+    fn search_global(regex: crate::line_regex::Program<'_>, haystack: &[u8]) -> OperatorResult {
         let mut locations = regex.capture_locations();
         let mut budget = crate::line_regex::SearchBudget::new();
         let mut flat: Vec<String> = Vec::new();
@@ -696,9 +737,65 @@ impl Operator for RxGlobalOperator {
             matched_value: whole,
         }
     }
+}
+
+impl Operator for RxGlobalOperator {
+    fn minimum_match_widths(&self) -> Option<(usize, usize, usize)> {
+        self.rx.minimum_match_widths()
+    }
+
+    fn execute(&self, value: &str) -> OperatorResult {
+        let haystack = crate::bytes::request_bytes(value);
+        let haystack = &*haystack;
+        if self.rx.requirements.rule_out(haystack) {
+            return OperatorResult::no_match();
+        }
+        let Some(regex) = self.rx.get_regex() else {
+            return OperatorResult::no_match();
+        };
+        Self::search_global(regex.for_haystack(haystack), haystack)
+    }
+
+    fn execute_for_rule(&self, value: &str, negated: bool) -> OperatorResult {
+        if negated {
+            return self.rx.execute_for_rule(value, true);
+        }
+        self.execute(value)
+    }
+
+    fn execute_profiled(
+        &self,
+        value: &str,
+        negated: bool,
+        profile: &crate::bytes::Profile,
+    ) -> OperatorResult {
+        if negated {
+            return self.rx.execute_profiled(value, true, profile);
+        }
+        if self.rx.requirements.rule_out_profile(profile) {
+            return OperatorResult::no_match();
+        }
+        let Some(regex) = self.rx.get_regex() else {
+            return OperatorResult::no_match();
+        };
+        let haystack = profile.bytes(value);
+        Self::search_global(regex.for_lines(profile.has(b'\n')), &haystack)
+    }
+
+    fn rules_out_profile(&self, profile: &crate::bytes::Profile) -> bool {
+        self.rx.rules_out_profile(profile)
+    }
+
+    fn rules_out_bytes(&self, bytes: &[u8]) -> bool {
+        self.rx.rules_out_bytes(bytes)
+    }
 
     fn name(&self) -> &'static str {
         "rxGlobal"
+    }
+
+    fn supports_capture(&self) -> bool {
+        true
     }
 }
 
