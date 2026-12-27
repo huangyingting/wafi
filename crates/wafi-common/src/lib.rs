@@ -12,6 +12,7 @@ pub mod cli;
 pub mod codec;
 pub mod current;
 pub mod ecma_regex;
+pub mod find;
 pub mod form;
 pub mod future;
 pub mod gateway;

@@ -190,7 +190,7 @@ fn cstrcasecmp_with_null(a: &[u8], b: &[u8], n: usize) -> i32 {
         // fails on it too.
         return if a.eq_ignore_ascii_case(b) { 0 } else { 1 };
     }
-    if memchr::memchr(0, b).is_none() {
+    if wafi_common::find::byte(0, b).is_none() {
         // Longer than `a` with nothing to skip.
         return 1;
     }
@@ -411,7 +411,7 @@ fn libinjection_is_xss(s: &[u8], flags: Html5Flags) -> i32 {
             }
             Html5Type::TAG_COMMENT => {
                 // IE uses a "`" as a tag ending char
-                if memchr::memchr(b'`', token).is_some() {
+                if wafi_common::find::byte(b'`', token).is_some() {
                     return LIBINJECTION_RESULT_TRUE;
                 }
 
@@ -451,7 +451,7 @@ fn libinjection_xss(s: &[u8]) -> i32 {
     // enters them, on `<`), and without `=` no attribute value follows an
     // attribute name, so `attr` is always TYPE_NONE when a value is checked.
     // Most benign input (text, User-Agents, JSON) skips the five passes.
-    if memchr::memchr2(b'<', b'=', s).is_none() {
+    if wafi_common::find::byte2(b'<', b'=', s).is_none() {
         return LIBINJECTION_RESULT_FALSE;
     }
 

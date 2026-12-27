@@ -421,9 +421,8 @@ impl LineRegex {
     #[inline]
     pub(crate) fn for_haystack(&self, haystack: &[u8]) -> Program<'_> {
         match self {
-            Self::Automata { lines, .. } => {
-                self.for_lines(lines.is_some() && memchr::memchr(b'\n', haystack).is_some())
-            }
+            Self::Automata { lines, .. } => self
+                .for_lines(lines.is_some() && wafi_common::find::byte(b'\n', haystack).is_some()),
             Self::Backtrack { lines, .. } => Program::Backtrack(lines),
         }
     }

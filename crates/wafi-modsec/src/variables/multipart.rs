@@ -28,8 +28,6 @@
 //! Ported from the processor in PQCrypta/pqcrypta-proxy's vendored copy of
 //! this crate (Apache-2.0).
 
-use memchr::memmem;
-
 /// What the strict checks found, each backing a `MULTIPART_*` variable.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MultipartFlags {
@@ -331,7 +329,7 @@ fn is_space(c: u8) -> bool {
 
 /// The bytes before the first NUL: v3 compares boundary lines as C strings.
 fn until_nul(s: &[u8]) -> &[u8] {
-    memchr::memchr(0, s).map_or(s, |i| &s[..i])
+    wafi_common::find::byte(0, s).map_or(s, |i| &s[..i])
 }
 
 /// `s` without its trailing CRs and LFs (v3's `chomp`).
@@ -457,7 +455,7 @@ impl Current {
 struct Parser<'a> {
     boundary: &'a [u8],
     /// `--` and the boundary, anywhere in a line
-    finder: memmem::Finder<'static>,
+    finder: wafi_common::find::Finder,
     mp: &'a mut Multipart,
     current: Option<Current>,
     boundaries: usize,
@@ -484,7 +482,7 @@ impl<'a> Parser<'a> {
         let delimiter = [b"--", boundary.as_bytes()].concat();
         Parser {
             boundary: boundary.as_bytes(),
-            finder: memmem::Finder::new(&delimiter).into_owned(),
+            finder: wafi_common::find::Finder::new(&delimiter),
             mp,
             current: None,
             boundaries: 0,
@@ -504,7 +502,7 @@ impl<'a> Parser<'a> {
             return;
         }
         let mut pos = 0;
-        while let Some(i) = memchr::memchr(b'\n', &body[pos..]) {
+        while let Some(i) = wafi_common::find::byte(b'\n', &body[pos..]) {
             let line_start = pos;
             let line = &body[pos..=pos + i];
             pos += i + 1;
@@ -835,7 +833,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         current.end_line();
-        let Some(colon) = memchr::memchr(b':', line) else {
+        let Some(colon) = wafi_common::find::byte(b':', line) else {
             return Err(format!(
                 "Multipart: Invalid part header (colon missing): {}",
                 crate::bytes::text(line)
@@ -1755,13 +1753,14 @@ fn base64_valid_lines(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
     let mut accumulated = 0usize;
     let mut pos = 0usize;
     while pos < value.len() {
-        let (mut raw_line, is_eof_line, next_pos) = match memchr::memchr(b'\n', &value[pos..]) {
-            Some(rel) => {
-                let nl = pos + rel;
-                (&value[pos..nl], nl + 1 == value.len(), nl + 1)
-            }
-            None => (&value[pos..], false, value.len()),
-        };
+        let (mut raw_line, is_eof_line, next_pos) =
+            match wafi_common::find::byte(b'\n', &value[pos..]) {
+                Some(rel) => {
+                    let nl = pos + rel;
+                    (&value[pos..nl], nl + 1 == value.len(), nl + 1)
+                }
+                None => (&value[pos..], false, value.len()),
+            };
         pos = next_pos;
         if !started && raw_line.len() >= B64_BLOCK_SIZE2 {
             skipped_any = true;
@@ -1872,11 +1871,11 @@ fn quoted_printable(value: &[u8]) -> Vec<u8> {
 /// v3's `contains_rfc2047_encoded_word`: `=?charset?B?text?=` or `?Q?`, the
 /// charset any text without `?`, the text possibly empty.
 fn contains_rfc2047_encoded_word(s: &[u8]) -> bool {
-    let Some(last_end) = memmem::rfind(s, b"?=") else {
+    let Some(last_end) = wafi_common::find::sub_rev(s, b"?=") else {
         return false;
     };
-    for p in memmem::find_iter(s, b"=?") {
-        let Some(q) = memchr::memchr(b'?', &s[p + 2..]).map(|i| p + 2 + i) else {
+    for p in wafi_common::find::sub_iter(s, b"=?") {
+        let Some(q) = wafi_common::find::byte(b'?', &s[p + 2..]).map(|i| p + 2 + i) else {
             return false;
         };
         if q + 2 < s.len()

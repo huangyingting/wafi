@@ -33,7 +33,6 @@ regex-syntax = "0.8"
 regex-automata = "0.4"
 # Substring search over raw bytes (multipart boundaries). Already in the tree
 # through regex.
-memchr = "2.7"
 
 
 # JSON request body processor

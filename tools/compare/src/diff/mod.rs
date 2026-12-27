@@ -4,6 +4,7 @@
 //! deliberate ones.
 
 pub mod codec;
+pub mod find;
 pub mod httpdate;
 pub mod ipnet;
 pub mod sha256;

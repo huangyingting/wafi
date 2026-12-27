@@ -3138,7 +3138,6 @@ name = "wafi-modsec"
 version = "0.20.0"
 dependencies = [
  "libc",
- "memchr",
  "regex",
  "regex-automata",
  "regex-syntax",

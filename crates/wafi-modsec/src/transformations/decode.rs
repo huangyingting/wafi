@@ -11,7 +11,7 @@ use std::sync::Arc;
 #[inline(always)]
 fn lacks(bytes: &[u8], byte: u8) -> bool {
     if bytes.len() >= 64 {
-        return memchr::memchr(byte, bytes).is_none();
+        return wafi_common::find::byte(byte, bytes).is_none();
     }
     let (words, rest) = bytes.as_chunks::<8>();
     let pattern = u64::from_ne_bytes([byte; 8]);
@@ -25,7 +25,7 @@ fn lacks(bytes: &[u8], byte: u8) -> bool {
 #[inline(always)]
 fn lacks2(bytes: &[u8], one: u8, other: u8) -> bool {
     if bytes.len() >= 64 {
-        return memchr::memchr2(one, other, bytes).is_none();
+        return wafi_common::find::byte2(one, other, bytes).is_none();
     }
     let (words, rest) = bytes.as_chunks::<8>();
     let (p, q) = (u64::from_ne_bytes([one; 8]), u64::from_ne_bytes([other; 8]));
@@ -541,7 +541,7 @@ fn decode_entities(b: &[u8]) -> Option<Vec<u8>> {
             }
             at += 1;
         }
-        memchr::memchr(b'&', &b[at..]).map(|i| at + i)
+        wafi_common::find::byte(b'&', &b[at..]).map(|i| at + i)
     };
     while let Some(amp) = next(at) {
         match reference_at(b, amp) {
@@ -606,7 +606,7 @@ pub struct JsDecode;
 fn js_decode(input: &[u8], out: &mut Vec<u8>) {
     let mut run = 0;
     let mut i = 0;
-    while let Some(offset) = memchr::memchr(b'\\', &input[i..]) {
+    while let Some(offset) = wafi_common::find::byte(b'\\', &input[i..]) {
         let at = i + offset;
         let Some(&escaped) = input.get(at + 1) else {
             break;
@@ -699,7 +699,7 @@ pub struct CssDecode;
 fn css_decode(input: &[u8], out: &mut Vec<u8>) {
     let mut run = 0;
     let mut i = 0;
-    while let Some(offset) = memchr::memchr(b'\\', &input[i..]) {
+    while let Some(offset) = wafi_common::find::byte(b'\\', &input[i..]) {
         let at = i + offset;
         out.extend_from_slice(&input[run..at]);
         let start = at + 1;

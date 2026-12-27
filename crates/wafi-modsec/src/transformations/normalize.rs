@@ -337,10 +337,10 @@ fn normalize_path_inplace(val: &mut Vec<u8>, win: bool) -> bool {
 /// `.ssh/id_rsa` should see (Coraza's normalizePathWin does the same).
 fn strip_directory_streams(path: &[u8]) -> Option<Vec<u8>> {
     const SUFFIXES: [&[u8]; 2] = [b"::$INDEX_ALLOCATION", b":$I30:$INDEX_ALLOCATION"];
-    memchr::memchr(b'$', path)?;
+    wafi_common::find::byte(b'$', path)?;
     let mut out: Option<Vec<u8>> = None;
     let mut start = 0;
-    for sep in memchr::memchr2_iter(b'/', b'\\', path) {
+    for sep in wafi_common::find::byte2_iter(b'/', b'\\', path) {
         let segment = &path[start..sep];
         let cut = SUFFIXES.iter().find_map(|suffix| {
             let keep = segment.len().checked_sub(suffix.len())?;
@@ -445,7 +445,7 @@ fn strip_comments(input: &str, remove: bool) -> Cow<'_, str> {
                 i += 4;
             } else if remove && (at(i, b"--") || b[i] == b'#') {
                 changed = true;
-                i += memchr::memchr(b'\n', &b[i..]).unwrap_or(n - i);
+                i += wafi_common::find::byte(b'\n', &b[i..]).unwrap_or(n - i);
             } else {
                 out.push(b[i]);
                 i += 1;

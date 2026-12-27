@@ -39,6 +39,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::current` (values replaced as a whole: policy, keys, TLS clients) | arc-swap 1.9.5 | (behaviour: unit tests) | `sync` |
 | `wafi_common::sharded` (concurrent maps: per-client counters, bans, caches) | dashmap 6.2.1 | (behaviour: unit tests, against a `BTreeMap` model) | `sync` |
 | `wafi_common::future` (`join_all`, stream helpers, `AtomicWaker`) | futures-util 0.3.34 | (behaviour: unit tests) | (none: glue) |
+| `wafi_common::find` (the WAF's byte and byte-string searches; AVX2/SSE2/NEON kernels) | memchr 2.8.4 | `find.rs` | `find` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 
 ## Running the differential tests
@@ -179,6 +180,14 @@ describes its own. All of them:
 **JSON reader.**
 - Numbers are kept exactly (compared as serde_json holds them).
 - Ours reads numbers beyond f64's range.
+
+**Byte search.**
+- None in results. Speed (bench `find`): reverse, two- and three-byte
+  searches, counting, and byte strings with rare bytes (a multipart
+  boundary) are as fast or faster; a single byte forward is 10-20% slower
+  (dispatch), and a byte string whose rare bytes recur in near misses
+  (`the lazy cat` in text full of `the lazy dog`) about 1.7x slower: memchr
+  checks a vector's candidates without leaving its loop. To do.
 
 **JSON values.**
 - None: both read the same values (floats to the bit: this workspace's

@@ -64,7 +64,7 @@ pub(crate) fn text_cow(bytes: &[u8]) -> Cow<'_, str> {
             let mut out = String::with_capacity(bytes.len() + bytes.len() / 2);
             // One search of the whole value for a code point of the range,
             // rather than one per run of valid UTF-8
-            let escape = memchr::memchr_iter(0xEF, bytes)
+            let escape = wafi_common::find::byte_iter(0xEF, bytes)
                 .any(|i| matches!(bytes.get(i + 1), Some(0x9E | 0x9F)));
             for chunk in bytes.utf8_chunks() {
                 if escape {
@@ -121,7 +121,7 @@ fn push_text(out: &mut String, s: &str) {
     let mut run = 0;
     // 0xEF only ever leads a character, so one found here is whole and the
     // slices fall on character boundaries
-    for i in memchr::memchr_iter(0xEF, bytes) {
+    for i in wafi_common::find::byte_iter(0xEF, bytes) {
         if matches!(bytes.get(i + 1), Some(0x9E | 0x9F)) {
             out.push_str(&s[run..i]);
             out.extend(bytes[i..i + 3].iter().map(|&b| stand_in(b)));
@@ -140,7 +140,7 @@ fn may_hold_stand_in(s: &str) -> bool {
     if bytes.len() < 64 && bytes.is_ascii() {
         return false;
     }
-    memchr::memchr_iter(0xEF, bytes).any(|i| matches!(bytes.get(i + 1), Some(0x9E | 0x9F)))
+    wafi_common::find::byte_iter(0xEF, bytes).any(|i| matches!(bytes.get(i + 1), Some(0x9E | 0x9F)))
 }
 
 /// The bytes `s` stands for: its own UTF-8, borrowed, unless it holds a

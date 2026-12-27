@@ -106,7 +106,7 @@ impl MatchRequirements {
         len <= BYTE_SEARCH_LIMIT
             && self
                 .byte
-                .is_some_and(|byte| memchr::memchr(byte, value).is_none())
+                .is_some_and(|byte| wafi_common::find::byte(byte, value).is_none())
     }
 
     /// Whether a value whose bytes have `profile` cannot match: what

@@ -60,6 +60,7 @@ foldhash = "=0.2.0"
 ipnet = "=2.12.3"
 arc-swap = "=1.9.5"
 dashmap = "=6.2.1"
+memchr = "=2.8.4"
 tokio-tungstenite = "=0.28.0"
 tokio-stream = "=0.1.19"
 tar = "=0.4.47"
@@ -108,6 +109,10 @@ harness = false
 
 [[bench]]
 name = "sync"
+harness = false
+
+[[bench]]
+name = "find"
 harness = false
 
 [[bench]]

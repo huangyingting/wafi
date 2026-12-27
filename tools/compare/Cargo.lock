@@ -3223,7 +3223,6 @@ name = "wafi-common"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "futures-core",
  "getrandom 0.3.4",
  "libc",
  "regex",
@@ -3260,6 +3259,7 @@ dependencies = [
  "jsonschema",
  "maxminddb",
  "md-5",
+ "memchr",
  "moka",
  "percent-encoding",
  "prometheus",
@@ -3366,7 +3366,6 @@ name = "wafi-modsec"
 version = "0.20.0"
 dependencies = [
  "libc",
- "memchr",
  "regex",
  "regex-automata",
  "regex-syntax",

@@ -489,9 +489,9 @@ fn mask_needle_in_bytes(
     let has_cr = raw.contains(&b'\r');
     let has_xml_markup = raw.contains(&b'&')
         || (has_lt
-            && (memchr::memmem::find(raw, b"<![CDATA[").is_some()
-                || memchr::memmem::find(raw, b"<!--").is_some()
-                || memchr::memmem::find(raw, b"<?").is_some()));
+            && (wafi_common::find::sub(raw, b"<![CDATA[").is_some()
+                || wafi_common::find::sub(raw, b"<!--").is_some()
+                || wafi_common::find::sub(raw, b"<?").is_some()));
     if has_xml_markup {
         let (decoded, spans) = decode_xml_with_spans(raw, XmlWsMode::Preserve);
         mask_via_decoded_spans(out, &decoded, &spans, needle, head, tail);
@@ -552,25 +552,25 @@ struct XmlLastDelims {
 
 impl XmlLastDelims {
     fn scan(raw: &[u8]) -> Self {
-        let last_gt = memchr::memrchr(b'>', raw);
+        let last_gt = wafi_common::find::byte_rev(b'>', raw);
         let (rbrackets_before_last_gt, last_dquote_before_last_gt, last_squote_before_last_gt) =
             match last_gt {
                 Some(gt) => (
-                    memchr::memchr_iter(b']', &raw[..gt]).count(),
-                    memchr::memrchr(b'"', &raw[..gt]),
-                    memchr::memrchr(b'\'', &raw[..gt]),
+                    wafi_common::find::byte_iter(b']', &raw[..gt]).count(),
+                    wafi_common::find::byte_rev(b'"', &raw[..gt]),
+                    wafi_common::find::byte_rev(b'\'', &raw[..gt]),
                 ),
                 None => (0, None, None),
             };
         Self {
             last_gt,
-            last_rbracket: memchr::memrchr(b']', raw),
+            last_rbracket: wafi_common::find::byte_rev(b']', raw),
             rbrackets_before_last_gt,
             last_dquote_before_last_gt,
             last_squote_before_last_gt,
-            last_comment_end: memchr::memmem::rfind(raw, b"-->"),
-            last_pi_end: memchr::memmem::rfind(raw, b"?>"),
-            last_cdata_end: memchr::memmem::rfind(raw, b"]]>"),
+            last_comment_end: wafi_common::find::sub_rev(raw, b"-->"),
+            last_pi_end: wafi_common::find::sub_rev(raw, b"?>"),
+            last_cdata_end: wafi_common::find::sub_rev(raw, b"]]>"),
         }
     }
 }
@@ -644,7 +644,7 @@ impl XmlDeclMemo {
     fn next_comment_end(&mut self, raw: &[u8], from: usize) -> Option<usize> {
         let ends = self
             .comment_ends
-            .get_or_insert_with(|| memchr::memmem::find_iter(raw, b"-->").collect());
+            .get_or_insert_with(|| wafi_common::find::sub_iter(raw, b"-->").collect());
         let idx = ends.partition_point(|&p| p < from);
         ends.get(idx).copied()
     }
@@ -654,7 +654,7 @@ impl XmlDeclMemo {
     fn next_pi_end(&mut self, raw: &[u8], from: usize) -> Option<usize> {
         let ends = self
             .pi_ends
-            .get_or_insert_with(|| memchr::memmem::find_iter(raw, b"?>").collect());
+            .get_or_insert_with(|| wafi_common::find::sub_iter(raw, b"?>").collect());
         let idx = ends.partition_point(|&p| p < from);
         ends.get(idx).copied()
     }
@@ -774,7 +774,7 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
             if let Some(cdata_end) = delims
                 .last_cdata_end
                 .filter(|&p| p >= j)
-                .and_then(|_| memchr::memmem::find(&raw[j..], b"]]>").map(|rel| j + rel))
+                .and_then(|_| wafi_common::find::sub(&raw[j..], b"]]>").map(|rel| j + rel))
             {
                 while j < cdata_end {
                     if raw[j] == b'\r' && ws_mode != XmlWsMode::Preserve {
@@ -814,7 +814,7 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
             // Never jump to EOF on an unclosed `<!--` so subsequent `<secret>`
             // elements remain decoded and redactable.
             if delims.last_comment_end.is_some_and(|p| p >= i + 4) {
-                if let Some(rel) = memchr::memmem::find(&raw[i + 4..], b"-->") {
+                if let Some(rel) = wafi_common::find::sub(&raw[i + 4..], b"-->") {
                     i = i + 4 + rel + 3;
                     continue;
                 }
@@ -830,7 +830,7 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
         }
         if raw[i..].starts_with(b"<?") {
             if delims.last_pi_end.is_some_and(|p| p >= i + 2) {
-                if let Some(rel) = memchr::memmem::find(&raw[i + 2..], b"?>") {
+                if let Some(rel) = wafi_common::find::sub(&raw[i + 2..], b"?>") {
                     i = i + 2 + rel + 2;
                     continue;
                 }
@@ -888,7 +888,7 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
                 }
             } else {
                 let max_scan = (i + 8).min(raw.len());
-                if let Some(rel) = memchr::memchr(b';', &raw[i + 1..max_scan]) {
+                if let Some(rel) = wafi_common::find::byte(b';', &raw[i + 1..max_scan]) {
                     let ch = match &raw[i + 1..i + 1 + rel] {
                         b"amp" => Some('&'),
                         b"lt" => Some('<'),
@@ -1188,7 +1188,7 @@ fn mask_cookie_header_in_place(
     }
     let mut pos = 0;
     while pos <= raw.len() {
-        let end = memchr::memchr(b';', &raw[pos..]).map_or(raw.len(), |rel| pos + rel);
+        let end = wafi_common::find::byte(b';', &raw[pos..]).map_or(raw.len(), |rel| pos + rel);
         let pair = &raw[pos..end];
         if let Some(eq) = pair.iter().position(|&b| b == b'=') {
             let name_bytes = &pair[..eq];
@@ -1385,7 +1385,8 @@ fn mask_urlencoded_args_in_place_at(
     }
     let mut pos = offset;
     while pos <= raw.len() {
-        let end = memchr::memchr(separator, &raw[pos..]).map_or(raw.len(), |rel| pos + rel);
+        let end =
+            wafi_common::find::byte(separator, &raw[pos..]).map_or(raw.len(), |rel| pos + rel);
         let part = &raw[pos..end];
         if let Some(eq) = part.iter().position(|&b| b == b'=') {
             let key = &part[..eq];
@@ -2934,7 +2935,7 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
 /// identically to `variables/multipart.rs`).
 fn find_multipart_header_body_split(part: &[u8]) -> Option<(usize, usize)> {
     let mut pos = 0;
-    while let Some(rel) = memchr::memchr(b'\n', &part[pos..]) {
+    while let Some(rel) = wafi_common::find::byte(b'\n', &part[pos..]) {
         let line_end = pos + rel;
         let line = &part[pos..line_end];
         let content = line.strip_suffix(b"\r").unwrap_or(line);
@@ -3178,7 +3179,7 @@ fn mask_multipart_for_boundary(
     delim.extend_from_slice(boundary.as_bytes());
 
     let mut boundaries: Vec<(usize, bool, usize)> = Vec::new();
-    for start in memchr::memmem::find_iter(raw, &delim) {
+    for start in wafi_common::find::sub_iter(raw, &delim) {
         if start > 0 && raw[start - 1] != b'\n' {
             continue;
         }
@@ -3337,7 +3338,7 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
         if out[i] == b'<' {
             if out[i..].starts_with(b"<!--") {
                 if delims.last_comment_end.is_some_and(|p| p >= i + 4) {
-                    if let Some(rel) = memchr::memmem::find(&out[i + 4..], b"-->") {
+                    if let Some(rel) = wafi_common::find::sub(&out[i + 4..], b"-->") {
                         i = i + 4 + rel + 3;
                         continue;
                     }
@@ -3350,7 +3351,7 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
                 match delims
                     .last_cdata_end
                     .filter(|&p| p >= content_start)
-                    .and_then(|_| memchr::memmem::find(&out[content_start..], b"]]>"))
+                    .and_then(|_| wafi_common::find::sub(&out[content_start..], b"]]>"))
                 {
                     Some(rel) => {
                         let content_end = content_start + rel;
@@ -3379,7 +3380,7 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
             }
             if out[i..].starts_with(b"<?") {
                 if delims.last_pi_end.is_some_and(|p| p >= i + 2) {
-                    if let Some(rel) = memchr::memmem::find(&out[i + 2..], b"?>") {
+                    if let Some(rel) = wafi_common::find::sub(&out[i + 2..], b"?>") {
                         i = i + 2 + rel + 2;
                         continue;
                     }
@@ -3452,7 +3453,7 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
                         }
                         if let Some(&q) = out.get(tag_end).filter(|&&c| c == b'"' || c == b'\'') {
                             let val_start = tag_end + 1;
-                            let val_end = memchr::memchr(q, &out[val_start..])
+                            let val_end = wafi_common::find::byte(q, &out[val_start..])
                                 .map_or(out.len(), |rel| val_start + rel);
                             let mut attr_matched = elem_masked;
                             if !attr_matched && attr_local.len() <= max_bytes {
@@ -3556,7 +3557,8 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
             i = (tag_end + 1).min(out.len());
         } else {
             let text_start = i;
-            let text_end = memchr::memchr(b'<', &out[i..]).map_or(out.len(), |rel| i + rel);
+            let text_end =
+                wafi_common::find::byte(b'<', &out[i..]).map_or(out.len(), |rel| i + rel);
             if stack.last().is_some_and(|(_, _, masked)| *masked) {
                 for b in &mut out[text_start..text_end] {
                     if !b.is_ascii_whitespace() {
@@ -4180,7 +4182,7 @@ fn mask_json_value(
                 let leaf_matched = !map_mask_all && matcher.matches(&leaf_folded);
                 let nul_suffix_matched = !map_mask_all
                     && !leaf_matched
-                    && memchr::memchr(0, leaf_folded.as_bytes()).is_some_and(|nul_pos| {
+                    && wafi_common::find::byte(0, leaf_folded.as_bytes()).is_some_and(|nul_pos| {
                         let suffix =
                             bounded_dotted_suffix(&path[..saved_len + 1 + nul_pos], matcher);
                         !suffix.is_empty() && matcher.matches(suffix)
@@ -5096,7 +5098,7 @@ impl Transaction {
             let needle = candidate.as_bytes();
             if sections
                 .iter()
-                .all(|(_, body)| memchr::memmem::find(body, needle).is_none())
+                .all(|(_, body)| wafi_common::find::sub(body, needle).is_none())
             {
                 break candidate;
             }

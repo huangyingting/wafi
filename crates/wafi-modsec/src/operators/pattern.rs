@@ -322,7 +322,7 @@ fn literal_set(hir: &Hir, depth: usize) -> Option<(usize, Vec<Box<[u8]>>)> {
                         redundant
                     }
                     None => set[..i].iter().zip(&kept).any(|(shorter, &kept)| {
-                        kept && memchr::memmem::find(literal, shorter).is_some()
+                        kept && wafi_common::find::sub(literal, shorter).is_some()
                     }),
                 };
                 if !redundant {
@@ -1259,7 +1259,7 @@ mod tests {
         let haystack = haystack.to_ascii_lowercase();
         literals
             .iter()
-            .any(|literal| memchr::memmem::find(&haystack, literal).is_some())
+            .any(|literal| wafi_common::find::sub(&haystack, literal).is_some())
     }
 
     #[test]

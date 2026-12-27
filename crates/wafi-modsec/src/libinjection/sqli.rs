@@ -186,11 +186,13 @@ fn char_is_white(ch: u8) -> bool {
 
 /// `memchr2`: position of the two-byte sequence `c0 c1` in `hay`.
 fn memchr2(hay: &[u8], c0: u8, c1: u8) -> Option<usize> {
-    hay.windows(2).position(|w| w[0] == c0 && w[1] == c1)
+    wafi_common::find::sub(hay, &[c0, c1])
 }
 
+/// `memmem`, in time linear in `hay` whatever it holds (a dollar-quoted
+/// string's closing tag is as long as the input makes it).
 fn memmem(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
+    wafi_common::find::sub(hay, needle)
 }
 
 /// `cstrcasecmp`: compares the upper-case, NUL-terminated `a` with the first

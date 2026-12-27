@@ -65,6 +65,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "diff_find"
+path = "fuzz_targets/diff_find.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "diff_json_value"
 path = "fuzz_targets/diff_json_value.rs"
 test = false

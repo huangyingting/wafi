@@ -265,11 +265,11 @@ impl<'a> Iterator for Attributes<'a> {
         let Some(&quote @ (b'"' | b'\'')) = text.get(i) else {
             return fail(self, i, "an attribute value without quotes");
         };
-        let Some(len) = memchr::memchr(quote, &text[i + 1..]) else {
+        let Some(len) = wafi_common::find::byte(quote, &text[i + 1..]) else {
             return fail(self, i, "an attribute value without its closing quote");
         };
         let value = &text[i + 1..i + 1 + len];
-        if memchr::memchr(b'<', value).is_some() {
+        if wafi_common::find::byte(b'<', value).is_some() {
             return fail(self, i, "`<` in an attribute value");
         }
         let repeated = if self.count < 8 {
@@ -362,8 +362,8 @@ impl<'a> Reader<'a> {
                 Ok(Event::Ref(name))
             }
             _ => {
-                let end =
-                    memchr::memchr2(b'<', b'&', &input[start..]).map_or(input.len(), |i| start + i);
+                let end = wafi_common::find::byte2(b'<', b'&', &input[start..])
+                    .map_or(input.len(), |i| start + i);
                 self.pos = end;
                 Ok(Event::Text(&input[start..end]))
             }
@@ -514,14 +514,14 @@ impl<'a> Reader<'a> {
         // A start tag: to the `>` outside quoted attribute values.
         let mut end = None;
         let mut i = 0;
-        while let Some(j) = memchr::memchr3(b'>', b'"', b'\'', &rest[i..]) {
+        while let Some(j) = wafi_common::find::byte3(b'>', b'"', b'\'', &rest[i..]) {
             let at = i + j;
             match rest[at] {
                 b'>' => {
                     end = Some(start + 1 + at);
                     break;
                 }
-                quote => match memchr::memchr(quote, &rest[at + 1..]) {
+                quote => match wafi_common::find::byte(quote, &rest[at + 1..]) {
                     Some(k) => i = at + 1 + k + 1,
                     None => break,
                 },
@@ -560,7 +560,7 @@ fn trim_end_space(s: &[u8]) -> &[u8] {
 }
 
 fn memchr_index(haystack: &[u8], needle: u8) -> Option<usize> {
-    memchr::memchr(needle, haystack)
+    wafi_common::find::byte(needle, haystack)
 }
 
 #[cfg(test)]
