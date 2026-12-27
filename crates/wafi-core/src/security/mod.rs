@@ -33,8 +33,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
-use arc_swap::{ArcSwap, ArcSwapOption};
 use http::{HeaderMap, HeaderName};
+use wafi_common::current::{Current, CurrentOption};
 
 use self::audit::{AuditLog, SecurityEvent};
 use self::bots::{Dns, DnsChecks};
@@ -274,8 +274,8 @@ fn clear_provenance(path: Option<&PathBuf>) {
 
 pub struct Security {
     config: Arc<Config>,
-    pub policy: ArcSwap<Policy>,
-    waf: ArcSwapOption<Waf>,
+    pub policy: Current<Policy>,
+    waf: CurrentOption<Waf>,
     tuning: Mutex<String>,
     fingerprint: Mutex<Fingerprint>,
     /// Host-trusted local file paths, secret-bearing feeds, and endpoints
@@ -303,13 +303,13 @@ pub struct Security {
     /// Rule hits, for tuning false positives.
     pub rule_stats: rule_stats::RuleStats,
     /// Virtual patches in force, and where they are kept.
-    pub patches: ArcSwap<patches::PatchSet>,
+    pub patches: Current<patches::PatchSet>,
     pub patch_store: patches::PatchStore,
     /// Requests guarded and refused, for the under-attack trigger (per
     /// thread: every request adds to it).
     pub requests: counter::Sharded,
     pub refusals: counter::Sharded,
-    dns: ArcSwap<DnsChecks>,
+    dns: Current<DnsChecks>,
     metrics: SecurityMetrics,
 }
 
@@ -414,16 +414,16 @@ impl Security {
             distinct: behavior::DistinctPaths::default(),
             distribution,
             rule_stats: rule_stats::RuleStats::default(),
-            patches: ArcSwap::from_pointee(patch_set),
+            patches: Current::from_pointee(patch_set),
             patch_store: match &shared {
                 Some(shared) => patches::PatchStore::Redis(shared.clone()),
                 None => patches::PatchStore::Local(patch_file),
             },
             requests: counter::Sharded::default(),
             refusals: counter::Sharded::default(),
-            dns: ArcSwap::from_pointee(DnsChecks::new(Dns::system())),
-            policy: ArcSwap::from_pointee(loaded.policy),
-            waf: ArcSwapOption::new(loaded.waf.flatten().map(Arc::new)),
+            dns: Current::from_pointee(DnsChecks::new(Dns::system())),
+            policy: Current::from_pointee(loaded.policy),
+            waf: CurrentOption::new(loaded.waf.flatten().map(Arc::new)),
             tuning: Mutex::new(loaded.tuning),
             fingerprint: Mutex::new(loaded.fingerprint),
             trusted_refs: Mutex::new(initial_trusted_refs),
@@ -841,7 +841,7 @@ impl Security {
             (requests, refusals) = (r, f);
             let mode = self.state.under_attack();
             self.metrics.under_attack.set(i64::from(mode.is_some()));
-            let policy = self.policy.load();
+            let policy = self.policy.load_full();
             let Some(trigger) = &policy.under_attack.auto else {
                 continue;
             };
@@ -1058,9 +1058,13 @@ impl Security {
         if let Some(decision) = self.ban_decision(facts.ip) {
             return decision;
         }
-        // Virtual patches first.
-        let patches = self.patches.load();
-        for (patch, rule) in &patches.rules {
+        // Virtual patches first (usually none: then no `Arc` is taken).
+        let patches = if self.patches.load().rules.is_empty() {
+            None
+        } else {
+            Some(self.patches.load_full())
+        };
+        for (patch, rule) in patches.iter().flat_map(|p| &p.rules) {
             if !patch.live(state::now()) || !rule.matches(facts, &policy.bots).await {
                 continue;
             }
@@ -1191,8 +1195,7 @@ impl Security {
     /// Count a blocked request toward the automatic ban of its source.
     /// Returns the ban when this block triggered one.
     pub async fn strike(&self, ip: IpAddr) -> Option<state::Ban> {
-        let policy = self.policy.load();
-        let auto = policy.auto_ban?;
+        let auto = self.policy.load().auto_ban?;
         if self.client_ip.is_trusted(ip) {
             return None;
         }
@@ -1228,7 +1231,7 @@ impl Security {
         event: SecurityEvent,
         ip: IpAddr,
         counts_as_strike: bool,
-    ) -> futures_util::future::BoxFuture<'_, ()> {
+    ) -> wafi_common::future::BoxFuture<'_, ()> {
         Box::pin(async move {
             let template = event.clone();
             let signal = signal_of(&event.source, &event.action);
@@ -1386,7 +1389,7 @@ impl Security {
         &'a self,
         ip: IpAddr,
         signal: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, ()> {
+    ) -> wafi_common::future::BoxFuture<'a, ()> {
         Box::pin(async move {
             let points = match &self.policy.load().reputation {
                 Some(rep) => rep.points(signal),
@@ -1403,7 +1406,7 @@ impl Security {
         ip: IpAddr,
         signal: &'a str,
         points: f64,
-    ) -> futures_util::future::BoxFuture<'a, ()> {
+    ) -> wafi_common::future::BoxFuture<'a, ()> {
         Box::pin(async move {
             let policy = self.policy.load_full();
             let Some(rep) = &policy.reputation else {

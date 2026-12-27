@@ -503,7 +503,7 @@ impl ProxyRoute {
 }
 
 /// Pre-resolved `site_requests` counters for common HTTP statuses, eliminating
-/// per-request `MetricVec::with_label_values` DashMap lookups on the hot path.
+/// per-request `MetricVec::with_label_values` ShardedMap lookups on the hot path.
 pub(crate) struct SiteRequestCounters {
     s200: wafi_common::metrics::IntCounter,
     s204: wafi_common::metrics::IntCounter,
@@ -965,7 +965,7 @@ pub async fn health_checks(
                     .is_ok_and(|r| r.status().is_success() || r.status().is_redirection())
             }
         });
-        let results = futures_util::future::join_all(probes).await;
+        let results = wafi_common::future::join_all(probes).await;
         for (i, ok) in results.into_iter().enumerate() {
             let upstream = &upstreams[i].0;
             if ok {

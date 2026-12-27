@@ -36,6 +36,9 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::cidr` (networks: allow/deny lists, bans, GeoIP networks) | ipnet 2.12.3 | `ipnet.rs` (text, networks, aggregation) | `tools` |
 | `wafi_common::sha256` (`t:sha256`, fingerprints, PKCE, release digests; SHA-NI and Armv8 SHA2 kernels) | sha2 0.10.9 | `sha256.rs` | `modsec` |
 | `wafi_common::json` (the LLM API's values: reading, writing, `json!`, serde conversions) | serde_json 1.0.157 (in wafi-llm) | `json.rs` (documents, edits, nesting, floats, typed values) | `json` |
+| `wafi_common::current` (values replaced as a whole: policy, keys, TLS clients) | arc-swap 1.9.5 | (behaviour: unit tests) | `sync` |
+| `wafi_common::sharded` (concurrent maps: per-client counters, bans, caches) | dashmap 6.2.1 | (behaviour: unit tests, against a `BTreeMap` model) | `sync` |
+| `wafi_common::future` (`join_all`, stream helpers, `AtomicWaker`) | futures-util 0.3.34 | (behaviour: unit tests) | (none: glue) |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 
 ## Running the differential tests

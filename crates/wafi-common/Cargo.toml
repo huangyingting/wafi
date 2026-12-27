@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# The `Stream` trait (`future`), which the HTTP bodies take.
+futures-core = "0.3"
 getrandom.workspace = true
 # JSON Schema `pattern`s (linear time); in-house replacement planned.
 regex = "1"

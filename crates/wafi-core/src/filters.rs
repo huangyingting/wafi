@@ -132,7 +132,7 @@ where
     };
     Response::from_parts(
         parts,
-        Body::from_stream(futures_util::stream::unfold(state, next_chunk)),
+        Body::from_stream(wafi_common::future::stream::unfold(state, next_chunk)),
     )
 }
 
@@ -146,7 +146,7 @@ struct BodyState {
 }
 
 async fn next_chunk(mut st: BodyState) -> Option<(Result<Bytes, std::io::Error>, BodyState)> {
-    use futures_util::StreamExt;
+    use wafi_common::future::StreamExt;
     if st.done {
         return None;
     }

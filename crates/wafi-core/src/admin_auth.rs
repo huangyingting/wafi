@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use aws_lc_rs::hmac;
-use futures_util::future::BoxFuture;
 use http::Method;
 use serde::{Deserialize, Serialize};
+use wafi_common::future::BoxFuture;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

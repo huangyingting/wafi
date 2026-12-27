@@ -14,9 +14,7 @@ publish = false
 wafi-common = { path = "crates/wafi-common" }
 wafi-http = { path = "crates/wafi-http" }
 anyhow = "1"
-arc-swap = "1"
 bytes = "1"
-dashmap = "6"
 futures-util = "0.3"
 getrandom = "0.3"
 http = "1"

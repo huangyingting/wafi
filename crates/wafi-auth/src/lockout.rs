@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use wafi_common::sharded::ShardedMap;
 use wafi_core::security::ipset::client_key;
 
 use crate::config::AuthLockout;
@@ -11,7 +11,7 @@ use crate::config::AuthLockout;
 /// Counts failed authentications per client IP and blocks noisy sources.
 pub struct AuthLockoutTracker {
     config: AuthLockout,
-    entries: DashMap<IpAddr, LockoutEntry>,
+    entries: ShardedMap<IpAddr, LockoutEntry>,
 }
 
 #[derive(Clone, Copy)]
@@ -25,7 +25,7 @@ impl AuthLockoutTracker {
     pub fn new(config: AuthLockout) -> Self {
         Self {
             config,
-            entries: DashMap::new(),
+            entries: ShardedMap::new(),
         }
     }
 

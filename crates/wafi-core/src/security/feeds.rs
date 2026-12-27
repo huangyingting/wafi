@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
-use dashmap::DashMap;
-use futures_util::StreamExt;
+use wafi_common::current::Current;
+use wafi_common::future::StreamExt;
+use wafi_common::sharded::ShardedMap;
 
 use super::ipset::IpSet;
 
@@ -190,10 +190,10 @@ fn validate_public_feed_target(url: &str) -> anyhow::Result<(String, String, Vec
 pub struct Feed {
     pub url: String,
     /// Request headers (another deployment's export needs its token).
-    headers: ArcSwap<Vec<(String, String)>>,
+    headers: Current<Vec<(String, String)>>,
     refresh_secs: AtomicU64,
     public_only: AtomicBool,
-    set: ArcSwap<IpSet>,
+    set: Current<IpSet>,
     next_due: AtomicU64,
     cache_file: Option<PathBuf>,
 }
@@ -213,14 +213,14 @@ impl Feed {
 }
 
 pub struct Feeds {
-    by_url: DashMap<String, Arc<Feed>>,
+    by_url: ShardedMap<String, Arc<Feed>>,
     cache_dir: Option<PathBuf>,
 }
 
 impl Feeds {
     pub fn new(cache_dir: Option<PathBuf>) -> Self {
         Self {
-            by_url: DashMap::new(),
+            by_url: ShardedMap::new(),
             cache_dir,
         }
     }
@@ -274,10 +274,10 @@ impl Feeds {
         }
         let feed = Arc::new(Feed {
             url: url.to_string(),
-            headers: ArcSwap::from_pointee(headers),
+            headers: Current::from_pointee(headers),
             refresh_secs: AtomicU64::new(refresh_secs),
             public_only: AtomicBool::new(public_only),
-            set: ArcSwap::from_pointee(cached.unwrap_or_default()),
+            set: Current::from_pointee(cached.unwrap_or_default()),
             next_due: AtomicU64::new(0),
             cache_file,
         });
@@ -304,7 +304,7 @@ impl Feeds {
             let next = match fetch(
                 client,
                 &feed.url,
-                &feed.headers.load(),
+                &feed.headers.load_full(),
                 feed.public_only.load(Ordering::Relaxed),
             )
             .await

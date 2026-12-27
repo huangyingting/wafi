@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use dashmap::DashMap;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
     NewAccount, NewOrder, OrderStatus, RetryPolicy,
@@ -26,6 +25,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
+use wafi_common::sharded::ShardedMap;
 
 use crate::config::{AcmeChallenge, DnsProvider, OnDemandTls, Tls};
 
@@ -58,8 +58,8 @@ impl Managed {
 struct OnDemand {
     config: OnDemandTls,
     http: wafi_http::client::Client,
-    refused: DashMap<String, Instant>,
-    locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    refused: ShardedMap<String, Instant>,
+    locks: ShardedMap<String, Arc<tokio::sync::Mutex<()>>>,
     minute: Mutex<(Instant, u32)>,
 }
 
@@ -78,13 +78,13 @@ pub struct Acme {
     provider: Arc<CryptoProvider>,
     account: tokio::sync::OnceCell<Account>,
     /// Certificates by name (wildcards as `*.example.com`).
-    certs: DashMap<String, Arc<CertifiedKey>>,
+    certs: ShardedMap<String, Arc<CertifiedKey>>,
     /// Issued certificates, by their first name.
-    managed: DashMap<String, Managed>,
+    managed: ShardedMap<String, Managed>,
     /// TLS-ALPN-01 challenge certificates, by name.
-    alpn: DashMap<String, Arc<CertifiedKey>>,
+    alpn: ShardedMap<String, Arc<CertifiedKey>>,
     /// HTTP-01 key authorizations, by token.
-    tokens: DashMap<String, String>,
+    tokens: ShardedMap<String, String>,
     default: Option<String>,
 }
 
@@ -171,18 +171,18 @@ impl Acme {
             on_demand: on_demand.as_ref().map(|config| OnDemand {
                 config: config.clone(),
                 http: http.clone(),
-                refused: DashMap::new(),
-                locks: DashMap::new(),
+                refused: ShardedMap::new(),
+                locks: ShardedMap::new(),
                 minute: Mutex::new((Instant::now(), 0)),
             }),
             default: groups.first().and_then(|g| g.first()).cloned(),
             groups,
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             account: tokio::sync::OnceCell::new(),
-            certs: DashMap::new(),
-            managed: DashMap::new(),
-            alpn: DashMap::new(),
-            tokens: DashMap::new(),
+            certs: ShardedMap::new(),
+            managed: ShardedMap::new(),
+            alpn: ShardedMap::new(),
+            tokens: ShardedMap::new(),
         };
         acme.load_cache();
         Ok(Arc::new(acme))
@@ -759,7 +759,7 @@ pub struct Dns {
     imds: wafi_http::client::Client,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     /// Cloudflare record IDs, by (name, value).
-    created: DashMap<(String, String), String>,
+    created: ShardedMap<(String, String), String>,
 }
 
 impl Dns {
@@ -773,7 +773,7 @@ impl Dns {
             http,
             imds,
             token: tokio::sync::Mutex::new(None),
-            created: DashMap::new(),
+            created: ShardedMap::new(),
         }
     }
 

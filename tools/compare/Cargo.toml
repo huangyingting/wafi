@@ -58,6 +58,8 @@ serde_urlencoded = "=0.7.1"
 indexmap = "=2.15.0"
 foldhash = "=0.2.0"
 ipnet = "=2.12.3"
+arc-swap = "=1.9.5"
+dashmap = "=6.2.1"
 tokio-tungstenite = "=0.28.0"
 tokio-stream = "=0.1.19"
 tar = "=0.4.47"
@@ -102,6 +104,10 @@ harness = false
 
 [[bench]]
 name = "cache"
+harness = false
+
+[[bench]]
+name = "sync"
 harness = false
 
 [[bench]]

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::Context;
-use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use wafi_common::current::Current;
 use wafi_common::sha256::Sha256;
 
 pub const KEY_PREFIX: &str = "sk-wafi-";
@@ -98,7 +98,7 @@ pub fn new_key(
 /// Lock-free lookup of enabled keys by hash, reloaded from disk.
 pub struct KeyStore {
     path: PathBuf,
-    by_hash: ArcSwap<HashMap<String, Arc<KeyEntry>>>,
+    by_hash: Current<HashMap<String, Arc<KeyEntry>>>,
     loaded_mtime: std::sync::Mutex<Option<SystemTime>>,
 }
 
@@ -106,7 +106,7 @@ impl KeyStore {
     pub fn open(path: PathBuf) -> anyhow::Result<Arc<Self>> {
         let store = Arc::new(Self {
             path,
-            by_hash: ArcSwap::from_pointee(HashMap::new()),
+            by_hash: Current::from_pointee(HashMap::new()),
             loaded_mtime: std::sync::Mutex::new(None),
         });
         store.reload()?;
@@ -116,7 +116,7 @@ impl KeyStore {
     pub fn from_entries(entries: Vec<KeyEntry>) -> Arc<Self> {
         let store = Arc::new(Self {
             path: PathBuf::new(),
-            by_hash: ArcSwap::from_pointee(HashMap::new()),
+            by_hash: Current::from_pointee(HashMap::new()),
             loaded_mtime: std::sync::Mutex::new(None),
         });
         store.install(entries);

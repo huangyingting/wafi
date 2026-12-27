@@ -279,7 +279,7 @@ impl Gateway {
     /// Follow the gateway's enforcement stream, reconnecting with backoff;
     /// `Down` whenever it breaks.
     async fn follow(self: std::sync::Arc<Self>, out: tokio::sync::mpsc::Sender<Streamed>) {
-        use futures_util::StreamExt;
+        use wafi_common::future::StreamExt;
         let mut backoff = Duration::from_secs(1);
         loop {
             let response = self

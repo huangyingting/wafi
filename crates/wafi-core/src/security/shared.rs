@@ -156,7 +156,7 @@ pub struct Shared {
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     /// The shared connection and when it was made (read without waiting);
     /// `connecting` lets one task at a time replace it.
-    conn: arc_swap::ArcSwapOption<(Client, Instant)>,
+    conn: wafi_common::current::CurrentOption<(Client, Instant)>,
     connecting: tokio::sync::Mutex<()>,
     pub errors: wafi_common::metrics::IntCounter,
     /// Unix time of the last warning, so an outage does not flood the log.
@@ -179,7 +179,7 @@ impl Shared {
             password,
             imds: wafi_http::client::Client::builder().no_proxy().build()?,
             token: tokio::sync::Mutex::new(None),
-            conn: arc_swap::ArcSwapOption::empty(),
+            conn: wafi_common::current::CurrentOption::empty(),
             connecting: tokio::sync::Mutex::new(()),
             errors,
             last_warning: std::sync::atomic::AtomicU64::new(0),

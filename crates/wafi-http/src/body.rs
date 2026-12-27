@@ -119,7 +119,7 @@ impl Body {
         }
     }
 
-    /// Construct a streaming body from a `futures_util::Stream`-like async
+    /// Construct a streaming body from a `wafi_common::future::Stream`-like async
     /// stream of `Result<O, E>` data chunks.
     pub fn from_stream<S, O, E>(stream: S) -> Self
     where

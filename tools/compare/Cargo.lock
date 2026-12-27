@@ -3238,9 +3238,11 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
+ "arc-swap",
  "base64 0.22.1",
  "bytes",
  "clap",
+ "dashmap",
  "fastrand",
  "foldhash",
  "form_urlencoded",
@@ -3295,15 +3297,12 @@ name = "wafi-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arc-swap",
  "aws-lc-rs",
  "aya",
  "brotli",
  "brotli-decompressor",
  "bytes",
- "dashmap",
  "flate2",
- "futures-util",
  "getrandom 0.3.4",
  "h3",
  "h3-quinn",

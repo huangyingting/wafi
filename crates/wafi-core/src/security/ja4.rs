@@ -7,8 +7,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use dashmap::DashMap;
 use wafi_common::sha256::Sha256;
+use wafi_common::sharded::ShardedMap;
 
 const MAX_HELLO: usize = 16 * 1024 + 5;
 
@@ -328,7 +328,7 @@ pub fn fingerprint(record: &[u8]) -> Option<String> {
 
 /// Fingerprints of open connections, by peer address.
 #[derive(Clone, Default)]
-pub struct Ja4Registry(Arc<DashMap<SocketAddr, Arc<str>>>);
+pub struct Ja4Registry(Arc<ShardedMap<SocketAddr, Arc<str>>>);
 
 impl Ja4Registry {
     pub fn get(&self, peer: &SocketAddr) -> Option<Arc<str>> {

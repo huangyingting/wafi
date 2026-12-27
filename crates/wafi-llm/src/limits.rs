@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use dashmap::DashMap;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wafi_auth::keys::KeyEntry;
+use wafi_common::sharded::ShardedMap;
 use wafi_core::ratelimit::Bucket;
 
 struct KeyRuntime {
@@ -69,14 +69,14 @@ impl Admission {
 }
 
 pub struct Limiter {
-    keys: DashMap<String, Arc<KeyRuntime>>,
+    keys: ShardedMap<String, Arc<KeyRuntime>>,
     global: Arc<Semaphore>,
 }
 
 impl Limiter {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
-            keys: DashMap::new(),
+            keys: ShardedMap::new(),
             global: Arc::new(Semaphore::new(max_concurrent)),
         }
     }

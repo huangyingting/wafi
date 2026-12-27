@@ -389,7 +389,7 @@ impl InjectionModel {
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(Self::MAX_CONCURRENT_PER_REQUEST) {
             out.extend(
-                futures_util::future::join_all(chunk.iter().map(|t| self.check(t.as_ref()))).await,
+                wafi_common::future::join_all(chunk.iter().map(|t| self.check(t.as_ref()))).await,
             );
         }
         out
@@ -487,8 +487,8 @@ pub const DEFAULT_FILES: &[(&str, &str)] = &[
 /// already present with the right digest are kept. `base` overrides
 /// https://huggingface.co (tests, mirrors).
 pub async fn fetch_model(dir: &Path, base: Option<&str>) -> anyhow::Result<()> {
-    use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
+    use wafi_common::future::StreamExt;
     std::fs::create_dir_all(dir)?;
     let base = base
         .unwrap_or("https://huggingface.co")

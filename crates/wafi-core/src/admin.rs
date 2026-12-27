@@ -685,7 +685,7 @@ pub async fn enforcement(State(gw): State<Arc<Gateway>>) -> Response {
 pub async fn enforcement_stream(
     State(gw): State<Arc<Gateway>>,
 ) -> wafi_http::sse::Sse<
-    impl futures_util::Stream<Item = Result<wafi_http::sse::Event, std::convert::Infallible>>,
+    impl wafi_common::future::Stream<Item = Result<wafi_http::sse::Event, std::convert::Infallible>>,
 > {
     use crate::security::state::Change;
     use tokio::sync::broadcast::error::RecvError;
@@ -698,7 +698,7 @@ pub async fn enforcement_stream(
             .data(enforcement_snapshot(security).to_string())
     };
     let first = snapshot(&security);
-    let stream = futures_util::stream::unfold(
+    let stream = wafi_common::future::stream::unfold(
         (security, changes, Some(first)),
         move |(security, mut changes, pending)| async move {
             if let Some(event) = pending {

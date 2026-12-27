@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
 use tokio::net::UdpSocket;
+use wafi_common::sharded::ShardedMap;
 
 use crate::config::UdpProxy;
 use crate::ext::Gateway;
@@ -45,10 +45,10 @@ struct Listener {
     config: UdpProxy,
     allow: Option<IpSet>,
     socket: Arc<UdpSocket>,
-    sessions: DashMap<SocketAddr, Arc<Session>>,
+    sessions: ShardedMap<SocketAddr, Arc<Session>>,
     /// Sessions per source (IPv6 per /64).
-    per_source: DashMap<IpAddr, usize>,
-    buckets: DashMap<IpAddr, Bucket>,
+    per_source: ShardedMap<IpAddr, usize>,
+    buckets: ShardedMap<IpAddr, Bucket>,
     next: AtomicUsize,
     packets: wafi_common::metrics::IntCounterVec,
     active: wafi_common::metrics::IntGauge,
@@ -192,7 +192,7 @@ impl Listener {
                 }
             }
             this.sessions.remove(&client);
-            if let dashmap::Entry::Occupied(mut n) = this.per_source.entry(source) {
+            if let wafi_common::sharded::Entry::Occupied(mut n) = this.per_source.entry(source) {
                 *n.get_mut() -= 1;
                 if *n.get() == 0 {
                     n.remove();
@@ -238,9 +238,9 @@ pub async fn serve(
         gw,
         allow,
         socket: Arc::new(socket),
-        sessions: DashMap::new(),
-        per_source: DashMap::new(),
-        buckets: DashMap::new(),
+        sessions: ShardedMap::new(),
+        per_source: ShardedMap::new(),
+        buckets: ShardedMap::new(),
         next: AtomicUsize::new(0),
         config,
     });

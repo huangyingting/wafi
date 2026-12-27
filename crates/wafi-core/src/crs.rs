@@ -106,7 +106,7 @@ async fn resolve(
 }
 
 async fn download(http: &wafi_http::client::Client, url: &str) -> anyhow::Result<Vec<u8>> {
-    use futures_util::StreamExt;
+    use wafi_common::future::StreamExt;
     let response = http
         .get(url)
         .header("user-agent", "wafi-gateway")

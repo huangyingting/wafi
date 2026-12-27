@@ -29,8 +29,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 use http::{HeaderValue, StatusCode, header};
+use wafi_common::future::BoxFuture;
 use wafi_http::router::Request;
 use wafi_http::router::{IntoResponse, Response};
 

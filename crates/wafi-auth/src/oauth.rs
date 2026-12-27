@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use arc_swap::ArcSwap;
 use aws_lc_rs::signature::{self, UnparsedPublicKey, VerificationAlgorithm};
 use serde::Deserialize;
 use serde_json::Value;
+use wafi_common::current::Current;
 use wafi_common::sha256::Sha256;
 
 use crate::config::{Entra, Introspection, OAuth};
@@ -367,7 +367,7 @@ const ALGORITHMS: &[&str] = &[
 
 /// Signing keys of one JWT provider.
 struct KeySet {
-    keys: ArcSwap<Vec<Key>>,
+    keys: Current<Vec<Key>>,
     last_refresh: Mutex<Option<Instant>>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
@@ -424,7 +424,7 @@ impl Validator {
                 None => None,
             };
             let keys = (!provider.issuers.is_empty()).then(|| KeySet {
-                keys: ArcSwap::from_pointee(Vec::new()),
+                keys: Current::from_pointee(Vec::new()),
                 last_refresh: Mutex::new(None),
                 refresh_lock: tokio::sync::Mutex::new(()),
             });

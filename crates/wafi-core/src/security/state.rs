@@ -9,10 +9,10 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use arc_swap::ArcSwapOption;
-use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use wafi_common::cidr::IpNet;
+use wafi_common::current::CurrentOption;
+use wafi_common::sharded::ShardedMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ban {
@@ -181,21 +181,21 @@ struct Persisted {
 }
 
 pub struct State {
-    counters: DashMap<String, Window>,
+    counters: ShardedMap<String, Window>,
     /// Client bans, by client key.
-    bans: DashMap<IpAddr, Ban>,
+    bans: ShardedMap<IpAddr, Ban>,
     /// Number of entries in `bans` (checked on every request).
     ban_count: AtomicUsize,
     /// Network bans, by network.
-    net_bans: DashMap<IpNet, Ban>,
+    net_bans: ShardedMap<IpNet, Ban>,
     /// Whether there are any network bans (checked on every request).
     net_count: AtomicUsize,
-    throttles: DashMap<IpAddr, Throttle>,
+    throttles: ShardedMap<IpAddr, Throttle>,
     throttle_count: AtomicUsize,
-    ja4_bans: DashMap<String, Ja4Ban>,
-    asn_flags: DashMap<u32, AsnFlag>,
+    ja4_bans: ShardedMap<String, Ja4Ban>,
+    asn_flags: ShardedMap<u32, AsnFlag>,
     asn_flag_count: AtomicUsize,
-    under_attack: ArcSwapOption<UnderAttack>,
+    under_attack: CurrentOption<UnderAttack>,
     /// The SYN factor the under-attack mode applies in the driver.
     pub syn_factor: std::sync::Mutex<f64>,
     bans_file: Option<PathBuf>,
@@ -242,17 +242,17 @@ impl State {
             .as_ref()
             .map(|f| f.with_file_name("enforcement.json"));
         let state = Self {
-            counters: DashMap::new(),
-            bans: DashMap::new(),
+            counters: ShardedMap::new(),
+            bans: ShardedMap::new(),
             ban_count: AtomicUsize::new(0),
-            net_bans: DashMap::new(),
+            net_bans: ShardedMap::new(),
             net_count: AtomicUsize::new(0),
-            throttles: DashMap::new(),
+            throttles: ShardedMap::new(),
             throttle_count: AtomicUsize::new(0),
-            ja4_bans: DashMap::new(),
-            asn_flags: DashMap::new(),
+            ja4_bans: ShardedMap::new(),
+            asn_flags: ShardedMap::new(),
             asn_flag_count: AtomicUsize::new(0),
-            under_attack: ArcSwapOption::empty(),
+            under_attack: CurrentOption::empty(),
             syn_factor: std::sync::Mutex::new(1.0),
             bans_file,
             enforcement_file,

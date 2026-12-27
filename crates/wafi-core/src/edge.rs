@@ -17,11 +17,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use dashmap::DashMap;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use wafi_common::sharded::ShardedMap;
 
 use crate::App;
 use crate::config::{Edge, Tls};
@@ -160,7 +160,7 @@ pub struct ConnectionLimiter {
     max_total: usize,
     max_per_ip: usize,
     total: AtomicUsize,
-    per_ip: DashMap<IpAddr, usize>,
+    per_ip: ShardedMap<IpAddr, usize>,
     /// Trusted proxies carry many clients' connections: no per-IP cap.
     exempt: crate::security::ipset::IpSet,
     rejected: wafi_common::metrics::IntCounter,
@@ -177,7 +177,7 @@ impl ConnectionLimiter {
             max_total,
             max_per_ip,
             total: AtomicUsize::new(0),
-            per_ip: DashMap::new(),
+            per_ip: ShardedMap::new(),
             exempt,
             rejected,
         })
@@ -403,7 +403,7 @@ pub struct Activity {
     /// The same for the HTTP/1 response (one at a time).
     handed: AtomicU64,
     closed: AtomicBool,
-    waker: futures_util::task::AtomicWaker,
+    waker: wafi_common::future::AtomicWaker,
     /// The HTTP/2 client's fingerprint: its first SETTINGS and connection
     /// WINDOW_UPDATE (the first fields of Akamai's HTTP/2 fingerprint).
     pub h2_fingerprint: std::sync::OnceLock<Arc<str>>,
@@ -421,7 +421,7 @@ impl Activity {
             h2_waiting: Mutex::new(HashMap::new()),
             handed: AtomicU64::new(0),
             closed: AtomicBool::new(false),
-            waker: futures_util::task::AtomicWaker::new(),
+            waker: wafi_common::future::AtomicWaker::new(),
             h2_fingerprint: std::sync::OnceLock::new(),
         }
     }
@@ -435,7 +435,7 @@ impl Activity {
 /// Every open connection's activity, by peer address (set at accept time,
 /// read by the request middleware).
 #[derive(Clone, Default)]
-pub struct Connections(Arc<DashMap<SocketAddr, Arc<Activity>>>);
+pub struct Connections(Arc<ShardedMap<SocketAddr, Arc<Activity>>>);
 
 impl Connections {
     fn register(&self, peer: SocketAddr) -> Registration {

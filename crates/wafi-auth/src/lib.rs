@@ -21,9 +21,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, ensure};
-use futures_util::future::BoxFuture;
 use http::{HeaderValue, StatusCode};
 use wafi_common::cli::{Arg, Command, Matches};
+use wafi_common::future::BoxFuture;
 use wafi_core::App;
 use wafi_core::config::Config;
 use wafi_core::ext::{
@@ -170,7 +170,7 @@ pub struct Auth {
     /// OAuth providers (including the Entra preset), when any.
     pub oauth: Option<Arc<oauth::Validator>>,
     /// Quota identities of OAuth principals, by principal ID.
-    pub principals: dashmap::DashMap<String, Arc<KeyEntry>>,
+    pub principals: wafi_common::sharded::ShardedMap<String, Arc<KeyEntry>>,
     pub lockout: AuthLockoutTracker,
     /// `[sites.auth]` by site name.
     sites: HashMap<String, SiteAuth>,
@@ -208,7 +208,7 @@ impl Auth {
             config,
             keys,
             oauth,
-            principals: dashmap::DashMap::new(),
+            principals: wafi_common::sharded::ShardedMap::new(),
             sites,
             me: me.clone(),
         }))

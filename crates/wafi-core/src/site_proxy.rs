@@ -1556,7 +1556,7 @@ async fn handle_inner(
             || antivirus.is_some()
             || api_operation.is_some())
     {
-        use futures_util::StreamExt;
+        use wafi_common::future::StreamExt;
         crate::guard::ensure_request_id(&mut ctx);
         let initial_reserve = declared.unwrap_or(0);
         let Some(mut mem_permit) = app.body_budget.try_reserve(initial_reserve) else {
@@ -2500,7 +2500,7 @@ async fn inspect_response(
     response: Body,
     limit: usize,
 ) -> Result<Body, crate::security::Denial> {
-    use futures_util::StreamExt;
+    use wafi_common::future::StreamExt;
     let (ctx, head, request_body, uri) = request;
     let mut stream = response.into_data_stream();
     let mut prefix = bytes::BytesMut::new();
@@ -2610,9 +2610,9 @@ async fn inspect_response(
             items.push(Ok(prefix));
         }
         items.push(Err(err));
-        return Ok(Body::from_stream(futures_util::stream::iter(items)));
+        return Ok(Body::from_stream(wafi_common::future::stream::iter(items)));
     }
-    let first = futures_util::stream::once(async move { Ok::<_, wafi_http::Error>(prefix) });
+    let first = wafi_common::future::stream::once(async move { Ok::<_, wafi_http::Error>(prefix) });
     Ok(Body::from_stream(first.chain(stream)))
 }
 

@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use serde::Deserialize;
+use wafi_common::future::BoxFuture;
 use wafi_common::metrics::{
     HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
 };
@@ -1641,7 +1641,7 @@ async fn execute(client: &wafi_http::client::Client, call: Call) -> CallResponse
     // Answers are for decisions, not downloads.
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
-    use futures_util::StreamExt;
+    use wafi_common::future::StreamExt;
     while let Some(Ok(chunk)) = stream.next().await {
         if body.len() + chunk.len() > 1024 * 1024 {
             break;

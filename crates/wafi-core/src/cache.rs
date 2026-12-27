@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
-use dashmap::DashMap;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use wafi_common::sharded::ShardedMap;
 use wafi_http::Body;
 use wafi_http::router::Request;
 use wafi_http::router::Response;
@@ -106,7 +106,7 @@ struct Variants(Arc<Vec<Arc<Entry>>>);
 pub struct Cache {
     config: crate::config::Cache,
     entries: wafi_common::cache::Cache<String, Variants>,
-    locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: Arc<ShardedMap<String, Arc<tokio::sync::Mutex<()>>>>,
     lookups: wafi_common::metrics::IntCounterVec,
     bytes: wafi_common::metrics::IntGauge,
     site: String,
@@ -160,7 +160,7 @@ fn date(headers: &HeaderMap, name: header::HeaderName) -> Option<SystemTime> {
 /// including when a waiter times out or is cancelled before acquiring the lock.
 struct LockSlot {
     key: String,
-    locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: Arc<ShardedMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Drop for LockSlot {
@@ -344,7 +344,7 @@ impl Cache {
             }
             // If `acquired` timed out (or this future is cancelled mid-await),
             // `lock` / the `lock_owned()` future drops before `slot`, so
-            // `LockSlot::drop` reclaims the DashMap entry when nobody else waits.
+            // `LockSlot::drop` reclaims the ShardedMap entry when nobody else waits.
         }
         // The client's own headers (conditional validators go by them) and
         // canonical upstream-visible headers (Vary variants go by them).
@@ -1302,7 +1302,7 @@ mod tests {
         assert_eq!(
             cache.locks.len(),
             0,
-            "collapsing lock DashMap must not leak entries after timeout/completion"
+            "collapsing lock ShardedMap must not leak entries after timeout/completion"
         );
     }
 }

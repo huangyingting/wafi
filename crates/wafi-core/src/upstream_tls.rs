@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
-use arc_swap::ArcSwap;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use wafi_common::current::Current;
 
 use crate::config::UpstreamTls;
 
@@ -88,7 +88,7 @@ pub struct TlsClients {
     connect_timeout: Duration,
     pool_policy: crate::upstream_pool::PoolPolicy,
     write_timeout: Option<Duration>,
-    current: ArcSwap<Clients>,
+    current: Current<Clients>,
     /// When the files were last looked at, and what they held.
     seen: Mutex<(Instant, Vec<Vec<u8>>)>,
 }
@@ -122,7 +122,7 @@ impl TlsClients {
             connect_timeout,
             pool_policy,
             write_timeout,
-            current: ArcSwap::from_pointee(clients),
+            current: Current::from_pointee(clients),
             seen: Mutex::new((Instant::now(), contents)),
         })
     }

@@ -8,9 +8,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
 use regex::Regex;
 use serde::Deserialize;
+use wafi_common::sharded::ShardedMap;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
 const BOT_TTL: Duration = Duration::from_secs(3600);
@@ -188,17 +188,17 @@ fn listed(answers: &[IpAddr]) -> bool {
 pub struct DnsChecks {
     dns: Dns,
     /// (ip, bot) -> verified
-    bots: DashMap<(IpAddr, String), (bool, Instant)>,
+    bots: ShardedMap<(IpAddr, String), (bool, Instant)>,
     /// (ip, zone) -> listed
-    lists: DashMap<(IpAddr, String), (bool, Instant)>,
+    lists: ShardedMap<(IpAddr, String), (bool, Instant)>,
 }
 
 impl DnsChecks {
     pub fn new(dns: Dns) -> Self {
         Self {
             dns,
-            bots: DashMap::new(),
-            lists: DashMap::new(),
+            bots: ShardedMap::new(),
+            lists: ShardedMap::new(),
         }
     }
 

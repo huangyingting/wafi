@@ -16,11 +16,8 @@ wafi-guard = { path = "../wafi-guard" }
 wafi-http.workspace = true
 http.workspace = true
 anyhow.workspace = true
-arc-swap.workspace = true
 bytes.workspace = true
-dashmap.workspace = true
 wafi-common.workspace = true
-futures-util.workspace = true
 getrandom.workspace = true
 serde.workspace = true
 tokio.workspace = true

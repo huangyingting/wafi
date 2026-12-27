@@ -8,8 +8,8 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use futures_util::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, header};
+use wafi_common::future::StreamExt;
 use wafi_http::Body;
 use wafi_http::router::Response;
 

@@ -12,9 +12,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde::{Deserialize, Serialize};
+use wafi_common::future::BoxFuture;
 use wafi_common::sha256::Sha256;
 use wafi_core::App;
 use wafi_core::admin_auth::{AdminAuthenticator, COOKIE, Operator, Role};

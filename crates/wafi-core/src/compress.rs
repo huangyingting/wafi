@@ -338,7 +338,7 @@ mod tests {
                 .map(|c| Ok(Bytes::copy_from_slice(c)))
                 .collect();
             let streamed = http::Response::new(wafi_http::Body::from_stream(
-                futures_util::stream::iter(pieces),
+                wafi_common::future::stream::iter(pieces),
             ));
             let r = response(&accept(accepts), streamed);
             let bytes = http_body_util::BodyExt::collect(r.into_body())

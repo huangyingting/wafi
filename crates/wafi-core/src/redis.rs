@@ -974,7 +974,7 @@ mod tests {
         let script = "return redis.call('INCRBY', KEYS[1], ARGV[1])";
         let keys = [key.as_str()];
         let calls = (0..200).map(|_| client.eval(script, &keys, &["2"]));
-        let results = futures_util::future::join_all(calls).await;
+        let results = wafi_common::future::join_all(calls).await;
         assert!(results.iter().all(|r| r.is_ok()));
         assert_eq!(client.get(&key).await.unwrap().as_deref(), Some("400"));
         client.cmd(&[b"SCRIPT", b"FLUSH"]).await.unwrap();
@@ -988,7 +988,7 @@ mod tests {
             .map(|i| (i.to_string(), format!("{i}:").repeat(30_000)))
             .collect();
         let sets = big.iter().map(|(f, v)| client.hset(&key, f, v));
-        let results = futures_util::future::join_all(sets).await;
+        let results = wafi_common::future::join_all(sets).await;
         assert!(results.iter().all(|r| r.is_ok()));
         let all = client.hgetall(&key).await.unwrap();
         assert!(big.iter().all(|(f, v)| all.get(f) == Some(v)));
@@ -1056,7 +1056,7 @@ mod tests {
             let value = "t".repeat(200_000);
             let fields = ["0", "1", "2", "3", "4", "5", "6", "7"];
             let sets = fields.iter().map(|f| client.hset(&key, f, &value));
-            let results = futures_util::future::join_all(sets).await;
+            let results = wafi_common::future::join_all(sets).await;
             assert!(results.iter().all(|r| r.is_ok()));
             let all = client.hgetall(&key).await.unwrap();
             assert!(all.len() == 8 && all.values().all(|v| *v == value));

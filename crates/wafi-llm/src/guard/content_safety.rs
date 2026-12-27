@@ -382,7 +382,7 @@ impl ContentSafety {
                 json!({"text": piece, "categories": self.config.categories, "outputType": "FourSeverityLevels"}),
             )
         });
-        for result in futures_util::future::join_all(calls).await {
+        for result in wafi_common::future::join_all(calls).await {
             let result = result?;
             for category in result["categoriesAnalysis"]
                 .as_array()

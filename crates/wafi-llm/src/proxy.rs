@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use futures_util::StreamExt;
 use http::{HeaderValue, StatusCode, header};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use wafi_auth::keys::KeyEntry;
+use wafi_common::future::StreamExt;
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_core::App;

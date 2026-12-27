@@ -210,7 +210,7 @@ async fn sdk_plugin_filters_requests_and_responses() {
 /// Sends `data: n` three times, 300 ms apart.
 async fn streaming_upstream() -> SocketAddr {
     let events = || async {
-        let s = futures_util::stream::unfold(0, |i| async move {
+        let s = wafi_common::future::stream::unfold(0, |i| async move {
             if i == 3 {
                 return None;
             }
@@ -230,7 +230,7 @@ async fn streaming_upstream() -> SocketAddr {
 
 #[tokio::test]
 async fn response_bodies_stream_through_plugins() {
-    use futures_util::StreamExt;
+    use wafi_common::future::StreamExt;
     let section = |mode: &str| {
         format!(
             "[[plugins]]\nname = \"test\"\nfile = \"{}\"\nresponse_body = true\nconfiguration = \"{mode}\"\n",
@@ -495,14 +495,15 @@ async fn grpc_handle(
                 Ok::<_, std::io::Error>(http_body::Frame::data(grpc_frame(reply.as_bytes()))),
                 Ok(http_body::Frame::trailers(status_trailers("0", ""))),
             ];
-            let stream = http_body_util::StreamBody::new(futures_util::stream::iter(frames));
+            let stream = http_body_util::StreamBody::new(wafi_common::future::stream::iter(frames));
             make_resp(None, wafi_http::Body::new(stream))
         }
         "/test.Echo/Hang" => {
-            let stream = http_body_util::StreamBody::new(futures_util::stream::once(async {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                Ok::<_, std::io::Error>(http_body::Frame::data(bytes::Bytes::new()))
-            }));
+            let stream =
+                http_body_util::StreamBody::new(wafi_common::future::stream::once(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    Ok::<_, std::io::Error>(http_body::Frame::data(bytes::Bytes::new()))
+                }));
             make_resp(None, wafi_http::Body::new(stream))
         }
         "/test.Echo/Stream" => {
@@ -531,7 +532,7 @@ async fn grpc_handle(
                     .await;
             });
             let stream =
-                http_body_util::StreamBody::new(futures_util::stream::poll_fn(move |cx| {
+                http_body_util::StreamBody::new(wafi_common::future::stream::poll_fn(move |cx| {
                     rx.poll_recv(cx)
                 }));
             make_resp(Some(("x-server", "test")), wafi_http::Body::new(stream))

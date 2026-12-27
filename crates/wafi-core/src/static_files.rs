@@ -291,7 +291,7 @@ struct FileStream {
     read: Option<PieceRead>,
 }
 
-impl futures_util::Stream for FileStream {
+impl wafi_common::future::Stream for FileStream {
     type Item = std::io::Result<Bytes>;
 
     fn poll_next(

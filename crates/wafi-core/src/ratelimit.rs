@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 use std::time::Instant;
 
-use dashmap::DashMap;
+use wafi_common::sharded::ShardedMap;
 
 use crate::security::ipset::client_key;
 
@@ -47,14 +47,14 @@ impl Bucket {
 /// Pre-authentication request budget per client IP.
 pub struct IpRateLimiter {
     per_minute: f64,
-    buckets: DashMap<IpAddr, Bucket>,
+    buckets: ShardedMap<IpAddr, Bucket>,
 }
 
 impl IpRateLimiter {
     pub fn new(per_minute: u32) -> Self {
         Self {
             per_minute: per_minute as f64,
-            buckets: DashMap::new(),
+            buckets: ShardedMap::new(),
         }
     }
 

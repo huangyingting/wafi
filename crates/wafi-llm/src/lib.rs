@@ -18,9 +18,9 @@ pub mod validate;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use futures_util::future::BoxFuture;
 use http::StatusCode;
 use wafi_common::cli::{Arg, Command, Matches};
+use wafi_common::future::BoxFuture;
 use wafi_common::gateway::NodeTable;
 use wafi_common::json;
 use wafi_core::App;

@@ -13,11 +13,8 @@ wafi-core = { path = "../wafi-core" }
 wafi-http.workspace = true
 http.workspace = true
 anyhow.workspace = true
-arc-swap.workspace = true
 bytes.workspace = true
-dashmap.workspace = true
 wafi-common.workspace = true
-futures-util.workspace = true
 getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true

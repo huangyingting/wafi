@@ -220,7 +220,7 @@ async fn run(
     }
     let _forwarder_guard = AbortOnDrop(forwarder.abort_handle());
 
-    let body_stream = futures_util::stream::poll_fn(move |cx| data_rx.poll_recv(cx));
+    let body_stream = wafi_common::future::stream::poll_fn(move |cx| data_rx.poll_recv(cx));
     let req = builder
         .body(wafi_http::Body::from_stream(body_stream))
         .map_err(|e| (code::INTERNAL, e.to_string()))?;

@@ -17,10 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
-use dashmap::DashMap;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use wafi_common::sharded::ShardedMap;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -103,7 +103,7 @@ struct Endpoint {
 /// What clients called.
 #[derive(Default)]
 pub struct Inventory {
-    endpoints: DashMap<(String, String), Endpoint>,
+    endpoints: ShardedMap<(String, String), Endpoint>,
     /// Calls not recorded (the inventory was full).
     overflow: AtomicU64,
 }

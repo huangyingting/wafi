@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
+use wafi_common::current::Current;
 use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
 pub(crate) use wafi_core::{is_forbidden_backend_ip, is_forbidden_metadata_host};
 
@@ -150,7 +150,7 @@ pub enum UpdateError {
 }
 
 pub struct NodeRegistry {
-    table: ArcSwap<Table>,
+    table: Current<Table>,
     update_lock: std::sync::Mutex<()>,
     /// Backends from configuration; always present alongside controller nodes.
     static_nodes: Vec<Arc<NodeRuntime>>,
@@ -191,7 +191,7 @@ impl NodeRegistry {
             })
             .collect();
         Self {
-            table: ArcSwap::from_pointee(Table {
+            table: Current::from_pointee(Table {
                 version: 0,
                 nodes: static_nodes.clone(),
                 by_model: index(&static_nodes),
