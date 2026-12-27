@@ -5384,3 +5384,68 @@ fn pass24_audit_overlapping_boundary_and_ctrl_chain_invariants() {
         "E24-1d dash-flood audit redaction leaked E24_DOS_SECRET"
     );
 }
+
+/// Pass-25 audit redaction invariants (Alert 12):
+/// Self-overlapping multiline multipart boundaries (`boundary="a:1\r\n--a:1"`,
+/// both at offset 0 and in a mid-line preamble, and LF-only) must advance past
+/// already-consumed delimiter bytes (`start < prev_part_start`) so an accepted
+/// boundary cannot overlap itself and drop the sensitive part, while also
+/// running a line-start-only fallback pass when a mid-line preamble match
+/// occurred.
+#[test]
+fn pass25_audit_self_overlapping_multipart_boundary_invariants() {
+    let dir = scratch("pass25");
+    let log = dir.join("p25_audit.log");
+    let rules = format!(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecAuditEngine On\n\
+         SecAuditLog {}\n\
+         SecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p25\" \"id:250001,phase:2,pass,auditlog,sanitiseArg:password\"\n",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let cases: Vec<(&str, String, Vec<u8>, &str)> = vec![
+        (
+            "E25-12a self-overlapping multiline CRLF boundary at offset 0",
+            "multipart/form-data; boundary=\"a:1\r\n--a:1\"".to_string(),
+            b"--a:1\r\n--a:1\r\n--a:1\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nE25_12A_SECRET\r\n--a:1\r\n--a:1--\r\n".to_vec(),
+            "E25_12A_SECRET",
+        ),
+        (
+            "E25-12b self-overlapping multiline CRLF boundary in mid-line preamble",
+            "multipart/form-data; boundary=\"a:1\r\n--a:1\"".to_string(),
+            b"preamble--a:1\r\n--a:1\r\n--a:1\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nE25_12B_SECRET\r\n--a:1\r\n--a:1--\r\n".to_vec(),
+            "E25_12B_SECRET",
+        ),
+        (
+            "E25-12c self-overlapping multiline LF boundary",
+            "multipart/form-data; boundary=\"a:1\n--a:1\"".to_string(),
+            b"--a:1\n--a:1\n--a:1\nContent-Disposition: form-data; name=\"password\"\n\nE25_12C_SECRET\n--a:1\n--a:1--\n".to_vec(),
+            "E25_12C_SECRET",
+        ),
+    ];
+
+    for (label, ct, body, secret) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p25", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", &ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-25 audit log missing section C:\n{text}"
+        );
+        assert!(
+            !text.contains(secret),
+            "{label}: Pass-25 self-overlapping multipart audit redaction leaked {secret}:\n{text}"
+        );
+    }
+}

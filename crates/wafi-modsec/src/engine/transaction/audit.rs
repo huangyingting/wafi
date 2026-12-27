@@ -6454,9 +6454,16 @@ fn mask_multipart_for_boundary_pass(
     delim: &[u8],
     matcher: &SanitiseArgMatcher,
     strict_crlf: bool,
-) {
+    allow_preamble_first: bool,
+) -> bool {
     let mut boundaries: Vec<(usize, bool, usize)> = Vec::new();
+    let mut used_preamble_fallback = false;
     for start in overlapping_sub_iter(raw, delim) {
+        if let Some(&(_, _, prev_part_start)) = boundaries.last() {
+            if start < prev_part_start {
+                continue;
+            }
+        }
         let mut cursor = start + delim.len();
         let is_closing = if raw.get(cursor..cursor + 2) == Some(b"--") {
             cursor += 2;
@@ -6482,21 +6489,25 @@ fn mask_multipart_for_boundary_pass(
         if strict_crlf && !has_crlf_or_eof {
             continue;
         }
-        let valid_prefix = if start == 0 {
+        let line_start_prefix = if start == 0 {
             true
         } else if strict_crlf {
-            (start >= 2 && raw[start - 2] == b'\r' && raw[start - 1] == b'\n')
-                || (boundaries.is_empty() && !is_closing)
+            start >= 2 && raw[start - 2] == b'\r' && raw[start - 1] == b'\n'
         } else {
-            matches!(raw[start - 1], b'\n' | b'\r') || (boundaries.is_empty() && !is_closing)
+            matches!(raw[start - 1], b'\n' | b'\r')
         };
-        if !valid_prefix {
+        let preamble_fallback =
+            !line_start_prefix && allow_preamble_first && boundaries.is_empty() && !is_closing;
+        if !line_start_prefix && !preamble_fallback {
             continue;
+        }
+        if preamble_fallback {
+            used_preamble_fallback = true;
         }
         boundaries.push((start, is_closing, part_start));
     }
     if boundaries.is_empty() {
-        return;
+        return false;
     }
 
     for (idx, &(_, is_closing, part_start)) in boundaries.iter().enumerate() {
@@ -6549,6 +6560,7 @@ fn mask_multipart_for_boundary_pass(
             }
         }
     }
+    used_preamble_fallback
 }
 
 fn mask_multipart_for_boundary(
@@ -6561,12 +6573,19 @@ fn mask_multipart_for_boundary(
     delim.extend_from_slice(b"--");
     delim.extend_from_slice(boundary.as_bytes());
 
-    mask_multipart_for_boundary_pass(raw, out, &delim, matcher, false);
+    if mask_multipart_for_boundary_pass(raw, out, &delim, matcher, false, true) {
+        // Also run a line-start-only pass so a self-overlapping mid-line
+        // preamble boundary cannot shadow a later line-start boundary parsed
+        // by line-start-strict multipart engines.
+        mask_multipart_for_boundary_pass(raw, out, &delim, matcher, false, false);
+    }
     // Strict CRLF pass so a bare `\n--<boundary>` embedded inside a field value
     // cannot truncate redaction in CRLF-strict parsers (Go, Node busboy,
     // FastAPI python-multipart, Apache Tomcat).
-    if wafi_common::find::sub(raw, b"\r\n").is_some() {
-        mask_multipart_for_boundary_pass(raw, out, &delim, matcher, true);
+    if wafi_common::find::sub(raw, b"\r\n").is_some()
+        && mask_multipart_for_boundary_pass(raw, out, &delim, matcher, true, true)
+    {
+        mask_multipart_for_boundary_pass(raw, out, &delim, matcher, true, false);
     }
 }
 

@@ -394,6 +394,8 @@ pub(crate) fn is_known_action_name(name: &str) -> bool {
 /// rather than prematurely closing it.
 pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActionsSummary {
     let mut current = String::new();
+    let mut current_has_colon = false;
+    let mut current_has_non_ws_after_colon = false;
     let mut in_quotes = false;
     let mut quote_char = '"';
     let mut prev_char: Option<char> = None;
@@ -603,20 +605,36 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
         }
         match c {
             '"' | '\'' => {
-                let starts_quoted_value = current
-                    .find(':')
-                    .is_some_and(|i| current[i + 1..].trim().is_empty());
+                let starts_quoted_value = current_has_colon && !current_has_non_ws_after_colon;
                 if starts_quoted_value {
                     in_quotes = true;
                     quote_char = c;
+                }
+                if current_has_colon {
+                    current_has_non_ws_after_colon = true;
                 }
                 current.push(c);
             }
             ',' => {
                 record_item(&current);
                 current.clear();
+                current_has_colon = false;
+                current_has_non_ws_after_colon = false;
             }
-            _ => current.push(c),
+            ':' => {
+                if !current_has_colon {
+                    current_has_colon = true;
+                } else {
+                    current_has_non_ws_after_colon = true;
+                }
+                current.push(c);
+            }
+            _ => {
+                if current_has_colon && !c.is_whitespace() {
+                    current_has_non_ws_after_colon = true;
+                }
+                current.push(c);
+            }
         }
         prev_char = Some(c);
     };

@@ -510,7 +510,9 @@ fn tail_follows_closing_outer_quote_depth(
                         continue;
                     }
                     if let Some(n) = cur[i + 1..].chars().next() {
-                        if is_line_terminator(n) || n == '\r' {
+                        if is_line_terminator(n)
+                            || (n == '\r' && line_starts_with_directive(&cur[i + 2..]))
+                        {
                             break;
                         }
                         i += 1 + n.len_utf8();
@@ -760,7 +762,7 @@ fn tail_follows_closing_outer_quote_depth(
         if saw_sep {
             if let Some(q @ ('"' | '\'')) = rem.chars().next() {
                 let balanced = if !op_has_open_quote || open_quote == '\'' {
-                    scan_balanced_quoted_arg(rem, q, depth + 1, budget)
+                    scan_balanced_quoted_arg(rem, q, depth + 1, budget, true)
                 } else {
                     None
                 };
@@ -874,6 +876,7 @@ fn scan_balanced_quoted_arg<'a>(
     q: char,
     depth: usize,
     budget: &mut usize,
+    allow_bare_cr: bool,
 ) -> Option<(&'a str, &'a str)> {
     const MAX_ARG_SCAN_BYTES: usize = 64 * 1024;
     const MAX_ARG_CONTINUATIONS: usize = 128;
@@ -893,7 +896,7 @@ fn scan_balanced_quoted_arg<'a>(
         let c = s[i..].chars().next().unwrap();
         if c == '\\' {
             if b.get(i + 1) == Some(&b'\n') {
-                if line_is_standalone_directive_inner(&s[i + 2..], q, depth + 1, budget) {
+                if line_is_standalone_directive_inner(&s[i + 2..], q, depth + 1, budget, true) {
                     return None;
                 }
                 continuations += 1;
@@ -905,7 +908,7 @@ fn scan_balanced_quoted_arg<'a>(
                 continue;
             }
             if b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n') {
-                if line_is_standalone_directive_inner(&s[i + 3..], q, depth + 1, budget) {
+                if line_is_standalone_directive_inner(&s[i + 3..], q, depth + 1, budget, true) {
                     return None;
                 }
                 continuations += 1;
@@ -917,7 +920,9 @@ fn scan_balanced_quoted_arg<'a>(
                 continue;
             }
             if let Some(n) = s[i + 1..].chars().next() {
-                if is_line_terminator(n) || n == '\r' {
+                if is_line_terminator(n)
+                    || (n == '\r' && (!allow_bare_cr || line_starts_with_directive(&s[i + 2..])))
+                {
                     return None;
                 }
                 i += 1 + n.len_utf8();
@@ -984,7 +989,9 @@ fn remaining_quote_count_on_line(
             }
             if in_other || (in_q && !is_attached) {
                 if let Some(n) = s[i + 1..].chars().next() {
-                    if is_line_terminator(n) || n == '\r' {
+                    if is_line_terminator(n)
+                        || (n == '\r' && line_starts_with_directive(&s[i + 2..]))
+                    {
                         break;
                     }
                     i += 1 + n.len_utf8();
@@ -1029,7 +1036,8 @@ fn remaining_quote_count_on_line(
                                 ch.is_whitespace() && !is_line_terminator(ch) && ch != '\r'
                             });
                         if after_q.starts_with(other)
-                            && scan_balanced_quoted_arg(after_q, other, depth + 1, budget).is_some()
+                            && scan_balanced_quoted_arg(after_q, other, depth + 1, budget, false)
+                                .is_some()
                         {
                             return 1;
                         }
@@ -1253,7 +1261,7 @@ fn comment_tail_closes_open_quote(
                         }
                         prev = Some('\n');
                     } else {
-                        break;
+                        prev = Some('\r');
                     }
                 }
                 Some((_, n)) => {
@@ -1266,11 +1274,7 @@ fn comment_tail_closes_open_quote(
             }
             continue;
         }
-        if is_line_terminator(c)
-            || (c == '\r'
-                && (after_hash[idx + 1..].starts_with('\n')
-                    || line_starts_with_directive(&after_hash[idx + 1..])))
-        {
+        if is_line_terminator(c) || (c == '\r' && after_hash[idx + 1..].starts_with('\n')) {
             break;
         }
         if c == open_quote {
@@ -1347,7 +1351,7 @@ fn comment_tail_closes_open_quote(
 /// standalone directives.
 pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool {
     let mut budget = MAX_DIRECTIVE_CHAIN_BUDGET;
-    line_is_standalone_directive_inner(rest, open_quote, 0, &mut budget)
+    line_is_standalone_directive_inner(rest, open_quote, 0, &mut budget, true)
 }
 
 pub(super) fn line_is_standalone_directive_with_ctx(
@@ -1356,7 +1360,7 @@ pub(super) fn line_is_standalone_directive_with_ctx(
     _in_secrule_first_arg: bool,
 ) -> bool {
     let mut budget = MAX_DIRECTIVE_CHAIN_BUDGET;
-    line_is_standalone_directive_inner(rest, open_quote, 0, &mut budget)
+    line_is_standalone_directive_inner(rest, open_quote, 0, &mut budget, true)
 }
 
 fn line_is_standalone_directive_inner(
@@ -1364,6 +1368,7 @@ fn line_is_standalone_directive_inner(
     open_quote: char,
     depth: usize,
     budget: &mut usize,
+    allow_benign_from_parent: bool,
 ) -> bool {
     const MAX_SCAN_BYTES: usize = 64 * 1024;
     const MAX_CONTINUATIONS: usize = 128;
@@ -1428,12 +1433,29 @@ fn line_is_standalone_directive_inner(
                     }
                     let next_line = &rest[i + 2..];
                     if line_starts_with_directive(next_line) {
-                        return line_is_standalone_directive_inner(
+                        let child_allow_benign = allow_benign_from_parent
+                            && directive_prefix_allows_benign_comment_quote(&rest[..i]);
+                        if !line_is_standalone_directive_inner(
                             next_line,
                             open_quote,
                             depth + 1,
                             budget,
-                        );
+                            child_allow_benign,
+                        ) {
+                            return false;
+                        }
+                        if q != open_quote
+                            && !line_is_standalone_directive_inner(
+                                next_line,
+                                q,
+                                depth + 1,
+                                budget,
+                                child_allow_benign,
+                            )
+                        {
+                            return false;
+                        }
+                        return true;
                     }
                     i += 2;
                     prev = Some('\n');
@@ -1446,12 +1468,29 @@ fn line_is_standalone_directive_inner(
                     }
                     let next_line = &rest[i + 3..];
                     if line_starts_with_directive(next_line) {
-                        return line_is_standalone_directive_inner(
+                        let child_allow_benign = allow_benign_from_parent
+                            && directive_prefix_allows_benign_comment_quote(&rest[..i]);
+                        if !line_is_standalone_directive_inner(
                             next_line,
                             open_quote,
                             depth + 1,
                             budget,
-                        );
+                            child_allow_benign,
+                        ) {
+                            return false;
+                        }
+                        if q != open_quote
+                            && !line_is_standalone_directive_inner(
+                                next_line,
+                                q,
+                                depth + 1,
+                                budget,
+                                child_allow_benign,
+                            )
+                        {
+                            return false;
+                        }
+                        return true;
                     }
                     i += 3;
                     prev = Some('\n');
@@ -1486,6 +1525,9 @@ fn line_is_standalone_directive_inner(
             // outer wrapped string rather than living inside a standalone
             // `q`-quoted argument.
             if c == open_quote && q != open_quote {
+                if !allow_benign_from_parent {
+                    return false;
+                }
                 let tail = &rest[i + clen..];
                 if tail_follows_closing_outer_quote_depth(
                     tail,
@@ -1539,8 +1581,15 @@ fn line_is_standalone_directive_inner(
                 }
                 let next_line = &rest[i + 2..];
                 if line_starts_with_directive(next_line) {
-                    if !line_is_standalone_directive_inner(next_line, open_quote, depth + 1, budget)
-                    {
+                    let child_allow_benign = allow_benign_from_parent
+                        && directive_prefix_allows_benign_comment_quote(&rest[..i]);
+                    if !line_is_standalone_directive_inner(
+                        next_line,
+                        open_quote,
+                        depth + 1,
+                        budget,
+                        child_allow_benign,
+                    ) {
                         return false;
                     }
                     break;
@@ -1564,8 +1613,15 @@ fn line_is_standalone_directive_inner(
                 }
                 let next_line = &rest[i + 3..];
                 if line_starts_with_directive(next_line) {
-                    if !line_is_standalone_directive_inner(next_line, open_quote, depth + 1, budget)
-                    {
+                    let child_allow_benign = allow_benign_from_parent
+                        && directive_prefix_allows_benign_comment_quote(&rest[..i]);
+                    if !line_is_standalone_directive_inner(
+                        next_line,
+                        open_quote,
+                        depth + 1,
+                        budget,
+                        child_allow_benign,
+                    ) {
                         return false;
                     }
                     break;
@@ -1593,15 +1649,30 @@ fn line_is_standalone_directive_inner(
             prev = Some('\\');
             continue;
         }
-        if is_line_terminator(c)
-            || (c == '\r'
-                && bytes.get(i + 1) != Some(&b'\n')
-                && line_starts_with_directive(&rest[i + 1..]))
+        if is_line_terminator(c) {
+            break;
+        }
+        if c == '\r'
+            && bytes.get(i + 1) != Some(&b'\n')
+            && line_starts_with_directive(&rest[i + 1..])
         {
+            let next_line = &rest[i + 1..];
+            let child_allow_benign = allow_benign_from_parent
+                && directive_prefix_allows_benign_comment_quote(&rest[..i]);
+            if !line_is_standalone_directive_inner(
+                next_line,
+                open_quote,
+                depth + 1,
+                budget,
+                child_allow_benign,
+            ) {
+                return false;
+            }
             break;
         }
         if c == '#' {
-            let allow_benign_prose_quote = directive_prefix_allows_benign_comment_quote(&rest[..i]);
+            let allow_benign_prose_quote = allow_benign_from_parent
+                && directive_prefix_allows_benign_comment_quote(&rest[..i]);
             if comment_tail_closes_open_quote(
                 &rest[i + 1..],
                 open_quote,
@@ -1623,7 +1694,9 @@ fn line_is_standalone_directive_inner(
                 && !opens_xml_quote
                 && prev.is_some_and(|p| p.is_ascii_alphanumeric())
                 && next.is_some_and(|n| n.is_ascii_alphanumeric())
-                && (c != open_quote || directive_prefix_allows_benign_comment_quote(&rest[..i]));
+                && (c != open_quote
+                    || (allow_benign_from_parent
+                        && directive_prefix_allows_benign_comment_quote(&rest[..i])));
             if mid_word_apostrophe {
                 i += clen;
                 at_token_start = false;
@@ -1643,8 +1716,12 @@ fn line_is_standalone_directive_inner(
                 && !after_closed_quote
                 && !prev_was_colon
                 && !opens_xml_quote
-                && !directive_prefix_allows_benign_comment_quote(&rest[..i])
+                && !(allow_benign_from_parent
+                    && directive_prefix_allows_benign_comment_quote(&rest[..i]))
             {
+                return false;
+            }
+            if c == open_quote && !allow_benign_from_parent {
                 return false;
             }
             // Before opening a new quoted argument on this continuation line,
@@ -1658,7 +1735,7 @@ fn line_is_standalone_directive_inner(
                     action_arg_pos.map(|p| p + usize::from(is_secrule && saw_standalone_bang));
                 let preserve_standalone_arg = at_token_start
                     && expected_action_pos.is_some()
-                    && scan_balanced_quoted_arg(&rest[i..], open_quote, depth + 1, budget)
+                    && scan_balanced_quoted_arg(&rest[i..], open_quote, depth + 1, budget, false)
                         .is_some_and(|(inner, after_close)| {
                             let after_trimmed = skip_line_continuations(after_close)
                                 .trim_start_matches(|ch: char| {
