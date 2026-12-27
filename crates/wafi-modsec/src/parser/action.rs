@@ -458,38 +458,65 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            match chars.next() {
-                Some('\n') => {
-                    while matches!(chars.peek(), Some(' ' | '\t')) {
-                        chars.next();
+            if let Some(oq) = outer_quote {
+                match chars.next() {
+                    Some('\n') => {
+                        while matches!(chars.peek(), Some(' ' | '\t')) {
+                            chars.next();
+                        }
                     }
-                }
-                Some('\r') => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
+                    Some('\r') => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        while matches!(chars.peek(), Some(' ' | '\t')) {
+                            chars.next();
+                        }
                     }
-                    while matches!(chars.peek(), Some(' ' | '\t')) {
-                        chars.next();
+                    Some('\\') => feed('\\', false),
+                    Some(q @ ('"' | '\'')) => {
+                        // When `q` matches `oq`, the outer lexer turns `\"` (or
+                        // `\'`) into a real quote delimiter (`false`), NEVER an
+                        // inner escape. Only the *other* quote acts as an escaped
+                        // inner quote (`true`).
+                        let is_inner_escape = oq as char != q;
+                        feed(q, is_inner_escape);
                     }
+                    Some('n') => feed('\n', false),
+                    Some('t') => feed('\t', false),
+                    Some('r') => feed('\r', false),
+                    Some(other) => {
+                        feed('\\', false);
+                        feed(other, false);
+                    }
+                    None => feed('\\', false),
                 }
-                Some('\\') => feed('\\', false),
-                Some(q @ ('"' | '\'')) => {
-                    // When `q` matches `outer_quote`, the outer lexer turns
-                    // `\"` (or `\'`) into a real quote delimiter (`false`),
-                    // NEVER an inner escape. Only the *other* quote (or quotes
-                    // inside an unquoted actions token) acts as an escaped
-                    // inner quote (`true`).
-                    let is_inner_escape = outer_quote.is_none_or(|oq| oq as char != q);
-                    feed(q, is_inner_escape);
+            } else {
+                // Unquoted actions token: `Lexer::read_word` and `parse_actions`
+                // only strip `\<LF>` / `\<CRLF>` continuations and keep every
+                // other `\` literal, so `msg:'a\',chain` closes at `'`.
+                match chars.peek().copied() {
+                    Some('\n') => {
+                        chars.next();
+                        while matches!(chars.peek(), Some(' ' | '\t')) {
+                            chars.next();
+                        }
+                    }
+                    Some('\r') => {
+                        let mut ahead = chars.clone();
+                        ahead.next();
+                        if ahead.peek() == Some(&'\n') {
+                            chars.next();
+                            chars.next();
+                            while matches!(chars.peek(), Some(' ' | '\t')) {
+                                chars.next();
+                            }
+                        } else {
+                            feed('\\', false);
+                        }
+                    }
+                    _ => feed('\\', false),
                 }
-                Some('n') if outer_quote.is_some() => feed('\n', false),
-                Some('t') if outer_quote.is_some() => feed('\t', false),
-                Some('r') if outer_quote.is_some() => feed('\r', false),
-                Some(other) => {
-                    feed('\\', false);
-                    feed(other, false);
-                }
-                None => feed('\\', false),
             }
             continue;
         }

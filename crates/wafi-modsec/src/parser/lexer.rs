@@ -39,6 +39,19 @@ pub(super) fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
+/// Whether an unquoted word containing `:` opens a ModSecurity single-quoted
+/// span at an upcoming `'` (collection key `ARGS:'/a b/'` / `ARGS:'c:\'`,
+/// XPath predicate `XML:/r/a[@b='c']` / `XML://*[contains(.,'a b')]`, or
+/// unquoted action value `msg:'a b'`), as opposed to a bare apostrophe inside
+/// an unquoted token (`tag:don't`, `http://don't`, `ARGS:foo'bar`).
+pub(super) fn word_starts_single_quoted_span(word: &str) -> bool {
+    word.contains(':')
+        && word
+            .as_bytes()
+            .last()
+            .is_some_and(|&b| matches!(b, b':' | b'=' | b'(' | b','))
+}
+
 /// Whether ModSecurity v3 accepts `c` between tokens or as part of a line
 /// end. Its scanner knows space and tab as whitespace and `\n` or `\r\n` as a
 /// line end, nothing else.
@@ -429,21 +442,30 @@ impl<'a> Lexer<'a> {
                 }
             }
             if c == '\'' && s.contains(':') {
-                // A quoted collection key (`ARGS:'/^(a|b)$/'`, or the quotes
-                // of an XPath key) is part of the variable, quotes and all,
-                // as v3's scanner reads it. It ends at the line's end if the
-                // quote is not closed, which the variable parser refuses.
-                s.push(c);
-                self.advance();
-                while let Some(&c) = self.input.peek() {
-                    if is_line_terminator(c) {
-                        break;
-                    }
+                if word_starts_single_quoted_span(&s) {
+                    // A quoted collection key (`ARGS:'/^(a|b)$/'`), XPath
+                    // predicate (`XML:/r/a[@b='c']`), or unquoted action value
+                    // (`msg:'a b'`) is part of the word, quotes and all, as
+                    // v3's scanner reads it. It ends at the line's end if the
+                    // quote is not closed, which the downstream parser refuses.
                     s.push(c);
                     self.advance();
-                    if c == '\'' {
-                        break;
+                    while let Some(&c) = self.input.peek() {
+                        if is_line_terminator(c) {
+                            break;
+                        }
+                        s.push(c);
+                        self.advance();
+                        if c == '\'' {
+                            break;
+                        }
                     }
+                } else {
+                    // A bare apostrophe inside an unquoted value (e.g.
+                    // `tag:don't`, `http://don't`, or `ARGS:foo'bar`) is a
+                    // literal character, not the start of a quoted span.
+                    s.push(c);
+                    self.advance();
                 }
                 continue;
             }

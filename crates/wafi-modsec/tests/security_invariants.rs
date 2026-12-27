@@ -1972,3 +1972,227 @@ fn pass8_base64_and_parser_chain_invariants() {
         "P8-3b: child of failed chained rule with msg:'a\\\\',chain must be dropped"
     );
 }
+
+#[test]
+fn pass9_base64_parser_and_json_budget_invariants() {
+    // P9-1, P9-2, P9-3: Exact OpenSSL 3.x MIME Base64 (`BIO_f_base64` /
+    // `openssl base64 -d`) parity for `-` (`B64_EOF`), `>= 1024`-byte line
+    // remainders followed by `-\n`/PEM/blank lines, and blank/whitespace lines
+    // exiting `start` mode before `>= 1024`-byte lines or EOF-without-LF.
+    let ms_b64 = ModSecurity::from_string(
+        r#"
+SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_HEADERS:Content-Type "^multipart/form-data" \
+    "id:99100,phase:1,pass,ctl:requestBodyProcessor=MULTIPART"
+SecRule ARGS:payload "@contains <script>" "id:99101,phase:2,deny,status:403"
+"#,
+    )
+    .unwrap();
+
+    // P9-1: `-` (`B64_EOF`) mid-line / trailer / leading PEM line.
+    let p91_inline_dash_garbage = "PHNjcmlwdD4=-\n!\n".to_string();
+    let p91_same_line_dash_garbage = "PHNjcmlwdD4=-!\n".to_string();
+    let p91_multiline_dash = "PHNj\ncmlwdD4=-\n!garbage\n".to_string();
+    let p91_leading_dash = "-\nPHNjcmlwdD4=\n".to_string();
+    let p91_nopad_dash = "PHNjcmlwdD5h-\n".to_string();
+
+    // P9-2: `>= 1024`-byte leading line remainder followed by `-\n`, PEM end,
+    // blank line, or `tmp_nl` swallowing `-\n`.
+    let p92_rem_then_dash = format!("{}PHNjcmlwdD4=\n-\n", "!".repeat(1024));
+    let p92_rem_then_pem_end = format!("{}PHNjcmlwdD5h\n-----END-----\n", "!".repeat(1024));
+    let p92_rem_then_blank = format!("{}PHNjcmlwdD4=\n\n", "!".repeat(1024));
+    let p92_tmp_nl_swallows_dash = format!("{}-\nPHNjcmlwdD4=\n", "A".repeat(1024));
+
+    // P9-3: Blank or whitespace-only line exits `start` (`k == 1`), so a
+    // subsequent `>= 1024`-byte Base64 line or EOF payload without trailing LF
+    // is decoded rather than skipped.
+    let p93_blank_then_1024 = format!("\n{}PHNjcmlwdD4=\n", "A".repeat(1024));
+    let p93_ws_then_1024 = format!(" \t\r\n{}PHNjcmlwdD4=\n", "A".repeat(1024));
+    let p93_blank_then_eof_no_nl = "\nPHNjcmlwdD4=".to_string();
+
+    for (label, b64_payload) in [
+        (
+            "P9-1a inline dash then invalid line",
+            p91_inline_dash_garbage,
+        ),
+        (
+            "P9-1b same-line dash then garbage",
+            p91_same_line_dash_garbage,
+        ),
+        ("P9-1c multiline then dash EOF", p91_multiline_dash),
+        ("P9-1d leading dash line skipped", p91_leading_dash),
+        ("P9-1e unpadded line ending in dash", p91_nopad_dash),
+        ("P9-2a >=1024 remainder then -\\n", p92_rem_then_dash),
+        ("P9-2b >=1024 remainder then PEM END", p92_rem_then_pem_end),
+        ("P9-2c >=1024 remainder then blank", p92_rem_then_blank),
+        (
+            "P9-2d tmp_nl swallows -\\n then b64",
+            p92_tmp_nl_swallows_dash,
+        ),
+        (
+            "P9-3a blank line exits start before >=1024",
+            p93_blank_then_1024,
+        ),
+        (
+            "P9-3b ws-only line exits start before >=1024",
+            p93_ws_then_1024,
+        ),
+        (
+            "P9-3c blank line exits start before EOF no-LF",
+            p93_blank_then_eof_no_nl,
+        ),
+    ] {
+        let body = format!(
+            "--b9\r\n\
+             Content-Disposition: form-data; name=\"payload\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n\
+             {b64_payload}\r\n\
+             --b9--\r\n"
+        );
+        let mut tx = ms_b64.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b9")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: OpenSSL MIME decoded <script> must be caught"
+        );
+    }
+
+    // P9-4 & P9-5: `scan_raw_actions(raw, None)` must keep non-continuation `\`
+    // literal, and `Lexer::read_word` + `failed_rule_declares_chain` must treat
+    // bare apostrophes (`tag:don't`, `http://don't`, `ARGS:foo'bar`) literally
+    // while keeping genuine quoted spans (`ARGS:'/a b/'`, `msg:'a\'`) intact.
+    let ms_chain = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P9-4a: Unquoted `msg:'a\'` closes at `'`, so `,chain` IS top-level; child MUST drop.
+        r#"SecRule ARGS:x "@badop 1" id:9940,phase:1,deny,badaction_xyz,msg:'a\',chain"#,
+        "\n",
+        r#"    SecRule ARGS:c_p94a "@streq ok" "t:none""#,
+        "\n",
+        // P9-4b: Unquoted `msg:'a\'` closes, then `chain` is inside `logdata:'b,chain'`;
+        // NOT a chain, so standalone rule 9942 MUST survive.
+        r#"SecRule ARGS:x "@badop 1" id:9941,phase:1,deny,badaction_xyz,msg:'a\',logdata:'b,chain'"#,
+        "\n",
+        r#"SecRule ARGS:k_p94b "@streq boom" "id:9942,phase:1,deny,status:403""#,
+        "\n",
+        // P9-4c: Unquoted `msg:'a\\'` closes at `'`, so `,chain` IS top-level; child MUST drop.
+        r#"SecRule ARGS:x "@badop 1" id:9943,phase:1,deny,badaction_xyz,msg:'a\\',chain"#,
+        "\n",
+        r#"    SecRule ARGS:c_p94c "@streq ok" "t:none""#,
+        "\n",
+        // P9-5a: Bare apostrophe in `tag:don't` must NOT swallow `# ,chain`;
+        // standalone rule 9951 MUST survive.
+        r#"SecRule ARGS:x "@badop 1" id:9950,phase:1,deny,tag:don't # ,chain"#,
+        "\n",
+        r#"SecRule ARGS:k_p95a "@streq boom" "id:9951,phase:1,deny,status:403""#,
+        "\n",
+        // P9-5b: Bare apostrophe in unquoted operator `http://don't` must NOT
+        // swallow `"id:9952,...,chain"`; IS a real chain, child MUST drop.
+        r#"SecRule ARGS:x http://don't "id:9952,phase:1,deny,badaction_xyz,chain""#,
+        "\n",
+        r#"    SecRule ARGS:c_p95b "@streq ok" "t:none""#,
+        "\n",
+        // P9-5c: Bare apostrophe in `tag:don't,chain` stays literal; IS a real chain, child MUST drop.
+        r#"SecRule ARGS:x "@badop 1" id:9953,phase:1,deny,badaction_xyz,tag:don't,chain"#,
+        "\n",
+        r#"    SecRule ARGS:c_p95c "@streq ok" "t:none""#,
+        "\n",
+        // P9-5d: Valid rules with bare apostrophe key (`ARGS:foo'bar`) and
+        // quoted regex key (`ARGS:'/a b/'`) both continue to compile and match.
+        r#"SecRule ARGS:foo'bar "@streq boom" "id:9954,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:'/a b/' "@streq boom" "id:9955,phase:1,deny,status:403""#,
+        "\n",
+    ))
+    .unwrap();
+
+    for uri in [
+        "/?k_p94b=boom",
+        "/?k_p95a=boom",
+        "/?foo'bar=boom",
+        "/?a%20b=boom",
+    ] {
+        let mut tx = ms_chain.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P9-4/P9-5: standalone/valid rule must fire ({uri})"
+        );
+    }
+    for uri in ["/?c_p94a=ok", "/?c_p94c=ok", "/?c_p95b=ok", "/?c_p95c=ok"] {
+        let mut tx = ms_chain.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert!(
+            tx.intervention().is_none(),
+            "P9-4/P9-5: child of failed chained rule must be dropped ({uri})"
+        );
+    }
+
+    // P9-6: `V2Names::name_len` must check `SecArgumentsLimit` and
+    // `ArgumentBudget` BEFORE materializing `V2Names::name()`, preventing
+    // `O(depth * key_len)` transient OOM spikes on deeply nested V2 JSON arrays.
+    let ms_json = ModSecurity::from_string(
+        r#"
+SecRuleEngine On
+SecRequestBodyAccess On
+SecJsonArgNames V2
+SecRequestBodyJsonDepthLimit 5000
+SecArgumentsLimit 1
+SecRule REQUEST_HEADERS:Content-Type "^application/json" \
+    "id:99600,phase:1,pass,ctl:requestBodyProcessor=JSON"
+SecRule REQBODY_ERROR "!@eq 0" "id:99601,phase:2,deny,status:400"
+"#,
+    )
+    .unwrap();
+
+    // Case 1: single scalar whose V2 name is `2000 * 50KB = 100 MB` exceeds
+    // `ArgumentBudget` (`16 * body_len` ~ 800 KB) — must abort BEFORE allocating 100 MB!
+    let json_budget_bomb = format!(
+        "{{\"{}\":{}1{}}}",
+        "k".repeat(50_000),
+        "[".repeat(2_000),
+        "]".repeat(2_000)
+    );
+    // Case 2: 1 small top-level scalar consumes `SecArgumentsLimit 1`, then a
+    // deeply nested V2 scalar (`100 MB` name) hits `room == 0` BEFORE allocation.
+    let json_room_bomb = format!(
+        "{{\"a\":1,\"{}\":{}1{}}}",
+        "k".repeat(50_000),
+        "[".repeat(2_000),
+        "]".repeat(2_000)
+    );
+
+    let start = std::time::Instant::now();
+    for (label, body) in [
+        ("P9-6a V2 budget bomb", &json_budget_bomb),
+        ("P9-6b V2 room==0 bomb", &json_room_bomb),
+    ] {
+        let mut tx = ms_json.new_transaction();
+        tx.process_uri("/json-v2", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/json")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(400),
+            "{label}: oversized V2 JSON name must trigger REQBODY_ERROR"
+        );
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "P9-6 V2 JSON pre-budget checks took {:?} (expected fast < 2s)",
+        start.elapsed()
+    );
+}

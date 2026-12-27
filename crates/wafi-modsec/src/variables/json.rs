@@ -138,6 +138,21 @@ impl V2Names {
         &self.stack
     }
 
+    /// Exact byte length of [`Self::name`] without allocating.
+    pub(crate) fn name_len(&self) -> usize {
+        let key_len = self.current.as_deref().map_or(0, str::len);
+        if self.stack.is_empty() {
+            key_len
+        } else {
+            self.stack
+                .iter()
+                .fold(0usize, |acc, s| {
+                    acc.saturating_add(s.len()).saturating_add(1)
+                })
+                .saturating_add(key_len)
+        }
+    }
+
     pub(crate) fn name(&self) -> String {
         let key = self.current.as_deref().unwrap_or("");
         if self.stack.is_empty() {
@@ -185,17 +200,21 @@ impl Flattener<'_> {
     /// Add the scalar at the current path. `null` adds an empty value rather
     /// than nothing, so a rule testing for the presence of a key still sees it.
     fn push<E: de::Error>(&mut self, value: String) -> Result<(), E> {
-        let name = match &self.v2 {
-            Some(v2) => v2.name(),
-            None => self.path.clone(),
-        };
         if self.room == 0 {
             self.over_room = true;
             return Err(E::custom("SecArgumentsLimit exceeded"));
         }
-        if !self.budget.charge(name.len(), value.len()) {
+        let name_len = match &self.v2 {
+            Some(v2) => v2.name_len(),
+            None => self.path.len(),
+        };
+        if !self.budget.charge(name_len, value.len()) {
             return Err(E::custom("JSON argument budget exceeded"));
         }
+        let name = match &self.v2 {
+            Some(v2) => v2.name(),
+            None => self.path.clone(),
+        };
         self.room -= 1;
         self.args.add(name, value);
         Ok(())

@@ -2413,3 +2413,238 @@ fn pass8_audit_redaction_and_dos_invariants() {
         }
     }
 }
+
+#[test]
+fn pass9_audit_redaction_and_dos_invariants() {
+    let dir = scratch("pass9");
+
+    // P9-7: `mask_xml_args` must check namespace-qualified suffix targets when
+    // an ancestor carries a namespace prefix (`<ns:req><user secret="..."/>`)
+    // even though the element and attribute themselves are unprefixed, and
+    // restore `prefixed_ancestors` cleanly on closing tags.
+    {
+        let log = dir.join("p97-xml-ns-ancestor.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /p97\" \"id:99700,phase:2,pass,auditlog,\
+               sanitiseArg:ns:req.user.secret,sanitiseArg:ns:req.user.@token\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let body = concat!(
+            "<root>",
+            "<ns:req><user secret=\"P97_ATTR_SECRET\" token=\"P97_AT_SECRET\" other=\"P97_PUBLIC_OK\"/>",
+            "<a:mid><user secret=\"P97_DEEP_SECRET\"/></a:mid></ns:req>",
+            "<req><user secret=\"P97_OUTSIDE_OK\"/></req>",
+            "</root>"
+        );
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p97", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for leaked in ["P97_ATTR_SECRET", "P97_AT_SECRET"] {
+            assert!(
+                !text.contains(leaked),
+                "P9-7 unprefixed attribute under prefixed ancestor leaked {leaked}:\n{text}"
+            );
+        }
+        assert!(
+            text.contains("P97_PUBLIC_OK") && text.contains("P97_OUTSIDE_OK"),
+            "P9-7 must preserve non-matching sibling/outside attributes:\n{text}"
+        );
+    }
+
+    // P9-8: Malformed `<!DOCTYPE [` or `<!ELEMENT '` decoys before a real
+    // `<!DOCTYPE ...>` must never starve `skip_xml_declaration_bounded`, and
+    // repeated quote-parity-alternating decoys must stay strictly O(N).
+    {
+        let log = dir.join("p98-xml-decl-memo.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_HEADERS:Content-Type \"@contains xml\" \"id:99800,phase:1,pass,ctl:requestBodyProcessor=XML\"\n\
+             SecRule REQUEST_URI \"@streq /p98\" \"id:99801,phase:2,pass,auditlog,sanitiseArg:password\"\n\
+             SecRule REQUEST_HEADERS:X-Match \"@rx ^P98_ENT_\" \"id:99802,phase:2,pass,auditlog,sanitiseMatched\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+
+        // P9-8a: 5x `<!DOCTYPE [` + `<!-- ]]]]]] -->` + real `<!DOCTYPE req SYSTEM "<!--">`
+        let p98a = format!(
+            "{}<!-- {} --><!DOCTYPE req SYSTEM \"<!--\"><req><password>P98_DOC_SECRET</password><note>P98_&#69;NT_SECRET</note></req><!-- tail -->",
+            "<!DOCTYPE [".repeat(5),
+            "]".repeat(6)
+        );
+        // P9-8b: Sibling `20x <!ELEMENT '` starvation before real `<!DOCTYPE>`
+        let p98b = format!(
+            "{}<!DOCTYPE req SYSTEM \"<!--\"><req><password>P98_ELEM_SECRET</password></req>'<!-- tail -->",
+            "<!ELEMENT '".repeat(20)
+        );
+        // P9-8c: Decoys before a real `<!DOCTYPE>` WITH internal subset (`depth == 1`)
+        let p98c = format!(
+            "{}<!-- {} --><!DOCTYPE req [ <!ENTITY x \"<!--\"> ]><req><password>P98_SUBSET_SECRET</password></req><!-- tail -->",
+            "<!DOCTYPE [".repeat(10),
+            "]".repeat(12)
+        );
+        // P9-8d: Large quote-parity-alternating `<!DOCTYPE [` DoS payload + real `<!DOCTYPE>`
+        let p98d = format!(
+            "{}<!-- {} --><!DOCTYPE req SYSTEM \"<!--\"><req><password>P98_DOS_SECRET</password></req><!-- tail -->",
+            "<!DOCTYPE [ \"<!DOCTYPE [ '".repeat(1_000),
+            "]".repeat(2_005)
+        );
+
+        let start = std::time::Instant::now();
+        for body in [&p98a, &p98b, &p98c, &p98d] {
+            let mut tx = waf.new_transaction();
+            tx.process_uri("/p98", "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", "application/xml")
+                .unwrap();
+            tx.add_request_header("X-Match", "P98_ENT_SECRET").unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body.as_bytes()).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "P9-8 XML declaration memoization DoS suite took {elapsed:?} (expected O(N) < 2s)"
+        );
+        let text = read(&log);
+        for leaked in [
+            "P98_DOC_SECRET",
+            "P98_&#69;NT_SECRET",
+            "P98_ENT_SECRET",
+            "P98_ELEM_SECRET",
+            "P98_SUBSET_SECRET",
+            "P98_DOS_SECRET",
+        ] {
+            assert!(
+                !text.contains(leaked),
+                "P9-8 XML declaration starvation bypass leaked {leaked}"
+            );
+        }
+    }
+
+    // P9-9 & P9-10: Balanced `x=(; boundary=REAL; y=)` / `x=(; name="password"; y=)`
+    // and clean quoted decoys `a="x;boundary=f1"` before/after an anomalous quote
+    // must never suppress or evict real multipart boundary/name redaction.
+    {
+        let log = dir.join("p99-p910-multipart.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /p99\" \"id:99900,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+
+        let cases: Vec<(&str, &str, String, &str)> = vec![
+            (
+                "P9-9a balanced paren boundary",
+                "multipart/form-data; x=(; boundary=P99_REAL; y=)",
+                "--P99_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP99_CT_SECRET\r\n--P99_REAL--\r\n".into(),
+                "P99_CT_SECRET",
+            ),
+            (
+                "P9-9b balanced paren Content-Disposition name",
+                "multipart/form-data; boundary=P99_CD",
+                "--P99_CD\r\nContent-Disposition: form-data; x=(; name=\"password\"; y=)\r\n\r\nP99_CD_SECRET\r\n--P99_CD--\r\n".into(),
+                "P99_CD_SECRET",
+            ),
+            (
+                "P9-9c combined balanced paren CT + CD",
+                "multipart/form-data; x=(; boundary=P99_BOTH; y=)",
+                "--P99_BOTH\r\nContent-Disposition: form-data; x=(; name=\"password\"; y=)\r\n\r\nP99_BOTH_SECRET\r\n--P99_BOTH--\r\n".into(),
+                "P99_BOTH_SECRET",
+            ),
+            (
+                "P9-10a quoted decoys before/after unclosed quote",
+                r#"multipart/form-data; a="x;boundary=f1"; b="x;boundary=f2"; c="unclosed; boundary=P910_REAL; d="x;boundary=t1"; e="x;boundary=t2""#,
+                "--P910_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP910_UNCLOSED_SECRET\r\n--P910_REAL--\r\n".into(),
+                "P910_UNCLOSED_SECRET",
+            ),
+            (
+                "P9-10b quoted decoys around balanced paren boundary",
+                r#"multipart/form-data; a="x;boundary=f1"; b="x;boundary=f2"; x=(; boundary=P910_BAL; y=); d="x;boundary=t1"; e="x;boundary=t2""#,
+                "--P910_BAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP910_BAL_SECRET\r\n--P910_BAL--\r\n".into(),
+                "P910_BAL_SECRET",
+            ),
+            (
+                "P9-10c quoted decoys before EOF unclosed quote",
+                r#"multipart/form-data; a="x;boundary=f1"; b="x;boundary=f2"; c="unclosed; boundary=P910_EOF"#,
+                "--P910_EOF\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP910_EOF_SECRET\r\n--P910_EOF--\r\n".into(),
+                "P910_EOF_SECRET",
+            ),
+        ];
+
+        for (label, ct, body, secret) in &cases {
+            let mut tx = waf.new_transaction();
+            tx.process_uri("/p99", "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", ct).unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body.as_bytes()).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+
+            let text = read(&log);
+            assert!(
+                !text.contains(secret),
+                "{label}: multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+
+    // P9-11: Unclosed `<![CDATA[` must never jump to EOF outside a masked
+    // element in `mask_xml_args` or in `decode_xml_with_spans`.
+    {
+        let log = dir.join("p911-unclosed-cdata.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_HEADERS:Content-Type \"@contains xml\" \"id:99110,phase:1,pass,ctl:requestBodyProcessor=XML\"\n\
+             SecRule REQUEST_URI \"@streq /p911\" \"id:99111,phase:2,pass,auditlog,sanitiseArg:password\"\n\
+             SecRule REQUEST_HEADERS:X-Match \"@rx ^P911_ENT_\" \"id:99112,phase:2,pass,auditlog,sanitiseMatched\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+
+        for (body, secret) in [
+            (
+                "<req><![CDATA[<password>P911_ARG_SECRET</password></req>",
+                "P911_ARG_SECRET",
+            ),
+            (
+                "<password><![CDATA[P911_INSIDE_SECRET</password>",
+                "P911_INSIDE_SECRET",
+            ),
+            (
+                "<req><![CDATA[<note>P911_&#69;NT_SECRET</note></req>",
+                "P911_&#69;NT_SECRET",
+            ),
+        ] {
+            let mut tx = waf.new_transaction();
+            tx.process_uri("/p911", "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", "application/xml")
+                .unwrap();
+            tx.add_request_header("X-Match", "P911_ENT_SECRET").unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body.as_bytes()).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+
+            let text = read(&log);
+            assert!(
+                !text.contains(secret) && !text.contains("P911_ENT_SECRET"),
+                "P9-11 unclosed CDATA bypass leaked {secret}:\n{text}"
+            );
+        }
+    }
+}

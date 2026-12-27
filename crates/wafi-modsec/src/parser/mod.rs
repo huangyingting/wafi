@@ -1802,22 +1802,26 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     }
                 }
                 // Match `Lexer::read_word` verbatim across all token positions:
-                // attach `'...'` after `:` with NO backslash escaping (so
-                // `ARGS:'c:\'` and `msg:'a\'` end at the closing `'`), and
+                // attach `'...'` only when the word opens a quoted key/value
+                // span (`word_starts_single_quoted_span`), keeping bare
+                // apostrophes (`tag:don't`, `http://don't`, `ARGS:foo'bar`)
+                // literal without swallowing `#` comments or later tokens, and
                 // never attach `"..."` (so `ARGS:foo"@badop 1"` and
                 // `foo:"id:100,chain"` split on `"` just like `Lexer`).
                 if ch == '\'' && word.contains(':') {
                     word.push(ch);
                     i += 1;
-                    while i < bytes.len() {
-                        let c = text[i..].chars().next().unwrap();
-                        if lexer::is_line_terminator(c) {
-                            break;
-                        }
-                        word.push(c);
-                        i += c.len_utf8();
-                        if c == '\'' {
-                            break;
+                    if lexer::word_starts_single_quoted_span(&word[..word.len() - 1]) {
+                        while i < bytes.len() {
+                            let c = text[i..].chars().next().unwrap();
+                            if lexer::is_line_terminator(c) {
+                                break;
+                            }
+                            word.push(c);
+                            i += c.len_utf8();
+                            if c == '\'' {
+                                break;
+                            }
                         }
                     }
                     continue;

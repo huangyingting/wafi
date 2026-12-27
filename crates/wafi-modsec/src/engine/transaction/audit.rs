@@ -543,8 +543,8 @@ struct XmlLastDelims {
     last_gt: Option<usize>,
     last_rbracket: Option<usize>,
     rbrackets_before_last_gt: usize,
-    last_dquote: Option<usize>,
-    last_squote: Option<usize>,
+    last_dquote_before_last_gt: Option<usize>,
+    last_squote_before_last_gt: Option<usize>,
     last_comment_end: Option<usize>,
     last_pi_end: Option<usize>,
     last_cdata_end: Option<usize>,
@@ -553,14 +553,21 @@ struct XmlLastDelims {
 impl XmlLastDelims {
     fn scan(raw: &[u8]) -> Self {
         let last_gt = memchr::memrchr(b'>', raw);
-        let rbrackets_before_last_gt =
-            last_gt.map_or(0, |gt| memchr::memchr_iter(b']', &raw[..gt]).count());
+        let (rbrackets_before_last_gt, last_dquote_before_last_gt, last_squote_before_last_gt) =
+            match last_gt {
+                Some(gt) => (
+                    memchr::memchr_iter(b']', &raw[..gt]).count(),
+                    memchr::memrchr(b'"', &raw[..gt]),
+                    memchr::memrchr(b'\'', &raw[..gt]),
+                ),
+                None => (0, None, None),
+            };
         Self {
             last_gt,
             last_rbracket: memchr::memrchr(b']', raw),
             rbrackets_before_last_gt,
-            last_dquote: memchr::memrchr(b'"', raw),
-            last_squote: memchr::memrchr(b'\'', raw),
+            last_dquote_before_last_gt,
+            last_squote_before_last_gt,
             last_comment_end: memchr::memmem::rfind(raw, b"-->"),
             last_pi_end: memchr::memmem::rfind(raw, b"?>"),
             last_cdata_end: memchr::memmem::rfind(raw, b"]]>"),
@@ -568,69 +575,151 @@ impl XmlLastDelims {
     }
 }
 
+/// Exact memoization table for failed XML declaration scans at `depth <= 3`
+/// plus a bounded fallback budget for deeper nested brackets (`depth >= 4`).
+///
+/// Lazily allocated only on the first failed declaration, so valid XML bodies
+/// allocate zero bytes, while repeated malformed `<!DOCTYPE [` or `<!ELEMENT '`
+/// decoys can never starve a subsequent real `<!DOCTYPE ...>` declaration and
+/// remain strictly `O(N)` in total runtime.
+struct XmlDeclMemo {
+    dead: Vec<u16>,
+    deep_budget: usize,
+}
+
+impl XmlDeclMemo {
+    fn new(len: usize) -> Self {
+        Self {
+            dead: Vec::new(),
+            deep_budget: len.saturating_mul(8).max(8192),
+        }
+    }
+
+    #[inline]
+    fn state_bit(is_doctype: bool, depth: usize, quote: Option<u8>) -> Option<u16> {
+        let q: u16 = match quote {
+            None => 0,
+            Some(b'"') => 1,
+            Some(b'\'') => 2,
+            _ => return None,
+        };
+        if !is_doctype {
+            (depth == 0).then_some(1u16 << q)
+        } else if depth <= 3 {
+            Some(1u16 << (3 + (depth as u16) * 3 + q))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn is_dead(&self, pos: usize, bit: u16) -> bool {
+        self.dead.get(pos).is_some_and(|&m| m & bit != 0)
+    }
+
+    fn mark_dead(&mut self, len: usize, visited: &[(usize, u16)]) {
+        if visited.is_empty() {
+            return;
+        }
+        if self.dead.is_empty() {
+            self.dead.resize(len, 0);
+        }
+        for &(pos, bit) in visited {
+            self.dead[pos] |= bit;
+        }
+    }
+}
+
 /// Skip a quote- and bracket-aware XML `<!...>` declaration matching
 /// `xml.rs::Reader::markup` (`<!DOCTYPE ...>`) plus W3C XML 1.0 internal-subset
 /// comments (`<!--...-->`) and processing instructions (`<?...?>`) when
-/// `depth > 0`: never bails on arbitrary `<!` inside `<!DOCTYPE`, bails in
-/// `O(1)` when required closing delimiters do not exist later in `raw`, and
-/// caps cumulative declaration scanning via `budget` so repeated malformed
-/// declarations remain strictly `O(N)` total.
+/// `depth > 0`: fails fast on unquoted nested `<!DOCTYPE`, bails in `O(1)`
+/// when required closing delimiters do not exist before `last_gt`, and
+/// memoizes failed `(is_doctype, depth <= 3, quote)` states in `memo` so
+/// repeated malformed declarations can never starve real declarations and
+/// remain strictly `O(N)` total.
 fn skip_xml_declaration_bounded(
     raw: &[u8],
     start: usize,
     delims: &XmlLastDelims,
-    budget: &mut usize,
+    memo: &mut XmlDeclMemo,
 ) -> Option<usize> {
-    if *budget == 0 || delims.last_gt.is_none_or(|p| p < start + 2) {
+    if delims.last_gt.is_none_or(|p| p < start + 2) {
         return None;
     }
     let is_doctype = starts_with_xml_doctype(&raw[start..]);
     let mut quote: Option<u8> = None;
     let mut depth = 0usize;
     let mut k = start + 2;
+    let mut visited: Vec<(usize, u16)> = Vec::new();
+    let mut hit_budget = false;
     while k < raw.len() {
-        if *budget == 0 {
-            return None;
+        if let Some(bit) = XmlDeclMemo::state_bit(is_doctype, depth, quote) {
+            if memo.is_dead(k, bit) {
+                break;
+            }
+            visited.push((k, bit));
+        } else {
+            if memo.deep_budget == 0 {
+                hit_budget = true;
+                break;
+            }
+            memo.deep_budget -= 1;
         }
-        *budget -= 1;
         let b = raw[k];
         if is_doctype && depth > 0 && quote.is_none() {
             if raw[k..].starts_with(b"<!--") {
                 if delims.last_comment_end.is_none_or(|p| p < k + 4) {
-                    return None;
+                    break;
                 }
-                let rel = memchr::memmem::find(&raw[k + 4..], b"-->")?;
+                let Some(rel) = memchr::memmem::find(&raw[k + 4..], b"-->") else {
+                    break;
+                };
                 let step = 4 + rel + 3;
-                *budget = budget.saturating_sub(step);
+                if depth >= 4 {
+                    memo.deep_budget = memo.deep_budget.saturating_sub(step);
+                    if memo.deep_budget == 0 {
+                        hit_budget = true;
+                        break;
+                    }
+                }
                 k += step;
                 continue;
             }
             if raw[k..].starts_with(b"<?") {
                 if delims.last_pi_end.is_none_or(|p| p < k + 2) {
-                    return None;
+                    break;
                 }
-                let rel = memchr::memmem::find(&raw[k + 2..], b"?>")?;
+                let Some(rel) = memchr::memmem::find(&raw[k + 2..], b"?>") else {
+                    break;
+                };
                 let step = 2 + rel + 2;
-                *budget = budget.saturating_sub(step);
+                if depth >= 4 {
+                    memo.deep_budget = memo.deep_budget.saturating_sub(step);
+                    if memo.deep_budget == 0 {
+                        hit_budget = true;
+                        break;
+                    }
+                }
                 k += step;
                 continue;
             }
         }
         if !is_doctype && quote.is_none() && b == b'<' && raw.get(k + 1) == Some(&b'!') {
-            return None;
+            break;
         }
         match (quote, b) {
             (Some(q), _) if b == q => quote = None,
             (Some(_), _) => {}
             (None, b'"') => {
-                if delims.last_dquote.is_none_or(|p| p <= k) {
-                    return None;
+                if delims.last_dquote_before_last_gt.is_none_or(|p| p <= k) {
+                    break;
                 }
                 quote = Some(b'"');
             }
             (None, b'\'') => {
-                if delims.last_squote.is_none_or(|p| p <= k) {
-                    return None;
+                if delims.last_squote_before_last_gt.is_none_or(|p| p <= k) {
+                    break;
                 }
                 quote = Some(b'\'');
             }
@@ -638,7 +727,7 @@ fn skip_xml_declaration_bounded(
                 if delims.last_rbracket.is_none_or(|p| p <= k)
                     || depth >= delims.rbrackets_before_last_gt
                 {
-                    return None;
+                    break;
                 }
                 depth += 1;
             }
@@ -647,6 +736,9 @@ fn skip_xml_declaration_bounded(
             _ => {}
         }
         k += 1;
+    }
+    if !hit_budget {
+        memo.mark_dead(raw.len(), &visited);
     }
     None
 }
@@ -661,43 +753,48 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
     let mut decoded = Vec::with_capacity(raw.len());
     let mut spans = Vec::with_capacity(raw.len());
     let delims = XmlLastDelims::scan(raw);
-    let mut decl_budget = raw.len().saturating_mul(4).max(4096);
+    let mut decl_memo = XmlDeclMemo::new(raw.len());
     let mut i = 0;
     while i < raw.len() {
         if raw[i..].starts_with(b"<![CDATA[") {
             let mut j = i + 9;
-            let cdata_end = delims
+            if let Some(cdata_end) = delims
                 .last_cdata_end
                 .filter(|&p| p >= j)
-                .and_then(|_| memchr::memmem::find(&raw[j..], b"]]>").map(|rel| j + rel));
-            let content_end = cdata_end.unwrap_or(raw.len());
-            while j < content_end {
-                if raw[j] == b'\r' && ws_mode != XmlWsMode::Preserve {
-                    let end = if j + 1 < content_end && raw[j + 1] == b'\n' {
-                        j + 2
-                    } else {
-                        j + 1
-                    };
-                    decoded.push(if ws_mode == XmlWsMode::AttrToSpace {
-                        b' '
-                    } else {
-                        b'\n'
-                    });
-                    spans.push((j, end));
-                    j = end;
-                    continue;
-                }
-                if ws_mode == XmlWsMode::AttrToSpace && matches!(raw[j], b'\n' | b'\t') {
-                    decoded.push(b' ');
+                .and_then(|_| memchr::memmem::find(&raw[j..], b"]]>").map(|rel| j + rel))
+            {
+                while j < cdata_end {
+                    if raw[j] == b'\r' && ws_mode != XmlWsMode::Preserve {
+                        let end = if j + 1 < cdata_end && raw[j + 1] == b'\n' {
+                            j + 2
+                        } else {
+                            j + 1
+                        };
+                        decoded.push(if ws_mode == XmlWsMode::AttrToSpace {
+                            b' '
+                        } else {
+                            b'\n'
+                        });
+                        spans.push((j, end));
+                        j = end;
+                        continue;
+                    }
+                    if ws_mode == XmlWsMode::AttrToSpace && matches!(raw[j], b'\n' | b'\t') {
+                        decoded.push(b' ');
+                        spans.push((j, j + 1));
+                        j += 1;
+                        continue;
+                    }
+                    decoded.push(raw[j]);
                     spans.push((j, j + 1));
                     j += 1;
-                    continue;
                 }
-                decoded.push(raw[j]);
-                spans.push((j, j + 1));
-                j += 1;
+                i = cdata_end + 3;
+                continue;
             }
-            i = cdata_end.map_or(raw.len(), |end| end + 3);
+            // Never jump to EOF on an unclosed `<![CDATA[` so subsequent
+            // entity-encoded secrets remain decoded and redactable.
+            i = j;
             continue;
         }
         if raw[i..].starts_with(b"<!--") {
@@ -713,7 +810,7 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
             continue;
         }
         if raw[i..].starts_with(b"<!") && starts_with_xml_decl_keyword(&raw[i..]) {
-            if let Some(end) = skip_xml_declaration_bounded(raw, i, &delims, &mut decl_budget) {
+            if let Some(end) = skip_xml_declaration_bounded(raw, i, &delims, &mut decl_memo) {
                 i = end;
                 continue;
             }
@@ -1506,21 +1603,29 @@ fn split_param_key_val_cfws(param: &str) -> Option<(&str, &str)> {
 }
 
 /// Split a header value on `;` while respecting `"..."` (and optionally
-/// `'...'`) parameter values with `\` escapes and balanced RFC 2045 CFWS
-/// comments `(...)` anywhere outside quotes. Only enters quote mode
-/// immediately after `=` (+ SP/HTAB/CFWS) so unquoted apostrophes (`Bob's.txt`)
-/// never swallow subsequent parameters. Returns `(parts, had_anomaly)` where
-/// `had_anomaly` is `true` if a quote/comment remained unclosed or a stray
-/// quote appeared outside quote mode (e.g. `filename="unclosed; name="password"`).
-fn split_header_params(value: &str, allow_single_quotes: bool) -> (Vec<&str>, bool) {
+/// `'...'`) parameter values with `\` escapes and optionally balanced RFC 2045
+/// CFWS comments `(...)` outside quotes. Only enters quote mode immediately
+/// after `=` (+ SP/HTAB/CFWS) so unquoted apostrophes (`Bob's.txt`) never
+/// swallow subsequent parameters. Returns `(parts, anomalous_parts)` where
+/// `anomalous_parts` contains ONLY the individual segments that exhibited an
+/// unclosed quote/comment, stray quote, or trailing non-whitespace garbage
+/// after a closing quote (so earlier clean quoted decoys such as
+/// `a="x;boundary=f1"` are never raw-split into the fallback pool).
+fn split_header_params(
+    value: &str,
+    allow_single_quotes: bool,
+    allow_cfws: bool,
+) -> (Vec<&str>, Vec<&str>) {
     let mut parts = Vec::new();
+    let mut anomalous = Vec::new();
     let mut start = 0;
     let mut quote: Option<u8> = None;
     let mut comment_depth = 0usize;
     let mut escaped = false;
     let mut after_eq = false;
     let mut expect_quote = false;
-    let mut saw_stray_quote = false;
+    let mut after_closed_quote = false;
+    let mut seg_anomalous = false;
     let b = value.as_bytes();
     for (i, &ch) in b.iter().enumerate() {
         if escaped {
@@ -1532,6 +1637,7 @@ fn split_header_params(value: &str, allow_single_quotes: bool) -> (Vec<&str>, bo
                 escaped = true;
             } else if ch == q {
                 quote = None;
+                after_closed_quote = true;
             }
         } else if comment_depth > 0 {
             if ch == b'\\' {
@@ -1541,13 +1647,23 @@ fn split_header_params(value: &str, allow_single_quotes: bool) -> (Vec<&str>, bo
             } else if ch == b')' {
                 comment_depth -= 1;
             }
-        } else if ch == b'(' {
+        } else if allow_cfws && ch == b'(' {
             comment_depth = 1;
         } else if ch == b';' {
-            parts.push(&value[start..i]);
+            let seg = &value[start..i];
+            parts.push(seg);
+            if seg_anomalous {
+                anomalous.push(seg);
+            }
             start = i + 1;
             after_eq = false;
             expect_quote = false;
+            after_closed_quote = false;
+            seg_anomalous = false;
+        } else if after_closed_quote {
+            if ch != b' ' && ch != b'\t' {
+                seg_anomalous = true;
+            }
         } else if ch == b'=' && !after_eq {
             after_eq = true;
             expect_quote = true;
@@ -1560,19 +1676,20 @@ fn split_header_params(value: &str, allow_single_quotes: bool) -> (Vec<&str>, bo
                 quote = Some(ch);
             }
         } else if ch == b'"' || (allow_single_quotes && ch == b'\'') {
-            saw_stray_quote = true;
+            seg_anomalous = true;
         }
     }
-    parts.push(&value[start..]);
-    (
-        parts,
-        quote.is_some() || comment_depth > 0 || saw_stray_quote,
-    )
+    let tail = &value[start..];
+    parts.push(tail);
+    if seg_anomalous || quote.is_some() || comment_depth > 0 {
+        anomalous.push(tail);
+    }
+    (parts, anomalous)
 }
 
 /// Split a string on unquoted ASCII whitespace (respecting `"..."`, `'...'`,
-/// and balanced `(...)` with `\` escapes) returning byte spans.
-fn split_unquoted_ws_spans(value: &str) -> Vec<(usize, usize)> {
+/// and optionally balanced `(...)` with `\` escapes) returning byte spans.
+fn split_unquoted_ws_spans(value: &str, allow_cfws: bool) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let b = value.as_bytes();
     let mut start: Option<usize> = None;
@@ -1608,7 +1725,7 @@ fn split_unquoted_ws_spans(value: &str) -> Vec<(usize, usize)> {
             }
             if ch == b'"' || ch == b'\'' {
                 quote = Some(ch);
-            } else if ch == b'(' {
+            } else if allow_cfws && ch == b'(' {
                 comment_depth = 1;
             }
         }
@@ -1620,11 +1737,11 @@ fn split_unquoted_ws_spans(value: &str) -> Vec<(usize, usize)> {
 }
 
 /// Emit space-separated `k=v` / `k = v` parameter slices from `seg`.
-fn push_ws_param_candidates<'a>(seg: &'a str, push: &mut impl FnMut(&'a str)) {
+fn push_ws_param_candidates<'a>(seg: &'a str, allow_cfws: bool, push: &mut impl FnMut(&'a str)) {
     if !seg.contains('=') {
         return;
     }
-    let spans = split_unquoted_ws_spans(seg);
+    let spans = split_unquoted_ws_spans(seg, allow_cfws);
     if spans.len() <= 1 {
         return;
     }
@@ -1632,7 +1749,12 @@ fn push_ws_param_candidates<'a>(seg: &'a str, push: &mut impl FnMut(&'a str)) {
     while idx < spans.len() {
         let (s, e) = spans[idx];
         let tok = &seg[s..e];
-        if split_param_key_val_cfws(tok).is_some() {
+        let has_eq = if allow_cfws {
+            split_param_key_val_cfws(tok).is_some()
+        } else {
+            tok.contains('=')
+        };
+        if has_eq {
             if tok.ends_with('=') && idx + 1 < spans.len() {
                 push(&seg[s..spans[idx + 1].1]);
                 idx += 2;
@@ -1655,51 +1777,92 @@ fn push_ws_param_candidates<'a>(seg: &'a str, push: &mut impl FnMut(&'a str)) {
     }
 }
 
-/// Collect candidate header-parameter segments as `(primary, fallback)` in
-/// `O(P)` time:
-/// - `primary` holds RFC 9110 (`"`-only with CFWS) and ModSecurity-v3 (`"` and
-///   `'` with CFWS) parameters, inspecting space-separated parameters in both
-///   segment 0 and subsequent segments (handling omitted `;` and whitespace around `=`).
-/// - `fallback` holds plain `;`-split segments ONLY when an unclosed quote or
-///   comment was encountered, so fake `;boundary=...` inside balanced RFC 2045
-///   comments can never evict valid boundaries while malformed unclosed-quote
-///   headers (`filename="unclosed; name="password"`) still recover parameters.
-fn collect_header_param_candidates<'a>(value: &'a str) -> (Vec<&'a str>, Vec<&'a str>) {
+/// Three-tier header parameter candidates:
+/// 1. `cfws_primary`: RFC 9110 / ModSecurity-v3 quote- and CFWS-aware parameters.
+/// 2. `quoted_primary`: quote-aware, comment-agnostic parameters (recovers
+///    parameters hidden inside balanced `x=(; boundary=REAL; y=)` or
+///    `x=(; name="password"; y=)` without raw-splitting quoted decoys).
+/// 3. `anomaly_fallback`: raw `;`-split recovery ONLY over anomalous segments
+///    (unclosed quote/comment, stray quote, or trailing garbage after closing
+///    quote), preventing clean quoted decoys from evicting the recovered value.
+struct HeaderParamTiers<'a> {
+    cfws_primary: Vec<&'a str>,
+    quoted_primary: Vec<&'a str>,
+    anomaly_fallback: Vec<&'a str>,
+}
+
+fn collect_header_param_candidates<'a>(value: &'a str) -> HeaderParamTiers<'a> {
     let mut seen: HashSet<&'a str> = HashSet::new();
-    let collect_into =
-        |segments: Vec<&'a str>, seen: &mut HashSet<&'a str>, out: &mut Vec<&'a str>| {
-            let mut push_param = |p: &'a str| {
-                let trimmed = p.trim();
-                if !trimmed.is_empty() && seen.insert(trimmed) {
-                    out.push(trimmed);
-                }
-            };
-            if let Some((first, rest)) = segments.split_first() {
-                let first_trimmed = first.trim();
-                if let Some(ws) = first_trimmed.find([' ', '\t']) {
-                    let tail = first_trimmed[ws + 1..].trim();
-                    if tail.contains('=') {
-                        push_param(tail);
-                        push_ws_param_candidates(tail, &mut push_param);
-                    }
-                }
-                for seg in rest {
-                    let seg_trimmed = seg.trim();
-                    push_param(seg_trimmed);
-                    push_ws_param_candidates(seg_trimmed, &mut push_param);
-                }
+    let collect_into = |segments: Vec<&'a str>,
+                        allow_cfws: bool,
+                        seen: &mut HashSet<&'a str>,
+                        out: &mut Vec<&'a str>| {
+        let mut push_param = |p: &'a str| {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                out.push(trimmed);
             }
         };
-    let mut primary = Vec::new();
-    let (rfc_segs, unclosed_rfc) = split_header_params(value, false);
-    collect_into(rfc_segs, &mut seen, &mut primary);
-    let (v3_segs, unclosed_v3) = split_header_params(value, true);
-    collect_into(v3_segs, &mut seen, &mut primary);
-    let mut fallback = Vec::new();
-    if unclosed_rfc || unclosed_v3 {
-        collect_into(value.split(';').collect(), &mut seen, &mut fallback);
+        if let Some((first, rest)) = segments.split_first() {
+            let first_trimmed = first.trim();
+            if let Some(ws) = first_trimmed.find([' ', '\t']) {
+                let tail = first_trimmed[ws + 1..].trim();
+                if tail.contains('=') {
+                    push_param(tail);
+                    push_ws_param_candidates(tail, allow_cfws, &mut push_param);
+                }
+            }
+            for seg in rest {
+                let seg_trimmed = seg.trim();
+                push_param(seg_trimmed);
+                push_ws_param_candidates(seg_trimmed, allow_cfws, &mut push_param);
+            }
+        }
+    };
+    let mut cfws_primary = Vec::new();
+    let mut quoted_primary = Vec::new();
+    let mut anomaly_slices: Vec<&'a str> = Vec::new();
+
+    let (rfc_cfws, anom_1) = split_header_params(value, false, true);
+    collect_into(rfc_cfws, true, &mut seen, &mut cfws_primary);
+    anomaly_slices.extend(anom_1);
+
+    let (v3_cfws, anom_2) = split_header_params(value, true, true);
+    collect_into(v3_cfws, true, &mut seen, &mut cfws_primary);
+    anomaly_slices.extend(anom_2);
+
+    let (rfc_quoted, anom_3) = split_header_params(value, false, false);
+    collect_into(rfc_quoted, false, &mut seen, &mut quoted_primary);
+    anomaly_slices.extend(anom_3);
+
+    let (v3_quoted, anom_4) = split_header_params(value, true, false);
+    collect_into(v3_quoted, false, &mut seen, &mut quoted_primary);
+    anomaly_slices.extend(anom_4);
+
+    let mut anomaly_fallback = Vec::new();
+    let mut seen_anom: HashSet<&'a str> = HashSet::new();
+    for slice in anomaly_slices {
+        if !seen_anom.insert(slice) {
+            continue;
+        }
+        let mut push_param = |p: &'a str| {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                anomaly_fallback.push(trimmed);
+            }
+        };
+        for seg in slice.split(';') {
+            let seg_trimmed = seg.trim();
+            push_param(seg_trimmed);
+            push_ws_param_candidates(seg_trimmed, false, &mut push_param);
+        }
     }
-    (primary, fallback)
+
+    HeaderParamTiers {
+        cfws_primary,
+        quoted_primary,
+        anomaly_fallback,
+    }
 }
 
 /// Unquote a header parameter value (`"..."`, `'...'`, or unquoted), handling
@@ -1774,24 +1937,24 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
 const MAX_MULTIPART_BOUNDARIES: usize = 16;
 
 /// Extract candidate multipart boundary tokens from a `Content-Type` header
-/// value as `(primary, fallback)` in `O(P)` time: `primary` contains
-/// `variables/multipart.rs`'s exact boundary extractor plus RFC 9110 /
-/// ModSecurity-v3 CFWS-aware `boundary=` parameters; `fallback` contains plain
-/// `;`-split recoveries only when an unclosed quote/comment was present.
-fn extract_all_multipart_boundaries(content_type: &str) -> (Vec<String>, Vec<String>) {
+/// value into three isolated tiers `(cfws_primary, quoted_primary,
+/// anomaly_fallback)` in `O(P)` time so neither balanced-comment decoys nor
+/// clean quoted decoys can evict a real boundary.
+fn extract_all_multipart_boundaries(content_type: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut seen: HashSet<String> = HashSet::new();
-    let mut primary = Vec::new();
-    let mut fallback = Vec::new();
+    let mut cfws_primary = Vec::new();
+    let mut quoted_primary = Vec::new();
+    let mut anomaly_fallback = Vec::new();
     let push_unique = |cand: String, seen: &mut HashSet<String>, out: &mut Vec<String>| {
         if !cand.is_empty() && seen.insert(cand.clone()) {
             out.push(cand);
         }
     };
     if let Some(b) = crate::variables::extract_multipart_boundary(content_type) {
-        push_unique(b, &mut seen, &mut primary);
+        push_unique(b, &mut seen, &mut cfws_primary);
     }
-    let (primary_params, fallback_params) = collect_header_param_candidates(content_type);
-    for param in primary_params {
+    let tiers = collect_header_param_candidates(content_type);
+    for param in tiers.cfws_primary {
         let Some((k, v)) = split_param_key_val_cfws(param) else {
             continue;
         };
@@ -1799,10 +1962,10 @@ fn extract_all_multipart_boundaries(content_type: &str) -> (Vec<String>, Vec<Str
             continue;
         }
         for boundary in unquote_param_values(v) {
-            push_unique(boundary, &mut seen, &mut primary);
+            push_unique(boundary, &mut seen, &mut cfws_primary);
         }
     }
-    for param in fallback_params {
+    for param in tiers.quoted_primary {
         let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('=')) else {
             continue;
         };
@@ -1810,10 +1973,21 @@ fn extract_all_multipart_boundaries(content_type: &str) -> (Vec<String>, Vec<Str
             continue;
         }
         for boundary in unquote_param_values(v) {
-            push_unique(boundary, &mut seen, &mut fallback);
+            push_unique(boundary, &mut seen, &mut quoted_primary);
         }
     }
-    (primary, fallback)
+    for param in tiers.anomaly_fallback {
+        let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('=')) else {
+            continue;
+        };
+        if !strip_rfc2045_cfws(k).eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        for boundary in unquote_param_values(v) {
+            push_unique(boundary, &mut seen, &mut anomaly_fallback);
+        }
+    }
+    (cfws_primary, quoted_primary, anomaly_fallback)
 }
 
 /// Unfold continuation lines (any C `isspace`: SP, HTAB, VT, FF, matching
@@ -1852,8 +2026,13 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
         if !hdr_name.trim().eq_ignore_ascii_case("content-disposition") {
             continue;
         }
-        let (primary_params, fallback_params) = collect_header_param_candidates(hdr_val);
-        for param in primary_params.into_iter().chain(fallback_params) {
+        let tiers = collect_header_param_candidates(hdr_val);
+        for param in tiers
+            .cfws_primary
+            .into_iter()
+            .chain(tiers.quoted_primary)
+            .chain(tiers.anomaly_fallback)
+        {
             let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('='))
             else {
                 continue;
@@ -1944,14 +2123,23 @@ fn mask_multipart_bodies_into(
         }
     }
     let mut seen: HashSet<String> = HashSet::new();
-    let mut selected: Vec<String> = Vec::with_capacity(MAX_MULTIPART_BOUNDARIES + 4);
+    let mut selected: Vec<String> = Vec::with_capacity(MAX_MULTIPART_BOUNDARIES + 8);
+    let mut quoted_head: Vec<String> = Vec::new();
+    let mut quoted_tail: Vec<String> = Vec::new();
     let mut fallback_head: Vec<String> = Vec::new();
     let mut fallback_tail: Vec<String> = Vec::new();
-    // Collect up to `head_cap` unique primary boundaries from the front.
+    // Collect up to `head_cap` unique CFWS-primary boundaries from the front
+    // while populating dedicated non-evictable head pools for Tier 2
+    // (comment-agnostic quote-aware) and Tier 3 (anomaly fallback).
     'head: for &ct in content_types {
-        let (prim, fb) = extract_all_multipart_boundaries(ct);
+        let (prim, quoted, fb) = extract_all_multipart_boundaries(ct);
+        for b in quoted {
+            if quoted_head.len() < 2 && !quoted_head.contains(&b) {
+                quoted_head.push(b);
+            }
+        }
         for b in fb {
-            if fallback_head.len() < 2 {
+            if fallback_head.len() < 2 && !fallback_head.contains(&b) {
                 fallback_head.push(b);
             }
         }
@@ -1964,13 +2152,19 @@ fn mask_multipart_bodies_into(
             }
         }
     }
-    // Collect up to `tail_cap` additional unique primary boundaries from the
-    // back (last-wins), skipping flooded middle headers/parameters in O(1).
+    // Collect up to `tail_cap` additional unique CFWS-primary boundaries from
+    // the back (last-wins), skipping flooded middle headers/parameters in O(1),
+    // and populate dedicated Tier 2 and Tier 3 tail pools.
     let max_primary = selected.len() + tail_cap;
     'tail: for &ct in content_types.iter().rev() {
-        let (prim, fb) = extract_all_multipart_boundaries(ct);
+        let (prim, quoted, fb) = extract_all_multipart_boundaries(ct);
+        for b in quoted.into_iter().rev() {
+            if quoted_tail.len() < 2 && !quoted_tail.contains(&b) {
+                quoted_tail.push(b);
+            }
+        }
         for b in fb.into_iter().rev() {
-            if fallback_tail.len() < 2 {
+            if fallback_tail.len() < 2 && !fallback_tail.contains(&b) {
                 fallback_tail.push(b);
             }
         }
@@ -1983,7 +2177,12 @@ fn mask_multipart_bodies_into(
             }
         }
     }
-    for b in fallback_head.into_iter().chain(fallback_tail) {
+    for b in quoted_head
+        .into_iter()
+        .chain(quoted_tail)
+        .chain(fallback_head)
+        .chain(fallback_tail)
+    {
         if seen.insert(b.clone()) {
             selected.push(b);
         }
@@ -2147,9 +2346,13 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
     }
     let mut out = raw.to_vec();
     let delims = XmlLastDelims::scan(&out);
-    let mut decl_budget = out.len().saturating_mul(4).max(4096);
+    let mut decl_memo = XmlDeclMemo::new(out.len());
     // Stack of `(full_name_lower, local_name_lower, masked_subtree)`.
     let mut stack: Vec<(String, String, bool)> = Vec::new();
+    // Count of open ancestors with a namespace prefix (`full_name != local_name`)
+    // so unprefixed elements/attributes under prefixed ancestors still check
+    // namespace-qualified suffix targets (e.g. `ns:req.user.secret`).
+    let mut prefixed_ancestors: usize = 0;
     // Open-tag counts by `local_name_lower` so mismatched closing tags skip
     // scanning `stack` in `O(1)` (preventing `O(N^2)` DoS on `<a>*N + </b>*N`).
     let mut tag_counts: HashMap<String, usize> = HashMap::new();
@@ -2169,20 +2372,34 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
             }
             if out[i..].starts_with(b"<![CDATA[") {
                 let content_start = i + 9;
-                let (content_end, next_i) = match delims
+                match delims
                     .last_cdata_end
                     .filter(|&p| p >= content_start)
                     .and_then(|_| memchr::memmem::find(&out[content_start..], b"]]>"))
                 {
-                    Some(rel) => (content_start + rel, content_start + rel + 3),
-                    None => (out.len(), out.len()),
-                };
-                if stack.last().is_some_and(|(_, _, masked)| *masked) {
-                    for b in &mut out[content_start..content_end] {
-                        *b = b'*';
+                    Some(rel) => {
+                        let content_end = content_start + rel;
+                        if stack.last().is_some_and(|(_, _, masked)| *masked) {
+                            for b in &mut out[content_start..content_end] {
+                                *b = b'*';
+                            }
+                        }
+                        i = content_end + 3;
+                    }
+                    None => {
+                        if stack.last().is_some_and(|(_, _, masked)| *masked) {
+                            for b in &mut out[content_start..] {
+                                *b = b'*';
+                            }
+                            i = out.len();
+                        } else {
+                            // Never jump to EOF on an unclosed `<![CDATA[`
+                            // outside a masked element so subsequent `<secret>`
+                            // elements still get parsed and redacted.
+                            i = content_start;
+                        }
                     }
                 }
-                i = next_i;
                 continue;
             }
             if out[i..].starts_with(b"<?") {
@@ -2198,8 +2415,7 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
             if out[i..].starts_with(b"<!") {
                 // Never jump to EOF on an unclosed/malformed `<!...` so
                 // subsequent `<secret>` elements still get redacted.
-                i = skip_xml_declaration_bounded(&out, i, &delims, &mut decl_budget)
-                    .unwrap_or(i + 2);
+                i = skip_xml_declaration_bounded(&out, i, &delims, &mut decl_memo).unwrap_or(i + 2);
                 continue;
             }
             let is_close = out.get(i + 1) == Some(&b'/');
@@ -2300,7 +2516,9 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
                                     }
                                 }
                                 if !attr_matched
-                                    && (full_tag != local_tag || attr_name != attr_local)
+                                    && (prefixed_ancestors > 0
+                                        || full_tag != local_tag
+                                        || attr_name != attr_local)
                                     && full_tag.len() + 1 + attr_name.len() <= max_bytes
                                 {
                                     let p1 = build_xml_suffix(
@@ -2343,7 +2561,10 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
             if is_close {
                 if tag_counts.get(&local_tag).copied().unwrap_or(0) > 0 {
                     if let Some(pos) = stack.iter().rposition(|(_, name, _)| *name == local_tag) {
-                        for (_, popped_local, _) in stack.drain(pos..) {
+                        for (popped_full, popped_local, _) in stack.drain(pos..) {
+                            if popped_full != popped_local {
+                                prefixed_ancestors = prefixed_ancestors.saturating_sub(1);
+                            }
                             if let Some(cnt) = tag_counts.get_mut(&popped_local) {
                                 *cnt = cnt.saturating_sub(1);
                             }
@@ -2351,6 +2572,9 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
                     }
                 }
             } else if !self_closing && !local_tag.is_empty() {
+                if full_tag != local_tag {
+                    prefixed_ancestors += 1;
+                }
                 *tag_counts.entry(local_tag.clone()).or_insert(0) += 1;
                 stack.push((full_tag, local_tag, elem_masked));
             }

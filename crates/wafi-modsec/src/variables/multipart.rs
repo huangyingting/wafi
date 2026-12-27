@@ -1068,10 +1068,17 @@ fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Vec<Vec<u8>
                     }
                 }
                 if has_nl {
-                    // OpenSSL MIME mode (`BIO_f_base64` / `openssl base64 -d`)
-                    // skips invalid leading lines (non-Base64 characters, PEM
-                    // headers, lines >= 1024 bytes before LF, or mid-line `=`)
-                    // and ignores SP/HTAB/CR anywhere inside valid Base64 lines.
+                    // Exact OpenSSL MIME mode (`BIO_f_base64` / `openssl base64 -d`):
+                    // runs OpenSSL's `b64_read` + `EVP_DecodeUpdate`/`EVP_DecodeFinal`
+                    // state machine (1024-byte `tmp` buffer, `'-'` `B64_EOF`, blank-line
+                    // `start` exit, `>= 1024`-byte line remainder handling).
+                    if !url_safe {
+                        if let Some(v) = openssl_mime_base64(value) {
+                            push_unique(v);
+                        }
+                    }
+                    // Valid-line fallback for URL-safe or mid-stream-skipping
+                    // line-oriented MIME Base64 decoders.
                     if let Some(v) = base64_valid_lines(value, url_safe) {
                         push_unique(v);
                     }
@@ -1426,15 +1433,284 @@ fn base64_pad_as_zero(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// OpenSSL MIME mode (`BIO_f_base64` / `openssl base64 -d`) view:
+/// Exact OpenSSL 3.x MIME Base64 decoder (`BIO_f_base64` / `openssl base64 -d`),
+/// matching `crypto/evp/bio_b64.c::b64_read` + `crypto/evp/encode.c::EVP_DecodeUpdate`
+/// / `EVP_DecodeFinal` byte-for-byte:
+/// - 1024-byte (`B64_BLOCK_SIZE2`) `tmp` buffer and `tmp_nl` long-line flag.
+/// - `SP`/`HTAB` (`B64_WS`), `CR` (`B64_CR`), `LF` (`B64_EOLN`), and `'-'` (`B64_EOF`).
+/// - Blank/whitespace lines exit `start` (`k == 1`), PEM/dash lines return `k == 0`
+///   with empty output and stay in `start` until a valid line begins, and once
+///   started `'-'` stops decoding (`seof = 0`) and flushes buffered quads.
+fn openssl_mime_base64(value: &[u8]) -> Option<Vec<u8>> {
+    const B64_BLOCK_SIZE2: usize = 1024;
+    const B64_WS: u8 = 0xE0;
+    const B64_CR: u8 = 0xF0;
+    const B64_EOLN: u8 = 0xF1;
+    const B64_EOF: u8 = 0xF2;
+    const B64_ERROR: u8 = 0xFF;
+
+    #[inline]
+    fn conv_ascii2bin(b: u8) -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => 0,
+            b' ' | b'\t' => B64_WS,
+            b'\r' => B64_CR,
+            b'\n' => B64_EOLN,
+            b'-' => B64_EOF,
+            _ => B64_ERROR,
+        }
+    }
+
+    #[inline]
+    fn is_not_b64(v: u8) -> bool {
+        (v | 0x13) == 0xF3
+    }
+
+    fn evp_decode_block(d: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+        let mut i = 0;
+        let mut n = d.len();
+        while i < n && conv_ascii2bin(d[i]) == B64_WS {
+            i += 1;
+        }
+        while n > i && is_not_b64(conv_ascii2bin(d[n - 1])) {
+            n -= 1;
+        }
+        let len = n - i;
+        if !len.is_multiple_of(4) {
+            return None;
+        }
+        let start = out.len();
+        let (quads, _) = d[i..n].as_chunks::<4>();
+        for quad in quads {
+            let a = conv_ascii2bin(quad[0]);
+            let b = conv_ascii2bin(quad[1]);
+            let c = conv_ascii2bin(quad[2]);
+            let e = conv_ascii2bin(quad[3]);
+            if (a | b | c | e) & 0x80 != 0 {
+                out.truncate(start);
+                return None;
+            }
+            let l = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (e as u32);
+            out.push(((l >> 16) & 0xFF) as u8);
+            out.push(((l >> 8) & 0xFF) as u8);
+            out.push((l & 0xFF) as u8);
+        }
+        Some(out.len() - start)
+    }
+
+    struct EvpCtx {
+        num: usize,
+        enc_data: [u8; 64],
+    }
+
+    impl EvpCtx {
+        fn new() -> Self {
+            Self {
+                num: 0,
+                enc_data: [0u8; 64],
+            }
+        }
+        fn init(&mut self) {
+            self.num = 0;
+        }
+    }
+
+    fn evp_decode_update(ctx: &mut EvpCtx, data: &[u8], out: &mut Vec<u8>) -> i32 {
+        let mut n = ctx.num;
+        let mut eof = 0usize;
+        let mut seof = -1i32;
+        if n > 0 && ctx.enc_data[n - 1] == b'=' {
+            eof += 1;
+            if n > 1 && ctx.enc_data[n - 2] == b'=' {
+                eof += 1;
+            }
+        }
+        if data.is_empty() {
+            return 0;
+        }
+        let out_start = out.len();
+        for &b in data {
+            let v = conv_ascii2bin(b);
+            if v == B64_ERROR {
+                out.truncate(out_start);
+                return -1;
+            }
+            if b == b'=' {
+                eof += 1;
+                if eof > 2 {
+                    out.truncate(out_start);
+                    return -1;
+                }
+            } else if eof > 0 && !is_not_b64(v) {
+                out.truncate(out_start);
+                return -1;
+            }
+            if v == B64_EOF {
+                seof = 0;
+                break;
+            }
+            if !is_not_b64(v) {
+                ctx.enc_data[n] = b;
+                n += 1;
+                if n == 64 {
+                    let Some(written) = evp_decode_block(&ctx.enc_data[..64], out) else {
+                        out.truncate(out_start);
+                        return -1;
+                    };
+                    if eof > written {
+                        out.truncate(out_start);
+                        return -1;
+                    }
+                    out.truncate(out.len() - eof);
+                    n = 0;
+                }
+            }
+        }
+        if (seof == 0 || (eof > 0 && n.is_multiple_of(4))) && n > 0 {
+            if n.is_multiple_of(4) {
+                let Some(written) = evp_decode_block(&ctx.enc_data[..n], out) else {
+                    out.truncate(out_start);
+                    return -1;
+                };
+                if eof > written {
+                    out.truncate(out_start);
+                    return -1;
+                }
+                out.truncate(out.len() - eof);
+                n = 0;
+            } else {
+                out.truncate(out_start);
+                return -1;
+            }
+        }
+        ctx.num = n;
+        if seof == 0 || (eof > 0 && n == 0) {
+            0
+        } else {
+            1
+        }
+    }
+
+    fn evp_decode_final(ctx: &mut EvpCtx, out: &mut Vec<u8>) -> i32 {
+        if ctx.num != 0 {
+            let n = ctx.num;
+            let mut eof = 0usize;
+            if ctx.enc_data[n - 1] == b'=' {
+                eof += 1;
+                if n > 1 && ctx.enc_data[n - 2] == b'=' {
+                    eof += 1;
+                }
+            }
+            let out_start = out.len();
+            let Some(written) = evp_decode_block(&ctx.enc_data[..n], out) else {
+                out.truncate(out_start);
+                return -1;
+            };
+            if eof > written {
+                out.truncate(out_start);
+                return -1;
+            }
+            out.truncate(out.len() - eof);
+            ctx.init();
+        }
+        1
+    }
+
+    let mut tmp = Vec::with_capacity(B64_BLOCK_SIZE2);
+    let mut probe = Vec::with_capacity(B64_BLOCK_SIZE2);
+    let mut tmp_nl = false;
+    let mut start = true;
+    let mut cont = 1i32;
+    let mut ctx = EvpCtx::new();
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(value.len() * 3 / 4);
+
+    while cont > 0 {
+        let i = (B64_BLOCK_SIZE2 - tmp.len()).min(value.len() - pos);
+        if i == 0 {
+            cont = 0;
+            if tmp.is_empty() {
+                break;
+            }
+        } else {
+            tmp.extend_from_slice(&value[pos..pos + i]);
+            pos += i;
+        }
+        if i > 0 && start {
+            let mut p = 0usize;
+            let n = tmp.len();
+            let mut started_now = false;
+            for j in 0..n {
+                if tmp[j] != b'\n' {
+                    continue;
+                }
+                let q = j + 1;
+                if tmp_nl {
+                    p = q;
+                    tmp_nl = false;
+                    continue;
+                }
+                probe.clear();
+                let k = evp_decode_update(&mut ctx, &tmp[p..q], &mut probe);
+                if k <= 0 && probe.is_empty() {
+                    ctx.init();
+                } else {
+                    if p != 0 {
+                        tmp.drain(..p);
+                    }
+                    start = false;
+                    started_now = true;
+                    break;
+                }
+                p = q;
+            }
+            if !started_now {
+                if p == 0 {
+                    if tmp.len() == B64_BLOCK_SIZE2 {
+                        tmp_nl = true;
+                    }
+                    tmp.clear();
+                } else if p != n {
+                    if pos >= value.len() {
+                        tmp.clear();
+                    } else {
+                        tmp.drain(..p);
+                    }
+                }
+                continue;
+            }
+            ctx.init();
+        }
+        let k = evp_decode_update(&mut ctx, &tmp, &mut out);
+        tmp.clear();
+        if k < 0 {
+            break;
+        }
+        if k == 0 {
+            cont = 0;
+            break;
+        }
+    }
+    if cont == 0 {
+        let _ = evp_decode_final(&mut ctx, &mut out);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Line-oriented MIME Base64 view for URL-safe inputs and non-OpenSSL
+/// line-filtering decoders:
 /// - Treats only `SP`, `HTAB`, and `CR` (`B64_WS`, never `0x0B`/`0x0C`) as
 ///   ignorable whitespace anywhere inside a line.
+/// - Treats blank/whitespace-only lines as exiting the leading-header phase
+///   (`started = true`) and treats `'-'` as an end-of-stream marker when
+///   `!url_safe` (matching OpenSSL `B64_EOF`).
 /// - Skips invalid lines (non-Base64 bytes, malformed `=`, or leading lines
 ///   whose raw length before `\n` is `>= 1024` bytes, including `\r`).
-/// - On the final newline-terminated leading line directly before EOF
-///   (`is_eof_line`) whose length is `>= 1024`, mirrors `b64_read`'s refill
-///   loop by discarding full 1024-byte blocks and decoding the trailing
-///   `< 1024`-byte remainder.
 /// - Counts only non-`B64_WS` Base64/`=` bytes toward quantum alignment.
 fn base64_valid_lines(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
     const B64_BLOCK_SIZE2: usize = 1024;
@@ -1465,10 +1741,15 @@ fn base64_valid_lines(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
         }
         line_buf.clear();
         let mut valid = true;
+        let mut hit_dash_eof = false;
         let mut pad_count = 0usize;
         for &b in raw_line {
             if is_b64_ws(b) {
                 continue;
+            }
+            if !url_safe && b == b'-' {
+                hit_dash_eof = true;
+                break;
             }
             if b == b'=' {
                 pad_count += 1;
@@ -1481,6 +1762,14 @@ fn base64_valid_lines(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
             }
         }
         if valid && line_buf.is_empty() {
+            if hit_dash_eof {
+                skipped_any = true;
+                if started {
+                    break;
+                }
+            } else {
+                started = true;
+            }
             continue;
         }
         if valid
@@ -1493,6 +1782,10 @@ fn base64_valid_lines(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
             started = true;
             filtered.extend_from_slice(&line_buf);
             accumulated += line_buf.len();
+            if hit_dash_eof {
+                skipped_any = true;
+                break;
+            }
         } else {
             skipped_any = true;
         }
