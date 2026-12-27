@@ -403,12 +403,83 @@ pub(crate) fn actions_declare_chain_lexed(input: &str) -> Option<bool> {
     Some(found_chain)
 }
 
-/// Whether a raw (pre-unescape) actions argument declares the `chain` flow
-/// action, respecting quotes, backslash escapes inside quotes (`\'`, `\"`,
-/// `\\`), and parentheses so quoted values like `msg:'Don\'t, chain'` or
-/// `msg:'Don\'t (RFC',chain` cannot misclassify chain state.
-pub(crate) fn actions_declare_chain(input: &str) -> bool {
-    let normalized = normalize_line_continuations(input);
+/// Whether `name` (ASCII case-insensitive) is a recognized ModSecurity action
+/// name (used by `failed_rule_declares_chain` to distinguish unquoted action
+/// lists from multi-word operator operands containing `,` or `:`).
+pub(crate) fn is_known_action_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "t" | "deny"
+            | "block"
+            | "pass"
+            | "allow"
+            | "drop"
+            | "redirect"
+            | "chain"
+            | "skip"
+            | "skipafter"
+            | "multimatch"
+            | "id"
+            | "phase"
+            | "severity"
+            | "msg"
+            | "tag"
+            | "rev"
+            | "ver"
+            | "maturity"
+            | "accuracy"
+            | "logdata"
+            | "status"
+            | "setvar"
+            | "capture"
+            | "log"
+            | "nolog"
+            | "auditlog"
+            | "noauditlog"
+            | "sanitisematched"
+            | "sanitizematched"
+            | "sanitisematchedbytes"
+            | "sanitizematchedbytes"
+            | "sanitisearg"
+            | "sanitizearg"
+            | "sanitiserequestheader"
+            | "sanitizerequestheader"
+            | "sanitiseresponseheader"
+            | "sanitizeresponseheader"
+            | "ctl"
+            | "initcol"
+            | "setenv"
+            | "setsid"
+            | "setuid"
+            | "setrsc"
+            | "deprecatevar"
+            | "expirevar"
+            | "exec"
+            | "append"
+            | "prepend"
+            | "proxy"
+            | "pause"
+            | "xmlns"
+    )
+}
+
+/// Whether `raw` begins with a recognized ModSecurity action name (`name` or
+/// `name:...`, ignoring leading whitespace and outer quotes if already stripped).
+pub(crate) fn starts_with_known_action(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first_item = trimmed.split(',').next().unwrap_or("").trim();
+    let name = first_item.split(':').next().unwrap_or("").trim();
+    is_known_action_name(name)
+}
+
+/// Single-pass raw actions scanner that resolves outer-lexer escapes (`\\`,
+/// `\"` / `\'` matching `outer_quote`) and inner-quote escapes (`\'` inside
+/// outer `"..."`, or `\"` inside outer `'...'`) simultaneously without ever
+/// double-unescaping `\\\"` into an escaped quote.
+pub(crate) fn actions_declare_chain_raw(raw: &str, outer_quote: Option<u8>) -> bool {
     let mut current = String::new();
     let mut in_quotes = false;
     let mut quote_char = '"';
@@ -420,17 +491,16 @@ pub(crate) fn actions_declare_chain(input: &str) -> bool {
         name.eq_ignore_ascii_case("chain")
     };
 
-    let mut chars = normalized.chars();
-    while let Some(c) = chars.next() {
-        if in_quotes && c == '\\' {
-            current.push(c);
-            if let Some(escaped) = chars.next() {
-                current.push(escaped);
+    let mut feed = |c: char, is_escaped_inner_quote: bool| -> bool {
+        if in_quotes {
+            if c == quote_char && !is_escaped_inner_quote {
+                in_quotes = false;
             }
-            continue;
+            current.push(c);
+            return false;
         }
         match c {
-            '"' | '\'' if !in_quotes => {
+            '"' | '\'' if !is_escaped_inner_quote => {
                 let starts_quoted_value = current
                     .find(':')
                     .is_some_and(|i| current[i + 1..].trim().is_empty());
@@ -440,25 +510,88 @@ pub(crate) fn actions_declare_chain(input: &str) -> bool {
                 }
                 current.push(c);
             }
-            c if in_quotes && c == quote_char => {
-                in_quotes = false;
-                current.push(c);
-            }
-            '(' if !in_quotes => {
+            '(' => {
                 paren_depth += 1;
                 current.push(c);
             }
-            ')' if !in_quotes => {
+            ')' => {
                 paren_depth = paren_depth.saturating_sub(1);
                 current.push(c);
             }
-            ',' if !in_quotes && paren_depth == 0 => {
+            ',' if paren_depth == 0 => {
                 if is_chain(&current) {
                     return true;
                 }
                 current.clear();
             }
             _ => current.push(c),
+        }
+        false
+    };
+
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\n') => {
+                    while matches!(chars.peek(), Some(' ' | '\t')) {
+                        chars.next();
+                    }
+                }
+                Some('\r') => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    while matches!(chars.peek(), Some(' ' | '\t')) {
+                        chars.next();
+                    }
+                }
+                Some('\\') => {
+                    if feed('\\', false) {
+                        return true;
+                    }
+                }
+                Some(q @ ('"' | '\'')) => {
+                    // When `q` matches `outer_quote`, the outer lexer turns
+                    // `\"` (or `\'`) into a real quote delimiter (`false`),
+                    // NEVER an inner escape. Only the *other* quote (or quotes
+                    // inside an unquoted actions token) acts as an escaped
+                    // inner quote (`true`).
+                    let is_inner_escape = outer_quote.is_none_or(|oq| oq as char != q);
+                    if feed(q, is_inner_escape) {
+                        return true;
+                    }
+                }
+                Some('n') if outer_quote.is_some() => {
+                    if feed('\n', false) {
+                        return true;
+                    }
+                }
+                Some('t') if outer_quote.is_some() => {
+                    if feed('\t', false) {
+                        return true;
+                    }
+                }
+                Some('r') if outer_quote.is_some() => {
+                    if feed('\r', false) {
+                        return true;
+                    }
+                }
+                Some(other) => {
+                    if feed('\\', false) || feed(other, false) {
+                        return true;
+                    }
+                }
+                None => {
+                    if feed('\\', false) {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        if feed(c, false) {
+            return true;
         }
     }
     is_chain(&current)

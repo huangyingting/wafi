@@ -1027,6 +1027,7 @@ fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Vec<Vec<u8>
         b"quoted-printable" => push_unique(quoted_printable(value)),
         b"base64" => {
             let has_pad = value.contains(&b'=');
+            let has_nl = value.contains(&b'\n');
             let has_url_chars = value.contains(&b'-') || value.contains(&b'_');
             let alphabets: &[bool] = if has_url_chars {
                 &[false, true]
@@ -1048,10 +1049,26 @@ fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Vec<Vec<u8>
                     if let Some(v) = base64_skip_padding(value, url_safe) {
                         push_unique(v);
                     }
-                    // Streaming decoders (GNU `base64 -d`, OpenSSL) flush on
-                    // padding (including `q_len == 1` `===` in OpenSSL) and
-                    // continue decoding concatenated Base64 blocks.
+                    // Streaming decoders (GNU `base64 -d`, OpenSSL
+                    // `EVP_DecodeUpdate`) flush on padding and continue
+                    // decoding concatenated Base64 blocks.
                     if let Some(v) = base64_concatenated(value, url_safe) {
+                        push_unique(v);
+                    }
+                    // OpenSSL `EVP_DecodeBlock` / `openssl base64 -d -A`
+                    // (`BIO_FLAGS_BASE64_NO_NL`) decodes every `=` inside a
+                    // 4-char quantum as sextet `0` (like `'A'`) and trims only
+                    // trailing `=` at the end of the final quantum.
+                    if let Some(v) = base64_pad_as_zero(value, url_safe) {
+                        push_unique(v);
+                    }
+                }
+                if has_nl {
+                    // OpenSSL MIME mode (`BIO_f_base64` / `openssl base64 -d`)
+                    // skips invalid leading lines (non-Base64 characters, PEM
+                    // headers, or mid-line `=`) before decoding valid Base64
+                    // lines.
+                    if let Some(v) = base64_valid_lines(value, url_safe) {
                         push_unique(v);
                     }
                 }
@@ -1287,6 +1304,116 @@ fn base64_concatenated(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
         _ => {}
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// OpenSSL `EVP_DecodeBlock` / `openssl base64 -d -A` view: decodes every `=`
+/// byte inside a 4-character quantum as sextet `0` (identical to `'A'`),
+/// trimming only trailing `=` padding bytes at the end of the final quantum.
+fn base64_pad_as_zero(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(value.len() * 3 / 4);
+    let mut q = [0u8; 4];
+    let mut q_pad = [false; 4];
+    let mut q_len = 0usize;
+    let mut last_q_pad = [false; 4];
+    let mut had_full_q = false;
+    for &b in value {
+        let (v, is_pad) = if b == b'=' {
+            (0u8, true)
+        } else if let Some(v) = b64_val(b, url_safe) {
+            (v, false)
+        } else {
+            continue;
+        };
+        q[q_len] = v;
+        q_pad[q_len] = is_pad;
+        q_len += 1;
+        if q_len == 4 {
+            out.push((q[0] << 2) | (q[1] >> 4));
+            out.push((q[1] << 4) | (q[2] >> 2));
+            out.push((q[2] << 6) | q[3]);
+            last_q_pad = q_pad;
+            had_full_q = true;
+            q_len = 0;
+        }
+    }
+    if q_len == 0 && had_full_q {
+        if last_q_pad[3] {
+            out.pop();
+            if last_q_pad[2] {
+                out.pop();
+            }
+        }
+    } else {
+        match q_len {
+            2 => out.push((q[0] << 2) | (q[1] >> 4)),
+            3 => {
+                out.push((q[0] << 2) | (q[1] >> 4));
+                if !q_pad[2] {
+                    out.push((q[1] << 4) | (q[2] >> 2));
+                }
+            }
+            _ => {}
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// OpenSSL MIME mode (`BIO_f_base64` / `openssl base64 -d`) view: skips
+/// invalid lines containing non-Base64 characters (e.g. PEM headers or noise)
+/// or malformed mid-line/misaligned `=` padding before decoding the remaining
+/// valid Base64 lines.
+fn base64_valid_lines(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
+    let mut filtered = Vec::with_capacity(value.len());
+    let mut skipped_any = false;
+    let mut accumulated = 0usize;
+    for raw_line in value.split(|&b| b == b'\n') {
+        let mut line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        while let Some(&first) = line.first() {
+            if first.is_ascii_whitespace() {
+                line = &line[1..];
+            } else {
+                break;
+            }
+        }
+        while let Some(&last) = line.last() {
+            if last.is_ascii_whitespace() {
+                line = &line[..line.len() - 1];
+            } else {
+                break;
+            }
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let mut valid = true;
+        let mut pad_count = 0usize;
+        for &b in line {
+            if b == b'=' {
+                pad_count += 1;
+            } else if pad_count == 0 && b64_val(b, url_safe).is_some() {
+                // valid alphabet byte before any trailing padding
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if valid
+            && pad_count > 0
+            && (pad_count > 2 || !(accumulated + line.len()).is_multiple_of(4))
+        {
+            valid = false;
+        }
+        if valid {
+            filtered.extend_from_slice(line);
+            accumulated += line.len();
+        } else {
+            skipped_any = true;
+        }
+    }
+    if !skipped_any || filtered.is_empty() {
+        return None;
+    }
+    lenient_base64(&filtered, url_safe)
 }
 
 /// Quoted-printable decoded (RFC 2045 §6.7): `=XX` a byte, `=` followed by

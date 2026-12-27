@@ -130,6 +130,10 @@ pub(crate) struct V2Names {
 }
 
 impl V2Names {
+    pub(crate) fn stack(&self) -> &[String] {
+        &self.stack
+    }
+
     pub(crate) fn name(&self) -> String {
         let key = self.current.as_deref().unwrap_or("");
         if self.stack.is_empty() {

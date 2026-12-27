@@ -1414,3 +1414,362 @@ fn pass5_audit_redaction_invariants() {
         );
     }
 }
+
+#[test]
+fn pass6_audit_redaction_and_dos_invariants() {
+    let dir = scratch("pass6");
+
+    // P6-4a: Absent Content-Type with JSON+form hybrid decoy (`mask_json_args`
+    // must NOT destroy `&password=` needed by the URL-encoded pass).
+    {
+        let log = dir.join("p64a-hybrid-no-ct.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /h\" \"id:96401,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/h", "POST", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(br#"{"password":"&password=P64A_FORM_SECRET"}"#)
+            .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("P64A_FORM_SECRET"),
+            "P6-4a hybrid no-CT JSON+form secret leaked:\n{text}"
+        );
+    }
+
+    // P6-4b: Conflicting XML + JSON Content-Type headers — XML pass must NOT
+    // destroy JSON structure or vice versa.
+    {
+        let log = dir.join("p64b-xml-json-conflict.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /xj\" \"id:96402,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/xj", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.add_request_header("Content-Type", "application/json")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(
+            br#"<password>{"password":"P64B_JSON_SECRET"}</password><wrap>{"password":"P64B_TAIL_SECRET"}</wrap>"#,
+        )
+        .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        for leaked in ["P64B_JSON_SECRET", "P64B_TAIL_SECRET"] {
+            assert!(
+                !text.contains(leaked),
+                "P6-4b conflicting XML+JSON secret {leaked} leaked:\n{text}"
+            );
+        }
+    }
+
+    // P6-4c: Duplicate multipart boundaries (`boundary=B1; boundary=B2`) where
+    // B1's masked part wraps B2's delimiter/headers — B1 masking must NOT hide
+    // B2's part from being redacted.
+    {
+        let log = dir.join("p64c-dup-boundary.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /mp\" \"id:96403,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/mp", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header(
+            "Content-Type",
+            "multipart/form-data; boundary=B1; boundary=B2",
+        )
+        .unwrap();
+        tx.process_request_headers().unwrap();
+        let body = concat!(
+            "--B1\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n",
+            "P64C_B1_SECRET\r\n",
+            "--B2\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n",
+            "P64C_B2_INNER\r\n",
+            "--B1--\r\n",
+            "P64C_B2_TAIL_SECRET\r\n",
+            "--B2--\r\n"
+        );
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        for leaked in ["P64C_B1_SECRET", "P64C_B2_INNER", "P64C_B2_TAIL_SECRET"] {
+            assert!(
+                !text.contains(leaked),
+                "P6-4c duplicate boundary secret {leaked} leaked:\n{text}"
+            );
+        }
+    }
+
+    // P6-4d: Conflicting response JSON + XML Content-Type headers.
+    {
+        let log = dir.join("p64d-resp-conflict.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecResponseBodyAccess On\n\
+             SecResponseBodyMimeType application/json application/xml\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCEFHZ\n\
+             SecRule RESPONSE_HEADERS:Content-Type \"@contains json\" \
+               \"id:96404,phase:3,pass,nolog,ctl:responseBodyProcessor=JSON\"\n\
+             SecRule RESPONSE_ARGS:json.secret \"@rx .\" \
+               \"id:96405,phase:4,pass,auditlog,sanitiseMatched\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/resp", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        tx.add_response_header("Content-Type", "application/json")
+            .unwrap();
+        tx.add_response_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_response_headers().unwrap();
+        tx.append_response_body(
+            br#"{"secret":"<secret>P64D_IN_JSON</secret>"}<secret>P64D_IN_XML</secret>"#,
+        )
+        .unwrap();
+        tx.process_response_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        for leaked in ["P64D_IN_JSON", "P64D_IN_XML"] {
+            assert!(
+                !text.contains(leaked),
+                "P6-4d conflicting response JSON+XML secret {leaked} leaked:\n{text}"
+            );
+        }
+    }
+
+    // P6-5: Quote-aware `<!DOCTYPE` skip in `decode_xml_with_spans` when a
+    // quoted SYSTEM/PUBLIC URI contains `<!--`, `<?`, or `<![CDATA[`.
+    // Uses `sanitiseMatchedBytes:0/4` so `s.args` remains empty and
+    // `decode_xml_with_spans` is exercised directly (no `mask_xml_args` fallback).
+    for (idx, lure) in ["<!--", "<?", "<![CDATA["].iter().enumerate() {
+        let log = dir.join(format!("p65-doctype-{idx}.log"));
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule XML:/* \"@rx ^P65_\" \
+               \"id:96501,phase:2,pass,auditlog,sanitiseMatchedBytes:0/4\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/xml", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        let body = format!(
+            "<!DOCTYPE req SYSTEM \"http://example.com/{lure}\">\
+             <req><secret>P65_&#x44;OC_SECRET_{idx}_9999</secret></req>"
+        );
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            text.contains("[id \"96501\"]"),
+            "P6-5 rule 96501 must fire for DOCTYPE `{lure}`:\n{text}"
+        );
+        assert!(
+            !text.contains(&format!("OC_SECRET_{idx}"))
+                && !text.contains("&#x44;")
+                && text.contains("9999"),
+            "P6-5 DOCTYPE quoted `{lure}` bypassed sanitiseMatchedBytes XML redaction:\n{text}"
+        );
+    }
+
+    // P6-6: `decode_xml_with_spans` preserves raw `\r\n` / `\r` matching
+    // `xml.rs` `Event::Text` and `Event::CData` nodes (alongside entity/comment/
+    // split-CDATA obfuscation). Uses `sanitiseMatchedBytes:0/4` to test
+    // `decode_xml_with_spans` directly.
+    for (idx, xml_body, frag1, frag2) in [
+        (
+            0,
+            "<req><secret>P66_CR1\r\n<!--c-->P66_CR2_9999</secret></req>",
+            "CR1",
+            "CR2",
+        ),
+        (
+            1,
+            "<req><secret><![CDATA[P66_CD1\r\n]]><![CDATA[P66_CD2_9999]]></secret></req>",
+            "CD1",
+            "CD2",
+        ),
+        (
+            2,
+            "<req><secret>P66_ENT1&#x0d;\nP66_ENT2_9999</secret></req>",
+            "ENT1",
+            "ENT2",
+        ),
+    ] {
+        let log = dir.join(format!("p66-xml-crlf-{idx}.log"));
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule XML:/* \"@rx ^P66_\" \
+               \"id:96601,phase:2,pass,auditlog,sanitiseMatchedBytes:0/4\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/xml", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(xml_body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            text.contains("[id \"96601\"]"),
+            "P6-6 rule 96601 must fire for case {idx}:\n{text}"
+        );
+        assert!(
+            !text.contains(frag1) && !text.contains(frag2) && text.contains("9999"),
+            "P6-6 XML CRLF secret leaked for case {idx}:\n{text}"
+        );
+    }
+
+    // P6-7: Multipart header-parameter parser differentials (RFC 9110 apostrophe,
+    // unclosed quote, RFC 2045 trailing CFWS comments, missing semicolon).
+    for (idx, ct, disp, boundary, label) in [
+        (
+            0,
+            "multipart/form-data; foo='a; boundary=P67_B0; bar='",
+            "form-data; name=\"password\"",
+            "P67_B0",
+            "RFC 9110 apostrophe in Content-Type before boundary=",
+        ),
+        (
+            1,
+            "multipart/form-data; boundary=P67_B1",
+            "form-data; filename='a; name=\"password\"; x='",
+            "P67_B1",
+            "RFC 9110 apostrophe in Content-Disposition before name=",
+        ),
+        (
+            2,
+            "multipart/form-data; boundary=P67_B2",
+            "form-data; filename=\"unclosed; name=\"password\"",
+            "P67_B2",
+            "unclosed double quote in Content-Disposition before name=",
+        ),
+        (
+            3,
+            "multipart/form-data; boundary=\"P67_B3\" (comment)",
+            "form-data; name=\"password\" (comment)",
+            "P67_B3",
+            "RFC 2045 trailing CFWS comments on boundary= and name=",
+        ),
+        (
+            4,
+            "multipart/form-data boundary=P67_B4; boundary=FAKE",
+            "form-data name=\"other\" name=\"password\"",
+            "P67_B4",
+            "missing semicolons after multipart/form-data and form-data",
+        ),
+    ] {
+        let log = dir.join(format!("p67-mp-hdr-{idx}.log"));
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /up\" \"id:96700,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/up", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        let secret = format!("P67_SECRET_{idx}");
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: {disp}\r\n\r\n{secret}\r\n--{boundary}--\r\n"
+        );
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains(&secret),
+            "P6-7 multipart header differential ({label}) leaked {secret}:\n{text}"
+        );
+    }
+
+    // P6-8: Linear-time O(N) audit redaction under adversarial deeply nested
+    // JSON arrays/objects, unmatched XML closing tags, ultra-long dotted form
+    // keys, and repeated unclosed `<!DOCTYPE "` declarations.
+    {
+        let log = dir.join("p68-dos.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /dos\" \"id:96800,phase:2,pass,auditlog,\
+             sanitiseArg:password,sanitiseArg:array,sanitiseArg:a.b.password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+
+        let nested_arr = format!("{}\"P68_ARR_SECRET\"{}", "[".repeat(5000), "]".repeat(5000));
+        let nested_obj = format!(
+            "{}\"password\":\"P68_OBJ_SECRET\"{}",
+            "{".repeat(5000),
+            "}".repeat(5000)
+        );
+        let mismatched_xml = format!(
+            "{}<password>P68_XML_SECRET</password>{}",
+            "<a>".repeat(5000),
+            "</b>".repeat(5000)
+        );
+        let dotted_form = format!("{}password=P68_FORM_SECRET", "a.".repeat(25_000));
+        let unclosed_decls = format!(
+            "{}<password>P68_DECL_SECRET</password>",
+            "<!DOCTYPE \"".repeat(5000)
+        );
+
+        let start = std::time::Instant::now();
+        for (ct, body) in [
+            ("application/json", nested_arr.as_bytes()),
+            ("application/json", nested_obj.as_bytes()),
+            ("application/xml", mismatched_xml.as_bytes()),
+            ("application/x-www-form-urlencoded", dotted_form.as_bytes()),
+            ("application/xml", unclosed_decls.as_bytes()),
+        ] {
+            let mut tx = waf.new_transaction();
+            tx.process_uri("/dos", "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", ct).unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "P6-8 adversarial audit redaction took {elapsed:?} (expected O(N) < 2s)"
+        );
+        let text = read(&log);
+        for leaked in ["P68_OBJ_SECRET", "P68_XML_SECRET", "P68_FORM_SECRET"] {
+            assert!(
+                !text.contains(leaked),
+                "P6-8 adversarial payload leaked {leaked}"
+            );
+        }
+    }
+}

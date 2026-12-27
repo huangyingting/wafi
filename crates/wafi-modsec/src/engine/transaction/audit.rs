@@ -4,7 +4,7 @@
 //! in `src/rule_message.cc`), handed to the rule set's
 //! [`AuditLog`](crate::engine::audit::AuditLog) (#105).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::Transaction;
 use crate::actions::SanitiseOp;
@@ -99,22 +99,23 @@ impl AuditSanitise {
         } else {
             raw.to_vec()
         };
-        self.mask_matched_slices(&intermediate)
+        self.mask_matched_slices_preserving_raw(raw, intermediate)
     }
 
     fn mask_uri(&self, raw: &[u8], separator: u8) -> Vec<u8> {
         let out = if self.args.is_empty() {
             raw.to_vec()
         } else if let Some(q) = raw.iter().position(|&b| b == b'?') {
+            let matcher = SanitiseArgMatcher::new(&self.args);
             let mut buf = Vec::with_capacity(raw.len());
             buf.extend_from_slice(&raw[..=q]);
             // `parse_query_string` parses past `#`, so redact the entire tail.
-            buf.extend_from_slice(&mask_urlencoded_args(&raw[q + 1..], &self.args, separator));
+            buf.extend_from_slice(&mask_urlencoded_args(&raw[q + 1..], &matcher, separator));
             buf
         } else {
             raw.to_vec()
         };
-        self.mask_matched_slices(&out)
+        self.mask_matched_slices_preserving_raw(raw, out)
     }
 
     fn mask_request_body(
@@ -128,7 +129,7 @@ impl AuditSanitise {
         let out = if self.args.is_empty() {
             raw.to_vec()
         } else {
-            let mut masked = raw.to_vec();
+            let matcher = SanitiseArgMatcher::new(&self.args);
             let mp_cts = find_all_multipart_content_types(content_types);
             let has_xml = has_content_type_matching(content_types, |p| {
                 super::is_xml_content_type(&super::media_type_essence(p))
@@ -141,68 +142,62 @@ impl AuditSanitise {
                     .eq_ignore_ascii_case("application/x-www-form-urlencoded")
             });
 
-            let mut ran_mp = false;
-            let mut ran_xml = false;
-            let mut ran_json = false;
-            let mut ran_form = false;
+            let run_mp = body_processor.eq_ignore_ascii_case("MULTIPART") || !mp_cts.is_empty();
+            let run_xml = body_processor.eq_ignore_ascii_case("XML") || has_xml;
+            let run_json = body_processor.eq_ignore_ascii_case("JSON") || has_json;
+            let run_form = body_processor.eq_ignore_ascii_case("URLENCODED") || has_form;
 
-            if body_processor.eq_ignore_ascii_case("MULTIPART") {
-                if !multipart_spans.is_empty() {
-                    masked = mask_multipart_spans(&masked, multipart_spans, &self.args);
+            // Single-pass pure URL-encoded body: preserve `key=` -> `key=*`
+            // placeholder semantics for empty values.
+            if run_form && !run_mp && !run_xml && !run_json {
+                mask_urlencoded_args(raw, &matcher, separator)
+            } else {
+                // Run every applicable redactor against immutable `raw` bytes
+                // and union their masked byte positions into `masked` so an
+                // earlier redactor can never overwrite delimiters/keys needed
+                // by a later redactor or alternate multipart boundary.
+                let mut masked = raw.to_vec();
+                if run_mp {
+                    if body_processor.eq_ignore_ascii_case("MULTIPART")
+                        && !multipart_spans.is_empty()
+                    {
+                        mask_multipart_spans_in_place(&mut masked, multipart_spans, &matcher);
+                    }
+                    for ct in &mp_cts {
+                        mask_multipart_body_into(raw, &mut masked, ct, &matcher);
+                    }
                 }
-                for ct in &mp_cts {
-                    masked = mask_multipart_body(&masked, ct, &self.args);
+                if run_xml {
+                    let pass = mask_xml_args(raw, &matcher);
+                    merge_redaction_pass(&mut masked, raw, &pass);
                 }
-                ran_mp = true;
-            } else if body_processor.eq_ignore_ascii_case("JSON") {
-                masked = mask_json_args(&masked, &self.args);
-                ran_json = true;
-            } else if body_processor.eq_ignore_ascii_case("URLENCODED") {
-                masked = mask_urlencoded_args(&masked, &self.args, separator);
-                ran_form = true;
-            } else if body_processor.eq_ignore_ascii_case("XML") {
-                masked = mask_xml_args(&masked, &self.args);
-                ran_xml = true;
-            }
-
-            // Apply redactors for EVERY declared Content-Type so conflicting or
-            // duplicate headers (e.g. `application/xml` + `application/json`, or
-            // two `multipart/form-data` headers with different boundaries) can
-            // never bypass body redaction on either the WAF or backend view.
-            if !mp_cts.is_empty() && !ran_mp {
-                for ct in &mp_cts {
-                    masked = mask_multipart_body(&masked, ct, &self.args);
+                if run_json {
+                    let pass = mask_json_args(raw, &matcher);
+                    merge_redaction_pass(&mut masked, raw, &pass);
                 }
-                ran_mp = true;
-            }
-            if has_xml && !ran_xml {
-                masked = mask_xml_args(&masked, &self.args);
-                ran_xml = true;
-            }
-            if has_json && !ran_json {
-                masked = mask_json_args(&masked, &self.args);
-                ran_json = true;
-            }
-            if has_form && !ran_form {
-                masked = mask_urlencoded_args(&masked, &self.args, separator);
-                ran_form = true;
-            }
-
-            if !ran_mp && !ran_xml && !ran_json && !ran_form {
-                // Unrecognized or absent Content-Type: `transaction.rs` parses
-                // the body with `parse_form_body_with_limit(false)` into
-                // `ARGS_POST`, so always run `mask_urlencoded_args` (even if
-                // the body also starts with `{`/`[` and happens to parse as JSON).
-                let trimmed = masked.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&masked);
-                let first_non_ws = trimmed.iter().find(|b| !b.is_ascii_whitespace()).copied();
-                if matches!(first_non_ws, Some(b'{' | b'[')) {
-                    masked = mask_json_args(&masked, &self.args);
+                if run_form {
+                    mask_urlencoded_args_in_place(raw, &mut masked, &matcher, separator);
                 }
-                masked = mask_urlencoded_args(&masked, &self.args, separator);
+                if !run_mp && !run_xml && !run_json && !run_form {
+                    // Unrecognized or absent Content-Type: `transaction.rs`
+                    // parses the body with `parse_form_body_with_limit(false)`
+                    // into `ARGS_POST`, so run both JSON (when starting with
+                    // `{`/`[`) and URL-encoded redaction independently over
+                    // immutable `raw`.
+                    let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+                    let first_non_ws = trimmed.iter().find(|b| !b.is_ascii_whitespace()).copied();
+                    if matches!(first_non_ws, Some(b'{' | b'[')) {
+                        let pass = mask_json_args(raw, &matcher);
+                        merge_redaction_pass(&mut masked, raw, &pass);
+                        mask_urlencoded_args_in_place(raw, &mut masked, &matcher, separator);
+                    } else {
+                        masked = mask_urlencoded_args(raw, &matcher, separator);
+                    }
+                }
+                masked
             }
-            masked
         };
-        self.mask_matched_slices(&out)
+        self.mask_matched_slices_preserving_raw(raw, out)
     }
 
     fn mask_response_body(
@@ -214,8 +209,9 @@ impl AuditSanitise {
         let out = if self.response_args.is_empty() {
             raw.to_vec()
         } else {
+            let matcher = SanitiseArgMatcher::new(&self.response_args);
             let mut masked = raw.to_vec();
-            let trimmed = masked.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&masked);
+            let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
             let first_non_ws = trimmed.iter().find(|b| !b.is_ascii_whitespace()).copied();
             let looks_json = response_processor.eq_ignore_ascii_case("JSON")
                 || has_content_type_matching(response_content_types, |p| {
@@ -227,14 +223,16 @@ impl AuditSanitise {
                     super::is_xml_content_type(&super::media_type_essence(p))
                 });
             if looks_json {
-                masked = mask_json_args(&masked, &self.response_args);
+                let pass = mask_json_args(raw, &matcher);
+                merge_redaction_pass(&mut masked, raw, &pass);
             }
             if looks_xml {
-                masked = mask_xml_args(&masked, &self.response_args);
+                let pass = mask_xml_args(raw, &matcher);
+                merge_redaction_pass(&mut masked, raw, &pass);
             }
             masked
         };
-        self.mask_matched_slices(&out)
+        self.mask_matched_slices_preserving_raw(raw, out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -287,9 +285,10 @@ impl AuditSanitise {
                     let out = if self.args.is_empty() {
                         raw.to_vec()
                     } else {
-                        mask_urlencoded_args(raw, &self.args, separator)
+                        let matcher = SanitiseArgMatcher::new(&self.args);
+                        mask_urlencoded_args(raw, &matcher, separator)
                     };
-                    return self.mask_matched_slices(&out);
+                    return self.mask_matched_slices_preserving_raw(raw, out);
                 }
                 "REQUEST_BODY" => {
                     return self.mask_request_body(
@@ -319,17 +318,65 @@ impl AuditSanitise {
         }
         let mut out = raw.to_vec();
         for (needle, keep_head, keep_tail) in &self.matched_values {
-            mask_needle_in_bytes(&mut out, needle, *keep_head, *keep_tail);
+            mask_needle_in_bytes(raw, &mut out, needle, *keep_head, *keep_tail);
         }
         out
     }
+
+    fn mask_matched_slices_preserving_raw(&self, raw: &[u8], mut out: Vec<u8>) -> Vec<u8> {
+        if self.matched_values.is_empty() || out.is_empty() {
+            return out;
+        }
+        if out.len() == raw.len() {
+            for (needle, keep_head, keep_tail) in &self.matched_values {
+                mask_needle_in_bytes(raw, &mut out, needle, *keep_head, *keep_tail);
+            }
+            out
+        } else {
+            self.mask_matched_slices(&out)
+        }
+    }
 }
 
-/// Mask all case-insensitive direct, URL-encoded (`%XX`/`+`), and JSON-escaped
-/// (`\uXXXX`, `\"`, `\\`, ...) occurrences of `needle` inside `out`, keeping
-/// `keep_head` leading and `keep_tail` trailing decoded units unmasked.
-fn mask_needle_in_bytes(out: &mut [u8], needle: &[u8], keep_head: usize, keep_tail: usize) {
-    if needle.is_empty() || out.is_empty() {
+/// Union masked byte positions from a single redaction pass computed against
+/// immutable `raw` into `out`.
+fn merge_redaction_pass(out: &mut [u8], raw: &[u8], pass: &[u8]) {
+    if pass.len() == raw.len() && out.len() == raw.len() {
+        for (dst, (&orig, &masked)) in out.iter_mut().zip(raw.iter().zip(pass)) {
+            if masked != orig {
+                *dst = b'*';
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum XmlWsMode {
+    /// Preserve raw `\r`, `\n`, `\t` bytes (matching `xml.rs` `Event::Text`
+    /// and `Event::CData`).
+    Preserve,
+    /// Normalize `\r\n` and `\r` to `\n` (XML 1.0 §2.11 EOL normalization).
+    EolToLf,
+    /// Normalize `\r\n`, `\r`, `\n`, and `\t` to ASCII space (XML 1.0 §3.3.3
+    /// attribute-value normalization).
+    AttrToSpace,
+}
+
+/// Mask all case-insensitive direct, URL-encoded (`%XX`/`+`), JSON-escaped
+/// (`\uXXXX`, `\"`, `\\`, ...), and XML-encoded occurrences of `needle` inside
+/// `raw`, writing `*` into the corresponding byte positions of `out` while
+/// keeping `keep_head` leading and `keep_tail` trailing decoded units unmasked.
+///
+/// Every decoding pass reads immutable `raw` so earlier matches cannot destroy
+/// percent/JSON/XML escape sequences needed by later passes or later needles.
+fn mask_needle_in_bytes(
+    raw: &[u8],
+    out: &mut [u8],
+    needle: &[u8],
+    keep_head: usize,
+    keep_tail: usize,
+) {
+    if needle.is_empty() || raw.is_empty() || raw.len() != out.len() {
         return;
     }
     let nlen = needle.len();
@@ -338,11 +385,11 @@ fn mask_needle_in_bytes(out: &mut [u8], needle: &[u8], keep_head: usize, keep_ta
     } else {
         (keep_head, keep_tail)
     };
-    // 1. Direct ASCII case-insensitive substring match.
-    if nlen <= out.len() {
+    // 1. Direct ASCII case-insensitive substring match on immutable `raw`.
+    if nlen <= raw.len() {
         let mut i = 0;
-        while i + nlen <= out.len() {
-            if out[i..i + nlen].eq_ignore_ascii_case(needle) {
+        while i + nlen <= raw.len() {
+            if raw[i..i + nlen].eq_ignore_ascii_case(needle) {
                 for b in &mut out[i + head..i + nlen - tail] {
                     *b = b'*';
                 }
@@ -354,49 +401,106 @@ fn mask_needle_in_bytes(out: &mut [u8], needle: &[u8], keep_head: usize, keep_ta
     }
     // 2. Percent-encoded RFC 3986 (`%XX` only, preserving literal `+` in URI
     //    paths) and form URL-encoded (`%XX` + `+` -> space) wire matches.
-    let has_pct = out.contains(&b'%');
-    let has_plus = out.contains(&b'+');
+    let has_pct = raw.contains(&b'%');
+    let has_plus = raw.contains(&b'+');
     if has_pct {
-        let (decoded, spans) = decode_urlencoded_with_spans(out, false);
+        let (decoded, spans) = decode_urlencoded_with_spans(raw, false);
         mask_via_decoded_spans(out, &decoded, &spans, needle, head, tail);
     }
     if has_plus {
-        let (decoded, spans) = decode_urlencoded_with_spans(out, true);
+        let (decoded, spans) = decode_urlencoded_with_spans(raw, true);
         mask_via_decoded_spans(out, &decoded, &spans, needle, head, tail);
     }
     // 3. JSON-escaped (`\uXXXX` / `\"` / `\\` / ...) wire representation match.
-    if out.contains(&b'\\') {
-        let (decoded, spans) = decode_json_escapes_with_spans(out);
+    if raw.contains(&b'\\') {
+        let (decoded, spans) = decode_json_escapes_with_spans(raw);
         mask_via_decoded_spans(out, &decoded, &spans, needle, head, tail);
     }
     // 4. XML entity/character-reference (`&#000052;`, `&#x34;`, `&amp;`, ...),
-    //    CDATA/comment/PI-split, and XML 1.0 §3.3.3 attribute-whitespace
+    //    CDATA/comment/PI-split, and EOL / XML 1.0 §3.3.3 attribute-whitespace
     //    normalized wire representation matches.
-    let has_lt = out.contains(&b'<');
-    if out.contains(&b'&')
-        || out.contains(&b'\r')
+    let has_lt = raw.contains(&b'<');
+    let has_cr = raw.contains(&b'\r');
+    let has_xml_markup = raw.contains(&b'&')
         || (has_lt
-            && (memchr::memmem::find(out, b"<![CDATA[").is_some()
-                || memchr::memmem::find(out, b"<!--").is_some()
-                || memchr::memmem::find(out, b"<?").is_some()))
-    {
-        let (decoded, spans) = decode_xml_with_spans(out, false);
+            && (memchr::memmem::find(raw, b"<![CDATA[").is_some()
+                || memchr::memmem::find(raw, b"<!--").is_some()
+                || memchr::memmem::find(raw, b"<?").is_some()));
+    if has_xml_markup {
+        let (decoded, spans) = decode_xml_with_spans(raw, XmlWsMode::Preserve);
         mask_via_decoded_spans(out, &decoded, &spans, needle, head, tail);
     }
-    if has_lt && out.iter().any(|&b| matches!(b, b'\t' | b'\r' | b'\n')) {
-        let (decoded, spans) = decode_xml_with_spans(out, true);
+    if has_cr && (has_xml_markup || has_lt) {
+        let (decoded, spans) = decode_xml_with_spans(raw, XmlWsMode::EolToLf);
+        mask_via_decoded_spans(out, &decoded, &spans, needle, head, tail);
+    }
+    if has_lt && raw.iter().any(|&b| matches!(b, b'\t' | b'\r' | b'\n')) {
+        let (decoded, spans) = decode_xml_with_spans(raw, XmlWsMode::AttrToSpace);
         mask_via_decoded_spans(out, &decoded, &spans, needle, head, tail);
     }
 }
 
+/// Whether `slice` starts with a standard XML markup declaration keyword
+/// (`<!DOCTYPE`, `<!ENTITY`, `<!ELEMENT`, `<!ATTLIST`, `<!NOTATION`).
+fn starts_with_xml_decl_keyword(slice: &[u8]) -> bool {
+    const KEYWORDS: &[&[u8]] = &[
+        b"<!doctype",
+        b"<!entity",
+        b"<!element",
+        b"<!attlist",
+        b"<!notation",
+    ];
+    KEYWORDS.iter().any(|kw| {
+        slice.len() >= kw.len()
+            && slice[..kw.len()].eq_ignore_ascii_case(kw)
+            && slice
+                .get(kw.len())
+                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'[' | b'>'))
+    })
+}
+
+/// Skip a quote-, comment-, PI-, and bracket-aware XML `<!...>` declaration
+/// (e.g. `<!DOCTYPE req SYSTEM "http://example.com/<!--">`) starting at
+/// `start` (pointing at `<!`). Returns `Some(next_pos)` right after the
+/// matching `>` at bracket depth 0, or `None` if unclosed before EOF.
+fn skip_xml_declaration(raw: &[u8], start: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut depth = 0usize;
+    let mut k = start + 2;
+    while k < raw.len() {
+        if quote.is_none() && raw[k..].starts_with(b"<!--") {
+            k = memchr::memmem::find(&raw[k + 4..], b"-->").map(|end| k + 4 + end + 3)?;
+            continue;
+        }
+        if quote.is_none() && raw[k..].starts_with(b"<?") {
+            k = memchr::memmem::find(&raw[k + 2..], b"?>").map(|end| k + 2 + end + 2)?;
+            continue;
+        }
+        let b = raw[k];
+        match (quote, b) {
+            (Some(q), _) if b == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(b),
+            (None, b'[') => depth += 1,
+            (None, b']') => depth = depth.saturating_sub(1),
+            (None, b'>') if depth == 0 => return Some(k + 1),
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
 /// Decode XML predefined/numeric entities (including arbitrary leading-zero
-/// padding such as `&#00000052;`) outside `<![CDATA[...]]>`, strip CDATA
-/// markers, XML comments (`<!--...-->`), and processing instructions
-/// (`<?...?>`), and normalize EOL / XML 1.0 §3.3.3 attribute whitespace while
-/// mapping each decoded byte back to its raw wire span.
-fn decode_xml_with_spans(raw: &[u8], normalize_ws: bool) -> (Vec<u8>, Vec<(usize, usize)>) {
+/// padding such as `&#00000052;`) outside `<![CDATA[...]]>`, skip `<!DOCTYPE>`
+/// declarations in a quote-aware manner, strip CDATA markers, XML comments
+/// (`<!--...-->`), and processing instructions (`<?...?>`), and apply the
+/// requested whitespace/EOL normalization mode while mapping each decoded byte
+/// back to its raw wire span.
+fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize, usize)>) {
     let mut decoded = Vec::with_capacity(raw.len());
     let mut spans = Vec::with_capacity(raw.len());
+    let mut failed_decl_scans = 0usize;
     let mut i = 0;
     while i < raw.len() {
         if raw[i..].starts_with(b"<![CDATA[") {
@@ -404,15 +508,25 @@ fn decode_xml_with_spans(raw: &[u8], normalize_ws: bool) -> (Vec<u8>, Vec<(usize
             let cdata_end = memchr::memmem::find(&raw[j..], b"]]>").map(|rel| j + rel);
             let content_end = cdata_end.unwrap_or(raw.len());
             while j < content_end {
-                if raw[j] == b'\r' {
+                if raw[j] == b'\r' && ws_mode != XmlWsMode::Preserve {
                     let end = if j + 1 < content_end && raw[j + 1] == b'\n' {
                         j + 2
                     } else {
                         j + 1
                     };
-                    decoded.push(if normalize_ws { b' ' } else { b'\n' });
+                    decoded.push(if ws_mode == XmlWsMode::AttrToSpace {
+                        b' '
+                    } else {
+                        b'\n'
+                    });
                     spans.push((j, end));
                     j = end;
+                    continue;
+                }
+                if ws_mode == XmlWsMode::AttrToSpace && matches!(raw[j], b'\n' | b'\t') {
+                    decoded.push(b' ');
+                    spans.push((j, j + 1));
+                    j += 1;
                     continue;
                 }
                 decoded.push(raw[j]);
@@ -426,6 +540,17 @@ fn decode_xml_with_spans(raw: &[u8], normalize_ws: bool) -> (Vec<u8>, Vec<(usize
             i = memchr::memmem::find(&raw[i + 4..], b"-->")
                 .map_or(raw.len(), |end| i + 4 + end + 3);
             continue;
+        }
+        if failed_decl_scans < 4
+            && raw[i..].starts_with(b"<!")
+            && starts_with_xml_decl_keyword(&raw[i..])
+            && memchr::memchr(b'>', &raw[i + 2..]).is_some()
+        {
+            if let Some(end) = skip_xml_declaration(raw, i) {
+                i = end;
+                continue;
+            }
+            failed_decl_scans += 1;
         }
         if raw[i..].starts_with(b"<?") {
             i = memchr::memmem::find(&raw[i + 2..], b"?>").map_or(raw.len(), |end| i + 2 + end + 2);
@@ -505,34 +630,40 @@ fn decode_xml_with_spans(raw: &[u8], normalize_ws: bool) -> (Vec<u8>, Vec<(usize
                 continue;
             }
         }
-        if normalize_ws {
-            if raw[i] == b'\r' {
-                let end = if raw.get(i + 1) == Some(&b'\n') {
-                    i + 2
-                } else {
-                    i + 1
-                };
-                decoded.push(b' ');
-                spans.push((i, end));
-                i = end;
-                continue;
+        match ws_mode {
+            XmlWsMode::AttrToSpace => {
+                if raw[i] == b'\r' {
+                    let end = if raw.get(i + 1) == Some(&b'\n') {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
+                    decoded.push(b' ');
+                    spans.push((i, end));
+                    i = end;
+                    continue;
+                }
+                if matches!(raw[i], b'\n' | b'\t') {
+                    decoded.push(b' ');
+                    spans.push((i, i + 1));
+                    i += 1;
+                    continue;
+                }
             }
-            if matches!(raw[i], b'\n' | b'\t') {
-                decoded.push(b' ');
-                spans.push((i, i + 1));
-                i += 1;
-                continue;
+            XmlWsMode::EolToLf => {
+                if raw[i] == b'\r' {
+                    let end = if raw.get(i + 1) == Some(&b'\n') {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
+                    decoded.push(b'\n');
+                    spans.push((i, end));
+                    i = end;
+                    continue;
+                }
             }
-        } else if raw[i] == b'\r' {
-            let end = if raw.get(i + 1) == Some(&b'\n') {
-                i + 2
-            } else {
-                i + 1
-            };
-            decoded.push(b'\n');
-            spans.push((i, end));
-            i = end;
-            continue;
+            XmlWsMode::Preserve => {}
         }
         decoded.push(raw[i]);
         spans.push((i, i + 1));
@@ -788,10 +919,141 @@ fn mask_cookie_header(raw: &[u8], cookies: &HashSet<String>) -> Vec<u8> {
     out
 }
 
+/// Pre-normalized lookup structure for `sanitiseArg` / `response_args` targets
+/// so runtime path matching performs zero heap allocations and bounds ancestor
+/// and suffix scans to `O(max_len)` instead of `O(L^2)`.
+struct SanitiseArgMatcher {
+    /// Exact folded targets plus targets with leading `json.` / `xml.`
+    /// stripped so runtime matching never allocates prefixed strings.
+    targets: HashSet<String>,
+    /// Suffixes `<rest>` for targets of the form `array.<rest>` (or
+    /// `json.array.<rest>`) so `SecJsonArgNames V2` `array.array.<rest>`
+    /// matches without allocating.
+    single_array_targets: HashSet<String>,
+    /// Maximum byte length across `targets`.
+    max_len: usize,
+    /// Maximum number of `.` separators across `targets`.
+    max_dots: usize,
+}
+
+impl SanitiseArgMatcher {
+    fn new(args: &HashSet<String>) -> Self {
+        let mut targets = HashSet::with_capacity(args.len() * 2);
+        let mut single_array_targets = HashSet::new();
+        for a in args {
+            targets.insert(a.clone());
+            let stripped = a
+                .strip_prefix("json.")
+                .or_else(|| a.strip_prefix("xml."))
+                .unwrap_or(a.as_str());
+            if stripped != a.as_str() {
+                targets.insert(stripped.to_string());
+            }
+            if let Some(rest) = stripped.strip_prefix("array.") {
+                single_array_targets.insert(rest.to_string());
+            }
+        }
+        let max_len = targets.iter().map(String::len).max().unwrap_or(0);
+        let max_dots = targets
+            .iter()
+            .map(|s| s.bytes().filter(|&b| b == b'.').count())
+            .max()
+            .unwrap_or(0);
+        Self {
+            targets,
+            single_array_targets,
+            max_len,
+            max_dots,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+
+    /// Upper bound on raw byte length of a suffix that could still match a
+    /// folded/PHP-normalized target (accounts for Unicode folding expansion).
+    fn max_raw_suffix_bytes(&self) -> usize {
+        self.max_len.saturating_mul(2).saturating_add(16)
+    }
+
+    fn matches(&self, key: &str) -> bool {
+        if self.targets.is_empty() || key.is_empty() {
+            return false;
+        }
+        if self.matches_folded(&fold_key(key)) {
+            return true;
+        }
+        if let Some(alias) = crate::variables::php_name(key) {
+            if self.matches_folded(&fold_key(&alias)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn matches_folded(&self, key_folded: &str) -> bool {
+        if self.targets.is_empty() || key_folded.is_empty() {
+            return false;
+        }
+        if key_folded.len() <= self.max_len && self.targets.contains(key_folded) {
+            return true;
+        }
+        let stripped = key_folded
+            .strip_prefix("json.")
+            .or_else(|| key_folded.strip_prefix("xml."))
+            .unwrap_or(key_folded);
+        if stripped.len() <= self.max_len && self.targets.contains(stripped) {
+            return true;
+        }
+        // `SecJsonArgNames V2` top-level arrays of objects produce
+        // `array.array.<key>` while callers may target `array.<key>`.
+        if let Some(rest) = stripped.strip_prefix("array.array.") {
+            if self.single_array_targets.contains(rest) {
+                return true;
+            }
+        }
+        for segment in stripped.split('.') {
+            if !segment.is_empty()
+                && segment.len() <= self.max_len
+                && self.targets.contains(segment)
+            {
+                return true;
+            }
+        }
+        if self.max_dots == 0 {
+            return false;
+        }
+        // Bounded ancestor scan: stop once prefix length exceeds `max_len`.
+        let ancestor_limit = stripped.len().min(self.max_len.saturating_add(1));
+        for (idx, &b) in stripped.as_bytes()[..ancestor_limit].iter().enumerate() {
+            if b == b'.' && idx > 0 && self.targets.contains(&stripped[..idx]) {
+                return true;
+            }
+        }
+        // Bounded suffix scan: only inspect dots in the last `max_len + 1` bytes.
+        let suffix_start = stripped
+            .len()
+            .saturating_sub(self.max_len.saturating_add(1));
+        for (rel, &b) in stripped.as_bytes()[suffix_start..].iter().enumerate() {
+            if b == b'.' {
+                let suffix = &stripped[suffix_start + rel + 1..];
+                if !suffix.is_empty()
+                    && suffix.len() <= self.max_len
+                    && self.targets.contains(suffix)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Mask `name=value` values in a query string or `application/x-www-form-urlencoded` body,
 /// respecting `SecArgumentSeparator`, URL-encoded keys, PHP parameter aliases,
 /// and Unicode case folding.
-fn mask_urlencoded_args(raw: &[u8], args: &HashSet<String>, separator: u8) -> Vec<u8> {
+fn mask_urlencoded_args(raw: &[u8], matcher: &SanitiseArgMatcher, separator: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     for (idx, part) in raw.split(|&b| b == separator).enumerate() {
         if idx > 0 {
@@ -803,8 +1065,7 @@ fn mask_urlencoded_args(raw: &[u8], args: &HashSet<String>, separator: u8) -> Ve
             let raw_key = String::from_utf8_lossy(key);
             let (decoded_key, _) = decode_urlencoded_with_spans(key, true);
             let decoded_key_str = String::from_utf8_lossy(&decoded_key);
-            if arg_matches_sanitise(&raw_key, args) || arg_matches_sanitise(&decoded_key_str, args)
-            {
+            if matcher.matches(&raw_key) || matcher.matches(&decoded_key_str) {
                 out.extend_from_slice(key);
                 out.push(b'=');
                 out.resize(out.len() + val.len().max(1), b'*');
@@ -818,107 +1079,60 @@ fn mask_urlencoded_args(raw: &[u8], args: &HashSet<String>, separator: u8) -> Ve
     out
 }
 
-/// Whether an argument name (such as `password`, ` password`, `user.password`,
-/// `pa\u{017f}sword`, `json.auth.token`, `xml.req.user.@password`,
-/// `secrets.secrets`, or `json.passwords.0`) matches any targeted `sanitiseArg`
-/// entry — covering Unicode case folding, PHP name normalization (`php_name`),
-/// `SecJsonArgNames V2`, `SecParseXmlIntoArgs` (`xml.<path>`), ancestor paths,
-/// and leaf segments.
+/// Same-length in-place URL-encoded body redactor used when combining multiple
+/// redaction passes against immutable `raw` bytes (masks every targeted
+/// non-empty parameter value at its exact wire offset in `out`).
+fn mask_urlencoded_args_in_place(
+    raw: &[u8],
+    out: &mut [u8],
+    matcher: &SanitiseArgMatcher,
+    separator: u8,
+) {
+    if raw.len() != out.len() || matcher.is_empty() {
+        return;
+    }
+    let mut pos = 0;
+    while pos <= raw.len() {
+        let end = memchr::memchr(separator, &raw[pos..]).map_or(raw.len(), |rel| pos + rel);
+        let part = &raw[pos..end];
+        if let Some(eq) = part.iter().position(|&b| b == b'=') {
+            let key = &part[..eq];
+            let val_start = pos + eq + 1;
+            if val_start < end {
+                let raw_key = String::from_utf8_lossy(key);
+                let (decoded_key, _) = decode_urlencoded_with_spans(key, true);
+                let decoded_key_str = String::from_utf8_lossy(&decoded_key);
+                if matcher.matches(&raw_key) || matcher.matches(&decoded_key_str) {
+                    for b in &mut out[val_start..end] {
+                        *b = b'*';
+                    }
+                }
+            }
+        }
+        if end == raw.len() {
+            break;
+        }
+        pos = end + 1;
+    }
+}
+
+/// Whether an argument name matches any targeted `sanitiseArg` entry.
 fn arg_matches_sanitise(key: &str, args: &HashSet<String>) -> bool {
     if args.is_empty() || key.is_empty() {
         return false;
     }
-    if arg_matches_sanitise_folded(&fold_key(key), args) {
-        return true;
-    }
-    if let Some(alias) = crate::variables::php_name(key) {
-        if arg_matches_sanitise_folded(&fold_key(&alias), args) {
-            return true;
-        }
-    }
-    false
-}
-
-fn arg_matches_sanitise_folded(key_folded: &str, args: &HashSet<String>) -> bool {
-    if key_folded.is_empty() {
-        return false;
-    }
-    if args.contains(key_folded) {
-        return true;
-    }
-    let stripped = key_folded
-        .strip_prefix("json.")
-        .or_else(|| key_folded.strip_prefix("xml."))
-        .unwrap_or(key_folded);
-    if args.contains(stripped) {
-        return true;
-    }
-    for prefix in ["json.", "xml."] {
-        let mut with_prefix = String::with_capacity(prefix.len() + stripped.len());
-        with_prefix.push_str(prefix);
-        with_prefix.push_str(stripped);
-        if args.contains(&with_prefix) {
-            return true;
-        }
-    }
-    // `SecJsonArgNames V2` top-level arrays of objects produce
-    // `array.array.<key>` while callers may target either `array.array.<key>`
-    // or `array.<key>`.
-    if let Some(rest) = stripped.strip_prefix("array.array.") {
-        let mut single_array = String::with_capacity("array.".len() + rest.len());
-        single_array.push_str("array.");
-        single_array.push_str(rest);
-        if args.contains(&single_array) {
-            return true;
-        }
-    }
-    for segment in stripped.split('.') {
-        if !segment.is_empty() && args.contains(segment) {
-            return true;
-        }
-    }
-    let mut prefix_end = 0;
-    while let Some(dot) = stripped[prefix_end..].find('.') {
-        let end = prefix_end + dot;
-        let ancestor = &stripped[..end];
-        if args.contains(ancestor) {
-            return true;
-        }
-        let suffix = &stripped[end + 1..];
-        if !suffix.is_empty() && args.contains(suffix) {
-            return true;
-        }
-        for prefix in ["json.", "xml."] {
-            let mut with_prefix = String::with_capacity(prefix.len() + ancestor.len());
-            with_prefix.push_str(prefix);
-            with_prefix.push_str(ancestor);
-            if args.contains(&with_prefix) {
-                return true;
-            }
-            if !suffix.is_empty() {
-                with_prefix.clear();
-                with_prefix.push_str(prefix);
-                with_prefix.push_str(suffix);
-                if args.contains(&with_prefix) {
-                    return true;
-                }
-            }
-        }
-        prefix_end = end + 1;
-    }
-    false
+    SanitiseArgMatcher::new(args).matches(key)
 }
 
 /// Mask exact part value byte ranges recorded by `variables/multipart.rs`
 /// during request body parsing (eliminating multipart parser differentials).
-fn mask_multipart_spans(
-    raw: &[u8],
+fn mask_multipart_spans_in_place(
+    out: &mut [u8],
     spans: &[(String, std::ops::Range<usize>)],
-    args: &HashSet<String>,
-) -> Vec<u8> {
-    let mut out = raw.to_vec();
+    matcher: &SanitiseArgMatcher,
+) {
     for (name, range) in spans {
-        if arg_matches_sanitise(name, args) {
+        if matcher.matches(name) {
             let start = range.start.min(out.len());
             let end = range.end.min(out.len());
             if start < end {
@@ -928,7 +1142,6 @@ fn mask_multipart_spans(
             }
         }
     }
-    out
 }
 
 /// Whether any parsed `Content-Type` header value (after quote-aware comma
@@ -971,12 +1184,11 @@ fn find_all_multipart_content_types<'a>(content_types: &'a [String]) -> Vec<&'a 
     found
 }
 
-/// Split a header value on `;` while respecting `"..."` and `'...'` parameter
-/// values (with `\` escapes inside both quote styles). Only enters quote mode
-/// immediately after `=` (and optional SP/HTAB) so unquoted values containing
-/// apostrophes (e.g. `filename=Bob's.txt; name="password"`) never swallow
-/// subsequent parameters.
-fn split_header_params(value: &str) -> Vec<&str> {
+/// Split a header value on `;` while respecting `"..."` (and optionally
+/// `'...'`) parameter values with `\` escapes. Only enters quote mode
+/// immediately after `=` (+ SP/HTAB) so unquoted apostrophes (`Bob's.txt`)
+/// never swallow subsequent parameters.
+fn split_header_params(value: &str, allow_single_quotes: bool) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut quote: Option<u8> = None;
@@ -1008,7 +1220,7 @@ fn split_header_params(value: &str) -> Vec<&str> {
                 continue;
             }
             expect_quote = false;
-            if ch == b'"' || ch == b'\'' {
+            if ch == b'"' || (allow_single_quotes && ch == b'\'') {
                 quote = Some(ch);
             }
         }
@@ -1017,36 +1229,138 @@ fn split_header_params(value: &str) -> Vec<&str> {
     parts
 }
 
-/// Unquote a `"..."` or `'...'` header parameter value (supporting `\` escapes
-/// inside both quote styles, matching `variables/multipart.rs`).
-fn unquote_param_value(raw: &str) -> String {
+/// Split a string on unquoted ASCII whitespace (respecting `"..."` and `'...'`
+/// with `\` escapes) to recover space-separated `k=v` parameters when a
+/// delimiter `;` is omitted.
+fn split_unquoted_ws(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let b = value.as_bytes();
+    let mut start: Option<usize> = None;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (i, &ch) in b.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == b'\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == b' ' || ch == b'\t' {
+            if let Some(s) = start.take() {
+                parts.push(&value[s..i]);
+            }
+        } else {
+            if start.is_none() {
+                start = Some(i);
+            }
+            if ch == b'"' || ch == b'\'' {
+                quote = Some(ch);
+            }
+        }
+    }
+    if let Some(s) = start {
+        parts.push(&value[s..]);
+    }
+    parts
+}
+
+/// Collect all candidate header-parameter segments across RFC 9110 (`"`-only),
+/// ModSecurity-v3 (`"` + `'`), and plain `;` splitting, ALSO inspecting any
+/// space-separated parameters embedded in segment 0 (e.g.
+/// `multipart/form-data boundary=REAL` or `form-data name="a" name="password"`).
+fn collect_header_param_candidates<'a>(value: &'a str) -> Vec<&'a str> {
+    let mut params = Vec::new();
+    let mut push_param = |p: &'a str| {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && !params.contains(&trimmed) {
+            params.push(trimmed);
+        }
+    };
+    let mut add_segments = |segments: Vec<&'a str>| {
+        if let Some((first, rest)) = segments.split_first() {
+            // Segment 0 normally holds the media type or disposition token
+            // (`multipart/form-data`, `form-data`), but lenient backends accept
+            // a missing `;` before one or more parameters.
+            let first_trimmed = first.trim();
+            if let Some(ws) = first_trimmed.find([' ', '\t']) {
+                let tail = first_trimmed[ws + 1..].trim();
+                if tail.contains('=') {
+                    push_param(tail);
+                    for tok in split_unquoted_ws(tail) {
+                        if tok.contains('=') {
+                            push_param(tok);
+                        }
+                    }
+                }
+            }
+            for seg in rest {
+                push_param(seg);
+            }
+        }
+    };
+    add_segments(split_header_params(value, false));
+    add_segments(split_header_params(value, true));
+    add_segments(value.split(';').collect());
+    params
+}
+
+/// Unquote a header parameter value (`"..."`, `'...'`, or unquoted), handling
+/// `\` escapes inside quotes, trailing RFC 2045 CFWS comments (`"REAL" (c)`,
+/// `REAL (c)`), and stray trailing quotes from unclosed prior parameters.
+fn unquote_param_values(raw: &str) -> Vec<String> {
     let v = raw.trim();
-    if let Some(inner) = v
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-    {
-        let mut unescaped = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
+    let mut out = Vec::new();
+    let mut push_unique = |cand: String| {
+        if !cand.is_empty() && !out.contains(&cand) {
+            out.push(cand);
+        }
+    };
+    if let Some(q) = v.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let mut unescaped = String::with_capacity(v.len());
+        let mut chars = v[q.len_utf8()..].chars();
         while let Some(c) = chars.next() {
             if c == '\\' {
                 if let Some(n) = chars.next() {
                     unescaped.push(n);
                 }
+            } else if c == q {
+                // Stop at matching closing quote so trailing RFC 2045 CFWS
+                // comments (`"REAL" (comment)`) do not break unquoting.
+                break;
             } else {
                 unescaped.push(c);
             }
         }
-        unescaped
+        push_unique(unescaped);
     } else {
-        v.to_string()
+        push_unique(v.to_string());
+        // Strip trailing RFC 2045 CFWS comment / whitespace (`REAL (comment)`).
+        let token = v
+            .split(|c: char| c.is_ascii_whitespace() || c == '(')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !token.is_empty() {
+            push_unique(token.to_string());
+            if let Some(stripped) = token.strip_suffix('"').or_else(|| token.strip_suffix('\'')) {
+                push_unique(stripped.to_string());
+            }
+        }
+        if let Some(stripped) = v.strip_suffix('"').or_else(|| v.strip_suffix('\'')) {
+            push_unique(stripped.trim().to_string());
+        }
     }
+    out
 }
 
 /// Extract all candidate multipart boundary tokens from a `Content-Type`
 /// header value: both `variables/multipart.rs`'s exact boundary extractor AND
-/// every `boundary=` parameter (handling duplicate `boundary=FAKE; boundary=REAL`
-/// headers where backends pick last-wins while WAF picks first-wins).
+/// every `boundary=` parameter across RFC 9110, single-quote, plain `;`,
+/// missing-semicolon, and trailing-CFWS-comment forms.
 fn extract_all_multipart_boundaries(content_type: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_unique = |cand: String| {
@@ -1057,15 +1371,16 @@ fn extract_all_multipart_boundaries(content_type: &str) -> Vec<String> {
     if let Some(b) = crate::variables::extract_multipart_boundary(content_type) {
         push_unique(b);
     }
-    for param in split_header_params(content_type).into_iter().skip(1) {
+    for param in collect_header_param_candidates(content_type) {
         let Some((k, v)) = param.split_once('=') else {
             continue;
         };
         if !k.trim().eq_ignore_ascii_case("boundary") {
             continue;
         }
-        let boundary = unquote_param_value(v);
-        push_unique(boundary);
+        for boundary in unquote_param_values(v) {
+            push_unique(boundary);
+        }
     }
     out
 }
@@ -1073,8 +1388,9 @@ fn extract_all_multipart_boundaries(content_type: &str) -> Vec<String> {
 /// Unfold continuation lines (any C `isspace`: SP, HTAB, VT, FF, matching
 /// `variables/multipart.rs`) and extract ALL candidate field names (`name=`
 /// and RFC 5987 `name*=`) across ALL `Content-Disposition` headers in a part
-/// so duplicate `name=` parameters or duplicate `Content-Disposition` headers
-/// can never hide a targeted field name.
+/// so duplicate `name=` parameters, RFC 9110 apostrophe tokens, unclosed
+/// quotes, missing semicolons, or trailing CFWS comments can never hide a
+/// targeted field name.
 fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(headers);
     let mut logical_lines: Vec<String> = Vec::new();
@@ -1094,6 +1410,11 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
         logical_lines.push(line.to_string());
     }
     let mut names = Vec::new();
+    let mut push_unique = |cand: String| {
+        if !cand.is_empty() && !names.contains(&cand) {
+            names.push(cand);
+        }
+    };
     for line in logical_lines {
         let Some((hdr_name, hdr_val)) = line.split_once(':') else {
             continue;
@@ -1101,21 +1422,24 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
         if !hdr_name.trim().eq_ignore_ascii_case("content-disposition") {
             continue;
         }
-        for param in split_header_params(hdr_val).into_iter().skip(1) {
+        for param in collect_header_param_candidates(hdr_val) {
             let Some((k, v)) = param.split_once('=') else {
                 continue;
             };
             let key = k.trim();
             if key.eq_ignore_ascii_case("name") {
-                names.push(unquote_param_value(v));
+                for name in unquote_param_values(v) {
+                    push_unique(name);
+                }
             } else if key.eq_ignore_ascii_case("name*") {
-                let unquoted = unquote_param_value(v);
-                let encoded = unquoted
-                    .split_once('\'')
-                    .and_then(|(_, rest)| rest.split_once('\''))
-                    .map_or(unquoted.as_str(), |(_, val)| val);
-                let (decoded, _) = decode_urlencoded_with_spans(encoded.as_bytes(), false);
-                names.push(String::from_utf8_lossy(&decoded).into_owned());
+                for unquoted in unquote_param_values(v) {
+                    let encoded = unquoted
+                        .split_once('\'')
+                        .and_then(|(_, rest)| rest.split_once('\''))
+                        .map_or(unquoted.as_str(), |(_, val)| val);
+                    let (decoded, _) = decode_urlencoded_with_spans(encoded.as_bytes(), false);
+                    push_unique(String::from_utf8_lossy(&decoded).into_owned());
+                }
             }
         }
     }
@@ -1139,61 +1463,58 @@ fn find_multipart_header_body_split(part: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// Fallback multipart body redactor (used when `multipart_value_spans` is
-/// empty, e.g. Phase-1 rules evaluated before request body parsing). Runs the
-/// exact `variables/multipart.rs` parser first, then layers line-anchored
-/// scanning across every candidate boundary on top so any parts following an
-/// early fatal parser abort or duplicate boundary parameter are still masked.
-fn mask_multipart_body(raw: &[u8], content_type: &str, args: &HashSet<String>) -> Vec<u8> {
+/// Multipart body redactor reading structure from immutable `raw` and writing
+/// `*` masks into `out`: applies `variables/multipart.rs` spans first, then
+/// line-anchored scanning across every candidate boundary independently so
+/// earlier boundaries can never erase later boundary delimiters or headers.
+fn mask_multipart_body_into(
+    raw: &[u8],
+    out: &mut [u8],
+    content_type: &str,
+    matcher: &SanitiseArgMatcher,
+) {
+    if raw.len() != out.len() || matcher.is_empty() {
+        return;
+    }
     let mp = crate::variables::parse_multipart(content_type, raw, None);
-    let masked = if !mp.value_spans.is_empty() {
-        mask_multipart_spans(raw, &mp.value_spans, args)
-    } else {
-        raw.to_vec()
-    };
-    mask_multipart_fallback(&masked, content_type, args)
+    if !mp.value_spans.is_empty() {
+        mask_multipart_spans_in_place(out, &mp.value_spans, matcher);
+    }
+    for boundary in extract_all_multipart_boundaries(content_type) {
+        mask_multipart_for_boundary(raw, out, &boundary, matcher);
+    }
 }
 
-/// Line-anchored multipart fallback scanner that complements
-/// `mask_multipart_spans` for parts after an early fatal parser abort,
-/// duplicate `boundary=` parameters, or non-strict boundary headers.
-fn mask_multipart_fallback(raw: &[u8], content_type: &str, args: &HashSet<String>) -> Vec<u8> {
-    let candidate_boundaries = extract_all_multipart_boundaries(content_type);
-    if candidate_boundaries.is_empty() {
-        return raw.to_vec();
-    }
-    let mut out = raw.to_vec();
-    for boundary in candidate_boundaries {
-        mask_multipart_for_boundary(&mut out, &boundary, args);
-    }
-    out
-}
-
-fn mask_multipart_for_boundary(out: &mut [u8], boundary: &str, args: &HashSet<String>) {
+fn mask_multipart_for_boundary(
+    raw: &[u8],
+    out: &mut [u8],
+    boundary: &str,
+    matcher: &SanitiseArgMatcher,
+) {
     let mut delim = Vec::with_capacity(boundary.len() + 2);
     delim.extend_from_slice(b"--");
     delim.extend_from_slice(boundary.as_bytes());
 
     let mut boundaries: Vec<(usize, bool, usize)> = Vec::new();
-    for start in memchr::memmem::find_iter(out, &delim) {
-        if start > 0 && out[start - 1] != b'\n' {
+    for start in memchr::memmem::find_iter(raw, &delim) {
+        if start > 0 && raw[start - 1] != b'\n' {
             continue;
         }
         let mut cursor = start + delim.len();
-        let is_closing = if out.get(cursor..cursor + 2) == Some(b"--") {
+        let is_closing = if raw.get(cursor..cursor + 2) == Some(b"--") {
             cursor += 2;
             true
         } else {
             false
         };
-        while matches!(out.get(cursor), Some(b' ' | b'\t')) {
+        while matches!(raw.get(cursor), Some(b' ' | b'\t')) {
             cursor += 1;
         }
-        if out.get(cursor..cursor + 2) == Some(b"\r\n") {
+        if raw.get(cursor..cursor + 2) == Some(b"\r\n") {
             boundaries.push((start, is_closing, cursor + 2));
-        } else if out.get(cursor) == Some(&b'\n') {
+        } else if raw.get(cursor) == Some(&b'\n') {
             boundaries.push((start, is_closing, cursor + 1));
-        } else if is_closing && cursor == out.len() {
+        } else if is_closing && cursor == raw.len() {
             boundaries.push((start, true, cursor));
         }
     }
@@ -1208,12 +1529,12 @@ fn mask_multipart_for_boundary(out: &mut [u8], boundary: &str, args: &HashSet<St
         let next_boundary = boundaries
             .get(idx + 1)
             .map(|(pos, _, _)| *pos)
-            .unwrap_or(out.len());
+            .unwrap_or(raw.len());
         let part_end = if next_boundary >= part_start + 2
-            && &out[next_boundary - 2..next_boundary] == b"\r\n"
+            && &raw[next_boundary - 2..next_boundary] == b"\r\n"
         {
             next_boundary - 2
-        } else if next_boundary > part_start && out[next_boundary - 1] == b'\n' {
+        } else if next_boundary > part_start && raw[next_boundary - 1] == b'\n' {
             next_boundary - 1
         } else {
             next_boundary
@@ -1222,13 +1543,13 @@ fn mask_multipart_for_boundary(out: &mut [u8], boundary: &str, args: &HashSet<St
             continue;
         }
         let Some((hdr_len, body_rel)) =
-            find_multipart_header_body_split(&out[part_start..part_end])
+            find_multipart_header_body_split(&raw[part_start..part_end])
         else {
             continue;
         };
-        if extract_multipart_field_names(&out[part_start..part_start + hdr_len])
+        if extract_multipart_field_names(&raw[part_start..part_start + hdr_len])
             .iter()
-            .any(|name| arg_matches_sanitise(name, args))
+            .any(|name| matcher.matches(name))
         {
             for b in &mut out[part_start + body_rel..part_end] {
                 *b = b'*';
@@ -1237,15 +1558,55 @@ fn mask_multipart_for_boundary(out: &mut [u8], boundary: &str, args: &HashSet<St
     }
 }
 
+/// Build a bounded trailing XML path suffix (`<= max_dots + 1` segments,
+/// `<= max_raw_suffix_bytes`) from `stack` + `leaf` in `O(max_dots)` time.
+fn build_xml_suffix(
+    stack: &[(String, String, bool)],
+    use_full: bool,
+    leaf: &str,
+    matcher: &SanitiseArgMatcher,
+) -> String {
+    if stack.is_empty() || matcher.max_dots == 0 {
+        return leaf.to_string();
+    }
+    let max_bytes = matcher.max_raw_suffix_bytes();
+    let mut rev_segs: Vec<&str> = Vec::with_capacity(matcher.max_dots + 1);
+    rev_segs.push(leaf);
+    let mut total = leaf.len();
+    for entry in stack.iter().rev().take(matcher.max_dots) {
+        let seg = if use_full {
+            entry.0.as_str()
+        } else {
+            entry.1.as_str()
+        };
+        if total + 1 + seg.len() > max_bytes {
+            break;
+        }
+        rev_segs.push(seg);
+        total += 1 + seg.len();
+    }
+    let mut out = String::with_capacity(total);
+    for (idx, seg) in rev_segs.into_iter().rev().enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        out.push_str(seg);
+    }
+    out
+}
+
 /// Mask text content, CDATA, and attribute values for targeted element or
-/// attribute names in an XML request body (`body_processor == "XML"`).
-fn mask_xml_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
-    if args.is_empty() || raw.is_empty() {
+/// attribute names in an XML body in strict `O(N)` amortized time.
+fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
+    if matcher.is_empty() || raw.is_empty() {
         return raw.to_vec();
     }
     let mut out = raw.to_vec();
     // Stack of `(full_name_lower, local_name_lower, masked_subtree)`.
     let mut stack: Vec<(String, String, bool)> = Vec::new();
+    // Open-tag counts by `local_name_lower` so mismatched closing tags skip
+    // scanning `stack` in `O(1)` (preventing `O(N^2)` DoS on `<a>*N + </b>*N`).
+    let mut tag_counts: HashMap<String, usize> = HashMap::new();
     let mut i = 0;
     while i < out.len() {
         if out[i] == b'<' {
@@ -1275,40 +1636,7 @@ fn mask_xml_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
                 continue;
             }
             if out[i..].starts_with(b"<!") {
-                // Quote-, comment-, PI-, and bracket-aware DOCTYPE/declaration
-                // skip (matching `xml.rs::Reader`) so quoted `>` or comments
-                // inside SYSTEM / PUBLIC literals or internal subsets never
-                // desynchronize the XML scanner.
-                let mut quote: Option<u8> = None;
-                let mut depth = 0usize;
-                let mut k = i + 2;
-                while k < out.len() {
-                    if quote.is_none() && out[k..].starts_with(b"<!--") {
-                        k = memchr::memmem::find(&out[k + 4..], b"-->")
-                            .map_or(out.len(), |end| k + 4 + end + 3);
-                        continue;
-                    }
-                    if quote.is_none() && out[k..].starts_with(b"<?") {
-                        k = memchr::memmem::find(&out[k + 2..], b"?>")
-                            .map_or(out.len(), |end| k + 2 + end + 2);
-                        continue;
-                    }
-                    let b = out[k];
-                    match (quote, b) {
-                        (Some(q), _) if b == q => quote = None,
-                        (Some(_), _) => {}
-                        (None, b'"' | b'\'') => quote = Some(b),
-                        (None, b'[') => depth += 1,
-                        (None, b']') => depth = depth.saturating_sub(1),
-                        (None, b'>') if depth == 0 => {
-                            k += 1;
-                            break;
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                i = k;
+                i = skip_xml_declaration(&out, i).unwrap_or(out.len());
                 continue;
             }
             let is_close = out.get(i + 1) == Some(&b'/');
@@ -1327,34 +1655,21 @@ fn mask_xml_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
             let mut tag_end = j;
             let mut self_closing = false;
             let parent_masked = stack.last().is_some_and(|(_, _, masked)| *masked);
-            let elem_path = if stack.is_empty() {
-                local_tag.clone()
+            let elem_path = if is_close || parent_masked {
+                String::new()
             } else {
-                let mut p = String::new();
-                for (_, seg, _) in &stack {
-                    p.push_str(seg);
-                    p.push('.');
-                }
-                p.push_str(&local_tag);
-                p
+                build_xml_suffix(&stack, false, &local_tag, matcher)
             };
-            let full_elem_path = if stack.is_empty() {
-                full_tag.clone()
+            let full_elem_path = if is_close || parent_masked {
+                String::new()
             } else {
-                let mut p = String::new();
-                for (seg, _, _) in &stack {
-                    p.push_str(seg);
-                    p.push('.');
-                }
-                p.push_str(&full_tag);
-                p
+                build_xml_suffix(&stack, true, &full_tag, matcher)
             };
             let elem_masked = !is_close
                 && (parent_masked
-                    || arg_matches_sanitise(&local_tag, args)
-                    || arg_matches_sanitise(&elem_path, args)
-                    || (full_elem_path != elem_path
-                        && arg_matches_sanitise(&full_elem_path, args)));
+                    || matcher.matches(&local_tag)
+                    || matcher.matches(&elem_path)
+                    || (full_elem_path != elem_path && matcher.matches(&full_elem_path)));
 
             while tag_end < out.len() && out[tag_end] != b'>' {
                 if !is_close && !out[tag_end].is_ascii_whitespace() && out[tag_end] != b'/' {
@@ -1383,17 +1698,15 @@ fn mask_xml_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
                             let val_start = tag_end + 1;
                             let val_end = memchr::memchr(q, &out[val_start..])
                                 .map_or(out.len(), |rel| val_start + rel);
-                            let attr_path = format!("{elem_path}.{attr_local}");
-                            let elem_at_attr = format!("{elem_path}.@{attr_local}");
-                            let full_at_attr = format!("{full_elem_path}.@{attr_name}");
-                            let at_attr = format!("@{attr_local}");
-                            if elem_masked
-                                || arg_matches_sanitise(attr_local, args)
-                                || arg_matches_sanitise(&attr_path, args)
-                                || arg_matches_sanitise(&elem_at_attr, args)
-                                || arg_matches_sanitise(&full_at_attr, args)
-                                || arg_matches_sanitise(&at_attr, args)
-                            {
+                            let attr_matched = elem_masked
+                                || matcher.matches(attr_local)
+                                || matcher.matches(&format!("@{attr_local}"))
+                                || (matcher.max_dots > 0
+                                    && (matcher.matches(&format!("{elem_path}.{attr_local}"))
+                                        || matcher.matches(&format!("{elem_path}.@{attr_local}"))
+                                        || matcher
+                                            .matches(&format!("{full_elem_path}.@{attr_name}"))));
+                            if attr_matched {
                                 for b in &mut out[val_start..val_end] {
                                     *b = b'*';
                                 }
@@ -1410,10 +1723,17 @@ fn mask_xml_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
                 tag_end += 1;
             }
             if is_close {
-                if let Some(pos) = stack.iter().rposition(|(_, name, _)| *name == local_tag) {
-                    stack.truncate(pos);
+                if tag_counts.get(&local_tag).copied().unwrap_or(0) > 0 {
+                    if let Some(pos) = stack.iter().rposition(|(_, name, _)| *name == local_tag) {
+                        for (_, popped_local, _) in stack.drain(pos..) {
+                            if let Some(cnt) = tag_counts.get_mut(&popped_local) {
+                                *cnt = cnt.saturating_sub(1);
+                            }
+                        }
+                    }
                 }
             } else if !self_closing && !local_tag.is_empty() {
+                *tag_counts.entry(local_tag.clone()).or_insert(0) += 1;
                 stack.push((full_tag, local_tag, elem_masked));
             }
             i = (tag_end + 1).min(out.len());
@@ -1436,10 +1756,13 @@ fn mask_xml_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
 /// Mask values for targeted keys (`<leaf>`, `<path>`, `json.<path>`, or
 /// `SecJsonArgNames V2` array/object names, case-insensitive, with `\uXXXX`
 /// and JSON escape decoding) across JSON objects and arrays, stripping any
-/// leading UTF-8 BOM and falling back to an iterative path-aware scanner if
-/// deep nesting (>128), NDJSON, or earlier syntax errors stop the structured
-/// walker.
-fn mask_json_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
+/// leading UTF-8 BOM and falling back to an iterative `O(N)` path-aware
+/// scanner if deep nesting (>128), NDJSON, or earlier syntax errors stop the
+/// structured walker.
+fn mask_json_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
+    if matcher.is_empty() || raw.is_empty() {
+        return raw.to_vec();
+    }
     let mut out = raw.to_vec();
     let start = if out.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
@@ -1448,111 +1771,230 @@ fn mask_json_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
     };
     let mut path = String::from("json");
     let mut v2 = crate::variables::V2Names::default();
-    let structured_ok = match mask_json_value(&mut out, start, &mut path, &mut v2, args, false, 0) {
-        Some(end) => skip_json_ws(&out, end) == out.len(),
-        None => false,
-    };
+    let structured_ok =
+        match mask_json_value(&mut out, start, &mut path, &mut v2, matcher, false, 0) {
+            Some(end) => skip_json_ws(&out, end) == out.len(),
+            None => false,
+        };
     if !structured_ok {
-        mask_json_flat_fallback(&mut out, start, args);
+        mask_json_flat_fallback(&mut out, start, matcher);
     }
     out
 }
 
-enum JsonFlatFrame {
+enum JsonFlatFrameKind {
     Object(Option<String>),
     Array { key: Option<String>, index: usize },
 }
 
-fn build_flat_json_path(frames: &[JsonFlatFrame], leaf: Option<&str>) -> String {
-    use std::fmt::Write;
-    let mut path = String::new();
-    for frame in frames {
-        match frame {
-            JsonFlatFrame::Object(Some(k)) => {
-                if !path.is_empty() {
-                    path.push('.');
-                }
-                path.push_str(k);
-            }
-            JsonFlatFrame::Object(None) => {}
-            JsonFlatFrame::Array { key, index } => {
-                if let Some(k) = key {
-                    if !path.is_empty() {
-                        path.push('.');
-                    }
-                    path.push_str(k);
-                }
-                if !path.is_empty() {
-                    path.push('.');
-                }
-                let _ = write!(path, "{index}");
-            }
-        }
-    }
-    if let Some(leaf) = leaf {
-        if !path.is_empty() {
-            path.push('.');
-        }
-        path.push_str(leaf);
-    }
-    path
+struct JsonFlatFrame {
+    kind: JsonFlatFrameKind,
+    /// Previous `last_named` value before this frame was pushed, allowing `O(1)`
+    /// skip-pointer traversal over arbitrary runs of unnamed `Object(None)`.
+    prev_last_named: Option<usize>,
 }
 
-/// Iterative path-aware fallback JSON redactor used when nesting depth (>128),
-/// trailing garbage/NDJSON, or earlier malformed syntax prevents full recursive
-/// JSON parsing from reaching later `"key": value` pairs or indexed array
-/// elements (`json.passwords.0`, `json.users.0.token`, `array.array`).
-fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, args: &HashSet<String>) {
+/// Check whether the trailing V1 path suffix ending at `leaf` (or the current
+/// array element index when `leaf` is `None`) matches `matcher` in `O(max_dots)`
+/// time — never rebuilding the full `O(depth)` path from root.
+fn matches_flat_v1_suffix(
+    frames: &[JsonFlatFrame],
+    last_named: Option<usize>,
+    leaf: Option<&str>,
+    matcher: &SanitiseArgMatcher,
+    buf: &mut String,
+) -> bool {
+    if let Some(l) = leaf {
+        if matcher.matches(l) {
+            return true;
+        }
+    }
+    let max_segs = matcher.max_dots + 1;
+    let max_bytes = matcher.max_raw_suffix_bytes();
+    let mut rev_segs: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(max_segs);
+    let mut total = 0usize;
+    if let Some(l) = leaf {
+        if l.len() > max_bytes || max_segs <= 1 {
+            return false;
+        }
+        rev_segs.push(std::borrow::Cow::Borrowed(l));
+        total = l.len();
+    }
+    let mut cur = last_named;
+    while let Some(idx) = cur {
+        if rev_segs.len() >= max_segs {
+            break;
+        }
+        let frame = &frames[idx];
+        match &frame.kind {
+            JsonFlatFrameKind::Object(Some(k)) => {
+                let added = if rev_segs.is_empty() {
+                    k.len()
+                } else {
+                    1 + k.len()
+                };
+                if total + added > max_bytes {
+                    break;
+                }
+                rev_segs.push(std::borrow::Cow::Borrowed(k.as_str()));
+                total += added;
+            }
+            JsonFlatFrameKind::Object(None) => {}
+            JsonFlatFrameKind::Array { key, index } => {
+                let idx_str = index.to_string();
+                let added = if rev_segs.is_empty() {
+                    idx_str.len()
+                } else {
+                    1 + idx_str.len()
+                };
+                if total + added > max_bytes {
+                    break;
+                }
+                rev_segs.push(std::borrow::Cow::Owned(idx_str));
+                total += added;
+                if let Some(k) = key {
+                    if rev_segs.len() < max_segs && total + 1 + k.len() <= max_bytes {
+                        rev_segs.push(std::borrow::Cow::Borrowed(k.as_str()));
+                        total += 1 + k.len();
+                    }
+                }
+            }
+        }
+        cur = frame.prev_last_named;
+    }
+    if rev_segs.is_empty() {
+        return false;
+    }
+    buf.clear();
+    for (i, seg) in rev_segs.into_iter().rev().enumerate() {
+        if i > 0 {
+            buf.push('.');
+        }
+        buf.push_str(&seg);
+    }
+    matcher.matches(buf)
+}
+
+/// Check whether the trailing `SecJsonArgNames V2` path suffix matches
+/// `matcher` in `O(max_dots)` time without allocating `v2.name()` (`O(depth)`).
+fn matches_flat_v2_suffix(
+    v2: &crate::variables::V2Names,
+    matcher: &SanitiseArgMatcher,
+    buf: &mut String,
+) -> bool {
+    let key = v2.current.as_deref().unwrap_or("");
+    if !key.is_empty() && matcher.matches(key) {
+        return true;
+    }
+    let stack = v2.stack();
+    if stack.is_empty() {
+        return false;
+    }
+    // Allow one extra segment when top-level V2 `array.array.<rest>` could
+    // match an `array.<rest>` target.
+    let extra_for_array = if !matcher.single_array_targets.is_empty()
+        && stack.first().map(String::as_str) == Some("array")
+    {
+        1
+    } else {
+        0
+    };
+    let max_segs = matcher.max_dots + 1 + extra_for_array;
+    let max_bytes = matcher
+        .max_raw_suffix_bytes()
+        .saturating_add(extra_for_array * 6);
+    if key.len() > max_bytes {
+        return false;
+    }
+    let mut rev_segs: Vec<&str> = Vec::with_capacity(max_segs);
+    rev_segs.push(key);
+    let mut total = key.len();
+    for seg in stack.iter().rev() {
+        if rev_segs.len() >= max_segs {
+            break;
+        }
+        if total + 1 + seg.len() > max_bytes {
+            break;
+        }
+        rev_segs.push(seg.as_str());
+        total += 1 + seg.len();
+    }
+    buf.clear();
+    for (i, seg) in rev_segs.into_iter().rev().enumerate() {
+        if i > 0 {
+            buf.push('.');
+        }
+        buf.push_str(seg);
+    }
+    matcher.matches(buf)
+}
+
+/// Iterative `O(N)` path-aware fallback JSON redactor used when nesting depth
+/// (>128), trailing garbage/NDJSON, or earlier malformed syntax prevents full
+/// recursive JSON parsing from reaching later `"key": value` pairs or indexed
+/// array elements (`json.passwords.0`, `json.users.0.token`, `array.array`).
+fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMatcher) {
     let mut frames: Vec<JsonFlatFrame> = Vec::new();
+    let mut last_named: Option<usize> = None;
     let mut v2 = crate::variables::V2Names::default();
     let mut v2_pushed: Vec<bool> = Vec::new();
     let mut pending_key: Option<String> = None;
+    let mut scratch = String::new();
     while i < out.len() {
-        let in_array = matches!(frames.last(), Some(JsonFlatFrame::Array { .. }));
+        let in_array = matches!(
+            frames.last().map(|f| &f.kind),
+            Some(JsonFlatFrameKind::Array { .. })
+        );
         match out[i] {
             b'{' => {
-                if in_array {
-                    let elem_path = build_flat_json_path(&frames, None);
-                    let v2_path = v2.name();
-                    if arg_matches_sanitise(&elem_path, args)
-                        || arg_matches_sanitise(&v2_path, args)
-                    {
-                        i = mask_json_value_flat(out, i);
-                        pending_key = None;
-                        continue;
-                    }
+                if in_array
+                    && (matches_flat_v1_suffix(&frames, last_named, None, matcher, &mut scratch)
+                        || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
+                {
+                    i = mask_json_value_flat(out, i);
+                    pending_key = None;
+                    continue;
                 }
                 let pushed = v2.start_map();
                 v2_pushed.push(pushed);
-                frames.push(JsonFlatFrame::Object(pending_key.take()));
+                let obj_key = pending_key.take();
+                let is_named = obj_key.is_some();
+                let prev_last_named = last_named;
+                let idx = frames.len();
+                frames.push(JsonFlatFrame {
+                    kind: JsonFlatFrameKind::Object(obj_key),
+                    prev_last_named,
+                });
+                if is_named {
+                    last_named = Some(idx);
+                }
                 i += 1;
             }
             b'[' => {
-                if in_array {
-                    let elem_path = build_flat_json_path(&frames, None);
-                    let v2_path = v2.name();
-                    if arg_matches_sanitise(&elem_path, args)
-                        || arg_matches_sanitise(&v2_path, args)
-                    {
-                        i = mask_json_value_flat(out, i);
-                        pending_key = None;
-                        continue;
-                    }
+                if in_array
+                    && (matches_flat_v1_suffix(&frames, last_named, None, matcher, &mut scratch)
+                        || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
+                {
+                    i = mask_json_value_flat(out, i);
+                    pending_key = None;
+                    continue;
                 }
                 let arr_key = pending_key.take();
                 v2.start_array();
-                let v2_arr_path = v2.name();
+                let v2_match = matches_flat_v2_suffix(&v2, matcher, &mut scratch);
                 let v1_match = if let Some(ref k) = arr_key {
                     let v1_arr_leaf = format!("{k}.{k}");
-                    let v1_arr_path = build_flat_json_path(&frames, Some(&v1_arr_leaf));
-                    let v1_key_path = build_flat_json_path(&frames, Some(k));
-                    arg_matches_sanitise(&v1_arr_leaf, args)
-                        || arg_matches_sanitise(&v1_arr_path, args)
-                        || arg_matches_sanitise(&v1_key_path, args)
+                    matches_flat_v1_suffix(
+                        &frames,
+                        last_named,
+                        Some(&v1_arr_leaf),
+                        matcher,
+                        &mut scratch,
+                    ) || matches_flat_v1_suffix(&frames, last_named, Some(k), matcher, &mut scratch)
                 } else {
                     false
                 };
-                if arg_matches_sanitise(&v2_arr_path, args) || v1_match {
+                if v2_match || v1_match {
                     v2.end();
                     if frames.is_empty() {
                         v2.current = None;
@@ -1561,14 +2003,22 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, args: &HashSet<String>)
                     continue;
                 }
                 v2_pushed.push(true);
-                frames.push(JsonFlatFrame::Array {
-                    key: arr_key,
-                    index: 0,
+                let prev_last_named = last_named;
+                let idx = frames.len();
+                frames.push(JsonFlatFrame {
+                    kind: JsonFlatFrameKind::Array {
+                        key: arr_key,
+                        index: 0,
+                    },
+                    prev_last_named,
                 });
+                last_named = Some(idx);
                 i += 1;
             }
             b'}' | b']' => {
-                frames.pop();
+                if let Some(popped) = frames.pop() {
+                    last_named = popped.prev_last_named;
+                }
                 if v2_pushed.pop() == Some(true) {
                     v2.end();
                 }
@@ -1580,22 +2030,28 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, args: &HashSet<String>)
             }
             b',' => {
                 pending_key = None;
-                if let Some(JsonFlatFrame::Array { index, .. }) = frames.last_mut() {
+                if let Some(JsonFlatFrame {
+                    kind: JsonFlatFrameKind::Array { index, .. },
+                    ..
+                }) = frames.last_mut()
+                {
                     *index += 1;
                 }
                 i += 1;
             }
             b'"' => {
                 let Some(key_end) = find_json_string_end(out, i + 1) else {
-                    if in_array {
-                        let elem_path = build_flat_json_path(&frames, None);
-                        let v2_path = v2.name();
-                        if arg_matches_sanitise(&elem_path, args)
-                            || arg_matches_sanitise(&v2_path, args)
-                        {
-                            for slot in &mut out[i + 1..] {
-                                *slot = b'*';
-                            }
+                    if in_array
+                        && (matches_flat_v1_suffix(
+                            &frames,
+                            last_named,
+                            None,
+                            matcher,
+                            &mut scratch,
+                        ) || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
+                    {
+                        for slot in &mut out[i + 1..] {
+                            *slot = b'*';
                         }
                     }
                     break;
@@ -1604,12 +2060,14 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, args: &HashSet<String>)
                 if out.get(after_key) == Some(&b':') {
                     let key_raw = unescape_json_string(&out[i + 1..key_end]);
                     v2.current = Some(key_raw.clone());
-                    let v2_path = v2.name();
-                    let full_path = build_flat_json_path(&frames, Some(&key_raw));
                     let val_start = skip_json_ws(out, after_key + 1);
-                    if (arg_matches_sanitise(&key_raw, args)
-                        || arg_matches_sanitise(&full_path, args)
-                        || arg_matches_sanitise(&v2_path, args))
+                    if (matches_flat_v1_suffix(
+                        &frames,
+                        last_named,
+                        Some(&key_raw),
+                        matcher,
+                        &mut scratch,
+                    ) || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
                         && val_start < out.len()
                     {
                         i = mask_json_value_flat(out, val_start);
@@ -1620,15 +2078,12 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, args: &HashSet<String>)
                     i = val_start;
                     continue;
                 }
-                if in_array {
-                    let elem_path = build_flat_json_path(&frames, None);
-                    let v2_path = v2.name();
-                    if arg_matches_sanitise(&elem_path, args)
-                        || arg_matches_sanitise(&v2_path, args)
-                    {
-                        for slot in &mut out[i + 1..key_end] {
-                            *slot = b'*';
-                        }
+                if in_array
+                    && (matches_flat_v1_suffix(&frames, last_named, None, matcher, &mut scratch)
+                        || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
+                {
+                    for slot in &mut out[i + 1..key_end] {
+                        *slot = b'*';
                     }
                 }
                 pending_key = None;
@@ -1638,16 +2093,13 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, args: &HashSet<String>)
                 i += 1;
             }
             _ => {
-                if in_array {
-                    let elem_path = build_flat_json_path(&frames, None);
-                    let v2_path = v2.name();
-                    if arg_matches_sanitise(&elem_path, args)
-                        || arg_matches_sanitise(&v2_path, args)
-                    {
-                        i = mask_json_value_flat(out, i);
-                        pending_key = None;
-                        continue;
-                    }
+                if in_array
+                    && (matches_flat_v1_suffix(&frames, last_named, None, matcher, &mut scratch)
+                        || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
+                {
+                    i = mask_json_value_flat(out, i);
+                    pending_key = None;
+                    continue;
                 }
                 let start = i;
                 while i < out.len()
@@ -1775,7 +2227,7 @@ fn mask_json_value(
     pos: usize,
     path: &mut String,
     v2: &mut crate::variables::V2Names,
-    args: &HashSet<String>,
+    matcher: &SanitiseArgMatcher,
     mask_all: bool,
     depth: usize,
 ) -> Option<usize> {
@@ -1821,20 +2273,20 @@ fn mask_json_value(
                 let saved_len = path.len();
                 path.push('.');
                 path.push_str(&leaf_folded);
-                let leaf_matched = arg_matches_sanitise(&leaf_folded, args);
+                let leaf_matched = matcher.matches(&leaf_folded);
                 v2.current = Some(leaf_folded);
                 let v2_name = v2.name();
                 let matched = mask_all
                     || leaf_matched
-                    || arg_matches_sanitise(path.as_str(), args)
-                    || arg_matches_sanitise(&v2_name, args);
+                    || matcher.matches(path.as_str())
+                    || matcher.matches(&v2_name);
 
                 cur = skip_json_ws(out, key_end + 1);
                 if out.get(cur) != Some(&b':') {
                     path.truncate(saved_len);
                     break None;
                 }
-                let next = mask_json_value(out, cur + 1, path, v2, args, matched, depth + 1);
+                let next = mask_json_value(out, cur + 1, path, v2, matcher, matched, depth + 1);
                 path.truncate(saved_len);
                 let Some(next_pos) = next else {
                     break None;
@@ -1866,10 +2318,9 @@ fn mask_json_value(
                     let _ = write!(path, ".{idx}");
                 }
                 let v2_name = v2.name();
-                let matched = mask_all
-                    || arg_matches_sanitise(path.as_str(), args)
-                    || arg_matches_sanitise(&v2_name, args);
-                let next = mask_json_value(out, cur, path, v2, args, matched, depth + 1);
+                let matched =
+                    mask_all || matcher.matches(path.as_str()) || matcher.matches(&v2_name);
+                let next = mask_json_value(out, cur, path, v2, matcher, matched, depth + 1);
                 path.truncate(saved_len);
                 let Some(next_pos) = next else {
                     break None;
@@ -2213,12 +2664,15 @@ impl Transaction {
             return raw.into_owned();
         };
         let mut out = s.mask_uri(&raw, self.audit_arg_separator());
-        if !s.args.is_empty() {
+        if !s.args.is_empty() && self.request.args_path.iter().next().is_some() {
+            let matcher = SanitiseArgMatcher::new(&s.args);
+            let snapshot = (out.len() != raw.len()).then(|| out.clone());
+            let source = snapshot.as_deref().unwrap_or(&raw);
             for (k, v) in self.request.args_path.iter() {
-                if arg_matches_sanitise(k, &s.args) {
+                if matcher.matches(k) {
                     let val = bytes(v);
                     if !val.is_empty() {
-                        mask_needle_in_bytes(&mut out, &val, 0, 0);
+                        mask_needle_in_bytes(source, &mut out, &val, 0, 0);
                     }
                 }
             }
@@ -2232,12 +2686,15 @@ impl Transaction {
             return raw.into_owned();
         };
         let mut out = s.mask_matched_slices(&raw);
-        if !s.args.is_empty() {
+        if !s.args.is_empty() && self.request.args_path.iter().next().is_some() {
+            let matcher = SanitiseArgMatcher::new(&s.args);
+            let snapshot = (out.len() != raw.len()).then(|| out.clone());
+            let source = snapshot.as_deref().unwrap_or(&raw);
             for (k, v) in self.request.args_path.iter() {
-                if arg_matches_sanitise(k, &s.args) {
+                if matcher.matches(k) {
                     let val = bytes(v);
                     if !val.is_empty() {
-                        mask_needle_in_bytes(&mut out, &val, 0, 0);
+                        mask_needle_in_bytes(source, &mut out, &val, 0, 0);
                     }
                 }
             }
@@ -2314,6 +2771,7 @@ impl Transaction {
             }
         }
         if !s.args.is_empty() {
+            let matcher = SanitiseArgMatcher::new(&s.args);
             for (k, v) in self
                 .request
                 .args_get
@@ -2322,7 +2780,7 @@ impl Transaction {
                 .chain(self.request.args_path.iter())
                 .chain(self.request.xml.iter())
             {
-                if arg_matches_sanitise(k, &s.args) {
+                if matcher.matches(k) {
                     let raw = bytes(v).into_owned();
                     if !raw.is_empty() {
                         secrets.push(raw);
@@ -2332,8 +2790,9 @@ impl Transaction {
         }
         if !s.response_args.is_empty() {
             if let Some(proc) = self.response.processor.as_deref() {
+                let matcher = SanitiseArgMatcher::new(&s.response_args);
                 for (k, v) in proc.args.iter().chain(proc.xml.iter()) {
-                    if arg_matches_sanitise(k, &s.response_args) {
+                    if matcher.matches(k) {
                         let raw = bytes(v).into_owned();
                         if !raw.is_empty() {
                             secrets.push(raw);
@@ -2377,12 +2836,14 @@ impl Transaction {
         } else {
             s.mask_matched_slices(&raw)
         };
+        let snapshot = (out.len() != raw.len()).then(|| out.clone());
+        let source = snapshot.as_deref().unwrap_or(&raw);
         for secret in self.targeted_secret_values() {
-            if out.eq_ignore_ascii_case(&secret) {
+            if raw.eq_ignore_ascii_case(&secret) || out.eq_ignore_ascii_case(&secret) {
                 return vec![b'*'; out.len().max(1)];
             }
             if secret.len() >= 3 {
-                mask_needle_in_bytes(&mut out, &secret, 0, 0);
+                mask_needle_in_bytes(source, &mut out, &secret, 0, 0);
             }
         }
         out

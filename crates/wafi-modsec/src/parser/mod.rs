@@ -1699,41 +1699,6 @@ fn unescape_quoted_like_lexer(raw: &str) -> String {
     out
 }
 
-/// Unescape outer-quote backslash sequences (`\"` inside `"..."` or `\'`
-/// inside `'...'`) while preserving inner-quote escapes (`\'` inside `"..."`,
-/// `\"` inside `'...'`) and doubled backslashes before non-outer quotes.
-///
-/// Used only as a fallback when `actions_declare_chain_lexed` detects a broken
-/// inner quote (such as SecLang `msg:'Don\'t, chain'`).
-fn unescape_outer_quote(raw: &str, quote: u8) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            let start = i;
-            while i < bytes.len() && bytes[i] == b'\\' {
-                i += 1;
-            }
-            let count = i - start;
-            if i < bytes.len() && bytes[i] == quote && count % 2 == 1 {
-                for _ in 0..(count - 1) / 2 {
-                    out.push('\\');
-                }
-                out.push(quote as char);
-                i += 1;
-            } else {
-                out.push_str(&raw[start..i]);
-            }
-        } else {
-            let ch = raw[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
 enum UnquotedOperatorArity {
     KnownNoArg,
     KnownWithArg,
@@ -1815,11 +1780,15 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
                         continue;
                     }
                 }
-                if matches!(b, b'\'' | b'"') && word.contains(':') {
-                    // Quoted collection key (`ARGS:'/foo bar/'`) or quoted
-                    // value inside an unquoted action list
-                    // (`id:100,msg:"bad,chain"`): keep it attached to the same
-                    // token so it is never split into a fake trailing token.
+                // Match `Lexer::read_word` for variables (`tokens[0]`) and
+                // operator (`tokens[1]`): only attach `'...'` after `:`, never
+                // `"..."` (so `ARGS:foo"@badop 1"` splits cleanly). For
+                // action-position tokens (`tokens.len() >= 2`), also keep
+                // `:"..."` attached inside unquoted action lists
+                // (`id:100,msg:"bad,chain"`).
+                let attach_quote =
+                    word.contains(':') && (b == b'\'' || (b == b'"' && tokens.len() >= 2));
+                if attach_quote {
                     let q = b as char;
                     word.push(q);
                     i += 1;
@@ -1862,7 +1831,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
         if let Some(q) = outer_quote {
             let lexed = unescape_quoted_like_lexer(raw);
             action::actions_declare_chain_lexed(&lexed)
-                .unwrap_or_else(|| action::actions_declare_chain(&unescape_outer_quote(raw, *q)))
+                .unwrap_or_else(|| action::actions_declare_chain_raw(raw, Some(*q)))
         } else {
             // Re-join unquoted comma-separated action tokens (`id:100, phase:1, chain`)
             // while stopping before any unrelated trailing non-comma token.
@@ -1876,46 +1845,76 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
                 joined.push_str(&tokens[next].0);
                 next += 1;
             }
-            action::actions_declare_chain(&joined)
+            action::actions_declare_chain_raw(&joined, None)
         }
     };
 
-    let looks_like_actions = |(raw, outer_quote): &(String, Option<u8>)| -> bool {
-        outer_quote.is_some() || raw.contains(':') || raw.contains(',')
+    let looks_like_unquoted_actions = |(raw, outer_quote): &(String, Option<u8>)| -> bool {
+        outer_quote.is_none()
+            && (raw.contains(':') || raw.contains(','))
+            && action::starts_with_known_action(raw)
     };
 
-    if tokens[1].1.is_some() {
-        // Quoted operator (`"@op arg"`): actions are strictly `tokens[2]`.
-        return eval_action_at(2);
+    // Handle space-separated negation (`SecRule ARGS ! "@rx foo" "id:1,chain"`).
+    let op_idx = if tokens[1].1.is_none() && tokens[1].0 == "!" && tokens.len() >= 4 {
+        2
+    } else {
+        1
+    };
+    if tokens[op_idx].1.is_some() {
+        // Quoted operator (`"@op arg"`): actions are strictly `tokens[op_idx + 1]`.
+        return eval_action_at(op_idx + 1);
     }
-    match classify_unquoted_operator(&tokens[1].0) {
+    let last = tokens.len() - 1;
+    match classify_unquoted_operator(&tokens[op_idx].0) {
         UnquotedOperatorArity::KnownNoArg => {
             // Known no-argument operator (`@geoLookup`, `@detectSQLi`, etc.):
-            // actions are strictly `tokens[2]`.
-            eval_action_at(2)
+            // actions are strictly `tokens[op_idx + 1]`.
+            eval_action_at(op_idx + 1)
         }
         UnquotedOperatorArity::KnownWithArg => {
-            // Known operand-requiring operator (`@ipMatch 10.0.0.1 ...`):
-            // only treat `tokens[3]` as actions if it is quoted or contains
-            // action syntax (`:` or `,`), never a bare multi-word operand like
-            // `SecRule ARGS @contains supply chain`.
-            if tokens.len() >= 4 && looks_like_actions(&tokens[3]) {
-                eval_action_at(3)
-            } else {
-                false
+            // Known operand-requiring operator (`@pm foo bar "id:1,chain"`,
+            // `@ipMatch 10.0.0.1 192.168.1.1 "..."`): actions sit after one or
+            // more operand words (`idx >= op_idx + 2`). Prefer a trailing
+            // quoted actions token; otherwise look for an unquoted token that
+            // begins with a recognized ModSecurity action name.
+            if last >= op_idx + 2 && tokens[last].1.is_some() {
+                return eval_action_at(last);
             }
+            for (idx, tok) in tokens.iter().enumerate().skip(op_idx + 2) {
+                if looks_like_unquoted_actions(tok) {
+                    return eval_action_at(idx);
+                }
+            }
+            false
         }
         UnquotedOperatorArity::Unknown => {
-            // Unknown unquoted operator (`@badop` or bare regex): could take
-            // an unquoted operand (`SecRule ARGS @badop 1 "id:1,chain"`) or
-            // none (`SecRule ARGS @badop "id:1,chain"`).
-            if looks_like_actions(&tokens[2]) {
-                eval_action_at(2)
-            } else if tokens.len() >= 4 && looks_like_actions(&tokens[3]) {
-                eval_action_at(3)
-            } else {
-                false
+            // Unknown unquoted operator (`@badop` or bare regex):
+            // - 3 tokens (`op_idx + 2 == tokens.len()`): actions can only be
+            //   `tokens[op_idx + 1]` (quoted or recognized unquoted action).
+            // - 4+ tokens: may have an operand (`@badop "foo,chain" "id:1,deny"`,
+            //   `@badop http://example.com "id:1,chain"`), so prefer a trailing
+            //   quoted token at `>= op_idx + 2`, then a recognized unquoted
+            //   action list at `>= op_idx + 2`, and only fall back to a quoted
+            //   `tokens[op_idx + 1]` if it starts with a recognized action name.
+            if tokens.len() == op_idx + 2 {
+                let tok = &tokens[op_idx + 1];
+                return (tok.1.is_some() || looks_like_unquoted_actions(tok))
+                    && eval_action_at(op_idx + 1);
             }
+            if last >= op_idx + 2 && tokens[last].1.is_some() {
+                return eval_action_at(last);
+            }
+            for (idx, tok) in tokens.iter().enumerate().skip(op_idx + 2) {
+                if looks_like_unquoted_actions(tok) {
+                    return eval_action_at(idx);
+                }
+            }
+            let first_after = &tokens[op_idx + 1];
+            if first_after.1.is_some() && action::starts_with_known_action(&first_after.0) {
+                return eval_action_at(op_idx + 1);
+            }
+            false
         }
     }
 }

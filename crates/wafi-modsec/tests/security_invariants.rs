@@ -1528,3 +1528,142 @@ fn pass5_ruleset_parser_and_multipart_invariants() {
         "P5-6: dual-phase chained rule must enforce in phase 2"
     );
 }
+
+#[test]
+fn pass6_base64_and_parser_chain_invariants() {
+    // P6-1: OpenSSL Base64 `=`-as-zero sextet (`EVP_DecodeBlock` / `openssl base64 -d -A`)
+    // and MIME line-skipping (`BIO_f_base64` / `openssl base64 -d`) bypass vectors.
+    let ms_p6_1 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule ARGS_POST:payload \"@contains <script>\" \"id:9610,phase:2,deny,status:403\"",
+    )
+    .unwrap();
+    for (encoded, label) in [
+        ("eC=8c2NyaXB0Pg==", "OpenSSL -A mid-quantum `=` as sextet 0"),
+        ("=AAAPHNjcmlwdD4=", "OpenSSL -A leading `=` quantum"),
+        ("Y=AAPHNjcmlwdD4=", "OpenSSL -A second-char `=` quantum"),
+        (
+            "Y=AA\r\nPHNjcmlwdD4=\r\n",
+            "OpenSSL MIME skips invalid `Y=AA` leading line",
+        ),
+        (
+            "-----BEGIN PAYLOAD-----\r\nPHNjcmlwdD4=\r\n",
+            "OpenSSL MIME skips PEM-like header line",
+        ),
+        (
+            "not-base64!\r\nPHNjc\r\nmlwdD4=\r\n",
+            "OpenSSL MIME skips invalid line and rejoins split quantum",
+        ),
+    ] {
+        let body = format!(
+            "--b61\r\nContent-Disposition: form-data; name=\"payload\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--b61--\r\n"
+        );
+        let mut tx = ms_p6_1.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b61")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P6-1 OpenSSL Base64 CTE bypass failed for: {label}"
+        );
+    }
+
+    // P6-2: Single-pass outer+inner escape decoding in `failed_rule_declares_chain`
+    // (must NOT double-unescape `\\\"` after an inner `'` or stray quote in `ctl:`).
+    let ms_p6_2 = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // `msg:'Don\'t'` forces fallback to `actions_declare_chain_raw`;
+        // `tag:\"C:\\\"` closes `"C:\"` so `logdata:\"b,chain,c\"` is quoted (NOT a chain).
+        r#"SecRule ARGS:x "@badop 1" "id:9620,phase:1,deny,msg:'Don\'t',tag:\"C:\\\",logdata:\"b,chain,c\"""#,
+        "\n",
+        r#"SecRule ARGS:k1 "@streq boom" "id:9621,phase:1,deny,status:403""#,
+        "\n",
+        // Stray `'` in `ctl:...ARGS:foo'bar` forces fallback to `actions_declare_chain_raw`;
+        // `msg:\"a\\\"` closes `"a\"` so `logdata:\"b,chain,c\"` is quoted (NOT a chain).
+        r#"SecRule ARGS:x "@badop 1" "id:9622,phase:1,deny,ctl:ruleRemoveTargetById=942100;ARGS:foo'bar,msg:\"a\\\",logdata:\"b,chain,c\"""#,
+        "\n",
+        r#"SecRule ARGS:k2 "@streq boom" "id:9623,phase:1,deny,status:403""#,
+        "\n",
+        // `tag:\"C:\\\"` closes `"C:\"` so trailing `,chain` IS a chain (child dropped).
+        r#"SecRule ARGS:x "@badop 1" "id:9624,phase:1,deny,msg:'Don\'t',tag:\"C:\\\",chain""#,
+        "\n",
+        r#"    SecRule ARGS:c1 "@streq ok" "t:none""#,
+        "\n",
+        // Single-quoted outer parity: non-chain and chain.
+        r#"SecRule ARGS:x "@badop 1" 'id:9625,phase:1,deny,msg:"Don\"t",tag:\'C:\\\',logdata:\'b,chain,c\''"#,
+        "\n",
+        r#"SecRule ARGS:k3 "@streq boom" "id:9626,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:x "@badop 1" 'id:9627,phase:1,deny,msg:"Don\"t",tag:\'C:\\\',chain'"#,
+        "\n",
+        r#"    SecRule ARGS:c2 "@streq ok" "t:none""#,
+    ))
+    .unwrap();
+    for uri in ["/?k1=boom", "/?k2=boom", "/?k3=boom"] {
+        let mut tx = ms_p6_2.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P6-2: non-chained failed rule with `\\\\\"` must not drop next rule ({uri})"
+        );
+    }
+    for uri in ["/?c1=ok", "/?c2=ok"] {
+        let mut tx = ms_p6_2.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert!(
+            tx.intervention().is_none(),
+            "P6-2: child of chained failed rule with `\\\\\"` must be dropped ({uri})"
+        );
+    }
+
+    // P6-3: Action-token selection (`@badop`, multi-word `@pm`, space-separated
+    // bare `!`) and non-attaching `"` on `tokens[0]` in `failed_rule_declares_chain`.
+    let ms_p6_3 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS @badop \"foo,chain\" \"id:9630,phase:1,deny\"\n\
+         SecRule ARGS:k1 \"@streq boom\" \"id:9631,phase:1,deny,status:403\"\n\
+         SecRule ARGS @badop \"pattern\" \"id:9632,phase:1,deny,chain\"\n\
+             SecRule ARGS:c1 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS @badop http://example.com \"id:9633,phase:1,deny,chain\"\n\
+             SecRule ARGS:c2 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS ! \"@badop foo\" \"id:9634,phase:1,deny,chain\"\n\
+             SecRule ARGS:c3 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS @pm foo bar \"id:9635,phase:1,deny,chain\"\n\
+             SecRule ARGS:c4 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS @pm foo bar,chain\n\
+         SecRule ARGS:k2 \"@streq boom\" \"id:9636,phase:1,deny,status:403\"\n\
+         SecRule ARGS:foo\"@badop 1\" \"id:9637,phase:1,deny,chain\"\n\
+             SecRule ARGS:c5 \"@streq ok\" \"t:none\"",
+    )
+    .unwrap();
+    for uri in ["/?k1=boom", "/?k2=boom"] {
+        let mut tx = ms_p6_3.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P6-3: non-chained failed rule must not drop next rule ({uri})"
+        );
+    }
+    for uri in ["/?c1=ok", "/?c2=ok", "/?c3=ok", "/?c4=ok", "/?c5=ok"] {
+        let mut tx = ms_p6_3.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert!(
+            tx.intervention().is_none(),
+            "P6-3: child of chained failed rule must be dropped ({uri})"
+        );
+    }
+}
