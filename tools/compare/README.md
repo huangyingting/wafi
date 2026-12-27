@@ -35,6 +35,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::multi_literal` (the WAF's literal prefilter, `@pm`, `@rx`'s required strings) | aho-corasick 1.1.5 | `multi_literal.rs` (random sets; the CRS's groups on captured values, `benches/data/`) | `modsec` |
 | `wafi_common::ipnet` (networks: allow/deny lists, bans, GeoIP networks) | ipnet 2.12.3 | `ipnet.rs` (text, networks, aggregation) | `tools` |
 | `wafi_common::sha256` (`t:sha256`, fingerprints, PKCE, release digests; SHA-NI and Armv8 SHA2 kernels) | sha2 0.10.9 | `sha256.rs` | `modsec` |
+| `wafi_common::json` (the LLM API's values: reading, writing, `json!`, serde conversions) | serde_json 1.0.157 (in wafi-llm) | `json.rs` (documents, edits, nesting, floats, typed values) | `json` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 
 ## Running the differential tests
@@ -175,7 +176,18 @@ describes its own. All of them:
 **JSON reader.**
 - Numbers are kept exactly (compared as serde_json holds them).
 - Ours reads numbers beyond f64's range.
-- Ours nests 128 levels, serde_json 127.
+
+**JSON values.**
+- None: both read the same values (floats to the bit: this workspace's
+  serde_json has `float_roundtrip` on; the gateway's had not, and could be
+  one unit in the last place off on long numbers) and write the same text.
+- Ours reads `from_str::<T>` for a type other than `Value` through a
+  `Value`, so a struct with a repeated field takes the last one where
+  serde_json refuses it.
+- Speed (bench `json`, `value/` groups): reading is faster on every body;
+  writing is faster on long text but still slower on small bodies (about
+  1.3x) and on float arrays (about 1.5x: serde_json 1.0.157 writes floats
+  with zmij, a Schubfach variant with vector digit output). To do.
 
 **JSON Schema.**
 - `pattern` uses the regex crate (no lookaround).

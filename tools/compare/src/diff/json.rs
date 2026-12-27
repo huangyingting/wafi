@@ -6,8 +6,7 @@
 //! written; `serde_json` reads them into `f64` (or `i64`/`u64`), so
 //! numbers are compared as `serde_json` holds them (ours rounded the same
 //! way), and numbers beyond `f64`'s range (`1e400`), which `serde_json`
-//! refuses, ours reads; ours reads 128 levels of nesting, `serde_json`
-//! 127.
+//! refuses, ours reads. Both read 127 levels of nesting.
 
 use serde_json::Value as Serde;
 use wafi_core::json_schema::Value;
@@ -61,8 +60,6 @@ pub fn compare(text: &[u8]) -> Result<(), String> {
         (Ok(a), Ok(b)) => agrees(a, b),
         (Err(_), Err(_)) => Ok(()),
         (Ok(_), Err(_)) if out_of_range(&String::from_utf8_lossy(text)) => Ok(()),
-        // 128 levels: ours only (above).
-        (Ok(_), Err(e)) if e.to_string().contains("recursion limit") => Ok(()),
         _ => Err(format!(
             "ours {:?}, theirs {:?}",
             ours.as_ref().err(),

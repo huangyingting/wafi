@@ -56,7 +56,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
 use regex::Regex;
-mod json;
+pub(crate) mod json;
 
 use json::{Map, cmp_keys, same};
 pub use json::{Number, ParseError, Value};

@@ -2,7 +2,7 @@
 //! documents is accepted; cost-driving parameters are bounded. Unknown
 //! sampling parameters pass through to the backend unchanged.
 
-use serde_json::{Map, Value};
+use wafi_common::json::{Map, Value};
 
 use crate::config::RequestLimits;
 use crate::guard::MAX_CONTENT_PARTS_PER_MESSAGE;
@@ -20,12 +20,7 @@ fn fail<T>(message: impl Into<String>) -> Result<T, Invalid> {
     Err(Invalid(message.into()))
 }
 
-fn optional_uint(
-    body: &Map<String, Value>,
-    field: &str,
-    min: u64,
-    max: u64,
-) -> Result<(), Invalid> {
+fn optional_uint(body: &Map, field: &str, min: u64, max: u64) -> Result<(), Invalid> {
     match body.get(field) {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Number(n)) => match n.as_u64() {
@@ -38,12 +33,7 @@ fn optional_uint(
     }
 }
 
-fn optional_number(
-    body: &Map<String, Value>,
-    field: &str,
-    min: f64,
-    max: f64,
-) -> Result<(), Invalid> {
+fn optional_number(body: &Map, field: &str, min: f64, max: f64) -> Result<(), Invalid> {
     match body.get(field) {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Number(n)) => match n.as_f64() {
@@ -54,7 +44,7 @@ fn optional_number(
     }
 }
 
-fn optional_bool(body: &Map<String, Value>, field: &str) -> Result<(), Invalid> {
+fn optional_bool(body: &Map, field: &str) -> Result<(), Invalid> {
     match body.get(field) {
         None | Some(Value::Null) | Some(Value::Bool(_)) => Ok(()),
         Some(_) => fail(format!("'{field}' must be a boolean")),
@@ -121,11 +111,7 @@ fn validate_prompt(prompt: Option<&Value>) -> Result<(), Invalid> {
     }
 }
 
-pub fn validate(
-    endpoint: Endpoint,
-    body: &Map<String, Value>,
-    limits: &RequestLimits,
-) -> Result<(), Invalid> {
+pub fn validate(endpoint: Endpoint, body: &Map, limits: &RequestLimits) -> Result<(), Invalid> {
     match body.get("model") {
         Some(Value::String(m)) if !m.is_empty() && m.len() <= 256 => {}
         _ => return fail("'model' must be a non-empty string"),
@@ -172,7 +158,7 @@ pub fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use wafi_common::json;
 
     fn check(endpoint: Endpoint, v: Value) -> Result<(), Invalid> {
         validate(endpoint, v.as_object().unwrap(), &RequestLimits::default())

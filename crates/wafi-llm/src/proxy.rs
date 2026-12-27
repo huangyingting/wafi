@@ -9,10 +9,11 @@ use std::time::Instant;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{HeaderValue, StatusCode, header};
-use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use wafi_auth::keys::KeyEntry;
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::App;
 use wafi_core::ext::Principal;
 use wafi_core::guard::{WafDetected, context, denial_error, http_version, waf_verdict};
@@ -56,8 +57,8 @@ impl LlmFields {
     }
 
     /// Every record of the gateway carries these keys (null when unset).
-    pub(crate) fn defaults() -> serde_json::Map<String, Value> {
-        let mut map = serde_json::Map::new();
+    pub(crate) fn defaults() -> wafi_common::json::Map {
+        let mut map = wafi_common::json::Map::new();
         for key in ["model", "region", "prompt_tokens", "completion_tokens"] {
             map.insert(key.into(), Value::Null);
         }
@@ -85,7 +86,7 @@ fn unauthenticated(fin: Finalizer) -> Response {
     )
 }
 
-pub(crate) fn llm_defaults() -> serde_json::Map<String, Value> {
+pub(crate) fn llm_defaults() -> wafi_common::json::Map {
     LlmFields::defaults()
 }
 
@@ -422,7 +423,7 @@ pub async fn completions(
             }
         }
     }
-    let mut json: Value = match serde_json::from_slice(&body) {
+    let mut json: Value = match wafi_common::json::from_slice(&body) {
         Ok(v @ Value::Object(_)) => v,
         _ => {
             return reject(
@@ -715,7 +716,7 @@ async fn forward(
             .entry(upstream_model.to_string())
             .or_insert_with(|| {
                 json["model"] = Value::String(upstream_model.to_string());
-                Bytes::from(serde_json::to_vec(&json).unwrap())
+                Bytes::from(wafi_common::json::to_vec(&json).unwrap())
             })
             .clone()
     };
@@ -948,7 +949,7 @@ async fn attempt(
             .with_label_values(&[label.as_str(), "ok"])
             .inc();
         fin.ttfb = Some(fin.started.elapsed());
-        let parsed_body = serde_json::from_slice::<Value>(&body);
+        let parsed_body = wafi_common::json::from_slice::<Value>(&body);
         fin.usage = parsed_body
             .as_ref()
             .ok()
@@ -972,7 +973,7 @@ async fn attempt(
                         audit_llm(app, &fin.record, "llm_output", action, &report.summary());
                         note_security(&mut fin.record, format!("output:{}", report.summary()));
                     }
-                    Bytes::from(serde_json::to_vec(&value).unwrap_or_default())
+                    Bytes::from(wafi_common::json::to_vec(&value).unwrap_or_default())
                 }
                 _ => {
                     // Fail closed when output guardrails are active and the
@@ -1244,7 +1245,7 @@ fn has_unquoted_comma(value: &str) -> bool {
 mod tests {
     use super::*;
     use http::HeaderValue;
-    use serde_json::json;
+    use wafi_common::json;
 
     #[test]
     fn estimate_prompt_tokens_counts_token_id_arrays() {

@@ -1,7 +1,7 @@
 //! OpenAI-style error responses.
 
 use http::{HeaderValue, StatusCode, header};
-use serde_json::json;
+use wafi_common::json;
 use wafi_core::ext::{Category, ErrorInfo};
 use wafi_http::router::{IntoResponse, Json, Response};
 

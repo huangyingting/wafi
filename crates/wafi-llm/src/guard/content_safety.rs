@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use wafi_common::json;
+use wafi_common::json::Value;
 
 use super::Mode;
 use crate::nodes::{is_forbidden_backend_ip, is_forbidden_metadata_host};

@@ -8,5 +8,6 @@ pub mod httpdate;
 pub mod ipnet;
 pub mod sha256;
 pub mod json;
+pub mod json_value;
 pub mod unicode;
 pub mod yaml;

@@ -39,7 +39,7 @@ pub struct RequestRecord {
     pub security: Option<String>,
     /// Fields of extensions (the LLM API's model and tokens, say).
     #[serde(flatten)]
-    pub ext: serde_json::Map<String, serde_json::Value>,
+    pub ext: wafi_common::json::Map,
 }
 
 #[derive(Clone)]
@@ -48,7 +48,7 @@ pub struct RequestLog {
     dropped: wafi_common::metrics::IntCounter,
     /// Extension fields every record carries (null when not set), so the
     /// log has one shape.
-    defaults: Arc<std::sync::RwLock<serde_json::Map<String, serde_json::Value>>>,
+    defaults: Arc<std::sync::RwLock<wafi_common::json::Map>>,
 }
 
 impl RequestLog {
@@ -101,7 +101,7 @@ impl RequestLog {
     }
 
     /// Fields every record gets unless set (an extension's, null or false).
-    pub fn set_defaults(&self, fields: serde_json::Map<String, serde_json::Value>) {
+    pub fn set_defaults(&self, fields: wafi_common::json::Map) {
         self.defaults.write().unwrap().extend(fields);
     }
 
@@ -254,10 +254,10 @@ mod tests {
 
     #[test]
     fn direct_json_writer_matches_serde_json_output() {
-        let mut ext = serde_json::Map::new();
-        ext.insert("model".into(), serde_json::json!("gpt-5"));
-        ext.insert("tokens".into(), serde_json::json!(42));
-        ext.insert("flag".into(), serde_json::Value::Null);
+        let mut ext = wafi_common::json::Map::new();
+        ext.insert("model".into(), wafi_common::json!("gpt-5"));
+        ext.insert("tokens".into(), wafi_common::json!(42));
+        ext.insert("flag".into(), wafi_common::json::Value::Null);
 
         let record = RequestRecord {
             ts: 1_713_500_000.125,

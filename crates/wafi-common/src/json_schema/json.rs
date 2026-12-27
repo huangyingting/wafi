@@ -1151,11 +1151,11 @@ fn string_run(bytes: &[u8], mut at: usize) -> usize {
 ///   and a check of the third and fourth bytes; a block of ASCII in one
 ///   test. An invalid document is read again by `std` for the place of
 ///   its error.
-mod scan {
+pub(crate) mod scan {
     use std::sync::OnceLock;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum Path {
+    pub(crate) enum Path {
         Portable,
         /// Made only where AVX2 is detected (and allowed).
         #[cfg(target_arch = "x86_64")]
@@ -1170,13 +1170,13 @@ mod scan {
 
     impl Path {
         /// The best this CPU has, decided once.
-        pub(super) fn chosen() -> Path {
+        pub(crate) fn chosen() -> Path {
             static PATH: OnceLock<Path> = OnceLock::new();
             *PATH.get_or_init(|| Path::all()[0])
         }
 
         /// Every path this CPU can run, best first.
-        pub(super) fn all() -> Vec<Path> {
+        pub(crate) fn all() -> Vec<Path> {
             #[allow(unused_mut)]
             let mut paths = Vec::new();
             #[cfg(target_arch = "x86_64")]
@@ -1198,7 +1198,7 @@ mod scan {
         }
 
         /// `bytes` as text, if they are UTF-8 (`std::str::from_utf8`).
-        pub(super) fn text(self, bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+        pub(crate) fn text(self, bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
             let valid = match self {
                 // SAFETY: `Avx2` is made only where AVX2 is detected.
                 #[cfg(target_arch = "x86_64")]
@@ -1220,7 +1220,7 @@ mod scan {
 
         /// [`super::string_run`], by this path.
         #[inline(always)]
-        pub(super) fn string_run(self, bytes: &[u8], at: usize) -> usize {
+        pub(crate) fn string_run(self, bytes: &[u8], at: usize) -> usize {
             let at = match self {
                 Path::Portable => at,
                 // SAFETY: `Avx2` is made only where AVX2 is detected.

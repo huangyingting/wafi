@@ -240,5 +240,57 @@ fn validate(c: &mut Criterion) {
     }
 }
 
-bench_group!(benches, parse, compile, validate);
+/// The LLM API's bodies: a chat request, a long conversation (escapes and
+/// non-ASCII text), a streamed chunk, an embeddings response (floats), and
+/// the policy bodies above.
+fn llm_bodies() -> Vec<(String, Vec<u8>)> {
+    let chat = json!({"model": "gpt-4o", "temperature": 0.7, "max_tokens": 512, "stream": true,
+        "messages": [{"role": "system", "content": "You are a helpful assistant."},
+                     {"role": "user", "content": "Summarise the attached report in three bullet points."}]});
+    let turn = "Line one of a reply, with \"quotes\", a tab\tand a newline\n, and some 日本語 and émoji 😀. ";
+    let long = json!({"model": "llama", "messages": (0..64).map(|i| json!({"role": if i % 2 == 0 {"user"} else {"assistant"}, "content": turn.repeat(8)})).collect::<Vec<_>>()});
+    let chunk = json!({"id": "chatcmpl-123", "object": "chat.completion.chunk", "created": 1_700_000_000, "model": "gpt-4o",
+        "choices": [{"index": 0, "delta": {"content": " the"}, "logprobs": null, "finish_reason": null}]});
+    let embedding = json!({"object": "list", "model": "text-embedding-3-small", "usage": {"prompt_tokens": 8, "total_tokens": 8},
+        "data": [{"object": "embedding", "index": 0, "embedding": (0..1536).map(|i| ((i as f64) * 0.618_033_988_749_895).sin() * 0.05).collect::<Vec<f64>>()}]});
+    let mut bodies = vec![
+        ("chat request".to_string(), serde_json::to_vec(&chat).unwrap()),
+        ("conversation".to_string(), serde_json::to_vec(&long).unwrap()),
+        ("stream chunk".to_string(), serde_json::to_vec(&chunk).unwrap()),
+        ("embeddings".to_string(), serde_json::to_vec(&embedding).unwrap()),
+    ];
+    for b in policy_bodies().into_iter().filter(|b| b.valid) {
+        bodies.push((format!("order {}", b.name), b.text));
+    }
+    bodies
+}
+
+fn values(c: &mut Criterion) {
+    use wafi_common::json as mine;
+    for (name, text) in llm_bodies() {
+        let mut g = c.benchmark_group(format!("json::read value/{name} ({} B)", text.len()));
+        g.throughput(Throughput::Bytes(text.len() as u64));
+        g.bench_function("ours", |x| {
+            x.iter(|| mine::from_slice::<mine::Value>(black_box(&text)).unwrap())
+        });
+        g.bench_function("serde_json", |x| {
+            x.iter(|| serde_json::from_slice::<Value>(black_box(&text)).unwrap())
+        });
+        g.finish();
+        let (o, t) = (
+            mine::from_slice::<mine::Value>(&text).unwrap(),
+            serde_json::from_slice::<Value>(&text).unwrap(),
+        );
+        assert_eq!(mine::to_vec(&o).unwrap(), serde_json::to_vec(&t).unwrap());
+        let mut g = c.benchmark_group(format!("json::write value/{name} ({} B)", text.len()));
+        g.throughput(Throughput::Bytes(text.len() as u64));
+        g.bench_function("ours", |x| x.iter(|| mine::to_vec(black_box(&o)).unwrap()));
+        g.bench_function("serde_json", |x| {
+            x.iter(|| serde_json::to_vec(black_box(&t)).unwrap())
+        });
+        g.finish();
+    }
+}
+
+bench_group!(benches, parse, compile, validate, values);
 bench_main!(benches);

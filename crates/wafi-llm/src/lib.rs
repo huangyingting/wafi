@@ -20,9 +20,9 @@ use std::sync::{Arc, Weak};
 
 use futures_util::future::BoxFuture;
 use http::StatusCode;
-use serde_json::json;
 use wafi_common::cli::{Arg, Command, Matches};
 use wafi_common::gateway::NodeTable;
+use wafi_common::json;
 use wafi_core::App;
 use wafi_core::config::Config;
 use wafi_core::ext::{ErrorInfo, Extension, Module, PolicyPart, SiteHandler};
@@ -209,7 +209,7 @@ impl Llm {
             return;
         };
         let table = match std::fs::read(path) {
-            Ok(raw) => serde_json::from_slice::<NodeTable>(&raw),
+            Ok(raw) => wafi_common::json::from_slice::<NodeTable>(&raw),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
                 tracing::warn!(error = %e, "could not read the saved node table");
@@ -359,7 +359,7 @@ async fn put_nodes(State(llm): State<Arc<Llm>>, Json(table): Json<NodeTable>) ->
         .config
         .node_table_file
         .as_ref()
-        .map(|path| (path.clone(), serde_json::to_vec(&table)));
+        .map(|path| (path.clone(), wafi_common::json::to_vec(&table)));
     match llm.nodes.update(table) {
         Ok(()) => {
             tracing::debug!(version, nodes = count, "node table updated");

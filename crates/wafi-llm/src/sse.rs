@@ -2,7 +2,7 @@
 //! chunk the gateway asked for and hides it from clients that did not.
 
 use bytes::{Bytes, BytesMut};
-use serde_json::Value;
+use wafi_common::json::Value;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
@@ -215,7 +215,7 @@ impl SseProcessor {
             write_sse_event(&forward_control_lines, b"[DONE]", out);
             return;
         }
-        if let Ok(mut json) = serde_json::from_str::<Value>(trimmed)
+        if let Ok(mut json) = wafi_common::json::from_str::<Value>(trimmed)
             && filter.chunk(&mut json)
         {
             write_sse_event(&forward_control_lines, json.to_string().as_bytes(), out);
@@ -268,7 +268,7 @@ impl SseProcessor {
             let parsed = parse_sse_event(event);
             if !parsed.data_lines.is_empty() {
                 let data = parsed.join_data();
-                if let Ok(value) = serde_json::from_slice::<Value>(data.trim_ascii())
+                if let Ok(value) = wafi_common::json::from_slice::<Value>(data.trim_ascii())
                     && let Some(usage) = Usage::from_value(&value)
                 {
                     self.usage = Some(usage);

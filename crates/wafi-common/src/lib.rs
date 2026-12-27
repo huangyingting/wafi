@@ -13,6 +13,7 @@ pub mod form;
 pub mod gateway;
 pub mod idna;
 pub mod ipnet;
+pub mod json;
 pub mod json_schema;
 pub mod lru;
 pub mod metrics;

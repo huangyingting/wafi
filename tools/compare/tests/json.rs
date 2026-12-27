@@ -201,8 +201,8 @@ fn edited_documents_agree() {
     );
 }
 
-/// Nesting up to the limit both have (128) and past it, in arrays and
-/// objects.
+/// Nesting up to the limit both have (127 levels) and past it, in arrays
+/// and objects.
 #[test]
 fn nesting_limit_agrees() {
     for depth in [1, 100, 126, 127, 128, 129, 130, 1000, 100_000] {
@@ -210,8 +210,6 @@ fn nesting_limit_agrees() {
             let text = format!("{}1{}", open.repeat(depth), close.repeat(depth));
             let ours = Value::parse(&text).is_ok();
             let theirs = serde_json::from_str::<Serde>(&text).is_ok();
-            // Ours takes 128 levels, serde_json 127 (README.md).
-            let theirs = theirs || depth == 128;
             assert_eq!(ours, theirs, "{open} x {depth}");
         }
     }
@@ -241,6 +239,152 @@ fn numbers_round_trip() {
                 Err(_) if out_of_range(text) => Ok(()),
                 Err(e) => Err(format!("serde_json refuses it: {e}")),
             }
+        },
+    );
+}
+
+// --- wafi_common::json (the LLM API's values) -------------------------------
+
+#[test]
+fn values_read_and_write_alike() {
+    each(
+        "json values",
+        150_000,
+        |rng, _| {
+            let mut out = String::new();
+            document(rng, 4, &mut out);
+            out.into_bytes()
+        },
+        |text| wafi_compare::diff::json_value::compare(text),
+    );
+}
+
+#[test]
+fn edited_values_read_alike() {
+    each(
+        "json value edits",
+        150_000,
+        |rng, _| {
+            let mut out = String::new();
+            document(rng, 4, &mut out);
+            compare::mutate(
+                rng,
+                out.as_bytes(),
+                b"{}[],:\"\\0123456789.eE+-tfn \n\xff\xc3",
+            )
+        },
+        |text| wafi_compare::diff::json_value::compare(text),
+    );
+}
+
+#[test]
+fn value_nesting_limit_agrees() {
+    for depth in [1, 100, 126, 127, 128, 129, 1000, 100_000] {
+        for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+            let text = format!("{}1{}", open.repeat(depth), close.repeat(depth));
+            wafi_compare::diff::json_value::compare(text.as_bytes())
+                .unwrap_or_else(|e| panic!("{open} x {depth}: {e}"));
+        }
+    }
+}
+
+/// Floats of every exponent (random bits, and round numbers near the
+/// layout's thresholds) written alike, as `f64` and `f32`.
+#[test]
+fn floats_are_written_alike() {
+    each(
+        "json floats",
+        300_000,
+        |rng, i| match i % 6 {
+            0 => rng.u64(..),
+            1 => u64::from(rng.u32(..)),
+            // Binade boundaries (the interval below is half as wide), as
+            // f64 and as f32.
+            2 => u64::from(rng.u32(..0x800)) << 52,
+            3 => u64::from(rng.u32(..0x100)) << 23,
+            // Subnormals, and their neighbours.
+            4 => rng.u64(..1 << 54) >> rng.u32(..54),
+            _ => {
+                let e = rng.u32(..60) as i32 - 30;
+                let digits = rng.u64(1..1_000_000);
+                (digits as f64 * 10f64.powi(e)).to_bits()
+            }
+        },
+        |bits| wafi_compare::diff::json_value::compare_float(*bits),
+    );
+}
+
+/// f32s across every exponent: a stride through all bit patterns.
+#[test]
+fn f32_stride_is_written_alike() {
+    let mut bits: u32 = 0;
+    while let Some(next) = bits.checked_add(997) {
+        wafi_compare::diff::json_value::compare_float(u64::from(bits))
+            .unwrap_or_else(|e| panic!("{bits:#x}: {e}"));
+        bits = next;
+    }
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum Part {
+    Text(String),
+    Image { url: String, detail: Option<String> },
+    Pair(i64, f64),
+    Stop,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Message {
+    role: String,
+    parts: Vec<Part>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    weights: std::collections::BTreeMap<u16, f32>,
+    flags: (bool, char),
+}
+
+/// Typed values (structs, every kind of enum variant, maps with number
+/// keys, tuples) written and read alike.
+#[test]
+fn typed_values_are_alike() {
+    each(
+        "json typed",
+        50_000,
+        |rng, _| {
+            let n = rng.usize(..4);
+            let t = compare::text(rng, n);
+            Message {
+                role: t.clone(),
+                parts: (0..rng.usize(..4))
+                    .map(|_| match rng.u8(..4) {
+                        0 => Part::Text(t.clone()),
+                        1 => Part::Image {
+                            url: t.clone(),
+                            detail: rng.bool().then(|| t.clone()),
+                        },
+                        2 => Part::Pair(rng.u64(..) as i64, f64::from_bits(rng.u64(..))),
+                        _ => Part::Stop,
+                    })
+                    .collect(),
+                name: rng.bool().then(|| t.clone()),
+                weights: (0..rng.usize(..3))
+                    .map(|_| (rng.u16(..), f32::from_bits(rng.u32(..))))
+                    .collect(),
+                flags: (rng.bool(), t.chars().next().unwrap_or('\u{1}')),
+            }
+        },
+        |m| {
+            let o = wafi_common::json::to_string(m).unwrap();
+            let t = serde_json::to_string(m).unwrap();
+            compare::same("written", &o, &t)?;
+            let back_o = wafi_common::json::from_str::<Message>(&o).map(|m| format!("{m:?}"));
+            let back_t = serde_json::from_str::<Message>(&t).map(|m| format!("{m:?}"));
+            compare::same("read", back_o.ok(), back_t.ok())?;
+            let v = wafi_common::json::to_value(m).unwrap();
+            compare::same("to_value", wafi_common::json::to_string(&v).unwrap(), {
+                let v = serde_json::to_value(m).unwrap();
+                serde_json::to_string(&v).unwrap()
+            })
         },
     );
 }

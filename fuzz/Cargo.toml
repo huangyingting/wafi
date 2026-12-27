@@ -65,6 +65,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "diff_json_value"
+path = "fuzz_targets/diff_json_value.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "diff_sha256"
 path = "fuzz_targets/diff_sha256.rs"
 test = false

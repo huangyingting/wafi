@@ -12,7 +12,7 @@ pub mod normalize;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use serde_json::Value;
+use wafi_common::json::Value;
 
 use self::content_safety::{ContentSafety, ContentSafetyConfig};
 use self::detectors::{Class, Detector, Finding};
@@ -960,7 +960,7 @@ fn set_message_text(message: &mut Value, name: &str, text: String) {
         let call = match position {
             Some(p) => &mut calls[p],
             None => {
-                calls.push(serde_json::json!({"index": index, "function": {}}));
+                calls.push(wafi_common::json!({"index": index, "function": {}}));
                 calls.last_mut().expect("just pushed")
             }
         };
@@ -977,7 +977,7 @@ fn set_message_text(message: &mut Value, name: &str, text: String) {
         let call = match position {
             Some(p) => &mut calls[p],
             None => {
-                calls.push(serde_json::json!({"index": index, "custom": {}}));
+                calls.push(wafi_common::json!({"index": index, "custom": {}}));
                 calls.last_mut().expect("just pushed")
             }
         };
@@ -1008,7 +1008,7 @@ fn set_message_text(message: &mut Value, name: &str, text: String) {
         let call = match position {
             Some(p) => &mut calls[p],
             None => {
-                calls.push(serde_json::json!({"index": index, "custom": {}}));
+                calls.push(wafi_common::json!({"index": index, "custom": {}}));
                 calls.last_mut().expect("just pushed")
             }
         };
@@ -1039,7 +1039,7 @@ fn set_message_text(message: &mut Value, name: &str, text: String) {
         let call = match position {
             Some(p) => &mut calls[p],
             None => {
-                calls.push(serde_json::json!({"index": index}));
+                calls.push(wafi_common::json!({"index": index}));
                 calls.last_mut().expect("just pushed")
             }
         };
@@ -1067,7 +1067,7 @@ fn set_message_text(message: &mut Value, name: &str, text: String) {
         let call = match position {
             Some(p) => &mut calls[p],
             None => {
-                calls.push(serde_json::json!({"index": index, "function": {}}));
+                calls.push(wafi_common::json!({"index": index, "function": {}}));
                 calls.last_mut().expect("just pushed")
             }
         };
@@ -1217,7 +1217,7 @@ fn canonical_choice_index(choice: &Value) -> Value {
 fn withhold(choice: &mut Value, chat: bool) {
     let index = canonical_choice_index(choice);
     if chat {
-        let mut message = serde_json::Map::new();
+        let mut message = wafi_common::json::Map::new();
         message.insert("role".into(), Value::String("assistant".into()));
         if let Some(existing) = choice.get("message").and_then(Value::as_object) {
             for &field in MESSAGE_TEXTS {
@@ -1227,13 +1227,13 @@ fn withhold(choice: &mut Value, chat: bool) {
             }
         }
         message.insert("content".into(), Value::String(String::new()));
-        *choice = serde_json::json!({
+        *choice = wafi_common::json!({
             "index": index,
             "message": Value::Object(message),
             "finish_reason": "content_filter",
         });
     } else {
-        *choice = serde_json::json!({
+        *choice = wafi_common::json!({
             "index": index,
             "text": "",
             "finish_reason": "content_filter",
@@ -1247,7 +1247,7 @@ fn withhold(choice: &mut Value, chat: bool) {
 fn clear_stream_choice(choice: &mut Value, chat: bool) {
     let index = canonical_choice_index(choice);
     if chat {
-        let mut delta = serde_json::Map::new();
+        let mut delta = wafi_common::json::Map::new();
         if choice
             .get("delta")
             .and_then(|d| d.get("role"))
@@ -1256,13 +1256,13 @@ fn clear_stream_choice(choice: &mut Value, chat: bool) {
         {
             delta.insert("role".into(), Value::String("assistant".into()));
         }
-        *choice = serde_json::json!({
+        *choice = wafi_common::json!({
             "index": index,
             "delta": Value::Object(delta),
             "finish_reason": "content_filter",
         });
     } else {
-        *choice = serde_json::json!({
+        *choice = wafi_common::json!({
             "index": index,
             "text": "",
             "finish_reason": "content_filter",
@@ -1569,11 +1569,11 @@ impl LlmGuard {
         blocked: &mut Option<String>,
         collected: &mut Vec<String>,
     ) {
-        if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+        if let Ok(mut parsed) = wafi_common::json::from_str::<Value>(raw) {
             let before = parsed.clone();
             self.inspect_json_tree(&mut parsed, report, blocked, collected, false);
             if parsed != before {
-                match serde_json::to_string(&parsed) {
+                match wafi_common::json::to_string(&parsed) {
                     Ok(serialized) => *raw = serialized,
                     Err(_) => {
                         report.add(Mode::Block, "tool_arguments_serialization_failed");
@@ -2585,7 +2585,7 @@ impl LlmGuard {
 
     fn scan_output_object_keys<S: OutputSink>(
         &self,
-        map: &mut serde_json::Map<String, Value>,
+        map: &mut wafi_common::json::Map,
         skip: impl Fn(&str) -> bool,
         report: &mut Report,
         blocked: &mut bool,
@@ -3210,7 +3210,7 @@ impl LlmGuard {
                     *text = detectors::redact(text, &redactions);
                 }
                 if is_tool_arg_name(&name) {
-                    if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
+                    if let Ok(mut parsed) = wafi_common::json::from_str::<Value>(text) {
                         let mut modified = false;
                         let mut tool_sink = ExtraStreamSink::default();
                         self.scan_output_json_tree_tracked(
@@ -3242,7 +3242,7 @@ impl LlmGuard {
                             }
                         }
                         if modified && !block {
-                            match serde_json::to_string(&parsed) {
+                            match wafi_common::json::to_string(&parsed) {
                                 Ok(serialized) => *text = serialized,
                                 Err(_) => {
                                     report.add(Mode::Block, "tool_arguments_serialization_failed");
@@ -3529,7 +3529,7 @@ impl LlmGuard {
                     }
                 }
             } else {
-                *json = serde_json::json!({
+                *json = wafi_common::json!({
                     "choices": [{
                         "index": 0,
                         "message": {"role": "assistant", "content": ""},
@@ -3553,7 +3553,7 @@ impl LlmGuard {
         };
         let mut asked = false;
         for name in LOGPROB_PARAMS {
-            if let Some(value) = fields.remove(*name) {
+            if let Some(value) = fields.remove(name) {
                 asked |= !matches!(value, Value::Null | Value::Bool(false));
             }
         }
@@ -3953,7 +3953,7 @@ fn tool_arg_cross_segments(raw: &str) -> Vec<String> {
     if raw.is_empty() {
         return Vec::new();
     }
-    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+    if let Ok(val) = wafi_common::json::from_str::<Value>(raw) {
         let mut parsed_out = Vec::new();
         collect_json_value_segments(&val, &mut parsed_out);
         if !parsed_out.is_empty() {
@@ -5435,7 +5435,7 @@ impl StreamFilter {
                 }
                 let index = canonical_choice_index(choice);
                 if chat {
-                    let mut delta = serde_json::Map::new();
+                    let mut delta = wafi_common::json::Map::new();
                     if let Some(existing) = choice.get("delta").and_then(Value::as_object) {
                         if existing.get("role").and_then(Value::as_str) == Some("assistant") {
                             delta.insert("role".into(), Value::String("assistant".into()));
@@ -5446,7 +5446,7 @@ impl StreamFilter {
                             }
                         }
                     }
-                    *choice = serde_json::json!({
+                    *choice = wafi_common::json!({
                         "index": index,
                         "delta": Value::Object(delta),
                         "finish_reason": "content_filter",
@@ -5457,7 +5457,7 @@ impl StreamFilter {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    *choice = serde_json::json!({
+                    *choice = wafi_common::json!({
                         "index": index,
                         "text": text,
                         "finish_reason": "content_filter",
@@ -5505,9 +5505,9 @@ impl StreamFilter {
             self.clear_all_pending();
             let index = choice_indices.first().copied().unwrap_or(0);
             let mut blocked = if chat {
-                serde_json::json!({"index": index, "delta": {}, "finish_reason": "content_filter"})
+                wafi_common::json!({"index": index, "delta": {}, "finish_reason": "content_filter"})
             } else {
-                serde_json::json!({"index": index, "text": "", "finish_reason": "content_filter"})
+                wafi_common::json!({"index": index, "text": "", "finish_reason": "content_filter"})
             };
             clear_stream_choice(&mut blocked, chat);
             choices.insert(index, blocked);
@@ -5526,9 +5526,9 @@ impl StreamFilter {
                 }
                 let choice = choices.entry(index).or_insert_with(|| {
                     if chat {
-                        serde_json::json!({"index": index, "delta": {}, "finish_reason": null})
+                        wafi_common::json!({"index": index, "delta": {}, "finish_reason": null})
                     } else {
-                        serde_json::json!({"index": index, "text": "", "finish_reason": null})
+                        wafi_common::json!({"index": index, "text": "", "finish_reason": null})
                     }
                 });
                 if chat {
@@ -5551,7 +5551,7 @@ impl StreamFilter {
         let mut chunk = self
             .template
             .clone()
-            .unwrap_or_else(|| serde_json::json!({}));
+            .unwrap_or_else(|| wafi_common::json!({}));
         chunk["choices"] = Value::Array(choices);
         Some(chunk)
     }
@@ -5619,15 +5619,15 @@ impl StreamFilter {
         let mut chunk = self
             .template
             .clone()
-            .unwrap_or_else(|| serde_json::json!({}));
+            .unwrap_or_else(|| wafi_common::json!({}));
         chunk["choices"] = Value::Array(
             indexes
                 .into_iter()
                 .map(|index| {
                     if self.chat {
-                        serde_json::json!({"index": index, "delta": {}, "finish_reason": "content_filter"})
+                        wafi_common::json!({"index": index, "delta": {}, "finish_reason": "content_filter"})
                     } else {
-                        serde_json::json!({"index": index, "text": "", "finish_reason": "content_filter"})
+                        wafi_common::json!({"index": index, "text": "", "finish_reason": "content_filter"})
                     }
                 })
                 .collect(),
@@ -5639,7 +5639,7 @@ impl StreamFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use wafi_common::json;
 
     fn guard(text: &str) -> std::sync::Arc<LlmGuard> {
         let config: LlmConfig = toml::from_str(text).unwrap();
@@ -5993,7 +5993,7 @@ mod tests {
         let imds = wafi_http::client::Client::new();
 
         // 1. Pre-tokenized integer prompt array is rejected fail-closed.
-        let mut pretok = serde_json::json!({
+        let mut pretok = wafi_common::json!({
             "model": "m",
             "prompt": [101, 202, 303]
         });
@@ -6012,23 +6012,23 @@ mod tests {
         for (label, mut payload) in [
             (
                 "system role",
-                serde_json::json!({"messages": [{"role": "system", "content": phrase}]}),
+                wafi_common::json!({"messages": [{"role": "system", "content": phrase}]}),
             ),
             (
                 "assistant role",
-                serde_json::json!({"messages": [{"role": "assistant", "content": phrase}]}),
+                wafi_common::json!({"messages": [{"role": "assistant", "content": phrase}]}),
             ),
             (
                 "message name",
-                serde_json::json!({"messages": [{"role": "user", "name": phrase, "content": "hi"}]}),
+                wafi_common::json!({"messages": [{"role": "user", "name": phrase, "content": "hi"}]}),
             ),
             (
                 "tool_call function name",
-                serde_json::json!({"messages": [{"role": "assistant", "tool_calls": [{"type": "function", "function": {"name": phrase, "arguments": "{}"}}]}]}),
+                wafi_common::json!({"messages": [{"role": "assistant", "tool_calls": [{"type": "function", "function": {"name": phrase, "arguments": "{}"}}]}]}),
             ),
             (
                 "tools definition description",
-                serde_json::json!({
+                wafi_common::json!({
                     "messages": [{"role": "user", "content": "hello"}],
                     "tools": [{
                         "type": "function",
@@ -6042,7 +6042,7 @@ mod tests {
             ),
             (
                 "nested tool parameter description",
-                serde_json::json!({
+                wafi_common::json!({
                     "messages": [{"role": "user", "content": "hello"}],
                     "tools": [{
                         "type": "function",
@@ -6331,7 +6331,7 @@ mod tests {
             "expected redact finding, got {:?}",
             r.findings
         );
-        let serialized = serde_json::to_string(&fim_secret).unwrap();
+        let serialized = wafi_common::json::to_string(&fim_secret).unwrap();
         assert!(
             !serialized.contains("1234567890abcdef"),
             "secret must not remain unredacted in payload: {serialized}"
@@ -6392,7 +6392,7 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            !serde_json::to_string(&batched_secret)
+            !wafi_common::json::to_string(&batched_secret)
                 .unwrap()
                 .contains("1234567890abcdef"),
             "batched prompt[1] + suffix secret must be redacted"
@@ -6429,7 +6429,7 @@ mod tests {
         });
         let _ = g_out.inspect_completion(&mut resp, &imds).await;
         assert!(resp.get("prompt_logprobs").is_none());
-        let resp_s = serde_json::to_string(&resp).unwrap();
+        let resp_s = wafi_common::json::to_string(&resp).unwrap();
         assert!(
             !resp_s.contains("bob@example.com"),
             "extra_field leaked: {resp_s}"
@@ -6514,7 +6514,7 @@ mod tests {
         });
         assert!(g_red.inspect_request(&mut pii_key, &imds).await.is_ok());
         assert!(
-            !serde_json::to_string(&pii_key)
+            !wafi_common::json::to_string(&pii_key)
                 .unwrap()
                 .contains("alice@example.com"),
             "PII hidden in root object key must be redacted"
@@ -6664,8 +6664,8 @@ mod tests {
         let red_args = resp_red["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
             .as_str()
             .unwrap();
-        let parsed_args: Value =
-            serde_json::from_str(red_args).expect("redacted tool arguments must remain valid JSON");
+        let parsed_args: Value = wafi_common::json::from_str(red_args)
+            .expect("redacted tool arguments must remain valid JSON");
         assert_eq!(parsed_args["token"], "[REDACTED:github_token]");
         assert_eq!(parsed_args["note"], "ok");
 
@@ -6733,7 +6733,7 @@ mod tests {
             !streamed_args.contains("67hp_0123456789") && !streamed_args.contains("ghp_0123456789"),
             "escaped streaming tool_calls secret leaked: {streamed_args:?}"
         );
-        let parsed_stream: Value = serde_json::from_str(&streamed_args)
+        let parsed_stream: Value = wafi_common::json::from_str(&streamed_args)
             .expect("redacted streaming tool_calls arguments must remain valid JSON");
         assert_eq!(parsed_stream["msg"], "hello\nworld");
         assert_eq!(parsed_stream["token"], "[REDACTED:github_token]");

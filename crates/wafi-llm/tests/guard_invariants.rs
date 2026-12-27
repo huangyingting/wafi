@@ -10,7 +10,8 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_llm::guard::normalize;
 use wafi_llm::guard::{LlmConfig, LlmGuard};
 use wafi_llm::sse::SseProcessor;
@@ -956,7 +957,7 @@ async fn output_schema_position_matrix() {
     }
     {
         let mut filter = guard.stream_filter(true).unwrap();
-        let mut extra = serde_json::Map::new();
+        let mut extra = wafi_common::json::Map::new();
         for i in 0..70 {
             extra.insert(format!("k{i}"), json!("v"));
         }
@@ -2879,7 +2880,7 @@ async fn combinatorial_cross_surface_split_and_benign_stream_discovery_matrix() 
                 chunk["choices"][0]["delta"]["refusal"] = Value::String(piece.to_string());
             }
             StreamSurface::ToolArgsPlain => {
-                let args = serde_json::to_string(&json!({"v": piece})).unwrap();
+                let args = wafi_common::json::to_string(&json!({"v": piece})).unwrap();
                 chunk["choices"][0]["delta"]["tool_calls"] = json!([{
                     "index": 0,
                     "function": {"name": "fn", "arguments": args}
@@ -2894,7 +2895,7 @@ async fn combinatorial_cross_surface_split_and_benign_stream_discovery_matrix() 
                 }]);
             }
             StreamSurface::CustomToolInput => {
-                let args = serde_json::to_string(&json!({"v": piece})).unwrap();
+                let args = wafi_common::json::to_string(&json!({"v": piece})).unwrap();
                 chunk["choices"][0]["delta"]["tool_calls"] = json!([{
                     "index": 0,
                     "type": "custom",
@@ -3004,7 +3005,7 @@ async fn combinatorial_cross_surface_split_and_benign_stream_discovery_matrix() 
                     "tool_calls": [{
                         "id": "c1",
                         "type": "function",
-                        "function": {"name": "f", "arguments": serde_json::to_string(&json!({"v": format!("{}{pad}", p3[2])})).unwrap()}
+                        "function": {"name": "f", "arguments": wafi_common::json::to_string(&json!({"v": format!("{}{pad}", p3[2])})).unwrap()}
                     }]
                 },
                 "finish_reason": "tool_calls"
@@ -3034,7 +3035,7 @@ async fn combinatorial_cross_surface_split_and_benign_stream_discovery_matrix() 
                     "tool_calls": [{
                         "id": "tc1",
                         "type": "custom",
-                        "custom": {"name": "run", "input": serde_json::to_string(&json!({"x": format!("{}{pad}", p4[3])})).unwrap()}
+                        "custom": {"name": "run", "input": wafi_common::json::to_string(&json!({"x": format!("{}{pad}", p4[3])})).unwrap()}
                     }]
                 }
             ]
