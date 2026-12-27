@@ -397,8 +397,7 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
         0
     };
     let mut out = String::with_capacity(pattern.len());
-    let mut in_class = false;
-    let mut class_first = false;
+    let mut class = crate::pcre::ClassState::Outside;
     let mut in_quote = false;
     let mut extended = false;
     let mut x_stack: Vec<bool> = Vec::new();
@@ -416,7 +415,7 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
             i += c.len_utf8();
             continue;
         }
-        if !in_class && extended && b[i] == b'#' {
+        if !class.in_class() && extended && b[i] == b'#' {
             let end = b[i + 1..]
                 .iter()
                 .position(|&c| c == b'\n')
@@ -427,22 +426,33 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
         }
         if b[i] != b'\\' || i + 1 >= b.len() {
             match b[i] {
-                b'[' if !in_class => {
-                    in_class = true;
-                    class_first = true;
-                }
-                b'[' if in_class => {
+                b'[' if !class.in_class() => class = crate::pcre::ClassState::Start,
+                b'[' if class.in_class() => {
                     if let Some(end) = crate::pcre::posix_class_end(b, i) {
                         out.push_str(&pattern[i..end]);
-                        class_first = false;
+                        class = crate::pcre::ClassState::Inside;
                         i = end;
                         continue;
                     }
-                    class_first = false;
+                    class = crate::pcre::ClassState::Inside;
                 }
-                b'^' if in_class && class_first => {}
-                b']' if in_class && !class_first => in_class = false,
-                b'(' if !in_class => {
+                b'^' if class == crate::pcre::ClassState::Start => {
+                    class = crate::pcre::ClassState::AfterCaret;
+                }
+                b'^' if class == crate::pcre::ClassState::AfterCaret => {
+                    class = crate::pcre::ClassState::Inside;
+                }
+                b']' if matches!(
+                    class,
+                    crate::pcre::ClassState::Start | crate::pcre::ClassState::AfterCaret
+                ) =>
+                {
+                    class = crate::pcre::ClassState::Inside;
+                }
+                b']' if class == crate::pcre::ClassState::Inside => {
+                    class = crate::pcre::ClassState::Outside;
+                }
+                b'(' if !class.in_class() => {
                     let rest = &b[i + 1..];
                     if rest.starts_with(b"?#") {
                         let end = rest[2..]
@@ -471,12 +481,12 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
                     }
                     x_stack.push(extended);
                 }
-                b')' if !in_class => {
+                b')' if !class.in_class() => {
                     if let Some(prev) = x_stack.pop() {
                         extended = prev;
                     }
                 }
-                _ if in_class => class_first = false,
+                _ if class.in_class() => class = crate::pcre::ClassState::Inside,
                 _ => {}
             }
             let c = pattern[i..].chars().next().expect("on a char boundary");
@@ -484,9 +494,7 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
             i += c.len_utf8();
             continue;
         }
-        if in_class {
-            class_first = false;
-        }
+        class = class.advance_member();
         if b[i + 1] == b'Q' {
             out.push_str("\\Q");
             i += 2;
@@ -510,7 +518,7 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
         // the full decimal run exceeds the number of capturing groups
         // (otherwise PCRE treats `\10`..`\377` outside `[...]` as a backref).
         if let Some(len) = octal_escape(&b[i + 1..]) {
-            let is_backref = !in_class && (b'1'..=b'7').contains(&b[i + 1]) && {
+            let is_backref = !class.in_class() && (b'1'..=b'7').contains(&b[i + 1]) && {
                 let dec_len = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
                 pattern[i + 1..i + 1 + dec_len]
                     .parse::<usize>()

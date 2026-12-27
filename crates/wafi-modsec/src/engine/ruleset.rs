@@ -656,6 +656,7 @@ impl CompiledRuleset {
                     }
                 }
                 Directive::SecAction(mut sec_action) => {
+                    pending_chain = None;
                     // SecAction is like a rule that always matches
                     let phase = extract_phase(&sec_action.actions);
                     // It runs the phase's `SecDefaultAction` first: a
@@ -752,6 +753,7 @@ impl CompiledRuleset {
                     defaults.insert(extract_phase(&actions), actions);
                 }
                 Directive::SecMarker(marker) => {
+                    pending_chain = None;
                     ruleset.rules.add_marker(marker.name);
                 }
                 _ => {
@@ -759,6 +761,7 @@ impl CompiledRuleset {
                 }
             }
         }
+        let _ = pending_chain.take();
 
         apply_target_updates(&mut ruleset, &target_updates);
         report_unmatched_action_updates(&action_updates, &updated_rules);
@@ -941,7 +944,7 @@ fn rule_end(rules: &[CompiledRule], start: usize, id: &str) -> usize {
         return start;
     }
     let mut end = start + 1;
-    while end < rules.len() && rules[end - 1].is_chain {
+    while end < rules.len() && rules[end - 1].chain_next.is_some() {
         end += 1;
     }
     end

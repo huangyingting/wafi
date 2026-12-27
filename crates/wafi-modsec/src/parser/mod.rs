@@ -1653,25 +1653,78 @@ fn glob_files(pattern: &str) -> Result<Vec<PathBuf>> {
 /// Whether a failed `SecRule`'s raw line declares the `chain` action in its
 /// actions argument (ignoring words inside `msg:`, operator operands, or
 /// trailing `#` comments). `SecAction` directives do not chain in this engine.
+///
+/// Scans raw tokens without unescaping `\"`/`\'`/`\\` so backslash-escaped
+/// quotes inside `msg:` are preserved for `actions_declare_chain`, and picks
+/// the last quoted token after `variables` + `operator` so unquoted multi-word
+/// operators (`SecRule REMOTE_ADDR @ipMatch 10.0.0.1 "id:100,...,chain"` or
+/// `SecRule ARGS @contains chain "id:100,..."`) still inspect the real actions.
 fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
     if is_sec_action {
         return false;
     }
-    let mut lexer = Lexer::new(text);
-    let mut args = Vec::new();
-    while let Some(token) = lexer.next_token() {
-        match token.kind {
-            TokenKind::Word(s) | TokenKind::QuotedString(s) | TokenKind::Directive(s) => {
-                args.push(s);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut tokens: Vec<(String, bool)> = Vec::new();
+    while i < bytes.len() {
+        // Skip horizontal whitespace and backslash line continuations.
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | b'\t' => i += 1,
+                b'\\' if bytes.get(i + 1) == Some(&b'\n') => i += 2,
+                b'\\' if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') => {
+                    i += 3;
+                }
+                _ => break,
             }
-            TokenKind::Newline
-            | TokenKind::Comment
-            | TokenKind::UnterminatedString(_)
-            | TokenKind::Eof => break,
+        }
+        if i >= bytes.len() || matches!(bytes[i], b'\n' | b'\r' | b'#') {
+            break;
+        }
+        if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push((text[start..i].to_owned(), true));
+            if i < bytes.len() && bytes[i] == quote {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'#') {
+                if bytes[i] == b'\\'
+                    && (bytes.get(i + 1) == Some(&b'\n')
+                        || (bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n')))
+                {
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push((text[start..i].to_owned(), false));
         }
     }
-    args.get(2)
-        .is_some_and(|actions| action::actions_declare_chain(actions))
+    let actions = if tokens.len() < 3 {
+        None
+    } else if tokens.len() == 3 {
+        Some(tokens[2].0.as_str())
+    } else {
+        tokens[2..]
+            .iter()
+            .rev()
+            .find(|(_, quoted)| *quoted)
+            .map(|(s, _)| s.as_str())
+    };
+    actions.is_some_and(action::actions_declare_chain)
 }
 
 /// The phase ModSecurity assigns when a rule does not name one.

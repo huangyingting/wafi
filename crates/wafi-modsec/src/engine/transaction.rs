@@ -1391,7 +1391,7 @@ impl Transaction {
             if skip_count > 0 {
                 skip_count -= 1;
                 idx += 1;
-                while idx < rules.len() && rules[idx - 1].is_chain {
+                while idx < rules.len() && rules[idx - 1].chain_next.is_some() {
                     idx += 1;
                 }
                 continue;
@@ -1443,7 +1443,7 @@ impl Transaction {
                     pending_chain_data.clear();
                     open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
                     idx += 1;
-                    while idx < rules.len() && rules[idx - 1].is_chain {
+                    while idx < rules.len() && rules[idx - 1].chain_next.is_some() {
                         idx += 1;
                     }
                     continue;
@@ -1626,17 +1626,28 @@ impl Transaction {
                 }
 
                 if rule.is_chain {
-                    // A link that expects more links after it. Hold the
-                    // starter's remaining actions: nothing else may fire until
-                    // the whole chain has matched. The starter's id is held
-                    // back too, so a chain that later fails does not count as
-                    // a match.
-                    if !chain_state.in_chain {
-                        chain_state.start_chain(idx);
+                    if rule.chain_next.is_some() {
+                        // A link that expects more links after it. Hold the
+                        // starter's remaining actions: nothing else may fire until
+                        // the whole chain has matched. The starter's id is held
+                        // back too, so a chain that later fails does not count as
+                        // a match.
+                        if !chain_state.in_chain {
+                            chain_state.start_chain(idx);
+                            pending_chain_links.clear();
+                        }
+                        pending_chain_links.push(idx);
+                        chain_state.continue_chain(true, &captures);
+                    } else {
+                        // Dangling `chain` with no following link (e.g. before
+                        // `SecAction`, `SecMarker`, a phase change, or EOF): the
+                        // chain can never complete, so drop held actions and do
+                        // not let the next unrelated rule inherit `chain_state`.
+                        chain_state.reset();
                         pending_chain_links.clear();
+                        pending_chain_data.clear();
+                        open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
                     }
-                    pending_chain_links.push(idx);
-                    chain_state.continue_chain(true, &captures);
                     idx += 1;
                     continue;
                 }
@@ -1837,7 +1848,7 @@ impl Transaction {
                     pending_chain_links.clear();
                     pending_chain_data.clear();
                     open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
-                    while idx < rules.len() && rules[idx].is_chain {
+                    while idx < rules.len() && rules[idx].chain_next.is_some() {
                         idx += 1;
                     }
                     idx += 1;

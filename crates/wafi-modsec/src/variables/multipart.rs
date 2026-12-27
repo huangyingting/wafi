@@ -972,37 +972,79 @@ fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Option<Vec<
 }
 
 /// Lenient MIME Base64 decoding (RFC 2045 §6.8 + unpadded inputs): ignores
-/// non-alphabet bytes (whitespace/line-breaks/stray bytes) and accepts missing
-/// `=` padding so WAF inspection matches lenient backend decoders (PHP, Ruby,
-/// Python, Java).
+/// non-alphabet bytes, ignores stray `=` characters that do not form a valid
+/// end-of-quantum padding terminator (matching Python `binascii.a2b_base64`),
+/// accepts missing `=` padding, and ignores non-zero unused trailing bits so
+/// WAF inspection matches lenient backend decoders (Python, Node.js, PHP,
+/// Ruby, Java, Go).
 fn lenient_base64(value: &[u8]) -> Option<Vec<u8>> {
-    let mut clean: Vec<u8> = Vec::with_capacity(value.len());
-    for &b in value {
+    let b64_val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(value.len() * 3 / 4);
+    let mut q = [0u8; 4];
+    let mut q_len = 0usize;
+    let mut i = 0;
+    while i < value.len() {
+        let b = value[i];
+        i += 1;
         if b == b'=' {
-            break;
+            match q_len {
+                3 => {
+                    out.push((q[0] << 2) | (q[1] >> 4));
+                    out.push((q[1] << 4) | (q[2] >> 2));
+                    q_len = 0;
+                    break;
+                }
+                2 => {
+                    // Stop only if a second `=` arrives before the next Base64
+                    // alphabet character (matching `binascii.a2b_base64`).
+                    let has_second_pad = value[i..].iter().find_map(|&next| {
+                        if next == b'=' {
+                            Some(true)
+                        } else if b64_val(next).is_some() {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    });
+                    if has_second_pad == Some(true) {
+                        out.push((q[0] << 2) | (q[1] >> 4));
+                        q_len = 0;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            continue;
         }
-        if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' {
-            clean.push(b);
+        if let Some(v) = b64_val(b) {
+            q[q_len] = v;
+            q_len += 1;
+            if q_len == 4 {
+                out.push((q[0] << 2) | (q[1] >> 4));
+                out.push((q[1] << 4) | (q[2] >> 2));
+                out.push((q[2] << 6) | q[3]);
+                q_len = 0;
+            }
         }
     }
-    match clean.len() % 4 {
-        0 => {}
-        1 => {
-            clean.pop();
-        }
-        2 => {
-            clean.push(b'=');
-            clean.push(b'=');
-        }
+    match q_len {
+        2 => out.push((q[0] << 2) | (q[1] >> 4)),
         3 => {
-            clean.push(b'=');
+            out.push((q[0] << 2) | (q[1] >> 4));
+            out.push((q[1] << 4) | (q[2] >> 2));
         }
-        _ => unreachable!(),
+        _ => {}
     }
-    if clean.is_empty() {
-        return None;
-    }
-    wafi_common::base64::decode(&clean).ok()
+    (!out.is_empty()).then_some(out)
 }
 
 /// Quoted-printable decoded (RFC 2045 §6.7): `=XX` a byte, `=` followed by

@@ -571,3 +571,200 @@ fn audit_pass2_sanitise_completeness_and_native_injection_hardening() {
         );
     }
 }
+
+#[test]
+fn pass3_audit_sanitise_parser_differentials() {
+    let dir = scratch("pass3-audit-sanitise");
+
+    // (a) P3-7: Multipart mid-line `--b9--` decoy, folded Content-Disposition,
+    //     single-quoted name='password', and earliest `\n\n` before body `\r\n\r\n`.
+    {
+        let log = dir.join("mp-diff.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule ARGS:password \"@rx .\" \"id:9401,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/login", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b9")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        let mp = b"--b9\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n\
+                   decoy --b9-- inline\r\n\
+                   --b9\nContent-Disposition: form-data;\n name='password'\n\n\
+                   MP_SECRET_A\r\n\r\nMP_SECRET_B\r\n--b9--\r\n";
+        tx.append_request_body(mp).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            !text.contains("MP_SECRET_A") && !text.contains("MP_SECRET_B"),
+            "multipart differential leaked secret:\n{text}"
+        );
+    }
+
+    // (b) P3-8: URL-encoded `{=1&password=secret`, duplicate Content-Type
+    //     (`text/plain` + multipart), and XML `body_processor == "XML"`.
+    {
+        let log = dir.join("form-brace.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule ARGS:password \"@rx .\" \"id:9402,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/login", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/x-www-form-urlencoded")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(b"{=1&password=BRACE_FORM_SECRET")
+            .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("BRACE_FORM_SECRET"),
+            "urlencoded body starting with `{{` leaked secret:\n{text}"
+        );
+    }
+    {
+        let log = dir.join("dup-ct.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule ARGS:password \"@rx .\" \"id:9403,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/login", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "text/plain").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=dup9")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(
+            b"--dup9\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nDUP_CT_SECRET\r\n--dup9--\r\n",
+        )
+        .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("DUP_CT_SECRET"),
+            "duplicate Content-Type leaked multipart secret:\n{text}"
+        );
+    }
+    {
+        let log = dir.join("xml-body.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\nSecParseXmlIntoArgs On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule ARGS:xml.req.password \"@rx .\" \"id:9404,phase:2,pass,auditlog,sanitiseArg:xml.req.password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/soap", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(
+            b"<req><password hint=\"XML_ATTR_SECRET\">XML_BODY_SECRET</password></req>",
+        )
+        .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("XML_BODY_SECRET") && !text.contains("XML_ATTR_SECRET"),
+            "XML body secret leaked:\n{text}"
+        );
+    }
+
+    // (c) P3-9: UTF-8 BOM JSON + ancestor/array sanitiseArg + >128-deep prefix fallback.
+    {
+        let log = dir.join("json-bom-deep.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /j\" \"id:9405,phase:2,pass,auditlog,\
+             sanitiseArg:auth,sanitiseArg:passwords,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/j", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/json")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        let mut body = Vec::from(&b"\xEF\xBB\xBF"[..]);
+        body.extend_from_slice(
+            br#"{"auth":{"token":"BOM_AUTH_SECRET"},"passwords":["BOM_ARR_SECRET"],"deep":"#,
+        );
+        body.extend(std::iter::repeat_n(b'[', 135));
+        body.extend(std::iter::repeat_n(b']', 135));
+        body.extend_from_slice(br#","password":"DEEP_JSON_SECRET"}"#);
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("BOM_AUTH_SECRET")
+                && !text.contains("BOM_ARR_SECRET")
+                && !text.contains("DEEP_JSON_SECRET"),
+            "JSON BOM/ancestor/deep-prefix secret leaked:\n{text}"
+        );
+    }
+
+    // (d) P3-10 & P3-11: Raw pre-transform redaction (`t:removeWhitespace` +
+    //     `sanitiseMatchedBytes:0/4`, `t:base64Decode` + `sanitiseMatched`) AND
+    //     query parameters after `#` in `REQUEST_URI_RAW`.
+    {
+        let log = dir.join("transform-and-frag.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule ARGS:card \"@rx ^4111\" \"id:9406,phase:2,pass,auditlog,\
+             t:removeWhitespace,sanitiseMatchedBytes:0/4\"\n\
+             SecRule ARGS:b64 \"@rx ^DECODED_\" \"id:9407,phase:2,pass,auditlog,\
+             t:base64Decode,sanitiseMatched\"\n\
+             SecRule REQUEST_URI_RAW \"@contains fragpass\" \"id:9408,phase:1,pass,auditlog,sanitiseArg:fragpass\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/pay?a=1#&fragpass=FRAG_SECRET_99", "POST", "HTTP/1.1")
+            .unwrap();
+        tx.add_request_header("Content-Type", "application/x-www-form-urlencoded")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        // base64("DECODED_SECRET") == "REVDT0RFRF9TRUNSRVQ="
+        tx.append_request_body(b"card=4111+2222+3333+4242&b64=REVDT0RFRF9TRUNSRVQ=")
+            .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("4111+2222+3333") && !text.contains("4111 2222 3333"),
+            "raw card PAN leaked despite t:removeWhitespace + sanitiseMatchedBytes:\n{text}"
+        );
+        assert!(
+            text.contains("4242"),
+            "sanitiseMatchedBytes:0/4 should keep trailing 4 digits:\n{text}"
+        );
+        assert!(
+            !text.contains("REVDT0RFRF9TRUNSRVQ") && !text.contains("DECODED_SECRET"),
+            "raw base64 secret leaked despite t:base64Decode + sanitiseMatched:\n{text}"
+        );
+        assert!(
+            !text.contains("FRAG_SECRET_99"),
+            "URI fragment query parameter secret leaked:\n{text}"
+        );
+    }
+}

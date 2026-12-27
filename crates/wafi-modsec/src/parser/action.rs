@@ -318,10 +318,10 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     Ok(actions)
 }
 
-/// Whether an actions argument declares the `chain` flow action, using the
-/// exact same quote- and parenthesis-aware splitting as [`parse_actions`] so
-/// escaped quotes already consumed by the lexer (`msg:'Don\'t...'`) or
-/// double-quoted values (`msg:"bad,chain"`) cannot misclassify chain state.
+/// Whether a raw (pre-unescape) actions argument declares the `chain` flow
+/// action, respecting quotes, backslash escapes inside quotes (`\'`, `\"`,
+/// `\\`), and parentheses so quoted values like `msg:'Don\'t, chain'` or
+/// `msg:'Don\'t (RFC',chain` cannot misclassify chain state.
 pub(crate) fn actions_declare_chain(input: &str) -> bool {
     let normalized = normalize_line_continuations(input);
     let mut current = String::new();
@@ -335,7 +335,15 @@ pub(crate) fn actions_declare_chain(input: &str) -> bool {
         name.eq_ignore_ascii_case("chain")
     };
 
-    for c in normalized.chars() {
+    let mut chars = normalized.chars();
+    while let Some(c) = chars.next() {
+        if in_quotes && c == '\\' {
+            current.push(c);
+            if let Some(escaped) = chars.next() {
+                current.push(escaped);
+            }
+            continue;
+        }
         match c {
             '"' | '\'' if !in_quotes => {
                 let starts_quoted_value = current

@@ -7,19 +7,22 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 /// Send `SIGKILL` to the entire process group led by `pid` (`kill(-pid, SIGKILL)`).
 ///
 /// Only valid when the child was spawned as its own process group leader
-/// (e.g., via `CommandExt::process_group(0)`). Ignores invalid PIDs (0 or > i32::MAX).
+/// (e.g., via `CommandExt::process_group(0)`). Ignores invalid PIDs (<= 1 or > pid_t::MAX).
 pub fn kill_process_group(pid: u32) {
-    if pid == 0 || pid > i32::MAX as u32 {
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if pid_t <= 1 {
         return;
     }
-    let pgid = -(pid as libc::pid_t);
-    // SAFETY: `pgid` is strictly negative (`-pid` where `1 <= pid <= i32::MAX`),
-    // targeting only the child's dedicated process group, never pid 0 or -1.
+    let pgid = -pid_t;
+    // SAFETY: `pgid` is guaranteed `<= -2` (never 0 or -1), targeting only
+    // the child's dedicated process group.
     unsafe {
         let _ = libc::kill(pgid, libc::SIGKILL);
     }
@@ -29,11 +32,6 @@ pub fn kill_process_group(pid: u32) {
 #[derive(Debug)]
 pub struct DirFd {
     fd: OwnedFd,
-}
-
-fn c_path(path: &Path) -> io::Result<CString> {
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
 }
 
 fn c_single_component(name: &str) -> io::Result<CString> {
@@ -52,12 +50,12 @@ fn c_single_component(name: &str) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL byte"))
 }
 
-fn open_dir_path_nofollow(path: &Path) -> io::Result<DirFd> {
-    let c = c_path(path)?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: `c` is a valid NUL-terminated path string; returned fd is checked >= 0
-    // before transferring ownership into `OwnedFd`.
-    let raw = unsafe { libc::open(c.as_ptr(), flags) };
+fn open_anchor_dir(root: bool) -> io::Result<DirFd> {
+    let anchor = if root { c"/" } else { c"." };
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: `anchor` is a static NUL-terminated C string (`"/"` or `"."`);
+    // returned fd is checked >= 0 before transferring ownership into `OwnedFd`.
+    let raw = unsafe { libc::open(anchor.as_ptr(), flags) };
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -68,68 +66,74 @@ fn open_dir_path_nofollow(path: &Path) -> io::Result<DirFd> {
 }
 
 impl DirFd {
-    /// Open `path` as a real directory (refusing a symlink at `path`), creating
-    /// any missing trailing components via `mkdirat` + `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+    /// Open `path` as a real directory by stepping through every component from
+    /// `/` or `.` via `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and
+    /// creating any missing trailing components via `mkdirat` + `openat`.
     ///
-    /// `explicit_mode` is applied via `fchmod` only on newly created directories;
-    /// when `None`, `default_mode` is passed to `mkdirat` so the process `umask` applies.
+    /// Rejects empty paths, NUL bytes, `..` traversal components, and any
+    /// symlink at intermediate or final components (including paths with
+    /// trailing `/` or `/.`). `explicit_mode` is applied via `fchmod` only on
+    /// newly created directories; when `None`, `default_mode` is passed to
+    /// `mkdirat` so the process `umask` applies.
     pub fn open_or_create_nofollow(
         path: &Path,
         default_mode: u32,
         explicit_mode: Option<u32>,
     ) -> io::Result<Self> {
-        match open_dir_path_nofollow(path) {
-            Ok(dir) => return Ok(dir),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        let raw_bytes = path.as_os_str().as_bytes();
+        if raw_bytes.is_empty() || raw_bytes.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid directory path",
+            ));
         }
 
-        // Walk back to the nearest existing ancestor, collecting missing normal
-        // components to create step-by-step via `mkdirat` + `openat(O_NOFOLLOW)`.
-        let mut cur = path.to_path_buf();
-        let mut missing: Vec<String> = Vec::new();
-        loop {
-            match std::fs::symlink_metadata(&cur) {
-                Ok(_) => break,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let Some(name) = cur.file_name() else {
-                        return Err(e);
-                    };
-                    let Some(name_str) = name.to_str() else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "non-UTF-8 directory component",
-                        ));
-                    };
-                    missing.push(name_str.to_owned());
-                    if !cur.pop() || cur.as_os_str().is_empty() {
-                        cur = if path.is_absolute() {
-                            PathBuf::from("/")
-                        } else {
-                            PathBuf::from(".")
-                        };
-                        break;
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        // Reject any `..` components in the target path so traversal stays canonical.
+        let mut is_absolute = false;
+        let mut normals: Vec<&str> = Vec::new();
         for comp in path.components() {
-            if matches!(comp, Component::ParentDir) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "parent directory traversal not allowed",
-                ));
+            match comp {
+                Component::RootDir => is_absolute = true,
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "parent directory traversal not allowed",
+                    ));
+                }
+                Component::Normal(name) => {
+                    let s = name.to_str().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 directory component")
+                    })?;
+                    normals.push(s);
+                }
+                Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unsupported path prefix",
+                    ));
+                }
             }
         }
 
-        // Pin the nearest existing ancestor with `O_DIRECTORY | O_NOFOLLOW` so an
-        // attacker-controlled symlink ancestor cannot redirect creation.
-        let mut dir = open_dir_path_nofollow(&cur)?;
-        for name in missing.into_iter().rev() {
-            dir = dir.mkdir_open(&name, default_mode, explicit_mode)?;
+        let mut dir = open_anchor_dir(is_absolute)?;
+        let open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        for name in normals {
+            let c = c_single_component(name)?;
+            // SAFETY: `dir.fd` is a valid directory fd and `c` is a NUL-terminated single component.
+            let raw = unsafe { libc::openat(dir.fd.as_raw_fd(), c.as_ptr(), open_flags) };
+            if raw >= 0 {
+                // SAFETY: `raw` is a newly opened valid file descriptor.
+                dir = DirFd {
+                    fd: unsafe { OwnedFd::from_raw_fd(raw) },
+                };
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    dir = dir.mkdir_open(name, default_mode, explicit_mode)?;
+                } else {
+                    return Err(err);
+                }
+            }
         }
         Ok(dir)
     }

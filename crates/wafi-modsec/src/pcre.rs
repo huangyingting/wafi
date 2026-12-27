@@ -1240,19 +1240,44 @@ impl Class {
     }
 }
 
-/// If `p[i..]` starts a nested POSIX bracket item (`[:alpha:]`, `[.ch.]`,
-/// `[=a=]`) inside a character class, return the byte index past its closing
-/// `]`.
+/// Character-class bracket state shared by `count_groups` and `byte_escapes`
+/// so negated classes such as `[^^]` and `[^]]` close identically to
+/// `Parser::parse_class` and `regex-syntax`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ClassState {
+    Outside,
+    Start,
+    AfterCaret,
+    Inside,
+}
+
+impl ClassState {
+    #[inline]
+    pub(crate) fn in_class(self) -> bool {
+        self != Self::Outside
+    }
+
+    #[inline]
+    pub(crate) fn advance_member(self) -> Self {
+        match self {
+            Self::Outside => Self::Outside,
+            Self::Start | Self::AfterCaret | Self::Inside => Self::Inside,
+        }
+    }
+}
+
+/// If `p[i..]` starts a nested POSIX character class (`[:alpha:]`) inside a
+/// character class (requiring a non-empty name, matching `Parser::posix_class`
+/// and `regex-syntax`), return the byte index past its closing `]`.
 pub(crate) fn posix_class_end(p: &[u8], i: usize) -> Option<usize> {
-    let delim = *p.get(i + 1)?;
-    if p.get(i) != Some(&b'[') || !matches!(delim, b':' | b'.' | b'=') {
+    if p.get(i) != Some(&b'[') || p.get(i + 1) != Some(&b':') {
         return None;
     }
     let mut j = i + 2;
     while j + 1 < p.len() {
         let c = p[j];
-        if c == delim && p[j + 1] == b']' {
-            return Some(j + 2);
+        if c == b':' && p[j + 1] == b']' {
+            return (j > i + 2).then_some(j + 2);
         }
         if matches!(c, b']' | b'[' | b'\n') {
             return None;
@@ -1304,12 +1329,11 @@ pub(crate) fn scan_inline_x_flag(rest: &[u8]) -> Option<(Option<bool>, bool, usi
 /// so that `\10` can be told from an octal escape, as PCRE2 does.
 pub(crate) fn count_groups(p: &[u8]) -> usize {
     let (mut i, mut n) = (0, 0);
-    let mut in_class = false;
-    let mut class_first = false;
+    let mut class = ClassState::Outside;
     let mut extended = false;
     let mut x_stack: Vec<bool> = Vec::new();
     while i < p.len() {
-        if !in_class && extended && p[i] == b'#' {
+        if !class.in_class() && extended && p[i] == b'#' {
             match p[i + 1..].iter().position(|&c| c == b'\n') {
                 Some(nl) => i += nl + 2,
                 None => return n,
@@ -1323,32 +1347,29 @@ pub(crate) fn count_groups(p: &[u8]) -> usize {
                         Some(e) => i += e + 4,
                         None => return n,
                     }
-                    if in_class {
-                        class_first = false;
-                    }
+                    class = class.advance_member();
                     continue;
                 }
-                if in_class {
-                    class_first = false;
-                }
+                class = class.advance_member();
                 i += 2;
                 continue;
             }
-            b'[' if !in_class => {
-                in_class = true;
-                class_first = true;
-            }
-            b'[' if in_class => {
+            b'[' if !class.in_class() => class = ClassState::Start,
+            b'[' if class.in_class() => {
                 if let Some(end) = posix_class_end(p, i) {
-                    class_first = false;
+                    class = ClassState::Inside;
                     i = end;
                     continue;
                 }
-                class_first = false;
+                class = ClassState::Inside;
             }
-            b'^' if in_class && class_first => {}
-            b']' if in_class && !class_first => in_class = false,
-            b'(' if !in_class => {
+            b'^' if class == ClassState::Start => class = ClassState::AfterCaret,
+            b'^' if class == ClassState::AfterCaret => class = ClassState::Inside,
+            b']' if matches!(class, ClassState::Start | ClassState::AfterCaret) => {
+                class = ClassState::Inside;
+            }
+            b']' if class == ClassState::Inside => class = ClassState::Outside,
+            b'(' if !class.in_class() => {
                 let rest = &p[i + 1..];
                 if rest.starts_with(b"?#") {
                     if let Some(close) = rest[2..].iter().position(|&c| c == b')') {
@@ -1380,12 +1401,12 @@ pub(crate) fn count_groups(p: &[u8]) -> usize {
                     n += 1;
                 }
             }
-            b')' if !in_class => {
+            b')' if !class.in_class() => {
                 if let Some(prev) = x_stack.pop() {
                     extended = prev;
                 }
             }
-            _ if in_class => class_first = false,
+            _ if class.in_class() => class = ClassState::Inside,
             _ => {}
         }
         i += 1;

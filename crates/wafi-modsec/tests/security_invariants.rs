@@ -985,3 +985,133 @@ fn modsec_pass2_operator_pcre_parser_and_cookie_invariants() {
         );
     }
 }
+
+#[test]
+fn pass3_multipart_base64_pcre_and_chain_invariants() {
+    use wafi_modsec::operators::Operator;
+
+    // P3-4 & P3-5: Lenient multipart Base64 CTE decoding must accept non-zero
+    // trailing bits AND ignore stray/mid-stream `=` padding (matching Python/Node/PHP).
+    let b64_ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule ARGS:payload \"@contains <script>\" \"id:9300,phase:2,deny,status:403\"\n\
+         SecRule ARGS:short \"@streq ab\" \"id:9301,phase:2,deny,status:403\"\n\
+         SecRule ARGS:one \"@streq a\" \"id:9302,phase:2,deny,status:403\"",
+    )
+    .unwrap();
+    for (field, encoded, label) in [
+        // Non-zero unused low bits in 3-char (`YWJ=` -> "ab") and 2-char (`YR==` -> "a").
+        ("short", "YWJ=", "non-zero trailing bits in 3-char quantum"),
+        ("one", "YR==", "non-zero trailing bits in 2-char quantum"),
+        // Leading / mid-stream stray `=` before/inside `<script>` (`PHNjcmlwdD4=`).
+        ("payload", "=PHNjcmlwdD4=", "leading stray ="),
+        ("payload", "P=HNjcmlwdD4=", "stray = at quad_len 1"),
+        ("payload", "PH=NjcmlwdD4=", "single stray = at quad_len 2"),
+        (
+            "payload",
+            "PHNj=cmlwdD4=",
+            "mid-stream stray = at quad_len 0",
+        ),
+    ] {
+        let body = format!(
+            "--b9\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--b9--\r\n"
+        );
+        let mut tx = b64_ms.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b9")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P3-4/P3-5 base64 CTE bypass failed for: {label}"
+        );
+    }
+
+    // P3-6: `[^^]` must close at `]` (not stay in_class) and empty `[::]` must
+    // not be treated as a POSIX class.
+    let rx_caret = wafi_modsec::operators::RxOperator::new(r"[^^](a)\1").unwrap();
+    assert!(rx_caret.execute("xaa").matched);
+    assert!(!rx_caret.execute("^aa").matched);
+    let rx_caret_hex = wafi_modsec::operators::RxOperator::new(r"[^^]\x41").unwrap();
+    assert!(rx_caret_hex.execute("xA").matched);
+    let rx_empty_posix = wafi_modsec::operators::RxOperator::new(r"[::](a)\1").unwrap();
+    assert!(rx_empty_posix.execute(":aa").matched);
+
+    // P3-12: `failed_rule_declares_chain` handles unquoted multi-word operators
+    // and raw backslash-escaped quotes inside `msg:`.
+    let ms_ignore = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule REMOTE_ADDR @ipMatch 10.0.0.1 \"id:9310,phase:1,deny,status:403,chain\"\n\
+             SecRule ARGS:child1 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS @contains chain \"id:9311,phase:1,deny,status:403\"\n\
+         SecRule ARGS:kept1 \"@streq boom\" \"id:9312,phase:1,deny,status:403\"\n\
+         SecRule ARGS:x \"@unknownOp bad\" \"id:9313,phase:1,deny,msg:'Don\\'t, chain, fail'\"\n\
+         SecRule ARGS:kept2 \"@streq boom\" \"id:9314,phase:1,deny,status:403\"\n\
+         SecRule ARGS:y \"@unknownOp bad\" \"id:9315,phase:1,deny,msg:'Don\\'t (RFC',chain\"\n\
+             SecRule ARGS:child2 \"@streq ok\" \"t:none\"",
+    )
+    .unwrap();
+    // Child rules of broken chains must be dropped (not promoted to standalone deny).
+    for safe_uri in ["/?child1=ok", "/?child2=ok"] {
+        let mut tx = ms_ignore.new_transaction();
+        tx.process_uri(safe_uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert!(
+            tx.intervention().is_none(),
+            "child of broken chain must not promote to standalone deny for {safe_uri}"
+        );
+    }
+    // Rules following non-chained failed rules must still be kept and enforce.
+    for blocked_uri in ["/?kept1=boom", "/?kept2=boom"] {
+        let mut tx = ms_ignore.new_transaction();
+        tx.process_uri(blocked_uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "valid rule after non-chained failed rule must not be dropped for {blocked_uri}"
+        );
+    }
+
+    // P3-13: Dangling `chain` before SecAction, SecMarker, or EOF must neither
+    // skip subsequent rules (on non-match) nor promote/hijack subsequent rules
+    // into firing its `deny` (on match).
+    let ms_dangling = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRule ARGS:never \"@streq nope\" \"id:9320,phase:1,pass,chain\"\n\
+         SecAction \"id:9321,phase:1,pass,setvar:tx.after_action=1\"\n\
+         SecRule ARGS:never \"@streq nope\" \"id:9322,phase:1,pass,chain\"\n\
+         SecMarker AFTER_DANGLING\n\
+         SecRule TX:after_action \"@streq 1\" \"id:9323,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    let mut tx = ms_dangling.new_transaction();
+    tx.process_uri("/?a=1", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "dangling chain before SecAction/SecMarker must not skip subsequent rules"
+    );
+
+    let ms_dangling_match = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRule ARGS:hit \"@streq 1\" \"id:9324,phase:1,deny,status:403,chain\"\n\
+         SecAction \"id:9325,phase:1,pass,setvar:tx.ran=1\"\n\
+         SecRule ARGS:hit \"@streq 1\" \"id:9326,phase:1,deny,status:403,chain\"",
+    )
+    .unwrap();
+    let mut tx = ms_dangling_match.new_transaction();
+    tx.process_uri("/?hit=1", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    assert!(
+        tx.intervention().is_none(),
+        "matching dangling chain before SecAction or EOF must not deny or hijack SecAction"
+    );
+}

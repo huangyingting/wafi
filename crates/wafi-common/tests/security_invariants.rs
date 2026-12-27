@@ -796,3 +796,59 @@ fn cyclic_json_schema_unevaluated_and_mmdb_overflow_invariants() {
         "4101-digit odd integer must fail closed on multipleOf: 2 (no lossy f64 fallback)"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pass3_unix_sys_dirfd_and_kill_guards() {
+    use std::path::PathBuf;
+    use wafi_common::{scratch::Scratch, unix_sys};
+
+    let root = Scratch::dir("pass3-dirfd");
+    let victim = root.join("victim");
+    let real = root.join("real");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::create_dir_all(&real).unwrap();
+
+    // Symlink at target: trailing `/` and `/.` must still be rejected with O_NOFOLLOW.
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+    let link_slash = PathBuf::from(format!("{}/", link.display()));
+    let link_dot = link.join(".");
+    assert!(
+        unix_sys::DirFd::open_or_create_nofollow(&link_slash, 0o700, None).is_err(),
+        "DirFd must refuse symlink with trailing slash"
+    );
+    assert!(
+        unix_sys::DirFd::open_or_create_nofollow(&link_dot, 0o700, None).is_err(),
+        "DirFd must refuse symlink with trailing /."
+    );
+
+    // Intermediate symlink: must be refused whether child exists or not.
+    assert!(
+        unix_sys::DirFd::open_or_create_nofollow(&link.join("nested"), 0o700, None).is_err(),
+        "DirFd must refuse intermediate symlink when creating nested dir"
+    );
+    assert!(
+        !victim.join("nested").exists(),
+        "nested dir must not be created inside symlink target"
+    );
+
+    // `..` traversal must be rejected even when target exists on disk.
+    let dotdot = real.join("..").join("real");
+    assert!(
+        unix_sys::DirFd::open_or_create_nofollow(&dotdot, 0o700, None).is_err(),
+        "DirFd must reject .. components even for existing directories"
+    );
+
+    // Valid directory open & create still works cleanly.
+    let created = root.join("ok/sub/");
+    let dir = unix_sys::DirFd::open_or_create_nofollow(&created, 0o700, None).unwrap();
+    let _f = dir.create_new_file("probe.txt", 0o600, None).unwrap();
+    assert!(root.join("ok/sub/probe.txt").is_file());
+
+    // P3-2: kill_process_group(0) and kill_process_group(1) must be safe no-ops
+    // (never sending kill(-1, SIGKILL) to all processes).
+    unix_sys::kill_process_group(0);
+    unix_sys::kill_process_group(1);
+    unix_sys::kill_process_group(u32::MAX);
+}

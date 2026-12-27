@@ -660,7 +660,7 @@ pub mod rand {
 
     /// Cryptographically random ASCII alphanumeric string (`[0-9A-Za-z]`) of
     /// length `len`, sourced from the OS CSPRNG via `getrandom` using unbiased
-    /// rejection sampling.
+    /// rejection sampling. Fails closed if the OS CSPRNG is unavailable.
     pub fn csprng_alnum(len: usize) -> String {
         const ALPHANUM: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
         // 62 * 4 = 248: reject bytes >= 248 to eliminate modulo bias.
@@ -668,11 +668,7 @@ pub mod rand {
         let mut out = String::with_capacity(len);
         let mut buf = [0u8; 32];
         while out.len() < len {
-            if getrandom::fill(&mut buf).is_err() {
-                for slot in &mut buf {
-                    *slot = u8(0..=u8::MAX);
-                }
-            }
+            getrandom::fill(&mut buf).expect("OS CSPRNG unavailable");
             for &b in &buf {
                 if b < LIMIT {
                     out.push(char::from(ALPHANUM[(b % 62) as usize]));
