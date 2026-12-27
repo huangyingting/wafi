@@ -613,3 +613,57 @@ loopback delta when real HTTPS and HTTP/2 workloads are already **1.13× to
 2.21× faster than nginx**. Stop polishing the HTTP/1.1 micro-hot-path here
 and invest the next round in architectural resilience (slow-upstream
 isolation, L4 TCP/DB/SSH proxying, and production operational hardening).
+
+## 22. Measured, not adopted: kernel TLS and io_uring (2026-12-27)
+
+Both were measured on an Azure D4s_v5 (Ice Lake, kernel 7.0) against a
+D16s_v5 client, the rig of `scripts/bench/proxies`.
+
+**Kernel TLS** (`edge.ktls`, `crates/wafi-core/src/ktls.rs`) works, but is
+off by default. It is the same binary either way. CPU time per request:
+
+| workload | rustls (aws-lc) | kernel TLS |
+| --- | ---: | ---: |
+| HTTP/1.1 1 KiB | 39 µs | 46 µs |
+| HTTP/1.1 16 KiB | 65 µs | 79 µs |
+| 1 MiB download | 2,289 µs | 2,422 µs |
+| 16 MiB download | 24,275 µs | 29,655 µs |
+| 1 MiB upload | 1,878 µs | 2,217 µs |
+| new connection a request | 404 µs | 447 µs |
+
+User-space CPU fell (14.8% → 5.5% for 1 MiB downloads), but the kernel's
+share rose by more (30.8% → 45.9%).
+- The kernel encrypts with its VAES-AVX2 AES-GCM; Linux keeps its AVX-512
+  versions off Ice Lake. aws-lc in user space is cheaper.
+- kTLS adds per-record work in the kernel's TLS layer.
+- The NIC does no TLS offload on Azure (`ethtool -k`: `tls-hw-tx-offload:
+  off [fixed]`).
+
+`splice`/`sendfile` would save only the remaining user-space copy, about 5%
+of the CPU, so it was not built. kTLS pays where the NIC encrypts (bare-metal
+ConnectX-6 Dx and later) or for static files sent with `sendfile`.
+
+**io_uring**, measured outside the gateway. `tools/uring-bench` is the same
+minimal HTTP/1.1 server (keep-alive GETs, 1 KiB answers, one `SO_REUSEPORT`
+listener and one thread per core) on tokio's epoll, or on io_uring
+(multishot accept; recv and send batched into one `io_uring_enter` a round).
+Plain HTTP, so TLS does not hide the I/O model:
+
+| | epoll (tokio) | io_uring |
+| --- | ---: | ---: |
+| saturated, requests/s | 468k, 461k (two rounds) | 514k |
+| CPU a request, saturated | 8.5–8.7 µs | 7.8 µs |
+| busy CPU at a fixed 150k/s (usr+sys+softirq) | 36.6% | 38.8% |
+
+`mpstat` counts io_uring's waits as iowait, not idle: read busy CPU as
+user + system + softirq. The second round stopped when the Spot VMs were
+evicted.
+
+io_uring gains about 9% at saturation, in a server whose own code is about
+10% of its CPU; at a fixed load it gains nothing. The gateway spends far
+more in user space (TLS, HTTP, proxying), so its share would be smaller
+still. Its I/O is built on tokio's readiness model: the HTTP/1.1 and HTTP/2
+servers, tokio-rustls and the upstream pool. Moving to completion-based
+I/O, with owned buffers, means rewriting all of them. Not worth it now;
+revisit if softirq and syscalls, not user space, become what limits the
+gateway.
