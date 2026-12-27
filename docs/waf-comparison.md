@@ -79,6 +79,15 @@ Against the first Ice Lake run (before the matcher), the 2 KB JSON request went 
     one pass over a value by an in-house multi-literal DFA
     (`wafi_common::multi_literal`, about 2× aho-corasick on the CRS's
     groups), and a rule none of whose strings occur is passed over;
+  - each value's byte profile (its length and which byte values occur) is
+    worked out once and shared by every rule and every transformation chain
+    that leaves the value unchanged; a regex's requirements (a byte every
+    match needs, the alphabet it can match, a minimum length) then rule a
+    value out in constant time, however many rules ask;
+  - regexes run on linear-time automata (`regex-automata`'s lazy DFA,
+    compiled once at load), not a backtracking matcher: no ReDoS, and no
+    per-match setup; the PCRE-only patterns CRS never uses go to a bounded
+    backtracking matcher (#106);
   - few allocations per transaction (#91).
 
   Each of these is gated on the CRS corpus (5463/5463) and the ModSecurity suites.
