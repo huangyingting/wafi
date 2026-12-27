@@ -241,7 +241,11 @@ fn boundary(ct: &str, flags: &mut MultipartFlags) -> Result<String, String> {
     if ct.len() > 1024 {
         return Err("Multipart: Invalid boundary in C-T (length).".into());
     }
-    if ct.len() < MIME.len() || !ct[..MIME.len()].eq_ignore_ascii_case(MIME) {
+    if !ct
+        .as_bytes()
+        .get(..MIME.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(MIME.as_bytes()))
+    {
         return Err("Multipart: Invalid MIME type.".into());
     }
     if boundary_params(ct) > 1 {
@@ -1022,19 +1026,34 @@ fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Vec<Vec<u8>
     match encoding.as_slice() {
         b"quoted-printable" => push_unique(quoted_printable(value)),
         b"base64" => {
-            if let Some(v) = lenient_base64(value) {
-                push_unique(v);
-            }
-            if value.contains(&b'=') {
-                // PHP non-strict `base64_decode` ignores all `=` bytes and
-                // continues decoding subsequent Base64 characters.
-                if let Some(v) = base64_skip_padding(value) {
+            let has_pad = value.contains(&b'=');
+            let has_url_chars = value.contains(&b'-') || value.contains(&b'_');
+            let alphabets: &[bool] = if has_url_chars {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &url_safe in alphabets {
+                if let Some(v) = lenient_base64(value, url_safe) {
                     push_unique(v);
                 }
-                // Streaming decoders (GNU `base64 -d`, OpenSSL) flush on valid
-                // padding and continue decoding concatenated Base64 blocks.
-                if let Some(v) = base64_concatenated(value) {
-                    push_unique(v);
+                if has_pad {
+                    // Node.js `Buffer.from(..., 'base64')` and Perl
+                    // `MIME::Base64::decode_base64` stop at the first `=`.
+                    if let Some(v) = base64_stop_at_pad(value, url_safe) {
+                        push_unique(v);
+                    }
+                    // PHP non-strict `base64_decode` ignores all `=` bytes and
+                    // continues decoding subsequent Base64 characters.
+                    if let Some(v) = base64_skip_padding(value, url_safe) {
+                        push_unique(v);
+                    }
+                    // Streaming decoders (GNU `base64 -d`, OpenSSL) flush on
+                    // padding (including `q_len == 1` `===` in OpenSSL) and
+                    // continue decoding concatenated Base64 blocks.
+                    if let Some(v) = base64_concatenated(value, url_safe) {
+                        push_unique(v);
+                    }
                 }
             }
         }
@@ -1043,13 +1062,15 @@ fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Vec<Vec<u8>
     views
 }
 
-fn b64_val(b: u8) -> Option<u8> {
+fn b64_val(b: u8, url_safe: bool) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
         b'a'..=b'z' => Some(b - b'a' + 26),
         b'0'..=b'9' => Some(b - b'0' + 52),
         b'+' => Some(62),
         b'/' => Some(63),
+        b'-' if url_safe => Some(62),
+        b'_' if url_safe => Some(63),
         _ => None,
     }
 }
@@ -1058,7 +1079,7 @@ fn b64_val(b: u8) -> Option<u8> {
 /// non-alphabet bytes, ignores stray `=` characters that do not form a valid
 /// end-of-quantum padding terminator (matching Python `binascii.a2b_base64`),
 /// accepts missing `=` padding, and ignores non-zero unused trailing bits.
-fn lenient_base64(value: &[u8]) -> Option<Vec<u8>> {
+fn lenient_base64(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(value.len() * 3 / 4);
     let mut q = [0u8; 4];
     let mut q_len = 0usize;
@@ -1080,7 +1101,7 @@ fn lenient_base64(value: &[u8]) -> Option<Vec<u8>> {
                     let has_second_pad = value[i..].iter().find_map(|&next| {
                         if next == b'=' {
                             Some(true)
-                        } else if b64_val(next).is_some() {
+                        } else if b64_val(next, url_safe).is_some() {
                             Some(false)
                         } else {
                             None
@@ -1096,7 +1117,40 @@ fn lenient_base64(value: &[u8]) -> Option<Vec<u8>> {
             }
             continue;
         }
-        if let Some(v) = b64_val(b) {
+        if let Some(v) = b64_val(b, url_safe) {
+            q[q_len] = v;
+            q_len += 1;
+            if q_len == 4 {
+                out.push((q[0] << 2) | (q[1] >> 4));
+                out.push((q[1] << 4) | (q[2] >> 2));
+                out.push((q[2] << 6) | q[3]);
+                q_len = 0;
+            }
+        }
+    }
+    match q_len {
+        2 => out.push((q[0] << 2) | (q[1] >> 4)),
+        3 => {
+            out.push((q[0] << 2) | (q[1] >> 4));
+            out.push((q[1] << 4) | (q[2] >> 2));
+        }
+        _ => {}
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Node.js `Buffer.from(..., 'base64')` / Perl `MIME::Base64::decode_base64`
+/// view: terminates immediately upon encountering any `=` character regardless
+/// of quantum alignment.
+fn base64_stop_at_pad(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(value.len() * 3 / 4);
+    let mut q = [0u8; 4];
+    let mut q_len = 0usize;
+    for &b in value {
+        if b == b'=' {
+            break;
+        }
+        if let Some(v) = b64_val(b, url_safe) {
             q[q_len] = v;
             q_len += 1;
             if q_len == 4 {
@@ -1120,12 +1174,12 @@ fn lenient_base64(value: &[u8]) -> Option<Vec<u8>> {
 
 /// PHP non-strict `base64_decode` view: ignores all `=` and non-alphabet bytes
 /// so mid-stream `=` cannot hide trailing Base64 characters.
-fn base64_skip_padding(value: &[u8]) -> Option<Vec<u8>> {
+fn base64_skip_padding(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(value.len() * 3 / 4);
     let mut q = [0u8; 4];
     let mut q_len = 0usize;
     for &b in value {
-        if let Some(v) = b64_val(b) {
+        if let Some(v) = b64_val(b, url_safe) {
             q[q_len] = v;
             q_len += 1;
             if q_len == 4 {
@@ -1147,10 +1201,11 @@ fn base64_skip_padding(value: &[u8]) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Concatenated-block streaming Base64 view (GNU `base64 -d`, OpenSSL):
-/// flushes the partial quantum on valid `=`/`==` padding and resets `q_len`
-/// to keep decoding subsequent Base64 blocks.
-fn base64_concatenated(value: &[u8]) -> Option<Vec<u8>> {
+/// Concatenated-block streaming Base64 view (GNU `base64 -d`, OpenSSL
+/// `EVP_DecodeUpdate`): flushes the partial quantum on `=` padding (including
+/// OpenSSL's `q_len == 1` `===` padding block) and resets `q_len` to keep
+/// decoding subsequent Base64 blocks.
+fn base64_concatenated(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(value.len() * 3 / 4);
     let mut q = [0u8; 4];
     let mut q_len = 0usize;
@@ -1173,7 +1228,7 @@ fn base64_concatenated(value: &[u8]) -> Option<Vec<u8>> {
                             second_pad = Some(j);
                             break;
                         }
-                        if b64_val(value[j]).is_some() {
+                        if b64_val(value[j], url_safe).is_some() {
                             break;
                         }
                         j += 1;
@@ -1184,11 +1239,35 @@ fn base64_concatenated(value: &[u8]) -> Option<Vec<u8>> {
                         i = pad_idx + 1;
                     }
                 }
+                1 => {
+                    // OpenSSL `EVP_DecodeUpdate` completes a 4-char quantum on
+                    // `c===` (`q_len == 1` followed by two more `=` pads) and
+                    // continues decoding the next 4-char block cleanly.
+                    let mut j = i;
+                    let mut pads_seen = 1usize;
+                    let mut end_idx = None;
+                    while j < value.len() {
+                        if value[j] == b'=' {
+                            pads_seen += 1;
+                            if pads_seen == 3 {
+                                end_idx = Some(j);
+                                break;
+                            }
+                        } else if b64_val(value[j], url_safe).is_some() {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if let Some(pad_idx) = end_idx {
+                        q_len = 0;
+                        i = pad_idx + 1;
+                    }
+                }
                 _ => {}
             }
             continue;
         }
-        if let Some(v) = b64_val(b) {
+        if let Some(v) = b64_val(b, url_safe) {
             q[q_len] = v;
             q_len += 1;
             if q_len == 4 {

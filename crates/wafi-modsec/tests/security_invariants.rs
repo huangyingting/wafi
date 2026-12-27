@@ -1280,3 +1280,251 @@ fn pass4_parser_chain_ruleset_and_base64_invariants() {
         );
     }
 }
+
+#[test]
+fn pass5_ruleset_parser_and_multipart_invariants() {
+    // P5-1: An excluded intervening `SecAction` or cross-phase `SecRule` after a
+    // dangling chain starter must clear `pending_chain` so the dangling chain
+    // never hijacks the next non-excluded `SecRule`.
+    let ms_p5_1 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRule ARGS:never \"@streq nope\" \"id:9510,phase:1,deny,status:403,chain\"\n\
+         SecAction \"id:9511,phase:1,pass\"\n\
+         SecRule ARGS:after_action \"@streq evil\" \"id:9512,phase:1,deny,status:403\"\n\
+         SecRule ARGS:never \"@streq nope\" \"id:9513,phase:1,deny,status:403,chain\"\n\
+         SecRule ARGS:p2_removed \"@streq x\" \"id:9514,phase:2,pass\"\n\
+         SecRule ARGS:after_xphase \"@streq evil\" \"id:9515,phase:1,deny,status:403\"\n\
+         SecRuleRemoveById 9511 9514",
+    )
+    .unwrap();
+    for (uri, label) in [
+        ("/?after_action=evil", "rule after excluded SecAction"),
+        (
+            "/?after_xphase=evil",
+            "rule after excluded cross-phase SecRule",
+        ),
+    ] {
+        let mut tx = ms_p5_1.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P5-1: dangling chain hijacked {label}"
+        );
+    }
+
+    // P5-2: Leading RFC 2045 comment containing multi-byte UTF-8 or raw obs-text
+    // straddling byte offset 19 (`"multipart/form-data".len()`) must NOT panic,
+    // and must cleanly flag `REQBODY_ERROR` (invalid MIME type).
+    let ms_p5_2 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule REQBODY_ERROR \"!@eq 0\" \"id:9520,phase:2,deny,status:400\"",
+    )
+    .unwrap();
+    for (label, ct) in [
+        (
+            "UTF-8 2-byte char at byte 19",
+            format!("({}é)multipart/form-data; boundary=b5", "a".repeat(17)),
+        ),
+        (
+            "raw obs-text U+F7E9 (3-byte) at byte 19",
+            format!(
+                "({}\u{F7E9})multipart/form-data; boundary=b5",
+                "a".repeat(16)
+            ),
+        ),
+    ] {
+        let mut tx = ms_p5_2.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", &ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(
+            b"--b5\r\nContent-Disposition: form-data; name=\"p\"\r\n\r\nevil\r\n--b5--\r\n",
+        )
+        .unwrap();
+        tx.process_request_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(400),
+            "P5-2 ({label}): must not panic and must raise REQBODY_ERROR"
+        );
+    }
+    // Non-multipart with multi-byte UTF-8 straddling byte 19 forced through the
+    // MULTIPART body processor must also not panic.
+    let ms_p5_2_force = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule REQUEST_URI \"@streq /force\" \"id:9521,phase:1,pass,ctl:requestBodyProcessor=MULTIPART\"",
+    )
+    .unwrap();
+    let non_mp_ct = format!("{}é; boundary=b5", "a".repeat(18));
+    let mut tx_non_mp = ms_p5_2_force.new_transaction();
+    tx_non_mp.process_uri("/force", "POST", "HTTP/1.1").unwrap();
+    tx_non_mp
+        .add_request_header("Content-Type", &non_mp_ct)
+        .unwrap();
+    tx_non_mp.process_request_headers().unwrap();
+    tx_non_mp.append_request_body(b"--b5--\r\n").unwrap();
+    tx_non_mp.process_request_body().unwrap();
+
+    // P5-3: Residual Base64 CTE differentials:
+    //  - Base64url (`-` -> 62, `_` -> 63): `YWI-PHNjcmlwdD4=` -> `ab><script>`
+    //  - OpenSSL `q_len == 1` `===` padding: `Y===PHNjcmlwdD4=` -> `<script>`
+    //  - Node.js / Perl stop-at-first-`=`: `ZGVsZXRl=WFla` -> `delete` (`@streq delete`)
+    let ms_p5_3 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule ARGS:payload \"@contains <script>\" \"id:9530,phase:2,deny,status:403\"\n\
+         SecRule ARGS:cmd \"@streq delete\" \"id:9531,phase:2,deny,status:403\"",
+    )
+    .unwrap();
+    for (field, encoded, label) in [
+        ("payload", "YWI-PHNjcmlwdD4=", "Base64url `-` alphabet"),
+        ("payload", "YWI_PHNjcmlwdD4=", "Base64url `_` alphabet"),
+        (
+            "payload",
+            "Y===PHNjcmlwdD4=",
+            "OpenSSL q_len==1 === padding block",
+        ),
+        (
+            "cmd",
+            "ZGVsZXRl=WFla",
+            "Node.js/Perl stop-at-first-`=` at q_len==0",
+        ),
+    ] {
+        let body = format!(
+            "--b53\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--b53--\r\n"
+        );
+        let mut tx = ms_p5_3.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b53")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P5-3 Base64 CTE bypass failed for: {label}"
+        );
+    }
+
+    // P5-4: Double-unescaping parity between `Lexer::read_quoted_string` +
+    // `parse_actions` and `failed_rule_declares_chain`:
+    //   - `msg:\"a\\\",logdata:\"b,chain,c\"` -> NOT a chain (keep next rule)
+    //   - `msg:\"a\\\",chain` -> IS a chain (drop child rule)
+    //   - `msg:'a\',logdata:'b,chain,c'` -> NOT a chain (keep next rule)
+    //   - `msg:'a\',chain` -> IS a chain (drop child rule)
+    //   - `msg:'foo\', chain, bar'` -> NOT a chain (keep next rule)
+    let ms_p5_4 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:x \"@badop 1\" \"id:9540,phase:1,deny,msg:\\\"a\\\\\\\",logdata:\\\"b,chain,c\\\"\"\n\
+         SecRule ARGS:k1 \"@streq boom\" \"id:9541,phase:1,deny,status:403\"\n\
+         SecRule ARGS:x \"@badop 1\" \"id:9542,phase:1,deny,msg:\\\"a\\\\\\\",chain\"\n\
+             SecRule ARGS:c1 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS:x \"@badop 1\" \"id:9543,phase:1,deny,msg:'a\\',logdata:'b,chain,c'\"\n\
+         SecRule ARGS:k2 \"@streq boom\" \"id:9544,phase:1,deny,status:403\"\n\
+         SecRule ARGS:x \"@badop 1\" \"id:9545,phase:1,deny,msg:'a\\',chain\"\n\
+             SecRule ARGS:c2 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS:x \"@badop 1\" \"id:9546,phase:1,deny,msg:'foo\\', chain, bar'\"\n\
+         SecRule ARGS:k3 \"@streq boom\" \"id:9547,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    for uri in ["/?k1=boom", "/?k2=boom", "/?k3=boom"] {
+        let mut tx = ms_p5_4.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P5-4: non-chained failed rule must not drop following rule ({uri})"
+        );
+    }
+    for uri in ["/?c1=ok", "/?c2=ok"] {
+        let mut tx = ms_p5_4.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert!(
+            tx.intervention().is_none(),
+            "P5-4: child of chained failed rule must be dropped ({uri})"
+        );
+    }
+
+    // P5-5: `failed_rule_declares_chain` arity, unquoted `msg:"..."`, `@geoLookup`,
+    // stray trailing tokens, unknown unquoted operator + operand, and UTF-8 after `\`.
+    let ms_p5_5 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS @contains supply chain\n\
+         SecRule ARGS:k1 \"@streq boom\" \"id:9550,phase:1,deny,status:403\"\n\
+         SecRule ARGS:x \"@badop 1\" id:9551,phase:1,deny,msg:\"bad,chain,word\"\n\
+         SecRule ARGS:k2 \"@streq boom\" \"id:9552,phase:1,deny,status:403\"\n\
+         SecRule REMOTE_ADDR @geoLookup \"id:9553,phase:1,pass,chain\"\n\
+             SecRule ARGS:c1 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS:x \"@badop 1\" \"id:9554,phase:1,deny,chain\" stray\n\
+             SecRule ARGS:c2 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS @badop 1 \"id:9555,phase:1,deny,chain\"\n\
+             SecRule ARGS:c3 \"@streq ok\" \"t:none\"\n\
+         SecRule ARGS:x \"@badop 1\" \"id:9556,phase:1,deny,msg:'\\é,chain'\"\n\
+         SecRule ARGS:k3 \"@streq boom\" \"id:9557,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    for uri in ["/?k1=boom", "/?k2=boom", "/?k3=boom"] {
+        let mut tx = ms_p5_5.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P5-5: non-chained failed rule must not drop following rule ({uri})"
+        );
+    }
+    for uri in ["/?c1=ok", "/?c2=ok", "/?c3=ok"] {
+        let mut tx = ms_p5_5.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert!(
+            tx.intervention().is_none(),
+            "P5-5: child of chained failed rule must be dropped ({uri})"
+        );
+    }
+
+    // P5-6: Dual-phase chained rule (`phase:1,phase:2,...,chain`) with
+    // `SecDefaultAction` uses last-wins phase (phase 2) consistently across
+    // parser and ruleset compiler so the chain is not severed.
+    let ms_p5_6 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecDefaultAction \"phase:1,log,auditlog,pass\"\n\
+         SecDefaultAction \"phase:2,log,auditlog,pass\"\n\
+         SecRule ARGS:a \"@streq 1\" \"id:9560,phase:1,phase:2,deny,status:403,chain\"\n\
+             SecRule ARGS:b \"@streq 2\" \"t:none\"",
+    )
+    .unwrap();
+    // Only `a=1` without `b=2` must NOT deny in either phase 1 or phase 2.
+    let mut tx_miss = ms_p5_6.new_transaction();
+    tx_miss.process_uri("/?a=1", "GET", "HTTP/1.1").unwrap();
+    tx_miss.process_request_headers().unwrap();
+    tx_miss.process_request_body().unwrap();
+    assert!(
+        tx_miss.intervention().is_none(),
+        "P5-6: dual-phase chain must require child rule (not fire prematurely)"
+    );
+    // Both `a=1&b=2` must deny in phase 2 (NOT phase 1).
+    let mut tx_hit = ms_p5_6.new_transaction();
+    tx_hit.process_uri("/?a=1&b=2", "GET", "HTTP/1.1").unwrap();
+    tx_hit.process_request_headers().unwrap();
+    assert!(
+        tx_hit.intervention().is_none(),
+        "P5-6: phase:1,phase:2 rule must run in effective phase 2 (last-wins)"
+    );
+    tx_hit.process_request_body().unwrap();
+    assert_eq!(
+        tx_hit.intervention().map(|i| i.status),
+        Some(403),
+        "P5-6: dual-phase chained rule must enforce in phase 2"
+    );
+}

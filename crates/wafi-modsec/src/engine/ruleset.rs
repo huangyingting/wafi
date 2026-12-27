@@ -434,10 +434,15 @@ impl CompiledRuleset {
             match &directive {
                 Directive::SecMarker(_) => {
                     chain_phase = None;
+                    pending_chain = None;
                 }
                 Directive::SecAction(action) => {
-                    // `SecAction` never continues or starts a chain.
+                    // `SecAction` never continues or starts a chain (clear
+                    // `pending_chain` before `if excluded { continue; }` so an
+                    // excluded SecAction cannot let a preceding dangling chain
+                    // hijack the following SecRule).
                     chain_phase = None;
+                    pending_chain = None;
                     if let Some(id) = extract_id(&action.actions) {
                         let starts = Phase::ALL
                             .map(|phase| ruleset.rules.by_phase.get(&phase).map_or(0, Vec::len));
@@ -448,6 +453,7 @@ impl CompiledRuleset {
                     if let Some(cp) = chain_phase {
                         if explicit_phase(&rule.actions).is_some_and(|p| p != cp) {
                             chain_phase = None;
+                            pending_chain = None;
                         }
                     }
                     let phase = chain_phase.unwrap_or_else(|| extract_phase(&rule.actions));
@@ -991,14 +997,15 @@ fn skip_after_marker(actions: &[Action]) -> Option<&str> {
     }
 }
 
-/// Extract an explicit `phase:` action from `actions`, if one is present.
+/// Extract the effective explicit `phase:` action from `actions` (last-wins,
+/// matching `merge_default_actions`), if one is present.
 fn explicit_phase(actions: &[Action]) -> Option<Phase> {
-    for action in actions {
-        if let Action::Metadata(MetadataAction::Phase(p)) = action {
-            return Some(Phase::from_number(*p).unwrap_or(Phase::RequestBody));
+    actions.iter().rev().find_map(|action| match action {
+        Action::Metadata(MetadataAction::Phase(p)) => {
+            Some(Phase::from_number(*p).unwrap_or(Phase::RequestBody))
         }
-    }
-    None
+        _ => None,
+    })
 }
 
 /// Extract phase from actions, defaulting to Phase 2.

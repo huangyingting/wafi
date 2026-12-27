@@ -318,6 +318,91 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     Ok(actions)
 }
 
+/// Whether a lexer-unescaped actions string declares `chain` under
+/// `parse_actions`'s exact non-backslash quote rules.
+///
+/// Returns `None` if an inner quote is unclosed or followed by non-whitespace
+/// characters before the next comma (e.g. a SecLang `msg:'Don\'t, chain'`
+/// whose `\'` was unescaped by the lexer into a bare `'`), signalling the
+/// caller to fall back to the escape-aware raw scanner `actions_declare_chain`.
+pub(crate) fn actions_declare_chain_lexed(input: &str) -> Option<bool> {
+    let normalized = normalize_line_continuations(input);
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut just_closed_quote = false;
+    let mut quote_char = '"';
+    let mut paren_depth: u32 = 0;
+    let mut found_chain = false;
+
+    let is_chain = |item: &str| {
+        let trimmed = item.trim();
+        let name = trimmed.split(':').next().unwrap_or("").trim();
+        name.eq_ignore_ascii_case("chain")
+    };
+
+    for c in normalized.chars() {
+        if just_closed_quote {
+            if c == ',' && paren_depth == 0 {
+                if is_chain(&current) {
+                    found_chain = true;
+                }
+                current.clear();
+                just_closed_quote = false;
+                continue;
+            }
+            if c.is_whitespace() {
+                current.push(c);
+                continue;
+            }
+            return None;
+        }
+        match c {
+            '"' | '\'' if !in_quotes => {
+                let starts_quoted_value = current
+                    .find(':')
+                    .is_some_and(|i| current[i + 1..].trim().is_empty());
+                if starts_quoted_value {
+                    in_quotes = true;
+                    quote_char = c;
+                    current.push(c);
+                } else {
+                    // Stray unquoted delimiter (e.g. `msg:'foo\', chain, bar'`
+                    // after lexer unescaping `\'` -> `'`): defer to raw
+                    // escape-aware scanner.
+                    return None;
+                }
+            }
+            c if in_quotes && c == quote_char => {
+                in_quotes = false;
+                just_closed_quote = true;
+                current.push(c);
+            }
+            '(' if !in_quotes => {
+                paren_depth += 1;
+                current.push(c);
+            }
+            ')' if !in_quotes => {
+                paren_depth = paren_depth.saturating_sub(1);
+                current.push(c);
+            }
+            ',' if !in_quotes && paren_depth == 0 => {
+                if is_chain(&current) {
+                    found_chain = true;
+                }
+                current.clear();
+            }
+            _ => current.push(c),
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    if is_chain(&current) {
+        found_chain = true;
+    }
+    Some(found_chain)
+}
+
 /// Whether a raw (pre-unescape) actions argument declares the `chain` flow
 /// action, respecting quotes, backslash escapes inside quotes (`\'`, `\"`,
 /// `\\`), and parentheses so quoted values like `msg:'Don\'t, chain'` or

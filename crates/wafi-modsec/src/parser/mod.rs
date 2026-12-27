@@ -1658,13 +1658,53 @@ fn glob_files(pattern: &str) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Mirror `Lexer::read_quoted_string` unescaping on a raw quoted token body so
+/// `actions_declare_chain_lexed` inspects the exact string `parse_actions`
+/// receives (avoiding double-unescaping on `msg:\"a\\\"` or `msg:'a\'`).
+fn unescape_quoted_like_lexer(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\n') => {
+                    while matches!(chars.peek(), Some(' ' | '\t')) {
+                        chars.next();
+                    }
+                }
+                Some('\r') => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    while matches!(chars.peek(), Some(' ' | '\t')) {
+                        chars.next();
+                    }
+                }
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Unescape outer-quote backslash sequences (`\"` inside `"..."` or `\'`
 /// inside `'...'`) while preserving inner-quote escapes (`\'` inside `"..."`,
 /// `\"` inside `'...'`) and doubled backslashes before non-outer quotes.
 ///
-/// Inside a raw string delimited by `quote`, any `quote` character is preceded
-/// by an odd number `2m + 1` of backslashes; outer lexing collapses those to
-/// `m` backslashes + `quote` (`\"` -> `"`, `\\\"` -> `\"`, `\\\\\"` -> `\\"`).
+/// Used only as a fallback when `actions_declare_chain_lexed` detects a broken
+/// inner quote (such as SecLang `msg:'Don\'t, chain'`).
 fn unescape_outer_quote(raw: &str, quote: u8) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
@@ -1694,36 +1734,30 @@ fn unescape_outer_quote(raw: &str, quote: u8) -> String {
     out
 }
 
-/// Whether an unquoted operator word like `@contains` or `!@ipMatch` names a
-/// known operator that requires an operand (so a following 3rd token is its
-/// operand rather than an actions list).
-fn is_known_operand_operator(token: &str) -> bool {
+enum UnquotedOperatorArity {
+    KnownNoArg,
+    KnownWithArg,
+    Unknown,
+}
+
+/// Classify an unquoted operator token like `@contains`, `@geoLookup`, or
+/// `@badop`, delegating directly to `OperatorName::requires_argument` so
+/// no-argument operators stay in sync.
+fn classify_unquoted_operator(token: &str) -> UnquotedOperatorArity {
     let stripped = token.strip_prefix('!').unwrap_or(token);
     let Some(name) = stripped.strip_prefix('@') else {
-        return false;
+        return UnquotedOperatorArity::Unknown;
     };
-    let Some(op) = OperatorName::from_str(name) else {
-        return false;
-    };
-    !matches!(
-        op,
-        OperatorName::DetectSqli
-            | OperatorName::DetectXss
-            | OperatorName::ValidateUrlEncoding
-            | OperatorName::ValidateUtf8Encoding
-            | OperatorName::NoMatch
-            | OperatorName::UnconditionalMatch
-    )
+    match OperatorName::from_str(name) {
+        Some(op) if op.requires_argument() => UnquotedOperatorArity::KnownWithArg,
+        Some(_) => UnquotedOperatorArity::KnownNoArg,
+        None => UnquotedOperatorArity::Unknown,
+    }
 }
 
 /// Whether a failed `SecRule`'s raw line declares the `chain` action in its
-/// actions argument (ignoring words inside `msg:`, operator operands, or
-/// trailing `#` comments). `SecAction` directives do not chain in this engine.
-///
-/// Mirrors `Lexer::read_word` for unquoted tokens (joining `\\\n`/`\\\r\n`
-/// continuations and keeping `:'...'` quoted collection keys intact) and
-/// unescapes only the outer delimiter quote of a quoted actions argument so
-/// both `msg:'Don\'t, chain'` and `msg:\"bad,chain,more\"` are parsed accurately.
+/// actions argument (ignoring words inside `msg:`, operator operands, stray
+/// trailing tokens, or `#` comments). `SecAction` directives do not chain.
 fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
     if is_sec_action {
         return false;
@@ -1752,13 +1786,16 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
             let start = i;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    i += 1;
+                    let ch = text[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
                     continue;
                 }
                 if bytes[i] == quote {
                     break;
                 }
-                i += 1;
+                let ch = text[i..].chars().next().unwrap();
+                i += ch.len_utf8();
             }
             tokens.push((text[start..i].to_owned(), Some(quote)));
             if i < bytes.len() && bytes[i] == quote {
@@ -1778,16 +1815,27 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
                         continue;
                     }
                 }
-                if b == b'\'' && word.contains(':') {
-                    // Quoted collection key (`ARGS:'/foo bar/'`): stays part
-                    // of the same token until the closing `'` or line end.
-                    word.push('\'');
+                if matches!(b, b'\'' | b'"') && word.contains(':') {
+                    // Quoted collection key (`ARGS:'/foo bar/'`) or quoted
+                    // value inside an unquoted action list
+                    // (`id:100,msg:"bad,chain"`): keep it attached to the same
+                    // token so it is never split into a fake trailing token.
+                    let q = b as char;
+                    word.push(q);
                     i += 1;
                     while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            word.push('\\');
+                            i += 1;
+                            let escaped = text[i..].chars().next().unwrap();
+                            word.push(escaped);
+                            i += escaped.len_utf8();
+                            continue;
+                        }
                         let ch = text[i..].chars().next().unwrap();
                         word.push(ch);
                         i += ch.len_utf8();
-                        if ch == '\'' {
+                        if ch == q {
                             break;
                         }
                     }
@@ -1803,29 +1851,82 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
             tokens.push((word, None));
         }
     }
-    let actions = match tokens.len() {
-        0..=2 => None,
-        3 => {
-            if tokens[1].1.is_none() && is_known_operand_operator(&tokens[1].0) {
-                None
+    if tokens.len() < 3 {
+        return false;
+    }
+
+    let eval_action_at = |idx: usize| -> bool {
+        let Some((raw, outer_quote)) = tokens.get(idx) else {
+            return false;
+        };
+        if let Some(q) = outer_quote {
+            let lexed = unescape_quoted_like_lexer(raw);
+            action::actions_declare_chain_lexed(&lexed)
+                .unwrap_or_else(|| action::actions_declare_chain(&unescape_outer_quote(raw, *q)))
+        } else {
+            // Re-join unquoted comma-separated action tokens (`id:100, phase:1, chain`)
+            // while stopping before any unrelated trailing non-comma token.
+            let mut joined = raw.clone();
+            let mut next = idx + 1;
+            while next < tokens.len()
+                && tokens[next].1.is_none()
+                && (joined.ends_with(',') || tokens[next].0.starts_with(','))
+            {
+                joined.push(' ');
+                joined.push_str(&tokens[next].0);
+                next += 1;
+            }
+            action::actions_declare_chain(&joined)
+        }
+    };
+
+    let looks_like_actions = |(raw, outer_quote): &(String, Option<u8>)| -> bool {
+        outer_quote.is_some() || raw.contains(':') || raw.contains(',')
+    };
+
+    if tokens[1].1.is_some() {
+        // Quoted operator (`"@op arg"`): actions are strictly `tokens[2]`.
+        return eval_action_at(2);
+    }
+    match classify_unquoted_operator(&tokens[1].0) {
+        UnquotedOperatorArity::KnownNoArg => {
+            // Known no-argument operator (`@geoLookup`, `@detectSQLi`, etc.):
+            // actions are strictly `tokens[2]`.
+            eval_action_at(2)
+        }
+        UnquotedOperatorArity::KnownWithArg => {
+            // Known operand-requiring operator (`@ipMatch 10.0.0.1 ...`):
+            // only treat `tokens[3]` as actions if it is quoted or contains
+            // action syntax (`:` or `,`), never a bare multi-word operand like
+            // `SecRule ARGS @contains supply chain`.
+            if tokens.len() >= 4 && looks_like_actions(&tokens[3]) {
+                eval_action_at(3)
             } else {
-                Some(&tokens[2])
+                false
             }
         }
-        _ => tokens.last(),
-    };
-    actions.is_some_and(|(raw, outer_quote)| match outer_quote {
-        Some(q) => action::actions_declare_chain(&unescape_outer_quote(raw, *q)),
-        None => action::actions_declare_chain(raw),
-    })
+        UnquotedOperatorArity::Unknown => {
+            // Unknown unquoted operator (`@badop` or bare regex): could take
+            // an unquoted operand (`SecRule ARGS @badop 1 "id:1,chain"`) or
+            // none (`SecRule ARGS @badop "id:1,chain"`).
+            if looks_like_actions(&tokens[2]) {
+                eval_action_at(2)
+            } else if tokens.len() >= 4 && looks_like_actions(&tokens[3]) {
+                eval_action_at(3)
+            } else {
+                false
+            }
+        }
+    }
 }
 
 /// The phase ModSecurity assigns when a rule does not name one.
 const DEFAULT_PHASE: u8 = 2;
 
-/// Phase named by a `phase:` action, if any.
+/// Effective phase named by a `phase:` action (last-wins, matching
+/// `merge_default_actions`), if any.
 fn phase_of(actions: &[Action]) -> Option<u8> {
-    actions.iter().find_map(|a| match a {
+    actions.iter().rev().find_map(|a| match a {
         Action::Metadata(MetadataAction::Phase(p)) => Some(*p),
         _ => None,
     })

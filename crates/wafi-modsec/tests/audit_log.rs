@@ -1120,3 +1120,297 @@ fn pass4_audit_sanitise_completeness_invariants() {
         );
     }
 }
+
+/// Pass-5 audit-log redaction invariants (P5-7..P5-13).
+#[test]
+fn pass5_audit_redaction_invariants() {
+    let dir = scratch("pass5-audit");
+
+    // P5-7: Multipart fallback handles duplicate `name=`, duplicate
+    // `Content-Disposition`, unquoted apostrophes (`filename=Bob's.txt`),
+    // and backslash-escaped single quotes (`filename='a\'b;c'`) even after an
+    // early fatal multipart parser abort.
+    {
+        let log = dir.join("p57-mp-fallback.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /m\" \"id:9570,phase:1,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let body = concat!(
+            "--b57\r\n",
+            "BadHeaderWithoutColon\r\n\r\nabort\r\n",
+            "--b57\r\n",
+            "Content-Disposition: form-data; name=\"benign\"; name=\"password\"\r\n\r\n",
+            "P57_DUP_NAME\r\n",
+            "--b57\r\n",
+            "Content-Disposition: form-data; name=\"benign\"\r\n",
+            "Content-Disposition: form-data; name=\"password\"\r\n\r\n",
+            "P57_DUP_CD\r\n",
+            "--b57\r\n",
+            "Content-Disposition: form-data; filename=Bob's.txt; name=\"password\"\r\n\r\n",
+            "P57_UNQUOTED_APOS\r\n",
+            "--b57\r\n",
+            "Content-Disposition: form-data; filename='a\\'b;c'; name=\"password\"\r\n\r\n",
+            "P57_ESCAPED_SQUOTE\r\n",
+            "--b57--\r\n",
+        );
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/m", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b57")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        for secret in [
+            "P57_DUP_NAME",
+            "P57_DUP_CD",
+            "P57_UNQUOTED_APOS",
+            "P57_ESCAPED_SQUOTE",
+        ] {
+            assert!(
+                !text.contains(secret),
+                "P5-7 multipart fallback leaked {secret}:\n{text}"
+            );
+        }
+    }
+
+    // P5-8: Duplicate `boundary=` parameters, multiple multipart `Content-Type`
+    // headers, and conflicting cross-type `Content-Type` headers (`application/xml`
+    // + `application/json`) must all redact the body.
+    for (idx, (cts, body, secret)) in [
+        (
+            vec!["multipart/form-data; boundary=FAKE; boundary=REAL"],
+            b"--REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP58_DUP_BOUNDARY\r\n--REAL--\r\n"
+                .as_slice(),
+            "P58_DUP_BOUNDARY",
+        ),
+        (
+            vec![
+                "multipart/form-data; boundary=B1",
+                "multipart/form-data; boundary=B2",
+            ],
+            b"--B2\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP58_MULTI_MP_CT\r\n--B2--\r\n"
+                .as_slice(),
+            "P58_MULTI_MP_CT",
+        ),
+        (
+            vec!["application/xml", "application/json"],
+            br#"{"password":"P58_CONFLICT_JSON"}"#.as_slice(),
+            "P58_CONFLICT_JSON",
+        ),
+        (
+            vec!["application/json", "application/xml"],
+            b"<root><password>P58_CONFLICT_XML</password></root>".as_slice(),
+            "P58_CONFLICT_XML",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let log = dir.join(format!("p58-{idx}.log"));
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /c\" \"id:9580,phase:1,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/c", "POST", "HTTP/1.1").unwrap();
+        for ct in cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains(secret),
+            "P5-8 multi/conflicting Content-Type leaked {secret} (case {idx}):\n{text}"
+        );
+    }
+
+    // P5-9: XML `sanitiseMatchedBytes` with zero-padded numeric entities,
+    // comment/PI-split text nodes, and XML 1.0 §3.3.3 attribute whitespace.
+    {
+        let log = dir.join("p59-xml-decode.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule XML:/* \"@rx ^CARD_\" \"id:9590,phase:2,pass,auditlog,sanitiseMatchedBytes:0/4\"\n\
+             SecRule XML://@* \"@rx ^ATTR_\" \"id:9591,phase:2,pass,auditlog,sanitiseMatchedBytes:0/4\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/x", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(
+            b"<req>\
+              <a>CARD_&#00000000000057;111_4242</a>\
+              <b>CARD_222<!--split-->333_4242</b>\
+              <c>CARD_444<?pi split?>555_4242</c>\
+              <d tok=\"ATTR_666\t777\n888_4242\"/>\
+              </req>",
+        )
+        .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        for leaked in [
+            "&#00000000000057;",
+            "111_",
+            "222",
+            "333_",
+            "444",
+            "555_",
+            "666",
+            "777",
+            "888_",
+        ] {
+            assert!(
+                !text.contains(leaked),
+                "P5-9 XML decode_xml_with_spans leaked {leaked}:\n{text}"
+            );
+        }
+        assert!(text.contains("4242"), "P5-9 keep_tail=4 should remain");
+    }
+
+    // P5-10: RFC 3986 URI path secret containing BOTH literal `+` and `%XX`.
+    {
+        let log = dir.join("p510-path-plus-pct.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@restpath /users/{{email}}/reset\" \"id:95100,phase:1,pass\"\n\
+             SecRule ARGS_PATH:email \"@rx .\" \"id:95101,phase:1,pass,auditlog,sanitiseMatched\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/users/alice+vip%40corp.com/reset", "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("alice+vip") && !text.contains("corp.com"),
+            "P5-10 RFC 3986 path secret with `+` and `%40` leaked:\n{text}"
+        );
+    }
+
+    // P5-11: `mask_json_flat_fallback` preserves V1 array indices (`.0`, `.1`)
+    // and masks bare scalar/object elements directly inside arrays without
+    // over-masking non-targeted indices.
+    {
+        let log = dir.join("p511-json-arr-idx.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /j\" \"id:95110,phase:2,pass,auditlog,\
+             sanitiseArg:json.passwords.0,sanitiseArg:json.users.0.token,sanitiseArg:json.pins.0\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/j", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/json")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(
+            br#"{"passwords":["P511_PASS_0","KEEP_PASS_1"],"users":[{"token":"P511_TOK_0"},{"token":"KEEP_TOK_1"}],"pins":[987654,111222]} trailing"#,
+        )
+        .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        for leaked in ["P511_PASS_0", "P511_TOK_0", "987654"] {
+            assert!(
+                !text.contains(leaked),
+                "P5-11 JSON fallback array index leaked {leaked}:\n{text}"
+            );
+        }
+        for kept in ["KEEP_PASS_1", "KEEP_TOK_1", "111222"] {
+            assert!(
+                text.contains(kept),
+                "P5-11 JSON fallback over-masked non-targeted sibling {kept}:\n{text}"
+            );
+        }
+    }
+
+    // P5-12: Dotted nested JSON keys (`{"data":{"user.password":"..."}}`) under
+    // `sanitiseArg:user.password`.
+    {
+        let log = dir.join("p512-dotted-json.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /d\" \"id:95120,phase:2,pass,auditlog,sanitiseArg:user.password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/d", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/json")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(br#"{"data":{"user.password":"P512_DOTTED_SECRET"}}"#)
+            .unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("P512_DOTTED_SECRET"),
+            "P5-12 dotted nested JSON key leaked:\n{text}"
+        );
+    }
+
+    // P5-13: `RESPONSE_ARGS` pre-transform secret redaction under
+    // `sanitiseMatched` and `sanitiseMatchedBytes` in Part E (`RESPONSE_BODY`)
+    // and Part H (`msg`/`logdata`).
+    {
+        let log = dir.join("p513-resp-args.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecResponseBodyAccess On\n\
+             SecResponseBodyMimeType application/json\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCEFHZ\n\
+             SecRule RESPONSE_HEADERS:Content-Type \"@contains json\" \
+               \"id:95130,phase:3,pass,nolog,ctl:responseBodyProcessor=JSON\"\n\
+             SecRule RESPONSE_ARGS:json.secret \"@rx ^P513_\" \
+               \"id:95131,phase:4,pass,auditlog,t:removeWhitespace,msg:'secret=%{{MATCHED_VAR}}',sanitiseMatched\"\n\
+             SecRule RESPONSE_ARGS:json.card \"@rx ^P513_\" \
+               \"id:95132,phase:4,pass,auditlog,t:removeWhitespace,sanitiseMatchedBytes:0/4\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/api", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        tx.add_response_header("Content-Type", "application/json")
+            .unwrap();
+        tx.process_response_headers().unwrap();
+        tx.append_response_body(
+            br#"{"secret":"P 5 1 3 _ F U L L","card":"P 5 1 3 _ C A R D _ 9999"}"#,
+        )
+        .unwrap();
+        tx.process_response_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(
+            !text.contains("P 5 1 3 _ F U L L")
+                && !text.contains("P513_FULL")
+                && !text.contains("C A R D")
+                && !text.contains("P513_CARD")
+                && text.contains("9999"),
+            "P5-13 RESPONSE_ARGS pre-transform redaction failed:\n{text}"
+        );
+    }
+}
