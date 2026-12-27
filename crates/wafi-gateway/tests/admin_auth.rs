@@ -176,19 +176,23 @@ impl Admin {
         req.send().await.unwrap().status().as_u16()
     }
 
-    async fn audit(&self) -> Vec<Value> {
-        for _ in 0..50 {
+    /// The audit log's events once `ready` holds for them (events are
+    /// written in the background, one after another), or what there is
+    /// after 5 s.
+    async fn audit_until(&self, ready: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let mut events = Vec::new();
+        for _ in 0..100 {
             let text = std::fs::read_to_string(self.dir.join("audit.jsonl")).unwrap_or_default();
-            let events: Vec<Value> = text
+            events = text
                 .lines()
                 .filter_map(|l| wafi_common::json::from_str(l).ok())
                 .collect();
-            if events.iter().any(|e| e["operator"].is_string()) {
-                return events;
+            if ready(&events) {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        vec![]
+        events
     }
 }
 
@@ -278,23 +282,23 @@ async fn roles_decide_what_operators_may_do() {
     assert_eq!(who["role"], "operator");
     assert_eq!(who["name"], "bob@example.com");
 
-    // Every write is audited with who made it.
-    let events = admin.audit().await;
-    let writes: Vec<&Value> = events.iter().filter(|e| e["action"] == "admin").collect();
-    assert!(writes.iter().any(|e| {
-        e["path"] == ban
+    // Every write is audited with who made it. The events are written in
+    // the background: wait for both, not just the first.
+    let oidc_ban = |e: &Value| {
+        e["action"] == "admin"
+            && e["path"] == ban
             && e["method"] == "PUT"
             && e["status"] == 200
             && e["operator"]
                 .as_str()
-                .unwrap()
-                .starts_with("bob@example.com (oidc:")
-    }));
-    assert!(
-        writes
-            .iter()
-            .any(|e| e["operator"] == "admin token (token)")
-    );
+                .is_some_and(|o| o.starts_with("bob@example.com (oidc:"))
+    };
+    let token_write = |e: &Value| e["action"] == "admin" && e["operator"] == "admin token (token)";
+    let events = admin
+        .audit_until(|events| events.iter().any(oidc_ban) && events.iter().any(token_write))
+        .await;
+    assert!(events.iter().any(oidc_ban), "{events:?}");
+    assert!(events.iter().any(token_write), "{events:?}");
 }
 
 #[tokio::test]
@@ -432,12 +436,11 @@ async fn the_console_signs_operators_in() {
         .await
         .unwrap();
     assert_eq!(replayed.status(), 401);
-    let events = admin.audit().await;
-    assert!(
-        events
-            .iter()
-            .any(|e| e["action"] == "sign_in" && e["detail"] == "operator")
-    );
+    let signed_in = |e: &Value| e["action"] == "sign_in" && e["detail"] == "operator";
+    let events = admin
+        .audit_until(|events| events.iter().any(signed_in))
+        .await;
+    assert!(events.iter().any(signed_in), "{events:?}");
 }
 
 #[tokio::test]

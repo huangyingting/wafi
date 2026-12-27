@@ -156,8 +156,7 @@ fuzz/run.sh 60                          # every target, a minute each
   builds; debug builds get more where frames are larger.
 - **Flaky (timing) tests** that pass on rerun under load:
   `deployments_share_threat_intelligence`,
-  `virtual_patches_detect_then_block`, `http3_serves_the_same_router`,
-  `admin_auth::roles_decide_what_operators_may_do`.
+  `virtual_patches_detect_then_block`, `http3_serves_the_same_router`.
 - Full details: docs/testing.md.
 
 ## 7. Profiling
