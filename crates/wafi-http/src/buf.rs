@@ -57,6 +57,34 @@ impl Drop for PooledBuf {
     }
 }
 
+impl PooledBuf {
+    /// Give the allocation back to this thread's pool, as between requests:
+    /// an idle connection then holds no write buffer. [`Self::ensure`] takes
+    /// one again.
+    #[inline]
+    pub fn release(&mut self) {
+        if self.0.capacity() != 0 {
+            put_buf(std::mem::take(&mut self.0));
+        }
+    }
+
+    /// Hold a pooled allocation again after [`Self::release`].
+    #[inline]
+    pub fn ensure(&mut self) {
+        if self.0.capacity() == 0 {
+            self.0 = take_buf();
+        }
+    }
+
+    /// [`Self::ensure`], with a large (32 KiB) allocation.
+    #[inline]
+    pub fn ensure_large(&mut self) {
+        if self.0.capacity() == 0 {
+            self.0 = take_large_buf();
+        }
+    }
+}
+
 /// Default initial buffer capacity for HTTP/1.1 connection read/write buffers
 /// (headers + small <= 2 KiB coalesced bodies; larger payloads go vectored).
 pub const DEFAULT_BUF_CAP: usize = 8 * 1024;
@@ -122,6 +150,16 @@ pub fn put_buf(mut buf: Vec<u8>) {
 pub struct ConnBuf {
     buf: Vec<u8>,
     pos: usize,
+    /// Which pool an allocation comes from once [`Self::release`] gave one
+    /// back.
+    large: bool,
+}
+
+thread_local! {
+    /// Where [`ConnBuf::read_more_lazy`] reads while it holds no buffer.
+    /// `AsyncRead::poll_read` uses the buffer it is given only during the
+    /// call, so one area serves every connection a thread polls.
+    static SCRATCH: RefCell<Box<[u8]>> = RefCell::new(vec![0; LARGE_BUF_CAP].into_boxed_slice());
 }
 
 impl ConnBuf {
@@ -130,6 +168,7 @@ impl ConnBuf {
         Self {
             buf: take_buf(),
             pos: 0,
+            large: false,
         }
     }
 
@@ -138,6 +177,7 @@ impl ConnBuf {
         Self {
             buf: take_large_buf(),
             pos: 0,
+            large: true,
         }
     }
 
@@ -147,7 +187,32 @@ impl ConnBuf {
         if buf.capacity() < cap {
             buf.reserve(cap - buf.len());
         }
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            large: false,
+        }
+    }
+
+    /// Give the allocation back to this thread's pool when nothing unread is
+    /// in it (a connection between requests); the next read takes one again.
+    #[inline]
+    pub fn release(&mut self) {
+        if self.is_empty() && self.buf.capacity() != 0 {
+            self.pos = 0;
+            put_buf(std::mem::take(&mut self.buf));
+        }
+    }
+
+    #[inline]
+    fn acquire(&mut self) {
+        if self.buf.capacity() == 0 {
+            self.buf = if self.large {
+                take_large_buf()
+            } else {
+                take_buf()
+            };
+        }
     }
 
     /// Unread bytes currently buffered.
@@ -218,6 +283,7 @@ impl ConnBuf {
     /// reallocating.
     #[inline]
     pub fn ensure_spare(&mut self, min_spare: usize) {
+        self.acquire();
         let spare = self.buf.capacity() - self.buf.len();
         if spare >= min_spare {
             return;
@@ -241,6 +307,70 @@ impl ConnBuf {
     ) -> io::Result<usize> {
         self.ensure_spare(min_spare);
         io.read_buf(&mut self.buf).await
+    }
+
+    /// [`Self::read_more`], holding no buffer while it waits when nothing
+    /// unread is buffered: the allocation goes back to the thread's pool,
+    /// the read lands in the thread's scratch area, and what arrives is
+    /// copied into a pooled buffer taken then. Idle keep-alive connections
+    /// and requests waiting for an upstream's answer then hold no buffer,
+    /// as in nginx, for one copy of each read that ends a wait.
+    pub async fn read_more_lazy<R: AsyncRead + Unpin>(
+        &mut self,
+        io: &mut R,
+        min_spare: usize,
+    ) -> io::Result<usize> {
+        if !self.is_empty() {
+            return self.read_more(io, min_spare).await;
+        }
+        self.release();
+        std::future::poll_fn(|cx| self.poll_read_scratch(cx, io)).await
+    }
+
+    /// Poll-based [`Self::read_more_lazy`], for connection state machines.
+    #[inline]
+    pub fn poll_read_more_lazy<R: AsyncRead + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        io: &mut R,
+        min_spare: usize,
+    ) -> Poll<io::Result<usize>> {
+        if !self.is_empty() {
+            return self.poll_read_more(cx, io, min_spare);
+        }
+        self.release();
+        self.poll_read_scratch(cx, io)
+    }
+
+    fn poll_read_scratch<R: AsyncRead + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        io: &mut R,
+    ) -> Poll<io::Result<usize>> {
+        let polled = SCRATCH.try_with(|scratch| {
+            let mut scratch = scratch.try_borrow_mut().ok()?;
+            let mut read = tokio::io::ReadBuf::new(&mut scratch[..]);
+            Some(
+                match std::pin::Pin::new(&mut *io).poll_read(cx, &mut read) {
+                    Poll::Ready(Ok(())) => {
+                        let got = read.filled();
+                        if !got.is_empty() {
+                            self.acquire();
+                            self.buf.extend_from_slice(got);
+                        }
+                        Poll::Ready(Ok(got.len()))
+                    }
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Pending => Poll::Pending,
+                },
+            )
+        });
+        match polled {
+            Ok(Some(poll)) => poll,
+            // The scratch area is gone (thread teardown) or in use: read the
+            // usual way.
+            _ => self.poll_read_more(cx, io, DEFAULT_BUF_CAP / 2),
+        }
     }
 
     /// Poll-based version of [`Self::read_more`] for `http_body::Body::poll_frame`
@@ -347,6 +477,69 @@ impl Drop for ConnBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_waiting_connection_holds_no_buffer() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut b = ConnBuf::new_large();
+        // Nothing buffered: the wait holds no allocation, and what arrives is
+        // all there afterwards, in a buffer from the right pool.
+        let read = tokio::spawn(async move {
+            let n = b.read_more_lazy(&mut server, 4096).await.unwrap();
+            (b, n, server)
+        });
+        tokio::task::yield_now().await;
+        let payload: Vec<u8> = (0..40_000u32).map(|i| i as u8).collect();
+        client.write_all(&payload).await.unwrap();
+        let (mut b, n, mut server) = read.await.unwrap();
+        assert!(n > 0 && n <= LARGE_BUF_CAP);
+        assert_eq!(b.filled(), &payload[..n]);
+        assert!(b.buf.capacity() >= LARGE_BUF_CAP);
+        // Bytes still unread: the next read appends to them, the usual way.
+        let mut got = n;
+        while got < payload.len() {
+            got += b.read_more_lazy(&mut server, 4096).await.unwrap();
+        }
+        assert_eq!(b.filled(), &payload[..]);
+        // Consumed: released, then taken again only when bytes come.
+        b.consume(payload.len());
+        b.release();
+        assert_eq!(b.buf.capacity(), 0);
+        assert!(b.filled().is_empty());
+        client.write_all(b"GET").await.unwrap();
+        assert_eq!(b.read_more_lazy(&mut server, 4096).await.unwrap(), 3);
+        assert_eq!(b.filled(), b"GET");
+        // EOF with nothing buffered reads 0 and holds no buffer.
+        b.consume(3);
+        drop(client);
+        assert_eq!(b.read_more_lazy(&mut server, 4096).await.unwrap(), 0);
+        assert_eq!(b.buf.capacity(), 0);
+    }
+
+    #[test]
+    fn released_buffers_come_back_on_demand() {
+        let mut w = PooledBuf::new();
+        w.extend_from_slice(b"response");
+        w.clear();
+        w.release();
+        assert_eq!(w.capacity(), 0);
+        w.ensure();
+        assert!(w.capacity() >= DEFAULT_BUF_CAP);
+        w.release();
+        w.ensure_large();
+        assert!(w.capacity() >= LARGE_BUF_CAP);
+        // A buffer with unread bytes is never released.
+        let mut r = ConnBuf::new();
+        r.extend_from_slice(b"pipelined");
+        r.release();
+        assert_eq!(r.filled(), b"pipelined");
+        // ensure_spare takes a buffer again after a release.
+        r.consume(9);
+        r.release();
+        r.ensure_spare(100);
+        assert!(r.buf.capacity() >= DEFAULT_BUF_CAP);
+    }
 
     #[test]
     fn consume_and_compact_keep_allocation() {

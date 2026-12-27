@@ -258,7 +258,10 @@ where
         }
 
         // 1. Read the next request head (with header_read_timeout once bytes arrive,
-        //    or immediately for a brand-new connection).
+        //    or immediately for a brand-new connection). While it waits, the
+        //    connection holds no buffer: the write buffer goes back to the
+        //    thread's pool here, the read buffer in `read_more_lazy`.
+        write_buf.release();
         let head = match read_request_head(
             &mut io,
             &mut read_buf,
@@ -270,7 +273,10 @@ where
         )
         .await?
         {
-            ReadHeadOutcome::Parsed(head) => head,
+            ReadHeadOutcome::Parsed(head) => {
+                write_buf.ensure();
+                head
+            }
             ReadHeadOutcome::Closed => return Ok(()),
             ReadHeadOutcome::ProtocolError(status) => {
                 let _ = write_error_response(&mut io, &mut write_buf, status).await;
@@ -577,7 +583,7 @@ where
         let read_res = match (header_deadline, *drain_deadline, idle_deadline) {
             (Some(hdl), _, idl) => {
                 let effective = idl.map_or(hdl, |i| i.min(hdl));
-                match tokio::time::timeout_at(effective, read_buf.read_more(io, 4096)).await {
+                match tokio::time::timeout_at(effective, read_buf.read_more_lazy(io, 4096)).await {
                     Ok(res) => res,
                     Err(_) => {
                         return Ok(if read_buf.is_empty() {
@@ -590,7 +596,7 @@ where
             }
             (None, Some(ddl), idl) => {
                 let effective = idl.map_or(ddl, |i| i.min(ddl));
-                match tokio::time::timeout_at(effective, read_buf.read_more(io, 4096)).await {
+                match tokio::time::timeout_at(effective, read_buf.read_more_lazy(io, 4096)).await {
                     Ok(res) => res,
                     Err(_) => {
                         if idl.is_some_and(|i| i <= ddl) || requests_served > 0 {
@@ -607,7 +613,7 @@ where
                 // Wait for incoming bytes, idle deadline, or drain signal.
                 tokio::select! {
                     biased;
-                    res = tokio::time::timeout_at(idl, read_buf.read_more(io, 4096)) => {
+                    res = tokio::time::timeout_at(idl, read_buf.read_more_lazy(io, 4096)) => {
                         match res {
                             Ok(r) => r,
                             Err(_) => return Ok(ReadHeadOutcome::Closed),
@@ -627,7 +633,7 @@ where
                 // Wait for either incoming bytes or the drain signal.
                 tokio::select! {
                     biased;
-                    res = read_buf.read_more(io, 4096) => res,
+                    res = read_buf.read_more_lazy(io, 4096) => res,
                     draining = drain_wait.as_mut() => {
                         if draining.is_ok() {
                             *drain_deadline = Some(tokio::time::Instant::now() + cfg.drain_grace);

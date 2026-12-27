@@ -641,11 +641,15 @@ fn checkout(key: &PoolKey, policy: PoolPolicy) -> Option<UpstreamConn> {
     .flatten()
 }
 
-fn checkin(key: PoolKey, conn: UpstreamConn, policy: PoolPolicy) {
+fn checkin(key: PoolKey, mut conn: UpstreamConn, policy: PoolPolicy) {
     // Security invariant: never pool a connection with leftover unread bytes.
     if !conn.read_buf.is_empty() || policy.max_idle_per_origin == 0 {
         return;
     }
+    // An idle connection keeps no buffers: they go back to the thread's pool
+    // and the next request takes them again.
+    conn.read_buf.release();
+    conn.write_buf.release();
     let now = Instant::now();
     if policy
         .max_conn_lifetime
@@ -1340,6 +1344,7 @@ where
     B: HttpBody<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    conn.write_buf.ensure();
     conn.write_buf.clear();
     let streaming_len = if let Some(b) = buffered_body {
         Some(b.len() as u64)
@@ -1401,7 +1406,10 @@ where
     }
 
     // Read response head, skipping any `1xx` interim responses (except `101`,
-    // which is rejected on ordinary non-upgrade requests).
+    // which is rejected on ordinary non-upgrade requests). The request is
+    // out: while the upstream thinks, the connection holds no buffer (the
+    // read buffer is released in `read_more_lazy`).
+    conn.write_buf.release();
     let mut first_read = true;
     loop {
         if !conn.read_buf.is_empty() {
@@ -1449,7 +1457,7 @@ where
         }
         let n = conn
             .read_buf
-            .read_more(&mut conn.io, 4096)
+            .read_more_lazy(&mut conn.io, 4096)
             .await
             .map_err(|e| {
                 if first_read {
@@ -1778,6 +1786,7 @@ pub async fn upgrade(
     let req = builder.body(()).map_err(|e| Error::Failed(e.into()))?;
     let (parts, _) = req.into_parts();
 
+    conn.write_buf.ensure();
     conn.write_buf.clear();
     write_request_head(&mut conn.write_buf, origin, &parts, Some(0)).map_err(Error::Failed)?;
     conn.io

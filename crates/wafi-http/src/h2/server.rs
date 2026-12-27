@@ -918,7 +918,18 @@ where
         let mut timer = Box::pin(tokio::time::sleep(Duration::from_secs(3600)));
         let mut armed_deadline: Option<Instant> = None;
 
-        std::future::poll_fn(|cx| self.poll_loop(cx, &mut timer, &mut armed_deadline)).await
+        std::future::poll_fn(|cx| {
+            // Every frame is written while the connection is polled: between
+            // polls, with nothing left to send, the write buffer goes back to
+            // the thread's pool, so an idle connection holds none.
+            self.write_buf.ensure_large();
+            let polled = self.poll_loop(cx, &mut timer, &mut armed_deadline);
+            if polled.is_pending() && self.write_buf.is_empty() {
+                self.write_buf.release();
+            }
+            polled
+        })
+        .await
     }
 
     fn poll_loop(
@@ -963,7 +974,10 @@ where
             //    isn't past our hard memory cap.
             if !self.read_eof && self.pending_write_bytes() < WRITE_BUF_HARD_CAP {
                 let min_spare = self.desired_read_spare();
-                match self.read_buf.poll_read_more(cx, &mut self.io, min_spare) {
+                match self
+                    .read_buf
+                    .poll_read_more_lazy(cx, &mut self.io, min_spare)
+                {
                     Poll::Ready(Ok(0)) => {
                         self.read_eof = true;
                         self.on_read_eof();
@@ -1051,6 +1065,7 @@ where
     }
 
     async fn finish_shutdown(&mut self, run_res: io::Result<()>) -> io::Result<()> {
+        self.write_buf.ensure_large();
         // Abort active handlers before flushing terminal GOAWAY.
         if self.terminal_goaway.is_some() || run_res.is_err() {
             self.abort_all_active_streams();
