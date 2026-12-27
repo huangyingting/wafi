@@ -145,6 +145,8 @@ Each is in the `.known` ratchets with its reason.
 | Urlencoded body arguments over SecArgumentsLimit are a body error (REQBODY_ERROR) | v3 drops them unreported; Coraza as here | they would go uninspected |
 | SecArgumentsLimit counts the query's and the body's arguments together | Coraza counts each source apart | as v3; a long query leaves less room for the body, which then errs |
 | `@inspectFile` kills a program after 10 s (a match) | v3 waits for it | a request is not held forever |
+| A urlencoded, JSON or XML body over SecRequestBodyNoFilesLimit gets SecRequestBodyLimitAction once phase 2's rules have run and none decided: Reject (also when unset) refuses it, ProcessPartial inspects its first bytes | v3 leaves it unparsed and to a rule on REQBODY_ERROR (as here when such a rule decides); ModSecurity v2 and Coraza reject it | without the rule, the body passed uninspected |
+| A multipart part a missing final boundary or an error cuts short keeps what it held and is inspected; the body is still REQBODY_ERROR | v3 drops the body's parts | backends (PHP, Go's `mime/multipart`) read them |
 | A raw `#` ends the request target (URI_PARSE_ERROR is set) | Coraza keeps the query after it | rules written for v3 match the values without it; a rule can reject on the flag |
 | REQBODY_PROCESSOR_ERROR is REQBODY_ERROR | Coraza leaves it 0 for arguments over the limit | a rule blocking on it keeps blocking |
 | A `ctl:ruleEngine=On` after `Off` turns the engine back on | Coraza keeps it off for the transaction | the rules after it still run |
