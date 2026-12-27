@@ -15,24 +15,94 @@
 //! [`Current::load_full`] gives an `Arc` to keep across `.await`).
 //!
 //! A thread's handle keeps the value it last read alive until it reads
-//! again (or exits).
+//! again (or exits). When a cell is dropped after having been loaded, a
+//! global retirement epoch is bumped so other threads reclaim its cached
+//! handle on their next load of any cell, and the cell's slot id is
+//! recycled for future cells.
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Handle = Rc<dyn Any>;
 
-thread_local! {
-    /// This thread's handles, by cell id: (generation, `Arc<V>`).
-    static HANDLES: RefCell<Vec<Option<(u64, Handle)>>> = const { RefCell::new(Vec::new()) };
+struct SlotEntry {
+    uid: u64,
+    generation: u64,
+    handle: Handle,
 }
 
-/// A value, its generation, and its id among cells.
+struct ThreadCache {
+    retire_epoch: u64,
+    slots: Vec<Option<SlotEntry>>,
+}
+
+struct SlotAlloc {
+    next_uid: u64,
+    retire_epoch: u64,
+    live_uids: Vec<u64>,
+    free: BinaryHeap<Reverse<usize>>,
+}
+
+static RETIRE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static ALLOC: Mutex<SlotAlloc> = Mutex::new(SlotAlloc {
+    next_uid: 1,
+    retire_epoch: 0,
+    live_uids: Vec::new(),
+    free: BinaryHeap::new(),
+});
+
+fn alloc_lock() -> std::sync::MutexGuard<'static, SlotAlloc> {
+    ALLOC.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+thread_local! {
+    /// This thread's cached handles, indexed by recycled cell slot id.
+    static HANDLES: RefCell<ThreadCache> = const {
+        RefCell::new(ThreadCache {
+            retire_epoch: 0,
+            slots: Vec::new(),
+        })
+    };
+}
+
+/// Evict any cached handles on this thread whose owning cell has been dropped,
+/// dropping the handles only after both `ALLOC` and `HANDLES` are released so
+/// nested `Current` destructors can never re-enter `HANDLES.borrow_mut()`.
+#[cold]
+fn sweep_retired() {
+    let stale = HANDLES.try_with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let alloc = alloc_lock();
+        let synced_epoch = alloc.retire_epoch;
+        let mut stale = Vec::new();
+        for (id, slot) in cache.slots.iter_mut().enumerate() {
+            if let Some(entry) = slot
+                && alloc.live_uids.get(id).copied().unwrap_or(0) != entry.uid
+                && let Some(removed) = slot.take()
+            {
+                stale.push(removed.handle);
+            }
+        }
+        while matches!(cache.slots.last(), Some(None)) {
+            cache.slots.pop();
+        }
+        cache.retire_epoch = synced_epoch;
+        drop(alloc);
+        stale
+    });
+    drop(stale);
+}
+
+/// A value, its generation, its recycled slot id, and its unique cell id.
 struct Cell<V> {
     id: usize,
+    uid: u64,
+    ever_loaded: AtomicBool,
     generation: AtomicU64,
     /// The value, with the generation it was stored at.
     value: Mutex<(u64, V)>,
@@ -40,9 +110,24 @@ struct Cell<V> {
 
 impl<V: Clone + Send + Sync + 'static> Cell<V> {
     fn new(value: V) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let (id, uid) = {
+            let mut alloc = alloc_lock();
+            let uid = alloc.next_uid;
+            alloc.next_uid = uid.checked_add(1).expect("Current cell uid overflow");
+            let id = if let Some(Reverse(id)) = alloc.free.pop() {
+                alloc.live_uids[id] = uid;
+                id
+            } else {
+                let id = alloc.live_uids.len();
+                alloc.live_uids.push(uid);
+                id
+            };
+            (id, uid)
+        };
         Cell {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            id,
+            uid,
+            ever_loaded: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             value: Mutex::new((0, value)),
         }
@@ -54,15 +139,39 @@ impl<V: Clone + Send + Sync + 'static> Cell<V> {
 
     fn load(&self) -> Rc<V> {
         let generation = self.generation.load(Ordering::Acquire);
-        let cached = HANDLES.try_with(|handles| {
-            let handles = handles.borrow();
-            match handles.get(self.id) {
-                Some(Some((g, handle))) if *g == generation => handle.clone().downcast::<V>().ok(),
-                _ => None,
+        let retire_epoch = RETIRE_EPOCH.load(Ordering::Acquire);
+        let cached = HANDLES.try_with(|cache| {
+            let cache = cache.borrow();
+            if cache.retire_epoch != retire_epoch {
+                return Err(());
             }
+            Ok(match cache.slots.get(self.id) {
+                Some(Some(entry)) if entry.uid == self.uid && entry.generation == generation => {
+                    entry.handle.clone().downcast::<V>().ok()
+                }
+                _ => None,
+            })
         });
-        if let Ok(Some(value)) = cached {
-            return value;
+        match cached {
+            Ok(Ok(Some(value))) => return value,
+            Ok(Err(())) => {
+                sweep_retired();
+                let retry = HANDLES.try_with(|cache| {
+                    let cache = cache.borrow();
+                    match cache.slots.get(self.id) {
+                        Some(Some(entry))
+                            if entry.uid == self.uid && entry.generation == generation =>
+                        {
+                            entry.handle.clone().downcast::<V>().ok()
+                        }
+                        _ => None,
+                    }
+                });
+                if let Ok(Some(value)) = retry {
+                    return value;
+                }
+            }
+            _ => {}
         }
         self.refresh()
     }
@@ -74,15 +183,22 @@ impl<V: Clone + Send + Sync + 'static> Cell<V> {
             let current = self.locked();
             (current.0, Rc::new(current.1.clone()))
         };
+        self.ever_loaded.store(true, Ordering::Release);
         let handle: Handle = value.clone();
-        // (No cache while the thread's storage is being torn down.)
-        let _ = HANDLES.try_with(|handles| {
-            let mut handles = handles.borrow_mut();
-            if handles.len() <= self.id {
-                handles.resize_with(self.id + 1, || None);
+        // Extract the previous handle and drop it only after `HANDLES`'s
+        // `RefMut` borrow ends so nested `Current` drops cannot re-enter it.
+        let displaced = HANDLES.try_with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.slots.len() <= self.id {
+                cache.slots.resize_with(self.id + 1, || None);
             }
-            handles[self.id] = Some((generation, handle));
+            cache.slots[self.id].replace(SlotEntry {
+                uid: self.uid,
+                generation,
+                handle,
+            })
         });
+        drop(displaced);
         value
     }
 
@@ -98,14 +214,35 @@ impl<V: Clone + Send + Sync + 'static> Cell<V> {
 
 impl<V> Drop for Cell<V> {
     fn drop(&mut self) {
-        // This thread's handle goes now; other threads' on their next
-        // read of a cell with the same id (never: ids are not reused) or
-        // when they exit.
-        let _ = HANDLES.try_with(|handles| {
-            if let Some(slot) = handles.borrow_mut().get_mut(self.id) {
-                *slot = None;
+        let was_loaded = self.ever_loaded.load(Ordering::Acquire);
+        {
+            let mut alloc = alloc_lock();
+            alloc.live_uids[self.id] = 0;
+            alloc.free.push(Reverse(self.id));
+            if was_loaded {
+                alloc.retire_epoch = alloc.retire_epoch.wrapping_add(1);
+                RETIRE_EPOCH.store(alloc.retire_epoch, Ordering::Release);
             }
-        });
+        }
+        if was_loaded {
+            // Clear this thread's handle and drop it only after `HANDLES`'s
+            // `RefMut` borrow ends so nested `Current` drops never panic.
+            let displaced = HANDLES.try_with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let removed = cache.slots.get_mut(self.id).and_then(|slot| {
+                    if slot.as_ref().is_some_and(|e| e.uid == self.uid) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                });
+                while matches!(cache.slots.last(), Some(None)) {
+                    cache.slots.pop();
+                }
+                removed
+            });
+            drop(displaced);
+        }
     }
 }
 

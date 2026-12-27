@@ -57,6 +57,34 @@ pub(super) enum WordQuoteMode {
     ActionList,
 }
 
+/// Whether a trimmed variable item (with leading `!` / `&` already stripped)
+/// targets an XML XPath expression (`XML:`, `REQUEST_XML:`, `RESPONSE_XML:`).
+pub(super) fn is_xml_xpath_item(item: &str) -> bool {
+    let trimmed = item.trim_start_matches(['!', '&']);
+    let bytes = trimmed.as_bytes();
+    (bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"xml:"))
+        || (bytes.len() >= 12 && bytes[..12].eq_ignore_ascii_case(b"request_xml:"))
+        || (bytes.len() >= 13 && bytes[..13].eq_ignore_ascii_case(b"response_xml:"))
+}
+
+/// Whether the text immediately following an unquoted `|` inside an `XML:`
+/// variable word begins a separate ModSecurity variable target (e.g.
+/// `|ARGS:foo`, `|!ARGS:x`, `|&REQUEST_HEADERS`) rather than an XPath union
+/// branch (`|/b[@x='...']`, `|b[@x='...']`, `|//node`).
+pub(super) fn starts_next_modsec_target(rest: &str) -> bool {
+    let stripped = rest.trim_start_matches(['!', '&']);
+    let mut chars = stripped.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    let after_ident = chars.find(|c| !(c.is_ascii_alphanumeric() || *c == '_'));
+    matches!(after_ident, None | Some(':' | '|' | ',' | '"' | '#'))
+        || after_ident.is_some_and(char::is_whitespace)
+}
+
 /// Whether `word` (whose current `|`- or `,`-delimited item starts at
 /// `item_start`) opens a ModSecurity single-quoted span at an upcoming `'`,
 /// given the token's grammar position `mode`.
@@ -73,17 +101,16 @@ pub(super) fn word_starts_single_quoted_span(
             if trimmed.ends_with(':') {
                 trimmed.len() > 1
             } else {
-                trimmed.len() > 4
-                    && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"xml:")
+                is_xml_xpath_item(trimmed)
                     && trimmed
                         .as_bytes()
                         .last()
                         .is_some_and(|&b| matches!(b, b':' | b'=' | b'(' | b',' | b'['))
             }
         }
-        WordQuoteMode::ActionList => item
-            .find(':')
-            .is_some_and(|i| item[i + 1..].trim().is_empty()),
+        WordQuoteMode::ActionList => item.find(':').is_some_and(|i| {
+            item[i + 1..].trim().is_empty() && super::action::is_known_action_name(item[..i].trim())
+        }),
     }
 }
 
@@ -467,12 +494,64 @@ impl<'a> Lexer<'a> {
         closed.then_some(s)
     }
 
+    /// Raw line-oriented recovery skip: advances to the next unescaped line
+    /// terminator (respecting `\`+LF / `\`+CRLF continuations, and stopping at
+    /// `#` comments outside double quotes on the same line) without invoking
+    /// `read_quoted_string`, so an unmatched `"` or `'` on a broken rule line
+    /// can never swallow subsequent standalone directives.
+    pub(super) fn skip_to_end_of_line(&mut self) {
+        if self.at_line_start {
+            return;
+        }
+        let mut in_dquote = false;
+        while let Some(c) = self.peek() {
+            if is_line_terminator(c) {
+                self.advance_separator();
+                break;
+            }
+            if c == '\\' {
+                self.advance();
+                self.skip_cr_before_lf();
+                if self.peek() == Some('\n') {
+                    self.advance();
+                    continue;
+                }
+                if in_dquote && self.peek().is_some_and(|next| !is_line_terminator(next)) {
+                    self.advance();
+                }
+                continue;
+            }
+            if in_dquote {
+                self.advance();
+                if c == '"' {
+                    in_dquote = false;
+                }
+                continue;
+            }
+            if c == '#' {
+                while let Some(ch) = self.peek() {
+                    if is_line_terminator(ch) {
+                        self.advance_separator();
+                        break;
+                    }
+                    self.advance();
+                }
+                break;
+            }
+            if c == '"' {
+                in_dquote = true;
+            }
+            self.advance();
+        }
+    }
+
     /// Read an unquoted word, handling backslash-newline continuation and
     /// position-aware attached single-quoted spans.
     fn read_word_with_mode(&mut self, mode: WordQuoteMode) -> String {
         let mut s = String::new();
         let mut item_start = 0usize;
         let mut paren_depth = 0u32;
+        let mut bracket_depth = 0u32;
 
         while let Some(&c) = self.input.peek() {
             if c == '\\' {
@@ -492,10 +571,11 @@ impl<'a> Lexer<'a> {
             if c == '\'' {
                 if word_starts_single_quoted_span(&s, item_start, mode) {
                     // A quoted collection key (`ARGS:'/^(a|b)$/'`), XPath
-                    // predicate (`XML:/r/a[@b='c']`), or unquoted action value
-                    // (`msg:'a b'`) is part of the word, quotes and all, as
-                    // v3's scanner reads it. It ends at the line's end if the
-                    // quote is not closed, which the downstream parser refuses.
+                    // predicate (`XML:/r/a[@b='c']`, `XML://*[contains(.,'a b')]`),
+                    // or unquoted action value (`msg:'a b'`) is part of the
+                    // word, quotes and all, as v3's scanner reads it. It ends
+                    // at the line's end if the quote is not closed, which the
+                    // downstream parser refuses.
                     s.push(c);
                     self.advance();
                     while let Some(&c) = self.input.peek() {
@@ -525,16 +605,38 @@ impl<'a> Lexer<'a> {
             s.push(c);
             self.advance();
             match mode {
-                WordQuoteMode::Variable if matches!(c, '|' | ',') => {
-                    item_start = s.len();
-                }
+                WordQuoteMode::Variable => match c {
+                    '(' => paren_depth = paren_depth.saturating_add(1),
+                    ')' => paren_depth = paren_depth.saturating_sub(1),
+                    '[' => bracket_depth = bracket_depth.saturating_add(1),
+                    ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                    ',' if !(is_xml_xpath_item(&s[item_start..])
+                        && (paren_depth > 0 || bracket_depth > 0)) =>
+                    {
+                        item_start = s.len();
+                        paren_depth = 0;
+                        bracket_depth = 0;
+                    }
+                    '|' => {
+                        let keep_xml_union = is_xml_xpath_item(&s[item_start..])
+                            && (paren_depth > 0
+                                || bracket_depth > 0
+                                || !starts_next_modsec_target(&self.source[self.offset..]));
+                        if !keep_xml_union {
+                            item_start = s.len();
+                            paren_depth = 0;
+                            bracket_depth = 0;
+                        }
+                    }
+                    _ => {}
+                },
                 WordQuoteMode::ActionList => match c {
                     '(' => paren_depth = paren_depth.saturating_add(1),
                     ')' => paren_depth = paren_depth.saturating_sub(1),
                     ',' if paren_depth == 0 => item_start = s.len(),
                     _ => {}
                 },
-                _ => {}
+                WordQuoteMode::None => {}
             }
         }
 

@@ -399,11 +399,17 @@ impl State {
             return None;
         }
         let ip = ip.to_canonical();
-        self.net_bans
-            .iter()
-            .filter(|b| b.until > now && b.key().contains(&ip))
-            .max_by_key(|b| b.key().prefix_len())
-            .map(|b| b.clone())
+        // Drop each shard `Ref` before advancing to the next entry/shard.
+        let mut best: Option<(u8, Ban)> = None;
+        for b in self.net_bans.iter() {
+            if b.until > now && b.key().contains(&ip) {
+                let len = b.key().prefix_len();
+                if best.as_ref().is_none_or(|(best_len, _)| len >= *best_len) {
+                    best = Some((len, b.clone()));
+                }
+            }
+        }
+        best.map(|(_, b)| b)
     }
 
     /// Whether this network is banned as a whole.

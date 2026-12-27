@@ -852,3 +852,217 @@ fn pass3_unix_sys_dirfd_and_kill_guards() {
     unix_sys::kill_process_group(1);
     unix_sys::kill_process_group(u32::MAX);
 }
+
+/// Pass-11 `wafi-common` concurrency, panic-safety, and TLS reclamation invariants:
+/// - P11-C1: Dropping a cached `Current` payload that transitively owns two or
+///   more nested `Current` cells (the live `Policy -> Feed { headers, set }`
+///   shape) during `Cell::refresh()` or `Cell::drop()` must never re-enter
+///   `HANDLES.borrow_mut()` (`BorrowMutError` / `SIGABRT`).
+/// - P11-C2: `ShardedMap::iter()` and `iter_mut()` hold one shard lock per
+///   shard across all entries in that shard, so holding `Ref`/`RefMut` across
+///   `next()` (e.g. `max_by_key`, `collect`) never deadlocks under concurrent
+///   writers (`retain`/`insert`), and concurrent `swap_remove` never skips an
+///   active entry mid-shard.
+/// - P11-C3: Dropped `Current` cells recycle slot IDs and reclaim cross-thread
+///   TLS-cached payloads on long-lived worker threads once any cell is loaded.
+#[test]
+fn pass11_current_and_sharded_invariants() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    use wafi_common::current::{Current, CurrentOption};
+    use wafi_common::sharded::ShardedMap;
+
+    // P11-C1a: Nested double-`Current` drop inside `Cell::refresh` AND
+    // `Cell::drop`, plus re-entrant `Current::load` inside a custom `Drop`.
+    struct FeedLike {
+        headers: Current<Vec<(String, String)>>,
+        set: Current<Vec<u32>>,
+    }
+    struct PolicyLike {
+        feed: Option<Arc<FeedLike>>,
+    }
+    struct ReentrantDrop {
+        probe: Arc<Current<u64>>,
+        saw: Arc<AtomicUsize>,
+    }
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            let v = **self.probe.load();
+            self.saw.fetch_add(v as usize, Ordering::SeqCst);
+        }
+    }
+
+    let policy = Current::from_pointee(PolicyLike {
+        feed: Some(Arc::new(FeedLike {
+            headers: Current::from_pointee(vec![("Authorization".into(), "Bearer s0".into())]),
+            set: Current::from_pointee(vec![1, 2, 3]),
+        })),
+    });
+    // Populate this thread's TLS cache for outer + both nested Current cells.
+    {
+        let p = policy.load();
+        let f = p.feed.as_ref().unwrap();
+        assert_eq!(f.headers.load().len(), 1);
+        assert_eq!(f.set.load().len(), 3);
+    }
+    // Replace policy so TLS cache is the sole remaining owner of Policy_0 -> Feed.
+    policy.store(Arc::new(PolicyLike { feed: None }));
+    // Refresh overwrites Policy_0 in TLS and drops Feed (both headers + set).
+    assert!(policy.load().feed.is_none());
+
+    // Direct `Cell::drop` on outer `Current` whose TLS slot owns nested `Current`s.
+    let probe = Arc::new(Current::from_pointee(7u64));
+    let saw = Arc::new(AtomicUsize::new(0));
+    {
+        let outer = Current::from_pointee((
+            FeedLike {
+                headers: Current::from_pointee(vec![]),
+                set: Current::from_pointee(vec![9]),
+            },
+            ReentrantDrop {
+                probe: Arc::clone(&probe),
+                saw: Arc::clone(&saw),
+            },
+        ));
+        let loaded = outer.load();
+        assert_eq!(loaded.0.set.load()[0], 9);
+        assert_eq!(loaded.0.headers.load().len(), 0);
+        drop(loaded);
+        drop(outer);
+    }
+    assert_eq!(
+        saw.load(Ordering::SeqCst),
+        7,
+        "P11-C1: Drop must run cleanly with re-entrant Current::load"
+    );
+
+    // P11-C3: Cross-thread reclamation of dropped `Current` payloads on a
+    // long-lived worker thread + unloaded cell churn does not leak/pin.
+    for _ in 0..2000 {
+        let ephemeral = Current::from_pointee(42u64);
+        let ephemeral_opt = CurrentOption::from_pointee(99u64);
+        drop(ephemeral);
+        drop(ephemeral_opt);
+    }
+    let dropped_count = Arc::new(AtomicUsize::new(0));
+    struct DropWatch(Arc<AtomicUsize>);
+    impl Drop for DropWatch {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let unrelated = Arc::new(Current::from_pointee(1u64));
+    let feed = Arc::new(Current::from_pointee(DropWatch(Arc::clone(&dropped_count))));
+    let feed_headers = Arc::new(Current::from_pointee(DropWatch(Arc::clone(&dropped_count))));
+    let (loaded_tx, loaded_rx) = mpsc::channel();
+    let (sweep_tx, sweep_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = {
+        let unrelated = Arc::clone(&unrelated);
+        let feed = Arc::clone(&feed);
+        let feed_headers = Arc::clone(&feed_headers);
+        std::thread::spawn(move || {
+            let _ = **unrelated.load();
+            let _ = feed.load();
+            let _ = feed_headers.load();
+            drop(feed);
+            drop(feed_headers);
+            loaded_tx.send(()).unwrap();
+            sweep_rx.recv().unwrap();
+            // Worker stays alive and only loads an unrelated Current.
+            let _ = **unrelated.load();
+            done_tx.send(()).unwrap();
+            // Wait until parent checks reclamation before exiting thread.
+            sweep_rx.recv().unwrap();
+        })
+    };
+    loaded_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(feed);
+    drop(feed_headers);
+    // Wake worker to load `unrelated` (must reclaim both retired TLS handles).
+    sweep_tx.send(()).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        dropped_count.load(Ordering::SeqCst),
+        2,
+        "P11-C3: long-lived worker thread must reclaim retired Current payloads on next load"
+    );
+    sweep_tx.send(()).unwrap();
+    worker.join().unwrap();
+
+    // P11-C2: `ShardedMap::iter()` + `iter_mut()` under writer contention on a
+    // colliding-hash shard must neither deadlock when holding `Ref` across
+    // `next()` (`max_by_key` / `collect`) nor skip an always-present active key
+    // while a writer performs `retain` (`swap_remove`).
+    #[derive(Default)]
+    struct SingleShard;
+    impl std::hash::Hasher for SingleShard {
+        fn finish(&self) -> u64 {
+            0x0000_0001_0000_0001
+        }
+        fn write(&mut self, _: &[u8]) {}
+    }
+    let map: Arc<ShardedMap<u32, u32, std::hash::BuildHasherDefault<SingleShard>>> =
+        Arc::new(ShardedMap::with_hasher(Default::default()));
+    // Anchor key `0` is never removed; keys `1..=16` churn via `retain`/`insert`.
+    map.insert(0, 10_000);
+    for k in 1..=16 {
+        map.insert(k, k);
+    }
+
+    // Single-threaded `iter_mut().collect()` previously deadlocked immediately.
+    {
+        let mut refs: Vec<_> = map.iter_mut().collect();
+        assert_eq!(refs.len(), 17);
+        for r in &mut refs {
+            if *r.key() == 0 {
+                **r = 20_000;
+            }
+        }
+    }
+    assert_eq!(*map.get(&0).unwrap(), 20_000);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (finish_tx, finish_rx) = mpsc::channel();
+    let writer = {
+        let map = Arc::clone(&map);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut round = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                round = round.wrapping_add(1);
+                map.retain(|k, _| *k == 0 || (*k + round) % 2 == 0);
+                for k in 1..=16 {
+                    map.insert(k, k);
+                }
+            }
+        })
+    };
+    let reader = {
+        let map = Arc::clone(&map);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            for _ in 0..4000 {
+                // Exact `State::banned` pattern: `max_by_key` retains `Ref` across `next()`.
+                let best = map
+                    .iter()
+                    .filter(|e| *e.value() > 0)
+                    .max_by_key(|e| *e.value())
+                    .map(|e| (*e.key(), *e.value()));
+                assert_eq!(
+                    best,
+                    Some((0, 20_000)),
+                    "P11-C2: active key 0 must never be skipped by swap_remove mid-shard"
+                );
+            }
+            stop.store(true, Ordering::Relaxed);
+            let _ = finish_tx.send(());
+        })
+    };
+    finish_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("P11-C2: ShardedMap::iter().max_by_key() deadlocked under concurrent writer");
+    reader.join().unwrap();
+    writer.join().unwrap();
+}

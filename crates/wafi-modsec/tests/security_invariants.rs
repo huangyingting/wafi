@@ -2378,3 +2378,173 @@ SecRule ARGS:payload "@contains <script>" "id:10100,phase:2,deny,status:403"
         );
     }
 }
+
+/// Pass-11 adversarial parser & recovery invariants:
+/// - P11-B1: `XML:` / `REQUEST_XML:` / `RESPONSE_XML:` XPath single-quoted
+///   literals after `,` (`contains(.,'admin user')`, `contains(.,'a#b')`) and
+///   after XPath union `|` (`XML:/a|/b[@x='a#b']`) never split the word or
+///   treat `#` inside `'...'` as a comment.
+/// - P11-B2: `failed_rule_declares_chain` keeps operator/operand positions
+///   (`!`, `KnownWithArg`, `! @contains <arg>`, unknown action prefixes like
+///   `http:'bad`) out of `ActionList` single-quote mode.
+/// - P11-B3: `var_quote_broken` triggers even when `tokens.len() >= 3` or with
+///   single-quoted operators (`ARGS:'bad '@rx ...'`), neither promoting chained
+///   children nor dropping subsequent standalone rules.
+/// - P11-B4: `Lexer::skip_to_end_of_line` never invokes multi-line
+///   `read_quoted_string` on unmatched quotes in failed rules, so subsequent
+///   standalone rules always survive while valid `\` continuations remain intact.
+#[test]
+fn pass11_parser_invariants() {
+    // P11-B1a (strict compilation, no SecIgnoreRuleCompilationErrors):
+    // XPath single-quoted literals with spaces, `#`, and XPath union `|` must
+    // tokenize and parse cleanly without splitting or treating `#` as comment.
+    let strict_xml = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        r#"SecRule XML://*[contains(.,'admin user')]|ARGS:b1a "@streq 1" "id:11100,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule XML://*[contains(.,'a#b')]|ARGS:b1a2 "@streq 1" "id:11101,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule XML:/a|/b[@x='a#b']|ARGS:b1a3 "@streq 1" "id:11102,phase:1,deny,status:403""#,
+        "\n",
+    ));
+    let strict_xml = strict_xml.expect("P11-B1a: XML XPath single-quoted literals must parse");
+    for key in ["b1a", "b1a2", "b1a3"] {
+        let mut tx = strict_xml.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P11-B1a: compiled XML XPath multi-target rule must fire for `{key}`"
+        );
+    }
+
+    let ms = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecRequestBodyAccess On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P11-B1b: Failed XML XPath with `#` inside `'a#b'` after `,` MUST keep
+        // `"...,chain"` visible so the chained `allow` child is dropped.
+        r#"SecRule XML://*[contains(.,'a#b')] "@badop 1" "id:11102,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:b1b "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b1b "@streq 1" "id:11103,phase:1,deny,status:403""#,
+        "\n",
+        // P11-B1c: Failed XML XPath union `XML:/a|/b[@x='a#b']` MUST keep
+        // `"...,chain"` visible so the chained `allow` child is dropped.
+        r#"SecRule XML:/a|/b[@x='a#b'] "@badop 1" "id:11104,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:b1c "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b1c "@streq 1" "id:11105,phase:1,deny,status:403""#,
+        "\n",
+        // P11-B2a..d: Operator/operand positions (`!`, `@contains`, `@rx`,
+        // `! @contains`, `@badop`) with `http:'bad` / `:'` must NOT swallow
+        // `"...,chain"`; all chained `allow` children MUST be dropped.
+        r#"SecRule ARGS ! http:'bad "id:11201,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:b2a "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b2a "@streq 1" "id:11202,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS @contains http:'bad "id:11203,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:b2b "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b2b "@streq 1" "id:11204,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS @rx :' "id:11205,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:b2c "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b2c "@streq 1" "id:11206,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS ! @contains http:'bad "id:11207,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:b2d "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b2d "@streq 1" "id:11208,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS @badop http:'bad "id:11209,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:b2e "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b2e "@streq 1" "id:11210,phase:1,deny,status:403""#,
+        "\n",
+        // P11-B3a: `var_quote_broken` with `tokens.len() >= 3` must STILL
+        // re-tokenize with `WordQuoteMode::None` so chained `allow` is dropped.
+        r#"SecRule ARGS:'bad "@rx a" id:11301,msg:'foo x id:1 bar',deny,chain"#,
+        "\n",
+        r#"    SecRule ARGS:b3a "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b3a "@streq 1" "id:11302,phase:1,deny,status:403""#,
+        "\n",
+        // P11-B3b & c: Single-quoted operator (`dquotes == 0`) with unclosed
+        // `ARGS:'bad` must drop chained `allow` child (both `@detectSQLi` and
+        // `status:403` inside operator text).
+        r#"SecRule ARGS:'bad '@rx @detectSQLi foo' "id:11303,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:b3b "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b3b "@streq 1" "id:11304,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:'bad '@contains foo status:403 bar' "id:11305,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:b3c "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b3c "@streq 1" "id:11306,phase:1,deny,status:403""#,
+        "\n",
+        // P11-B3d: Non-chained failed `ARGS:'bad '@contains foo id:1,chain bar'`
+        // must NOT drop the following standalone deny rule 11308.
+        r#"SecRule ARGS:'bad '@contains foo id:1,chain bar' "id:11307,phase:1,deny""#,
+        "\n",
+        r#"SecRule ARGS:b3d "@streq 1" "id:11308,phase:1,deny,status:403""#,
+        "\n",
+        // P11-B4a: Balanced double quotes broken by `ARGS:'bad` single-quote
+        // span must NOT let `skip_to_end_of_line` swallow rule 11402 across `\n`.
+        r#"SecRule ARGS:'bad "@rx a" "id:11401,msg:'hello world',deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:b4a_child "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:b4a "@streq 1" "id:11402,phase:1,deny,status:403""#,
+        "\n",
+        // P11-B4b: Direct unmatched double quote on failed rule must NOT
+        // swallow standalone rule 11404 across `\n`.
+        r#"SecRule BAD_VAR "@rx foo "id:11403,deny""#,
+        "\n",
+        r#"SecRule ARGS:b4b "@streq 1" "id:11404,phase:1,deny,status:403""#,
+        "\n",
+        // P11-B4c: Valid `\` line continuation on a failed chained rule with `#`
+        // inside double quotes MUST still skip both lines and drop the child.
+        "SecRule BAD_VAR \"@rx a#b\" \\\n",
+        "    \"id:11405,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:b4c \"@streq 1\" \"allow\"\n",
+        r#"SecRule ARGS:b4c "@streq 1" "id:11406,phase:1,deny,status:403""#,
+        "\n",
+        // P11-B4d: Trailing `\` inside a `#` comment on a failed rule must NOT
+        // continue onto and swallow standalone rule 11408.
+        "SecRule BAD_VAR # trailing \\\n",
+        r#"SecRule ARGS:b4d "@streq 1" "id:11408,phase:1,deny,status:403""#,
+        "\n",
+    ))
+    .unwrap();
+
+    // Verify every protected standalone deny rule fires (neither bypassed by a
+    // promoted chained `allow` child nor swallowed by `skip_to_end_of_line`).
+    for key in [
+        "b1b", "b1c", "b2a", "b2b", "b2c", "b2d", "b2e", "b3a", "b3b", "b3c", "b3d", "b4a", "b4b",
+        "b4c", "b4d",
+    ] {
+        let uri = format!("/?{key}=1");
+        let mut tx = ms.new_transaction();
+        tx.process_uri(&uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P11 parser invariant: standalone deny rule for `{key}` must fire (not bypassed or dropped)"
+        );
+    }
+}

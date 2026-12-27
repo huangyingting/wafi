@@ -1586,14 +1586,11 @@ impl Parser {
         lexer.peek().map(|c| c == '"' || c == '\'').unwrap_or(false)
     }
 
-    /// Skip to end of current line.
+    /// Skip to end of current line without entering multi-line quoted-string
+    /// scanning (so an unmatched quote on a broken rule cannot swallow later
+    /// standalone directives).
     fn skip_to_end_of_line(&self, lexer: &mut Lexer) {
-        while let Some(token) = lexer.next_token() {
-            // Comment tokens already consume their terminating newline.
-            if matches!(token.kind, TokenKind::Comment | TokenKind::Newline) {
-                break;
-            }
-        }
+        lexer.skip_to_end_of_line();
     }
 
     /// Merge the default actions of `phase` with rule-specific actions.
@@ -1725,6 +1722,7 @@ fn unescape_quoted_like_lexer(raw: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum UnquotedOperatorArity {
     KnownNoArg,
     KnownWithArg,
@@ -1817,15 +1815,33 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 }
             } else {
                 // Position-aware single-quote rules matching `Lexer::read_word_with_mode`:
-                // token 0 = variables, token 1 = operator (`None`), token >= 2 = actions.
+                // token 0 = variables, operator/operand positions (`!` and
+                // `KnownWithArg` operands, including `! @op <arg>`) use `None`,
+                // and action-list positions use `ActionList`.
                 let mode = match tokens.len() {
                     0 => var_mode,
                     1 => lexer::WordQuoteMode::None,
+                    2 if tokens[1].1.is_none()
+                        && (tokens[1].0 == "!"
+                            || classify_unquoted_operator(&tokens[1].0)
+                                == UnquotedOperatorArity::KnownWithArg) =>
+                    {
+                        lexer::WordQuoteMode::None
+                    }
+                    3 if tokens[1].1.is_none()
+                        && tokens[1].0 == "!"
+                        && tokens[2].1.is_none()
+                        && classify_unquoted_operator(&tokens[2].0)
+                            == UnquotedOperatorArity::KnownWithArg =>
+                    {
+                        lexer::WordQuoteMode::None
+                    }
                     _ => lexer::WordQuoteMode::ActionList,
                 };
                 let mut word = String::new();
                 let mut item_start = 0usize;
                 let mut paren_depth = 0u32;
+                let mut bracket_depth = 0u32;
                 while i < bytes.len() {
                     let ch = text[i..].chars().next().unwrap();
                     if ch == '\\' {
@@ -1839,6 +1855,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         }
                     }
                     if ch == '\'' {
+                        let is_xml = lexer::is_xml_xpath_item(&word[item_start..]);
                         let opens_span =
                             lexer::word_starts_single_quoted_span(&word, item_start, mode);
                         word.push(ch);
@@ -1861,11 +1878,16 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                                 }
                             }
                             if mode == lexer::WordQuoteMode::Variable {
-                                let next_is_ident = text[i..]
-                                    .chars()
-                                    .next()
-                                    .is_some_and(|c| c.is_ascii_alphanumeric());
-                                if !closed || dquotes % 2 == 1 || (dquotes > 0 && next_is_ident) {
+                                let next_ch = text[i..].chars().next();
+                                let trailing_non_sep = !is_xml
+                                    && next_ch.is_some_and(|c| {
+                                        !c.is_whitespace() && !matches!(c, '|' | ',' | '#')
+                                    });
+                                let xml_misaligned = is_xml
+                                    && next_ch
+                                        .is_some_and(|c| c == '@' || c.is_ascii_alphanumeric());
+                                if !closed || dquotes % 2 == 1 || trailing_non_sep || xml_misaligned
+                                {
                                     var_quote_broken = true;
                                 }
                             }
@@ -1878,16 +1900,38 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     word.push(ch);
                     i += ch.len_utf8();
                     match mode {
-                        lexer::WordQuoteMode::Variable if matches!(ch, '|' | ',') => {
-                            item_start = word.len();
-                        }
+                        lexer::WordQuoteMode::Variable => match ch {
+                            '(' => paren_depth = paren_depth.saturating_add(1),
+                            ')' => paren_depth = paren_depth.saturating_sub(1),
+                            '[' => bracket_depth = bracket_depth.saturating_add(1),
+                            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                            ',' if !(lexer::is_xml_xpath_item(&word[item_start..])
+                                && (paren_depth > 0 || bracket_depth > 0)) =>
+                            {
+                                item_start = word.len();
+                                paren_depth = 0;
+                                bracket_depth = 0;
+                            }
+                            '|' => {
+                                let keep_xml_union = lexer::is_xml_xpath_item(&word[item_start..])
+                                    && (paren_depth > 0
+                                        || bracket_depth > 0
+                                        || !lexer::starts_next_modsec_target(&text[i..]));
+                                if !keep_xml_union {
+                                    item_start = word.len();
+                                    paren_depth = 0;
+                                    bracket_depth = 0;
+                                }
+                            }
+                            _ => {}
+                        },
                         lexer::WordQuoteMode::ActionList => match ch {
                             '(' => paren_depth = paren_depth.saturating_add(1),
                             ')' => paren_depth = paren_depth.saturating_sub(1),
                             ',' if paren_depth == 0 => item_start = word.len(),
                             _ => {}
                         },
-                        _ => {}
+                        lexer::WordQuoteMode::None => {}
                     }
                 }
                 tokens.push((word, None));
@@ -1897,10 +1941,10 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
     };
 
     let (mut tokens, var_quote_broken) = tokenize_rule(lexer::WordQuoteMode::Variable);
-    if tokens.len() < 3 && var_quote_broken {
-        // An unclosed or misaligned `'` in token 0 (`ARGS:'unclosed "@streq 1"
-        // "id:100,chain"`) swallowed the operator/actions; re-tokenize token 0
-        // without attached single quotes so chained children are still dropped.
+    if var_quote_broken {
+        // An unclosed or misaligned `'` in token 0 (`ARGS:'bad "@rx a" ...`,
+        // `ARGS:'bad '@rx ...' "id:100,chain"`) swallowed or split operator /
+        // action tokens; re-tokenize token 0 without attached single quotes.
         tokens = tokenize_rule(lexer::WordQuoteMode::None).0;
     }
     if tokens.len() < 3 {

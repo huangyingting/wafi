@@ -2811,3 +2811,132 @@ fn pass10_audit_redaction_and_dos_invariants() {
         );
     }
 }
+
+/// Pass-11 adversarial multipart audit-redaction invariants:
+/// - P11-A1: Non-RFC-9110 `boundary =` / `boundary(c)=` decoys and single-quoted
+///   multi-variant unquoting cannot evict strict `boundary=REAL` from Tier 0
+///   (`strict_primary`) or `no_escape_strict`.
+/// - P11-A2: Mid-token `"` (`c=foo"bar; boundary=REAL; d=foo"bar`), trailing
+///   garbage after closed quotes (`a="x; boundary=f1..f4; z" g`), and inline
+///   comments containing `=` before `=` (`a(c=1)="..."`) never evict `REAL`.
+/// - P11-A3: RFC 2231 extended parameters (`boundary*=`) and continuations
+///   (`boundary*0`/`*1`, `name*0`/`*1`, `name*0*`/`*1*`) used by Go `net/http`
+///   and Python `email` are decoded and redacted.
+/// - P11-A4: Whitespace-separated empty/trailing-`=` tokens (`a=`, `a =`,
+///   `a=x=`) and unclosed quotes before whitespace params (`a="x boundary=REAL`,
+///   `a="x name="password"`) never swallow subsequent `boundary=` / `name=`.
+#[test]
+fn pass11_audit_redaction_invariants() {
+    let dir = scratch("pass11");
+    let log = dir.join("p11-multipart.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p11\" \"id:111000,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let cases: Vec<(&str, &str, String, &str)> = vec![
+        (
+            "P11-A1a Tier-0 eviction attempt via space-before-= single-quoted decoys",
+            "multipart/form-data; boundary ='f1'; boundary ='f2'; boundary ='f3'; boundary ='f4'; boundary=P11A1A; boundary ='t1'; boundary ='t2'; boundary ='t3'; boundary ='t4'",
+            "--P11A1A\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP11A1A_SECRET\r\n--P11A1A--\r\n".into(),
+            "P11A1A_SECRET",
+        ),
+        (
+            "P11-A1b Tier-0 eviction attempt via boundary(c)= CFWS name decoys",
+            "multipart/form-data; boundary(c)=f1; boundary(c)=f2; boundary(c)=f3; boundary(c)=f4; boundary(c)=f5; boundary(c)=f6; boundary(c)=f7; boundary(c)=f8; boundary=P11A1B; boundary(c)=t1; boundary(c)=t2; boundary(c)=t3; boundary(c)=t4; boundary(c)=t5; boundary(c)=t6; boundary(c)=t7; boundary(c)=t8",
+            "--P11A1B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP11A1B_SECRET\r\n--P11A1B--\r\n".into(),
+            "P11A1B_SECRET",
+        ),
+        (
+            "P11-A1c Tier-2 no_escape_strict protected from boundary(c)= decoys",
+            "multipart/form-data; x=(; boundary(c)=f1; boundary(c)=f2; boundary=P11A1C; boundary(c)=t1; boundary(c)=t2; y=)",
+            "--P11A1C\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP11A1C_SECRET\r\n--P11A1C--\r\n".into(),
+            "P11A1C_SECRET",
+        ),
+        (
+            "P11-A2a mid-token quote + trailing-garbage quoted decoys",
+            r#"multipart/form-data; a="x; boundary=f1; boundary=f2; boundary=f3; boundary=f4; z" g; c=foo"bar; boundary=P11A2A; d=foo"bar; e="x; boundary=t1; boundary=t2; boundary=t3; boundary=t4; z" g"#,
+            "--P11A2A\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP11A2A_SECRET\r\n--P11A2A--\r\n".into(),
+            "P11A2A_SECRET",
+        ),
+        (
+            "P11-A2b inline comment with '=' before real '=' does not flood anomaly_clean",
+            r#"multipart/form-data; a(c=1)="x; boundary=f1; boundary=f2; boundary=f3; boundary=f4; z"; c="unclosed; boundary=P11A2B; boundary=t1; boundary=t2; boundary=t3; boundary=t4"#,
+            "--P11A2B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP11A2B_SECRET\r\n--P11A2B--\r\n".into(),
+            "P11A2B_SECRET",
+        ),
+        (
+            "P11-A2c closed quote with trailing garbage (including '=' before closing quote) does not flood anomaly_clean",
+            r#"multipart/form-data; a="x; boundary=f1; boundary=f2; boundary=f3; boundary=f4; y="g; c="unclosed; boundary=P11A2C; boundary=t1; boundary=t2; boundary=t3; boundary=t4"#,
+            "--P11A2C\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP11A2C_SECRET\r\n--P11A2C--\r\n".into(),
+            "P11A2C_SECRET",
+        ),
+        (
+            "P11-A2d cross-segment quote parity flip with inline CFWS comment before '='",
+            r#"multipart/form-data; a(c=1)="x; boundary=f1; boundary=f2; boundary=f3; boundary=f4; z"; c="unclosed; boundary=P11A2D; e(c=2)="x; boundary=t1; boundary=t2; boundary=t3; boundary=t4; z""#,
+            "--P11A2D\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP11A2D_SECRET\r\n--P11A2D--\r\n".into(),
+            "P11A2D_SECRET",
+        ),
+        (
+            "P11-A3a RFC 2231 extended boundary*=",
+            "multipart/form-data; boundary*=utf-8''P11A3A_%52EAL",
+            "--P11A3A_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP11A3A_SECRET\r\n--P11A3A_REAL--\r\n".into(),
+            "P11A3A_SECRET",
+        ),
+        (
+            "P11-A3b RFC 2231 continued boundary*0 + boundary*1",
+            "multipart/form-data; boundary*0=P11A3B_; boundary*1=REAL",
+            "--P11A3B_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP11A3B_SECRET\r\n--P11A3B_REAL--\r\n".into(),
+            "P11A3B_SECRET",
+        ),
+        (
+            "P11-A3c RFC 2231 continued Content-Disposition name*0 + name*1",
+            "multipart/form-data; boundary=P11A3C",
+            "--P11A3C\r\nContent-Disposition: form-data; name*0=\"pass\"; name*1=\"word\"\r\n\r\nP11A3C_SECRET\r\n--P11A3C--\r\n".into(),
+            "P11A3C_SECRET",
+        ),
+        (
+            "P11-A3d RFC 2231 percent-encoded Content-Disposition name*0* + name*1*",
+            "multipart/form-data; boundary=P11A3D",
+            "--P11A3D\r\nContent-Disposition: form-data; name*0*=utf-8''%70ass; name*1*=w%6frd\r\n\r\nP11A3D_SECRET\r\n--P11A3D--\r\n".into(),
+            "P11A3D_SECRET",
+        ),
+        (
+            "P11-A4a empty/trailing-= whitespace token before boundary= and name=",
+            "multipart/form-data; a= boundary=P11A4A",
+            "--P11A4A\r\nContent-Disposition: form-data; a=x= name=\"password\"\r\n\r\nP11A4A_SECRET\r\n--P11A4A--\r\n".into(),
+            "P11A4A_SECRET",
+        ),
+        (
+            "P11-A4b standalone '=' whitespace token before boundary= and name=",
+            "multipart/form-data; a = boundary=P11A4B",
+            "--P11A4B\r\nContent-Disposition: form-data; a = name=\"password\"\r\n\r\nP11A4B_SECRET\r\n--P11A4B--\r\n".into(),
+            "P11A4B_SECRET",
+        ),
+        (
+            "P11-A4c unclosed quote before whitespace-separated boundary= and name=",
+            "multipart/form-data; a=\"x boundary=P11A4C",
+            "--P11A4C\r\nContent-Disposition: form-data; a=\"x name=\"password\"\r\n\r\nP11A4C_SECRET\r\n--P11A4C--\r\n".into(),
+            "P11A4C_SECRET",
+        ),
+    ];
+
+    for (label, ct, body, secret) in &cases {
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p11", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            !text.contains(secret),
+            "{label}: multipart audit redaction leaked {secret}:\n{text}"
+        );
+    }
+}

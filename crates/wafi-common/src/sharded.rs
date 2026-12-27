@@ -11,14 +11,15 @@
 //! entries; entries whose hashes are equal are chained. Keys are stored
 //! once, never cloned. A reference to an entry is the shard's lock guard
 //! and the slot ([`Ref`], [`RefMut`]); holding one while writing to the
-//! same shard deadlocks, as with any lock. Iteration takes a shard's lock
-//! again for each entry: entries inserted or removed meanwhile may be seen
-//! or missed, never torn.
+//! same shard deadlocks, as with any lock. Iteration holds one lock guard per
+//! shard across all entries in that shard, so advancing within a shard never
+//! re-acquires the lock and concurrent removals cannot skip entries mid-shard.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::ptr::NonNull;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::cache::FastState;
 
@@ -245,7 +246,10 @@ impl<K: Hash + Eq, V, S: BuildHasher> ShardedMap<K, V, S> {
         let (hash, shard) = self.locate(key);
         let guard = read(shard);
         let at = guard.find(hash, key)?;
-        Some(Ref { guard, at })
+        Some(Ref {
+            guard: ReadGuard::Owned(guard),
+            at,
+        })
     }
 
     /// The entry of `key`, write-locked.
@@ -257,7 +261,9 @@ impl<K: Hash + Eq, V, S: BuildHasher> ShardedMap<K, V, S> {
         let (hash, shard) = self.locate(key);
         let guard = write(shard);
         let at = guard.find(hash, key)?;
-        Some(RefMut { guard, at })
+        Some(RefMut {
+            inner: WriteGuard::Owned { guard, at },
+        })
     }
 
     pub fn contains_key<Q>(&self, key: &Q) -> bool
@@ -359,21 +365,25 @@ impl<K: Hash + Eq, V, S: BuildHasher> ShardedMap<K, V, S> {
         }
     }
 
-    /// Every entry, each read-locked while it is held.
+    /// Every entry, each shard read-locked while its entries are held.
     pub fn iter(&self) -> Iter<'_, K, V, S> {
         Iter {
             map: self,
             shard: 0,
             at: 0,
+            guard: None,
         }
     }
 
-    /// Every entry, each write-locked while it is held.
+    /// Every entry, each shard write-locked while its entries are held.
     pub fn iter_mut(&self) -> IterMut<'_, K, V, S> {
         IterMut {
             map: self,
             shard: 0,
             at: 0,
+            len: 0,
+            ptr: NonNull::dangling(),
+            guard: None,
         }
     }
 }
@@ -412,23 +422,37 @@ impl<K: Hash + Eq + std::fmt::Debug, V: std::fmt::Debug, S: BuildHasher> std::fm
     }
 }
 
+enum ReadGuard<'a, K, V> {
+    Owned(RwLockReadGuard<'a, Shard<K, V>>),
+    Shared(Arc<RwLockReadGuard<'a, Shard<K, V>>>),
+}
+
+impl<K, V> ReadGuard<'_, K, V> {
+    fn shard(&self) -> &Shard<K, V> {
+        match self {
+            ReadGuard::Owned(guard) => guard,
+            ReadGuard::Shared(guard) => guard,
+        }
+    }
+}
+
 /// An entry, its shard read-locked.
 pub struct Ref<'a, K, V> {
-    guard: RwLockReadGuard<'a, Shard<K, V>>,
+    guard: ReadGuard<'a, K, V>,
     at: usize,
 }
 
 impl<K, V> Ref<'_, K, V> {
     pub fn key(&self) -> &K {
-        &self.guard.entries[self.at].key
+        &self.guard.shard().entries[self.at].key
     }
 
     pub fn value(&self) -> &V {
-        &self.guard.entries[self.at].value
+        &self.guard.shard().entries[self.at].value
     }
 
     pub fn pair(&self) -> (&K, &V) {
-        let slot = &self.guard.entries[self.at];
+        let slot = &self.guard.shard().entries[self.at];
         (&slot.key, &slot.value)
     }
 }
@@ -441,27 +465,57 @@ impl<K, V> std::ops::Deref for Ref<'_, K, V> {
     }
 }
 
+enum WriteGuard<'a, K, V> {
+    Owned {
+        guard: RwLockWriteGuard<'a, Shard<K, V>>,
+        at: usize,
+    },
+    /// Disjoint slot pointer yielded by [`IterMut`]. `_guard` keeps the shard
+    /// write-locked and is never dereferenced while any `Shared` handle exists.
+    Shared {
+        _guard: Arc<RwLockWriteGuard<'a, Shard<K, V>>>,
+        slot: NonNull<Slot<K, V>>,
+    },
+}
+
 /// An entry, its shard write-locked.
 pub struct RefMut<'a, K, V> {
-    guard: RwLockWriteGuard<'a, Shard<K, V>>,
-    at: usize,
+    inner: WriteGuard<'a, K, V>,
 }
 
 impl<K, V> RefMut<'_, K, V> {
+    fn slot(&self) -> &Slot<K, V> {
+        match &self.inner {
+            WriteGuard::Owned { guard, at } => &guard.entries[*at],
+            // SAFETY: `_guard` exclusively locks the shard for `'a`, `slot`
+            // points to a unique element in `entries[0..len]` yielded once by
+            // `IterMut`, and no other reference to this slot exists.
+            WriteGuard::Shared { slot, .. } => unsafe { slot.as_ref() },
+        }
+    }
+
+    fn slot_mut(&mut self) -> &mut Slot<K, V> {
+        match &mut self.inner {
+            WriteGuard::Owned { guard, at } => &mut guard.entries[*at],
+            // SAFETY: Same uniqueness and lock-lifetime invariant as `slot()`.
+            WriteGuard::Shared { slot, .. } => unsafe { slot.as_mut() },
+        }
+    }
+
     pub fn key(&self) -> &K {
-        &self.guard.entries[self.at].key
+        &self.slot().key
     }
 
     pub fn value(&self) -> &V {
-        &self.guard.entries[self.at].value
+        &self.slot().value
     }
 
     pub fn value_mut(&mut self) -> &mut V {
-        &mut self.guard.entries[self.at].value
+        &mut self.slot_mut().value
     }
 
     pub fn pair_mut(&mut self) -> (&K, &mut V) {
-        let slot = &mut self.guard.entries[self.at];
+        let slot = self.slot_mut();
         (&slot.key, &mut slot.value)
     }
 }
@@ -554,8 +608,10 @@ impl<'a, K: Eq, V> OccupiedEntry<'a, K, V> {
 
     pub fn into_ref(self) -> RefMut<'a, K, V> {
         RefMut {
-            guard: self.guard,
-            at: self.at,
+            inner: WriteGuard::Owned {
+                guard: self.guard,
+                at: self.at,
+            },
         }
     }
 }
@@ -564,8 +620,10 @@ impl<'a, K: Eq, V> VacantEntry<'a, K, V> {
     pub fn insert(mut self, value: V) -> RefMut<'a, K, V> {
         let at = self.guard.push(self.hash, self.key, value);
         RefMut {
-            guard: self.guard,
-            at,
+            inner: WriteGuard::Owned {
+                guard: self.guard,
+                at,
+            },
         }
     }
 
@@ -579,25 +637,37 @@ pub struct Iter<'a, K, V, S> {
     map: &'a ShardedMap<K, V, S>,
     shard: usize,
     at: usize,
+    guard: Option<Arc<RwLockReadGuard<'a, Shard<K, V>>>>,
 }
 
 impl<'a, K, V, S> Iterator for Iter<'a, K, V, S> {
     type Item = Ref<'a, K, V>;
 
     fn next(&mut self) -> Option<Ref<'a, K, V>> {
-        while let Some(shard) = self.map.shards.get(self.shard) {
-            let guard = read(shard);
-            if self.at < guard.entries.len() {
-                self.at += 1;
-                return Some(Ref {
-                    guard,
-                    at: self.at - 1,
-                });
+        loop {
+            if let Some(guard) = &self.guard {
+                if self.at < guard.entries.len() {
+                    let at = self.at;
+                    self.at += 1;
+                    return Some(Ref {
+                        guard: ReadGuard::Shared(Arc::clone(guard)),
+                        at,
+                    });
+                }
+                self.guard = None;
+                self.shard += 1;
+                self.at = 0;
             }
-            self.shard += 1;
+            let shard = self.map.shards.get(self.shard)?;
+            let guard = read(shard);
+            if guard.entries.is_empty() {
+                drop(guard);
+                self.shard += 1;
+                continue;
+            }
+            self.guard = Some(Arc::new(guard));
             self.at = 0;
         }
-        None
     }
 }
 
@@ -606,25 +676,50 @@ pub struct IterMut<'a, K, V, S> {
     map: &'a ShardedMap<K, V, S>,
     shard: usize,
     at: usize,
+    len: usize,
+    ptr: NonNull<Slot<K, V>>,
+    guard: Option<Arc<RwLockWriteGuard<'a, Shard<K, V>>>>,
 }
 
 impl<'a, K, V, S> Iterator for IterMut<'a, K, V, S> {
     type Item = RefMut<'a, K, V>;
 
     fn next(&mut self) -> Option<RefMut<'a, K, V>> {
-        while let Some(shard) = self.map.shards.get(self.shard) {
-            let guard = write(shard);
-            if self.at < guard.entries.len() {
-                self.at += 1;
-                return Some(RefMut {
-                    guard,
-                    at: self.at - 1,
-                });
+        loop {
+            if let Some(guard) = &self.guard {
+                if self.at < self.len {
+                    let at = self.at;
+                    self.at += 1;
+                    // SAFETY: `at < self.len`, `self.ptr` points into the
+                    // `entries` buffer locked exclusively by `guard`, and each
+                    // `at` is yielded at most once.
+                    let slot = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(at)) };
+                    return Some(RefMut {
+                        inner: WriteGuard::Shared {
+                            _guard: Arc::clone(guard),
+                            slot,
+                        },
+                    });
+                }
+                self.guard = None;
+                self.shard += 1;
+                self.at = 0;
+                self.len = 0;
             }
-            self.shard += 1;
+            let shard = self.map.shards.get(self.shard)?;
+            let mut guard = write(shard);
+            let len = guard.entries.len();
+            if len == 0 {
+                drop(guard);
+                self.shard += 1;
+                continue;
+            }
+            // SAFETY: `len > 0` guarantees `entries.as_mut_ptr()` is non-null.
+            self.ptr = unsafe { NonNull::new_unchecked(guard.entries.as_mut_ptr()) };
+            self.len = len;
             self.at = 0;
+            self.guard = Some(Arc::new(guard));
         }
-        None
     }
 }
 
