@@ -23,8 +23,7 @@
 //! it afterwards left `ARGS_POST` empty for it, and every `ARGS` rule had
 //! nothing to inspect. A string cut off at the end is not added, as in v3.
 //!
-//! **Duplicate keys are all kept.** `serde_json::Value` stores objects in a
-//! map, so `{"a":"<payload>","a":"safe"}` would collapse to `a = safe`, while
+//! **Duplicate keys are all kept.** A JSON value stores objects in a map, so `{"a":"<payload>","a":"safe"}` would collapse to `a = safe`, while
 //! an origin application whose parser keeps the first occurrence receives the
 //! payload. Keys arrive here as a stream, so every value sent is inspected,
 //! in document order.
@@ -38,8 +37,8 @@ use super::collection::HashMapCollection;
 
 /// Deepest JSON nesting the processor descends.
 ///
-/// `serde_json` refuses to parse beyond its own recursion limit (128); this
-/// lower limit is reported as a processing limit.
+/// The JSON reader refuses to parse beyond its own recursion limit (127
+/// levels); this lower limit is reported as a processing limit.
 pub(super) const MAX_JSON_DEPTH: usize = 64;
 
 /// Flatten the JSON document `body` into `args`.
@@ -71,13 +70,13 @@ pub(super) fn flatten_json_body(
         depth_hit: false,
         v2: v2_names.then(V2Names::default),
     };
-    let mut deserializer = serde_json::Deserializer::from_slice(body);
-    let parsed = Node {
-        flattener: &mut flattener,
-        depth: 0,
-    }
-    .deserialize(&mut deserializer)
-    .and_then(|()| deserializer.end());
+    let parsed = wafi_common::json::from_slice_seed(
+        body,
+        Node {
+            flattener: &mut flattener,
+            depth: 0,
+        },
+    );
 
     match parsed {
         Ok(()) => Ok(()),

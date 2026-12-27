@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderValue};
-use serde_json::{Value, json};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_http::router::Response;
 use wafi_http::router::middleware::Next;
 use wafi_http::router::{ConnectInfo, Request, State};

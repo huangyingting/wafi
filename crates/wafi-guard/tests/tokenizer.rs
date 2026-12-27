@@ -4,7 +4,7 @@
 //! tokens) are in tests/fixtures/tokenizer.json. Needs the model's
 //! tokenizer.json (WAFI_TEST_GUARD_MODEL); skipped without.
 
-use serde_json::Value;
+use wafi_common::json::Value;
 
 #[test]
 fn ids_match_hugging_face() {
@@ -18,7 +18,8 @@ fn ids_match_hugging_face() {
     .unwrap();
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tokenizer.json");
-    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let fixture: Value =
+        wafi_common::json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = fixture["cases"].as_array().unwrap();
     assert!(cases.len() > 500);
     for case in cases {

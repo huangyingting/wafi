@@ -1,10 +1,11 @@
-//! nst/JSONTestSuite against the strict JSON reader of the schema validator
-//! (`json_schema::Value::parse_bytes`, on the request path).
+//! nst/JSONTestSuite against both JSON readers on the request path: the
+//! schema validator's (`json_schema::Value::parse_bytes`) and
+//! `wafi_common::json` (the LLM API's, the WAF's JSON bodies).
 //!
 //! Data: `scripts/testdata/fetch.sh json`, read from
 //! `$WAFI_TEST_DATA/jsontestsuite`; skipped when `WAFI_TEST_DATA` is unset.
-//! Every `y_` case must parse (to the same value `serde_json` reads), every
-//! `n_` case must be refused, and `i_` cases (implementation-defined) and
+//! Every `y_` case must parse, by both to the same value; every `n_` case
+//! must be refused by both; and `i_` cases (implementation-defined) and
 //! `test_transform` must not panic; how they come out is printed with
 //! `WAFI_VERBOSE` set.
 
@@ -41,23 +42,24 @@ fn cases(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// Ours against `serde_json`'s reading of the same text (numbers as `f64`).
-fn same_as_serde(ours: &Value, theirs: &serde_json::Value) -> bool {
+/// The schema reader's value against `wafi_common::json`'s (numbers as
+/// `f64`).
+fn same_values(ours: &Value, theirs: &wafi_common::json::Value) -> bool {
     match (ours, theirs) {
-        (Value::Null, serde_json::Value::Null) => true,
-        (Value::Bool(a), serde_json::Value::Bool(b)) => a == b,
-        (Value::Number(a), serde_json::Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
+        (Value::Null, wafi_common::json::Value::Null) => true,
+        (Value::Bool(a), wafi_common::json::Value::Bool(b)) => a == b,
+        (Value::Number(a), wafi_common::json::Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
             (Some(a), Some(b)) => a == b || (a - b).abs() <= f64::EPSILON * a.abs().max(b.abs()),
             _ => a.to_string() == b.to_string(),
         },
-        (Value::String(a), serde_json::Value::String(b)) => a == b,
-        (Value::Array(a), serde_json::Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_as_serde(a, b))
+        (Value::String(a), wafi_common::json::Value::String(b)) => a == b,
+        (Value::Array(a), wafi_common::json::Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_values(a, b))
         }
-        (Value::Object(a), serde_json::Value::Object(b)) => {
+        (Value::Object(a), wafi_common::json::Value::Object(b)) => {
             a.len() == b.len()
                 && a.iter()
-                    .all(|(k, v)| b.get(k).is_some_and(|w| same_as_serde(v, w)))
+                    .all(|(k, v)| b.get(k).is_some_and(|w| same_values(v, w)))
         }
         _ => false,
     }
@@ -75,10 +77,22 @@ fn json_test_suite_parsing() {
             fail.push(format!("{name}: panicked"));
             continue;
         };
+        let other = catch_unwind(AssertUnwindSafe(|| {
+            wafi_common::json::from_slice::<wafi_common::json::Value>(&bytes)
+        }));
+        let Ok(other) = other else {
+            fail.push(format!("{name}: wafi_common::json panicked"));
+            continue;
+        };
+        match (name.as_bytes()[0], &other) {
+            (b'y', Err(e)) => fail.push(format!("{name}: wafi_common::json refused it: {e}")),
+            (b'n', Ok(_)) => fail.push(format!("{name}: wafi_common::json accepted it")),
+            _ => {}
+        }
         match (name.as_bytes()[0], read) {
-            (b'y', Ok(value)) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                Ok(theirs) if !same_as_serde(&value, &theirs) => fail.push(format!(
-                    "{name}: read as {value}, serde_json reads {theirs}"
+            (b'y', Ok(value)) => match other {
+                Ok(theirs) if !same_values(&value, &theirs) => fail.push(format!(
+                    "{name}: read as {value}, wafi_common::json reads {theirs}"
                 )),
                 _ => pass += 1,
             },

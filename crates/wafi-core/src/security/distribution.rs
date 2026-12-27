@@ -138,20 +138,20 @@ impl Distribution {
         match &self.store {
             Store::Local(dir) => Ok(std::fs::read(dir.join("pointers.json"))
                 .ok()
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .and_then(|raw| wafi_common::json::from_slice(&raw).ok())
                 .unwrap_or_default()),
             Store::Redis(shared) => {
                 let conn = self.redis(shared).await?;
                 let raw = conn.get(&shared.key_for("policy:pointers")).await?;
                 Ok(raw
-                    .and_then(|r| serde_json::from_str(&r).ok())
+                    .and_then(|r| wafi_common::json::from_str(&r).ok())
                     .unwrap_or_default())
             }
         }
     }
 
     async fn set_pointers(&self, pointers: &Pointers) -> anyhow::Result<()> {
-        let raw = serde_json::to_string(pointers)?;
+        let raw = wafi_common::json::to_string(pointers)?;
         match &self.store {
             Store::Local(dir) => {
                 std::fs::create_dir_all(dir)?;
@@ -169,13 +169,13 @@ impl Distribution {
         match &self.store {
             Store::Local(dir) => Ok(std::fs::read(dir.join(format!("{version}.json")))
                 .ok()
-                .and_then(|raw| serde_json::from_slice(&raw).ok())),
+                .and_then(|raw| wafi_common::json::from_slice(&raw).ok())),
             Store::Redis(shared) => {
                 let conn = self.redis(shared).await?;
                 let raw = conn
                     .hget(&shared.key_for("policy:versions"), &version.to_string())
                     .await?;
-                Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
+                Ok(raw.and_then(|r| wafi_common::json::from_str(&r).ok()))
             }
         }
     }
@@ -193,13 +193,13 @@ impl Distribution {
                         .is_some_and(|n| n.ends_with(".json") && n != "pointers.json")
                 })
                 .filter_map(|e| std::fs::read(e.path()).ok())
-                .filter_map(|raw| serde_json::from_slice(&raw).ok())
+                .filter_map(|raw| wafi_common::json::from_slice(&raw).ok())
                 .collect(),
             Store::Redis(shared) => {
                 let conn = self.redis(shared).await?;
                 let raw = conn.hgetall(&shared.key_for("policy:versions")).await?;
                 raw.values()
-                    .filter_map(|r| serde_json::from_str(r).ok())
+                    .filter_map(|r| wafi_common::json::from_str(r).ok())
                     .collect()
             }
         };
@@ -221,7 +221,7 @@ impl Distribution {
     }
 
     async fn store(&self, version: &Version) -> anyhow::Result<()> {
-        let raw = serde_json::to_string(version)?;
+        let raw = wafi_common::json::to_string(version)?;
         match &self.store {
             Store::Local(dir) => {
                 std::fs::create_dir_all(dir)?;
@@ -327,13 +327,14 @@ impl Distribution {
         let report = async {
             let conn = self.redis(shared).await?;
             let key = shared.key_for("policy:nodes");
-            conn.hset(&key, &self.node, &serde_json::to_string(&status)?)
+            conn.hset(&key, &self.node, &wafi_common::json::to_string(&status)?)
                 .await?;
             let all = conn.hgetall(&key).await?;
             let stale: Vec<String> = all
                 .into_iter()
                 .filter(|(_, v)| {
-                    serde_json::from_str::<NodeStatus>(v).is_ok_and(|s| s.at + 86_400 < now())
+                    wafi_common::json::from_str::<NodeStatus>(v)
+                        .is_ok_and(|s| s.at + 86_400 < now())
                 })
                 .map(|(k, _)| k)
                 .collect();
@@ -351,7 +352,7 @@ impl Distribution {
                 let conn = self.redis(shared).await?;
                 let raw = conn.hgetall(&shared.key_for("policy:nodes")).await?;
                 raw.values()
-                    .filter_map(|v| serde_json::from_str(v).ok())
+                    .filter_map(|v| wafi_common::json::from_str(v).ok())
                     .collect::<Vec<NodeStatus>>()
             }
         };

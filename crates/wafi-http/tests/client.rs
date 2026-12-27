@@ -126,7 +126,7 @@ async fn sends_query_json_form_and_auth() {
 
     let n: u32 = client
         .post(format!("{base}/j"))
-        .json(&serde_json::json!({"a": 1}))
+        .json(&wafi_common::json!({"a": 1}))
         .send()
         .await
         .unwrap()

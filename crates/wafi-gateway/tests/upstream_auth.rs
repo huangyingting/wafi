@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::{HeaderMap, StatusCode, Uri};
-use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use wafi_auth::keys::{KeyStore, new_key};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::Config;
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
@@ -586,7 +587,7 @@ fn jwt(token: &str) -> (Value, Value) {
     let mut parts = token.split('.');
     let mut part = || -> Value {
         let raw = wafi_common::base64::decode_url(parts.next().unwrap()).unwrap();
-        serde_json::from_slice(&raw).unwrap()
+        wafi_common::json::from_slice(&raw).unwrap()
     };
     (part(), part())
 }

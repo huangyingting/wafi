@@ -38,7 +38,7 @@ pub async fn imds_token(
     // Overridable for tests; the default is the Azure Instance Metadata Service.
     let endpoint = std::env::var("WAFI_IMDS_ENDPOINT")
         .unwrap_or_else(|_| "http://169.254.169.254/metadata/identity/oauth2/token".into());
-    let body: serde_json::Value = imds
+    let body: wafi_common::json::Value = imds
         .get(&endpoint)
         .query(&query)
         .header("Metadata", "true")

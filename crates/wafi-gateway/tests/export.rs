@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::HeaderMap;
-use serde_json::Value;
 use wafi_auth::keys::KeyStore;
+use wafi_common::json::Value;
 use wafi_core::config::{Config, Edge, SecurityConfig, Site, SiteKind};
 use wafi_core::public_router;
 use wafi_core::security::export::{ExporterConfig, HttpFormat};
@@ -102,11 +102,11 @@ async fn received(seen: &Seen, path: &str, events: usize) -> (Vec<HeaderMap>, Ve
             let mut all = Vec::new();
             for (_, h, body) in seen.iter().filter(|(p, _, _)| p.starts_with(path)) {
                 headers.push(h.clone());
-                match serde_json::from_str::<Value>(body) {
+                match wafi_common::json::from_str::<Value>(body) {
                     Ok(Value::Array(items)) => all.extend(items),
                     _ => all.extend(
                         body.lines()
-                            .map(|l| serde_json::from_str::<Value>(l).unwrap()),
+                            .map(|l| wafi_common::json::from_str::<Value>(l).unwrap()),
                     ),
                 }
             }
@@ -193,7 +193,7 @@ async fn azure_monitor_logs_ingestion() {
                     .unwrap()
                     .push((uri.to_string(), headers, String::new()));
                 wafi_http::router::Json(
-                    serde_json::json!({"access_token": "mi-token", "expires_in": "3600"}),
+                    wafi_common::json!({"access_token": "mi-token", "expires_in": "3600"}),
                 )
             }
         },

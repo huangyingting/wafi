@@ -579,13 +579,12 @@ fn array_index(token: &str) -> Option<usize> {
 impl fmt::Display for Value {
     /// The value as compact JSON (`{:#}` indents it by two spaces).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = if f.alternate() {
-            super::ser::to_string_pretty(self)
-        } else {
-            super::ser::to_string(self)
+        if f.alternate() {
+            let text = super::ser::to_string_pretty(self).map_err(|_| fmt::Error)?;
+            return f.write_str(&text);
         }
-        .map_err(|_| fmt::Error)?;
-        f.write_str(&text)
+        // (Compact JSON of a `Value` is UTF-8.)
+        f.write_str(std::str::from_utf8(&self.to_vec()).map_err(|_| fmt::Error)?)
     }
 }
 

@@ -74,7 +74,7 @@ async fn resolve(
     } else {
         format!("{api}/tags/v{}", version.trim_start_matches('v'))
     };
-    let release: serde_json::Value = http
+    let release: wafi_common::json::Value = http
         .get(&url)
         .header("user-agent", "wafi-gateway")
         .header("accept", "application/vnd.github+json")

@@ -1103,7 +1103,7 @@ async fn guarded_inner(
                 if block {
                     let status =
                         StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST);
-                    let body = wafi_http::router::Json(serde_json::json!({
+                    let body = wafi_http::router::Json(wafi_common::json!({
                         "error": "request not in the API description",
                         "detail": violation.reason,
                     }));

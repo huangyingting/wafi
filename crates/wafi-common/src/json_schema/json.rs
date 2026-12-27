@@ -2,7 +2,7 @@
 //! written (any size, any precision: `serde_json` without its
 //! `arbitrary_precision` feature reads them into `f64`, and turning that
 //! feature on changes how every crate's types read JSON). The method names
-//! follow `serde_json::Value`'s, so the validator reads the same.
+//! follow `crate::json::Value`'s, so the validator reads the same.
 //!
 //! The reader is strict JSON (RFC 8259) with a nesting limit. It is on the
 //! request path, so it allocates only for strings, arrays and objects:
@@ -987,12 +987,12 @@ fn index(token: &str) -> Option<usize> {
 
 /// [`Value::pointer`] in a `serde_json` value (alike to the letter).
 pub fn serde_pointer<'v>(
-    root: &'v serde_json::Value,
+    root: &'v crate::json::Value,
     pointer: &str,
-) -> Option<&'v serde_json::Value> {
+) -> Option<&'v crate::json::Value> {
     walk(root, pointer, |value, token| match value {
-        serde_json::Value::Object(map) => map.get(token),
-        serde_json::Value::Array(items) => items.get(index(token)?),
+        crate::json::Value::Object(map) => map.get(token),
+        crate::json::Value::Array(items) => items.get(index(token)?),
         _ => None,
     })
 }
@@ -1017,7 +1017,7 @@ impl fmt::Display for Value {
             Value::Null => f.write_str("null"),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Number(n) => write!(f, "{n}"),
-            Value::String(s) => write!(f, "{}", serde_json::Value::String(s.clone())),
+            Value::String(s) => write!(f, "{}", crate::json::Value::String(s.clone())),
             Value::Array(items) => {
                 f.write_str("[")?;
                 for (i, v) in items.iter().enumerate() {
@@ -1034,7 +1034,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(",")?;
                     }
-                    write!(f, "{}:{v}", serde_json::Value::String(k.clone()))?;
+                    write!(f, "{}:{v}", crate::json::Value::String(k.clone()))?;
                 }
                 f.write_str("}")
             }
@@ -1042,13 +1042,13 @@ impl fmt::Display for Value {
     }
 }
 
-impl From<&serde_json::Value> for Value {
-    fn from(v: &serde_json::Value) -> Self {
+impl From<&crate::json::Value> for Value {
+    fn from(v: &crate::json::Value) -> Self {
         match v {
-            serde_json::Value::Null => Value::Null,
-            serde_json::Value::Bool(b) => Value::Bool(*b),
+            crate::json::Value::Null => Value::Null,
+            crate::json::Value::Bool(b) => Value::Bool(*b),
             // serde_json writes its numbers back as JSON numbers.
-            serde_json::Value::Number(n) => match n.as_i64() {
+            crate::json::Value::Number(n) => match n.as_i64() {
                 Some(i) if i.unsigned_abs() < POW10[SMALL_DIGITS] as u64 => {
                     Value::Number(Number(Repr::Small {
                         mantissa: i,
@@ -1057,9 +1057,9 @@ impl From<&serde_json::Value> for Value {
                 }
                 _ => Number::parse(&n.to_string()).map_or(Value::Null, Value::Number),
             },
-            serde_json::Value::String(s) => Value::String(s.clone()),
-            serde_json::Value::Array(a) => Value::Array(a.iter().map(Value::from).collect()),
-            serde_json::Value::Object(m) => {
+            crate::json::Value::String(s) => Value::String(s.clone()),
+            crate::json::Value::Array(a) => Value::Array(a.iter().map(Value::from).collect()),
+            crate::json::Value::Object(m) => {
                 Value::Object(m.iter().map(|(k, v)| (k.clone(), Value::from(v))).collect())
             }
         }
@@ -2006,7 +2006,7 @@ mod tests {
             (Some(0.1), Some(-3.0))
         );
         assert_eq!(
-            Value::from(&serde_json::json!([3, -1.25, 18446744073709551615u64])).to_string(),
+            Value::from(&crate::json!([3, -1.25, 18446744073709551615u64])).to_string(),
             "[3,-1.25,18446744073709551615]"
         );
     }
@@ -2166,7 +2166,7 @@ mod tests {
         let deep = "[".repeat(200) + &"]".repeat(200);
         assert!(Value::parse(&deep).is_err());
         assert_eq!(
-            Value::from(&serde_json::json!({"x": [1.5, "y"]})),
+            Value::from(&crate::json!({"x": [1.5, "y"]})),
             Value::parse(r#"{"x":[1.5,"y"]}"#).unwrap()
         );
     }

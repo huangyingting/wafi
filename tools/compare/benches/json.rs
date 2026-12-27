@@ -187,12 +187,13 @@ fn parse(c: &mut Criterion) {
 fn compile(c: &mut Criterion) {
     for d7 in [true, false] {
         let s = policy_schema(d7);
+        let mine: wafi_common::json::Value = wafi_common::json::from_str(&s.to_string()).unwrap();
         let mut g = c.benchmark_group(format!(
             "json_schema::compile/policy {}",
             if d7 { "draft 7" } else { "2020-12" }
         ));
         g.bench_function("ours", |b| {
-            b.iter(|| ours::Validator::new(black_box(&s)).unwrap())
+            b.iter(|| ours::Validator::new(black_box(&mine)).unwrap())
         });
         g.bench_function("jsonschema", |b| {
             b.iter(|| jsonschema::validator_for(black_box(&s)).unwrap())
@@ -204,8 +205,9 @@ fn compile(c: &mut Criterion) {
 fn validate(c: &mut Criterion) {
     for d7 in [true, false] {
         let s = policy_schema(d7);
+        let mine: wafi_common::json::Value = wafi_common::json::from_str(&s.to_string()).unwrap();
         let (o, t) = (
-            ours::Validator::new(&s).unwrap(),
+            ours::Validator::new(&mine).unwrap(),
             jsonschema::validator_for(&s).unwrap(),
         );
         for b in policy_bodies() {
@@ -218,7 +220,9 @@ fn validate(c: &mut Criterion) {
             );
             let instance: Value = serde_json::from_slice(&b.text).unwrap();
             assert_eq!(
-                o.is_valid(&ours::Value::from(&instance)),
+                o.is_valid(&ours::Value::from(
+                    &wafi_common::json::from_slice::<wafi_common::json::Value>(&b.text).unwrap()
+                )),
                 b.valid,
                 "{label}"
             );
@@ -284,7 +288,7 @@ fn values(c: &mut Criterion) {
         assert_eq!(mine::to_vec(&o).unwrap(), serde_json::to_vec(&t).unwrap());
         let mut g = c.benchmark_group(format!("json::write value/{name} ({} B)", text.len()));
         g.throughput(Throughput::Bytes(text.len() as u64));
-        g.bench_function("ours", |x| x.iter(|| mine::to_vec(black_box(&o)).unwrap()));
+        g.bench_function("ours", |x| x.iter(|| black_box(&o).to_vec()));
         g.bench_function("serde_json", |x| {
             x.iter(|| serde_json::to_vec(black_box(&t)).unwrap())
         });

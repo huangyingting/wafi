@@ -145,7 +145,7 @@ mod tests {
                                      "error_class": "capacity", "error_message": "x"}}],
             "errors": []
         }"#;
-        let parsed: StatesResponse = serde_json::from_str(raw).unwrap();
+        let parsed: StatesResponse = crate::json::from_str(raw).unwrap();
         let action = parsed.vms[0].last_action.as_ref().unwrap();
         assert_eq!(action.error_class, Some(ErrorClass::Capacity));
         assert_eq!(parsed.vms[0].power_state, PowerState::Deallocated);
@@ -155,7 +155,7 @@ mod tests {
     fn desired_request_serializes_snake_case() {
         let mut vms = BTreeMap::new();
         vms.insert("a".to_string(), DesiredPower::Running);
-        let body = serde_json::to_string(&DesiredRequest {
+        let body = crate::json::to_string(&DesiredRequest {
             epoch: 1,
             generation: 2,
             vms,

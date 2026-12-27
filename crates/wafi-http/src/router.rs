@@ -276,7 +276,7 @@ pub struct Json<T>(pub T);
 
 impl<T: Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
-        match serde_json::to_vec(&self.0) {
+        match wafi_common::json::to_vec(&self.0) {
             Ok(bytes) => {
                 let mut resp = http::Response::new(Body::from(bytes));
                 resp.headers_mut().insert(
@@ -520,15 +520,17 @@ fn is_json_content_type(headers: &HeaderMap) -> Option<bool> {
     Some(false)
 }
 
-fn parse_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<Json<T>, Response> {
-    serde_json::from_slice(bytes).map(Json).map_err(|err| {
-        let status = if err.is_syntax() || err.is_eof() {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::UNPROCESSABLE_ENTITY
-        };
-        (status, format!("invalid JSON: {err}")).into_response()
-    })
+fn parse_json_bytes<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<Json<T>, Response> {
+    wafi_common::json::from_slice(bytes)
+        .map(Json)
+        .map_err(|err| {
+            let status = if err.is_syntax() || err.is_eof() {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            (status, format!("invalid JSON: {err}")).into_response()
+        })
 }
 
 impl<S: Sync, T> FromRequest<S, private::ViaRequest> for Json<T>

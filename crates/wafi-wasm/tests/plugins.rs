@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, Once};
 
 use http::HeaderMap;
 use http_body_util::BodyExt;
-use serde_json::{Value, json};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::{Config, SiteKind};
 use wafi_core::ext::{Gateway, Product};
 use wafi_core::{App, public_router};
@@ -60,7 +61,7 @@ async fn upstream(seen: Arc<Mutex<Vec<Value>>>) -> SocketAddr {
     let echo = move |uri: http::Uri, headers: HeaderMap, body: String| {
         let seen = seen.clone();
         async move {
-            let h: serde_json::Map<String, Value> = headers
+            let h: wafi_common::json::Map = headers
                 .iter()
                 .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))
                 .collect();

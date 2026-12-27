@@ -608,7 +608,7 @@ impl RequestBuilder {
     }
 
     pub fn json<T: Serialize + ?Sized>(mut self, json: &T) -> Self {
-        match serde_json::to_vec(json) {
+        match wafi_common::json::to_vec(json) {
             Ok(body) => {
                 self.body = body.into();
                 self.headers
@@ -778,10 +778,11 @@ impl Response {
         })
     }
 
-    pub async fn json<T: DeserializeOwned>(self) -> Result<T, Error> {
+    pub async fn json<T: DeserializeOwned + 'static>(self) -> Result<T, Error> {
         let url = self.url.clone();
         let bytes = self.bytes().await?;
-        serde_json::from_slice(&bytes).map_err(|e| Error::new(Kind::Decode, e).with_url(&url))
+        wafi_common::json::from_slice(&bytes)
+            .map_err(|e| Error::new(Kind::Decode, e).with_url(&url))
     }
 
     /// The body as a stream of pieces.

@@ -289,7 +289,7 @@ fn an_empty_body_is_not_a_parse_error() {
 
 /// Duplicate keys must not hide a payload.
 ///
-/// `serde_json::Value` keeps only the last value for a repeated key, so
+/// `wafi_common::json::Value` keeps only the last value for a repeated key, so
 /// `{"a":"<payload>","a":"safe"}` would present only `safe` to the rules while
 /// an origin application whose parser keeps the first occurrence receives the
 /// payload. Every value that was sent is inspected instead.
@@ -470,4 +470,19 @@ fn pass19_json_content_type_charset_and_folding_validation() {
         tx.has_intervention(),
         "duplicate Content-Type with application/json must set REQBODY_ERROR"
     );
+}
+
+/// A body cut inside a multi-byte character (an inspection limit, a
+/// truncated upload) still has the members before the cut inspected, as
+/// the processor streams: the bytes that are not UTF-8 end the parse, not
+/// start it.
+#[test]
+fn members_before_a_cut_character_are_inspected() {
+    let mut body = br#"{"q":"1 UNION SELECT password FROM users","name":"Jos"#.to_vec();
+    body.push(0xc3); // the first byte of `é`, its second cut off
+    assert!(run(SQLI_RULE, "application/json", &body));
+    // And bytes that are not UTF-8 after a whole member: the same.
+    let mut body = br#"{"q":"1 UNION SELECT password FROM users", "#.to_vec();
+    body.extend_from_slice(b"\xff\xfe");
+    assert!(run(SQLI_RULE, "application/json", &body));
 }

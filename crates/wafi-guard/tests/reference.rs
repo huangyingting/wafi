@@ -3,12 +3,12 @@
 //! probabilities need the model files in WAFI_TEST_GUARD_MODEL
 //! (`wafi-gateway guard fetch-model --dir ...`) and are skipped without.
 
-use serde_json::Value;
+use wafi_common::json::Value;
 
 fn reference() -> Value {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference.json");
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    wafi_common::json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 #[test]

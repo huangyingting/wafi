@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use serde_json::{Value, json};
 use wafi_auth::config::{AuthConfig, AuthLockout};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::{Circuit, Config, Edge, Timeouts};
 use wafi_core::{admin_router, public_router};
 use wafi_gateway::{Settings, build_parts};

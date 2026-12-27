@@ -7,8 +7,8 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use serde_json::json;
 use wafi_auth::keys::{KeyStore, new_key};
+use wafi_common::json;
 use wafi_core::config::Config;
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};

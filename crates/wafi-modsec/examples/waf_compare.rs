@@ -23,8 +23,9 @@ struct Fixture {
 
 fn fixtures(path: &str) -> Vec<Fixture> {
     let text = std::fs::read_to_string(path).expect("fixtures");
-    let value: serde_json::Value = serde_json::from_str(&text).expect("fixtures JSON");
-    let s = |v: &serde_json::Value| v.as_str().expect("a string").to_string();
+    let value: wafi_common::json::Value =
+        wafi_common::json::from_str(&text).expect("fixtures JSON");
+    let s = |v: &wafi_common::json::Value| v.as_str().expect("a string").to_string();
     value
         .as_array()
         .expect("an array")

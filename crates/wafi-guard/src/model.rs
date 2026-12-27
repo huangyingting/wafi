@@ -19,7 +19,7 @@ use crate::safetensors::Tensors;
 use anyhow::{Context, bail, ensure};
 use memmap2::Mmap;
 use rayon::prelude::*;
-use serde_json::Value;
+use wafi_common::json::Value;
 
 use crate::ops;
 
@@ -237,7 +237,7 @@ impl Model {
         let precision = crate::cpu::precision(precision);
         let config_text = std::fs::read_to_string(dir.join("config.json"))
             .with_context(|| format!("reading {}", dir.join("config.json").display()))?;
-        let config = Config::from_json(&serde_json::from_str(&config_text)?)?;
+        let config = Config::from_json(&wafi_common::json::from_str(&config_text)?)?;
         let path = dir.join("model.safetensors");
         let file =
             std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;

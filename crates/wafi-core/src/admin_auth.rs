@@ -164,7 +164,7 @@ impl Sessions {
         let revoked = revoked_file
             .as_ref()
             .and_then(|f| std::fs::read(f).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| wafi_common::json::from_slice(&b).ok())
             .unwrap_or_default();
         Ok(Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
@@ -203,12 +203,13 @@ impl Sessions {
         };
         self.sign(
             "session",
-            &serde_json::to_string(&session).unwrap_or_default(),
+            &wafi_common::json::to_string(&session).unwrap_or_default(),
         )
     }
 
     fn session(&self, value: &str) -> Option<Session> {
-        let session: Session = serde_json::from_str(&self.open_signed("session", value)?).ok()?;
+        let session: Session =
+            wafi_common::json::from_str(&self.open_signed("session", value)?).ok()?;
         (session.exp > wafi_common::util::unix_now() as u64).then_some(session)
     }
 
@@ -238,7 +239,7 @@ impl Sessions {
         revoked.retain(|_, exp| *exp > now);
         revoked.insert(session.sid, session.exp);
         if let Some(file) = &self.revoked_file
-            && let Ok(json) = serde_json::to_vec(&*revoked)
+            && let Ok(json) = wafi_common::json::to_vec(&*revoked)
             && let Err(e) = wafi_common::util::atomic_write(file, &json, 0o600)
         {
             tracing::warn!(error = %e, "could not keep the signed-out sessions");

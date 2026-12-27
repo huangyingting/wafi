@@ -36,8 +36,8 @@ mod lines;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use serde_json::map::Entry;
-use serde_json::{Map, Number, Value};
+use crate::json::{Map, Number, Value};
+use std::collections::btree_map::Entry;
 
 /// Values a document may hold, aliases counted as what they stand for.
 const MAX_NODES: usize = 1_000_000;
@@ -1639,7 +1639,7 @@ impl Flow<'_> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use crate::json;
 
     use super::*;
 

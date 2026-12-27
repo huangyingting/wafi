@@ -78,9 +78,9 @@ impl<'de> Deserialize<'de> for Pairs {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Pairs, A::Error> {
                 let mut out = Vec::new();
-                while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+                while let Some((k, v)) = map.next_entry::<String, wafi_common::json::Value>()? {
                     let v = match v {
-                        serde_json::Value::String(s) => s,
+                        wafi_common::json::Value::String(s) => s,
                         other => other.to_string(),
                     };
                     out.push((k, v));
@@ -109,9 +109,9 @@ struct Endpoint {
 struct Request {
     uri: String,
     method: String,
-    http_version: Option<serde_json::Value>,
+    http_version: Option<wafi_common::json::Value>,
     headers: Pairs,
-    body: serde_json::Value,
+    body: wafi_common::json::Value,
     body_repeat: usize,
 }
 
@@ -119,7 +119,7 @@ struct Request {
 #[serde(default)]
 struct Response {
     headers: Pairs,
-    body: serde_json::Value,
+    body: wafi_common::json::Value,
     body_repeat: usize,
     protocol: Option<String>,
 }
@@ -459,9 +459,9 @@ fn probe_rules(rules: &str) -> String {
 /// A body: its lines, as one string (some older cases give a string).
 /// v3.0.14's runner ended each line with a line feed; later ones write the
 /// line feeds in the lines.
-fn concat(body: &serde_json::Value, line_feeds: bool) -> String {
+fn concat(body: &wafi_common::json::Value, line_feeds: bool) -> String {
     match body {
-        serde_json::Value::Array(lines) => lines
+        wafi_common::json::Value::Array(lines) => lines
             .iter()
             .filter_map(|l| l.as_str())
             .map(|l| {
@@ -472,7 +472,7 @@ fn concat(body: &serde_json::Value, line_feeds: bool) -> String {
                 }
             })
             .collect(),
-        serde_json::Value::String(s) => s.clone(),
+        wafi_common::json::Value::String(s) => s.clone(),
         _ => String::new(),
     }
 }
@@ -503,7 +503,7 @@ fn run(engine: &ModSecurity, case: &Case, rules_text: &str) -> Run {
         tx.set_server_name(host);
     }
     let version = match &case.request.http_version {
-        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(wafi_common::json::Value::String(s)) => s.clone(),
         Some(v) => v.to_string(),
         // As v3's runner (regression.cc): no version given, none passed,
         // so the protocol is "HTTP/" (FULL_REQUEST_LENGTH's test counts it).
@@ -851,7 +851,7 @@ fn run_suite(suite: &str) {
             continue;
         }
         let cases: Vec<Case> =
-            match serde_json::from_slice::<Vec<Case>>(&std::fs::read(&path).unwrap()) {
+            match wafi_common::json::from_slice::<Vec<Case>>(&std::fs::read(&path).unwrap()) {
                 Ok(mut cases) => {
                     let line_feeds = suite.ends_with("v3.0.14");
                     cases

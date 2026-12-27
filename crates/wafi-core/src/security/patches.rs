@@ -227,14 +227,14 @@ impl PatchStore {
             PatchStore::Local(path) => Ok(path
                 .as_ref()
                 .and_then(|p| std::fs::read(p).ok())
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .and_then(|raw| wafi_common::json::from_slice(&raw).ok())
                 .unwrap_or_default()),
             PatchStore::Redis(shared) => {
                 let conn = shared.conn().await?;
                 let all = conn.hgetall(&shared.key_for("patches")).await?;
                 let mut patches: Vec<Patch> = all
                     .values()
-                    .filter_map(|v| serde_json::from_str(v).ok())
+                    .filter_map(|v| wafi_common::json::from_str(v).ok())
                     .collect();
                 patches.sort_by_key(|p| p.created);
                 Ok(patches)
@@ -256,7 +256,7 @@ impl PatchStore {
                 conn.hset(
                     &shared.key_for("patches"),
                     &patch.id,
-                    &serde_json::to_string(patch)?,
+                    &wafi_common::json::to_string(patch)?,
                 )
                 .await?;
                 shared.announce(&super::shared::Message::Patches).await
@@ -288,7 +288,7 @@ impl PatchStore {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            wafi_common::util::atomic_write(path, &serde_json::to_vec_pretty(all)?, 0o640)?;
+            wafi_common::util::atomic_write(path, &wafi_common::json::to_vec_pretty(all)?, 0o640)?;
         }
         Ok(())
     }
@@ -298,37 +298,37 @@ impl PatchStore {
 mod tests {
     use super::*;
 
-    fn patch(json: serde_json::Value) -> Patch {
-        serde_json::from_value(json).unwrap()
+    fn patch(json: wafi_common::json::Value) -> Patch {
+        wafi_common::json::from_value(json).unwrap()
     }
 
     #[test]
     fn patches_are_checked() {
-        let ok = patch(serde_json::json!({"id": "cve-2026-1", "when": {"path": ["/api/upload"]}}));
+        let ok = patch(wafi_common::json!({"id": "cve-2026-1", "when": {"path": ["/api/upload"]}}));
         assert!(ok.validate().is_ok());
         assert_eq!(ok.mode, PatchMode::Detect);
         assert_eq!(ok.status, 403);
         assert!(
-            patch(serde_json::json!({"id": "x y", "when": {}}))
+            patch(wafi_common::json!({"id": "x y", "when": {}}))
                 .validate()
                 .is_err()
         );
-        assert!(patch(serde_json::json!({"id": "x"})).validate().is_err());
+        assert!(patch(wafi_common::json!({"id": "x"})).validate().is_err());
         assert!(
-            patch(serde_json::json!({"id": "x", "when": {"ip_set": ["a"]}}))
+            patch(wafi_common::json!({"id": "x", "when": {"ip_set": ["a"]}}))
                 .validate()
                 .is_err()
         );
         assert!(
             patch(
-                serde_json::json!({"id": "x", "seclang": "SecRule ARGS \"@rx x\" \"phase:2,deny\""})
+                wafi_common::json!({"id": "x", "seclang": "SecRule ARGS \"@rx x\" \"phase:2,deny\""})
             )
             .validate()
             .is_err(),
             "no id"
         );
         let rule = "SecRule ARGS \"@rx evil\" \"id:9100001,phase:2,deny,status:403,log,msg:'x'\"";
-        let s = patch(serde_json::json!({"id": "y", "seclang": rule}));
+        let s = patch(wafi_common::json!({"id": "y", "seclang": rule}));
         assert!(s.validate().is_ok());
         assert_eq!(
             wafi_modsec::parser::validate_inline_secrule(rule).unwrap(),
@@ -358,7 +358,7 @@ mod tests {
             "SecRule ARGS \"@rx evil\" \"id:9000001,phase:2,deny\"",
         ] {
             assert!(
-                patch(serde_json::json!({"id": "bad", "seclang": bad_rule}))
+                patch(wafi_common::json!({"id": "bad", "seclang": bad_rule}))
                     .validate()
                     .is_err(),
                 "must reject malformed/forbidden patch seclang: {bad_rule}"
@@ -366,12 +366,12 @@ mod tests {
         }
         let smuggled = format!("{rule}\nSecRuleEngine Off");
         assert!(
-            patch(serde_json::json!({"id": "z", "seclang": smuggled}))
+            patch(wafi_common::json!({"id": "z", "seclang": smuggled}))
                 .validate()
                 .is_err()
         );
         assert!(
-            patch(serde_json::json!({"id": "z", "seclang": "SecRuleEngine Off"}))
+            patch(wafi_common::json!({"id": "z", "seclang": "SecRuleEngine Off"}))
                 .validate()
                 .is_err()
         );
@@ -382,10 +382,10 @@ mod tests {
         let config = crate::config::Config::default();
         let set = PatchSet::compile(
             vec![
-                patch(serde_json::json!({"id": "a", "mode": "block", "when": {"path": ["/a"]}})),
-                patch(serde_json::json!({"id": "b", "when": {"path": ["/b"]}})),
-                patch(serde_json::json!({"id": "old", "when": {"path": ["/c"]}, "until": 5})),
-                patch(serde_json::json!({"id": "s", "seclang": "SecRule ARGS \"@rx evil\" \"id:9100002,phase:2,deny,log\""})),
+                patch(wafi_common::json!({"id": "a", "mode": "block", "when": {"path": ["/a"]}})),
+                patch(wafi_common::json!({"id": "b", "when": {"path": ["/b"]}})),
+                patch(wafi_common::json!({"id": "old", "when": {"path": ["/c"]}, "until": 5})),
+                patch(wafi_common::json!({"id": "s", "seclang": "SecRule ARGS \"@rx evil\" \"id:9100002,phase:2,deny,log\""})),
             ],
             &config,
             100,
@@ -405,10 +405,10 @@ mod tests {
         let dup = PatchSet::compile(
             vec![
                 patch(
-                    serde_json::json!({"id": "p1", "mode": "block", "seclang": "SecRule ARGS \"@rx a\" \"id:9100050,phase:2,deny\""}),
+                    wafi_common::json!({"id": "p1", "mode": "block", "seclang": "SecRule ARGS \"@rx a\" \"id:9100050,phase:2,deny\""}),
                 ),
                 patch(
-                    serde_json::json!({"id": "p2", "mode": "detect", "seclang": "SecRule ARGS \"@rx b\" \"id:9100050,phase:2,deny\""}),
+                    wafi_common::json!({"id": "p2", "mode": "detect", "seclang": "SecRule ARGS \"@rx b\" \"id:9100050,phase:2,deny\""}),
                 ),
             ],
             &config,
@@ -443,7 +443,7 @@ mod tests {
             "SecRule ARGS \"@rx a\" \"id:9100016,phase:2,deny,chain\"".to_string(),
         ] {
             assert!(
-                patch(serde_json::json!({"id": "p", "seclang": bad}))
+                patch(wafi_common::json!({"id": "p", "seclang": bad}))
                     .validate()
                     .is_err(),
                 "patch seclang must reject: {bad:?}"

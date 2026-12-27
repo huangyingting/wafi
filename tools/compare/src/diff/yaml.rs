@@ -59,8 +59,11 @@ pub fn theirs(text: &str) -> Result<Value, String> {
     serde_yaml::from_str::<Value>(text).map_err(|e| e.to_string())
 }
 
+/// Ours, as serde_json holds it (through the text ours writes, which
+/// reads back exactly).
 pub fn ours(text: &str) -> Result<Value, String> {
-    yaml::to_json(text).map_err(|e| e.to_string())
+    let value = yaml::to_json(text).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&value.to_vec()).map_err(|e| e.to_string())
 }
 
 /// Whether `text` uses something ours refuses by design (see above).

@@ -78,6 +78,12 @@ pub fn writes_alike(t: &Serde) -> Result<(), String> {
         serde_json::to_string(t).unwrap(),
     )?;
     crate::same(
+        "written directly",
+        String::from_utf8(o.to_vec()).unwrap(),
+        serde_json::to_string(t).unwrap(),
+    )?;
+    crate::same("displayed", o.to_string(), t.to_string())?;
+    crate::same(
         "written, indented",
         ours::to_string_pretty(&o).unwrap(),
         serde_json::to_string_pretty(t).unwrap(),

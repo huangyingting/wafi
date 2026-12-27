@@ -6,8 +6,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde_json::json;
 use wafi_auth::keys::KeyStore;
+use wafi_common::json;
 use wafi_core::admin_router;
 use wafi_core::crs::{UpdateOptions, installed_version, rollback, update};
 use wafi_gateway::{Settings, build};

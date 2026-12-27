@@ -38,9 +38,9 @@ fn data_dir() -> Option<PathBuf> {
 }
 
 /// The source's networks and the value at `path` of each.
-fn source(dir: &Path, name: &str, path: &[&str]) -> Vec<(IpNet, serde_json::Value)> {
-    let entries: Vec<BTreeMap<String, serde_json::Value>> =
-        serde_json::from_slice(&std::fs::read(dir.join("source-data").join(name)).unwrap())
+fn source(dir: &Path, name: &str, path: &[&str]) -> Vec<(IpNet, wafi_common::json::Value)> {
+    let entries: Vec<BTreeMap<String, wafi_common::json::Value>> =
+        wafi_common::json::from_slice(&std::fs::read(dir.join("source-data").join(name)).unwrap())
             .unwrap();
     let mut out = Vec::new();
     for entry in entries {
@@ -74,7 +74,10 @@ fn probes(network: &IpNet) -> Vec<IpAddr> {
 
 /// More specific networks of the source shadow parts of less specific
 /// ones; a probe is only meaningful where no more specific network has it.
-fn owner(ip: IpAddr, nets: &[(IpNet, serde_json::Value)]) -> Option<&serde_json::Value> {
+fn owner(
+    ip: IpAddr,
+    nets: &[(IpNet, wafi_common::json::Value)],
+) -> Option<&wafi_common::json::Value> {
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 => v4,

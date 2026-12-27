@@ -380,6 +380,15 @@ fn typed_values_are_alike() {
             let back_o = wafi_common::json::from_str::<Message>(&o).map(|m| format!("{m:?}"));
             let back_t = serde_json::from_str::<Message>(&t).map(|m| format!("{m:?}"));
             compare::same("read", back_o.ok(), back_t.ok())?;
+            // Edited, so some fail: both refuse the same.
+            let mut edited = o.clone().into_bytes();
+            if !edited.is_empty() {
+                let at = (edited.len() * 7 / 13) % edited.len();
+                edited.remove(at);
+            }
+            let o2 = wafi_common::json::from_slice::<Message>(&edited).map(|m| format!("{m:?}"));
+            let t2 = serde_json::from_slice::<Message>(&edited).map(|m| format!("{m:?}"));
+            compare::same(&format!("read edited {:?}", String::from_utf8_lossy(&edited)), o2.ok(), t2.ok())?;
             let v = wafi_common::json::to_value(m).unwrap();
             compare::same("to_value", wafi_common::json::to_string(&v).unwrap(), {
                 let v = serde_json::to_value(m).unwrap();
@@ -387,4 +396,36 @@ fn typed_values_are_alike() {
             })
         },
     );
+}
+
+/// Typed reads refuse what serde_json refuses: repeated fields, a missing
+/// field, the wrong type, trailing text.
+#[test]
+fn typed_reads_refuse_alike() {
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Small {
+        a: u8,
+        b: Option<String>,
+    }
+    for text in [
+        r#"{"a": 1}"#,
+        r#"{"a": 1, "a": 2}"#,
+        r#"{"b": "x"}"#,
+        r#"{"a": 256}"#,
+        r#"{"a": -1}"#,
+        r#"{"a": 1.5}"#,
+        r#"{"a": "1"}"#,
+        r#"{"a": 1, "b": null}"#,
+        r#"{"a": 1, "b": "\u00e9"}"#,
+        r#"{"a": 1, "c": [1, {"d": []}]}"#,
+        r#"{"a": 1} x"#,
+        r#"{"a": 1,}"#,
+        r#"[1, null]"#,
+        r#"[1]"#,
+        r#"[1, null, 3]"#,
+    ] {
+        let o = wafi_common::json::from_str::<Small>(text).map(|v| format!("{v:?}")).ok();
+        let t = serde_json::from_str::<Small>(text).map(|v| format!("{v:?}")).ok();
+        assert_eq!(o, t, "{text}");
+    }
 }

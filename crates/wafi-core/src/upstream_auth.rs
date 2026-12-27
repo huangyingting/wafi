@@ -25,7 +25,8 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, bail, ensure};
 use aws_lc_rs::digest;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use serde_json::{Value, json};
+use wafi_common::json;
+use wafi_common::json::Value;
 
 use crate::App;
 use crate::config::{ClientAuth, UpstreamAuth};
@@ -615,7 +616,7 @@ impl OAuth {
                 dpop.set_nonce(&self.token_url, nonce.to_str().unwrap_or_default());
             }
             let body = response.bytes().await.unwrap_or_default();
-            let json: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let json: Value = wafi_common::json::from_slice(&body).unwrap_or_default();
             if !status.is_success() {
                 // RFC 6749 §5.2: error and error_description; never the secret.
                 let error = json["error"].as_str().unwrap_or("no error code");

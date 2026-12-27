@@ -17,7 +17,7 @@ use crate::json_schema::json::scan;
 /// `value` as compact JSON text.
 pub fn to_vec<T: ?Sized + Serialize>(value: &T) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(128);
-    value.serialize(&mut Writer::new(&mut out, false))?;
+    value.serialize(&mut Writer::<false>::new(&mut out))?;
     Ok(out)
 }
 
@@ -30,7 +30,7 @@ pub fn to_string<T: ?Sized + Serialize>(value: &T) -> Result<String, Error> {
 /// `value` as JSON text indented by two spaces.
 pub fn to_vec_pretty<T: ?Sized + Serialize>(value: &T) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(128);
-    value.serialize(&mut Writer::new(&mut out, true))?;
+    value.serialize(&mut Writer::<true>::new(&mut out))?;
     Ok(out)
 }
 
@@ -47,7 +47,7 @@ pub fn to_writer<W: io::Write, T: ?Sized + Serialize>(
     let text = to_vec(value)?;
     writer
         .write_all(&text)
-        .map_err(|e| Error::new(e.to_string()))
+        .map_err(|e| Error::io(e.to_string()))
 }
 
 /// `value` as a [`Value`].
@@ -356,20 +356,17 @@ fn write_escaped(out: &mut Vec<u8>, bytes: &[u8], mut at: usize) {
 
 // --- The writer ------------------------------------------------------------
 
-struct Writer<'a> {
+/// (`PRETTY`: indented by two spaces; a type of its own, so compact
+/// writing has no branch for it.)
+struct Writer<'a, const PRETTY: bool> {
     out: &'a mut Vec<u8>,
-    pretty: bool,
     level: usize,
 }
 
-impl<'a> Writer<'a> {
+impl<'a, const PRETTY: bool> Writer<'a, PRETTY> {
     #[inline]
-    fn new(out: &'a mut Vec<u8>, pretty: bool) -> Self {
-        Writer {
-            out,
-            pretty,
-            level: 0,
-        }
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        Writer { out, level: 0 }
     }
 
     #[inline]
@@ -391,7 +388,7 @@ impl<'a> Writer<'a> {
         if !std::mem::take(first) {
             self.out.push(b',');
         }
-        if self.pretty {
+        if PRETTY {
             self.indent();
         }
     }
@@ -400,14 +397,14 @@ impl<'a> Writer<'a> {
     #[inline]
     fn colon(&mut self) {
         self.out
-            .extend_from_slice(if self.pretty { b": " } else { b":" });
+            .extend_from_slice(if PRETTY { b": " } else { b":" });
     }
 
     /// Closes an array or object, `empty` if nothing went in.
     #[inline]
     fn close(&mut self, bracket: u8, empty: bool) {
         self.level -= 1;
-        if self.pretty && !empty {
+        if PRETTY && !empty {
             self.indent();
         }
         self.out.push(bracket);
@@ -424,13 +421,13 @@ impl<'a> Writer<'a> {
 
 /// An array or object being written; `variant` when it is the value in an
 /// enum variant's outer object, which closes after it.
-pub(super) struct Compound<'w, 'a> {
-    writer: &'w mut Writer<'a>,
+pub(super) struct Compound<'w, 'a, const PRETTY: bool> {
+    writer: &'w mut Writer<'a, PRETTY>,
     first: bool,
     variant: bool,
 }
 
-impl Compound<'_, '_> {
+impl<const PRETTY: bool> Compound<'_, '_, PRETTY> {
     #[inline]
     fn finish(self, bracket: u8) -> Result<(), Error> {
         self.writer.close(bracket, self.first);
@@ -441,16 +438,16 @@ impl Compound<'_, '_> {
     }
 }
 
-impl<'w, 'a> ser::Serializer for &'w mut Writer<'a> {
+impl<'w, 'a, const PRETTY: bool> ser::Serializer for &'w mut Writer<'a, PRETTY> {
     type Ok = ();
     type Error = Error;
-    type SerializeSeq = Compound<'w, 'a>;
-    type SerializeTuple = Compound<'w, 'a>;
-    type SerializeTupleStruct = Compound<'w, 'a>;
-    type SerializeTupleVariant = Compound<'w, 'a>;
-    type SerializeMap = Compound<'w, 'a>;
-    type SerializeStruct = Compound<'w, 'a>;
-    type SerializeStructVariant = Compound<'w, 'a>;
+    type SerializeSeq = Compound<'w, 'a, PRETTY>;
+    type SerializeTuple = Compound<'w, 'a, PRETTY>;
+    type SerializeTupleStruct = Compound<'w, 'a, PRETTY>;
+    type SerializeTupleVariant = Compound<'w, 'a, PRETTY>;
+    type SerializeMap = Compound<'w, 'a, PRETTY>;
+    type SerializeStruct = Compound<'w, 'a, PRETTY>;
+    type SerializeStructVariant = Compound<'w, 'a, PRETTY>;
 
     #[inline]
     fn serialize_bool(self, v: bool) -> Result<(), Error> {
@@ -602,7 +599,7 @@ impl<'w, 'a> ser::Serializer for &'w mut Writer<'a> {
     }
 
     #[inline]
-    fn serialize_seq(self, _len: Option<usize>) -> Result<Compound<'w, 'a>, Error> {
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Compound<'w, 'a, PRETTY>, Error> {
         self.open(b'[');
         Ok(Compound {
             writer: self,
@@ -612,7 +609,7 @@ impl<'w, 'a> ser::Serializer for &'w mut Writer<'a> {
     }
 
     #[inline]
-    fn serialize_tuple(self, len: usize) -> Result<Compound<'w, 'a>, Error> {
+    fn serialize_tuple(self, len: usize) -> Result<Compound<'w, 'a, PRETTY>, Error> {
         self.serialize_seq(Some(len))
     }
 
@@ -621,7 +618,7 @@ impl<'w, 'a> ser::Serializer for &'w mut Writer<'a> {
         self,
         _name: &'static str,
         len: usize,
-    ) -> Result<Compound<'w, 'a>, Error> {
+    ) -> Result<Compound<'w, 'a, PRETTY>, Error> {
         self.serialize_seq(Some(len))
     }
 
@@ -632,7 +629,7 @@ impl<'w, 'a> ser::Serializer for &'w mut Writer<'a> {
         _index: u32,
         variant: &'static str,
         _len: usize,
-    ) -> Result<Compound<'w, 'a>, Error> {
+    ) -> Result<Compound<'w, 'a, PRETTY>, Error> {
         self.open_variant(variant);
         self.open(b'[');
         Ok(Compound {
@@ -643,7 +640,7 @@ impl<'w, 'a> ser::Serializer for &'w mut Writer<'a> {
     }
 
     #[inline]
-    fn serialize_map(self, _len: Option<usize>) -> Result<Compound<'w, 'a>, Error> {
+    fn serialize_map(self, _len: Option<usize>) -> Result<Compound<'w, 'a, PRETTY>, Error> {
         self.open(b'{');
         Ok(Compound {
             writer: self,
@@ -653,7 +650,11 @@ impl<'w, 'a> ser::Serializer for &'w mut Writer<'a> {
     }
 
     #[inline]
-    fn serialize_struct(self, _name: &'static str, len: usize) -> Result<Compound<'w, 'a>, Error> {
+    fn serialize_struct(
+        self,
+        _name: &'static str,
+        len: usize,
+    ) -> Result<Compound<'w, 'a, PRETTY>, Error> {
         self.serialize_map(Some(len))
     }
 
@@ -664,7 +665,7 @@ impl<'w, 'a> ser::Serializer for &'w mut Writer<'a> {
         _index: u32,
         variant: &'static str,
         _len: usize,
-    ) -> Result<Compound<'w, 'a>, Error> {
+    ) -> Result<Compound<'w, 'a, PRETTY>, Error> {
         self.open_variant(variant);
         self.open(b'{');
         Ok(Compound {
@@ -675,7 +676,7 @@ impl<'w, 'a> ser::Serializer for &'w mut Writer<'a> {
     }
 }
 
-impl ser::SerializeSeq for Compound<'_, '_> {
+impl<const PRETTY: bool> ser::SerializeSeq for Compound<'_, '_, PRETTY> {
     type Ok = ();
     type Error = Error;
 
@@ -691,7 +692,7 @@ impl ser::SerializeSeq for Compound<'_, '_> {
     }
 }
 
-impl ser::SerializeTuple for Compound<'_, '_> {
+impl<const PRETTY: bool> ser::SerializeTuple for Compound<'_, '_, PRETTY> {
     type Ok = ();
     type Error = Error;
 
@@ -706,7 +707,7 @@ impl ser::SerializeTuple for Compound<'_, '_> {
     }
 }
 
-impl ser::SerializeTupleStruct for Compound<'_, '_> {
+impl<const PRETTY: bool> ser::SerializeTupleStruct for Compound<'_, '_, PRETTY> {
     type Ok = ();
     type Error = Error;
 
@@ -721,7 +722,7 @@ impl ser::SerializeTupleStruct for Compound<'_, '_> {
     }
 }
 
-impl ser::SerializeTupleVariant for Compound<'_, '_> {
+impl<const PRETTY: bool> ser::SerializeTupleVariant for Compound<'_, '_, PRETTY> {
     type Ok = ();
     type Error = Error;
 
@@ -736,7 +737,7 @@ impl ser::SerializeTupleVariant for Compound<'_, '_> {
     }
 }
 
-impl ser::SerializeMap for Compound<'_, '_> {
+impl<const PRETTY: bool> ser::SerializeMap for Compound<'_, '_, PRETTY> {
     type Ok = ();
     type Error = Error;
 
@@ -759,7 +760,7 @@ impl ser::SerializeMap for Compound<'_, '_> {
     }
 }
 
-impl ser::SerializeStruct for Compound<'_, '_> {
+impl<const PRETTY: bool> ser::SerializeStruct for Compound<'_, '_, PRETTY> {
     type Ok = ();
     type Error = Error;
 
@@ -781,7 +782,7 @@ impl ser::SerializeStruct for Compound<'_, '_> {
     }
 }
 
-impl ser::SerializeStructVariant for Compound<'_, '_> {
+impl<const PRETTY: bool> ser::SerializeStructVariant for Compound<'_, '_, PRETTY> {
     type Ok = ();
     type Error = Error;
 
@@ -1423,5 +1424,52 @@ impl ser::SerializeStructVariant for SerializeMapValue {
 
     fn end(self) -> Result<Value, Error> {
         ser::SerializeMap::end(self)
+    }
+}
+
+impl Value {
+    /// This value as compact JSON text, written directly (not through
+    /// serde: the same text as [`to_vec`], sooner).
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        write_value(&mut out, self);
+        out
+    }
+}
+
+fn write_value(out: &mut Vec<u8>, value: &Value) {
+    use super::value::N;
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Number(n) => match n.0 {
+            N::PosInt(v) => write_u64(out, v),
+            N::NegInt(v) => write_i64(out, v),
+            N::Float(v) => write_f64(out, v),
+        },
+        Value::String(s) => write_str(out, s),
+        Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_value(out, item);
+            }
+            out.push(b']');
+        }
+        Value::Object(map) => {
+            out.push(b'{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_str(out, k);
+                out.push(b':');
+                write_value(out, v);
+            }
+            out.push(b'}');
+        }
     }
 }

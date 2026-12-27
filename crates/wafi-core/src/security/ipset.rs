@@ -114,7 +114,7 @@ impl IpSet {
         for (line_no, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with('{') {
-                let value: serde_json::Value = serde_json::from_str(trimmed)
+                let value: wafi_common::json::Value = wafi_common::json::from_str(trimmed)
                     .with_context(|| format!("invalid JSON entry on line {}", line_no + 1))?;
                 if let Some(cidr) = value.get("cidr").and_then(|v| v.as_str()) {
                     entries.push(cidr.to_string());

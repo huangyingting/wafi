@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::json;
 use wafi_common::actuator::{DesiredPower, DesiredRequest};
 use wafi_common::gateway::{GatewayNode, NodeTable, table_version};
+use wafi_common::json;
 use wafi_common::util::unix_now;
 
 use crate::Shared;

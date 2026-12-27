@@ -6,8 +6,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Value, json};
 use wafi_auth::keys::{KeyStore, new_key};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::{Config, SecurityConfig};
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
@@ -185,7 +186,7 @@ impl Gateway {
             .lines()
             .filter_map(|l| l.strip_prefix("data: "))
             .filter(|d| *d != "[DONE]")
-            .map(|d| serde_json::from_str(d).unwrap())
+            .map(|d| wafi_common::json::from_str(d).unwrap())
             .collect();
         (events, text.trim_end().ends_with("data: [DONE]"))
     }
@@ -207,7 +208,7 @@ impl Gateway {
             if data == "[DONE]" {
                 continue;
             }
-            let v: Value = serde_json::from_str(data).unwrap();
+            let v: Value = wafi_common::json::from_str(data).unwrap();
             for c in v["choices"].as_array().into_iter().flatten() {
                 text.push_str(c["delta"]["content"].as_str().unwrap_or(""));
                 if let Some(f) = c["finish_reason"].as_str() {
@@ -223,7 +224,7 @@ impl Gateway {
         std::fs::read_to_string(self.dir.join("audit.jsonl"))
             .unwrap_or_default()
             .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
+            .map(|l| wafi_common::json::from_str(l).unwrap())
             .collect()
     }
 }
@@ -276,7 +277,7 @@ async fn prompts_are_protected_before_reaching_the_model() {
             .contains("injection:override_instructions_zh")
     }));
     assert!(
-        !serde_json::to_string(&audit)
+        !wafi_common::json::to_string(&audit)
             .unwrap()
             .contains("ann@example.com")
     );

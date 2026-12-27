@@ -783,7 +783,7 @@ pub struct Document<'a> {
 enum Doc<'a> {
     Whole(Arc<Value>),
     Parts {
-        source: &'a serde_json::Value,
+        source: &'a crate::json::Value,
         /// The subtrees read, by pointer.
         parts: HashMap<String, Arc<Value>>,
     },
@@ -981,7 +981,7 @@ impl<'l> Compiler<'l> {
 
 impl Validator {
     /// A schema of no other documents (references within it only).
-    pub fn new(schema: &serde_json::Value) -> anyhow::Result<Self> {
+    pub fn new(schema: &crate::json::Value) -> anyhow::Result<Self> {
         Self::from_value(&Value::from(schema))
     }
 
@@ -1061,7 +1061,7 @@ impl Validator {
 pub struct Root(NodeId);
 
 impl<'a> Document<'a> {
-    pub fn new(doc: &'a serde_json::Value) -> anyhow::Result<Self> {
+    pub fn new(doc: &'a crate::json::Value) -> anyhow::Result<Self> {
         let mut compiler = Compiler::new(None);
         let base = DEFAULT_BASE.to_string();
         compiler.docs.insert(
@@ -4526,10 +4526,10 @@ mod formats {
 mod tests {
     use super::*;
 
-    /// Our value of a `serde_json::json!` literal.
+    /// Our value of a `crate::json!` literal.
     macro_rules! json {
         ($($t:tt)+) => {
-            Value::from(&serde_json::json!($($t)+))
+            Value::from(&crate::json!($($t)+))
         };
     }
 
@@ -4654,7 +4654,7 @@ mod tests {
 
     #[test]
     fn reads_documents_where_their_schemas_are() {
-        let doc = serde_json::json!({
+        let doc = crate::json!({
             "paths": {
                 "/a": {"post": {"schema": {"$ref": "#/components/schemas/item"}}},
                 "/b": {"post": {"schema": {

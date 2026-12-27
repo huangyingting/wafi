@@ -108,7 +108,7 @@ impl PluginConfig {
         match value {
             None => Vec::new(),
             Some(toml::Value::String(s)) => s.as_bytes().to_vec(),
-            Some(other) => serde_json::to_vec(other).unwrap_or_default(),
+            Some(other) => wafi_common::json::to_vec(other).unwrap_or_default(),
         }
     }
 

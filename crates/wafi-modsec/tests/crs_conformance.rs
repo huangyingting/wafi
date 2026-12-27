@@ -117,7 +117,7 @@ struct TestFile {
 #[derive(Deserialize)]
 struct Test {
     #[serde(default)]
-    test_id: Option<serde_json::Value>,
+    test_id: Option<wafi_common::json::Value>,
     #[serde(default)]
     stages: Vec<Stage>,
 }
@@ -136,9 +136,9 @@ struct Input {
     #[serde(default)]
     version: Option<String>,
     #[serde(default)]
-    headers: BTreeMap<String, serde_json::Value>,
+    headers: BTreeMap<String, wafi_common::json::Value>,
     #[serde(default)]
-    data: Option<serde_json::Value>,
+    data: Option<wafi_common::json::Value>,
     #[serde(default)]
     encoded_request: Option<String>,
     #[serde(default)]
@@ -149,14 +149,14 @@ struct Output {
     #[serde(default)]
     log: Option<Log>,
     #[serde(default)]
-    status: Option<serde_json::Value>,
+    status: Option<wafi_common::json::Value>,
 }
 #[derive(Deserialize, Default)]
 struct Log {
     #[serde(default)]
-    expect_ids: Vec<serde_json::Value>,
+    expect_ids: Vec<wafi_common::json::Value>,
     #[serde(default)]
-    no_expect_ids: Vec<serde_json::Value>,
+    no_expect_ids: Vec<wafi_common::json::Value>,
     #[serde(default)]
     match_regex: Option<String>,
     #[serde(default)]
@@ -164,12 +164,14 @@ struct Log {
 }
 
 /// YAML scalars appear as strings or numbers; `data` may be a block sequence.
-fn scalar(v: &serde_json::Value) -> String {
+fn scalar(v: &wafi_common::json::Value) -> String {
     match v {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Array(items) => items.iter().map(scalar).collect::<Vec<_>>().join(""),
+        wafi_common::json::Value::String(s) => s.clone(),
+        wafi_common::json::Value::Number(n) => n.to_string(),
+        wafi_common::json::Value::Bool(b) => b.to_string(),
+        wafi_common::json::Value::Array(items) => {
+            items.iter().map(scalar).collect::<Vec<_>>().join("")
+        }
         _ => String::new(),
     }
 }
@@ -638,7 +640,7 @@ fn dechunk(data: &[u8]) -> Vec<u8> {
 fn albedo(uri: &str, method: &str, body: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let path = uri.split('?').next().unwrap_or(uri);
     let spec = (path == "/reflect" && method.eq_ignore_ascii_case("POST"))
-        .then(|| serde_json::from_str::<serde_json::Value>(body).ok())
+        .then(|| wafi_common::json::from_str::<wafi_common::json::Value>(body).ok())
         .flatten()
         .filter(|v| v.is_object());
     let Some(spec) = spec else {
@@ -748,7 +750,7 @@ fn crs_regression_corpus() {
         };
         let Some(parsed) = wafi_common::yaml::to_json(&text)
             .ok()
-            .and_then(|v| serde_json::from_value::<TestFile>(v).ok())
+            .and_then(|v| wafi_common::json::from_value::<TestFile>(v).ok())
         else {
             continue;
         };

@@ -32,7 +32,7 @@ fn main() -> anyhow::Result<()> {
         wafi_guard::cpu::choice()
     );
     for line in std::io::stdin().lines() {
-        let text: String = serde_json::from_str(&line?)?;
+        let text: String = wafi_common::json::from_str(&line?)?;
         let t = Instant::now();
         let score = classifier.score(&text)?;
         println!(

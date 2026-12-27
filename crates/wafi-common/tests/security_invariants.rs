@@ -639,7 +639,7 @@ fn multi_literal_memory_bound_duplicate_suffix_and_dfa_nfa_equivalence_invariant
 ///    overflow headers without truncating or panicking.
 #[test]
 fn cyclic_json_schema_unevaluated_and_mmdb_overflow_invariants() {
-    use serde_json::json;
+    use wafi_common::json;
     use wafi_common::{json_schema, mmdb};
 
     // (a) Cyclic schema with `unevaluatedProperties: false`: the root schema

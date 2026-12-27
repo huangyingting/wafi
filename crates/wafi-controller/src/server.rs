@@ -125,7 +125,7 @@ async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
         .into_response()
 }
 
-async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
+async fn status(State(shared): State<Arc<Shared>>) -> Json<wafi_common::json::Value> {
     Json(shared.status.lock().unwrap().clone())
 }
 

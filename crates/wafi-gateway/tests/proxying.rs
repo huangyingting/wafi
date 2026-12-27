@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use http::{HeaderMap, Method, StatusCode, Uri};
-use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use wafi_auth::keys::{KeyStore, new_key};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::Config;
 use wafi_core::{admin_router, public_router};
 use wafi_gateway::{Settings, build};
@@ -52,7 +53,7 @@ fn upstream(name: &'static str) -> Router {
             }),
         )
         .fallback(move |method: Method, uri: Uri, headers: HeaderMap| async move {
-            let h: serde_json::Map<String, Value> = headers
+            let h: wafi_common::json::Map = headers
                 .keys()
                 .map(|k| {
                     let values: Vec<Value> = headers
@@ -134,7 +135,7 @@ async fn send(
     (
         status,
         headers,
-        serde_json::from_slice(&body).unwrap_or(Value::Null),
+        wafi_common::json::from_slice(&body).unwrap_or(Value::Null),
     )
 }
 

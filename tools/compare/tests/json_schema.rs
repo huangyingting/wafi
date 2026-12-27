@@ -27,6 +27,12 @@ use serde_json::{Value, json};
 use wafi_compare::{self as compare, Rng, each};
 use wafi_core::json_schema::{Validator, Value as Ours};
 
+/// A serde_json value as ours holds it (through its text, which reads back
+/// exactly).
+fn mine(v: &Value) -> wafi_common::json::Value {
+    wafi_common::json::from_str(&v.to_string()).expect("serde_json writes JSON")
+}
+
 struct Pair {
     ours: Validator,
     theirs: jsonschema::Validator,
@@ -35,7 +41,7 @@ struct Pair {
 }
 
 fn compile(schema: &Value) -> Option<Pair> {
-    let ours = Validator::new(schema).ok();
+    let ours = Validator::new(&mine(schema)).ok();
     let theirs = jsonschema::validator_for(schema).ok();
     let text = schema.to_string();
     Some(Pair {
@@ -141,7 +147,7 @@ fn edit(rng: &mut Rng, v: &Value, depth: usize) -> Value {
 }
 
 fn agree(pair: &Pair, instance: &Value) -> Result<(), String> {
-    let ours = pair.ours.is_valid(&Ours::from(instance));
+    let ours = pair.ours.is_valid(&Ours::from(&mine(instance)));
     let theirs = pair.theirs.is_valid(instance);
     // jsonschema's `idn-hostname` and `idn-email` took almost any text
     // (tests/unicode.rs; README.md): ours refusing where it took is no
@@ -153,7 +159,7 @@ fn agree(pair: &Pair, instance: &Value) -> Result<(), String> {
         return Err(format!("{instance}: ours {ours}, theirs {theirs}"));
     }
     // The error list says the same as the verdict.
-    let errors = pair.ours.errors(&Ours::from(instance), 3);
+    let errors = pair.ours.errors(&Ours::from(&mine(instance)), 3);
     if errors.is_empty() != ours {
         return Err(format!(
             "{instance}: is_valid {ours} but {} errors",

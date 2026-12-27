@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-use serde_json::{Value, json};
 use wafi_auth::keys::KeyStore;
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::{Config, SecurityConfig};
 use wafi_core::{admin_router, public_router};
 use wafi_gateway::{Settings, build};
@@ -180,7 +181,7 @@ impl Admin {
             let text = std::fs::read_to_string(self.dir.join("audit.jsonl")).unwrap_or_default();
             let events: Vec<Value> = text
                 .lines()
-                .filter_map(|l| serde_json::from_str(l).ok())
+                .filter_map(|l| wafi_common::json::from_str(l).ok())
                 .collect();
             if events.iter().any(|e| e["operator"].is_string()) {
                 return events;

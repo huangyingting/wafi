@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use wafi_common::json::Value;
 
 /// `(case id, reason)`: differences known and reported or deliberate.
 const KNOWN: &[(&str, &str)] = &[
@@ -163,15 +163,9 @@ fn yaml_test_suite() {
             continue;
         };
         let error = dir.join("error").exists();
-        let json: Option<Vec<Value>> =
-            std::fs::read_to_string(dir.join("in.json"))
-                .ok()
-                .map(|text| {
-                    serde_json::Deserializer::from_str(&text)
-                        .into_iter::<Value>()
-                        .collect::<Result<_, _>>()
-                        .expect("in.json")
-                });
+        let json: Option<Vec<Value>> = std::fs::read_to_string(dir.join("in.json"))
+            .ok()
+            .map(|text| wafi_common::json::from_str_many(&text).expect("in.json"));
         let got = std::panic::catch_unwind(|| wafi_common::yaml::to_json(&yaml));
         let problem = match (&got, error, json.as_deref()) {
             (Err(_), _, _) => Some("panicked".to_string()),

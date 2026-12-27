@@ -197,7 +197,9 @@ impl AuditLog {
                 {
                     let event = std::sync::Arc::new(event);
                     exporters.send(&event);
-                    if path.is_some() && serde_json::to_writer(&mut buf, event.as_ref()).is_ok() {
+                    if path.is_some()
+                        && wafi_common::json::to_writer(&mut buf, event.as_ref()).is_ok()
+                    {
                         buf.push(b'\n');
                     }
                 }
@@ -265,7 +267,7 @@ mod tests {
         };
         let uri: Uri = "/login?user=x".parse().unwrap();
         let event = SecurityEvent::new(&ctx, "POST", &uri, &headers, "block", "rule", 403);
-        let json = serde_json::to_string(&event).unwrap();
+        let json = wafi_common::json::to_string(&event).unwrap();
         assert!(!json.contains("secret"), "{json}");
         assert_eq!(event.headers["authorization"], "[redacted]");
         assert_eq!(event.headers["x-multi"], "a, b");

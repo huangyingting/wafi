@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::HeaderMap;
-use serde_json::Value;
 use wafi_auth::keys::{KeyStore, new_key};
+use wafi_common::json::Value;
 use wafi_core::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind};
 use wafi_core::waf::{WafConfig, WafMode};
 use wafi_core::{App, admin_router, public_router};
@@ -196,7 +196,7 @@ impl Gateway {
         std::fs::read_to_string(self.dir.join("audit.jsonl"))
             .unwrap_or_default()
             .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
+            .map(|l| wafi_common::json::from_str(l).unwrap())
             .collect()
     }
 }
@@ -298,7 +298,11 @@ async fn rules_allow_block_rate_limit_and_log() {
     assert_eq!(blocked["host"], "app.test");
     assert_eq!(blocked["status"], 403);
     assert_eq!(blocked["headers"]["authorization"], "[redacted]");
-    assert!(!serde_json::to_string(&audit).unwrap().contains(&gw.secret));
+    assert!(
+        !wafi_common::json::to_string(&audit)
+            .unwrap()
+            .contains(&gw.secret)
+    );
     assert_eq!(find("rate_limit", "login")["status"], 429);
     find("log", "watch");
     find("dry_run", "trial");
@@ -419,7 +423,7 @@ async fn repeated_blocks_ban_the_source_until_lifted() {
     let put = admin
         .put(format!("{}/admin/v1/security/bans/2001:db8::7", gw.admin))
         .bearer_auth("admin")
-        .json(&serde_json::json!({"secs": 60, "reason": "abuse report"}))
+        .json(&wafi_common::json!({"secs": 60, "reason": "abuse report"}))
         .send()
         .await
         .unwrap();
@@ -836,7 +840,7 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
     assert_eq!(client().get(&url).send().await.unwrap().status(), 200);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
-    let event: Value = serde_json::from_str(audit.lines().next().unwrap()).unwrap();
+    let event: Value = wafi_common::json::from_str(audit.lines().next().unwrap()).unwrap();
     let ja4 = event["ja4"]
         .as_str()
         .expect("fingerprint recorded")

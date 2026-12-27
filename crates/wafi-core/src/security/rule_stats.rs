@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use serde_json::{Value, json};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_common::sharded::ShardedMap;
 
 const KEEP: usize = 20;

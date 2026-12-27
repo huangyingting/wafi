@@ -325,7 +325,7 @@ mod tests {
         ];
         let script = format!(
             "{SOLVER_JS}\nconsole.log(JSON.stringify({}.map(wafiH0)))",
-            serde_json::to_string(&inputs).unwrap()
+            wafi_common::json::to_string(&inputs).unwrap()
         );
         let Ok(out) = std::process::Command::new("node")
             .arg("-e")
@@ -335,7 +335,7 @@ mod tests {
             eprintln!("node not installed; skipping");
             return;
         };
-        let js: Vec<u32> = serde_json::from_slice(&out.stdout).expect("node output");
+        let js: Vec<u32> = wafi_common::json::from_slice(&out.stdout).expect("node output");
         let rust: Vec<u32> = inputs
             .iter()
             .map(|s| {

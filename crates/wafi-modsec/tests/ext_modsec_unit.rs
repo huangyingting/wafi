@@ -135,7 +135,7 @@ fn test_file(root: &Path, path: &str) -> String {
     full.to_string_lossy().into_owned()
 }
 
-fn run_case(root: &Path, file: &Path, case: &serde_json::Value, tally: &mut Tally) {
+fn run_case(root: &Path, file: &Path, case: &wafi_common::json::Value, tally: &mut Tally) {
     let name = case["name"].as_str().unwrap_or_default();
     let kind = case["type"].as_str().unwrap_or_default();
     let input_text = case["input"].as_str().unwrap_or_default();
@@ -269,8 +269,8 @@ fn run_dir(root: &Path, dir: &Path, tally: &mut Tally) {
         .collect();
     files.sort();
     for file in files {
-        let cases: Vec<serde_json::Value> =
-            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let cases: Vec<wafi_common::json::Value> =
+            wafi_common::json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         for case in &cases {
             run_case(root, &file, case, tally);
         }

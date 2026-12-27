@@ -1714,7 +1714,7 @@ async fn handle_inner(
             log.finish(&app, &site, 400, None, "rejected:schema");
             return (
                 StatusCode::BAD_REQUEST,
-                wafi_http::router::Json(serde_json::json!({
+                wafi_http::router::Json(wafi_common::json!({
                     "error": "request body does not match the schema",
                     "details": errors,
                 })),
@@ -1812,7 +1812,7 @@ async fn handle_inner(
             log.finish(&app, &site, 400, None, "rejected:schema");
             return (
                 StatusCode::BAD_REQUEST,
-                wafi_http::router::Json(serde_json::json!({
+                wafi_http::router::Json(wafi_common::json!({
                     "error": "request body does not match the schema",
                     "details": errors,
                 })),
@@ -1847,7 +1847,7 @@ async fn handle_inner(
             log.finish(&app, &site, violation.status, None, "rejected:api");
             return (
                 StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST),
-                wafi_http::router::Json(serde_json::json!({
+                wafi_http::router::Json(wafi_common::json!({
                     "error": "request body not in the API description",
                     "detail": violation.reason,
                 })),
@@ -2960,9 +2960,11 @@ fn message_violation(
     };
     let waf = inspect.waf.as_ref()?;
     // JSON messages are inspected as JSON; other text as one JSON string.
-    let body = match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_)) => text.to_string(),
-        _ => serde_json::json!({ "message": text }).to_string(),
+    let body = match wafi_common::json::from_str::<wafi_common::json::Value>(text) {
+        Ok(wafi_common::json::Value::Object(_) | wafi_common::json::Value::Array(_)) => {
+            text.to_string()
+        }
+        _ => wafi_common::json!({ "message": text }).to_string(),
     };
     let mut headers = head.headers.clone();
     headers.insert(header::CONTENT_LENGTH, body.len().into());

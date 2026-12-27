@@ -202,7 +202,7 @@ upstreams = ["{tcp_up}"]
     )
     .await;
     assert_eq!(st_rt, 200);
-    let rt: serde_json::Value = serde_json::from_str(&body_rt).unwrap();
+    let rt: wafi_common::json::Value = wafi_common::json::from_str(&body_rt).unwrap();
     assert_eq!(rt["rss_guard"]["pressure"], "hard");
     assert_eq!(rt["rss_guard"]["evictions"], 1);
     assert!(rt["rss_guard"]["shed"].as_u64().unwrap() >= 2);
@@ -215,7 +215,7 @@ upstreams = ["{tcp_up}"]
     )
     .await;
     assert_eq!(st_up, 200);
-    let up_json: serde_json::Value = serde_json::from_str(&body_up).unwrap();
+    let up_json: wafi_common::json::Value = wafi_common::json::from_str(&body_up).unwrap();
     assert_eq!(up_json["sites"][0]["site"], "app.test");
     assert_eq!(
         up_json["sites"][0]["routes"][0]["upstreams"][0]["healthy"],
@@ -230,7 +230,7 @@ upstreams = ["{tcp_up}"]
     )
     .await;
     assert_eq!(st_tcp, 200);
-    let tcp_json: serde_json::Value = serde_json::from_str(&body_tcp).unwrap();
+    let tcp_json: wafi_common::json::Value = wafi_common::json::from_str(&body_tcp).unwrap();
     assert_eq!(tcp_json["listeners"][0]["name"], "db");
     assert_eq!(
         tcp_json["listeners"][0]["pools"][0]["upstreams"][0]["healthy"],

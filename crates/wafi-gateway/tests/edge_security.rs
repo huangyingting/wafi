@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use serde_json::{Value, json};
 use wafi_auth::keys::KeyStore;
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_common::scratch::Scratch;
 use wafi_core::config::{Config, Edge, SecurityConfig, Site, SiteKind, Tls};
 use wafi_core::{App, admin_router, public_router};
@@ -151,7 +152,10 @@ impl Edge2 {
         let response = req.send().await.unwrap();
         let status = response.status().as_u16();
         let text = response.text().await.unwrap();
-        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+        (
+            status,
+            wafi_common::json::from_str(&text).unwrap_or(Value::Null),
+        )
     }
 
     /// Audit events, once `pred` holds for one of them (the log is written
@@ -162,7 +166,7 @@ impl Edge2 {
             let events: Vec<Value> = std::fs::read_to_string(self.dir.join("audit.jsonl"))
                 .unwrap_or_default()
                 .lines()
-                .filter_map(|l| serde_json::from_str(l).ok())
+                .filter_map(|l| wafi_common::json::from_str(l).ok())
                 .collect();
             if events.iter().any(&pred) || Instant::now() > deadline {
                 return events;
@@ -572,7 +576,7 @@ async fn sse(response: reqwest::Response) -> tokio::sync::mpsc::Receiver<(String
                 let line = line.trim_end();
                 if line.is_empty() {
                     if !event.is_empty() {
-                        let value = serde_json::from_str(&data).unwrap_or(Value::Null);
+                        let value = wafi_common::json::from_str(&data).unwrap_or(Value::Null);
                         if tx.send((event.clone(), value)).await.is_err() {
                             return;
                         }

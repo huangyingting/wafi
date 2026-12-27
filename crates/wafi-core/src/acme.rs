@@ -285,7 +285,7 @@ impl Acme {
                 let file = self.cache_dir.join(format!("account-{digest}.json"));
                 if let Ok(text) = std::fs::read_to_string(&file) {
                     let credentials: AccountCredentials =
-                        serde_json::from_str(&text).context("cached ACME account")?;
+                        wafi_common::json::from_str(&text).context("cached ACME account")?;
                     return Ok(builder.from_credentials(credentials).await?);
                 }
                 let contact = self.contact.as_ref().map(|c| format!("mailto:{c}"));
@@ -304,7 +304,7 @@ impl Acme {
                     .with_context(|| format!("creating an ACME account at {}", self.directory))?;
                 wafi_common::util::atomic_write(
                     &file,
-                    serde_json::to_string(&credentials)?.as_bytes(),
+                    wafi_common::json::to_string(&credentials)?.as_bytes(),
                     0o600,
                 )?;
                 tracing::info!(directory = %self.directory, "ACME account created");
@@ -789,11 +789,11 @@ impl Dns {
                 let base = api_url
                     .as_deref()
                     .unwrap_or("https://api.cloudflare.com/client/v4");
-                let body: serde_json::Value = self
+                let body: wafi_common::json::Value = self
                     .http
                     .post(format!("{base}/zones/{zone_id}/dns_records"))
                     .bearer_auth(token)
-                    .json(&serde_json::json!({"type": "TXT", "name": fqdn, "content": value, "ttl": 60}))
+                    .json(&wafi_common::json!({"type": "TXT", "name": fqdn, "content": value, "ttl": 60}))
                     .timeout(Duration::from_secs(30))
                     .send()
                     .await?
@@ -884,7 +884,7 @@ impl Dns {
         let mut values: Vec<String> = if current.status() == http::StatusCode::NOT_FOUND {
             Vec::new()
         } else {
-            let body: serde_json::Value = current.error_for_status()?.json().await?;
+            let body: wafi_common::json::Value = current.error_for_status()?.json().await?;
             body["properties"]["TXTRecords"]
                 .as_array()
                 .into_iter()
@@ -911,14 +911,14 @@ impl Dns {
                 .await?
                 .error_for_status()?;
         } else {
-            let records: Vec<serde_json::Value> = values
+            let records: Vec<wafi_common::json::Value> = values
                 .iter()
-                .map(|v| serde_json::json!({"value": [v]}))
+                .map(|v| wafi_common::json!({"value": [v]}))
                 .collect();
             self.http
                 .put(&url)
                 .bearer_auth(&token)
-                .json(&serde_json::json!({"properties": {"TTL": 60, "TXTRecords": records}}))
+                .json(&wafi_common::json!({"properties": {"TTL": 60, "TXTRecords": records}}))
                 .timeout(Duration::from_secs(30))
                 .send()
                 .await?
@@ -1128,7 +1128,7 @@ mod dns_tests {
     use wafi_http::router::{Path as UrlPath, State};
     use wafi_http::router::{delete, get, post};
 
-    type Records = Arc<StdMutex<HashMap<String, serde_json::Value>>>;
+    type Records = Arc<StdMutex<HashMap<String, wafi_common::json::Value>>>;
 
     async fn serve(router: wafi_http::router::Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1150,37 +1150,36 @@ mod dns_tests {
         let token = token_file("azure");
         let records: Records = Default::default();
         let path = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/dnsZones/example.com/TXT/{name}";
-        let router =
-            wafi_http::router::Router::new()
-                .route(
-                    path,
-                    get(
-                        |State(r): State<Records>,
-                         UrlPath(name): UrlPath<String>,
-                         headers: http::HeaderMap| async move {
-                            assert_eq!(headers["authorization"], "Bearer t0ken");
-                            match r.lock().unwrap().get(&name) {
-                                Some(v) => wafi_http::router::Json(v.clone()).into_response(),
-                                None => http::StatusCode::NOT_FOUND.into_response(),
-                            }
-                        },
-                    )
-                    .put(
-                        |State(r): State<Records>,
-                         UrlPath(name): UrlPath<String>,
-                         wafi_http::router::Json(body): wafi_http::router::Json<
-                            serde_json::Value,
-                        >| async move {
-                            r.lock().unwrap().insert(name, body);
-                        },
-                    )
-                    .delete(
-                        |State(r): State<Records>, UrlPath(name): UrlPath<String>| async move {
-                            r.lock().unwrap().remove(&name);
-                        },
-                    ),
+        let router = wafi_http::router::Router::new()
+            .route(
+                path,
+                get(
+                    |State(r): State<Records>,
+                     UrlPath(name): UrlPath<String>,
+                     headers: http::HeaderMap| async move {
+                        assert_eq!(headers["authorization"], "Bearer t0ken");
+                        match r.lock().unwrap().get(&name) {
+                            Some(v) => wafi_http::router::Json(v.clone()).into_response(),
+                            None => http::StatusCode::NOT_FOUND.into_response(),
+                        }
+                    },
                 )
-                .with_state(records.clone());
+                .put(
+                    |State(r): State<Records>,
+                     UrlPath(name): UrlPath<String>,
+                     wafi_http::router::Json(body): wafi_http::router::Json<
+                        wafi_common::json::Value,
+                    >| async move {
+                        r.lock().unwrap().insert(name, body);
+                    },
+                )
+                .delete(
+                    |State(r): State<Records>, UrlPath(name): UrlPath<String>| async move {
+                        r.lock().unwrap().remove(&name);
+                    },
+                ),
+            )
+            .with_state(records.clone());
         let base = serve(router).await;
         let dns = Dns::new(
             &DnsProvider::Azure {
@@ -1222,35 +1221,34 @@ mod dns_tests {
     async fn cloudflare_dns_creates_and_deletes_records() {
         let token = token_file("cloudflare");
         let records: Records = Default::default();
-        let router =
-            wafi_http::router::Router::new()
-                .route(
-                    "/zones/z1/dns_records",
-                    post(
-                        |State(r): State<Records>,
-                         headers: http::HeaderMap,
-                         wafi_http::router::Json(body): wafi_http::router::Json<
-                            serde_json::Value,
-                        >| async move {
-                            assert_eq!(headers["authorization"], "Bearer t0ken");
-                            assert_eq!(body["type"], "TXT");
-                            let id = format!("id{}", r.lock().unwrap().len());
-                            r.lock().unwrap().insert(id.clone(), body);
-                            wafi_http::router::Json(
-                                serde_json::json!({"success": true, "result": {"id": id}}),
-                            )
-                        },
-                    ),
-                )
-                .route(
-                    "/zones/z1/dns_records/{id}",
-                    delete(
-                        |State(r): State<Records>, UrlPath(id): UrlPath<String>| async move {
-                            r.lock().unwrap().remove(&id);
-                        },
-                    ),
-                )
-                .with_state(records.clone());
+        let router = wafi_http::router::Router::new()
+            .route(
+                "/zones/z1/dns_records",
+                post(
+                    |State(r): State<Records>,
+                     headers: http::HeaderMap,
+                     wafi_http::router::Json(body): wafi_http::router::Json<
+                        wafi_common::json::Value,
+                    >| async move {
+                        assert_eq!(headers["authorization"], "Bearer t0ken");
+                        assert_eq!(body["type"], "TXT");
+                        let id = format!("id{}", r.lock().unwrap().len());
+                        r.lock().unwrap().insert(id.clone(), body);
+                        wafi_http::router::Json(
+                            wafi_common::json!({"success": true, "result": {"id": id}}),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/zones/z1/dns_records/{id}",
+                delete(
+                    |State(r): State<Records>, UrlPath(id): UrlPath<String>| async move {
+                        r.lock().unwrap().remove(&id);
+                    },
+                ),
+            )
+            .with_state(records.clone());
         let base = serve(router).await;
         let dns = Dns::new(
             &DnsProvider::Cloudflare {

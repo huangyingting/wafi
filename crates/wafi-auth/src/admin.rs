@@ -266,7 +266,7 @@ impl AdminAuth {
             return Ok((a.clone(), t.clone()));
         }
         let issuer = self.config.issuer.as_deref().unwrap_or_default();
-        let doc: serde_json::Value = self
+        let doc: wafi_common::json::Value = self
             .app
             .client
             .get(format!(
@@ -280,7 +280,7 @@ impl AdminAuth {
             .json()
             .await?;
         anyhow::ensure!(
-            doc.get("issuer").and_then(serde_json::Value::as_str) == Some(issuer),
+            doc.get("issuer").and_then(wafi_common::json::Value::as_str) == Some(issuer),
             "{issuer}: discovery document issuer {:?} does not match configured issuer",
             doc.get("issuer")
         );
@@ -387,7 +387,7 @@ async fn login(State(auth): State<Arc<AdminAuth>>) -> Response {
     .unwrap_or_default();
     let signed = auth.app.admin_sessions.sign(
         "login",
-        &serde_json::to_string(&pending).unwrap_or_default(),
+        &wafi_common::json::to_string(&pending).unwrap_or_default(),
     );
     let mut response = redirect(&format!("{authorize}?{query}"));
     // Lax: the provider sends the browser back with a top-level navigation.
@@ -421,7 +421,7 @@ async fn callback(
     }
     let pending: Option<Pending> = wafi_core::admin_auth::cookie(&headers, LOGIN_COOKIE)
         .and_then(|c| auth.app.admin_sessions.open_signed("login", c))
-        .and_then(|v| serde_json::from_str(&v).ok());
+        .and_then(|v| wafi_common::json::from_str(&v).ok());
     let Some(pending) = pending.filter(|p| p.exp > wafi_common::util::unix_now() as u64) else {
         return refuse("no sign-in in progress (cookies off, or too slow)");
     };
@@ -456,7 +456,7 @@ async fn callback(
         form.push(("client_secret", secret.clone()));
     }
     let body = wafi_common::form::to_string(&form).unwrap_or_default();
-    let tokens: Result<serde_json::Value, _> = async {
+    let tokens: Result<wafi_common::json::Value, _> = async {
         auth.app
             .client
             .post(&token_endpoint)

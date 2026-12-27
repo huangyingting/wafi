@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use http::{StatusCode, header};
-use serde_json::json;
+use wafi_common::json;
 use wafi_http::router::Json;
 use wafi_http::router::middleware::Next;
 use wafi_http::router::{IntoResponse, Response};
@@ -650,14 +650,14 @@ pub async fn delete_under_attack(State(gw): State<Arc<Gateway>>) -> Response {
 
 /// What the driver must enforce now (bans as networks, throttles, the
 /// SYN factor), for the XDP guard.
-pub fn enforcement_snapshot(security: &crate::security::Security) -> serde_json::Value {
+pub fn enforcement_snapshot(security: &crate::security::Security) -> wafi_common::json::Value {
     let bans: Vec<String> = security
         .state
         .bans()
         .iter()
         .map(|b| b.network().to_string())
         .collect();
-    let throttles: Vec<serde_json::Value> = security
+    let throttles: Vec<wafi_common::json::Value> = security
         .state
         .throttles()
         .iter()
@@ -708,7 +708,7 @@ pub async fn enforcement_stream(
                 Ok(Change::Resync) | Err(RecvError::Lagged(_)) => snapshot(&security),
                 Ok(change) => Event::default()
                     .event("change")
-                    .data(serde_json::to_string(&change).unwrap_or_default()),
+                    .data(wafi_common::json::to_string(&change).unwrap_or_default()),
                 Err(RecvError::Closed) => return None,
             };
             Some((Ok(event), (security, changes, None)))
@@ -993,16 +993,16 @@ pub async fn policy_status(State(gw): State<Arc<Gateway>>) -> Response {
 pub async fn debug_upstreams(State(gw): State<Arc<Gateway>>) -> Response {
     let app = &gw.app;
     let slow_start_ms = app.config.circuit.slow_start_ms;
-    let sites: Vec<serde_json::Value> = app
+    let sites: Vec<wafi_common::json::Value> = app
         .sites
         .all()
         .into_iter()
         .map(|site| {
-            let routes: Vec<serde_json::Value> = site
+            let routes: Vec<wafi_common::json::Value> = site
                 .routes
                 .iter()
                 .map(|route| {
-                    let upstreams: Vec<serde_json::Value> = route
+                    let upstreams: Vec<wafi_common::json::Value> = route
                         .upstreams
                         .iter()
                         .map(|u| {
@@ -1240,7 +1240,7 @@ pub async fn overview(State(gw): State<Arc<Gateway>>) -> Response {
         .xdp
         .as_ref()
         .and_then(|x| std::fs::read(&x.stats_file).ok())
-        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+        .and_then(|raw| wafi_common::json::from_slice::<wafi_common::json::Value>(&raw).ok());
     let policy = security.distribution.as_ref().map(|d| {
         json!({
             "node": d.node,

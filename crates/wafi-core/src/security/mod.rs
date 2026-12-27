@@ -251,7 +251,7 @@ fn provenance_path(config: &Config) -> Option<PathBuf> {
 fn load_provenance(path: Option<&PathBuf>) -> Option<PolicyProvenance> {
     let path = path?;
     let raw = std::fs::read(path).ok()?;
-    serde_json::from_slice(&raw).ok()
+    wafi_common::json::from_slice(&raw).ok()
 }
 
 fn save_provenance(path: Option<&PathBuf>, prov: &PolicyProvenance) -> anyhow::Result<()> {
@@ -261,7 +261,7 @@ fn save_provenance(path: Option<&PathBuf>, prov: &PolicyProvenance) -> anyhow::R
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let bytes = serde_json::to_vec(prov)?;
+    let bytes = wafi_common::json::to_vec(prov)?;
     wafi_common::util::atomic_write(path, &bytes, 0o640)
         .with_context(|| format!("writing {}", path.display()))
 }
@@ -363,7 +363,7 @@ impl Security {
             None => patch_file
                 .as_ref()
                 .and_then(|p| std::fs::read(p).ok())
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .and_then(|raw| wafi_common::json::from_slice(&raw).ok())
                 .unwrap_or_default(),
         };
         let patch_set = patches::PatchSet::compile(local_patches, &config, state::now())?;
@@ -996,7 +996,7 @@ impl Security {
                                 pubsub.next().await
                             };
                             let Some(message) = next else { break };
-                            match serde_json::from_slice::<shared::Message>(&message) {
+                            match wafi_common::json::from_slice::<shared::Message>(&message) {
                                 Ok(shared::Message::Score { ip, value, at }) => {
                                     this.reputation.set(ip, value, at)
                                 }

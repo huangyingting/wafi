@@ -147,7 +147,7 @@ async fn instances_share_rate_limits_and_bans() {
     let banned = http
         .put(format!("{}/admin/v1/security/bans/203.0.113.66", a.admin))
         .bearer_auth("admin")
-        .json(&serde_json::json!({"secs": 300, "reason": "shared"}))
+        .json(&wafi_common::json!({"secs": 300, "reason": "shared"}))
         .send()
         .await
         .unwrap();
@@ -268,16 +268,18 @@ connections_per_second = 5
             .header("x-forwarded-for", ip)
             .send()
     };
-    let admin =
-        |method: reqwest::Method, base: &str, path: &str, body: Option<serde_json::Value>| {
-            let mut req = http
-                .request(method, format!("{base}{path}"))
-                .bearer_auth("admin");
-            if let Some(body) = body {
-                req = req.json(&body);
-            }
-            req.send()
-        };
+    let admin = |method: reqwest::Method,
+                 base: &str,
+                 path: &str,
+                 body: Option<wafi_common::json::Value>| {
+        let mut req = http
+            .request(method, format!("{base}{path}"))
+            .bearer_auth("admin");
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        req.send()
+    };
     let ip = "198.51.100.40";
     // Ten points on each instance: one score of 20 in Redis.
     assert_eq!(get(&a.url, "/attack", ip).await.unwrap().status(), 403);
@@ -314,7 +316,7 @@ connections_per_second = 5
         reqwest::Method::PUT,
         &a.admin,
         "/admin/v1/security/bans/203.0.113.9",
-        Some(serde_json::json!({"secs": 300, "prefix_len": 24})),
+        Some(wafi_common::json!({"secs": 300, "prefix_len": 24})),
     )
     .await
     .unwrap();
@@ -351,7 +353,7 @@ connections_per_second = 5
         reqwest::Method::PUT,
         &b.admin,
         "/admin/v1/security/under_attack",
-        Some(serde_json::json!({"secs": 300})),
+        Some(wafi_common::json!({"secs": 300})),
     )
     .await
     .unwrap();
@@ -377,7 +379,7 @@ connections_per_second = 5
         reqwest::Method::POST,
         &a.admin,
         "/admin/v1/security/patches",
-        Some(serde_json::json!({"id": "shared-patch", "mode": "block", "when": {"path": ["/patched"]}})),
+        Some(wafi_common::json!({"id": "shared-patch", "mode": "block", "when": {"path": ["/patched"]}})),
     )
     .await
     .unwrap();
@@ -547,7 +549,7 @@ async fn policies_reach_canaries_first_then_everyone() {
         .await
         .unwrap();
     assert_eq!(published.status(), 200);
-    let body: serde_json::Value = published.json().await.unwrap();
+    let body: wafi_common::json::Value = published.json().await.unwrap();
     assert_eq!(body["applied_here"], false, "a stable instance waits");
     eventually("the canary version", || async {
         status(&canary.url).await == 403
@@ -569,7 +571,7 @@ async fn policies_reach_canaries_first_then_everyone() {
     .await;
 
     // Both report version 1.
-    let mut nodes = serde_json::Value::Null;
+    let mut nodes = wafi_common::json::Value::Null;
     for _ in 0..50 {
         nodes = http
             .get(format!("{}/admin/v1/security/policy/status", stable.admin))

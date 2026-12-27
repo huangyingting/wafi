@@ -301,7 +301,7 @@ impl Shared {
     }
 
     async fn publish(&self, conn: &Client, message: &Message) -> anyhow::Result<()> {
-        conn.publish(&self.channel(), &serde_json::to_string(message)?)
+        conn.publish(&self.channel(), &wafi_common::json::to_string(message)?)
             .await
     }
 
@@ -314,8 +314,12 @@ impl Shared {
         message: &Message,
     ) -> anyhow::Result<()> {
         let conn = self.connection().await?;
-        conn.hset(&self.key(table), field, &serde_json::to_string(value)?)
-            .await?;
+        conn.hset(
+            &self.key(table),
+            field,
+            &wafi_common::json::to_string(value)?,
+        )
+        .await?;
         self.publish(&conn, message).await
     }
 
@@ -327,7 +331,7 @@ impl Shared {
     }
 
     /// A shared table's live entries; expired ones are removed from Redis.
-    async fn live<T: serde::de::DeserializeOwned + Expiring>(
+    async fn live<T: serde::de::DeserializeOwned + Expiring + 'static>(
         &self,
         conn: &Client,
         table: &str,
@@ -337,7 +341,7 @@ impl Shared {
         let mut live = Vec::new();
         let mut expired = Vec::new();
         for (field, value) in all {
-            match serde_json::from_str::<T>(&value) {
+            match wafi_common::json::from_str::<T>(&value) {
                 Ok(entry) if entry.until() > now => live.push(entry),
                 _ => expired.push(field),
             }
@@ -441,7 +445,7 @@ impl Shared {
                 let ttl = mode.until.saturating_sub(super::state::now()).max(1);
                 conn.set_ex(
                     &self.key("under_attack"),
-                    &serde_json::to_string(mode)?,
+                    &wafi_common::json::to_string(mode)?,
                     ttl,
                 )
                 .await?;
@@ -473,7 +477,7 @@ impl Shared {
             ja4_bans: self.live(&conn, "ja4_bans", now).await?,
             asn_flags: self.live(&conn, "asn_flags", now).await?,
             under_attack: under_attack
-                .and_then(|m| serde_json::from_str::<UnderAttack>(&m).ok())
+                .and_then(|m| wafi_common::json::from_str::<UnderAttack>(&m).ok())
                 .filter(|m| m.until > now),
         })
     }
@@ -485,7 +489,7 @@ impl Shared {
             conn.hset_nx(
                 &self.key("bans"),
                 &ban_field(ban),
-                &serde_json::to_string(ban)?,
+                &wafi_common::json::to_string(ban)?,
             )
             .await?;
         }
@@ -493,7 +497,7 @@ impl Shared {
             conn.hset_nx(
                 &self.key("throttles"),
                 &super::ipset::client_key(throttle.ip).to_string(),
-                &serde_json::to_string(throttle)?,
+                &wafi_common::json::to_string(throttle)?,
             )
             .await?;
         }
@@ -501,7 +505,7 @@ impl Shared {
             conn.hset_nx(
                 &self.key("ja4_bans"),
                 &ban.ja4,
-                &serde_json::to_string(ban)?,
+                &wafi_common::json::to_string(ban)?,
             )
             .await?;
         }
@@ -509,7 +513,7 @@ impl Shared {
             conn.hset_nx(
                 &self.key("asn_flags"),
                 &flag.asn.to_string(),
-                &serde_json::to_string(flag)?,
+                &wafi_common::json::to_string(flag)?,
             )
             .await?;
         }

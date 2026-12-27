@@ -103,7 +103,7 @@ struct Input {
 #[serde(rename_all = "PascalCase", default)]
 struct Output {
     headers: Option<BTreeMap<String, String>>,
-    data: Option<serde_json::Value>,
+    data: Option<wafi_common::json::Value>,
     log_contains: String,
     no_log_contains: String,
     triggered_rules: Option<Vec<i64>>,
@@ -122,10 +122,10 @@ struct Interruption {
 
 /// Coraza's `bodyToString`: a string as it is, a list of lines each ended
 /// by CRLF and one CRLF more.
-fn body_text(data: &serde_json::Value) -> String {
+fn body_text(data: &wafi_common::json::Value) -> String {
     match data {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(lines) => {
+        wafi_common::json::Value::String(s) => s.clone(),
+        wafi_common::json::Value::Array(lines) => {
             let mut out = String::new();
             for line in lines {
                 out.push_str(line.as_str().unwrap_or(""));
@@ -370,7 +370,7 @@ fn coraza_engine_profiles_v3_9_0() {
             root.display()
         )
     });
-    let profiles: Vec<Profile> = serde_json::from_str(&text).expect("profiles.json");
+    let profiles: Vec<Profile> = wafi_common::json::from_str(&text).expect("profiles.json");
     let dir = root.join("testdata");
     let verbose = std::env::var_os("WAFI_VERBOSE").is_some();
     let (mut passed, mut failed) = (0usize, 0usize);

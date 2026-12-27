@@ -10,17 +10,18 @@
 //! round-trip digits (`1.5`, `100.0`, `1e-7`, `1.2e+16`), non-finite
 //! floats as `null`. Numbers with a fraction or an exponent are read
 //! correctly rounded. Typed reads (`from_str::<T>` for a `T` other than
-//! `Value`) go through a `Value`.
+//! `Value`) go straight from the text.
 
 mod de;
 mod float;
 mod float_tables;
 mod read;
 mod ser;
+mod text;
 mod value;
 
 pub use de::from_value;
-pub use read::{Error, from_slice, from_str};
+pub use read::{Category, Error, from_slice, from_slice_seed, from_str, from_str_many};
 pub use ser::{to_string, to_string_pretty, to_value, to_vec, to_vec_pretty, to_writer};
 pub use value::{Map, Number, Value};
 

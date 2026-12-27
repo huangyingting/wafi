@@ -343,7 +343,7 @@ mod tests {
             {"EventId": "2", "EventType": "Preempt", "ResourceType": "VirtualMachine", "Resources": ["other"], "EventStatus": "Scheduled", "NotBefore": ""},
             {"EventId": "3", "EventType": "Preempt", "ResourceType": "VirtualMachine", "Resources": ["VM1"], "EventStatus": "Scheduled", "NotBefore": "Mon, 21 Dec 2026 10:00:00 GMT"}
         ]}"#;
-        let events: ScheduledEvents = serde_json::from_str(raw).unwrap();
+        let events: ScheduledEvents = wafi_common::json::from_str(raw).unwrap();
         let notice = disruptive_event(&events, "vm1").unwrap();
         assert_eq!(notice.event_id, "3");
         assert_eq!(notice.event_type, "Preempt");
@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn empty_document_has_no_event() {
         let events: ScheduledEvents =
-            serde_json::from_str(r#"{"DocumentIncarnation": 0, "Events": []}"#).unwrap();
+            wafi_common::json::from_str(r#"{"DocumentIncarnation": 0, "Events": []}"#).unwrap();
         assert!(disruptive_event(&events, "vm1").is_none());
     }
 }

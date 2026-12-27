@@ -37,7 +37,6 @@ regex-automata = "0.4"
 
 # JSON request body processor
 serde = "1.0"
-serde_json = "1.0"
 
 # XML request body processor. Pull-based, and it does not resolve or expand
 # entities on its own — external entity references arrive as raw tokens, so
@@ -61,7 +60,6 @@ tempfile = "3"
 # Reading the OWASP CRS regression corpus in tests/crs_conformance.rs (YAML
 # read by wafi-common, our own reader).
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 
 [[bench]]
 name = "modsec_bench"

@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderMap, StatusCode};
-use serde_json::{Value, json};
 use wafi_auth::keys::KeyStore;
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::{Config, Site, SiteKind, SiteRoute};
 use wafi_core::public_router;
 use wafi_core::waf::{WafConfig, WafMode};
@@ -29,7 +30,7 @@ async fn upstream(name: &'static str) -> SocketAddr {
                      uri: http::Uri,
                      headers: HeaderMap,
                      body: bytes::Bytes| async move {
-        let h: serde_json::Map<String, Value> = headers
+        let h: wafi_common::json::Map = headers
             .iter()
             .map(|(k, v)| {
                 (
@@ -674,7 +675,7 @@ async fn http2_clients_keep_body_and_host_on_proxy_sites() {
         .await
         .unwrap()
         .to_bytes();
-    let echo: Value = serde_json::from_slice(&bytes).unwrap();
+    let echo: Value = wafi_common::json::from_slice(&bytes).unwrap();
     assert_eq!(echo["body"], "streamed body");
     assert_eq!(echo["headers"]["host"], "app.test");
 }
@@ -822,7 +823,7 @@ async fn compresses_responses_when_asked() {
         .read_to_string(&mut json)
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&json).unwrap()["upstream"],
+        wafi_common::json::from_str::<Value>(&json).unwrap()["upstream"],
         "app"
     );
     let r = get("zip.test", "/echo", Some("br, zstd")).await.unwrap();

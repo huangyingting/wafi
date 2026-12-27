@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, bail};
 use regex::Regex;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_common::sharded::ShardedMap;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -201,7 +202,7 @@ impl Inventory {
 
     /// An OpenAPI 3 draft of what was seen.
     pub fn openapi(&self, site: &str) -> Value {
-        let mut paths: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+        let mut paths: BTreeMap<String, wafi_common::json::Map> = BTreeMap::new();
         for e in self.endpoints.iter() {
             let ((method, path), v) = (e.key(), e.value());
             let mut parameters: Vec<Value> = path
@@ -224,7 +225,7 @@ impl Inventory {
                     .iter()
                     .map(|q| json!({"name": q, "in": "query", "required": false, "schema": {"type": "string"}})),
             );
-            let mut responses = serde_json::Map::new();
+            let mut responses = wafi_common::json::Map::new();
             for (i, count) in v.statuses.iter().enumerate() {
                 if *count > 0 {
                     responses.insert(
@@ -339,7 +340,7 @@ impl Spec {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let doc: Value = if text.trim_start().starts_with('{') {
-            serde_json::from_str(&text)?
+            wafi_common::json::from_str(&text)?
         } else {
             wafi_common::yaml::to_json(&text)?
         };

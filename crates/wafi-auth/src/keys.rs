@@ -48,16 +48,15 @@ pub struct KeyFile {
 impl KeyFile {
     pub fn read(path: &Path) -> anyhow::Result<Self> {
         match std::fs::read(path) {
-            Ok(raw) => {
-                serde_json::from_slice(&raw).with_context(|| format!("parsing {}", path.display()))
-            }
+            Ok(raw) => wafi_common::json::from_slice(&raw)
+                .with_context(|| format!("parsing {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
 
     pub fn write(&self, path: &Path) -> anyhow::Result<()> {
-        let body = serde_json::to_vec_pretty(self)?;
+        let body = wafi_common::json::to_vec_pretty(self)?;
         wafi_common::util::atomic_write(path, &body, 0o640)
     }
 }

@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, bail, ensure};
-use serde_json::Value;
+use wafi_common::json::Value;
 
 pub struct Tokenizer {
     /// Added tokens matched in the raw text, and after normalisation.
@@ -60,7 +60,7 @@ impl Tokenizer {
     pub fn from_file(path: &Path) -> anyhow::Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let json: Value = serde_json::from_str(&text)
+        let json: Value = wafi_common::json::from_str(&text)
             .with_context(|| format!("{} is not JSON", path.display()))?;
         Self::from_json(&json)
     }
@@ -895,7 +895,7 @@ mod tests {
     use super::*;
 
     fn tiny() -> Tokenizer {
-        let json = serde_json::json!({
+        let json = wafi_common::json!({
             "normalizer": {"type": "Sequence", "normalizers": [
                 {"type": "Strip", "strip_left": true, "strip_right": true},
                 {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "}

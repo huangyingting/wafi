@@ -214,3 +214,39 @@ fn maps_keep_keys_in_order() {
     m.retain(|k, _| k != "b");
     assert_eq!(Value::Object(m), json!({"a": 2, "c": 3}));
 }
+
+/// A streaming read hands over what comes before an error, and bytes that
+/// are not UTF-8 are an error where they start.
+#[test]
+fn streaming_reads_reach_the_cut() {
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, Visitor};
+    struct Keys<'k>(&'k mut Vec<String>);
+    impl<'de> DeserializeSeed<'de> for Keys<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Keys<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(k) = map.next_key::<String>()? {
+                map.next_value::<serde::de::IgnoredAny>()?;
+                self.0.push(k);
+            }
+            Ok(())
+        }
+    }
+    let mut keys = Vec::new();
+    let mut body = br#"{"a":1,"a":2,"b":"x"#.to_vec();
+    body.push(0xc3);
+    assert!(super::from_slice_seed(&body, Keys(&mut keys)).is_err());
+    assert_eq!(keys, ["a", "a"]);
+    let mut keys = Vec::new();
+    super::from_slice_seed(br#" {"z":[1],"y":{}} "#, Keys(&mut keys)).unwrap();
+    assert_eq!(keys, ["z", "y"]);
+    assert!(super::from_slice_seed(br#"{} x"#, Keys(&mut Vec::new())).is_err());
+}

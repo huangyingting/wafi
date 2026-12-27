@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use aws_lc_rs::signature::{self, UnparsedPublicKey, VerificationAlgorithm};
 use serde::Deserialize;
-use serde_json::Value;
 use wafi_common::current::Current;
+use wafi_common::json::Value;
 use wafi_common::sha256::Sha256;
 
 use crate::config::{Entra, Introspection, OAuth};
@@ -606,7 +606,8 @@ impl Validator {
         else {
             return Err(TokenError::Malformed);
         };
-        let header: Value = serde_json::from_slice(&b64(h)?).map_err(|_| TokenError::Malformed)?;
+        let header: Value =
+            wafi_common::json::from_slice(&b64(h)?).map_err(|_| TokenError::Malformed)?;
         let alg = header
             .get("alg")
             .and_then(Value::as_str)
@@ -615,7 +616,8 @@ impl Validator {
             return Err(TokenError::UnsupportedAlgorithm);
         }
         let kid = header.get("kid").and_then(Value::as_str);
-        let claims: Value = serde_json::from_slice(&b64(p)?).map_err(|_| TokenError::Malformed)?;
+        let claims: Value =
+            wafi_common::json::from_slice(&b64(p)?).map_err(|_| TokenError::Malformed)?;
         // The issuer picks the provider; nothing is trusted until the
         // signature has been checked with that provider's keys.
         let iss = claims
@@ -754,7 +756,7 @@ mod tests {
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::rsa::KeySize;
     use aws_lc_rs::signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair};
-    use serde_json::json;
+    use wafi_common::json;
 
     use super::*;
 

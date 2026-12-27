@@ -5,10 +5,10 @@
 //! day. Each test is the regression test for one. The last two were found
 //! by the long fuzzing campaign.
 
-use serde_json::json;
+use wafi_common::json;
 use wafi_common::yaml::to_json;
 
-fn read(text: &str) -> serde_json::Value {
+fn read(text: &str) -> wafi_common::json::Value {
     to_json(text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
 }
 

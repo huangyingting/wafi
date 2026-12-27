@@ -134,7 +134,7 @@ impl RequestLog {
 fn write_record_json(buf: &mut Vec<u8>, r: &RequestRecord) {
     buf.extend_from_slice(br#"{"ts":"#);
     if r.ts.is_finite() {
-        let _ = serde_json::to_writer(&mut *buf, &r.ts);
+        let _ = wafi_common::json::to_writer(&mut *buf, &r.ts);
     } else {
         buf.extend_from_slice(b"null");
     }
@@ -181,7 +181,7 @@ fn write_record_json(buf: &mut Vec<u8>, r: &RequestRecord) {
         buf.push(b',');
         write_json_str(buf, k);
         buf.push(b':');
-        let _ = serde_json::to_writer(&mut *buf, v);
+        let _ = wafi_common::json::to_writer(&mut *buf, v);
     }
     buf.push(b'}');
 }
@@ -253,7 +253,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn direct_json_writer_matches_serde_json_output() {
+    fn direct_json_writer_matches_the_serde_writer() {
         let mut ext = wafi_common::json::Map::new();
         ext.insert("model".into(), wafi_common::json!("gpt-5"));
         ext.insert("tokens".into(), wafi_common::json!(42));
@@ -281,15 +281,15 @@ mod tests {
 
         let mut buf = Vec::new();
         write_record_json(&mut buf, &record);
-        let parsed: serde_json::Value = serde_json::from_slice(&buf).unwrap();
-        let expected: serde_json::Value = serde_json::to_value(&record).unwrap();
+        let parsed: wafi_common::json::Value = wafi_common::json::from_slice(&buf).unwrap();
+        let expected: wafi_common::json::Value = wafi_common::json::to_value(&record).unwrap();
         assert_eq!(parsed, expected);
 
         let empty = RequestRecord::default();
         buf.clear();
         write_record_json(&mut buf, &empty);
-        let parsed_empty: serde_json::Value = serde_json::from_slice(&buf).unwrap();
-        let expected_empty: serde_json::Value = serde_json::to_value(&empty).unwrap();
+        let parsed_empty: wafi_common::json::Value = wafi_common::json::from_slice(&buf).unwrap();
+        let expected_empty: wafi_common::json::Value = wafi_common::json::to_value(&empty).unwrap();
         assert_eq!(parsed_empty, expected_empty);
     }
 }

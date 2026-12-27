@@ -212,9 +212,12 @@ pub fn now() -> u64 {
     wafi_common::util::unix_now() as u64
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path, what: &str) -> Option<T> {
+fn read_json<T: serde::de::DeserializeOwned + 'static>(
+    path: &std::path::Path,
+    what: &str,
+) -> Option<T> {
     match std::fs::read(path) {
-        Ok(raw) => match serde_json::from_slice::<T>(&raw) {
+        Ok(raw) => match wafi_common::json::from_slice::<T>(&raw) {
             Ok(value) => Some(value),
             Err(e) => {
                 tracing::warn!(error = %e, file = what, "ignoring a corrupt state file");
@@ -917,12 +920,12 @@ impl State {
         }
         let mut writes = Vec::new();
         if let Some(path) = self.bans_file.clone()
-            && let Ok(bytes) = serde_json::to_vec_pretty(&self.bans())
+            && let Ok(bytes) = wafi_common::json::to_vec_pretty(&self.bans())
         {
             writes.push((path, bytes));
         }
         if let Some(path) = self.enforcement_file.clone()
-            && let Ok(bytes) = serde_json::to_vec_pretty(&Persisted {
+            && let Ok(bytes) = wafi_common::json::to_vec_pretty(&Persisted {
                 throttles: self.throttles(),
                 ja4_bans: self.ja4_bans(),
                 asn_flags: self.asn_flags(),

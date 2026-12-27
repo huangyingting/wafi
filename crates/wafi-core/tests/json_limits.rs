@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use wafi_common::json;
 use wafi_core::json_schema::{Validator, Value};
 
 fn bounded<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -85,7 +85,7 @@ fn bodies_are_read_in_linear_time() {
     });
 }
 
-fn validator(schema: serde_json::Value) -> Validator {
+fn validator(schema: wafi_common::json::Value) -> Validator {
     Validator::new(&schema).unwrap()
 }
 

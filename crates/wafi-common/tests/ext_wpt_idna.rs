@@ -66,7 +66,7 @@ fn forbidden_domain(c: char) -> bool {
 fn wpt_toascii() {
     let Some(root) = data_dir() else { return };
     let path = root.join("wpt/toascii.json");
-    let cases: Vec<serde_json::Value> = serde_json::from_slice(
+    let cases: Vec<wafi_common::json::Value> = wafi_common::json::from_slice(
         &std::fs::read(&path)
             .unwrap_or_else(|e| panic!("{}: {e}: run scripts/testdata/fetch.sh", path.display())),
     )
@@ -227,8 +227,9 @@ fn url_host(input: &str) -> Option<Vec<u8>> {
 #[test]
 fn wpt_urltestdata_hosts() {
     let Some(root) = data_dir() else { return };
-    let cases: Vec<serde_json::Value> =
-        serde_json::from_slice(&std::fs::read(root.join("wpt/urltestdata.json")).unwrap()).unwrap();
+    let cases: Vec<wafi_common::json::Value> =
+        wafi_common::json::from_slice(&std::fs::read(root.join("wpt/urltestdata.json")).unwrap())
+            .unwrap();
     let options = Options {
         check_hyphens: false,
         check_bidi: true,

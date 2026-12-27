@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use http::HeaderMap;
-use serde_json::{Value, json};
 use wafi_auth::keys::{KeyStore, new_key};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::Config;
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build_parts};
@@ -23,7 +24,7 @@ async fn serve(router: wafi_http::router::Router) -> SocketAddr {
 /// Echoes the request it got.
 async fn upstream() -> SocketAddr {
     let echo = |uri: http::Uri, headers: HeaderMap| async move {
-        let h: serde_json::Map<String, Value> = headers
+        let h: wafi_common::json::Map = headers
             .iter()
             .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))
             .collect();
@@ -128,7 +129,7 @@ audit_log = "{dir}/audit.jsonl"
         std::fs::read_to_string(self.dir.join("audit.jsonl"))
             .unwrap_or_default()
             .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
+            .map(|l| wafi_common::json::from_str(l).unwrap())
             .collect()
     }
 }

@@ -67,7 +67,7 @@ impl<'a> Tensors<'a> {
             scan::Header::Read(_) | scan::Header::Other => {}
             scan::Header::Refused(why) => {
                 // (A header that is not JSON at all is said to be so.)
-                serde_json::from_slice::<serde_json::Value>(header)
+                wafi_common::json::from_slice::<wafi_common::json::Value>(header)
                     .context("safetensors header is not JSON")?;
                 bail!("safetensors header: {why}")
             }
@@ -79,9 +79,9 @@ impl<'a> Tensors<'a> {
 
     /// `serde_json`'s reading of the header, for its messages.
     fn reference(header: &[u8], data: &[u8]) -> anyhow::Result<HashMap<String, Entry>> {
-        let header: serde_json::Value =
-            serde_json::from_slice(header).context("safetensors header is not JSON")?;
-        let serde_json::Value::Object(fields) = header else {
+        let header: wafi_common::json::Value =
+            wafi_common::json::from_slice(header).context("safetensors header is not JSON")?;
+        let wafi_common::json::Value::Object(fields) = header else {
             bail!("safetensors header is not an object");
         };
         let mut entries = HashMap::new();
@@ -416,7 +416,7 @@ mod scan {
                         .take_while(|b| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
                         .count();
                     let number = std::str::from_utf8(&rest[..len]).expect("ASCII");
-                    if serde_json::from_str::<serde_json::Number>(number).is_err() {
+                    if wafi_common::json::from_str::<wafi_common::json::Number>(number).is_err() {
                         return other();
                     }
                     self.at += len;

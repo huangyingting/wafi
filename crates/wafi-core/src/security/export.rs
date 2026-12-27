@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::Deserialize;
-use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use wafi_common::json;
+use wafi_common::json::Value;
 
 use super::audit::SecurityEvent;
 
@@ -185,7 +186,7 @@ fn validate_exporter_url(raw: &str, label: &str) -> anyhow::Result<()> {
 /// An event as Azure Monitor and Sentinel see it: TimeGenerated plus the
 /// event's own fields.
 fn azure_record(event: &SecurityEvent) -> Value {
-    let mut record = serde_json::to_value(event).unwrap_or_default();
+    let mut record = wafi_common::json::to_value(event).unwrap_or_default();
     let seconds = event.ts.trunc() as i64;
     let nanos = (event.ts.fract() * 1e9) as u32;
     let time = chrono_like(seconds, nanos);
@@ -239,9 +240,9 @@ impl Exporter {
                     ExporterConfig::Http { format: HttpFormat::SplunkHec, .. } => {
                         json!({"time": e.ts, "sourcetype": "wafi:security", "source": "wafi-gateway", "event": e.as_ref()})
                     }
-                    ExporterConfig::Http { .. } => serde_json::to_value(e.as_ref()).unwrap_or_default(),
+                    ExporterConfig::Http { .. } => wafi_common::json::to_value(e.as_ref()).unwrap_or_default(),
                 };
-                serde_json::to_vec(&value).unwrap_or_default()
+                wafi_common::json::to_vec(&value).unwrap_or_default()
             })
             .collect();
         let array = matches!(

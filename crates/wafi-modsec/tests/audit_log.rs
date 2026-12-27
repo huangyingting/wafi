@@ -94,7 +94,8 @@ fn a_json_log_is_one_object_a_record() {
     );
     request(&rules, "/buy", "q=attack");
     let text = read(&log);
-    let record: serde_json::Value = serde_json::from_str(text.trim_end()).expect("JSON");
+    let record: wafi_common::json::Value =
+        wafi_common::json::from_str(text.trim_end()).expect("JSON");
     let tx = &record["transaction"];
     assert_eq!(tx["client_ip"], "192.0.2.7");
     assert_eq!(tx["host_port"], 443);
@@ -268,8 +269,8 @@ fn audit_index_escaping_json_utf8_sanitise_and_symlink_hardening() {
     tx.process_logging().unwrap();
 
     let raw_json = std::fs::read(&log).unwrap();
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&raw_json).expect("audit JSON with non-UTF-8 wire bytes must parse");
+    let parsed: wafi_common::json::Value = wafi_common::json::from_slice(&raw_json)
+        .expect("audit JSON with non-UTF-8 wire bytes must parse");
     assert!(parsed["transaction"]["request"]["uri"].is_string());
     assert!(parsed["transaction"]["response"]["body"].is_string());
     let _ = std::fs::remove_dir_all(&dir);

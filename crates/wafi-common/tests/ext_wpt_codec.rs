@@ -37,7 +37,7 @@ fn data_dir() -> Option<PathBuf> {
 fn wpt_forgiving_base64_as_strict() {
     let Some(dir) = data_dir() else { return };
     let cases: Vec<(String, Option<Vec<u8>>)> =
-        serde_json::from_slice(&std::fs::read(dir.join("base64.json")).unwrap()).unwrap();
+        wafi_common::json::from_slice(&std::fs::read(dir.join("base64.json")).unwrap()).unwrap();
     let (mut passed, mut failed) = (0, Vec::new());
     for (input, forgiving) in &cases {
         let got = std::panic::catch_unwind(|| base64::decode(input));

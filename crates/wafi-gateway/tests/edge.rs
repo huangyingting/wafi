@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
+use wafi_common::json;
 use wafi_core::App;
 use wafi_core::config::{Circuit, Config, Edge, Timeouts, Tls};
 use wafi_core::ext::Gateway;
@@ -119,7 +119,7 @@ async fn start(config: Config) -> Running {
     }
 }
 
-fn chat_body() -> serde_json::Value {
+fn chat_body() -> wafi_common::json::Value {
     json!({"model": "m", "messages": [{"role": "user", "content": "Refactor: SELECT * FROM t WHERE a='1' OR 1=1; <script>x()</script>; rm -rf /"}]})
 }
 
@@ -207,7 +207,7 @@ async fn waf_blocks_attacks_but_not_code_prompts() {
     for request in blocked {
         let resp = request.send().await.unwrap();
         assert_eq!(resp.status(), 403);
-        let body: serde_json::Value = resp.json().await.unwrap();
+        let body: wafi_common::json::Value = resp.json().await.unwrap();
         assert_eq!(body["error"]["code"], "blocked");
     }
 }
@@ -238,7 +238,7 @@ async fn validation_rejects_malformed_requests() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 400);
-    let body: serde_json::Value = resp.json().await.unwrap();
+    let body: wafi_common::json::Value = resp.json().await.unwrap();
     assert!(
         body["error"]["message"]
             .as_str()
