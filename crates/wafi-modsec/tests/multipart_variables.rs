@@ -172,3 +172,36 @@ fn a_malformed_extended_filename_sets_no_charset_or_language() {
     let input = body(r#"form-data; name="f"; filename*=UTF-8'en"#, "abc");
     assert_eq!(matched(&rules, &input), ["5", "6", "200002", "200003", "8"]);
 }
+
+/// A part the body ends in without its final boundary keeps what it held,
+/// so it is inspected (backends such as PHP and Go's `mime/multipart` read
+/// such a body's parts); v3 drops it and leaves the body to a rule on
+/// REQBODY_ERROR, without which an attack in it passed unexamined. The body
+/// is still an error.
+#[test]
+fn a_part_left_unterminated_is_inspected() {
+    let rules = r#"SecRule ARGS:q "@contains UNION SELECT" "id:10,phase:2,pass"
+SecRule REQBODY_ERROR "!@eq 0" "id:11,phase:2,pass""#;
+    let attack = "1' UNION SELECT password FROM users";
+    let bodies = [
+        // No final boundary at all; the last line with and without its CRLF
+        format!("--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n{attack}\r\n"),
+        format!("--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n{attack}"),
+        // An earlier complete part, then the unterminated one
+        format!(
+            "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n\
+             --B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n{attack}"
+        ),
+    ];
+    for body in bodies {
+        let ids = matched(rules, body.as_bytes());
+        assert!(
+            ids.contains(&"10".to_string()),
+            "inspected: {body:?} -> {ids:?}"
+        );
+        assert!(
+            ids.contains(&"11".to_string()),
+            "still a body error: {body:?}"
+        );
+    }
+}

@@ -13,9 +13,11 @@
 //!
 //! Departures, where ModSecurity's behaviour is a gap rather than a
 //! semantic:
-//! - The parts read before an error are kept. v3 drops every argument and
-//!   file of a body that did not parse to its final boundary, which leaves
-//!   them to no rule but one on `REQBODY_ERROR`.
+//! - The parts read before an error are kept, the one the body or the error
+//!   cut short included, with what it held so far. v3 drops every argument
+//!   and file of a body that did not parse to its final boundary, which
+//!   leaves them to no rule but one on `REQBODY_ERROR`; backends (PHP, Go's
+//!   `mime/multipart`) still read such a body's parts.
 //! - A part whose headers are rejected (v3 stops there) still has the file
 //!   names of each of its Content-Disposition headers in `FILES`: a backend
 //!   that reads the header its own way, or takes the other of two, would
@@ -741,13 +743,10 @@ impl<'a> Parser<'a> {
             return;
         };
         if !c.in_headers {
-            if !c.name.is_empty() {
-                if let Some(start) = c.raw_value_start {
-                    if c.raw_value_end > start {
-                        self.mp.value_spans.push((c.name, start..c.raw_value_end));
-                    }
-                }
-            }
+            // Cut short in its data: the part keeps what it held so far
+            // (the module note), as close_part keeps a complete one.
+            self.current = Some(c);
+            self.close_part();
             return;
         }
         let mut given = Vec::new();
@@ -972,16 +971,20 @@ impl<'a> Parser<'a> {
             self.next_part(true);
             return;
         }
-        // Record the raw value span of an unclosed trailing part so audit
-        // redaction still masks any targeted field bytes before EOF.
-        if let Some(c) = &self.current {
-            if !c.in_headers && !c.name.is_empty() {
-                let start = c.raw_value_start.unwrap_or(rest_start);
-                let end = rest_start + rest.len();
-                if end > start {
-                    self.mp.value_spans.push((c.name.clone(), start..end));
+        // The part the body ended in, with no final boundary, keeps what it
+        // held, the unterminated last line too (the module note): its value
+        // is inspected, and its span recorded for audit redaction.
+        if let Some(c) = self.current.as_mut().filter(|c| !c.in_headers) {
+            if !rest.is_empty() {
+                if !c.is_file {
+                    self.mp.no_files_length += self.held.bytes().len() + rest.len();
                 }
+                c.value.extend_from_slice(self.held.bytes());
+                c.value.extend_from_slice(rest);
+                c.raw_value_start.get_or_insert(rest_start);
+                c.raw_value_end = rest_start + rest.len();
             }
+            self.close_part();
         }
         self.mp.fail("Multipart: Final boundary missing.");
     }
