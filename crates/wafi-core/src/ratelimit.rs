@@ -83,6 +83,15 @@ impl IpRateLimiter {
         }
     }
 
+    /// Give back one request [`check`](Self::check) took, for a request
+    /// that goes on to be checked again (the edge guard's fast path handing
+    /// it to the full guard), so that it is counted once.
+    pub fn refund(&self, ip: IpAddr) {
+        if let Some(mut bucket) = self.buckets.get_mut(&client_key(ip)) {
+            bucket.balance = (bucket.balance + 1.0).min(bucket.capacity);
+        }
+    }
+
     /// Forget addresses whose budget is full again.
     pub fn sweep(&self) {
         let now = Instant::now();
@@ -105,6 +114,23 @@ mod tests {
         assert!(limiter.check(a).is_ok());
         assert!(limiter.check(a).unwrap_err() >= 1);
         assert!(limiter.check("198.51.100.2".parse().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_refunded_request_is_not_counted() {
+        let limiter = IpRateLimiter::new(2);
+        let a: IpAddr = "198.51.100.1".parse().unwrap();
+        assert!(limiter.check(a).is_ok());
+        limiter.refund(a);
+        assert!(limiter.check(a).is_ok());
+        assert!(limiter.check(a).is_ok());
+        assert!(limiter.check(a).is_err());
+        // Never above the budget.
+        limiter.refund(a);
+        limiter.refund(a);
+        limiter.refund(a);
+        assert!(limiter.check(a).is_ok() && limiter.check(a).is_ok());
+        assert!(limiter.check(a).is_err());
     }
 
     #[test]

@@ -1368,12 +1368,25 @@ waf_offload_bytes = 16384          # WAF inspections of a body this long run on 
   The request waits for the verdict without holding up its core. Inline, a
   64 KiB form (~30 ms of CRS) or a 1 MiB body (~65 ms) stalled every other
   connection of that core.
-  * On rig D4s_v5, small WAF requests at 2,000/s with four connections
-    sending 64 KiB JSON alongside: p99.9 40–104 ms inline, 5–9 ms offloaded.
-    Next to 1 MiB raw uploads, p99 went from 3.8–12.8 s to 3.5–7.7 ms.
+  * On rig D4s_v5 (2026-12-27, base `3c1d864`): small WAF requests at
+    2,000/s while four connections send large bodies. Next to 1 MiB
+    multipart uploads, p99 15.7–19.6 ms inline, 4.8–4.9 ms offloaded; next
+    to 64 KiB JSON, p99.9 9.3–69.6 ms inline, 5.8–7.4 ms offloaded.
+  * The threads are half the cores: a stream of large bodies gets at most
+    half the machine (1 MiB raw bodies: 37/s inline, 32/s offloaded),
+    leaving the rest to everyone else.
   * Smaller inspections stay inline: a handoff would cost more than they do.
   * When the threads' queue is full, a request is refused with 503 in block
     mode (it cannot go on uninspected) and goes on in detect mode.
+
+* **WAF sites on the fast path.** A request with no body to a WAF-enabled
+  site is judged by the WAF in the edge guard's fast path and, when nothing
+  matches, proxied there too. Only a match (block or detect) goes to the full
+  guard, which takes the verdict along rather than evaluating again. A
+  request with a body still takes the full path.
+  * On rig D4s_v5 (base `3c1d864`) this served browser GETs through CRS
+    4.32 at 23.0k requests/s, up from 21.7–21.9k (174 µs of CPU each, down
+    from 183–185).
 
 * **Idle connections.** A connection with no request in flight is closed
   after `idle_timeout_ms`. HTTP/2 clients otherwise keep a connection

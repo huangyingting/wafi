@@ -10,7 +10,7 @@ use http::{HeaderMap, StatusCode};
 use wafi_auth::keys::KeyStore;
 use wafi_common::json;
 use wafi_common::json::Value;
-use wafi_core::config::{Config, Site, SiteKind, SiteRoute};
+use wafi_core::config::{Config, Edge, Site, SiteKind, SiteRoute};
 use wafi_core::public_router;
 use wafi_core::waf::{WafConfig, WafMode};
 use wafi_gateway::{Settings, build};
@@ -604,6 +604,60 @@ async fn connection_header_cannot_strip_forwarded_client_ip_or_bypass_bans() {
         let status = String::from_utf8_lossy(&head[9..12]).into_owned();
         assert_eq!(status, want, "{label}");
     }
+}
+
+#[tokio::test]
+async fn bodyless_requests_are_judged_once_on_the_fast_path() {
+    // A WAF-enabled site serves bodyless requests on the edge's fast path,
+    // the WAF judging them there; a request it flags goes on to the full
+    // guard with the verdict, judged and charged against the client's budget
+    // once.
+    let up = upstream("app").await;
+    let gw = gateway(Config {
+        waf: Some(waf()),
+        edge: Edge {
+            requests_per_minute_per_ip: 8,
+            ..Edge::default()
+        },
+        sites: vec![
+            proxy_site(
+                "block.test",
+                vec![format!("http://{up}")],
+                vec![],
+                Some(WafMode::Block),
+            ),
+            proxy_site(
+                "detect.test",
+                vec![format!("http://{up}")],
+                vec![],
+                Some(WafMode::Detect),
+            ),
+        ],
+        ..Config::default()
+    })
+    .await;
+    let c = client();
+    let get = |host: &'static str, ua: &'static str| {
+        c.get(format!("http://{gw}/items?q=1"))
+            .header("host", host)
+            .header("user-agent", ua)
+            .header("accept", "text/html")
+            .send()
+    };
+    let browser = "Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0";
+    assert_eq!(get("block.test", browser).await.unwrap().status(), 200);
+    assert_eq!(get("block.test", "sqlmap/1.7").await.unwrap().status(), 403);
+    assert_eq!(get("detect.test", browser).await.unwrap().status(), 200);
+    // Five flagged requests on the detect site, served: with the three
+    // above, eight of the budget of eight. Counted twice, the budget would
+    // have run out before them.
+    for _ in 0..5 {
+        assert_eq!(
+            get("detect.test", "sqlmap/1.7").await.unwrap().status(),
+            200
+        );
+    }
+    assert_eq!(get("detect.test", browser).await.unwrap().status(), 429);
 }
 
 #[tokio::test]

@@ -81,6 +81,13 @@ pub fn http_version(version: Version) -> &'static str {
 #[derive(Clone, Debug)]
 pub struct WafDetected(pub String);
 
+/// The verdict [`try_guard_fast`] reached for a bodyless request before
+/// handing it to the full guard: the full guard uses it rather than
+/// evaluating the same request again. Never reaches a handler (taken from
+/// the extensions when read; a request without it evaluates as before).
+#[derive(Clone)]
+struct WafVerdictFromFastPath(crate::waf::Verdict);
+
 /// How a site renders a refusal of the security layer.
 pub fn denial_error(denial: &Denial) -> ErrorInfo<'static> {
     let status = StatusCode::from_u16(denial.status).unwrap_or(StatusCode::FORBIDDEN);
@@ -544,8 +551,13 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
     {
         return FastGuard::Slow(req);
     }
-    let waf = app.waf();
-    if waf.is_some() && site.waf_mode(waf.as_ref().map(|w| w.mode)) != WafMode::Off {
+    // A WAF-enabled site keeps the fast path for requests without a body,
+    // which the WAF judges completely here (below); a body's phase belongs
+    // to the handler, through the full guard.
+    let waf = app
+        .waf()
+        .filter(|w| site.waf_mode(Some(w.mode)) != WafMode::Off);
+    if waf.is_some() && declares_body(req.headers(), req.body()) {
         return FastGuard::Slow(req);
     }
     if !app.security.client_ip.origin_ok(req.headers()) {
@@ -562,8 +574,8 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
         return FastGuard::Slow(req);
     }
 
-    // All read-only checks passed: commit counters & sanitize headers.
-    app.security.requests.add(1);
+    // Sanitize headers as the full guard does before its WAF step (both
+    // steps are idempotent, so the full guard redoing them changes nothing).
     req.headers_mut().remove(X_WAFI_PRINCIPAL);
     req.headers_mut().remove(X_WAFI_PRINCIPAL_NAME);
     if let Some(host) = req.uri().host() {
@@ -575,6 +587,29 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
             req.headers_mut().insert(header::HOST, value);
         }
     }
+    // The WAF on the request as the full guard would see it: phases 1 and 2,
+    // the request having no body. A match (block or detect) needs the full
+    // guard's refusal, logging and events: it goes there with the verdict,
+    // which it uses instead of evaluating again.
+    if let Some(waf) = waf {
+        let head = RequestHead {
+            method: req.method().as_str(),
+            uri: req.uri().path_and_query().map_or("/", |p| p.as_str()),
+            version: http_version(req.version()),
+            headers: req.headers(),
+            authority: req.uri().authority().map(|a| a.as_str()),
+            peer: SocketAddr::new(ip, peer.port()),
+        };
+        if let Some(verdict) = waf.check_body(&head, b"") {
+            // The full guard takes this request's budget itself.
+            app.ip_limiter.refund(ip);
+            req.extensions_mut().insert(WafVerdictFromFastPath(verdict));
+            return FastGuard::Slow(req);
+        }
+    }
+
+    // All checks passed: commit counters.
+    app.security.requests.add(1);
     FastGuard::Pass {
         req,
         site,
@@ -1129,6 +1164,8 @@ async fn guarded_inner(
     }
 
     let mut waf_denial = None;
+    // Taken whatever happens next, so it never travels on with the request.
+    let fast_verdict = req.extensions_mut().remove::<WafVerdictFromFastPath>();
     let mode = site.as_ref().map_or(WafMode::Off, |s| {
         s.waf_mode(app.waf().as_ref().map(|w| w.mode))
     });
@@ -1153,7 +1190,10 @@ async fn guarded_inner(
         // authentication by the handler.
         let has_body = declares_body(req.headers(), req.body());
         let mut pending = None;
-        let verdict = if has_body {
+        let verdict = if let Some(WafVerdictFromFastPath(verdict)) = fast_verdict {
+            // Reached by the fast path on this very request (bodyless).
+            Some(verdict)
+        } else if has_body {
             let (verdict, head) = waf.check_head_keeping(&head);
             pending = Some(head);
             verdict
