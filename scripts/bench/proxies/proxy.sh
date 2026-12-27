@@ -271,11 +271,24 @@ cat > /usr/local/bin/bench-proxy <<'CTL'
 #!/usr/bin/env bash
 # bench-proxy <wafi|nginx|haproxy|envoy|caddy[-waf|-acc]|stop>
 [[ "${1:-}" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid proxy: ${1:-}" >&2; exit 2; }
-pkill -f 'wafi-gateway serve' || true
-[ -f /run/nginx-bench.pid ] && kill "$(cat /run/nginx-bench.pid)" 2>/dev/null || true
+# (Patterns anchored at the start of the command line, so that no shell whose
+# command merely mentions them, such as the caller's, is matched.)
+pkill -f '^wafi-gateway serve' || true
+# Every bench nginx, not just the PID file's: one still draining connections
+# when another started has lost its PID file and would keep :443 (with
+# reuseport, sharing the next proxy's connections).
+pkill -f '^nginx: master process nginx -c /etc/bench/' || true
 pkill -x haproxy || true; pkill -x caddy || true
 systemctl stop 'bench-envoy*' 2> /dev/null || true
 sleep 1.5
+# Until nothing listens on :443: what has not gone after 10 s is killed.
+for i in $(seq 50); do
+  ss -Hltn 'sport = :443' | grep -q . || break
+  if [ "$i" = 50 ]; then
+    pkill -9 -f '^(wafi-gateway serve|nginx: (master|worker) process|haproxy |caddy run|envoy -c)' || true; sleep 0.5
+  fi
+  sleep 0.2
+done
 ulimit -n 1000000
 case "$1" in
   wafi|wafi-*) setsid nohup wafi-gateway serve --config "/etc/bench/$1.toml" < /dev/null > "/var/log/bench-$1.log" 2>&1 & ;;
