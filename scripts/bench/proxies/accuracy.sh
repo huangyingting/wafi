@@ -15,6 +15,11 @@
 # corpus dir: coreruleset's tests/regression/tests at the CRS version the
 # proxies run. Engines: wafi nginx envoy caddy (the default: all). The
 # patched go-ftw is built with Go unless FTW names a binary.
+#
+# VARIANT=waf runs the proxies' ordinary WAF instead (paranoia level 1, the
+# default anomaly threshold of 5): what an operator deploys, where a benign
+# test that is blocked is a false positive and an attack test that passes is
+# one paranoia level 1 does not catch.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 CORPUS=$2; shift 2
@@ -40,7 +45,7 @@ printf -- '---\nmode: cloud\ntestoverride:\n  input:\n    dest_addr: %s\n    por
   | ssh "$CLIENT" 'cat > ftw/cloud.yaml'
 
 for engine in "${ENGINES[@]}"; do
-  ssh -n "$PROXY" "sudo bench-proxy $engine-acc < /dev/null" | tail -1
+  ssh -n "$PROXY" "sudo bench-proxy $engine-${VARIANT:-acc} < /dev/null" | tail -1
   start=$(date +%s)
   ssh -n "$CLIENT" "cd ftw && ./ftw-cloud run --cloud --config cloud.yaml -d tests -e '^9[5-8]' -o json \
     --skip-tls-verification --read-timeout 5s" > "$OUT/$engine.json" 2> "$OUT/$engine.stat" || true

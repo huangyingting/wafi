@@ -239,6 +239,20 @@ CONF
 
 sed 's|/etc/bench/waf.conf|/etc/bench/waf-acc.conf|' /etc/bench/Caddyfile-waf > /etc/bench/Caddyfile-acc
 
+# CRS 3.3, the base of Azure's DRS 2.1 (accuracy.sh VARIANT=acc33): when
+# setup.sh copied a CRS 3 release here (CRS3=<release dir>), the accuracy
+# variants with it instead, at CRS 3's paranoia setting (tx.paranoia_level).
+if [ -d "$HERE/crs3" ]; then
+  rm -rf /opt/bench/crs3 && cp -r "$HERE/crs3" /opt/bench/crs3
+  ACC3='SecAction "id:900005,phase:1,nolog,pass,ctl:ruleRemoveById=910000,setvar:tx.paranoia_level=4,setvar:tx.crs_validate_utf8_encoding=1,setvar:tx.arg_name_length=100,setvar:tx.arg_length=400,setvar:tx.inbound_anomaly_score_threshold=1"'
+  sed "s|@CRS@|/opt/bench/crs3|" "$HERE/waf.conf.in" \
+    | awk -v acc="$ACC3" '/^Include .*crs-setup/ { print acc } { print }' > /etc/bench/waf-acc33.conf
+  sed 's|/etc/bench/waf-acc.conf|/etc/bench/waf-acc33.conf|' /etc/bench/wafi-acc.toml > /etc/bench/wafi-acc33.toml
+  nginx_conf "modsecurity on; modsecurity_rules_file /etc/bench/waf-acc33.conf;" > /etc/bench/nginx-acc33.conf
+  sed 's|/etc/bench/waf-acc.conf|/etc/bench/waf-acc33.conf|' /etc/bench/Caddyfile-acc > /etc/bench/Caddyfile-acc33
+  wafi-gateway check --config /etc/bench/wafi-acc33.toml > /dev/null
+fi
+
 # --- the switch --------------------------------------------------------------
 cat > /usr/local/bin/bench-proxy <<'CTL'
 #!/usr/bin/env bash
@@ -246,18 +260,18 @@ cat > /usr/local/bin/bench-proxy <<'CTL'
 pkill -f 'wafi-gateway serve' || true
 [ -f /run/nginx-bench.pid ] && kill "$(cat /run/nginx-bench.pid)" 2>/dev/null || true
 pkill -x haproxy || true; pkill -x caddy || true
-systemctl stop bench-envoy bench-envoy-waf bench-envoy-acc 2> /dev/null || true
+systemctl stop 'bench-envoy*' 2> /dev/null || true
 sleep 1.5
 ulimit -n 1000000
 case "$1" in
-  wafi|wafi-waf|wafi-acc) setsid nohup wafi-gateway serve --config /etc/bench/$1.toml < /dev/null > /var/log/bench-$1.log 2>&1 & ;;
-  nginx|nginx-waf|nginx-acc) nginx -c /etc/bench/$1.conf < /dev/null > /dev/null 2>&1 ;;
+  wafi|wafi-*) setsid nohup wafi-gateway serve --config /etc/bench/$1.toml < /dev/null > /var/log/bench-$1.log 2>&1 & ;;
+  nginx|nginx-*) nginx -c /etc/bench/$1.conf < /dev/null > /dev/null 2>&1 ;;
   haproxy) haproxy -D -f /etc/bench/haproxy.cfg < /dev/null > /dev/null 2>&1 ;;
   # (A transient unit: Envoy otherwise caught a SIGTERM as sudo's session ended.)
-  envoy|envoy-waf|envoy-acc) systemd-run --quiet --unit="bench-$1" --collect -p LimitNOFILE=1000000 \
+  envoy|envoy-*) systemd-run --quiet --unit="bench-$1" --collect -p LimitNOFILE=1000000 \
       envoy -c /etc/bench/$1.yaml --concurrency "$(nproc)" -l warning ;;
   caddy) setsid nohup caddy run --config /etc/bench/Caddyfile --adapter caddyfile < /dev/null > /var/log/bench-caddy.log 2>&1 & ;;
-  caddy-waf|caddy-acc) setsid nohup caddy run --config /etc/bench/Caddyfile-${1#caddy-} --adapter caddyfile < /dev/null \
+  caddy-*) setsid nohup caddy run --config /etc/bench/Caddyfile-${1#caddy-} --adapter caddyfile < /dev/null \
       > /var/log/bench-$1.log 2>&1 & ;;
   stop) exit 0 ;;
 esac

@@ -13,6 +13,8 @@ scp -q "$HERE"/{common.sh,backend.sh,slow.go} azureuser@$B:bench/
 scp -q "$HERE"/{common.sh,client.sh} azureuser@$C:bench/
 scp -q -r "$HERE"/{common.sh,proxy.sh} "$HERE/../waf-compare/waf.conf.in" "$REPO/third_party/coreruleset" "$BIN" \
   azureuser@$P:bench/
+# A CRS 3 release for the acc33 variants (proxy.sh), if given: CRS3=<release dir>.
+[ -n "${CRS3:-}" ] && ssh -n azureuser@$P 'rm -rf bench/crs3' && scp -q -r "$CRS3" azureuser@$P:bench/crs3
 ssh -n azureuser@$B 'sudo bash bench/backend.sh < /dev/null > bench/setup.log 2>&1; tail -2 bench/setup.log' &
 ssh -n azureuser@$C 'sudo bash bench/client.sh < /dev/null > bench/setup.log 2>&1; tail -1 bench/setup.log' &
 ssh -n azureuser@$P "cd bench && [ \"\$(basename $BIN)\" = wafi-gateway ] || mv \"$(basename "$BIN")\" wafi-gateway; \
