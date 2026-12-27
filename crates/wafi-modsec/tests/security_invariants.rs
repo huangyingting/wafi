@@ -2196,3 +2196,185 @@ SecRule REQBODY_ERROR "!@eq 0" "id:99601,phase:2,deny,status:400"
         start.elapsed()
     );
 }
+
+/// Pass-10 adversarial security invariants:
+/// - P10-1: OpenSSL 3.x `EVP_DecodeUpdate` flushes complete 4-byte quanta at
+///   end-of-update so payloads before a later-chunk `'!'` are emitted.
+/// - P10-2: OpenSSL 3.x `b64_read` `start`-mode `tmp_nl` clearing at index
+///   1023 (`p == n == 1024`) falls through with `tmp_len = 0`, decoding data
+///   beyond byte 2048.
+/// - P10-3: OpenSSL 3.x `b64_read` post-loop `(j == i) && (num == 0)` double
+///   shift on short lines (`b"!\nXXPHNjcmlwdD5h\n "`).
+/// - P10-4: Grammar- & position-aware single-quoted word spans in `Lexer` and
+///   `failed_rule_declares_chain` (`setvar:tx.a='1 # ,chain`, unquoted
+///   operator `http://internal/?k='`, `ARGS:foo='`, unclosed `ARGS:'unclosed`,
+///   and bare mid-word apostrophes without `:`).
+#[test]
+fn pass10_base64_and_parser_invariants() {
+    let ms_b64 = ModSecurity::from_string(
+        r#"
+SecRuleEngine On
+SecRequestBodyAccess On
+SecRule ARGS:payload "@contains <script>" "id:10100,phase:2,deny,status:403"
+"#,
+    )
+    .unwrap();
+
+    // P10-1: Chunk 1 (1024 bytes) ends with a complete 4-byte quantum
+    // (`n > 0 && n % 4 == 0`), followed by `'!'` in chunk 2 — OpenSSL 3.x
+    // flushes chunk 1's `<script>a` before chunk 2 returns `-1`.
+    let p101_chunk_flush = format!("\n   {}PHNjcmlwdD5h!", "A".repeat(1008));
+    let p101_second_line_flush = format!("AAAA\n   {}PHNjcmlwdD5h!", "A".repeat(1004));
+
+    // P10-2: `tmp_nl` clears at index 1023 (`p == q == 1024`) on valid/WS
+    // remainder bytes, falling through with `tmp_len = 0` so chunk 3 (`> 2048`
+    // bytes) MUST still be decoded rather than hitting `i = 0, cont = 0`.
+    let p102_tmp_nl_b64 = format!(
+        "{}{}   \nPHNjcmlwdD4=\n",
+        "!".repeat(1024),
+        "A".repeat(1020)
+    );
+    let p102_tmp_nl_ws = format!("{}{}\nPHNjcmlwdD4=\n", "!".repeat(1024), " ".repeat(1023));
+    let p102_tmp_nl_long = format!(
+        "{}{}\n{}PHNjcmlwdD4=\n",
+        "!".repeat(1024),
+        " ".repeat(1023),
+        "A".repeat(1024)
+    );
+
+    // P10-3: Exact 18-byte OpenSSL 3.x `b64_read` `(j == i) && (num == 0)`
+    // double-shift bypass (`i -= p` makes `i == j`, shifting off `"XX"`).
+    let p103_double_shift = "!\nXXPHNjcmlwdD5h\n ".to_string();
+    let p103_double_shift_pad = "!\nXXPHNjcmlwdD4=\n ".to_string();
+
+    for (label, b64_payload) in [
+        (
+            "P10-1a chunk-1 4-byte quantum flush before '!'",
+            p101_chunk_flush,
+        ),
+        (
+            "P10-1b multi-line 1024-byte flush before '!'",
+            p101_second_line_flush,
+        ),
+        (
+            "P10-2a tmp_nl clears at byte 2047 (b64 remainder)",
+            p102_tmp_nl_b64,
+        ),
+        (
+            "P10-2b tmp_nl clears at byte 2047 (ws remainder)",
+            p102_tmp_nl_ws,
+        ),
+        (
+            "P10-2c tmp_nl clears at byte 2047 + long body",
+            p102_tmp_nl_long,
+        ),
+        ("P10-3a 18-byte double-shift bypass", p103_double_shift),
+        (
+            "P10-3b double-shift with padded quantum",
+            p103_double_shift_pad,
+        ),
+    ] {
+        let body = format!(
+            "--b10\r\n\
+             Content-Disposition: form-data; name=\"payload\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n\
+             {b64_payload}\r\n\
+             --b10--\r\n"
+        );
+        let mut tx = ms_b64.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b10")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: OpenSSL 3.x MIME base64 <script> must be caught"
+        );
+    }
+
+    // P10-4: Position-aware single-quoted word spans in `Lexer` and
+    // `failed_rule_declares_chain`.
+    let ms_chain = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P10-4a: `setvar:tx.a='1 # ,chain` has `'` after `=` inside an action
+        // value (not immediately after `:`); must NOT swallow `# ,chain`, so
+        // standalone rule 10402 MUST survive.
+        r#"SecRule ARGS:x "@badop 1" id:10401,phase:1,deny,setvar:tx.a='1 # ,chain"#,
+        "\n",
+        r#"SecRule ARGS:k_p104a "@streq boom" "id:10402,phase:1,deny,status:403""#,
+        "\n",
+        // P10-4b: Unquoted operator `http://internal/?k='` must NOT open a
+        // single-quoted span; `"id:10403,...,chain"` IS the actions token, so
+        // chained child `allow` rule MUST be dropped (must NOT bypass 10404).
+        r#"SecRule ARGS:x http://internal/?k=' "id:10403,phase:1,allow,badaction_xyz,chain""#,
+        "\n",
+        r#"    SecRule ARGS:bypass_p104b "@streq 1" "t:none""#,
+        "\n",
+        r#"SecRule ARGS:bypass_p104b "@streq 1" "id:10404,phase:1,deny,status:403""#,
+        "\n",
+        // P10-4c: `ARGS:foo='` has `'` after `=`, not after `:` (non-XML
+        // variable); must NOT swallow operator/actions, so chained child MUST drop.
+        r#"SecRule ARGS:foo=' "@badop 1" "id:10405,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:c_p104c "@streq ok" "t:none""#,
+        "\n",
+        // P10-4d: Valid rule with variable `ARGS:foo='` compiles and fires!
+        r#"SecRule ARGS:foo=' "@streq boom" "id:10406,phase:1,deny,status:403""#,
+        "\n",
+        // P10-4e: Unclosed `ARGS:'unclosed` in a failed chained rule must NOT
+        // swallow `"id:10407,...,chain"`; chained child MUST drop.
+        r#"SecRule ARGS:'unclosed "@streq 1" "id:10407,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:c_p104e "@streq ok" "t:none""#,
+        "\n",
+        // P10-4f: Mid-word `'` without `:` (`ARGS'bad`) must stay literal,
+        // not split into a quoted token; chained child MUST drop.
+        r#"SecRule ARGS'bad "@streq 1" "id:10408,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:c_p104f "@streq ok" "t:none""#,
+        "\n",
+        // P10-4g: Failed 2-token rule with valid quoted variable and `,chain`
+        // inside operator is NOT a chain; standalone rule 10410 MUST survive.
+        r#"SecRule ARGS:'a b' "@badop foo,chain""#,
+        "\n",
+        r#"SecRule ARGS:k_p104g "@streq boom" "id:10410,phase:1,deny,status:403""#,
+        "\n",
+        // P10-4h: Valid piped variable list with quoted regex key and valid
+        // XML XPath predicate with `'c d'` continue to compile and match.
+        r#"SecRule ARGS:other|ARGS:'/x y/' "@streq boom" "id:10411,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule XML:/r/a[@b='c d'] "@streq boom" "id:10412,phase:2,deny,status:403""#,
+        "\n",
+    ))
+    .unwrap();
+
+    for uri in [
+        "/?k_p104a=boom",
+        "/?bypass_p104b=1",
+        "/?foo%3D'=boom",
+        "/?k_p104g=boom",
+        "/?x%20y=boom",
+    ] {
+        let mut tx = ms_chain.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P10-4: standalone/valid rule must fire ({uri})"
+        );
+    }
+    for uri in ["/?c_p104c=ok", "/?c_p104e=ok", "/?c_p104f=ok"] {
+        let mut tx = ms_chain.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert!(
+            tx.intervention().is_none(),
+            "P10-4: child of failed chained rule must be dropped ({uri})"
+        );
+    }
+}

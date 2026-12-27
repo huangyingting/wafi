@@ -39,17 +39,52 @@ pub(super) fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-/// Whether an unquoted word containing `:` opens a ModSecurity single-quoted
-/// span at an upcoming `'` (collection key `ARGS:'/a b/'` / `ARGS:'c:\'`,
-/// XPath predicate `XML:/r/a[@b='c']` / `XML://*[contains(.,'a b')]`, or
-/// unquoted action value `msg:'a b'`), as opposed to a bare apostrophe inside
-/// an unquoted token (`tag:don't`, `http://don't`, `ARGS:foo'bar`).
-pub(super) fn word_starts_single_quoted_span(word: &str) -> bool {
-    word.contains(':')
-        && word
-            .as_bytes()
-            .last()
-            .is_some_and(|&b| matches!(b, b':' | b'=' | b'(' | b','))
+/// Grammar position controlling whether a mid-word `'` opens an attached
+/// ModSecurity single-quoted span inside an unquoted word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WordQuoteMode {
+    /// Ordinary words (directive names, operators, URLs, paths, IDs): a
+    /// mid-word `'` is always a literal character, never an attached span.
+    None,
+    /// `SecRule` / `SecRuleUpdateTarget*` variable lists: `'` opens a quoted
+    /// span only immediately after `:` for collection keys (`ARGS:'/a b/'`)
+    /// or inside an `XML:` XPath predicate (`XML:/r/a[@b='c']`).
+    Variable,
+    /// Unquoted action lists (`SecRuleUpdateActionById` / failed-rule chain
+    /// recovery): `'` opens a quoted span only when it directly begins an
+    /// action's value after `:` (matching `action::parse_actions`'s
+    /// `starts_quoted_value` predicate).
+    ActionList,
+}
+
+/// Whether `word` (whose current `|`- or `,`-delimited item starts at
+/// `item_start`) opens a ModSecurity single-quoted span at an upcoming `'`,
+/// given the token's grammar position `mode`.
+pub(super) fn word_starts_single_quoted_span(
+    word: &str,
+    item_start: usize,
+    mode: WordQuoteMode,
+) -> bool {
+    let item = &word[item_start.min(word.len())..];
+    match mode {
+        WordQuoteMode::None => false,
+        WordQuoteMode::Variable => {
+            let trimmed = item.trim_start_matches(['!', '&']);
+            if trimmed.ends_with(':') {
+                trimmed.len() > 1
+            } else {
+                trimmed.len() > 4
+                    && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"xml:")
+                    && trimmed
+                        .as_bytes()
+                        .last()
+                        .is_some_and(|&b| matches!(b, b':' | b'=' | b'(' | b',' | b'['))
+            }
+        }
+        WordQuoteMode::ActionList => item
+            .find(':')
+            .is_some_and(|i| item[i + 1..].trim().is_empty()),
+    }
 }
 
 /// Whether ModSecurity v3 accepts `c` between tokens or as part of a line
@@ -281,8 +316,14 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Get the next token.
+    /// Get the next token using default variable-aware unquoted word rules.
     pub fn next_token(&mut self) -> Option<Token> {
+        self.next_token_with_mode(WordQuoteMode::Variable)
+    }
+
+    /// Get the next token with explicit grammar-position single-quote rules
+    /// for unquoted words.
+    pub(super) fn next_token_with_mode(&mut self, mode: WordQuoteMode) -> Option<Token> {
         self.skip_whitespace();
 
         let line = self.line;
@@ -325,12 +366,16 @@ impl<'a> Lexer<'a> {
                 // this backslash is stray. It has always been ignored.
                 tracing::warn!(line, column, "ignoring stray backslash");
                 self.advance();
-                self.next_token()
+                self.next_token_with_mode(mode)
             }
             _ => {
                 // Capture at_line_start BEFORE reading the word (since advance() will set it to false)
                 let was_at_line_start = self.at_line_start;
-                let word = self.read_word();
+                let word = self.read_word_with_mode(if was_at_line_start {
+                    WordQuoteMode::None
+                } else {
+                    mode
+                });
                 if word.is_empty() {
                     return None;
                 }
@@ -422,9 +467,12 @@ impl<'a> Lexer<'a> {
         closed.then_some(s)
     }
 
-    /// Read an unquoted word, handling backslash-newline continuation.
-    fn read_word(&mut self) -> String {
+    /// Read an unquoted word, handling backslash-newline continuation and
+    /// position-aware attached single-quoted spans.
+    fn read_word_with_mode(&mut self, mode: WordQuoteMode) -> String {
         let mut s = String::new();
+        let mut item_start = 0usize;
+        let mut paren_depth = 0u32;
 
         while let Some(&c) = self.input.peek() {
             if c == '\\' {
@@ -441,8 +489,8 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
             }
-            if c == '\'' && s.contains(':') {
-                if word_starts_single_quoted_span(&s) {
+            if c == '\'' {
+                if word_starts_single_quoted_span(&s, item_start, mode) {
                     // A quoted collection key (`ARGS:'/^(a|b)$/'`), XPath
                     // predicate (`XML:/r/a[@b='c']`), or unquoted action value
                     // (`msg:'a b'`) is part of the word, quotes and all, as
@@ -461,19 +509,33 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 } else {
-                    // A bare apostrophe inside an unquoted value (e.g.
-                    // `tag:don't`, `http://don't`, or `ARGS:foo'bar`) is a
-                    // literal character, not the start of a quoted span.
+                    // A bare apostrophe inside an unquoted token (e.g.
+                    // `ARGS:foo='`, `setvar:tx.a='1`, `http://internal/?k='`,
+                    // `tag:don't`, or `ARGS'bad`) is a literal character and
+                    // never opens a single-quoted span or splits into a
+                    // standalone quoted token.
                     s.push(c);
                     self.advance();
                 }
                 continue;
             }
-            if c.is_whitespace() || c == '"' || c == '\'' || c == '#' {
+            if c.is_whitespace() || c == '"' || c == '#' {
                 break;
             }
             s.push(c);
             self.advance();
+            match mode {
+                WordQuoteMode::Variable if matches!(c, '|' | ',') => {
+                    item_start = s.len();
+                }
+                WordQuoteMode::ActionList => match c {
+                    '(' => paren_depth = paren_depth.saturating_add(1),
+                    ')' => paren_depth = paren_depth.saturating_sub(1),
+                    ',' if paren_depth == 0 => item_start = s.len(),
+                    _ => {}
+                },
+                _ => {}
+            }
         }
 
         s

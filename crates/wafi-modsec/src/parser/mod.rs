@@ -948,7 +948,11 @@ impl Parser {
     /// Parse a SecRule directive.
     fn parse_secrule(&mut self, lexer: &mut Lexer) -> Result<Directive> {
         // Parse variables
-        let variables_str = self.expect_argument(lexer, "SecRule variables")?;
+        let variables_str = self.expect_argument_with_mode(
+            lexer,
+            "SecRule variables",
+            lexer::WordQuoteMode::Variable,
+        )?;
         let variables = variable::parse_variables(&variables_str)?;
 
         // Parse operator
@@ -1165,7 +1169,11 @@ impl Parser {
         let (additions, exclusions) = self.parse_target_list(lexer, "SecRuleUpdateTargetById")?;
 
         let replaced = if self.peek_more_arguments(lexer) {
-            Some(self.expect_argument(lexer, "SecRuleUpdateTargetById replaced target")?)
+            Some(self.expect_argument_with_mode(
+                lexer,
+                "SecRuleUpdateTargetById replaced target",
+                lexer::WordQuoteMode::Variable,
+            )?)
         } else {
             None
         };
@@ -1201,8 +1209,12 @@ impl Parser {
         let actions = self
             .peek_more_arguments(lexer)
             .then(|| {
-                self.expect_argument(lexer, "SecRuleUpdateActionById actions")
-                    .ok()
+                self.expect_argument_with_mode(
+                    lexer,
+                    "SecRuleUpdateActionById actions",
+                    lexer::WordQuoteMode::ActionList,
+                )
+                .ok()
             })
             .flatten();
         self.skip_to_end_of_line(lexer);
@@ -1302,7 +1314,11 @@ impl Parser {
         lexer: &mut Lexer,
         directive: &str,
     ) -> Result<(Vec<VariableSpec>, Vec<String>)> {
-        let targets_str = self.expect_argument(lexer, &format!("{directive} targets"))?;
+        let targets_str = self.expect_argument_with_mode(
+            lexer,
+            &format!("{directive} targets"),
+            lexer::WordQuoteMode::Variable,
+        )?;
         let (additions, exclusions) = variable::parse_update_targets(&targets_str)?;
         if additions.is_empty() && exclusions.is_empty() {
             return Err(Error::parse(
@@ -1516,11 +1532,21 @@ impl Parser {
         read
     }
 
-    /// Expect an unquoted argument.
+    /// Expect an unquoted argument using ordinary word single-quote rules.
     fn expect_argument(&mut self, lexer: &mut Lexer, context: &str) -> Result<String> {
+        self.expect_argument_with_mode(lexer, context, lexer::WordQuoteMode::None)
+    }
+
+    /// Expect an unquoted or quoted argument with explicit single-quote rules.
+    fn expect_argument_with_mode(
+        &mut self,
+        lexer: &mut Lexer,
+        context: &str,
+        mode: lexer::WordQuoteMode,
+    ) -> Result<String> {
         lexer.skip_whitespace();
 
-        match lexer.next_token() {
+        match lexer.next_token_with_mode(mode) {
             Some(token) => match token.kind {
                 TokenKind::Word(s) | TokenKind::QuotedString(s) => Ok(s),
                 _ => Err(Error::parse(
@@ -1539,7 +1565,7 @@ impl Parser {
     fn expect_quoted_argument(&mut self, lexer: &mut Lexer, context: &str) -> Result<String> {
         lexer.skip_whitespace();
 
-        match lexer.next_token() {
+        match lexer.next_token_with_mode(lexer::WordQuoteMode::None) {
             Some(token) => match token.kind {
                 TokenKind::QuotedString(s) => Ok(s),
                 _ => Err(Error::parse(
@@ -1727,113 +1753,155 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
     if is_sec_action {
         return false;
     }
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    let mut tokens: Vec<(String, Option<u8>)> = Vec::new();
-    while i < bytes.len() {
-        // Match `Lexer::skip_whitespace` and stray-backslash handling verbatim:
-        // skip any non-line-terminator Unicode whitespace (`' '`, `'\t'`, lone
-        // `'\r'`, NBSP `U+00A0`, etc.), backslash line continuations, and stray
-        // backslashes that do not begin a word.
+    let tokenize_rule = |var_mode: lexer::WordQuoteMode| -> (Vec<(String, Option<u8>)>, bool) {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        let mut tokens: Vec<(String, Option<u8>)> = Vec::new();
+        let mut var_quote_broken = false;
         while i < bytes.len() {
-            let ch = text[i..].chars().next().unwrap();
-            if ch.is_whitespace() && !lexer::is_line_terminator(ch) {
-                i += ch.len_utf8();
-            } else if ch == '\\' {
-                if bytes.get(i + 1) == Some(&b'\n') {
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
-                    i += 3;
-                } else {
-                    let starts_word = text[i..]
-                        .chars()
-                        .find(|&c| c != '\\')
-                        .is_some_and(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '#'));
-                    if !starts_word {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let first = text[i..].chars().next().unwrap();
-        if lexer::is_line_terminator(first) || first == '#' {
-            break;
-        }
-        if matches!(first, '"' | '\'') {
-            let quote = first as u8;
-            i += 1;
-            let start = i;
+            // Match `Lexer::skip_whitespace` and stray-backslash handling verbatim:
+            // skip any non-line-terminator Unicode whitespace (`' '`, `'\t'`, lone
+            // `'\r'`, NBSP `U+00A0`, etc.), backslash line continuations, and stray
+            // backslashes that do not begin a word.
             while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    let ch = text[i..].chars().next().unwrap();
+                let ch = text[i..].chars().next().unwrap();
+                if ch.is_whitespace() && !lexer::is_line_terminator(ch) {
                     i += ch.len_utf8();
-                    continue;
-                }
-                if bytes[i] == quote {
-                    break;
-                }
-                let ch = text[i..].chars().next().unwrap();
-                i += ch.len_utf8();
-            }
-            tokens.push((text[start..i].to_owned(), Some(quote)));
-            if i < bytes.len() && bytes[i] == quote {
-                i += 1;
-            }
-        } else {
-            let mut word = String::new();
-            while i < bytes.len() {
-                let ch = text[i..].chars().next().unwrap();
-                if ch == '\\' {
+                } else if ch == '\\' {
                     if bytes.get(i + 1) == Some(&b'\n') {
                         i += 2;
-                        continue;
-                    }
-                    if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                    } else if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
                         i += 3;
-                        continue;
-                    }
-                }
-                // Match `Lexer::read_word` verbatim across all token positions:
-                // attach `'...'` only when the word opens a quoted key/value
-                // span (`word_starts_single_quoted_span`), keeping bare
-                // apostrophes (`tag:don't`, `http://don't`, `ARGS:foo'bar`)
-                // literal without swallowing `#` comments or later tokens, and
-                // never attach `"..."` (so `ARGS:foo"@badop 1"` and
-                // `foo:"id:100,chain"` split on `"` just like `Lexer`).
-                if ch == '\'' && word.contains(':') {
-                    word.push(ch);
-                    i += 1;
-                    if lexer::word_starts_single_quoted_span(&word[..word.len() - 1]) {
-                        while i < bytes.len() {
-                            let c = text[i..].chars().next().unwrap();
-                            if lexer::is_line_terminator(c) {
-                                break;
-                            }
-                            word.push(c);
-                            i += c.len_utf8();
-                            if c == '\'' {
-                                break;
-                            }
+                    } else {
+                        let starts_word = text[i..]
+                            .chars()
+                            .find(|&c| c != '\\')
+                            .is_some_and(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '#'));
+                        if !starts_word {
+                            i += 1;
+                        } else {
+                            break;
                         }
                     }
-                    continue;
-                }
-                if ch.is_whitespace() || matches!(ch, '"' | '\'' | '#') {
+                } else {
                     break;
                 }
-                word.push(ch);
-                i += ch.len_utf8();
             }
-            tokens.push((word, None));
+            if i >= bytes.len() {
+                break;
+            }
+            let first = text[i..].chars().next().unwrap();
+            if lexer::is_line_terminator(first) || first == '#' {
+                break;
+            }
+            if matches!(first, '"' | '\'') {
+                let quote = first as u8;
+                i += 1;
+                let start = i;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                        let ch = text[i..].chars().next().unwrap();
+                        i += ch.len_utf8();
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        break;
+                    }
+                    let ch = text[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+                tokens.push((text[start..i].to_owned(), Some(quote)));
+                if i < bytes.len() && bytes[i] == quote {
+                    i += 1;
+                }
+            } else {
+                // Position-aware single-quote rules matching `Lexer::read_word_with_mode`:
+                // token 0 = variables, token 1 = operator (`None`), token >= 2 = actions.
+                let mode = match tokens.len() {
+                    0 => var_mode,
+                    1 => lexer::WordQuoteMode::None,
+                    _ => lexer::WordQuoteMode::ActionList,
+                };
+                let mut word = String::new();
+                let mut item_start = 0usize;
+                let mut paren_depth = 0u32;
+                while i < bytes.len() {
+                    let ch = text[i..].chars().next().unwrap();
+                    if ch == '\\' {
+                        if bytes.get(i + 1) == Some(&b'\n') {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    if ch == '\'' {
+                        let opens_span =
+                            lexer::word_starts_single_quoted_span(&word, item_start, mode);
+                        word.push(ch);
+                        i += 1;
+                        if opens_span {
+                            let mut closed = false;
+                            let mut dquotes = 0usize;
+                            while i < bytes.len() {
+                                let c = text[i..].chars().next().unwrap();
+                                if lexer::is_line_terminator(c) {
+                                    break;
+                                }
+                                word.push(c);
+                                i += c.len_utf8();
+                                if c == '"' {
+                                    dquotes += 1;
+                                } else if c == '\'' {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            if mode == lexer::WordQuoteMode::Variable {
+                                let next_is_ident = text[i..]
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|c| c.is_ascii_alphanumeric());
+                                if !closed || dquotes % 2 == 1 || (dquotes > 0 && next_is_ident) {
+                                    var_quote_broken = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if ch.is_whitespace() || matches!(ch, '"' | '#') {
+                        break;
+                    }
+                    word.push(ch);
+                    i += ch.len_utf8();
+                    match mode {
+                        lexer::WordQuoteMode::Variable if matches!(ch, '|' | ',') => {
+                            item_start = word.len();
+                        }
+                        lexer::WordQuoteMode::ActionList => match ch {
+                            '(' => paren_depth = paren_depth.saturating_add(1),
+                            ')' => paren_depth = paren_depth.saturating_sub(1),
+                            ',' if paren_depth == 0 => item_start = word.len(),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+                tokens.push((word, None));
+            }
         }
+        (tokens, var_quote_broken)
+    };
+
+    let (mut tokens, var_quote_broken) = tokenize_rule(lexer::WordQuoteMode::Variable);
+    if tokens.len() < 3 && var_quote_broken {
+        // An unclosed or misaligned `'` in token 0 (`ARGS:'unclosed "@streq 1"
+        // "id:100,chain"`) swallowed the operator/actions; re-tokenize token 0
+        // without attached single quotes so chained children are still dropped.
+        tokens = tokenize_rule(lexer::WordQuoteMode::None).0;
     }
     if tokens.len() < 3 {
         return false;

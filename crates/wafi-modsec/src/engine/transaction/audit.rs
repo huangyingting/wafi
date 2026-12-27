@@ -575,15 +575,21 @@ impl XmlLastDelims {
     }
 }
 
-/// Exact memoization table for failed XML declaration scans at `depth <= 3`
-/// plus a bounded fallback budget for deeper nested brackets (`depth >= 4`).
+/// Exact memoization table for failed XML declaration scans at `depth <= 3`,
+/// lazy sorted `-->` / `?>` jump tables so nested comments/PIs inside
+/// `<!DOCTYPE [...]>` never rescan overlapping suffixes, and a bounded
+/// fallback budget for deeper nested brackets (`depth >= 4`).
 ///
-/// Lazily allocated only on the first failed declaration, so valid XML bodies
-/// allocate zero bytes, while repeated malformed `<!DOCTYPE [` or `<!ELEMENT '`
-/// decoys can never starve a subsequent real `<!DOCTYPE ...>` declaration and
-/// remain strictly `O(N)` in total runtime.
+/// Every buffer is lazily allocated only when needed, so valid XML bodies
+/// allocate zero bytes, while repeated malformed `<!DOCTYPE [`, `<!ELEMENT '`,
+/// `<![CDATA[<!--]]>`, or `<!DOCTYPE [[[[` decoys can never starve a
+/// subsequent real `<!DOCTYPE ...>` declaration and remain strictly
+/// `O(N log N)` in worst-case total runtime.
 struct XmlDeclMemo {
     dead: Vec<u16>,
+    visited: Vec<(usize, u16)>,
+    comment_ends: Option<Vec<usize>>,
+    pi_ends: Option<Vec<usize>>,
     deep_budget: usize,
 }
 
@@ -591,6 +597,9 @@ impl XmlDeclMemo {
     fn new(len: usize) -> Self {
         Self {
             dead: Vec::new(),
+            visited: Vec::new(),
+            comment_ends: None,
+            pi_ends: None,
             deep_budget: len.saturating_mul(8).max(8192),
         }
     }
@@ -617,27 +626,48 @@ impl XmlDeclMemo {
         self.dead.get(pos).is_some_and(|&m| m & bit != 0)
     }
 
-    fn mark_dead(&mut self, len: usize, visited: &[(usize, u16)]) {
-        if visited.is_empty() {
+    fn mark_visited_dead(&mut self, len: usize) {
+        if self.visited.is_empty() {
             return;
         }
         if self.dead.is_empty() {
             self.dead.resize(len, 0);
         }
-        for &(pos, bit) in visited {
+        for &(pos, bit) in &self.visited {
             self.dead[pos] |= bit;
         }
+        self.visited.clear();
+    }
+
+    /// Find the first `-->` at or after `from` using a lazily built sorted
+    /// position table (`O(N)` once + `O(log N)` per lookup, zero rescans).
+    fn next_comment_end(&mut self, raw: &[u8], from: usize) -> Option<usize> {
+        let ends = self
+            .comment_ends
+            .get_or_insert_with(|| memchr::memmem::find_iter(raw, b"-->").collect());
+        let idx = ends.partition_point(|&p| p < from);
+        ends.get(idx).copied()
+    }
+
+    /// Find the first `?>` at or after `from` using a lazily built sorted
+    /// position table (`O(N)` once + `O(log N)` per lookup, zero rescans).
+    fn next_pi_end(&mut self, raw: &[u8], from: usize) -> Option<usize> {
+        let ends = self
+            .pi_ends
+            .get_or_insert_with(|| memchr::memmem::find_iter(raw, b"?>").collect());
+        let idx = ends.partition_point(|&p| p < from);
+        ends.get(idx).copied()
     }
 }
 
 /// Skip a quote- and bracket-aware XML `<!...>` declaration matching
 /// `xml.rs::Reader::markup` (`<!DOCTYPE ...>`) plus W3C XML 1.0 internal-subset
 /// comments (`<!--...-->`) and processing instructions (`<?...?>`) when
-/// `depth > 0`: fails fast on unquoted nested `<!DOCTYPE`, bails in `O(1)`
-/// when required closing delimiters do not exist before `last_gt`, and
-/// memoizes failed `(is_doctype, depth <= 3, quote)` states in `memo` so
-/// repeated malformed declarations can never starve real declarations and
-/// remain strictly `O(N)` total.
+/// `depth > 0`: bails in `O(1)` when required closing delimiters do not exist
+/// before `last_gt`, indexes `-->` / `?>` lazily in `memo` to avoid repeated
+/// `memmem::find` rescans, and unconditionally memoizes failed
+/// `(is_doctype, depth <= 3, quote)` states in `memo` (including after
+/// `deep_budget` hits 0, since `deep_budget` is monotonically non-increasing).
 fn skip_xml_declaration_bounded(
     raw: &[u8],
     start: usize,
@@ -651,17 +681,15 @@ fn skip_xml_declaration_bounded(
     let mut quote: Option<u8> = None;
     let mut depth = 0usize;
     let mut k = start + 2;
-    let mut visited: Vec<(usize, u16)> = Vec::new();
-    let mut hit_budget = false;
+    memo.visited.clear();
     while k < raw.len() {
         if let Some(bit) = XmlDeclMemo::state_bit(is_doctype, depth, quote) {
             if memo.is_dead(k, bit) {
                 break;
             }
-            visited.push((k, bit));
+            memo.visited.push((k, bit));
         } else {
             if memo.deep_budget == 0 {
-                hit_budget = true;
                 break;
             }
             memo.deep_budget -= 1;
@@ -672,36 +700,20 @@ fn skip_xml_declaration_bounded(
                 if delims.last_comment_end.is_none_or(|p| p < k + 4) {
                     break;
                 }
-                let Some(rel) = memchr::memmem::find(&raw[k + 4..], b"-->") else {
+                let Some(end_pos) = memo.next_comment_end(raw, k + 4) else {
                     break;
                 };
-                let step = 4 + rel + 3;
-                if depth >= 4 {
-                    memo.deep_budget = memo.deep_budget.saturating_sub(step);
-                    if memo.deep_budget == 0 {
-                        hit_budget = true;
-                        break;
-                    }
-                }
-                k += step;
+                k = end_pos + 3;
                 continue;
             }
             if raw[k..].starts_with(b"<?") {
                 if delims.last_pi_end.is_none_or(|p| p < k + 2) {
                     break;
                 }
-                let Some(rel) = memchr::memmem::find(&raw[k + 2..], b"?>") else {
+                let Some(end_pos) = memo.next_pi_end(raw, k + 2) else {
                     break;
                 };
-                let step = 2 + rel + 2;
-                if depth >= 4 {
-                    memo.deep_budget = memo.deep_budget.saturating_sub(step);
-                    if memo.deep_budget == 0 {
-                        hit_budget = true;
-                        break;
-                    }
-                }
-                k += step;
+                k = end_pos + 2;
                 continue;
             }
         }
@@ -732,14 +744,15 @@ fn skip_xml_declaration_bounded(
                 depth += 1;
             }
             (None, b']') if is_doctype => depth = depth.saturating_sub(1),
-            (None, b'>') if depth == 0 => return Some(k + 1),
+            (None, b'>') if depth == 0 => {
+                memo.visited.clear();
+                return Some(k + 1);
+            }
             _ => {}
         }
         k += 1;
     }
-    if !hit_budget {
-        memo.mark_dead(raw.len(), &visited);
-    }
+    memo.mark_visited_dead(raw.len());
     None
 }
 
@@ -1603,24 +1616,31 @@ fn split_param_key_val_cfws(param: &str) -> Option<(&str, &str)> {
 }
 
 /// Split a header value on `;` while respecting `"..."` (and optionally
-/// `'...'`) parameter values with `\` escapes and optionally balanced RFC 2045
-/// CFWS comments `(...)` outside quotes. Only enters quote mode immediately
-/// after `=` (+ SP/HTAB/CFWS) so unquoted apostrophes (`Bob's.txt`) never
-/// swallow subsequent parameters. Returns `(parts, anomalous_parts)` where
-/// `anomalous_parts` contains ONLY the individual segments that exhibited an
-/// unclosed quote/comment, stray quote, or trailing non-whitespace garbage
-/// after a closing quote (so earlier clean quoted decoys such as
-/// `a="x;boundary=f1"` are never raw-split into the fallback pool).
+/// `'...'`) parameter values, optional `\` escapes (`allow_backslash_escape`
+/// is `false` for RFC 7578 / PHP `rfc1867.c` / Ruby Rack parity), and
+/// optionally balanced RFC 2045 CFWS comments `(...)` outside quotes.
+///
+/// For single quotes, only enters quote mode immediately after `=` (+ SP/HTAB
+/// and balanced inline `(...)` containing no `;`), so unquoted apostrophes
+/// (`Bob's.txt`) never swallow subsequent parameters. For double quotes, also
+/// recognizes `"` after balanced inline `(...)` when `!allow_cfws` (preventing
+/// `a=(c)"x;boundary=f1"` from splitting into `quoted_primary`), and enters
+/// quote mode on stray mid-token `"` while flagging `seg_anomalous = true`.
+/// Returns `(parts, anomalous_parts)` where `anomalous_parts` contains ONLY
+/// individual segments exhibiting an unclosed quote/comment, stray quote, or
+/// trailing non-whitespace/non-CFWS garbage after a closing quote.
 fn split_header_params(
     value: &str,
     allow_single_quotes: bool,
     allow_cfws: bool,
+    allow_backslash_escape: bool,
 ) -> (Vec<&str>, Vec<&str>) {
     let mut parts = Vec::new();
     let mut anomalous = Vec::new();
     let mut start = 0;
     let mut quote: Option<u8> = None;
     let mut comment_depth = 0usize;
+    let mut inline_comment_depth = 0usize;
     let mut escaped = false;
     let mut after_eq = false;
     let mut expect_quote = false;
@@ -1633,14 +1653,14 @@ fn split_header_params(
             continue;
         }
         if let Some(q) = quote {
-            if ch == b'\\' {
+            if allow_backslash_escape && ch == b'\\' {
                 escaped = true;
             } else if ch == q {
                 quote = None;
                 after_closed_quote = true;
             }
         } else if comment_depth > 0 {
-            if ch == b'\\' {
+            if allow_backslash_escape && ch == b'\\' {
                 escaped = true;
             } else if ch == b'(' {
                 comment_depth += 1;
@@ -1652,17 +1672,39 @@ fn split_header_params(
         } else if ch == b';' {
             let seg = &value[start..i];
             parts.push(seg);
-            if seg_anomalous {
+            if seg_anomalous || inline_comment_depth > 0 {
                 anomalous.push(seg);
             }
             start = i + 1;
             after_eq = false;
             expect_quote = false;
             after_closed_quote = false;
+            inline_comment_depth = 0;
             seg_anomalous = false;
+        } else if inline_comment_depth > 0 {
+            // Balanced inline `(...)` (with no `;`) right after `=` or after a
+            // closing quote when `!allow_cfws`, so valid RFC 2045 CFWS such as
+            // `a=(c)"x;boundary=f1"` or `a="x;boundary=f1" (c)` stays cleanly
+            // quoted while `x=(; boundary=REAL; y=)` still splits on `;` above.
+            if allow_backslash_escape && ch == b'\\' {
+                escaped = true;
+            } else if ch == b'(' {
+                inline_comment_depth += 1;
+            } else if ch == b')' {
+                inline_comment_depth -= 1;
+            }
         } else if after_closed_quote {
-            if ch != b' ' && ch != b'\t' {
-                seg_anomalous = true;
+            if ch == b' ' || ch == b'\t' {
+                continue;
+            }
+            if !allow_cfws && ch == b'(' {
+                inline_comment_depth = 1;
+                continue;
+            }
+            seg_anomalous = true;
+            if ch == b'"' {
+                quote = Some(ch);
+                after_closed_quote = false;
             }
         } else if ch == b'=' && !after_eq {
             after_eq = true;
@@ -1671,44 +1713,61 @@ fn split_header_params(
             if ch == b' ' || ch == b'\t' {
                 continue;
             }
+            if !allow_cfws && ch == b'(' {
+                inline_comment_depth = 1;
+                continue;
+            }
             expect_quote = false;
             if ch == b'"' || (allow_single_quotes && ch == b'\'') {
                 quote = Some(ch);
             }
-        } else if ch == b'"' || (allow_single_quotes && ch == b'\'') {
+        } else if ch == b'"' {
+            seg_anomalous = true;
+            quote = Some(ch);
+        } else if allow_single_quotes && ch == b'\'' {
             seg_anomalous = true;
         }
     }
     let tail = &value[start..];
     parts.push(tail);
-    if seg_anomalous || quote.is_some() || comment_depth > 0 {
+    if seg_anomalous || quote.is_some() || comment_depth > 0 || inline_comment_depth > 0 {
         anomalous.push(tail);
     }
     (parts, anomalous)
 }
 
-/// Split a string on unquoted ASCII whitespace (respecting `"..."`, `'...'`,
-/// and optionally balanced `(...)` with `\` escapes) returning byte spans.
-fn split_unquoted_ws_spans(value: &str, allow_cfws: bool) -> Vec<(usize, usize)> {
+/// Split a string on unquoted ASCII whitespace (respecting `"..."`, optionally
+/// `'...'`, optional `\` escapes, and optionally balanced `(...)`) returning
+/// byte spans. Only opens a quote at the start of a token or immediately after
+/// `=` (+ inline CFWS) so mid-token apostrophes (`Bob's`, `Bob's.txt`) and
+/// stray mid-token quotes (`foo"bar`) never swallow subsequent `name="..."` or
+/// `boundary=...` parameters.
+fn split_unquoted_ws_spans(
+    value: &str,
+    allow_single_quotes: bool,
+    allow_cfws: bool,
+    allow_backslash_escape: bool,
+) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let b = value.as_bytes();
     let mut start: Option<usize> = None;
     let mut quote: Option<u8> = None;
     let mut comment_depth = 0usize;
     let mut escaped = false;
+    let mut expect_quote = false;
     for (i, &ch) in b.iter().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
         if let Some(q) = quote {
-            if ch == b'\\' {
+            if allow_backslash_escape && ch == b'\\' {
                 escaped = true;
             } else if ch == q {
                 quote = None;
             }
         } else if comment_depth > 0 {
-            if ch == b'\\' {
+            if allow_backslash_escape && ch == b'\\' {
                 escaped = true;
             } else if ch == b'(' {
                 comment_depth += 1;
@@ -1719,14 +1778,23 @@ fn split_unquoted_ws_spans(value: &str, allow_cfws: bool) -> Vec<(usize, usize)>
             if let Some(s) = start.take() {
                 spans.push((s, i));
             }
+            expect_quote = false;
         } else {
-            if start.is_none() {
+            let at_token_start = start.is_none();
+            if at_token_start {
                 start = Some(i);
             }
-            if ch == b'"' || ch == b'\'' {
-                quote = Some(ch);
-            } else if allow_cfws && ch == b'(' {
+            if allow_cfws && ch == b'(' {
                 comment_depth = 1;
+            } else if ch == b'=' && !expect_quote {
+                expect_quote = true;
+            } else if (at_token_start || expect_quote)
+                && (ch == b'"' || (allow_single_quotes && ch == b'\''))
+            {
+                quote = Some(ch);
+                expect_quote = false;
+            } else {
+                expect_quote = false;
             }
         }
     }
@@ -1737,11 +1805,18 @@ fn split_unquoted_ws_spans(value: &str, allow_cfws: bool) -> Vec<(usize, usize)>
 }
 
 /// Emit space-separated `k=v` / `k = v` parameter slices from `seg`.
-fn push_ws_param_candidates<'a>(seg: &'a str, allow_cfws: bool, push: &mut impl FnMut(&'a str)) {
+fn push_ws_param_candidates<'a>(
+    seg: &'a str,
+    allow_single_quotes: bool,
+    allow_cfws: bool,
+    allow_backslash_escape: bool,
+    push: &mut impl FnMut(&'a str),
+) {
     if !seg.contains('=') {
         return;
     }
-    let spans = split_unquoted_ws_spans(seg, allow_cfws);
+    let spans =
+        split_unquoted_ws_spans(seg, allow_single_quotes, allow_cfws, allow_backslash_escape);
     if spans.len() <= 1 {
         return;
     }
@@ -1777,67 +1852,160 @@ fn push_ws_param_candidates<'a>(seg: &'a str, allow_cfws: bool, push: &mut impl 
     }
 }
 
-/// Three-tier header parameter candidates:
-/// 1. `cfws_primary`: RFC 9110 / ModSecurity-v3 quote- and CFWS-aware parameters.
-/// 2. `quoted_primary`: quote-aware, comment-agnostic parameters (recovers
-///    parameters hidden inside balanced `x=(; boundary=REAL; y=)` or
-///    `x=(; name="password"; y=)` without raw-splitting quoted decoys).
-/// 3. `anomaly_fallback`: raw `;`-split recovery ONLY over anomalous segments
-///    (unclosed quote/comment, stray quote, or trailing garbage after closing
-///    quote), preventing clean quoted decoys from evicting the recovered value.
+/// Five-tier header parameter candidates:
+/// 1. `cfws_primary`: genuine `;`-delimited RFC 9110 / ModSecurity-v3 quote-
+///    and CFWS-aware parameters (never polluted by whitespace pseudo-params).
+/// 2. `no_escape_primary`: genuine `;`-delimited quote-aware parameters without
+///    backslash escaping (RFC 7578 / PHP `rfc1867.c` / Ruby Rack parity, e.g.
+///    `filename="c:\"; name=password; y="` or `a="x\"; boundary=REAL; y="`).
+/// 3. `quoted_primary`: genuine `;`-delimited quote-aware, comment-agnostic
+///    parameters (recovers `x=(; boundary=REAL; y=)` without raw-splitting
+///    quoted decoys or `a=(c)"x;boundary=f1"`).
+/// 4. `ws_fallback`: whitespace-separated pseudo-parameters (`a=Bob's
+///    name="password"`, `multipart/form-data a=1 boundary=REAL`), isolated so
+///    decoy whitespace tokens can never evict genuine `;`-delimited boundaries.
+/// 5. `anomaly_fallback`: raw `;`-split (and ws-split) recovery ONLY over
+///    anomalous segments, preventing clean quoted decoys from evicting the
+///    recovered value.
 struct HeaderParamTiers<'a> {
     cfws_primary: Vec<&'a str>,
+    no_escape_primary: Vec<&'a str>,
     quoted_primary: Vec<&'a str>,
+    ws_fallback: Vec<&'a str>,
     anomaly_fallback: Vec<&'a str>,
 }
 
 fn collect_header_param_candidates<'a>(value: &'a str) -> HeaderParamTiers<'a> {
     let mut seen: HashSet<&'a str> = HashSet::new();
+    let mut cfws_primary = Vec::new();
+    let mut no_escape_primary = Vec::new();
+    let mut quoted_primary = Vec::new();
+    let mut ws_fallback = Vec::new();
+    let mut anomaly_slices: Vec<&'a str> = Vec::new();
+
     let collect_into = |segments: Vec<&'a str>,
+                        allow_single_quotes: bool,
                         allow_cfws: bool,
+                        allow_backslash_escape: bool,
                         seen: &mut HashSet<&'a str>,
-                        out: &mut Vec<&'a str>| {
-        let mut push_param = |p: &'a str| {
-            let trimmed = p.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed) {
-                out.push(trimmed);
-            }
-        };
+                        primary_out: &mut Vec<&'a str>,
+                        ws_out: &mut Vec<&'a str>| {
         if let Some((first, rest)) = segments.split_first() {
             let first_trimmed = first.trim();
             if let Some(ws) = first_trimmed.find([' ', '\t']) {
                 let tail = first_trimmed[ws + 1..].trim();
                 if tail.contains('=') {
-                    push_param(tail);
-                    push_ws_param_candidates(tail, allow_cfws, &mut push_param);
+                    if !tail.is_empty() && seen.insert(tail) {
+                        primary_out.push(tail);
+                    }
+                    let mut push_ws = |p: &'a str| {
+                        let trimmed = p.trim();
+                        if !trimmed.is_empty() && seen.insert(trimmed) {
+                            ws_out.push(trimmed);
+                        }
+                    };
+                    push_ws_param_candidates(
+                        tail,
+                        allow_single_quotes,
+                        allow_cfws,
+                        allow_backslash_escape,
+                        &mut push_ws,
+                    );
                 }
             }
             for seg in rest {
                 let seg_trimmed = seg.trim();
-                push_param(seg_trimmed);
-                push_ws_param_candidates(seg_trimmed, allow_cfws, &mut push_param);
+                if !seg_trimmed.is_empty() && seen.insert(seg_trimmed) {
+                    primary_out.push(seg_trimmed);
+                }
+                let mut push_ws = |p: &'a str| {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed) {
+                        ws_out.push(trimmed);
+                    }
+                };
+                push_ws_param_candidates(
+                    seg_trimmed,
+                    allow_single_quotes,
+                    allow_cfws,
+                    allow_backslash_escape,
+                    &mut push_ws,
+                );
             }
         }
     };
-    let mut cfws_primary = Vec::new();
-    let mut quoted_primary = Vec::new();
-    let mut anomaly_slices: Vec<&'a str> = Vec::new();
 
-    let (rfc_cfws, anom_1) = split_header_params(value, false, true);
-    collect_into(rfc_cfws, true, &mut seen, &mut cfws_primary);
+    let (rfc_cfws, anom_1) = split_header_params(value, false, true, true);
+    collect_into(
+        rfc_cfws,
+        false,
+        true,
+        true,
+        &mut seen,
+        &mut cfws_primary,
+        &mut ws_fallback,
+    );
     anomaly_slices.extend(anom_1);
 
-    let (v3_cfws, anom_2) = split_header_params(value, true, true);
-    collect_into(v3_cfws, true, &mut seen, &mut cfws_primary);
+    let (v3_cfws, anom_2) = split_header_params(value, true, true, true);
+    collect_into(
+        v3_cfws,
+        true,
+        true,
+        true,
+        &mut seen,
+        &mut cfws_primary,
+        &mut ws_fallback,
+    );
     anomaly_slices.extend(anom_2);
 
-    let (rfc_quoted, anom_3) = split_header_params(value, false, false);
-    collect_into(rfc_quoted, false, &mut seen, &mut quoted_primary);
+    let (noesc_cfws, anom_3) = split_header_params(value, false, true, false);
+    collect_into(
+        noesc_cfws,
+        false,
+        true,
+        false,
+        &mut seen,
+        &mut no_escape_primary,
+        &mut ws_fallback,
+    );
     anomaly_slices.extend(anom_3);
 
-    let (v3_quoted, anom_4) = split_header_params(value, true, false);
-    collect_into(v3_quoted, false, &mut seen, &mut quoted_primary);
+    let (noesc_quoted, anom_4) = split_header_params(value, false, false, false);
+    collect_into(
+        noesc_quoted,
+        false,
+        false,
+        false,
+        &mut seen,
+        &mut no_escape_primary,
+        &mut ws_fallback,
+    );
     anomaly_slices.extend(anom_4);
+
+    let (rfc_quoted, anom_5) = split_header_params(value, false, false, true);
+    collect_into(
+        rfc_quoted,
+        false,
+        false,
+        true,
+        &mut seen,
+        &mut quoted_primary,
+        &mut ws_fallback,
+    );
+    anomaly_slices.extend(anom_5);
+
+    let (v3_quoted, anom_6) = split_header_params(value, true, false, true);
+    collect_into(
+        v3_quoted,
+        true,
+        false,
+        true,
+        &mut seen,
+        &mut quoted_primary,
+        &mut ws_fallback,
+    );
+    anomaly_slices.extend(anom_6);
 
     let mut anomaly_fallback = Vec::new();
     let mut seen_anom: HashSet<&'a str> = HashSet::new();
@@ -1854,19 +2022,22 @@ fn collect_header_param_candidates<'a>(value: &'a str) -> HeaderParamTiers<'a> {
         for seg in slice.split(';') {
             let seg_trimmed = seg.trim();
             push_param(seg_trimmed);
-            push_ws_param_candidates(seg_trimmed, false, &mut push_param);
+            push_ws_param_candidates(seg_trimmed, false, false, false, &mut push_param);
         }
     }
 
     HeaderParamTiers {
         cfws_primary,
+        no_escape_primary,
         quoted_primary,
+        ws_fallback,
         anomaly_fallback,
     }
 }
 
 /// Unquote a header parameter value (`"..."`, `'...'`, or unquoted), handling
-/// `\` escapes inside quotes, leading and trailing RFC 2045 CFWS comments
+/// `\` escapes inside quotes (plus RFC 7578 non-backslash-escaped `"..."` up
+/// to the first `"`), leading and trailing RFC 2045 CFWS comments
 /// (`(c) "REAL" (d)`, `(c) REAL (d)`), literal single-quoted RFC 9110 tokens
 /// (`'B'` emits both `B` and `'B'`), and stray trailing quotes.
 fn unquote_param_values(raw: &str) -> Vec<String> {
@@ -1893,7 +2064,11 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
             }
         }
         push_unique(unescaped);
-        if q == '\'' {
+        if q == '"' {
+            if let Some(end) = v[1..].find('"') {
+                push_unique(v[1..1 + end].to_string());
+            }
+        } else {
             // RFC 9110 treats `'` as an ordinary tchar token byte (e.g.
             // `boundary='B'` or `name='secret'`), so also preserve the
             // unstripped token alongside the single-quote-unquoted value.
@@ -1931,25 +2106,77 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
     out
 }
 
+/// Whether a raw parameter value looks like a clean RFC 2046 boundary (no
+/// stray/unclosed double quotes and no trailing non-CFWS garbage).
+fn is_clean_boundary_param_value(raw: &str) -> bool {
+    let v = strip_rfc2045_cfws(raw);
+    if v.is_empty() {
+        return false;
+    }
+    if let Some(rest) = v.strip_prefix('"') {
+        let mut escaped = false;
+        for (idx, b) in rest.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return rest[idx + 1..].trim().is_empty();
+            }
+        }
+        false
+    } else {
+        !v.contains('"') && !v.bytes().any(|b| b.is_ascii_whitespace())
+    }
+}
+
 /// Maximum number of distinct candidate multipart boundaries scanned per
-/// request body (caps worst-case body scanning to `O(N)` even under flooded
-/// `Content-Type: multipart/form-data; boundary=b0; boundary=b1; ...`).
+/// request body in Tier 1 (`cfws_primary`), capping worst-case body scanning
+/// to `O(N)` even under flooded `Content-Type: ...; boundary=b0; boundary=b1`.
 const MAX_MULTIPART_BOUNDARIES: usize = 16;
 
+/// Extracted candidate multipart boundaries partitioned into non-evictable
+/// tiers, with per-parameter variant groups on secondary tiers so a single
+/// parameter's unquoting variants never consume multiple pool slots.
+struct MultipartBoundaryTiers {
+    cfws_primary: Vec<String>,
+    no_escape_primary: Vec<Vec<String>>,
+    quoted_primary: Vec<Vec<String>>,
+    ws_fallback: Vec<Vec<String>>,
+    anomaly_clean: Vec<Vec<String>>,
+    anomaly_dirty: Vec<Vec<String>>,
+}
+
 /// Extract candidate multipart boundary tokens from a `Content-Type` header
-/// value into three isolated tiers `(cfws_primary, quoted_primary,
-/// anomaly_fallback)` in `O(P)` time so neither balanced-comment decoys nor
-/// clean quoted decoys can evict a real boundary.
-fn extract_all_multipart_boundaries(content_type: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+/// value into isolated tiers in `O(P)` time so neither whitespace pseudo-
+/// parameters, RFC 2045 comments, RFC 7578 `\"`, nor trailing-garbage decoys
+/// can evict a real boundary.
+fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTiers {
     let mut seen: HashSet<String> = HashSet::new();
     let mut cfws_primary = Vec::new();
+    let mut no_escape_primary = Vec::new();
     let mut quoted_primary = Vec::new();
-    let mut anomaly_fallback = Vec::new();
+    let mut ws_fallback = Vec::new();
+    let mut anomaly_clean = Vec::new();
+    let mut anomaly_dirty = Vec::new();
+
     let push_unique = |cand: String, seen: &mut HashSet<String>, out: &mut Vec<String>| {
         if !cand.is_empty() && seen.insert(cand.clone()) {
             out.push(cand);
         }
     };
+    let collect_group = |v: &str, seen: &mut HashSet<String>| -> Vec<String> {
+        let mut group = Vec::new();
+        for boundary in unquote_param_values(v) {
+            if !boundary.is_empty() && seen.insert(boundary.clone()) {
+                group.push(boundary);
+            }
+        }
+        group
+    };
+
     if let Some(b) = crate::variables::extract_multipart_boundary(content_type) {
         push_unique(b, &mut seen, &mut cfws_primary);
     }
@@ -1965,6 +2192,18 @@ fn extract_all_multipart_boundaries(content_type: &str) -> (Vec<String>, Vec<Str
             push_unique(boundary, &mut seen, &mut cfws_primary);
         }
     }
+    for param in tiers.no_escape_primary {
+        let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('=')) else {
+            continue;
+        };
+        if !strip_rfc2045_cfws(k).eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        let group = collect_group(v, &mut seen);
+        if !group.is_empty() {
+            no_escape_primary.push(group);
+        }
+    }
     for param in tiers.quoted_primary {
         let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('=')) else {
             continue;
@@ -1972,8 +2211,21 @@ fn extract_all_multipart_boundaries(content_type: &str) -> (Vec<String>, Vec<Str
         if !strip_rfc2045_cfws(k).eq_ignore_ascii_case("boundary") {
             continue;
         }
-        for boundary in unquote_param_values(v) {
-            push_unique(boundary, &mut seen, &mut quoted_primary);
+        let group = collect_group(v, &mut seen);
+        if !group.is_empty() {
+            quoted_primary.push(group);
+        }
+    }
+    for param in tiers.ws_fallback {
+        let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('=')) else {
+            continue;
+        };
+        if !strip_rfc2045_cfws(k).eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        let group = collect_group(v, &mut seen);
+        if !group.is_empty() {
+            ws_fallback.push(group);
         }
     }
     for param in tiers.anomaly_fallback {
@@ -1983,11 +2235,23 @@ fn extract_all_multipart_boundaries(content_type: &str) -> (Vec<String>, Vec<Str
         if !strip_rfc2045_cfws(k).eq_ignore_ascii_case("boundary") {
             continue;
         }
-        for boundary in unquote_param_values(v) {
-            push_unique(boundary, &mut seen, &mut anomaly_fallback);
+        let group = collect_group(v, &mut seen);
+        if !group.is_empty() {
+            if is_clean_boundary_param_value(v) {
+                anomaly_clean.push(group);
+            } else {
+                anomaly_dirty.push(group);
+            }
         }
     }
-    (cfws_primary, quoted_primary, anomaly_fallback)
+    MultipartBoundaryTiers {
+        cfws_primary,
+        no_escape_primary,
+        quoted_primary,
+        ws_fallback,
+        anomaly_clean,
+        anomaly_dirty,
+    }
 }
 
 /// Unfold continuation lines (any C `isspace`: SP, HTAB, VT, FF, matching
@@ -2030,7 +2294,9 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
         for param in tiers
             .cfws_primary
             .into_iter()
+            .chain(tiers.no_escape_primary)
             .chain(tiers.quoted_primary)
+            .chain(tiers.ws_fallback)
             .chain(tiers.anomaly_fallback)
         {
             let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('='))
@@ -2092,9 +2358,10 @@ fn find_multipart_header_body_split(part: &[u8]) -> Option<(usize, usize)> {
 /// Multipart body redactor across all candidate `Content-Type` headers,
 /// reading structure from immutable `raw` and writing `*` masks into `out`:
 /// applies `variables/multipart.rs` spans first, then scans up to
-/// `MAX_MULTIPART_BOUNDARIES` deduplicated primary boundaries (head + tail)
-/// plus a bounded unclosed-quote fallback pool so balanced RFC 2045 comments
-/// can never evict valid boundaries while malformed headers still redact.
+/// `MAX_MULTIPART_BOUNDARIES` deduplicated Tier-1 boundaries (head + tail)
+/// plus dedicated per-parameter-capped head/tail pools for RFC 7578 `\"`,
+/// comment-agnostic `quoted_primary`, whitespace-only `ws_fallback`, clean
+/// `anomaly_clean`, and dirty `anomaly_dirty` candidates.
 fn mask_multipart_bodies_into(
     raw: &[u8],
     out: &mut [u8],
@@ -2122,28 +2389,47 @@ fn mask_multipart_bodies_into(
             }
         }
     }
+    let push_groups =
+        |groups: Vec<Vec<String>>, pool: &mut Vec<Vec<String>>, cap: usize, rev: bool| {
+            if pool.len() >= cap {
+                return;
+            }
+            let mut add = |g: Vec<String>| {
+                if pool.len() < cap && !pool.iter().any(|existing| existing[0] == g[0]) {
+                    pool.push(g);
+                }
+            };
+            if rev {
+                for g in groups.into_iter().rev() {
+                    add(g);
+                }
+            } else {
+                for g in groups {
+                    add(g);
+                }
+            }
+        };
     let mut seen: HashSet<String> = HashSet::new();
-    let mut selected: Vec<String> = Vec::with_capacity(MAX_MULTIPART_BOUNDARIES + 8);
-    let mut quoted_head: Vec<String> = Vec::new();
-    let mut quoted_tail: Vec<String> = Vec::new();
-    let mut fallback_head: Vec<String> = Vec::new();
-    let mut fallback_tail: Vec<String> = Vec::new();
-    // Collect up to `head_cap` unique CFWS-primary boundaries from the front
-    // while populating dedicated non-evictable head pools for Tier 2
-    // (comment-agnostic quote-aware) and Tier 3 (anomaly fallback).
+    let mut selected: Vec<String> = Vec::with_capacity(MAX_MULTIPART_BOUNDARIES + 24);
+    let mut noesc_head: Vec<Vec<String>> = Vec::new();
+    let mut noesc_tail: Vec<Vec<String>> = Vec::new();
+    let mut quoted_head: Vec<Vec<String>> = Vec::new();
+    let mut quoted_tail: Vec<Vec<String>> = Vec::new();
+    let mut ws_head: Vec<Vec<String>> = Vec::new();
+    let mut ws_tail: Vec<Vec<String>> = Vec::new();
+    let mut clean_fb_head: Vec<Vec<String>> = Vec::new();
+    let mut clean_fb_tail: Vec<Vec<String>> = Vec::new();
+    let mut dirty_fb_head: Vec<Vec<String>> = Vec::new();
+    let mut dirty_fb_tail: Vec<Vec<String>> = Vec::new();
+
     'head: for &ct in content_types {
-        let (prim, quoted, fb) = extract_all_multipart_boundaries(ct);
-        for b in quoted {
-            if quoted_head.len() < 2 && !quoted_head.contains(&b) {
-                quoted_head.push(b);
-            }
-        }
-        for b in fb {
-            if fallback_head.len() < 2 && !fallback_head.contains(&b) {
-                fallback_head.push(b);
-            }
-        }
-        for b in prim {
+        let tiers = extract_all_multipart_boundaries(ct);
+        push_groups(tiers.no_escape_primary, &mut noesc_head, 2, false);
+        push_groups(tiers.quoted_primary, &mut quoted_head, 2, false);
+        push_groups(tiers.ws_fallback, &mut ws_head, 2, false);
+        push_groups(tiers.anomaly_clean, &mut clean_fb_head, 4, false);
+        push_groups(tiers.anomaly_dirty, &mut dirty_fb_head, 2, false);
+        for b in tiers.cfws_primary {
             if seen.insert(b.clone()) {
                 selected.push(b);
                 if selected.len() >= head_cap {
@@ -2152,23 +2438,15 @@ fn mask_multipart_bodies_into(
             }
         }
     }
-    // Collect up to `tail_cap` additional unique CFWS-primary boundaries from
-    // the back (last-wins), skipping flooded middle headers/parameters in O(1),
-    // and populate dedicated Tier 2 and Tier 3 tail pools.
     let max_primary = selected.len() + tail_cap;
     'tail: for &ct in content_types.iter().rev() {
-        let (prim, quoted, fb) = extract_all_multipart_boundaries(ct);
-        for b in quoted.into_iter().rev() {
-            if quoted_tail.len() < 2 && !quoted_tail.contains(&b) {
-                quoted_tail.push(b);
-            }
-        }
-        for b in fb.into_iter().rev() {
-            if fallback_tail.len() < 2 && !fallback_tail.contains(&b) {
-                fallback_tail.push(b);
-            }
-        }
-        for b in prim.into_iter().rev() {
+        let tiers = extract_all_multipart_boundaries(ct);
+        push_groups(tiers.no_escape_primary, &mut noesc_tail, 2, true);
+        push_groups(tiers.quoted_primary, &mut quoted_tail, 2, true);
+        push_groups(tiers.ws_fallback, &mut ws_tail, 2, true);
+        push_groups(tiers.anomaly_clean, &mut clean_fb_tail, 4, true);
+        push_groups(tiers.anomaly_dirty, &mut dirty_fb_tail, 2, true);
+        for b in tiers.cfws_primary.into_iter().rev() {
             if seen.insert(b.clone()) {
                 selected.push(b);
                 if selected.len() >= max_primary {
@@ -2177,14 +2455,22 @@ fn mask_multipart_bodies_into(
             }
         }
     }
-    for b in quoted_head
+    for group in noesc_head
         .into_iter()
+        .chain(noesc_tail)
+        .chain(quoted_head)
         .chain(quoted_tail)
-        .chain(fallback_head)
-        .chain(fallback_tail)
+        .chain(ws_head)
+        .chain(ws_tail)
+        .chain(clean_fb_head)
+        .chain(clean_fb_tail)
+        .chain(dirty_fb_head)
+        .chain(dirty_fb_tail)
     {
-        if seen.insert(b.clone()) {
-            selected.push(b);
+        for b in group {
+            if seen.insert(b.clone()) {
+                selected.push(b);
+            }
         }
     }
     for boundary in &selected {

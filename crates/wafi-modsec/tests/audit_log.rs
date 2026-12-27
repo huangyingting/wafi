@@ -2648,3 +2648,166 @@ fn pass9_audit_redaction_and_dos_invariants() {
         }
     }
 }
+
+/// Pass-10 adversarial audit redaction & CPU-DoS invariants:
+/// - P10-5: Whitespace-split pseudo-parameters (`a=x boundary=p1..p8`) isolated
+///   from Tier 1 so they cannot evict genuine `; boundary=REAL`.
+/// - P10-6: RFC 2045 inline comment before `"` (`a=(c)"x;boundary=f1"`) stays
+///   quoted in `!allow_cfws`, never flooding Tier 2 (`quoted_primary`).
+/// - P10-7: Mid-token `'` / `"` in `split_unquoted_ws_spans` (`a=Bob's`,
+///   `filename=Bob's.txt`, `a=foo"bar`) never swallows `name="password"`.
+/// - P10-8: Trailing-garbage decoys (`a="x;boundary=f1" g`) cannot evict clean
+///   recovered boundaries, and RFC 7578 non-backslash-escaping `\"`
+///   (`a="x\"; boundary=REAL; y="`, `filename="c:\"; name=password; y="`) is
+///   cleanly split and redacted.
+/// - P10-9: Lazy sorted `-->` / `?>` tables eliminate `O(N^2)` CPU DoS on
+///   `<!DOCTYPE [<![CDATA[<!--]]>...` and `<?` decoys.
+/// - P10-10: Unconditional `XmlDeclMemo::mark_visited_dead` after `deep_budget`
+///   exhaustion eliminates `O(N^2)` CPU DoS on repeated `<!DOCTYPE ...[[[[`.
+#[test]
+fn pass10_audit_redaction_and_dos_invariants() {
+    let dir = scratch("pass10");
+
+    // P10-5, P10-6, P10-7, P10-8: Multipart header parameter isolation & parity.
+    {
+        let log = dir.join("p10-multipart.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /p10\" \"id:101000,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+
+        let cases: Vec<(&str, &str, String, &str)> = vec![
+            (
+                "P10-5 ws pseudo-param flood around genuine ; boundary=",
+                "multipart/form-data; a=x boundary=p1 boundary=p2 boundary=p3 boundary=p4 boundary=p5 boundary=p6 boundary=p7 boundary=p8; boundary=P105_REAL; b=x boundary=q1 boundary=q2 boundary=q3 boundary=q4 boundary=q5 boundary=q6 boundary=q7 boundary=q8",
+                "--P105_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP105_WS_SECRET\r\n--P105_REAL--\r\n".into(),
+                "P105_WS_SECRET",
+            ),
+            (
+                "P10-6a inline CFWS before quote around balanced paren boundary",
+                r#"multipart/form-data; a=(c)"x;boundary=f1"; b=(c)"x;boundary=f2"; x=(; boundary=P106_REAL; y=); d=(c)"x;boundary=t1"; e=(c)"x;boundary=t2""#,
+                "--P106_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP106_CFWS_SECRET\r\n--P106_REAL--\r\n".into(),
+                "P106_CFWS_SECRET",
+            ),
+            (
+                "P10-6b inline CFWS after quote around unclosed quote boundary",
+                r#"multipart/form-data; a="x;boundary=f1" (c); b="x;boundary=f2" (c); c="unclosed; boundary=P106B_REAL; d="x;boundary=t1" (c); e="x;boundary=t2" (c)"#,
+                "--P106B_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP106B_TAILCFWS_SECRET\r\n--P106B_REAL--\r\n".into(),
+                "P106B_TAILCFWS_SECRET",
+            ),
+            (
+                "P10-7a mid-token apostrophe in ws-delimited Content-Disposition",
+                "multipart/form-data; boundary=P107A",
+                "--P107A\r\nContent-Disposition: form-data a=Bob's name=\"password\"\r\n\r\nP107A_APOS_SECRET\r\n--P107A--\r\n".into(),
+                "P107A_APOS_SECRET",
+            ),
+            (
+                "P10-7b filename apostrophe in ws-delimited Content-Disposition",
+                "multipart/form-data; boundary=P107B",
+                "--P107B\r\nContent-Disposition: form-data filename=Bob's.txt name=\"password\"\r\n\r\nP107B_FILE_SECRET\r\n--P107B--\r\n".into(),
+                "P107B_FILE_SECRET",
+            ),
+            (
+                "P10-7c mid-token double quote in ws-delimited Content-Disposition",
+                "multipart/form-data; boundary=P107C",
+                "--P107C\r\nContent-Disposition: form-data a=foo\"bar name=\"password\"\r\n\r\nP107C_DQUOTE_SECRET\r\n--P107C--\r\n".into(),
+                "P107C_DQUOTE_SECRET",
+            ),
+            (
+                "P10-8a trailing garbage decoys around unclosed quote boundary",
+                r#"multipart/form-data; a="x;boundary=f1" g; b="x;boundary=f2" g; c="unclosed; boundary=P108A_REAL; d="x;boundary=t1" g; e="x;boundary=t2" g"#,
+                "--P108A_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP108A_GARBAGE_SECRET\r\n--P108A_REAL--\r\n".into(),
+                "P108A_GARBAGE_SECRET",
+            ),
+            (
+                "P10-8b RFC 7578 non-backslash-escaped quote in Content-Type",
+                r#"multipart/form-data; a="x;boundary=f1" g; b="x;boundary=f2" g; c="x\"; boundary=P108B_REAL; y="; d="x;boundary=t1" g"#,
+                "--P108B_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP108B_NOESC_CT_SECRET\r\n--P108B_REAL--\r\n".into(),
+                "P108B_NOESC_CT_SECRET",
+            ),
+            (
+                "P10-8c RFC 7578 non-backslash-escaped quote in Content-Disposition",
+                "multipart/form-data; boundary=P108C",
+                "--P108C\r\nContent-Disposition: form-data; filename=\"c:\\\"; name=password; y=\"\r\n\r\nP108C_NOESC_CD_SECRET\r\n--P108C--\r\n".into(),
+                "P108C_NOESC_CD_SECRET",
+            ),
+        ];
+
+        for (label, ct, body, secret) in &cases {
+            let mut tx = waf.new_transaction();
+            tx.process_uri("/p10", "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", ct).unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body.as_bytes()).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+
+            let text = read(&log);
+            assert!(
+                !text.contains(secret),
+                "{label}: multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+
+    // P10-9 & P10-10: XML declaration comment/PI jump tables and unconditional
+    // dead-state memoization after `deep_budget` exhaustion prevent `O(N^2)`
+    // CPU DoS while still redacting trailing `<password>` elements.
+    {
+        let log = dir.join("p10-xml-dos.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_HEADERS:Content-Type \"@contains xml\" \"id:101090,phase:1,pass,ctl:requestBodyProcessor=XML\"\n\
+             SecRule REQUEST_URI \"@streq /p10xml\" \"id:101091,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+
+        let p109_comment = format!(
+            "{}]]]--><password>P109_COMMENT_SECRET</password>",
+            "<!DOCTYPE [<![CDATA[<!--]]>".repeat(4_000)
+        );
+        let p109_pi = format!(
+            "{}]]]?><password>P109_PI_SECRET</password>",
+            "<!DOCTYPE [<![CDATA[<?]]>".repeat(4_000)
+        );
+        let p1010_deep_budget = format!(
+            "{}{}{}{}<password>P1010_DEEP_SECRET</password>",
+            "<!DOCTYPE [[[[".repeat(16),
+            "<!DOCTYPE ".repeat(4_000),
+            "[".repeat(4_000),
+            "]".repeat(4_000),
+        );
+
+        let start = std::time::Instant::now();
+        for (body, secret) in [
+            (&p109_comment, "P109_COMMENT_SECRET"),
+            (&p109_pi, "P109_PI_SECRET"),
+            (&p1010_deep_budget, "P1010_DEEP_SECRET"),
+        ] {
+            let mut tx = waf.new_transaction();
+            tx.process_uri("/p10xml", "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", "application/xml")
+                .unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body.as_bytes()).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+
+            let text = read(&log);
+            assert!(
+                !text.contains(secret),
+                "P10-9/P10-10 XML DoS payload leaked {secret}"
+            );
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "P10-9/P10-10 XML declaration DoS inputs took {:?} (expected < 1s)",
+            start.elapsed()
+        );
+    }
+}

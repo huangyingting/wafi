@@ -1520,7 +1520,10 @@ fn openssl_mime_base64(value: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    fn evp_decode_update(ctx: &mut EvpCtx, data: &[u8], out: &mut Vec<u8>) -> i32 {
+    /// Exact OpenSSL 3.x `crypto/evp/encode.c::EVP_DecodeUpdate` returning
+    /// `(rv, written)` so `b64_read` sees OpenSSL's `*outl` (`num`) even when
+    /// `rv == -1` after flushing an earlier 64-byte block.
+    fn evp_decode_update(ctx: &mut EvpCtx, data: &[u8], out: &mut Vec<u8>) -> (i32, usize) {
         let mut n = ctx.num;
         let mut eof = 0usize;
         let mut seof = -1i32;
@@ -1531,24 +1534,24 @@ fn openssl_mime_base64(value: &[u8]) -> Option<Vec<u8>> {
             }
         }
         if data.is_empty() {
-            return 0;
+            return (0, 0);
         }
         let out_start = out.len();
         for &b in data {
             let v = conv_ascii2bin(b);
             if v == B64_ERROR {
-                out.truncate(out_start);
-                return -1;
+                ctx.num = n;
+                return (-1, out.len() - out_start);
             }
             if b == b'=' {
                 eof += 1;
                 if eof > 2 {
-                    out.truncate(out_start);
-                    return -1;
+                    ctx.num = n;
+                    return (-1, out.len() - out_start);
                 }
             } else if eof > 0 && !is_not_b64(v) {
-                out.truncate(out_start);
-                return -1;
+                ctx.num = n;
+                return (-1, out.len() - out_start);
             }
             if v == B64_EOF {
                 seof = 0;
@@ -1559,41 +1562,43 @@ fn openssl_mime_base64(value: &[u8]) -> Option<Vec<u8>> {
                 n += 1;
                 if n == 64 {
                     let Some(written) = evp_decode_block(&ctx.enc_data[..64], out) else {
-                        out.truncate(out_start);
-                        return -1;
+                        ctx.num = n;
+                        return (-1, out.len() - out_start);
                     };
                     if eof > written {
-                        out.truncate(out_start);
-                        return -1;
+                        ctx.num = n;
+                        return (-1, out.len() - out_start);
                     }
                     out.truncate(out.len() - eof);
                     n = 0;
                 }
             }
         }
-        if (seof == 0 || (eof > 0 && n.is_multiple_of(4))) && n > 0 {
+        if n > 0 {
             if n.is_multiple_of(4) {
                 let Some(written) = evp_decode_block(&ctx.enc_data[..n], out) else {
-                    out.truncate(out_start);
-                    return -1;
+                    ctx.num = n;
+                    return (-1, out.len() - out_start);
                 };
                 if eof > written {
-                    out.truncate(out_start);
-                    return -1;
+                    ctx.num = n;
+                    return (-1, out.len() - out_start);
                 }
                 out.truncate(out.len() - eof);
                 n = 0;
-            } else {
-                out.truncate(out_start);
-                return -1;
+            } else if seof == 0 {
+                ctx.num = n;
+                return (-1, out.len() - out_start);
             }
         }
         ctx.num = n;
-        if seof == 0 || (eof > 0 && n == 0) {
+        let written = out.len() - out_start;
+        let rv = if seof == 0 || (eof > 0 && n == 0) {
             0
         } else {
             1
-        }
+        };
+        (rv, written)
     }
 
     fn evp_decode_final(ctx: &mut EvpCtx, out: &mut Vec<u8>) -> i32 {
@@ -1621,7 +1626,11 @@ fn openssl_mime_base64(value: &[u8]) -> Option<Vec<u8>> {
         1
     }
 
-    let mut tmp = Vec::with_capacity(B64_BLOCK_SIZE2);
+    // Mirror OpenSSL 3.x `crypto/evp/bio_b64.c::b64_read` with a fixed
+    // 1024-byte `tmp` array so shift lengths, `p == q` fall-throughs, and
+    // post-loop `(j == i) && (num == 0)` double-shifts match byte-for-byte.
+    let mut tmp = [0u8; B64_BLOCK_SIZE2];
+    let mut tmp_len = 0usize;
     let mut probe = Vec::with_capacity(B64_BLOCK_SIZE2);
     let mut tmp_nl = false;
     let mut start = true;
@@ -1631,64 +1640,88 @@ fn openssl_mime_base64(value: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(value.len() * 3 / 4);
 
     while cont > 0 {
-        let i = (B64_BLOCK_SIZE2 - tmp.len()).min(value.len() - pos);
-        if i == 0 {
+        let take = (B64_BLOCK_SIZE2 - tmp_len).min(value.len() - pos);
+        let (mut i, read_ok) = if take == 0 {
             cont = 0;
-            if tmp.is_empty() {
+            if tmp_len == 0 {
                 break;
             }
+            let i = tmp_len;
+            tmp_len = 0;
+            (i, false)
         } else {
-            tmp.extend_from_slice(&value[pos..pos + i]);
-            pos += i;
-        }
-        if i > 0 && start {
+            tmp[tmp_len..tmp_len + take].copy_from_slice(&value[pos..pos + take]);
+            pos += take;
+            let i = tmp_len + take;
+            tmp_len = i;
+            (i, true)
+        };
+        if read_ok && start {
             let mut p = 0usize;
-            let n = tmp.len();
-            let mut started_now = false;
-            for j in 0..n {
-                if tmp[j] != b'\n' {
+            let mut q = 0usize;
+            let mut num = 0usize;
+            let mut j = 0usize;
+            while j < i {
+                let ch = tmp[q];
+                q += 1;
+                if ch != b'\n' {
+                    j += 1;
                     continue;
                 }
-                let q = j + 1;
                 if tmp_nl {
                     p = q;
                     tmp_nl = false;
+                    j += 1;
                     continue;
                 }
                 probe.clear();
-                let k = evp_decode_update(&mut ctx, &tmp[p..q], &mut probe);
-                if k <= 0 && probe.is_empty() {
+                let (k, written) = evp_decode_update(&mut ctx, &tmp[p..q], &mut probe);
+                num = written;
+                if k <= 0 && num == 0 && start {
                     ctx.init();
                 } else {
                     if p != 0 {
-                        tmp.drain(..p);
+                        i -= p;
+                        tmp.copy_within(p..p + i, 0);
                     }
                     start = false;
-                    started_now = true;
                     break;
                 }
                 p = q;
+                j += 1;
             }
-            if !started_now {
+            if j == i && num == 0 {
                 if p == 0 {
-                    if tmp.len() == B64_BLOCK_SIZE2 {
+                    if i == B64_BLOCK_SIZE2 {
                         tmp_nl = true;
+                        tmp_len = 0;
                     }
-                    tmp.clear();
-                } else if p != n {
-                    if pos >= value.len() {
-                        tmp.clear();
-                    } else {
-                        tmp.drain(..p);
-                    }
+                    continue;
+                } else if p != q {
+                    let n = q - p;
+                    tmp.copy_within(p..p + n, 0);
+                    tmp_len = n;
+                    ctx.init();
+                    continue;
+                } else {
+                    tmp_len = 0;
                 }
-                continue;
+            } else {
+                tmp_len = 0;
             }
             ctx.init();
+            start = false;
+        } else if read_ok {
+            tmp_len = 0;
         }
-        let k = evp_decode_update(&mut ctx, &tmp, &mut out);
-        tmp.clear();
+        if !read_ok && start {
+            break;
+        }
+        let out_start = out.len();
+        let (k, _) = evp_decode_update(&mut ctx, &tmp[..i], &mut out);
         if k < 0 {
+            out.truncate(out_start);
+            cont = -1;
             break;
         }
         if k == 0 {
