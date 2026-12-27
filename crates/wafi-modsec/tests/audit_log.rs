@@ -4797,3 +4797,125 @@ fn pass20_audit_multipart_cd_span_invariants() {
         }
     }
 }
+
+/// Pass-21 multipart audit-redaction invariants:
+/// - E21-1a: Preamble `Content-Disposition:` stays open across a second
+///   candidate preamble suffix followed by a colon-bearing folded continuation.
+/// - E21-1b: Preamble `Content-Disposition:` stays open across a non-mode bare
+///   LF decoy preamble suffix followed by a non-folded continuation (with or
+///   without `:`).
+/// - E21-1c: Preamble `Content-Disposition:` stays open across a second
+///   candidate preamble suffix followed by a colon-less non-folded continuation.
+/// - E21-1d: 3-deep nested folded ` Content-Disposition:` preamble chain
+///   (`A -> B -> C`) masks the middle boundary `B`'s body via bounded memoized
+///   span extension.
+/// - E21-1e: Repeated non-CRLF (`\n--REAL\r\n`) and after-CR (`\r--REAL\n`)
+///   line-start boundaries still activate mode-specific `preamble_*` tracks for
+///   leading-WS `Content-Disposition:` headers.
+/// - E21-2a..c: Lenient bare-`\r`, bare-`\n`, and LF-preceded CR-terminated
+///   (`--REAL\r` after `\n`) decoy boundary lines never split `cd_spans_crlf`,
+///   `cd_spans_lf`, `preamble_*`, or `ctrl_*`.
+#[test]
+fn pass21_audit_multipart_cd_span_invariants() {
+    let dir = scratch("pass21");
+    let log = dir.join("p21-audit.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p21\" \"id:210000,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    type CdSpanCase<'a> = (&'a str, Vec<String>, Vec<u8>, Vec<&'a str>);
+    let cases: Vec<CdSpanCase<'_>> = vec![
+        (
+            "E21-1a preamble CD + decoy preamble suffix + colon-bearing folded continuation",
+            vec![
+                "multipart/form-data; boundary=P21E1A_REAL".to_string(),
+                "multipart/form-data; boundary=P21E1A_DEC".to_string(),
+            ],
+            b"Content-Disposition: x\r\npreamble--P21E1A_REAL\r\n Content-Disposition: form-data; filename=\"preamble--P21E1A_DEC\r\n X: y\"; name=\"password\"\r\n\r\nP21E1A_SECRET\r\n--P21E1A_REAL--\r\n".to_vec(),
+            vec!["P21E1A_SECRET"],
+        ),
+        (
+            "E21-1b preamble CD + bare-LF decoy preamble suffix + non-folded colon/colon-less tail",
+            vec![
+                "multipart/form-data; boundary=P21E1B_REAL".to_string(),
+                "multipart/form-data; boundary=P21E1B_DEC".to_string(),
+            ],
+            b"Content-Disposition: x\r\npreamble--P21E1B_REAL\r\n Content-Disposition: form-data; filename=\"preamble--P21E1B_DEC\nX: y\"; name=\"password\"\r\n\r\nP21E1B_SECRET\r\n--P21E1B_REAL--\r\n".to_vec(),
+            vec!["P21E1B_SECRET"],
+        ),
+        (
+            "E21-1c preamble CD + CRLF decoy preamble suffix + colon-less non-folded continuation",
+            vec![
+                "multipart/form-data; boundary=P21E1C_REAL".to_string(),
+                "multipart/form-data; boundary=P21E1C_DEC".to_string(),
+            ],
+            b"Content-Disposition: x\r\npreamble--P21E1C_REAL\r\n Content-Disposition: form-data; filename=\"preamble--P21E1C_DEC\r\n\"; name=\"password\"\r\n\r\nP21E1C_SECRET\r\n--P21E1C_REAL--\r\n".to_vec(),
+            vec!["P21E1C_SECRET"],
+        ),
+        (
+            "E21-1d 3-deep nested folded Content-Disposition preamble chain A -> B -> C",
+            vec![
+                "multipart/form-data; boundary=P21E1D_A".to_string(),
+                "multipart/form-data; boundary=P21E1D_B".to_string(),
+                "multipart/form-data; boundary=P21E1D_C".to_string(),
+            ],
+            b"preamble--P21E1D_A\r\nContent-Disposition: form-data; filename=\"a--P21E1D_B\r\n Content-Disposition: form-data; filename=\"b--P21E1D_C\r\n Content-Disposition: form-data; x=1\"; name=\"password\"\r\n\r\nP21E1D_SECRET\r\n--P21E1D_B--\r\n".to_vec(),
+            vec!["P21E1D_SECRET"],
+        ),
+        (
+            "E21-1e repeated non-CRLF line-start boundary before leading-WS CD with bare LF colon",
+            vec!["multipart/form-data; boundary=P21E1E".to_string()],
+            b"--P21E1E\r\nContent-Disposition: x\n--P21E1E\r\n Content-Disposition: form-data; filename=\"a\nX: y\"; name=\"password\"\r\n\r\nP21E1E_SECRET\r\n--P21E1E--\r\n".to_vec(),
+            vec!["P21E1E_SECRET"],
+        ),
+        (
+            "E21-1f repeated after-CR line-start boundary before leading-WS CD with bare CR colon",
+            vec!["multipart/form-data; boundary=P21E1F".to_string()],
+            b"--P21E1F\rContent-Disposition: x\r--P21E1F\n Content-Disposition: form-data; filename=\"a\rX: y\"; name=\"password\"\n\nP21E1F_SECRET\n--P21E1F--\n".to_vec(),
+            vec!["P21E1F_SECRET"],
+        ),
+        (
+            "E21-2a lenient bare-CR decoy boundary inside CRLF RFC 2231 Content-Disposition",
+            vec!["multipart/form-data; boundary=P21E2A".to_string()],
+            b"--P21E2A\r\nContent-Disposition: form-data; name*0=\"pass\"; filename=\"a\r--P21E2A\rContent-Disposition: x\"; name*1=\"word\"\r\n\r\nP21E2A_SECRET\r\n--P21E2A--\r\n".to_vec(),
+            vec!["P21E2A_SECRET"],
+        ),
+        (
+            "E21-2b lenient bare-LF decoy boundary inside CRLF preamble/ctrl Content-Disposition",
+            vec!["multipart/form-data; boundary=P21E2B".to_string()],
+            b"preamble--P21E2B\r\n Content-Disposition: form-data; name*0=\"pass\"; filename=\"a\n--P21E2B\nContent-Disposition: x\"; name*1=\"word\"\r\n\r\nP21E2B_SECRET\r\n--P21E2B--\r\n".to_vec(),
+            vec!["P21E2B_SECRET"],
+        ),
+        (
+            "E21-2c LF-preceded CR-terminated decoy boundary (--B\\r after \\n) inside LF CD",
+            vec!["multipart/form-data; boundary=P21E2C".to_string()],
+            b"--P21E2C\nContent-Disposition: form-data; name*0=\"pass\"; filename=\"a\n--P21E2C\rContent-Disposition: x\"; name*1=\"word\"\n\nP21E2C_SECRET\n--P21E2C--\n".to_vec(),
+            vec!["P21E2C_SECRET"],
+        ),
+    ];
+
+    for (label, cts, body, secrets) in cases {
+        let _ = std::fs::remove_file(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p21", "POST", "HTTP/1.1").unwrap();
+        for ct in &cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-21 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+}

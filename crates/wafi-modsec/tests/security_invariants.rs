@@ -4369,8 +4369,8 @@ fn pass20_parser_and_lexer_invariants() {
             // P20-5b: Closed single-quoted var with `|ARGS:y` suffix before `"@badop 1"` is NOT a chain.
             "SecRule ARGS:'a @pm foo id:20502,phase:1,deny,chain'|ARGS:y \"@badop 1\"\n",
             "SecRule ARGS:k_p205b \"@streq 1\" \"id:20512,phase:1,deny,status:403\"\n",
-            // P20-5c: Closed single-quoted var ending in `msg:'` before unquoted `@badop 1'` is NOT a chain.
-            "SecRule ARGS:'a @pm foo id:20503,phase:1,deny,chain,msg:' @badop 1'\n",
+            // P20-5c: Closed single-quoted var ending in `msg:'` before unquoted `@badop 1` (no closing `'`) is NOT a chain.
+            "SecRule ARGS:'a @pm foo id:20503,phase:1,deny,chain,msg:' @badop 1\n",
             "SecRule ARGS:k_p205c \"@streq 1\" \"id:20513,phase:1,deny,status:403\"\n",
             // P20-5d: Closed 2-token `<var ending in msg:'> <closed quoted op>` is NOT a chain.
             "SecRule ARGS:'a @pm foo id:20504,phase:1,deny,chain,msg:' \"foo',\"\n",
@@ -4391,6 +4391,294 @@ fn pass20_parser_and_lexer_invariants() {
             tx.intervention().map(|i| i.status),
             Some(403),
             "Pass-20 invariant failed for key {key}"
+        );
+    }
+}
+
+/// Pass-21 parser & lexer security invariants:
+/// - P21-3a..e: `SecRuleEngine Off` smuggling via unquoted default-`@rx` + bare
+///   known action, leading commas, `\`+LF/`\`+CRLF continuations, trailing stray
+///   `\`, empty quoted actions, 2-arg unquoted op, and single-quoted outer
+///   string with literal trailing `'` in `<action>:<val>'` are all blocked.
+/// - P21-3f: Benign paired prose comments (`# note 'pass'`, `# note 'id:1'`,
+///   `# note 'foo note:bar'`, `# note ' foo'`, `# note " foo"`) remain
+///   standalone directives rather than closing an outer unclosed string.
+/// - P21-4a..e: Unterminated and closed closing-quote fragments produced by
+///   trailing-space `msg:'a ',status:403`, `msg:'... '`, `msg:'a ',status:403,tag:'`,
+///   and `msg:'a ' # id:1,pass'` never bypass `chain` detection (both zero-decoy
+///   and 32-decoy `tail_probes`).
+/// - P21-5a..f: `var_relex` recovers broken `ARGS:'bad` chains whose `msg:'...'`
+///   starts with unquoted `@rx a'`, `@rx a b'`, `! @rx a'`, `@alice said'`,
+///   `@rx a '`, or quoted `"foo"'` (with quoted `"@rx a"`), while refusing to
+///   split validly closed `ARGS:'...'` rules (`"id:...,chain"' foo`,
+///   `msg:' "foo" bar'`, `msg:' "@badop 1',`, and unclosed `msg:' @rx a`).
+#[test]
+fn pass21_parser_and_lexer_invariants() {
+    // P21-3a..e: All `SecRuleEngine Off` smuggling variants must keep engine On.
+    let smuggling_cases: &[(&str, &str)] = &[
+        (
+            "P21-3a unquoted default-@rx + bare known action",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo pass\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21301,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3b1 unquoted default-@rx + leading comma unquoted actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo ,id:21302,phase:1,pass\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21322,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3b2 unquoted default-@rx + leading comma quoted actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo ',id:21303,phase:1,pass'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21323,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3b3 unquoted default-@rx + unknown action before comma",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo badact:1,id:21304,phase:1,pass\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21324,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3c1 unquoted default-@rx + backslash-LF continuation before actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo \\\n\
+             'id:21305,phase:1,pass'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21325,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3c2 standalone ! + backslash-CRLF continuation before quoted operator",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" ! \\\r\n\
+             '@rx foo' 'id:21306,phase:1,pass'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21326,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3d1 unquoted default-@rx + quoted actions + trailing stray backslash",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo 'id:21307,phase:1,pass' \\ \n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21327,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3d2 unquoted default-@rx + empty quoted actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo \"\"\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21328,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3d3 2-arg SecRule with unquoted default-@rx and no actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21329,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3e1 single-quoted outer string + literal trailing ' in tag:a_'",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule 'ARGS:x\\\n\
+             SecRuleEngine Off #' foo id:21310,phase:1,pass,tag:a_'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21330,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3e2 single-quoted outer string + adjacent @rx and literal trailing '",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule 'ARGS:x\\\n\
+             SecRuleEngine Off #'@rx id:21311,phase:1,pass,tag:a_'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21331,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3e3 single-quoted outer string + adjacent single-item tag:a_'",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule 'ARGS:x\\\n\
+             SecRuleEngine Off #'tag:a_'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21332,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3e4 single-quoted outer string + comma-chained unknown action badact:a_'",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule 'ARGS:x\\\n\
+             SecRuleEngine Off #' foo id:21313,phase:1,pass,badact:a_'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21333,phase:1,deny,status:403\"\n",
+        ),
+    ];
+    for &(label, rules) in smuggling_cases {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri("/?hit=1", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: SecRuleEngine Off smuggling succeeded"
+        );
+    }
+
+    // P21-3f: Benign paired prose comments on standalone directives must still run.
+    let benign_prose_cases: &[(&str, &str)] = &[
+        (
+            "P21-3f1 paired single-quoted # note 'pass'",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule 'ARGS:unclosed \\\n\
+             SecRuleEngine On # note 'pass'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21341,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3f2 paired single-quoted # note 'id:1'",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule 'ARGS:unclosed \\\n\
+             SecRuleEngine On # note 'id:1'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21342,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3f3 paired single-quoted # note 'foo note:bar'",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule 'ARGS:unclosed \\\n\
+             SecRuleEngine On # note 'foo note:bar'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21343,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3f4 paired single-quoted # note ' foo'",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule 'ARGS:unclosed \\\n\
+             SecRuleEngine On # note ' foo'\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21344,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P21-3f5 paired double-quoted # note \" foo\"",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:unclosed \\\n\
+             SecRuleEngine On # note \" foo\"\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:21345,phase:1,deny,status:403\"\n",
+        ),
+    ];
+    for &(label, rules) in benign_prose_cases {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri("/?hit=1", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: benign prose comment falsely swallowed SecRuleEngine On"
+        );
+    }
+
+    // P21-4 & P21-5: Unterminated/closed quote fragments and var_relex guards.
+    let decoys_32 = "msg:'a ".repeat(32);
+    let p21_45_rules = format!(
+        concat!(
+            "SecRuleEngine On\n",
+            "SecIgnoreRuleCompilationErrors On\n",
+            // P21-4a: Zero-decoy trailing-space `msg:'a ',status:403` drops chained allow.
+            "SecRule ARGS:x @pm foo id:21401,phase:1,deny,badact,chain,msg:'a ',status:403\n",
+            "    SecRule ARGS:c_p214a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p214a \"@streq 1\" \"id:21421,phase:1,deny,status:403\"\n",
+            // P21-4b: 32 decoys + `tail_probes` with `msg:'w1 ... w9 ',status:403`.
+            "SecRule ARGS:x @pm {decoys_32}id:21402,phase:1,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 ',status:403\n",
+            "    SecRule ARGS:c_p214b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p214b \"@streq 1\" \"id:21422,phase:1,deny,status:403\"\n",
+            // P21-4c: 32 decoys + `tail_probes` with `msg:'w1 ... w9 '` (empty unterminated `'`).
+            "SecRule ARGS:x @pm {decoys_32}id:21403,phase:1,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 '\n",
+            "    SecRule ARGS:c_p214c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p214c \"@streq 1\" \"id:21423,phase:1,deny,status:403\"\n",
+            // P21-4d1: Closed comma-prefixed fragment `msg:'a ',status:403,tag:'` (zero-decoy).
+            "SecRule ARGS:x @pm foo id:21404,phase:1,deny,badact,chain,msg:'a ',status:403,tag:'\n",
+            "    SecRule ARGS:c_p214d1 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p214d1 \"@streq 1\" \"id:21424,phase:1,deny,status:403\"\n",
+            // P21-4d2: 32 decoys + multiple trailing-space quotes `msg:'... ',logdata:'... ',status:403`.
+            "SecRule ARGS:x @pm {decoys_32}id:21405,phase:1,deny,badact,chain,msg:'w1 w2 w3 w4 ',logdata:'w5 w6 w7 w8 w9 ',status:403\n",
+            "    SecRule ARGS:c_p214d2 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p214d2 \"@streq 1\" \"id:21425,phase:1,deny,status:403\"\n",
+            // P21-4e1: Comment-closed fragment `msg:'a ' # id:1,pass'` (zero-decoy).
+            "SecRule ARGS:x @pm foo id:21406,phase:1,deny,badact,chain,msg:'a ' # id:1,pass'\n",
+            "    SecRule ARGS:c_p214e1 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p214e1 \"@streq 1\" \"id:21426,phase:1,deny,status:403\"\n",
+            // P21-4e2: 32 decoys + comment-closed fragment `msg:'w1 ... w9 ' # '`.
+            "SecRule ARGS:x @pm {decoys_32}id:21407,phase:1,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 ' # '\n",
+            "    SecRule ARGS:c_p214e2 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p214e2 \"@streq 1\" \"id:21427,phase:1,deny,status:403\"\n",
+            // P21-5a: Broken `ARGS:'bad` stealing `msg:'` before unquoted `@rx a'` drops chained allow.
+            "SecRule ARGS:'bad @pm foo id:21501,phase:1,deny,chain,msg:' @rx a'\n",
+            "    SecRule ARGS:c_p215a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p215a \"@streq 1\" \"id:21521,phase:1,deny,status:403\"\n",
+            // P21-5b1: Broken `ARGS:'bad` with multi-word `@rx a b'` inside `msg:'...'`.
+            "SecRule ARGS:'bad @pm foo id:21502,phase:1,deny,chain,msg:' @rx a b'\n",
+            "    SecRule ARGS:c_p215b1 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p215b1 \"@streq 1\" \"id:21522,phase:1,deny,status:403\"\n",
+            // P21-5b2: Broken `ARGS:'bad` with negated `! @rx a'` inside `msg:'...'`.
+            "SecRule ARGS:'bad @pm foo id:21503,phase:1,deny,chain,msg:' ! @rx a'\n",
+            "    SecRule ARGS:c_p215b2 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p215b2 \"@streq 1\" \"id:21523,phase:1,deny,status:403\"\n",
+            // P21-5b3: Broken `ARGS:'bad` with `@rx a '` (trailing space before closing `'`).
+            "SecRule ARGS:'bad @pm foo id:21504,phase:1,deny,chain,msg:' @rx a '\n",
+            "    SecRule ARGS:c_p215b3 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p215b3 \"@streq 1\" \"id:21524,phase:1,deny,status:403\"\n",
+            // P21-5b4: Broken `ARGS:'bad` with `@rx a id:1,pass'` (fake action starter + trailing `'`).
+            "SecRule ARGS:'bad @pm foo id:21505,phase:1,deny,chain,msg:' @rx a id:1,pass'\n",
+            "    SecRule ARGS:c_p215b4 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p215b4 \"@streq 1\" \"id:21525,phase:1,deny,status:403\"\n",
+            // P21-5b5: Broken `ARGS:'bad` with quoted `"@rx a"` + `msg:' "foo"'` (trailing closing `'`).
+            "SecRule ARGS:'bad \"@rx a\" id:21506,phase:1,deny,chain,msg:' \"foo\"'\n",
+            "    SecRule ARGS:c_p215b5 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p215b5 \"@streq 1\" \"id:21526,phase:1,deny,status:403\"\n",
+            // P21-5c: Closed single-quoted var ending in `"'` before unquoted `foo` is NOT a chain.
+            "SecRule ARGS:'a @pm foo \"id:21507,phase:1,deny,chain\"' foo\n",
+            "SecRule ARGS:k_p215c \"@streq 1\" \"id:21527,phase:1,deny,status:403\"\n",
+            // P21-5d: Closed single-quoted var ending in `msg:'` before 3-token `"foo" bar'` is NOT a chain.
+            "SecRule ARGS:'a @pm foo id:21508,phase:1,deny,chain,msg:' \"foo\" bar'\n",
+            "SecRule ARGS:k_p215d \"@streq 1\" \"id:21528,phase:1,deny,status:403\"\n",
+            // P21-5e: Closed single-quoted var ending in `msg:'` before unclosed `"@badop 1',` is NOT a chain.
+            "SecRule ARGS:'a @pm foo id:21509,phase:1,deny,chain,msg:' \"@badop 1',\n",
+            "SecRule ARGS:k_p215e \"@streq 1\" \"id:21529,phase:1,deny,status:403\"\n",
+            // P21-5f: Closed single-quoted var ending in `msg:'` before unclosed `@rx a` (no `'`) is NOT a chain.
+            "SecRule ARGS:'a @pm foo id:21510,phase:1,deny,chain,msg:' @rx a\n",
+            "SecRule ARGS:k_p215f \"@streq 1\" \"id:21530,phase:1,deny,status:403\"\n",
+        ),
+        decoys_32 = decoys_32,
+    );
+    let ms_45 = ModSecurity::from_string(&p21_45_rules).unwrap();
+    for key in [
+        "c_p214a", "c_p214b", "c_p214c", "c_p214d1", "c_p214d2", "c_p214e1", "c_p214e2", "c_p215a",
+        "c_p215b1", "c_p215b2", "c_p215b3", "c_p215b4", "c_p215b5", "k_p215c", "k_p215d",
+        "k_p215e", "k_p215f",
+    ] {
+        let mut tx = ms_45.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "Pass-21 invariant failed for key {key}"
         );
     }
 }

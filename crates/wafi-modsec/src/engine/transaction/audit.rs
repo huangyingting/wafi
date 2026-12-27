@@ -5405,9 +5405,15 @@ fn mask_multipart_boundaries_single_pass(
     // Three primary pairwise-disjoint `Content-Disposition` span lists matching
     // the three blank-line regimes (`cd_spans_crlf`, `cd_spans_lf`,
     // `cd_spans_lenient`), plus mode-matched auxiliary tracks for:
-    // - `preamble_*`: parts opened by a non-line-start preamble suffix (`--B`
-    //   mid-line), so leading-WS / mixed-EOL preamble parts cannot be hidden
-    //   behind a preamble `Content-Disposition:` or bare-LF/CR inside `filename`.
+    // - `preamble_fold_*`: parts opened by a mode-matched preamble suffix
+    //   (`--B` mid-line) or first-occurrence non-mode line-start boundary; keeps
+    //   an open `Content-Disposition:` span alive across folded continuations
+    //   (even with `:`) and colon-less continuations when a second preamble
+    //   boundary appears mid-header.
+    // - `preamble_reset_*`: same mode-matched preamble parts, but resets/opens
+    //   a fresh span on a folded ` Content-Disposition:` line immediately after
+    //   a preamble boundary so inner preamble parts opened at a folded
+    //   ` Content-Disposition:` line are also captured independently.
     // - `ctrl_*`: standalone `\x0b`/`\x0c`-prefixed `Content-Disposition:`
     //   headers (Tomcat), kept separate so primary tracks never split a
     //   C-`isspace()`-folded header on a colon-less `\x0bContent-Disposition`.
@@ -5422,6 +5428,13 @@ fn mask_multipart_boundaries_single_pass(
         StrictCrlf,
         LfOrCrlf,
         Lenient,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BreakKind {
+        Start,
+        Crlf,
+        Lf,
+        Cr,
     }
     struct AuxCdTrack {
         mode: TrackMode,
@@ -5448,6 +5461,92 @@ fn mask_multipart_boundaries_single_pass(
             self.open = Some(self.spans.len());
             self.spans.push((line_start, raw_len, has_leading_ws));
         }
+        #[allow(clippy::too_many_arguments)]
+        fn step_preamble(
+            &mut self,
+            reset_on_folded_cd: bool,
+            mode_preamble: bool,
+            mode_line_start: bool,
+            is_blank_line: bool,
+            line_start: usize,
+            raw_len: usize,
+            prev_break: BreakKind,
+            cur_break: BreakKind,
+            line_starts_folded_ws: bool,
+            line_has_colon: bool,
+            line_cd: Option<bool>,
+        ) {
+            let closes_blank = match self.mode {
+                TrackMode::StrictCrlf => {
+                    cur_break == BreakKind::Crlf && line_start >= 2 && prev_break == BreakKind::Crlf
+                }
+                TrackMode::LfOrCrlf => {
+                    matches!(cur_break, BreakKind::Lf | BreakKind::Crlf)
+                        && matches!(prev_break, BreakKind::Lf | BreakKind::Crlf)
+                }
+                TrackMode::Lenient => true,
+            };
+            if mode_preamble {
+                if is_blank_line {
+                    if closes_blank {
+                        let end = if self.mode == TrackMode::StrictCrlf {
+                            line_start - 2
+                        } else {
+                            line_start
+                        };
+                        self.close_at(end);
+                        self.active = false;
+                    } else {
+                        self.active = true;
+                    }
+                } else {
+                    let keep_open = self.open.is_some()
+                        && (line_starts_folded_ws || !line_has_colon)
+                        && !(reset_on_folded_cd && line_cd.is_some());
+                    if !keep_open {
+                        self.close_at(line_start);
+                        self.active = true;
+                        if let Some(has_leading_ws) = line_cd {
+                            self.open_at(line_start, raw_len, has_leading_ws);
+                        }
+                    }
+                }
+            } else if mode_line_start {
+                self.close_at(line_start);
+                self.active = false;
+            } else if self.active {
+                if is_blank_line {
+                    if closes_blank {
+                        let end = if self.mode == TrackMode::StrictCrlf {
+                            line_start - 2
+                        } else {
+                            line_start
+                        };
+                        self.close_at(end);
+                        self.active = false;
+                    }
+                } else if self.open.is_some() {
+                    let ignore_break = match self.mode {
+                        TrackMode::StrictCrlf => prev_break != BreakKind::Crlf,
+                        TrackMode::LfOrCrlf => prev_break == BreakKind::Cr,
+                        TrackMode::Lenient => false,
+                    };
+                    if ignore_break || line_starts_folded_ws {
+                        // Keep open across non-mode line breaks and folded continuations.
+                    } else if let Some(has_leading_ws) = line_cd {
+                        self.open_at(line_start, raw_len, has_leading_ws);
+                    } else if line_has_colon
+                        && (self.mode == TrackMode::StrictCrlf
+                            || matches!(prev_break, BreakKind::Crlf | BreakKind::Lf))
+                    {
+                        self.close_at(line_start);
+                    }
+                } else if let Some(has_leading_ws) = line_cd {
+                    self.open_at(line_start, raw_len, has_leading_ws);
+                }
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
         fn close_on_boundary(
             &mut self,
             line_start: usize,
@@ -5455,11 +5554,12 @@ fn mask_multipart_boundaries_single_pass(
             prev_is_crlf: bool,
             has_crlf: bool,
             prev_is_cr: bool,
+            cur_is_cr: bool,
             clear_active: bool,
         ) {
             let should_close = match self.mode {
                 TrackMode::StrictCrlf => prev_is_crlf && has_crlf,
-                TrackMode::LfOrCrlf => !prev_is_cr,
+                TrackMode::LfOrCrlf => !prev_is_cr && !cur_is_cr,
                 TrackMode::Lenient => true,
             };
             if should_close {
@@ -5476,13 +5576,18 @@ fn mask_multipart_boundaries_single_pass(
             }
         }
     }
-    let mut preamble_crlf = AuxCdTrack::new(TrackMode::StrictCrlf);
-    let mut preamble_lf = AuxCdTrack::new(TrackMode::LfOrCrlf);
-    let mut preamble_lenient = AuxCdTrack::new(TrackMode::Lenient);
+    let mut preamble_fold_crlf = AuxCdTrack::new(TrackMode::StrictCrlf);
+    let mut preamble_fold_lf = AuxCdTrack::new(TrackMode::LfOrCrlf);
+    let mut preamble_fold_lenient = AuxCdTrack::new(TrackMode::Lenient);
+    let mut preamble_reset_crlf = AuxCdTrack::new(TrackMode::StrictCrlf);
+    let mut preamble_reset_lf = AuxCdTrack::new(TrackMode::LfOrCrlf);
+    let mut preamble_reset_lenient = AuxCdTrack::new(TrackMode::Lenient);
     let mut ctrl_crlf = AuxCdTrack::new(TrackMode::StrictCrlf);
     let mut ctrl_lf = AuxCdTrack::new(TrackMode::LfOrCrlf);
     let mut ctrl_lenient = AuxCdTrack::new(TrackMode::Lenient);
-    let mut long_preamble_part_starts: Vec<usize> = Vec::new();
+    let mut long_preamble_part_starts_crlf: Vec<usize> = Vec::new();
+    let mut long_preamble_part_starts_lf: Vec<usize> = Vec::new();
+    let mut long_preamble_part_starts_lenient: Vec<usize> = Vec::new();
 
     // Pre-scan non-LF first boundary for rare >256-byte boundaries (`\r\n`, `\n`, or bare `\r`).
     for &bid in &long_preamble_fallback {
@@ -5500,14 +5605,16 @@ fn mask_multipart_boundaries_single_pass(
             while matches!(raw.get(cursor), Some(b' ' | b'\t')) {
                 cursor += 1;
             }
-            let (eol_next, eol_is_crlf) = if raw.get(cursor..cursor + 2) == Some(b"\r\n") {
-                (Some(cursor + 2), true)
-            } else if matches!(raw.get(cursor), Some(b'\n' | b'\r')) {
-                (Some(cursor + 1), false)
+            let (eol_next, eol_break) = if raw.get(cursor..cursor + 2) == Some(b"\r\n") {
+                (Some(cursor + 2), BreakKind::Crlf)
+            } else if raw.get(cursor) == Some(&b'\n') {
+                (Some(cursor + 1), BreakKind::Lf)
+            } else if raw.get(cursor) == Some(&b'\r') {
+                (Some(cursor + 1), BreakKind::Cr)
             } else if is_closing && cursor == raw.len() {
-                (Some(cursor), true)
+                (Some(cursor), BreakKind::Start)
             } else {
-                (None, false)
+                (None, BreakKind::Start)
             };
             let Some(next_after) = eol_next else {
                 continue;
@@ -5517,27 +5624,34 @@ fn mask_multipart_boundaries_single_pass(
             }
             if !is_closing {
                 lenient_occ[bid].push((start, false, next_after));
-                if has_crlf_in_raw && eol_is_crlf {
-                    strict_occ[bid].push((start, false, next_after));
+                long_preamble_part_starts_lenient.push(next_after);
+                if eol_break != BreakKind::Cr {
+                    long_preamble_part_starts_lf.push(next_after);
                 }
-                long_preamble_part_starts.push(next_after);
+                if has_crlf_in_raw && eol_break == BreakKind::Crlf {
+                    strict_occ[bid].push((start, false, next_after));
+                    long_preamble_part_starts_crlf.push(next_after);
+                }
                 break;
             }
         }
     }
-    long_preamble_part_starts.sort_unstable();
-    long_preamble_part_starts.dedup();
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum BreakKind {
-        Start,
-        Crlf,
-        Lf,
-        Cr,
+    for starts in [
+        &mut long_preamble_part_starts_crlf,
+        &mut long_preamble_part_starts_lf,
+        &mut long_preamble_part_starts_lenient,
+    ] {
+        starts.sort_unstable();
+        starts.dedup();
     }
+
     let mut prev_break = BreakKind::Start;
-    let mut prev_line_was_line_start_boundary = false;
-    let mut prev_line_was_preamble_boundary = false;
+    let mut prev_line_was_strict_crlf_line_start = false;
+    let mut prev_line_was_lf_line_start = false;
+    let mut prev_line_was_lenient_line_start = false;
+    let mut prev_line_was_preamble_crlf = false;
+    let mut prev_line_was_preamble_lf = false;
+    let mut prev_line_was_preamble_lenient = false;
     let mut line_start = 0usize;
     while line_start < raw.len() {
         let (content_end, next_line_start, has_line_break, cur_break) =
@@ -5569,19 +5683,26 @@ fn mask_multipart_boundaries_single_pass(
         } else {
             line_starts_content_disposition(line_slice)
         };
-        let is_line_start_part = prev_line_was_line_start_boundary;
-        let is_preamble_part = prev_line_was_preamble_boundary
-            || long_preamble_part_starts.binary_search(&line_start).is_ok();
-        // A non-line-start preamble suffix (`--B` mid-line) must never sever an
-        // enclosing part's folded continuation (` `, `\t`, `\x0b`, `\x0c`); any
-        // real part opened by a preamble boundary is tracked independently in
-        // `preamble_{crlf,lf,lenient}` below.
-        let is_part_start = is_line_start_part || (is_preamble_part && !line_starts_folded_ws);
+        let is_strict_crlf_line_start = prev_line_was_strict_crlf_line_start;
+        let is_lf_line_start = prev_line_was_lf_line_start;
+        let is_lenient_line_start = prev_line_was_lenient_line_start;
+        let is_preamble_crlf = prev_line_was_preamble_crlf
+            || long_preamble_part_starts_crlf
+                .binary_search(&line_start)
+                .is_ok();
+        let is_preamble_lf = prev_line_was_preamble_lf
+            || long_preamble_part_starts_lf
+                .binary_search(&line_start)
+                .is_ok();
+        let is_preamble_lenient = prev_line_was_preamble_lenient
+            || long_preamble_part_starts_lenient
+                .binary_search(&line_start)
+                .is_ok();
         let line_has_colon = !is_blank_line && wafi_common::find::byte(b':', line_slice).is_some();
 
         // Update strict-CRLF span list (`cd_spans_crlf`): never split by bare
-        // `\r`/`\n` embedded `Content-Disposition:` lines, decoy `--` lines, or
-        // folded continuations (` `, `\t`, `\x0b`, `\x0c`).
+        // `\r`/`\n` embedded `Content-Disposition:` lines, non-CRLF decoy `--`
+        // lines, preamble suffixes, or folded continuations (` `, `\t`, `\x0b`, `\x0c`).
         if is_blank_line {
             lenient_blanks.push((line_start, next_line_start));
             if matches!(cur_break, BreakKind::Lf | BreakKind::Crlf)
@@ -5595,10 +5716,7 @@ fn mask_multipart_boundaries_single_pass(
                     cd_spans_crlf[open].1 = line_start - 2;
                 }
             }
-        } else if (is_line_start_part
-            || (is_preamble_part && !line_starts_folded_ws && prev_is_crlf))
-            && line_cd.is_some()
-        {
+        } else if is_strict_crlf_line_start && line_cd.is_some() {
             if let Some(open) = open_crlf.take() {
                 cd_spans_crlf[open].1 = line_start;
             }
@@ -5624,8 +5742,9 @@ fn mask_multipart_boundaries_single_pass(
         }
 
         // Update LF/CRLF span list (`cd_spans_lf`): never closed by bare `\r`,
-        // `\r\r`, folded continuations, or non-line-start preamble suffixes.
-        if is_part_start && prev_break != BreakKind::Cr {
+        // `\r\r`, bare-`\r` decoy `--` lines, folded continuations, or
+        // non-line-start preamble suffixes.
+        if is_lf_line_start {
             if let Some(open) = open_lf.take() {
                 cd_spans_lf[open].1 = line_start;
             }
@@ -5658,9 +5777,9 @@ fn mask_multipart_boundaries_single_pass(
         }
 
         // Update per-part lenient span list (`cd_spans_lenient`): closes on
-        // part starts, any blank line, and line-start boundary lines so a new
-        // part's leading-WS `Content-Disposition:` always opens at `part_start`.
-        if is_part_start {
+        // lenient line-start boundaries and any blank line so a new part's
+        // leading-WS `Content-Disposition:` always opens at `part_start`.
+        if is_lenient_line_start {
             if let Some(open) = open_lenient.take() {
                 cd_spans_lenient[open].1 = line_start;
             }
@@ -5691,70 +5810,61 @@ fn mask_multipart_boundaries_single_pass(
         }
 
         // Mode-matched auxiliary span tracks for parts opened by a
-        // preamble-suffix boundary (`preamble_{crlf,lf,lenient}`), preserving
-        // leading-WS / mixed-EOL / bare-LF / bare-CR header regimes without
-        // disturbing enclosing primary tracks.
-        for track in [&mut preamble_crlf, &mut preamble_lf, &mut preamble_lenient] {
-            if is_preamble_part {
-                if track.open.is_some() && line_starts_folded_ws && !line_has_colon {
-                    // Folded continuation (including colon-less `\x0bContent-Disposition`)
-                    // of an already-open preamble-part `Content-Disposition:` header
-                    // whose line happened to end with another candidate boundary suffix.
-                } else {
-                    track.close_at(line_start);
-                    if is_blank_line {
-                        track.active = false;
-                    } else {
-                        track.active = true;
-                        if let Some(has_leading_ws) = line_cd {
-                            track.open_at(line_start, raw.len(), has_leading_ws);
-                        }
-                    }
-                }
-            } else if is_line_start_part {
-                track.close_at(line_start);
-                track.active = false;
-            } else if track.active {
-                if is_blank_line {
-                    let closes_blank = match track.mode {
-                        TrackMode::StrictCrlf => {
-                            has_crlf && line_start >= 2 && prev_break == BreakKind::Crlf
-                        }
-                        TrackMode::LfOrCrlf => {
-                            matches!(cur_break, BreakKind::Lf | BreakKind::Crlf)
-                                && matches!(prev_break, BreakKind::Lf | BreakKind::Crlf)
-                        }
-                        TrackMode::Lenient => true,
-                    };
-                    if closes_blank {
-                        let end = if track.mode == TrackMode::StrictCrlf {
-                            line_start - 2
-                        } else {
-                            line_start
-                        };
-                        track.close_at(end);
-                        track.active = false;
-                    }
-                } else if track.open.is_some() {
-                    let ignore_break = match track.mode {
-                        TrackMode::StrictCrlf => prev_break != BreakKind::Crlf,
-                        TrackMode::LfOrCrlf => prev_break == BreakKind::Cr,
-                        TrackMode::Lenient => false,
-                    };
-                    if ignore_break || line_starts_folded_ws {
-                        // Keep open across non-mode line breaks and folded continuations.
-                    } else if let Some(has_leading_ws) = line_cd {
-                        track.open_at(line_start, raw.len(), has_leading_ws);
-                    } else if line_has_colon
-                        && (track.mode == TrackMode::StrictCrlf
-                            || matches!(prev_break, BreakKind::Crlf | BreakKind::Lf))
-                    {
-                        track.close_at(line_start);
-                    }
-                } else if let Some(has_leading_ws) = line_cd {
-                    track.open_at(line_start, raw.len(), has_leading_ws);
-                }
-            }
+        // preamble-suffix boundary (or first-occurrence non-mode line-start
+        // boundary): `preamble_fold_*` keeps open spans alive across folded
+        // (including colon-bearing) and colon-less continuations, while
+        // `preamble_reset_*` also resets on folded ` Content-Disposition:`.
+        for (track, reset_on_folded_cd, mode_preamble, mode_line_start) in [
+            (
+                &mut preamble_fold_crlf,
+                false,
+                is_preamble_crlf,
+                is_strict_crlf_line_start,
+            ),
+            (
+                &mut preamble_fold_lf,
+                false,
+                is_preamble_lf,
+                is_lf_line_start,
+            ),
+            (
+                &mut preamble_fold_lenient,
+                false,
+                is_preamble_lenient,
+                is_lenient_line_start,
+            ),
+            (
+                &mut preamble_reset_crlf,
+                true,
+                is_preamble_crlf,
+                is_strict_crlf_line_start,
+            ),
+            (
+                &mut preamble_reset_lf,
+                true,
+                is_preamble_lf,
+                is_lf_line_start,
+            ),
+            (
+                &mut preamble_reset_lenient,
+                true,
+                is_preamble_lenient,
+                is_lenient_line_start,
+            ),
+        ] {
+            track.step_preamble(
+                reset_on_folded_cd,
+                mode_preamble,
+                mode_line_start,
+                is_blank_line,
+                line_start,
+                raw.len(),
+                prev_break,
+                cur_break,
+                line_starts_folded_ws,
+                line_has_colon,
+                line_cd,
+            );
         }
 
         // Mode-matched auxiliary tracks for standalone `\x0b`/`\x0c`-prefixed
@@ -5763,12 +5873,9 @@ fn mask_multipart_boundaries_single_pass(
         // header while primary tracks stay intact across colon-less `\x0b` folds.
         for track in [&mut ctrl_crlf, &mut ctrl_lf, &mut ctrl_lenient] {
             let part_resets = match track.mode {
-                TrackMode::StrictCrlf => {
-                    is_line_start_part
-                        || (is_preamble_part && !line_starts_folded_ws && prev_is_crlf)
-                }
-                TrackMode::LfOrCrlf => is_part_start && prev_break != BreakKind::Cr,
-                TrackMode::Lenient => is_part_start,
+                TrackMode::StrictCrlf => is_strict_crlf_line_start,
+                TrackMode::LfOrCrlf => is_lf_line_start,
+                TrackMode::Lenient => is_lenient_line_start,
             };
             if part_resets {
                 track.close_at(line_start);
@@ -5822,7 +5929,11 @@ fn mask_multipart_boundaries_single_pass(
         }
         let avail_ws = content_end - trimmed_end;
         let mut line_start_matched_boundary = false;
-        let mut preamble_matched_boundary = false;
+        let mut line_start_matched_strict_crlf = false;
+        let mut line_start_matched_lf = false;
+        let mut preamble_matched_crlf = false;
+        let mut preamble_matched_lf = false;
+        let mut preamble_matched_lenient = false;
 
         if content_end >= line_start + 2 && &raw[line_start..line_start + 2] == b"--" {
             if has_line_break {
@@ -5838,11 +5949,23 @@ fn mask_multipart_boundaries_single_pass(
                     if let Some(&bid) = candidate_map.get(token) {
                         line_start_matched_boundary = true;
                         lenient_occ[bid].push((line_start, false, next_line_start));
-                        if has_crlf_in_raw
-                            && has_crlf
-                            && (prev_is_crlf || strict_occ[bid].is_empty())
-                        {
-                            strict_occ[bid].push((line_start, false, next_line_start));
+                        if cur_break != BreakKind::Cr {
+                            if prev_break != BreakKind::Cr {
+                                line_start_matched_lf = true;
+                            } else {
+                                preamble_matched_lf = true;
+                            }
+                        }
+                        if has_crlf_in_raw && has_crlf {
+                            if prev_is_crlf {
+                                line_start_matched_strict_crlf = true;
+                                strict_occ[bid].push((line_start, false, next_line_start));
+                            } else {
+                                preamble_matched_crlf = true;
+                                if strict_occ[bid].is_empty() {
+                                    strict_occ[bid].push((line_start, false, next_line_start));
+                                }
+                            }
                         }
                     }
                 }
@@ -5854,7 +5977,11 @@ fn mask_multipart_boundaries_single_pass(
                     if let Some(&bid) = candidate_map.get(closing_key) {
                         line_start_matched_boundary = true;
                         lenient_occ[bid].push((line_start, true, next_line_start));
+                        if prev_break != BreakKind::Cr && cur_break != BreakKind::Cr {
+                            line_start_matched_lf = true;
+                        }
                         if has_crlf_in_raw && prev_is_crlf && (has_crlf || !has_line_break) {
+                            line_start_matched_strict_crlf = true;
                             strict_occ[bid].push((line_start, true, next_line_start));
                         }
                     }
@@ -5876,17 +6003,16 @@ fn mask_multipart_boundaries_single_pass(
                         return;
                     }
                     let abs_start = line_start + start_rel;
-                    let mut pushed = false;
                     if lenient_occ[bid].is_empty() {
                         lenient_occ[bid].push((abs_start, false, next_line_start));
-                        pushed = true;
+                        preamble_matched_lenient = true;
+                        if cur_break != BreakKind::Cr {
+                            preamble_matched_lf = true;
+                        }
                     }
                     if has_crlf_in_raw && has_crlf && strict_occ[bid].is_empty() {
                         strict_occ[bid].push((abs_start, false, next_line_start));
-                        pushed = true;
-                    }
-                    if pushed {
-                        preamble_matched_boundary = true;
+                        preamble_matched_crlf = true;
                     }
                 });
             }
@@ -5902,7 +6028,7 @@ fn mask_multipart_boundaries_single_pass(
                     };
                 }
             }
-            if prev_break != BreakKind::Cr {
+            if prev_break != BreakKind::Cr && cur_break != BreakKind::Cr {
                 if let Some(open) = open_lf.take() {
                     cd_spans_lf[open].1 = if cd_spans_lf[open].0 < line_start {
                         line_start
@@ -5919,13 +6045,22 @@ fn mask_multipart_boundaries_single_pass(
                 };
             }
             let prev_is_cr = prev_break == BreakKind::Cr;
-            for track in [&mut preamble_crlf, &mut preamble_lf, &mut preamble_lenient] {
+            let cur_is_cr = cur_break == BreakKind::Cr;
+            for track in [
+                &mut preamble_fold_crlf,
+                &mut preamble_fold_lf,
+                &mut preamble_fold_lenient,
+                &mut preamble_reset_crlf,
+                &mut preamble_reset_lf,
+                &mut preamble_reset_lenient,
+            ] {
                 track.close_on_boundary(
                     line_start,
                     content_end,
                     prev_is_crlf,
                     has_crlf,
                     prev_is_cr,
+                    cur_is_cr,
                     true,
                 );
             }
@@ -5936,13 +6071,18 @@ fn mask_multipart_boundaries_single_pass(
                     prev_is_crlf,
                     has_crlf,
                     prev_is_cr,
+                    cur_is_cr,
                     false,
                 );
             }
         }
 
-        prev_line_was_line_start_boundary = line_start_matched_boundary;
-        prev_line_was_preamble_boundary = preamble_matched_boundary;
+        prev_line_was_strict_crlf_line_start = line_start_matched_strict_crlf;
+        prev_line_was_lf_line_start = line_start_matched_lf;
+        prev_line_was_lenient_line_start = line_start_matched_boundary;
+        prev_line_was_preamble_crlf = preamble_matched_crlf;
+        prev_line_was_preamble_lf = preamble_matched_lf;
+        prev_line_was_preamble_lenient = preamble_matched_lenient;
         prev_break = cur_break;
         line_start = next_line_start;
     }
@@ -5951,9 +6091,12 @@ fn mask_multipart_boundaries_single_pass(
         &cd_spans_crlf,
         &cd_spans_lf,
         &cd_spans_lenient,
-        &preamble_crlf.spans,
-        &preamble_lf.spans,
-        &preamble_lenient.spans,
+        &preamble_fold_crlf.spans,
+        &preamble_fold_lf.spans,
+        &preamble_fold_lenient.spans,
+        &preamble_reset_crlf.spans,
+        &preamble_reset_lf.spans,
+        &preamble_reset_lenient.spans,
         &ctrl_crlf.spans,
         &ctrl_lf.spans,
         &ctrl_lenient.spans,
@@ -5962,17 +6105,76 @@ fn mask_multipart_boundaries_single_pass(
         return;
     }
 
-    let mut caches: [CdSpanCache; 9] = all_span_lists.map(|s| CdSpanCache::new(s.len()));
+    type CdSpanSlice<'a> = &'a [(usize, usize, bool)];
+    let mut caches: [CdSpanCache; 12] = all_span_lists.map(|s| CdSpanCache::new(s.len()));
+    let preamble_pairs: [(CdSpanSlice<'_>, CdSpanSlice<'_>); 3] = [
+        (&preamble_fold_crlf.spans, &preamble_reset_crlf.spans),
+        (&preamble_fold_lf.spans, &preamble_reset_lf.spans),
+        (&preamble_fold_lenient.spans, &preamble_reset_lenient.spans),
+    ];
+    let mut nested_preamble_cache: HashMap<(usize, usize), bool> = HashMap::new();
+    let mut nested_preamble_budget: usize = raw.len().saturating_mul(8);
     let mut mask_intervals: Vec<(usize, usize)> = Vec::new();
 
     let mut check_header = |part_start: usize, hdr_end: usize| -> bool {
-        all_span_lists
+        if all_span_lists
             .iter()
             .zip(caches.iter_mut())
             .any(|(spans, cache)| {
                 !spans.is_empty()
                     && cache.check(spans, raw, &lenient_blanks, matcher, part_start, hdr_end)
             })
+        {
+            return true;
+        }
+        // Arbitrary-depth nested folded preamble chains (`A -> B -> C` where a
+        // middle boundary `B` opens on a folded ` Content-Disposition:` line
+        // and another preamble boundary `C` opens on a later folded
+        // ` Content-Disposition:` line): extend `B`'s leading-WS span through
+        // its enclosing `preamble_fold_*` span end with memoization and a
+        // fail-closed `8 * |raw|` byte budget so evaluation stays strictly O(|raw|).
+        for &(fold_spans, reset_spans) in &preamble_pairs {
+            if reset_spans.is_empty() || fold_spans.is_empty() {
+                continue;
+            }
+            let r_idx = reset_spans.partition_point(|s| s.0 < part_start);
+            let Some(&(r_start, r_end, r_leading_ws)) = reset_spans.get(r_idx) else {
+                continue;
+            };
+            if r_start != part_start || !r_leading_ws || r_end >= hdr_end {
+                continue;
+            }
+            let f_idx = fold_spans.partition_point(|s| s.0 <= part_start);
+            if f_idx == 0 {
+                continue;
+            }
+            let (f_start, f_end, _) = fold_spans[f_idx - 1];
+            let ext_end = f_end.min(hdr_end);
+            if f_start >= part_start || ext_end <= r_end {
+                continue;
+            }
+            let key = (part_start, ext_end);
+            if let Some(&hit) = nested_preamble_cache.get(&key) {
+                if hit {
+                    return true;
+                }
+                continue;
+            }
+            let slice_len = ext_end - part_start;
+            if slice_len > nested_preamble_budget {
+                // Fail closed: mask the body rather than risking quadratic work.
+                return true;
+            }
+            nested_preamble_budget -= slice_len;
+            let hit = extract_multipart_field_names(&raw[part_start..ext_end])
+                .into_iter()
+                .any(|name| matcher.matches(&name));
+            nested_preamble_cache.insert(key, hit);
+            if hit {
+                return true;
+            }
+        }
+        false
     };
 
     let mut collect_pass = |occ: &[(usize, bool, usize)], strict_crlf: bool| {
