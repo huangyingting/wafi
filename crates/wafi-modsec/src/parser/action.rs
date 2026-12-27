@@ -318,94 +318,23 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     Ok(actions)
 }
 
-/// Whether a lexer-unescaped actions string declares `chain` under
-/// `parse_actions`'s exact non-backslash quote rules.
-///
-/// Returns `None` if an inner quote is unclosed or followed by non-whitespace
-/// characters before the next comma (e.g. a SecLang `msg:'Don\'t, chain'`
-/// whose `\'` was unescaped by the lexer into a bare `'`), signalling the
-/// caller to fall back to the escape-aware raw scanner `actions_declare_chain`.
-pub(crate) fn actions_declare_chain_lexed(input: &str) -> Option<bool> {
-    let normalized = normalize_line_continuations(input);
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut just_closed_quote = false;
-    let mut quote_char = '"';
-    let mut paren_depth: u32 = 0;
-    let mut found_chain = false;
-
-    let is_chain = |item: &str| {
-        let trimmed = item.trim();
-        let name = trimmed.split(':').next().unwrap_or("").trim();
-        name.eq_ignore_ascii_case("chain")
-    };
-
-    for c in normalized.chars() {
-        if just_closed_quote {
-            if c == ',' && paren_depth == 0 {
-                if is_chain(&current) {
-                    found_chain = true;
-                }
-                current.clear();
-                just_closed_quote = false;
-                continue;
-            }
-            if c.is_whitespace() {
-                current.push(c);
-                continue;
-            }
-            return None;
-        }
-        match c {
-            '"' | '\'' if !in_quotes => {
-                let starts_quoted_value = current
-                    .find(':')
-                    .is_some_and(|i| current[i + 1..].trim().is_empty());
-                if starts_quoted_value {
-                    in_quotes = true;
-                    quote_char = c;
-                    current.push(c);
-                } else {
-                    // Stray unquoted delimiter (e.g. `msg:'foo\', chain, bar'`
-                    // after lexer unescaping `\'` -> `'`): defer to raw
-                    // escape-aware scanner.
-                    return None;
-                }
-            }
-            c if in_quotes && c == quote_char => {
-                in_quotes = false;
-                just_closed_quote = true;
-                current.push(c);
-            }
-            '(' if !in_quotes => {
-                paren_depth += 1;
-                current.push(c);
-            }
-            ')' if !in_quotes => {
-                paren_depth = paren_depth.saturating_sub(1);
-                current.push(c);
-            }
-            ',' if !in_quotes && paren_depth == 0 => {
-                if is_chain(&current) {
-                    found_chain = true;
-                }
-                current.clear();
-            }
-            _ => current.push(c),
-        }
-    }
-    if in_quotes {
-        return None;
-    }
-    if is_chain(&current) {
-        found_chain = true;
-    }
-    Some(found_chain)
+/// Summary of a raw actions slice returned by [`scan_raw_actions`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawActionsSummary {
+    /// Whether any top-level comma-separated item is `chain`.
+    pub(crate) has_chain: bool,
+    /// Whether any top-level item has a recognized ModSecurity action name
+    /// other than `chain`.
+    pub(crate) has_known_non_chain: bool,
+    /// Number of non-empty top-level comma-separated items observed.
+    pub(crate) item_count: usize,
+    /// Whether a quoted action value remained unclosed at the end of `raw`.
+    pub(crate) unclosed_quote: bool,
 }
 
 /// Whether `name` (ASCII case-insensitive) is a recognized ModSecurity action
-/// name (used by `failed_rule_declares_chain` to distinguish unquoted action
-/// lists from multi-word operator operands containing `,` or `:`).
+/// name (used by `failed_rule_declares_chain` to distinguish action lists from
+/// operator operands containing `,` or `:`).
 pub(crate) fn is_known_action_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -463,50 +392,52 @@ pub(crate) fn is_known_action_name(name: &str) -> bool {
     )
 }
 
-/// Whether `raw` begins with a recognized ModSecurity action name (`name` or
-/// `name:...`, ignoring leading whitespace and outer quotes if already stripped).
-pub(crate) fn starts_with_known_action(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let first_item = trimmed.split(',').next().unwrap_or("").trim();
-    let name = first_item.split(':').next().unwrap_or("").trim();
-    is_known_action_name(name)
-}
-
-/// Single-pass raw actions scanner that resolves outer-lexer escapes (`\\`,
-/// `\"` / `\'` matching `outer_quote`) and inner-quote escapes (`\'` inside
-/// outer `"..."`, or `\"` inside outer `'...'`) simultaneously without ever
-/// double-unescaping `\\\"` into an escaped quote.
-pub(crate) fn actions_declare_chain_raw(raw: &str, outer_quote: Option<u8>) -> bool {
+/// Single-pass raw actions scanner used as a fallback when `parse_actions`
+/// rejects a malformed or unknown-action list.
+///
+/// Resolves outer-lexer escapes (`\\`, `\"` / `\'` matching `outer_quote`) and
+/// inner-quote escapes (`\'` inside outer `"..."`, `\"` inside outer `'...'`,
+/// or `\'`/`\"` opening a quoted value after `:`) without double-unescaping
+/// `\\\"` into an escaped quote.
+pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActionsSummary {
     let mut current = String::new();
     let mut in_quotes = false;
     let mut quote_char = '"';
+    let mut opened_escaped = false;
     let mut paren_depth: u32 = 0;
+    let mut summary = RawActionsSummary::default();
 
-    let is_chain = |item: &str| {
+    let mut record_item = |item: &str| {
         let trimmed = item.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        summary.item_count += 1;
         let name = trimmed.split(':').next().unwrap_or("").trim();
-        name.eq_ignore_ascii_case("chain")
+        if name.eq_ignore_ascii_case("chain") {
+            summary.has_chain = true;
+        } else if is_known_action_name(name) {
+            summary.has_known_non_chain = true;
+        }
     };
 
-    let mut feed = |c: char, is_escaped_inner_quote: bool| -> bool {
+    let mut feed = |c: char, is_escaped_inner_quote: bool| {
         if in_quotes {
-            if c == quote_char && !is_escaped_inner_quote {
+            if c == quote_char && (is_escaped_inner_quote == opened_escaped) {
                 in_quotes = false;
             }
             current.push(c);
-            return false;
+            return;
         }
         match c {
-            '"' | '\'' if !is_escaped_inner_quote => {
+            '"' | '\'' => {
                 let starts_quoted_value = current
                     .find(':')
                     .is_some_and(|i| current[i + 1..].trim().is_empty());
                 if starts_quoted_value {
                     in_quotes = true;
                     quote_char = c;
+                    opened_escaped = is_escaped_inner_quote;
                 }
                 current.push(c);
             }
@@ -519,14 +450,11 @@ pub(crate) fn actions_declare_chain_raw(raw: &str, outer_quote: Option<u8>) -> b
                 current.push(c);
             }
             ',' if paren_depth == 0 => {
-                if is_chain(&current) {
-                    return true;
-                }
+                record_item(&current);
                 current.clear();
             }
             _ => current.push(c),
         }
-        false
     };
 
     let mut chars = raw.chars().peekable();
@@ -546,11 +474,7 @@ pub(crate) fn actions_declare_chain_raw(raw: &str, outer_quote: Option<u8>) -> b
                         chars.next();
                     }
                 }
-                Some('\\') => {
-                    if feed('\\', false) {
-                        return true;
-                    }
-                }
+                Some('\\') => feed('\\', false),
                 Some(q @ ('"' | '\'')) => {
                     // When `q` matches `outer_quote`, the outer lexer turns
                     // `\"` (or `\'`) into a real quote delimiter (`false`),
@@ -558,43 +482,27 @@ pub(crate) fn actions_declare_chain_raw(raw: &str, outer_quote: Option<u8>) -> b
                     // inside an unquoted actions token) acts as an escaped
                     // inner quote (`true`).
                     let is_inner_escape = outer_quote.is_none_or(|oq| oq as char != q);
-                    if feed(q, is_inner_escape) {
-                        return true;
-                    }
+                    feed(q, is_inner_escape);
                 }
-                Some('n') if outer_quote.is_some() => {
-                    if feed('\n', false) {
-                        return true;
-                    }
-                }
-                Some('t') if outer_quote.is_some() => {
-                    if feed('\t', false) {
-                        return true;
-                    }
-                }
-                Some('r') if outer_quote.is_some() => {
-                    if feed('\r', false) {
-                        return true;
-                    }
-                }
+                Some('n') if outer_quote.is_some() => feed('\n', false),
+                Some('t') if outer_quote.is_some() => feed('\t', false),
+                Some('r') if outer_quote.is_some() => feed('\r', false),
                 Some(other) => {
-                    if feed('\\', false) || feed(other, false) {
-                        return true;
-                    }
+                    feed('\\', false);
+                    feed(other, false);
                 }
-                None => {
-                    if feed('\\', false) {
-                        return true;
-                    }
-                }
+                None => feed('\\', false),
             }
             continue;
         }
-        if feed(c, false) {
-            return true;
-        }
+        feed(c, false);
     }
-    is_chain(&current)
+
+    summary.unclosed_quote = in_quotes;
+    if !in_quotes {
+        record_item(&current);
+    }
+    summary
 }
 
 /// Parse a single action.

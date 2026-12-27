@@ -485,7 +485,7 @@ impl Parser {
         } else {
             self.chain_indices.clear();
         }
-        let declares_chain = failed_rule_declares_chain(text, is_sec_action);
+        let declares_chain = failed_rule_declares_chain(text, is_sec_action, in_chain);
         self.dropping_chain = declares_chain;
         self.open_chain_phase = declares_chain.then_some(DEFAULT_PHASE);
     }
@@ -1723,7 +1723,7 @@ fn classify_unquoted_operator(token: &str) -> UnquotedOperatorArity {
 /// Whether a failed `SecRule`'s raw line declares the `chain` action in its
 /// actions argument (ignoring words inside `msg:`, operator operands, stray
 /// trailing tokens, or `#` comments). `SecAction` directives do not chain.
-fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
+fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -> bool {
     if is_sec_action {
         return false;
     }
@@ -1731,22 +1731,43 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
     let mut i = 0;
     let mut tokens: Vec<(String, Option<u8>)> = Vec::new();
     while i < bytes.len() {
-        // Skip horizontal whitespace and backslash line continuations.
+        // Match `Lexer::skip_whitespace` and stray-backslash handling verbatim:
+        // skip any non-line-terminator Unicode whitespace (`' '`, `'\t'`, lone
+        // `'\r'`, NBSP `U+00A0`, etc.), backslash line continuations, and stray
+        // backslashes that do not begin a word.
         while i < bytes.len() {
-            match bytes[i] {
-                b' ' | b'\t' => i += 1,
-                b'\\' if bytes.get(i + 1) == Some(&b'\n') => i += 2,
-                b'\\' if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') => {
+            let ch = text[i..].chars().next().unwrap();
+            if ch.is_whitespace() && !lexer::is_line_terminator(ch) {
+                i += ch.len_utf8();
+            } else if ch == '\\' {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
                     i += 3;
+                } else {
+                    let starts_word = text[i..]
+                        .chars()
+                        .find(|&c| c != '\\')
+                        .is_some_and(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '#'));
+                    if !starts_word {
+                        i += 1;
+                    } else {
+                        break;
+                    }
                 }
-                _ => break,
+            } else {
+                break;
             }
         }
-        if i >= bytes.len() || matches!(bytes[i], b'\n' | b'\r' | b'#') {
+        if i >= bytes.len() {
             break;
         }
-        if matches!(bytes[i], b'"' | b'\'') {
-            let quote = bytes[i];
+        let first = text[i..].chars().next().unwrap();
+        if lexer::is_line_terminator(first) || first == '#' {
+            break;
+        }
+        if matches!(first, '"' | '\'') {
+            let quote = first as u8;
             i += 1;
             let start = i;
             while i < bytes.len() {
@@ -1769,8 +1790,8 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
         } else {
             let mut word = String::new();
             while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'\\' {
+                let ch = text[i..].chars().next().unwrap();
+                if ch == '\\' {
                     if bytes.get(i + 1) == Some(&b'\n') {
                         i += 2;
                         continue;
@@ -1780,20 +1801,38 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
                         continue;
                     }
                 }
-                // Match `Lexer::read_word` for variables (`tokens[0]`) and
-                // operator (`tokens[1]`): only attach `'...'` after `:`, never
-                // `"..."` (so `ARGS:foo"@badop 1"` splits cleanly). For
-                // action-position tokens (`tokens.len() >= 2`), also keep
-                // `:"..."` attached inside unquoted action lists
-                // (`id:100,msg:"bad,chain"`).
-                let attach_quote =
-                    word.contains(':') && (b == b'\'' || (b == b'"' && tokens.len() >= 2));
-                if attach_quote {
-                    let q = b as char;
-                    word.push(q);
+                // Match `Lexer::read_word` verbatim for variables (`tokens[0]`)
+                // and operator (`tokens[1]`): attach `'...'` after `:` with NO
+                // backslash escaping (so `ARGS:'c:\'` ends at the closing `'`),
+                // and never attach `"..."` (so `ARGS:foo"@badop 1"` and
+                // `foo:"id:100,chain"` split on `"` just like `Lexer`).
+                // For action-position tokens (`tokens.len() >= 2`), allow `\'`
+                // escapes inside unquoted `:'...'` (`id:100,msg:'Don\'t,chain'`).
+                if ch == '\'' && word.contains(':') && tokens.len() < 2 {
+                    word.push(ch);
                     i += 1;
-                    while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
-                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    while i < bytes.len() {
+                        let c = text[i..].chars().next().unwrap();
+                        if lexer::is_line_terminator(c) {
+                            break;
+                        }
+                        word.push(c);
+                        i += c.len_utf8();
+                        if c == '\'' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if tokens.len() >= 2 && ch == '\'' && word.contains(':') {
+                    word.push(ch);
+                    i += 1;
+                    while i < bytes.len() {
+                        let c = text[i..].chars().next().unwrap();
+                        if lexer::is_line_terminator(c) {
+                            break;
+                        }
+                        if c == '\\' && i + 1 < bytes.len() {
                             word.push('\\');
                             i += 1;
                             let escaped = text[i..].chars().next().unwrap();
@@ -1801,19 +1840,17 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
                             i += escaped.len_utf8();
                             continue;
                         }
-                        let ch = text[i..].chars().next().unwrap();
-                        word.push(ch);
-                        i += ch.len_utf8();
-                        if ch == q {
+                        word.push(c);
+                        i += c.len_utf8();
+                        if c == '\'' {
                             break;
                         }
                     }
                     continue;
                 }
-                if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'#') {
+                if ch.is_whitespace() || matches!(ch, '"' | '\'' | '#') {
                     break;
                 }
-                let ch = text[i..].chars().next().unwrap();
                 word.push(ch);
                 i += ch.len_utf8();
             }
@@ -1824,48 +1861,113 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
         return false;
     }
 
+    let summarize_action_slice =
+        |raw: &str, outer_quote: Option<u8>| -> action::RawActionsSummary {
+            let lexed = if outer_quote.is_some() {
+                std::borrow::Cow::Owned(unescape_quoted_like_lexer(raw))
+            } else {
+                std::borrow::Cow::Borrowed(raw)
+            };
+            if let Ok(actions) = action::parse_actions(&lexed) {
+                let has_chain = actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Flow(FlowAction::Chain)));
+                let has_known_non_chain = actions
+                    .iter()
+                    .any(|a| !matches!(a, Action::Flow(FlowAction::Chain)))
+                    || (!has_chain && !lexed.trim().is_empty());
+                return action::RawActionsSummary {
+                    has_chain,
+                    has_known_non_chain,
+                    item_count: actions.len(),
+                    unclosed_quote: false,
+                };
+            }
+            let mut s = action::scan_raw_actions(raw, outer_quote);
+            if s.unclosed_quote && outer_quote.is_some() {
+                let s_lexed = action::scan_raw_actions(&lexed, None);
+                if !s_lexed.unclosed_quote {
+                    s = s_lexed;
+                }
+            }
+            s
+        };
+
+    let extract_candidate = |idx: usize| -> Option<(std::borrow::Cow<'_, str>, Option<u8>, usize)> {
+        let (raw, outer_quote) = tokens.get(idx)?;
+        if outer_quote.is_some() {
+            return Some((
+                std::borrow::Cow::Borrowed(raw.as_str()),
+                *outer_quote,
+                idx + 1,
+            ));
+        }
+        let mut next = idx + 1;
+        let mut joined: Option<String> = None;
+        while next < tokens.len()
+            && tokens[next].1.is_none()
+            && (joined.as_deref().unwrap_or(raw.as_str()).ends_with(',')
+                || tokens[next].0.starts_with(','))
+        {
+            let buf = joined.get_or_insert_with(|| raw.clone());
+            buf.push(' ');
+            buf.push_str(&tokens[next].0);
+            next += 1;
+        }
+        let text = match joined {
+            Some(buf) => std::borrow::Cow::Owned(buf),
+            None => std::borrow::Cow::Borrowed(raw.as_str()),
+        };
+        Some((text, None, next))
+    };
+
     let eval_action_at = |idx: usize| -> bool {
-        let Some((raw, outer_quote)) = tokens.get(idx) else {
+        let Some((raw, outer_quote, _)) = extract_candidate(idx) else {
             return false;
         };
-        if let Some(q) = outer_quote {
-            let lexed = unescape_quoted_like_lexer(raw);
-            action::actions_declare_chain_lexed(&lexed)
-                .unwrap_or_else(|| action::actions_declare_chain_raw(raw, Some(*q)))
+        summarize_action_slice(&raw, outer_quote).has_chain
+    };
+
+    // Handle space-separated negation (`SecRule ARGS ! "@rx foo" "id:1,chain"`
+    // and `SecRule ARGS ! "@contains foo,chain"` with no actions token).
+    let op_idx = if tokens[1].1.is_none() && tokens[1].0 == "!" {
+        if tokens.len() >= 4 || tokens[2].0.trim_start().starts_with('@') {
+            2
         } else {
-            // Re-join unquoted comma-separated action tokens (`id:100, phase:1, chain`)
-            // while stopping before any unrelated trailing non-comma token.
-            let mut joined = raw.clone();
-            let mut next = idx + 1;
-            while next < tokens.len()
-                && tokens[next].1.is_none()
-                && (joined.ends_with(',') || tokens[next].0.starts_with(','))
-            {
-                joined.push(' ');
-                joined.push_str(&tokens[next].0);
-                next += 1;
+            let s = summarize_action_slice(&tokens[2].0, tokens[2].1);
+            if s.has_known_non_chain {
+                1
+            } else {
+                2
             }
-            action::actions_declare_chain_raw(&joined, None)
         }
-    };
-
-    let looks_like_unquoted_actions = |(raw, outer_quote): &(String, Option<u8>)| -> bool {
-        outer_quote.is_none()
-            && (raw.contains(':') || raw.contains(','))
-            && action::starts_with_known_action(raw)
-    };
-
-    // Handle space-separated negation (`SecRule ARGS ! "@rx foo" "id:1,chain"`).
-    let op_idx = if tokens[1].1.is_none() && tokens[1].0 == "!" && tokens.len() >= 4 {
-        2
     } else {
         1
     };
+    if tokens.len() <= op_idx + 1 {
+        return false;
+    }
     if tokens[op_idx].1.is_some() {
         // Quoted operator (`"@op arg"`): actions are strictly `tokens[op_idx + 1]`.
         return eval_action_at(op_idx + 1);
     }
-    let last = tokens.len() - 1;
+
+    let scan_action_candidates = |start: usize| -> bool {
+        let mut idx = start;
+        let mut saw_bare_chain = false;
+        while let Some((raw, outer_quote, next_idx)) = extract_candidate(idx) {
+            let s = summarize_action_slice(&raw, outer_quote);
+            if s.has_known_non_chain {
+                return s.has_chain;
+            }
+            if in_chain && s.has_chain && s.item_count == 1 {
+                saw_bare_chain = true;
+            }
+            idx = next_idx;
+        }
+        saw_bare_chain
+    };
+
     match classify_unquoted_operator(&tokens[op_idx].0) {
         UnquotedOperatorArity::KnownNoArg => {
             // Known no-argument operator (`@geoLookup`, `@detectSQLi`, etc.):
@@ -1873,48 +1975,15 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
             eval_action_at(op_idx + 1)
         }
         UnquotedOperatorArity::KnownWithArg => {
-            // Known operand-requiring operator (`@pm foo bar "id:1,chain"`,
-            // `@ipMatch 10.0.0.1 192.168.1.1 "..."`): actions sit after one or
-            // more operand words (`idx >= op_idx + 2`). Prefer a trailing
-            // quoted actions token; otherwise look for an unquoted token that
-            // begins with a recognized ModSecurity action name.
-            if last >= op_idx + 2 && tokens[last].1.is_some() {
-                return eval_action_at(last);
-            }
-            for (idx, tok) in tokens.iter().enumerate().skip(op_idx + 2) {
-                if looks_like_unquoted_actions(tok) {
-                    return eval_action_at(idx);
-                }
-            }
-            false
+            // Known operand-requiring operator: actions sit after at least one
+            // operand word (`idx >= op_idx + 2`). Pick the first recognized
+            // action list rather than jumping blindly to `tokens[last]`.
+            scan_action_candidates(op_idx + 2)
         }
         UnquotedOperatorArity::Unknown => {
-            // Unknown unquoted operator (`@badop` or bare regex):
-            // - 3 tokens (`op_idx + 2 == tokens.len()`): actions can only be
-            //   `tokens[op_idx + 1]` (quoted or recognized unquoted action).
-            // - 4+ tokens: may have an operand (`@badop "foo,chain" "id:1,deny"`,
-            //   `@badop http://example.com "id:1,chain"`), so prefer a trailing
-            //   quoted token at `>= op_idx + 2`, then a recognized unquoted
-            //   action list at `>= op_idx + 2`, and only fall back to a quoted
-            //   `tokens[op_idx + 1]` if it starts with a recognized action name.
-            if tokens.len() == op_idx + 2 {
-                let tok = &tokens[op_idx + 1];
-                return (tok.1.is_some() || looks_like_unquoted_actions(tok))
-                    && eval_action_at(op_idx + 1);
-            }
-            if last >= op_idx + 2 && tokens[last].1.is_some() {
-                return eval_action_at(last);
-            }
-            for (idx, tok) in tokens.iter().enumerate().skip(op_idx + 2) {
-                if looks_like_unquoted_actions(tok) {
-                    return eval_action_at(idx);
-                }
-            }
-            let first_after = &tokens[op_idx + 1];
-            if first_after.1.is_some() && action::starts_with_known_action(&first_after.0) {
-                return eval_action_at(op_idx + 1);
-            }
-            false
+            // Unknown unquoted operator (`@badop` or bare regex): may take zero
+            // or more operand tokens before the action list (`idx >= op_idx + 1`).
+            scan_action_candidates(op_idx + 1)
         }
     }
 }

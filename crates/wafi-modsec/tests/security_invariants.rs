@@ -1667,3 +1667,190 @@ fn pass6_base64_and_parser_chain_invariants() {
         );
     }
 }
+
+#[test]
+fn pass7_base64_and_parser_chain_invariants() {
+    // P7-1 & P7-2: OpenSSL MIME (`openssl base64 -d`) whitespace/1024-byte
+    // leading-line skipping and OpenSSL NO_NL (`openssl base64 -d -A`) raw
+    // 1024-byte `B64_BLOCK_SIZE2` chunk padding parity.
+    let ms_b64 = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule ARGS_POST:payload \"@contains <script>\" \"id:9710,phase:2,deny,status:403\"",
+    )
+    .unwrap();
+    let long_1024_line = format!("{}\nPHNjcmlwdD4=\n", "A".repeat(1024));
+    let long_1023_crlf = format!("{}\r\nPHNjcmlwdD4=\r\n", "A".repeat(1023));
+    let bad_pad_leading = format!("{}==\nPHNjcmlwdD4=\n", "A".repeat(1021));
+    let nonl_chunk_pad2 = format!("{}AA==PHNjcmlwdD4=", "A".repeat(1020));
+    let nonl_chunk_pad1 = format!("{}AAA=PHNjcmlwdD4=", "A".repeat(1020));
+    let nonl_chunk_val = format!("{}YQ==PHNjcmlwdD4=", "A".repeat(1020));
+    let b64_cases: Vec<(&str, &str)> = vec![
+        (
+            "HEADER!\r\nPHN jcmlwdD4=\r\n",
+            "P7-1 OpenSSL MIME internal SP inside Base64 line",
+        ),
+        (
+            "HEADER!\r\n\tPHN\tjcmlwdD4=\r\n",
+            "P7-1 OpenSSL MIME leading/internal HTAB inside Base64 line",
+        ),
+        (
+            "AAAA\x0b\r\nPHNjcmlwdD4=\r\n",
+            "P7-1 OpenSSL MIME rejects 0x0B VT line as invalid",
+        ),
+        (
+            "AAAA\x0c\r\nPHNjcmlwdD4=\r\n",
+            "P7-1 OpenSSL MIME rejects 0x0C FF line as invalid",
+        ),
+        (
+            &long_1024_line,
+            "P7-1 OpenSSL MIME skips >=1024-byte leading Base64 line",
+        ),
+        (
+            &long_1023_crlf,
+            "P7-1 OpenSSL MIME skips 1023+CR=1024-byte leading line",
+        ),
+        (
+            &bad_pad_leading,
+            "P7-1 OpenSSL MIME skips misaligned == leading line",
+        ),
+        (
+            &nonl_chunk_pad2,
+            "P7-2 OpenSSL -A 1024-byte chunk trailing AA== padding",
+        ),
+        (
+            &nonl_chunk_pad1,
+            "P7-2 OpenSSL -A 1024-byte chunk trailing AAA= padding",
+        ),
+        (
+            &nonl_chunk_val,
+            "P7-2 OpenSSL -A 1024-byte chunk trailing YQ== padding",
+        ),
+    ];
+    for (encoded, label) in b64_cases {
+        let body = format!(
+            "--b71\r\nContent-Disposition: form-data; name=\"payload\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--b71--\r\n"
+        );
+        let mut tx = ms_b64.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b71")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "Base64 differential failed for: {label}"
+        );
+    }
+
+    // P7-3, P7-4, P7-5: `failed_rule_declares_chain` exact Lexer parity,
+    // `parse_actions` + `opened_escaped` fallback, 3-link middle-chain bare
+    // `chain`, bare `!` negation, and P5-5 top-level preservation.
+    let ms_chain = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P7-3a: `tokens[0]` `:'...'` has NO backslash escaping in `Lexer::read_word`
+        // (`ARGS:'c:\'` ends at `'`), so `"id:9730,...,chain"` is recognized.
+        r#"SecRule ARGS:'c:\' "@badop 1" "id:9730,phase:1,deny,chain""#,
+        "\n",
+        r#"    SecRule ARGS:c_p73a "@streq ok" "t:none""#,
+        "\n",
+        // P7-3b: VT (`\x0b`) and FF (`\x0c`) are whitespace (not line terminators) in Lexer.
+        "SecRule ARGS:x\x0b@badop\x0b\"id:9731,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:c_p73b \"@streq ok\" \"t:none\"\n",
+        "SecRule ARGS:x\x0c@badop\x0c\"id:9732,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:c_p73c \"@streq ok\" \"t:none\"\n",
+        // P7-3c: Stray `\` before whitespace or `"` is skipped by Lexer.
+        "SecRule ARGS:x \"@badop 1\" \\ \"id:9733,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:c_p73d \"@streq ok\" \"t:none\"\n",
+        "SecRule ARGS:x \"@badop 1\" \\\"id:9734,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:c_p73e \"@streq ok\" \"t:none\"\n",
+        // P7-3d: Comma-joined unquoted action list with spaces after commas.
+        "SecRule ARGS:x \"@badop 1\" id:9735, phase:1, deny, chain\n",
+        "    SecRule ARGS:c_p73f \"@streq ok\" \"t:none\"\n",
+        // P7-4a: Single-quoted outer with `msg:\'a,chain,b\'` (both valid & broken sibling action).
+        r#"SecRule ARGS:x "@badop 1" 'id:9740,phase:1,deny,msg:\'a,chain,b\''"#,
+        "\n",
+        r#"SecRule ARGS:k_p74a "@streq boom" "id:9741,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:x "@badop 1" 'id:9742,phase:1,deny,badaction_xyz,msg:\'a,chain,b\''"#,
+        "\n",
+        r#"SecRule ARGS:k_p74b "@streq boom" "id:9743,phase:1,deny,status:403""#,
+        "\n",
+        // P7-4b: Double-quoted outer with `msg:'Don\'t, chain'` (and single-quoted
+        // mirror with `msg:"Don\"t, chain"`) alongside a broken sibling action.
+        r#"SecRule ARGS:x "@badop 1" "id:9744,phase:1,deny,badaction_xyz,msg:'Don\'t, chain'""#,
+        "\n",
+        r#"SecRule ARGS:k_p74c "@streq boom" "id:9745,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:x "@badop 1" 'id:97441,phase:1,deny,badaction_xyz,msg:"Don\"t, chain"'"#,
+        "\n",
+        r#"SecRule ARGS:k_p74d "@streq boom" "id:97451,phase:1,deny,status:403""#,
+        "\n",
+        // P7-4c: Single-quoted outer with `msg:\'a,b\',chain` IS a real chain.
+        r#"SecRule ARGS:x "@badop 1" 'id:9746,phase:1,deny,badaction_xyz,msg:\'a,b\',chain'"#,
+        "\n",
+        r#"    SecRule ARGS:c_p74d "@streq ok" "t:none""#,
+        "\n",
+        // P7-5a: 3-link chain whose middle link fails with bare `"chain"` — grandchild dropped,
+        // following standalone rule preserved.
+        "SecRule ARGS:a \"@streq 1\" \"id:9750,phase:1,deny,status:403,chain\"\n",
+        "    SecRule ARGS:b \"@badop 1\" \"chain\"\n",
+        "        SecRule ARGS:c_p75a \"@streq ok\" \"t:none\"\n",
+        "SecRule ARGS:k_p75a \"@streq boom\" \"id:9751,phase:1,deny,status:403\"\n",
+        // P7-5b: 3-link chain whose middle link has unquoted bare `chain` after multi-word op.
+        "SecRule ARGS:a \"@streq 1\" \"id:9752,phase:1,deny,status:403,chain\"\n",
+        "    SecRule ARGS:b @badop foo chain\n",
+        "        SecRule ARGS:c_p75b \"@streq ok\" \"t:none\"\n",
+        "SecRule ARGS:k_p75b \"@streq boom\" \"id:9753,phase:1,deny,status:403\"\n",
+        // P7-5c: Top-level `SecRule ARGS @contains supply chain` (P5-5 preserved: NOT a chain).
+        "SecRule ARGS @contains supply chain\n",
+        "SecRule ARGS:k_p75c \"@streq boom\" \"id:9754,phase:1,deny,status:403\"\n",
+        // P7-5d: Bare `!` negation with non-chain operator arg containing `,chain`.
+        "SecRule ARGS ! \"@badop foo,chain\" \"id:9755,phase:1,deny\"\n",
+        "SecRule ARGS:k_p75d \"@streq boom\" \"id:9756,phase:1,deny,status:403\"\n",
+    ))
+    .unwrap();
+
+    for uri in [
+        "/?k_p74a=boom",
+        "/?k_p74b=boom",
+        "/?k_p74c=boom",
+        "/?k_p74d=boom",
+        "/?k_p75a=boom",
+        "/?k_p75b=boom",
+        "/?k_p75c=boom",
+        "/?k_p75d=boom",
+    ] {
+        let mut tx = ms_chain.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P7-3/4/5: standalone rule must NOT be dropped ({uri})"
+        );
+    }
+    for uri in [
+        "/?c_p73a=ok",
+        "/?c_p73b=ok",
+        "/?c_p73c=ok",
+        "/?c_p73d=ok",
+        "/?c_p73e=ok",
+        "/?c_p73f=ok",
+        "/?c_p74d=ok",
+        "/?c_p75a=ok",
+        "/?c_p75b=ok",
+    ] {
+        let mut tx = ms_chain.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert!(
+            tx.intervention().is_none(),
+            "P7-3/4/5: child/grandchild of failed chained rule must be dropped ({uri})"
+        );
+    }
+}
