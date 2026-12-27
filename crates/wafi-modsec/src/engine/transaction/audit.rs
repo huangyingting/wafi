@@ -5044,14 +5044,19 @@ fn mask_multipart_bodies_into(
         tail_dirty_tail,
     ];
     let mut seen: HashSet<String> = HashSet::new();
-    let mut selected: Vec<String> = Vec::with_capacity(192);
+    let mut selected: Vec<(usize, String)> = Vec::with_capacity(192);
     let max_groups = pools.iter().map(Vec::len).max().unwrap_or(0);
     for g in 0..max_groups {
-        for pool in &pools {
-            if let Some(group) = pool.get(g) {
-                for b in group {
+        let max_variants = pools
+            .iter()
+            .filter_map(|p| p.get(g).map(Vec::len))
+            .max()
+            .unwrap_or(0);
+        for v in 0..max_variants {
+            for (pool_idx, pool) in pools.iter().enumerate() {
+                if let Some(b) = pool.get(g).and_then(|group| group.get(v)) {
                     if seen.insert(b.clone()) {
-                        selected.push(b.clone());
+                        selected.push((pool_idx, b.clone()));
                     }
                 }
             }
@@ -5145,16 +5150,155 @@ fn line_starts_content_disposition(line: &[u8]) -> Option<bool> {
     }
 }
 
+/// Select up to `total_cap` fallback candidates with per-pool fairness:
+/// Pass 1 guarantees the first candidate from every distinct `pool_idx`
+/// (preventing high-fanout decoy groups in one pool from evicting another
+/// pool's primary boundary), Pass 2 adds the last candidate from each pool
+/// (preserving tail winners), and Pass 3 fills remaining capacity from head
+/// and tail.
+fn select_fair_fallback<T: Copy + PartialEq>(items: &[(usize, T)], total_cap: usize) -> Vec<T> {
+    let mut out: Vec<T> = Vec::with_capacity(items.len().min(total_cap));
+    let mut seen_first_pool: HashSet<usize> = HashSet::new();
+    for &(pool_idx, val) in items {
+        if out.len() >= total_cap {
+            return out;
+        }
+        if seen_first_pool.insert(pool_idx) && !out.contains(&val) {
+            out.push(val);
+        }
+    }
+    let mut seen_last_pool: HashSet<usize> = HashSet::new();
+    for &(pool_idx, val) in items.iter().rev() {
+        if out.len() >= total_cap {
+            return out;
+        }
+        if seen_last_pool.insert(pool_idx) && !out.contains(&val) {
+            out.push(val);
+        }
+    }
+    let mut lo = 0usize;
+    let mut hi = items.len();
+    while lo < hi && out.len() < total_cap {
+        let val = items[lo].1;
+        lo += 1;
+        if !out.contains(&val) {
+            out.push(val);
+            if out.len() >= total_cap {
+                break;
+            }
+        }
+        if lo < hi {
+            hi -= 1;
+            let tail_val = items[hi].1;
+            if !out.contains(&tail_val) {
+                out.push(tail_val);
+            }
+        }
+    }
+    out
+}
+
+/// Disjoint per-CD-span memoization cache + path-compressed skip pointers for
+/// permanently false spans, bounding total header parsing across all queries
+/// on one span list to `<= 2*|raw|`.
+struct CdSpanCache {
+    full: Vec<Option<bool>>,
+    clipped: HashMap<(usize, usize), bool>,
+    skip_false: Vec<usize>,
+}
+
+impl CdSpanCache {
+    fn new(len: usize) -> Self {
+        Self {
+            full: vec![None; len],
+            clipped: HashMap::new(),
+            skip_false: (0..len).map(|i| i + 1).collect(),
+        }
+    }
+
+    fn flush_visited(visited: &mut Vec<usize>, skip: &mut [usize], target: usize) {
+        for v in visited.drain(..) {
+            skip[v] = target;
+        }
+    }
+
+    fn check(
+        &mut self,
+        spans: &[(usize, usize, bool)],
+        raw: &[u8],
+        lenient_blanks: &[(usize, usize)],
+        matcher: &SanitiseArgMatcher,
+        part_start: usize,
+        hdr_end: usize,
+    ) -> bool {
+        let mut idx = spans.partition_point(|&(start, _, _)| start < part_start);
+        let mut visited_false: Vec<usize> = Vec::new();
+        let mut matched = false;
+        while idx < spans.len() {
+            let (cd_start, cd_end, has_leading_ws) = spans[idx];
+            if cd_start >= hdr_end {
+                Self::flush_visited(&mut visited_false, &mut self.skip_false, idx);
+                break;
+            }
+            if has_leading_ws && cd_start != part_start {
+                Self::flush_visited(&mut visited_false, &mut self.skip_false, idx);
+                idx += 1;
+                continue;
+            }
+            let is_match = if cd_end <= hdr_end {
+                if let Some(cached) = self.full[idx] {
+                    cached
+                } else {
+                    let m = extract_multipart_field_names(&raw[cd_start..cd_end])
+                        .iter()
+                        .any(|name| matcher.matches(name));
+                    self.full[idx] = Some(m);
+                    m
+                }
+            } else {
+                *self.clipped.entry((idx, hdr_end)).or_insert_with(|| {
+                    extract_multipart_field_names(&raw[cd_start..hdr_end])
+                        .iter()
+                        .any(|name| matcher.matches(name))
+                })
+            };
+            if is_match {
+                Self::flush_visited(&mut visited_false, &mut self.skip_false, idx);
+                matched = true;
+                break;
+            }
+            if cd_end <= hdr_end && !has_leading_ws {
+                // Only path-compress spans that contain no internal lenient
+                // blank line (so their full evaluation is invariant across all
+                // lenient, LF-only, and strict queries).
+                let lb_idx = lenient_blanks.partition_point(|&(bs, _)| bs <= cd_start);
+                let has_internal_blank = lenient_blanks
+                    .get(lb_idx)
+                    .is_some_and(|&(bs, _)| bs < cd_end);
+                if !has_internal_blank {
+                    visited_false.push(idx);
+                    idx = self.skip_false[idx];
+                    continue;
+                }
+            }
+            Self::flush_visited(&mut visited_false, &mut self.skip_false, idx);
+            idx += 1;
+        }
+        Self::flush_visited(&mut visited_false, &mut self.skip_false, idx);
+        matched
+    }
+}
+
 /// Mask sensitive multipart fields across ALL candidate `boundaries` in a
 /// single `O(|raw|)` body pass (handling `\r\n`, `\n`, and bare `\r` line
-/// endings, trailing-whitespace / all-whitespace boundaries, head+tail bounded
+/// endings, trailing-whitespace / all-whitespace boundaries, per-pool-fair
 /// multiline & >256-byte fallbacks, a reversed trie for non-LF preamble first
-/// boundaries, `O(log |raw|)` blank-line lookup, and disjoint per-header
-/// memoization bounding total `extract_multipart_field_names` work to `<= 2*|raw|`).
+/// boundaries, `O(log |raw|)` blank-line lookup, and dual disjoint per-header
+/// memoization bounding total `extract_multipart_field_names` work to `<= 4*|raw|`).
 fn mask_multipart_boundaries_single_pass(
     raw: &[u8],
     out: &mut [u8],
-    boundaries: &[String],
+    boundaries: &[(usize, String)],
     matcher: &SanitiseArgMatcher,
 ) {
     if raw.len() < 3 || boundaries.is_empty() {
@@ -5163,22 +5307,24 @@ fn mask_multipart_boundaries_single_pass(
     // RFC 2046 max boundary is 70 bytes; bound trie entries at 256 bytes so
     // trie construction stays small even on adversarial multi-KB headers.
     const MAX_PREAMBLE_TRIE_BOUNDARY_LEN: usize = 256;
-    const FALLBACK_HEAD_OR_TAIL_CAP: usize = 12;
+    // Exceeds the 70 boundary pools so every pool is guaranteed at least one
+    // fallback slot regardless of variant fanout in other pools.
+    const FALLBACK_TOTAL_CAP: usize = 96;
     let mut active: Vec<&[u8]> = Vec::new();
     let mut candidate_map: HashMap<&[u8], usize> = HashMap::new();
     let mut preamble_trie = ReversedBoundaryTrie::new();
-    let mut all_long_preamble: Vec<usize> = Vec::new();
-    let mut all_multiline: Vec<&str> = Vec::new();
+    let mut all_long_preamble: Vec<(usize, usize)> = Vec::new();
+    let mut all_multiline: Vec<(usize, &str)> = Vec::new();
     let mut cand_trailing_ws: Vec<usize> = Vec::new();
     let mut trie_trailing_ws: Vec<usize> = Vec::new();
 
-    for b in boundaries {
+    for (pool_idx, b) in boundaries {
         let bytes = b.as_bytes();
         if bytes.is_empty() || bytes.len() + 2 > raw.len() {
             continue;
         }
         if bytes.iter().any(|&c| c == b'\r' || c == b'\n') {
-            all_multiline.push(b.as_str());
+            all_multiline.push((*pool_idx, b.as_str()));
             continue;
         }
         let trailing_ws = bytes
@@ -5194,7 +5340,7 @@ fn mask_multipart_boundaries_single_pass(
             preamble_trie.insert(bytes, bid);
             trie_trailing_ws.push(trailing_ws);
         } else {
-            all_long_preamble.push(bid);
+            all_long_preamble.push((*pool_idx, bid));
         }
     }
     cand_trailing_ws.sort_unstable();
@@ -5202,37 +5348,13 @@ fn mask_multipart_boundaries_single_pass(
     trie_trailing_ws.sort_unstable();
     trie_trailing_ws.dedup();
 
-    // Keep BOTH first N AND last N (deduplicated) multiline and >256-byte
-    // boundaries so head-pool decoys can never evict tail-pool Tomcat winners
-    // or isolated primary pools.
-    let mut multiline_fallback: Vec<&str> = Vec::with_capacity(FALLBACK_HEAD_OR_TAIL_CAP * 2);
-    for &b in all_multiline
-        .iter()
-        .take(FALLBACK_HEAD_OR_TAIL_CAP)
-        .chain(all_multiline.iter().rev().take(FALLBACK_HEAD_OR_TAIL_CAP))
-    {
-        if !multiline_fallback.contains(&b) {
-            multiline_fallback.push(b);
-        }
-    }
-    let mut long_preamble_fallback: Vec<usize> = Vec::with_capacity(FALLBACK_HEAD_OR_TAIL_CAP * 2);
-    for &bid in all_long_preamble
-        .iter()
-        .take(FALLBACK_HEAD_OR_TAIL_CAP)
-        .chain(
-            all_long_preamble
-                .iter()
-                .rev()
-                .take(FALLBACK_HEAD_OR_TAIL_CAP),
-        )
-    {
-        if !long_preamble_fallback.contains(&bid) {
-            long_preamble_fallback.push(bid);
-        }
-    }
+    let multiline_fallback = select_fair_fallback(&all_multiline, FALLBACK_TOTAL_CAP);
+    let long_preamble_fallback = select_fair_fallback(&all_long_preamble, FALLBACK_TOTAL_CAP);
 
     for b in multiline_fallback {
-        mask_multipart_for_boundary(raw, out, b, matcher);
+        if wafi_common::find::sub(raw, b.as_bytes()).is_some() {
+            mask_multipart_for_boundary(raw, out, b, matcher);
+        }
     }
     if active.is_empty() {
         return;
@@ -5248,12 +5370,20 @@ fn mask_multipart_boundaries_single_pass(
     let mut lenient_blanks: Vec<(usize, usize)> = Vec::new();
     let mut lf_only_blanks: Vec<(usize, usize)> = Vec::new();
     let mut strict_crlf_blanks: Vec<(usize, usize)> = Vec::new();
-    // Pairwise-disjoint logical `Content-Disposition` spans: `(start, end, has_leading_ws)`.
-    // Each span ends at the next strict `\r\n\r\n` blank line, next CRLF-preceded
-    // non-folded header containing `:`, next non-folded `Content-Disposition` line,
-    // or EOF, so `sum(end - start) <= |raw|`.
-    let mut cd_spans: Vec<(usize, usize, bool)> = Vec::new();
-    let mut open_cd_idx: Option<usize> = None;
+    // Dual pairwise-disjoint logical `Content-Disposition` span lists:
+    // - `cd_spans_crlf`: strict-CRLF regime (never split by bare `\r`/`\n`
+    //   embedded `Content-Disposition:` lines or decoy `--` lines), closing
+    //   only on `\r\n\r\n` or CRLF-preceded non-folded headers.
+    // - `cd_spans_lenient`: per-part lenient regime that closes on any blank
+    //   line or boundary line so a new part's leading-WS header
+    //   (`\x0b`/`\x0c`/` `/` \t` + `Content-Disposition:`) always starts a
+    //   fresh span at `part_start` instead of being absorbed into a prior
+    //   headerless part's span.
+    let mut cd_spans_crlf: Vec<(usize, usize, bool)> = Vec::new();
+    let mut open_crlf: Option<usize> = None;
+    let mut cd_spans_lenient: Vec<(usize, usize, bool)> = Vec::new();
+    let mut open_lenient: Option<usize> = None;
+    let mut long_preamble_part_starts: Vec<usize> = Vec::new();
 
     // Pre-scan non-LF first boundary for rare >256-byte boundaries (`\r\n`, `\n`, or bare `\r`).
     for &bid in &long_preamble_fallback {
@@ -5291,10 +5421,13 @@ fn mask_multipart_boundaries_single_pass(
                 if has_crlf_in_raw && eol_is_crlf {
                     strict_occ[bid].push((start, false, next_after));
                 }
+                long_preamble_part_starts.push(next_after);
                 break;
             }
         }
     }
+    long_preamble_part_starts.sort_unstable();
+    long_preamble_part_starts.dedup();
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum BreakKind {
@@ -5304,6 +5437,7 @@ fn mask_multipart_boundaries_single_pass(
         Cr,
     }
     let mut prev_break = BreakKind::Start;
+    let mut prev_line_was_boundary = false;
     let mut line_start = 0usize;
     while line_start < raw.len() {
         let (content_end, next_line_start, has_line_break, cur_break) =
@@ -5323,7 +5457,21 @@ fn mask_multipart_boundaries_single_pass(
         let has_crlf = cur_break == BreakKind::Crlf;
         let prev_is_crlf = matches!(prev_break, BreakKind::Start | BreakKind::Crlf);
         let line_slice = &raw[line_start..content_end];
+        let is_part_start =
+            prev_line_was_boundary || long_preamble_part_starts.binary_search(&line_start).is_ok();
+        let line_starts_folded_ws = line_slice
+            .first()
+            .is_some_and(|&b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c));
+        let line_cd = if has_line_break && content_end == line_start {
+            None
+        } else {
+            line_starts_content_disposition(line_slice)
+        };
+        let line_has_colon = !(has_line_break && content_end == line_start)
+            && wafi_common::find::byte(b':', line_slice).is_some();
 
+        // Update strict-CRLF span list (`cd_spans_crlf`): never split by bare
+        // `\r`/`\n` embedded `Content-Disposition:` lines or decoy `--` lines.
         if has_line_break && content_end == line_start {
             lenient_blanks.push((line_start, next_line_start));
             if matches!(cur_break, BreakKind::Lf | BreakKind::Crlf)
@@ -5333,33 +5481,57 @@ fn mask_multipart_boundaries_single_pass(
             }
             if has_crlf && line_start >= 2 && prev_break == BreakKind::Crlf {
                 strict_crlf_blanks.push((line_start - 2, next_line_start));
-                if let Some(open) = open_cd_idx.take() {
-                    cd_spans[open].1 = line_start - 2;
+                if let Some(open) = open_crlf.take() {
+                    cd_spans_crlf[open].1 = line_start - 2;
                 }
             }
-        } else if open_cd_idx.is_some()
-            && line_slice
-                .first()
-                .is_some_and(|&b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c))
-        {
-            // Keep the open `Content-Disposition` span alive across folded
-            // continuations (including ` Content-Disposition: ...` and C
-            // `isspace` `\x0b`/`\x0c` continuations).
-        } else if let Some(has_leading_ws) = line_starts_content_disposition(line_slice) {
-            if let Some(open) = open_cd_idx.take() {
-                cd_spans[open].1 = line_start;
+        } else if open_crlf.is_some() && prev_break != BreakKind::Crlf {
+            // Bare `\r` or `\n` inside a CRLF header never ends or splits the
+            // open `Content-Disposition` span (even if followed by `Content-Disposition:`).
+        } else if open_crlf.is_some() && line_starts_folded_ws {
+            // Keep open across folded continuations (` `, `\t`, `\x0b`, `\x0c`).
+        } else if let Some(has_leading_ws) = line_cd {
+            if let Some(open) = open_crlf.take() {
+                cd_spans_crlf[open].1 = line_start;
             }
-            open_cd_idx = Some(cd_spans.len());
-            cd_spans.push((line_start, raw.len(), has_leading_ws));
-        } else if open_cd_idx.is_some()
-            && prev_break == BreakKind::Crlf
-            && wafi_common::find::byte(b':', line_slice).is_some()
+            open_crlf = Some(cd_spans_crlf.len());
+            cd_spans_crlf.push((line_start, raw.len(), has_leading_ws));
+        } else if open_crlf.is_some() && line_has_colon {
+            if let Some(open) = open_crlf.take() {
+                cd_spans_crlf[open].1 = line_start;
+            }
+        }
+
+        // Update per-part lenient span list (`cd_spans_lenient`): closes on
+        // part starts, any blank line, and boundary lines so a new part's
+        // leading-WS `Content-Disposition:` always opens at `part_start`.
+        if is_part_start {
+            if let Some(open) = open_lenient.take() {
+                cd_spans_lenient[open].1 = line_start;
+            }
+        }
+        if has_line_break && content_end == line_start {
+            if let Some(open) = open_lenient.take() {
+                cd_spans_lenient[open].1 = line_start;
+            }
+        } else if open_lenient.is_some() && line_starts_folded_ws {
+            // Folded continuation inside the current part.
+        } else if let Some(has_leading_ws) = line_cd {
+            let keep_leading_ws_open = open_lenient
+                .is_some_and(|open| cd_spans_lenient[open].2 && prev_break != BreakKind::Crlf);
+            if !keep_leading_ws_open {
+                if let Some(open) = open_lenient.take() {
+                    cd_spans_lenient[open].1 = line_start;
+                }
+                open_lenient = Some(cd_spans_lenient.len());
+                cd_spans_lenient.push((line_start, raw.len(), has_leading_ws));
+            }
+        } else if open_lenient.is_some()
+            && matches!(prev_break, BreakKind::Crlf | BreakKind::Lf)
+            && line_has_colon
         {
-            // Only a CRLF-preceded non-folded subsequent header closes the
-            // current `Content-Disposition` span so bare `\r`/`\n` inside a
-            // filename before `a:b` cannot truncate the span.
-            if let Some(open) = open_cd_idx.take() {
-                cd_spans[open].1 = line_start;
+            if let Some(open) = open_lenient.take() {
+                cd_spans_lenient[open].1 = line_start;
             }
         }
 
@@ -5368,6 +5540,7 @@ fn mask_multipart_boundaries_single_pass(
             trimmed_end -= 1;
         }
         let avail_ws = content_end - trimmed_end;
+        let mut line_matched_boundary = false;
 
         if content_end >= line_start + 2 && &raw[line_start..line_start + 2] == b"--" {
             if has_line_break {
@@ -5381,6 +5554,7 @@ fn mask_multipart_boundaries_single_pass(
                     }
                     let token = &raw[line_start + 2..end];
                     if let Some(&bid) = candidate_map.get(token) {
+                        line_matched_boundary = true;
                         lenient_occ[bid].push((line_start, false, next_line_start));
                         if has_crlf_in_raw
                             && has_crlf
@@ -5396,6 +5570,7 @@ fn mask_multipart_boundaries_single_pass(
                 if &token[token.len() - 2..] == b"--" {
                     let closing_key = &token[..token.len() - 2];
                     if let Some(&bid) = candidate_map.get(closing_key) {
+                        line_matched_boundary = true;
                         lenient_occ[bid].push((line_start, true, next_line_start));
                         if has_crlf_in_raw && prev_is_crlf && (has_crlf || !has_line_break) {
                             strict_occ[bid].push((line_start, true, next_line_start));
@@ -5418,6 +5593,7 @@ fn mask_multipart_boundaries_single_pass(
                     if start_rel == 0 {
                         return;
                     }
+                    line_matched_boundary = true;
                     let abs_start = line_start + start_rel;
                     if lenient_occ[bid].is_empty() {
                         lenient_occ[bid].push((abs_start, false, next_line_start));
@@ -5429,85 +5605,45 @@ fn mask_multipart_boundaries_single_pass(
             }
         }
 
+        if line_matched_boundary {
+            if let Some(open) = open_lenient.take() {
+                cd_spans_lenient[open].1 = if cd_spans_lenient[open].0 < line_start {
+                    line_start
+                } else {
+                    content_end
+                };
+            }
+        }
+
+        prev_line_was_boundary = line_matched_boundary;
         prev_break = cur_break;
         line_start = next_line_start;
     }
 
-    if cd_spans.is_empty() {
+    if cd_spans_crlf.is_empty() && cd_spans_lenient.is_empty() {
         return;
     }
 
-    // Disjoint per-CD-span memoization + path-compressed skip pointers for
-    // permanently false spans, bounding total header parsing to `<= 2*|raw|`
-    // and total span traversal to `O(K + |cd_spans|)` even when `K` candidate
-    // boundaries all precede a single multi-MB continuation block.
-    let mut cd_match_full: Vec<Option<bool>> = vec![None; cd_spans.len()];
-    let mut cd_match_clipped: HashMap<(usize, usize), bool> = HashMap::new();
-    let mut skip_false: Vec<usize> = (0..cd_spans.len()).map(|i| i + 1).collect();
+    let mut crlf_cache = CdSpanCache::new(cd_spans_crlf.len());
+    let mut lenient_cache = CdSpanCache::new(cd_spans_lenient.len());
     let mut mask_intervals: Vec<(usize, usize)> = Vec::new();
 
-    let flush_visited = |visited: &mut Vec<usize>, skip: &mut [usize], target: usize| {
-        for v in visited.drain(..) {
-            skip[v] = target;
-        }
-    };
-
     let mut check_header = |part_start: usize, hdr_end: usize| -> bool {
-        let mut idx = cd_spans.partition_point(|&(start, _, _)| start < part_start);
-        let mut visited_false: Vec<usize> = Vec::new();
-        let mut matched = false;
-        while idx < cd_spans.len() {
-            let (cd_start, cd_end, has_leading_ws) = cd_spans[idx];
-            if cd_start >= hdr_end {
-                flush_visited(&mut visited_false, &mut skip_false, idx);
-                break;
-            }
-            if has_leading_ws && cd_start != part_start {
-                flush_visited(&mut visited_false, &mut skip_false, idx);
-                idx += 1;
-                continue;
-            }
-            let is_match = if cd_end <= hdr_end {
-                if let Some(cached) = cd_match_full[idx] {
-                    cached
-                } else {
-                    let m = extract_multipart_field_names(&raw[cd_start..cd_end])
-                        .iter()
-                        .any(|name| matcher.matches(name));
-                    cd_match_full[idx] = Some(m);
-                    m
-                }
-            } else {
-                *cd_match_clipped.entry((idx, hdr_end)).or_insert_with(|| {
-                    extract_multipart_field_names(&raw[cd_start..hdr_end])
-                        .iter()
-                        .any(|name| matcher.matches(name))
-                })
-            };
-            if is_match {
-                flush_visited(&mut visited_false, &mut skip_false, idx);
-                matched = true;
-                break;
-            }
-            if cd_end <= hdr_end && !has_leading_ws {
-                // Only path-compress spans that contain no internal lenient
-                // blank line (so their full evaluation is invariant across all
-                // lenient, LF-only, and strict queries).
-                let lb_idx = lenient_blanks.partition_point(|&(bs, _)| bs <= cd_start);
-                let has_internal_blank = lenient_blanks
-                    .get(lb_idx)
-                    .is_some_and(|&(bs, _)| bs < cd_end);
-                if !has_internal_blank {
-                    visited_false.push(idx);
-                    idx = skip_false[idx];
-                    continue;
-                }
-            }
-            flush_visited(&mut visited_false, &mut skip_false, idx);
-            idx += 1;
-        }
-        flush_visited(&mut visited_false, &mut skip_false, idx);
-        matched
+        crlf_cache.check(
+            &cd_spans_crlf,
+            raw,
+            &lenient_blanks,
+            matcher,
+            part_start,
+            hdr_end,
+        ) || lenient_cache.check(
+            &cd_spans_lenient,
+            raw,
+            &lenient_blanks,
+            matcher,
+            part_start,
+            hdr_end,
+        )
     };
 
     let mut collect_pass = |occ: &[(usize, bool, usize)], strict_crlf: bool| {

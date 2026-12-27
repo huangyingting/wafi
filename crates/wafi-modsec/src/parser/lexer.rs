@@ -176,9 +176,11 @@ fn is_known_directive_keyword(lower: &str) -> bool {
 
 /// Whether `rest` (immediately following a `\`+newline) begins with a
 /// recognized ModSecurity directive keyword (skipping any horizontal
-/// whitespace such as space, tab, form-feed, or NBSP).
+/// whitespace such as space, tab, form-feed, or NBSP, but never crossing `\r`
+/// so repeated bare `\r` bytes stay strictly `O(N)`).
 pub(super) fn line_starts_with_directive(rest: &str) -> bool {
-    let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() && !is_line_terminator(c));
+    let trimmed =
+        rest.trim_start_matches(|c: char| c.is_whitespace() && !is_line_terminator(c) && c != '\r');
     let end = trimmed
         .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '#'))
         .unwrap_or(trimmed.len());
@@ -187,6 +189,19 @@ pub(super) fn line_starts_with_directive(rest: &str) -> bool {
         return false;
     }
     is_known_directive_keyword(&word.to_ascii_lowercase())
+}
+
+/// Whether a `#` comment should continue across trailing `\`+newline lines
+/// (matching libmodsecurity v3's commented-out directive syntax such as
+/// `#SecAction \`, `# SecRule ARGS \`, and `#SecActionX \`, while never
+/// swallowing rules after mid-line `#` comments or ordinary prose comments like
+/// `# Security note: ... \`, `# Section 1 \`, `# Secret \`).
+fn is_continued_sec_comment(at_line_start: bool, after_hash: &str) -> bool {
+    if !at_line_start {
+        return false;
+    }
+    let bytes = after_hash.trim_start_matches([' ', '\t']).as_bytes();
+    bytes.len() >= 4 && &bytes[..3] == b"Sec" && bytes[3].is_ascii_uppercase()
 }
 
 /// Whether the text immediately after a closing `open_quote` on a continued
@@ -198,11 +213,16 @@ pub(super) fn line_starts_with_directive(rest: &str) -> bool {
 /// - one or more balanced quoted arguments (`"..."` / `'...'`, adjacent or
 ///   whitespace-separated) followed by EOL, continuation, or `#` comment; or
 /// - horizontal whitespace followed by a recognized ModSecurity action name
-///   (unquoted actions list such as `id:100,phase:2,deny`).
+///   (unquoted actions list such as `id:100,phase:2,deny`, not ending in a
+///   closing `open_quote` like `SecAction " id:100,phase:1,deny"`).
 ///
 /// Rejects ordinary comments containing quotes (`# enable "WAF`, `# ""`,
 /// `# note "foo"`).
-fn tail_follows_closing_outer_quote(tail: &str) -> bool {
+fn tail_follows_closing_outer_quote(
+    tail: &str,
+    open_quote: char,
+    allow_quoted_action_arg: bool,
+) -> bool {
     let bytes = tail.as_bytes();
     let mut pos = 0usize;
     let mut has_ws = false;
@@ -348,23 +368,36 @@ fn tail_follows_closing_outer_quote(tail: &str) -> bool {
             .unwrap_or(rest.len());
         let name = &rest[..name_end];
         if !name.is_empty() && super::action::is_known_action_name(name) {
-            return true;
+            // Do not mistake an action-taking directive whose quoted argument
+            // begins with whitespace + action name (`SecAction " id:1,..."`)
+            // for a closing outer quote followed by unquoted actions.
+            if !allow_quoted_action_arg {
+                return true;
+            }
+            let line_end = rest
+                .find(|c: char| is_line_terminator(c) || c == '\r' || c == '#')
+                .unwrap_or(rest.len());
+            if !rest[..line_end].trim_end().ends_with(open_quote) {
+                return true;
+            }
         }
     }
     false
 }
 
-/// Whether the text after `#` on a quote-less directive line actually closes
-/// an outer `open_quote` from the prior line (e.g.
-/// `SecRuleEngine Off #" "id:14205,phase:2,deny"`,
-/// `SecRuleEngine Off #' "id:14205,phase:2,deny"`,
-/// `SecRuleEngine Off #"`, `SecRuleEngine Off #" id:100,phase:2,deny`, or
-/// `SecRuleEngine Off #"\`), as opposed to an ordinary comment containing a
-/// stray quote (`# enable "WAF`, `# ""`).
+/// Whether the text after `#` on a directive continuation line contains an
+/// unpaired (odd-count) `open_quote` whose tail matches a closing outer quote
+/// (e.g. `SecRuleEngine Off #" "id:14205,phase:2,deny"`,
+/// `SecRuleEngine 'Off' #"`, `SecRuleUpdateActionById 100 "allow" # "`,
+/// `SecRuleEngine Off #" id:100,phase:2,deny`, or `SecRuleEngine Off #"\`),
+/// while ignoring paired quotes in comments (`# note "foo"`, `# ""`) and
+/// stray prose quotes (`# enable "WAF`).
 fn comment_tail_closes_open_quote(after_hash: &str, open_quote: char) -> bool {
     let mut chars = after_hash.char_indices().peekable();
     let mut escaped = false;
     let mut prev: Option<char> = None;
+    let mut quote_count = 0usize;
+    let mut any_closing_tail = false;
     while let Some((idx, c)) = chars.next() {
         if escaped {
             escaped = false;
@@ -392,12 +425,21 @@ fn comment_tail_closes_open_quote(after_hash: &str, open_quote: char) -> bool {
                 && prev.is_some_and(|p| p.is_ascii_alphanumeric())
                 && next.is_some_and(|n| n.is_ascii_alphanumeric());
             if !mid_word_apostrophe {
-                return tail_follows_closing_outer_quote(&after_hash[idx + c.len_utf8()..]);
+                quote_count += 1;
+                if !any_closing_tail
+                    && tail_follows_closing_outer_quote(
+                        &after_hash[idx + c.len_utf8()..],
+                        open_quote,
+                        false,
+                    )
+                {
+                    any_closing_tail = true;
+                }
             }
         }
         prev = Some(c);
     }
-    false
+    !quote_count.is_multiple_of(2) && any_closing_tail
 }
 
 /// Whether `rest` (immediately after `\`+newline while inside an open
@@ -420,6 +462,18 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
     if !line_starts_with_directive(rest) {
         return false;
     }
+    let directive_takes_actions = {
+        let trimmed = rest
+            .trim_start_matches(|c: char| c.is_whitespace() && !is_line_terminator(c) && c != '\r');
+        let end = trimmed
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(trimmed.len());
+        let name = &trimmed[..end];
+        name.eq_ignore_ascii_case("SecRule")
+            || name.eq_ignore_ascii_case("SecAction")
+            || name.eq_ignore_ascii_case("SecDefaultAction")
+            || name.eq_ignore_ascii_case("SecRuleUpdateActionById")
+    };
 
     let bytes = rest.as_bytes();
     let limit = bytes.len().min(MAX_SCAN_BYTES);
@@ -429,7 +483,7 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
     // escape `\'`. Double-quoted strings always use `read_quoted_string` rules
     // (`is_attached = false`).
     let mut active_quote: Option<(char, bool)> = None;
-    let mut saw_any_quote = false;
+    let mut saw_open_quote = false;
     let mut at_token_start = true;
     let mut after_closed_quote = false;
     let mut seen_colon_in_token = false;
@@ -566,7 +620,7 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
             break;
         }
         if c == '#' {
-            if !saw_any_quote && comment_tail_closes_open_quote(&rest[i + 1..], open_quote) {
+            if comment_tail_closes_open_quote(&rest[i + 1..], open_quote) {
                 return false;
             }
             break;
@@ -590,10 +644,26 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
                 prev = Some(c);
                 continue;
             }
+            // Before opening a new quoted argument on this continuation line,
+            // check if this first unescaped `open_quote` actually closes the
+            // outer wrapped string (e.g. `SecRuleUpdateActionById 100 allow " # "`
+            // or `SecRuleEngine Off " id:100,phase:2,deny"`).
+            if c == open_quote
+                && !saw_open_quote
+                && tail_follows_closing_outer_quote(
+                    &rest[i + clen..],
+                    open_quote,
+                    directive_takes_actions,
+                )
+            {
+                return false;
+            }
             if at_token_start || after_closed_quote || prev_was_colon || opens_xml_quote {
                 let is_attached = c == '\'' && !at_token_start && !after_closed_quote;
                 active_quote = Some((c, is_attached));
-                saw_any_quote = true;
+                if c == open_quote {
+                    saw_open_quote = true;
+                }
                 if is_attached {
                     cur_word.push(c);
                 } else {
@@ -613,7 +683,9 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
             // one containing `:`, e.g. `SecAction a:b)" "id:100,..."` or
             // `SecRuleEngine Off" "id:100,..."`) closes the outer open quote
             // when what follows matches a closing-quote tail.
-            if c == open_quote && tail_follows_closing_outer_quote(&rest[i + clen..]) {
+            if c == open_quote
+                && tail_follows_closing_outer_quote(&rest[i + clen..], open_quote, false)
+            {
                 return false;
             }
             // `Lexer::read_word_with_mode` always terminates an unquoted word
@@ -621,7 +693,9 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
             // `SecRule REQUEST_URI"@contains /x" "id:100,..."`).
             if c == '"' {
                 active_quote = Some(('"', false));
-                saw_any_quote = true;
+                if c == open_quote {
+                    saw_open_quote = true;
+                }
                 cur_word.clear();
                 item_start = 0;
                 paren_depth = 0;
@@ -948,7 +1022,15 @@ pub(super) fn word_starts_single_quoted_span(
 /// (matching `read_word_with_mode`), and a closing `'` encountered after `#`
 /// must sit at a clean delimiter boundary rather than a mid-word apostrophe
 /// (`# don't`).
-fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> bool {
+/// Returns `None` when `quote` closes on the current logical line, or
+/// `Some(scanned_len)` with the relative byte offset reached when no valid
+/// closing quote exists (allowing `skip_to_end_of_line` to memoize unclosed
+/// spans in `O(N)` total time).
+fn quote_closes_on_logical_line_until(
+    ahead: &str,
+    quote: char,
+    is_attached: bool,
+) -> Option<usize> {
     let mut chars = ahead.char_indices().peekable();
     let mut escaped = false;
     let mut saw_hash = false;
@@ -962,13 +1044,14 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
             if c == '\n' {
                 crossed_cont = true;
                 let rest = chars.peek().map_or("", |&(next_idx, _)| &ahead[next_idx..]);
-                let trimmed = rest
-                    .trim_start_matches(|ch: char| ch.is_whitespace() && !is_line_terminator(ch));
+                let trimmed = rest.trim_start_matches(|ch: char| {
+                    ch.is_whitespace() && !is_line_terminator(ch) && ch != '\r'
+                });
                 if saw_hash_before_cont && trimmed.starts_with('#') {
                     crossed_hash_cont = true;
                 }
                 if line_is_standalone_directive(trimmed, quote) {
-                    return false;
+                    return Some(idx);
                 }
                 prev = Some('\n');
                 continue;
@@ -979,24 +1062,24 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
                     crossed_cont = true;
                     let rest = chars.peek().map_or("", |&(next_idx, _)| &ahead[next_idx..]);
                     let trimmed = rest.trim_start_matches(|ch: char| {
-                        ch.is_whitespace() && !is_line_terminator(ch)
+                        ch.is_whitespace() && !is_line_terminator(ch) && ch != '\r'
                     });
                     if saw_hash_before_cont && trimmed.starts_with('#') {
                         crossed_hash_cont = true;
                     }
                     if line_is_standalone_directive(trimmed, quote) {
-                        return false;
+                        return Some(idx);
                     }
                     prev = Some('\n');
                     continue;
                 }
                 // Bare `\r` is never a line continuation.
-                return false;
+                return Some(idx);
             }
             if is_line_terminator(c) {
                 // Unicode line terminators (`U+0085`, `U+2028`, `U+2029`) are
                 // never escaped by `\`.
-                return false;
+                return Some(idx);
             }
             if !is_attached {
                 prev = Some(c);
@@ -1015,7 +1098,7 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
                 && (ahead[idx + 1..].starts_with('\n')
                     || line_starts_with_directive(&ahead[idx + 1..])))
         {
-            return false;
+            return Some(idx);
         }
         if c == quote {
             let next = chars.peek().map(|&(_, n)| n);
@@ -1027,7 +1110,10 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
                     prev = Some(c);
                     continue;
                 }
-                return tail_follows_closing_outer_quote(&ahead[idx + c.len_utf8()..]);
+                if tail_follows_closing_outer_quote(&ahead[idx + c.len_utf8()..], quote, false) {
+                    return None;
+                }
+                return Some(idx);
             }
             if is_attached && saw_hash {
                 let after = &ahead[idx + c.len_utf8()..];
@@ -1038,10 +1124,10 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
                 let mid_word = prev.is_some_and(|p| p.is_ascii_alphanumeric())
                     && next.is_some_and(|n| n.is_ascii_alphanumeric());
                 if mid_word || !clean_delim {
-                    return false;
+                    return Some(idx);
                 }
             }
-            return true;
+            return None;
         }
         if c == '#' {
             saw_hash = true;
@@ -1051,7 +1137,7 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
         }
         prev = Some(c);
     }
-    false
+    Some(ahead.len())
 }
 
 /// Whether ModSecurity v3 accepts `c` between tokens or as part of a line
@@ -1391,13 +1477,14 @@ impl<'a> Lexer<'a> {
                 }
                 '#' => {
                     // Comment - skip to end of line. As v3's scanner, a
-                    // commented-out directive (`#SecAction \`, `# SecRule
-                    // ARGS \`: `Sec` after the `#` and any blanks) goes on
-                    // over the lines its trailing backslashes continue, as
-                    // CRS 2's setup file comments out whole directives.
-                    let directive = self.source[self.offset + 1..]
-                        .trim_start_matches([' ', '\t'])
-                        .starts_with("Sec");
+                    // line-start commented-out directive (`#SecAction \`,
+                    // `# SecRule ARGS \`: `Sec` + uppercase after `#` and any
+                    // blanks at line start) continues over trailing-backslash
+                    // lines, as CRS 2's setup file comments out whole directives.
+                    let directive = is_continued_sec_comment(
+                        self.at_line_start,
+                        &self.source[self.offset + 1..],
+                    );
                     let mut last = '#';
                     while let Some(c) = self.peek() {
                         if is_line_terminator(c) {
@@ -1617,6 +1704,11 @@ impl<'a> Lexer<'a> {
         // never escape `\'`, whereas double-quoted strings always use
         // `read_quoted_string` rules (`is_attached = false`).
         let mut in_quote: Option<(char, bool)> = None;
+        // Per-mode unclosed-tail watermarks keeping `skip_to_end_of_line`
+        // strictly `O(N)` on lines containing thousands of `\"` / `\'` escapes.
+        let mut no_close_dq_until = 0usize;
+        let mut no_close_sq_until = 0usize;
+        let mut no_close_attached_sq_until = 0usize;
         while let Some(c) = self.peek() {
             if is_line_terminator(c) {
                 self.advance_separator();
@@ -1699,10 +1791,21 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             if c == '#' {
+                let directive =
+                    is_continued_sec_comment(self.at_line_start, &self.source[self.offset + 1..]);
+                let mut last = '#';
                 while let Some(ch) = self.peek() {
                     if is_line_terminator(ch) {
                         self.advance_separator();
+                        if directive && last == '\\' {
+                            last = ch;
+                            continue;
+                        }
                         break;
+                    }
+                    if ch == '\r' && self.source[self.offset + 1..].starts_with('\n') {
+                        self.advance();
+                        continue;
                     }
                     if self.is_bare_cr_before_directive() {
                         self.advance_separator();
@@ -1712,6 +1815,7 @@ impl<'a> Lexer<'a> {
                         self.at_logical_line_start = true;
                         break;
                     }
+                    last = ch;
                     self.advance();
                 }
                 break;
@@ -1721,8 +1825,17 @@ impl<'a> Lexer<'a> {
                 // a standalone `QuotedString` token (`is_attached = false`),
                 // even mid-word (`BAD_VAR"@rx a#\`) or adjacent (`"@rx a""id:..."`).
                 self.advance();
-                if quote_closes_on_logical_line(&self.source[self.offset..], '"', false) {
-                    in_quote = Some(('"', false));
+                if self.offset >= no_close_dq_until {
+                    match quote_closes_on_logical_line_until(
+                        &self.source[self.offset..],
+                        '"',
+                        false,
+                    ) {
+                        None => in_quote = Some(('"', false)),
+                        Some(rel_end) => {
+                            no_close_dq_until = self.offset.saturating_add(rel_end);
+                        }
+                    }
                 }
                 at_token_start = false;
                 after_closed_quote = false;
@@ -1752,9 +1865,22 @@ impl<'a> Lexer<'a> {
                         paren_depth = 0;
                         bracket_depth = 0;
                     }
-                    if quote_closes_on_logical_line(&self.source[self.offset..], '\'', is_attached)
-                    {
-                        in_quote = Some(('\'', is_attached));
+                    let watermark = if is_attached {
+                        &mut no_close_attached_sq_until
+                    } else {
+                        &mut no_close_sq_until
+                    };
+                    if self.offset >= *watermark {
+                        match quote_closes_on_logical_line_until(
+                            &self.source[self.offset..],
+                            '\'',
+                            is_attached,
+                        ) {
+                            None => in_quote = Some(('\'', is_attached)),
+                            Some(rel_end) => {
+                                *watermark = self.offset.saturating_add(rel_end);
+                            }
+                        }
                     }
                     at_token_start = false;
                     after_closed_quote = false;

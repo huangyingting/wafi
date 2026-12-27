@@ -3540,3 +3540,239 @@ fn pass16_parser_invariants() {
         "P16-1 EOL-closing quote must NOT be misclassified as standalone `SecRuleEngine Off`"
     );
 }
+
+/// Pass-17 adversarial parser & lexer security invariants (P17-1..P17-8):
+/// - P17-1: Opposite-quote tokens (`SecRuleEngine 'Off' #"`,
+///   `SecRuleUpdateActionById 100 allow " # "`) inside multiline quoted
+///   directives must NOT disarm the `#` outer-quote close check.
+/// - P17-2: Local unescaped-closer lookahead in `scan_raw_actions` eliminates
+///   global parity inversion across `msg:'foo\',...,logdata:'bar\''`,
+///   `tag:user's`, `tag:a,bad'`, and double-quoted inner quotes.
+/// - P17-3: `scan_action_candidates` prevents unquoted operand quotes
+///   (`msg:'x`) from swallowing trailing quoted or `id:` unquoted action lists.
+/// - P17-4: `alt_exposes_at_op_and_actions` rejects splitting valid
+///   single-quoted variable keys containing `@op` + actions.
+/// - P17-5, P17-6, P17-7: Linear `O(N)` bounds on bare `\r` runs, repeated
+///   unclosed `\"`, and repeated `"log "` starter words.
+/// - P17-8: `#Sec[A-Z]...\ ` continuation requires start-of-line + uppercase
+///   4th byte (blocking `# Security...\`, mid-line `# SecRule \`, and
+///   `skip_to_end_of_line` desync), and `validate_inline_secrule` rejects
+///   trailing `\` continuations.
+#[test]
+fn pass17_parser_invariants() {
+    // P17-1a: Opposite single quotes before `#"` inside double-quoted
+    // multiline directive must fail closed (NOT execute `SecRuleEngine 'Off'`).
+    let p17_1a = "SecRuleEngine On\n\
+                  SecDefaultAction \"phase:2,pass,\\\n\
+                  SecRuleEngine 'Off' #\"\n\
+                  SecRule ARGS:x \"@streq 1\" \"id:17101,phase:1,deny,status:403\"\n";
+    assert!(
+        ModSecurity::from_string(p17_1a).is_err(),
+        "P17-1a `SecRuleEngine 'Off' #\"` must fail closed, not disable engine"
+    );
+
+    // P17-1b: Double-quoted argument before `# "` inside double-quoted
+    // multiline directive must fail closed (NOT execute `SecRuleUpdateActionById`).
+    let p17_1b = "SecRuleEngine On\n\
+                  SecRule ARGS:x \"@streq 1\" \"id:17102,phase:1,deny,status:403\"\n\
+                  SecDefaultAction \"phase:2,pass,\\\n\
+                  SecRuleUpdateActionById 17102 allow \\\" # \"\n";
+    assert!(
+        ModSecurity::from_string(p17_1b).is_err(),
+        "P17-1b `SecRuleUpdateActionById ... # \"` must fail closed"
+    );
+
+    // P17-1c: Unescaped opposite quotes in `SecRuleUpdateActionById 17103 allow " # "`
+    // inside single-quoted multiline directive must NOT downgrade rule 17103.
+    let p17_1c = "SecRuleEngine On\n\
+                  SecRule ARGS:x \"@streq 1\" \"id:17103,phase:1,deny,status:403\"\n\
+                  SecDefaultAction 'phase:2,pass,\\\n\
+                  SecRuleUpdateActionById 17103 allow \" # '\n";
+    assert!(
+        ModSecurity::from_string(p17_1c).is_err(),
+        "P17-1c `SecRuleUpdateActionById ... \" # '` must fail closed"
+    );
+
+    // P17-1d: Quoted arg + unpaired trailing `# "` (`SecRuleUpdateActionById 17104 "allow" # "`)
+    // and non-action directive with `" id:..."` (`SecRuleEngine Off " id:17105,phase:1,deny"`)
+    // must both fail closed.
+    let p17_1d = "SecRuleEngine On\n\
+                  SecRule ARGS:x \"@streq 1\" \"id:17104,phase:1,deny,status:403\"\n\
+                  SecDefaultAction \"phase:2,pass,\\\n\
+                  SecRuleUpdateActionById 17104 \"allow\" # \"\n";
+    assert!(
+        ModSecurity::from_string(p17_1d).is_err(),
+        "P17-1d `SecRuleUpdateActionById 17104 \"allow\" # \"` must fail closed"
+    );
+    let p17_1e = "SecRuleEngine On\n\
+                  SecDefaultAction \"phase:2,pass,\\\n\
+                  SecRuleEngine Off \" id:17105,phase:1,deny\"\n\
+                  SecRule ARGS:x \"@streq 1\" \"id:17106,phase:1,deny,status:403\"\n";
+    assert!(
+        ModSecurity::from_string(p17_1e).is_err(),
+        "P17-1e `SecRuleEngine Off \" id:...\"` must fail closed"
+    );
+
+    // P17-2, P17-3, P17-4, P17-8 combined chain/comment-recovery verification.
+    let ms = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P17-2a: Escaped `\'` before `chain` + later `logdata:'bar\''` -> IS a chain.
+        r#"SecRule ARGS:x "@badop 1" "id:17201,phase:1,deny,badact,msg:'foo\',chain,logdata:'bar\''""#,
+        "\n\t",
+        r#"SecRule ARGS:c_p172a "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:c_p172a "@streq 1" "id:17211,phase:1,deny,status:403""#,
+        "\n",
+        // P17-2b: Escaped `\'` closes `msg`, `chain` is inside `logdata:'b,chain,c\''` -> NOT a chain.
+        r#"SecRule ARGS:x "@badop 1" "id:17202,phase:1,deny,badact,msg:'a\',logdata:'b,chain,c\''""#,
+        "\n",
+        r#"SecRule ARGS:k_p172b "@streq 1" "id:17212,phase:1,deny,status:403""#,
+        "\n",
+        // P17-2c: Escaped `\'` before `chain` + later bare apostrophe `tag:user's` -> IS a chain.
+        r#"SecRule ARGS:x "@badop 1" "id:17203,phase:1,deny,badact,msg:'foo\',chain,tag:user's""#,
+        "\n\t",
+        r#"SecRule ARGS:c_p172c "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:c_p172c "@streq 1" "id:17213,phase:1,deny,status:403""#,
+        "\n",
+        // P17-2d: Single-quoted outer with `msg:"foo\",chain,logdata:"bar\""` -> IS a chain.
+        r#"SecRule ARGS:x "@badop 1" 'id:17204,phase:1,deny,badact,msg:"foo\",chain,logdata:"bar\""'"#,
+        "\n\t",
+        r#"SecRule ARGS:c_p172d "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:c_p172d "@streq 1" "id:17214,phase:1,deny,status:403""#,
+        "\n",
+        // P17-2e: Escaped `\'` before `chain` + `tag:a,bad'` (intervening known `tag:`) -> IS a chain.
+        r#"SecRule ARGS:x "@badop 1" "id:17205,phase:1,deny,badact,msg:'foo\',chain,tag:a,bad'""#,
+        "\n\t",
+        r#"SecRule ARGS:c_p172e "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:c_p172e "@streq 1" "id:17215,phase:1,deny,status:403""#,
+        "\n",
+        // P17-3a: Unquoted `msg:'x` in `@pm` operand must NOT swallow trailing `"id:...,chain" # note'`.
+        r#"SecRule ARGS:x @pm msg:'x "id:17301,phase:1,deny,badact,chain" # note'"#,
+        "\n\t",
+        r#"SecRule ARGS:c_p173a "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:c_p173a "@streq 1" "id:17311,phase:1,deny,status:403""#,
+        "\n",
+        // P17-3b: Unquoted `msg:'x` must NOT swallow `id:17302,...,chain,tag:b'`.
+        r#"SecRule ARGS:x @pm msg:'x id:17302,phase:1,deny,badact,chain,tag:b'"#,
+        "\n\t",
+        r#"SecRule ARGS:c_p173b "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:c_p173b "@streq 1" "id:17312,phase:1,deny,status:403""#,
+        "\n",
+        // P17-3c: Clean non-EOL `msg:'x ... msg:'` must NOT jump over enclosed `id:17303,...,chain`.
+        r#"SecRule ARGS:x @pm msg:'x id:17303,phase:1,deny,badact,msg:' foo',chain"#,
+        "\n\t",
+        r#"SecRule ARGS:c_p173c "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:c_p173c "@streq 1" "id:17313,phase:1,deny,status:403""#,
+        "\n",
+        // P17-3d: Unquoted `msg:'x` must NOT swallow standalone trailing quoted `"id:...,chain,msg:'a'"`.
+        r#"SecRule ARGS:x @pm msg:'x "id:17304,phase:1,deny,badact,chain,msg:'a'""#,
+        "\n\t",
+        r#"SecRule ARGS:c_p173d "@streq 1" "allow""#,
+        "\n",
+        r#"SecRule ARGS:c_p173d "@streq 1" "id:17314,phase:1,deny,status:403""#,
+        "\n",
+        // P17-4: Valid single-quoted variable key containing `"@rx b" "id:17401,chain"`
+        // followed by a failed non-chain rule must NOT falsely mark it as chained.
+        r#"SecRule ARGS:'a "@rx b" "id:17401,phase:1,deny,chain"' "@badop 1" "id:17402,phase:1,deny""#,
+        "\n",
+        r#"SecRule ARGS:k_p174 "@streq 1" "id:17403,phase:1,deny,status:403""#,
+        "\n",
+        // P17-8a: `# Security note \` at line start is NOT a `#Sec[A-Z]` directive comment.
+        "# Security note \\\n",
+        r#"SecRule ARGS:k_p178a "@streq 1" "id:17801,phase:1,deny,status:403""#,
+        "\n",
+        // P17-8b: Mid-line `# SecRule \` does NOT continue onto the next rule.
+        r#"SecAction "id:17802,phase:1,pass" # SecRule \"#,
+        "\n",
+        r#"SecRule ARGS:k_p178b "@streq 1" "id:17803,phase:1,deny,status:403""#,
+        "\n",
+        // P17-8c: `skip_to_end_of_line` after a failed rule stays in sync on `# Security note \`.
+        r#"SecRule ARGS:x "@badop 1" "id:17804,phase:1,deny" # Security note \"#,
+        "\n",
+        r#"SecRule ARGS:k_p178c "@streq 1" "id:17805,phase:1,deny,status:403""#,
+        "\n",
+    ))
+    .unwrap();
+
+    // Every `c_p17*` had a dropped `allow` child followed by a standalone 403 rule;
+    // every `k_p17*` is a standalone 403 rule that must NOT be swallowed.
+    for key in [
+        "c_p172a", "k_p172b", "c_p172c", "c_p172d", "c_p172e", "c_p173a", "c_p173b", "c_p173c",
+        "c_p173d", "k_p174", "k_p178a", "k_p178b", "k_p178c",
+    ] {
+        let mut tx = ms.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "Pass-17 invariant failed for key {key}"
+        );
+    }
+
+    // P17-8d: `validate_inline_secrule` must reject trailing `\` continuations.
+    assert!(
+        wafi_modsec::parser::validate_inline_secrule("#SecAction \\").is_err(),
+        "P17-8d `#SecAction \\` must be rejected by validate_inline_secrule"
+    );
+    assert!(
+        wafi_modsec::parser::validate_inline_secrule(
+            r#"SecRule ARGS:x "@streq 1" "id:17899,phase:1,deny" \"#
+        )
+        .is_err(),
+        "P17-8d trailing `\\` on SecRule must be rejected by validate_inline_secrule"
+    );
+
+    // P17-5, P17-6, P17-7: O(N) timing bounds on adversarial parser/lexer DoS inputs.
+    let start = std::time::Instant::now();
+
+    // P17-5: 50,000 bare `\r` inside a multiline quoted directive.
+    let p17_5 = format!(
+        "SecRuleEngine On\nSecDefaultAction \"phase:2,pass,\\\n{}SecRuleEngine Off\"\n",
+        "\r".repeat(50_000)
+    );
+    let _ = ModSecurity::from_string(&p17_5);
+
+    // P17-6: 30,000 repeated `\"` on a failed rule line skipped by `skip_to_end_of_line`.
+    let p17_6 = format!(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:x \"@badop 1\" {}\n\
+         SecRule ARGS:k_p176 \"@streq 1\" \"id:17601,phase:1,deny,status:403\"\n",
+        "\\\"".repeat(30_000)
+    );
+    let ms_p176 = ModSecurity::from_string(&p17_6).unwrap();
+    let mut tx6 = ms_p176.new_transaction();
+    tx6.process_uri("/?k_p176=1", "GET", "HTTP/1.1").unwrap();
+    tx6.process_request_headers().unwrap();
+    assert_eq!(tx6.intervention().map(|i| i.status), Some(403), "P17-6");
+
+    // P17-7: 15,000 repeated `"log "` starter words before a failed chained rule.
+    let p17_7 = format!(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:x @pm {}id:17701,phase:1,deny,badact,chain\n\
+         \tSecRule ARGS:c_p177 \"@streq 1\" \"allow\"\n\
+         SecRule ARGS:c_p177 \"@streq 1\" \"id:17702,phase:1,deny,status:403\"\n",
+        "log ".repeat(15_000)
+    );
+    let ms_p177 = ModSecurity::from_string(&p17_7).unwrap();
+    let mut tx7 = ms_p177.new_transaction();
+    tx7.process_uri("/?c_p177=1", "GET", "HTTP/1.1").unwrap();
+    tx7.process_request_headers().unwrap();
+    assert_eq!(tx7.intervention().map(|i| i.status), Some(403), "P17-7");
+
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "P17-5/P17-6/P17-7 O(N) DoS regression tests took {:?} (expected < 2s)",
+        start.elapsed()
+    );
+}

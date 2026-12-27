@@ -140,6 +140,18 @@ pub fn validate_inline_secrule(rule: &str) -> Result<u64> {
         }
     }
 
+    // Reject trailing backslash continuations (`#SecAction \`, `... \`) so
+    // concatenating independently validated inline rules with `\n` can never
+    // swallow or comment out a subsequent rule.
+    if rule.trim_end().ends_with('\\') {
+        return Err(Error::Parse {
+            message: "inline SecRule must not end with a trailing backslash continuation"
+                .to_string(),
+            location: "1:1".to_string(),
+            source_text: None,
+        });
+    }
+
     // Every quoted value in the SecRule action list must be closed and declare
     // at most one `id:` action (restricting this check to the action-list token
     // — the 4th token after `SecRule <vars> <operator>` — so operator regexes
@@ -2121,9 +2133,13 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     .iter()
                     .any(|a| !matches!(a, Action::Flow(FlowAction::Chain)))
                     || (!has_chain && !lexed.trim().is_empty());
+                let has_id = actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Metadata(action::MetadataAction::Id(_))));
                 return action::RawActionsSummary {
                     has_chain,
                     has_known_non_chain,
+                    has_id,
                     item_count: actions.len(),
                 };
             }
@@ -2234,10 +2250,18 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         quoted_spans: Vec<(usize, usize)>,
     }
 
-    let scan_raw_unquoted_actions = |tail: &str, stop_on_arg_gap: bool| -> UnquotedActionScan {
+    let text_last_sq = text.rfind('\'');
+    let scan_raw_unquoted_actions = |tail: &str,
+                                     stop_on_arg_gap: bool,
+                                     start_off: usize|
+     -> UnquotedActionScan {
         let bytes = tail.as_bytes();
-        let last_sq = tail.rfind('\'');
-        let mut out = String::with_capacity(tail.len());
+        let last_sq = text_last_sq.and_then(|p| p.checked_sub(start_off));
+        let mut out = String::with_capacity(if stop_on_arg_gap {
+            tail.len().min(256)
+        } else {
+            tail.len()
+        });
         let mut i = 0usize;
         let mut item_start = 0usize;
         let mut in_quote: Option<(char, usize)> = None;
@@ -2485,7 +2509,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             if !is_valid_starter {
                 return true;
             }
-            let scan = scan_raw_unquoted_actions(&text[next_tok.2..], true);
+            let scan = scan_raw_unquoted_actions(&text[next_tok.2..], true, next_tok.2);
             return !(scan.closed_quotes
                 && !scan.bad_quote_close
                 && scan.reached_eol
@@ -2496,7 +2520,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         if next_tok.1.is_some() || !is_valid_starter {
             return true;
         }
-        let scan = scan_raw_unquoted_actions(&text[next_tok.2..], true);
+        let scan = scan_raw_unquoted_actions(&text[next_tok.2..], true, next_tok.2);
         if !(scan.closed_quotes
             && !scan.bad_quote_close
             && scan.reached_eol
@@ -2589,8 +2613,22 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     }
                     && {
                         let act = &alt.tokens[2];
-                        first_item_is_known_action(&act.0)
-                            || (in_chain && act.0.trim().eq_ignore_ascii_case("chain"))
+                        let is_act = first_item_is_known_action(&act.0)
+                            || (in_chain && act.0.trim().eq_ignore_ascii_case("chain"));
+                        if !is_act {
+                            false
+                        } else if act.1.is_some() {
+                            // Quoted actions token must be the final token on
+                            // the line; trailing tokens (`'`, `"foo"`) prove
+                            // we split a valid single-quoted variable key.
+                            alt.tokens.len() == 3
+                        } else {
+                            // Unquoted actions tail must reach EOL cleanly
+                            // rather than stopping before a closing `'` and
+                            // real operator token.
+                            let scan = scan_raw_unquoted_actions(&text[act.2..], true, act.2);
+                            scan.reached_eol && !scan.bad_quote_close
+                        }
                     };
                 let alt_clean = !alt.has_unterminated_quote
                     && !alt.skipped_stray_backslash
@@ -2710,7 +2748,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         // unquoted `#` comment and collapsing `\`+LF continuations) so spaced
         // values (`id: 100`), double-quoted values (`msg:"foo"`), and unknown
         // single-quoted actions (`customact:'a b'`) never truncate `,chain`.
-        let raw_tail = scan_raw_unquoted_actions(&text[tokens[idx].2..], false).raw;
+        let raw_tail = scan_raw_unquoted_actions(&text[tokens[idx].2..], false, tokens[idx].2).raw;
         summarize_action_slice(&raw_tail, None).has_chain
     };
 
@@ -2727,14 +2765,25 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
     }
 
     let scan_action_candidates = |start: usize| -> bool {
+        let last_is_standalone_quoted = tokens.len() > start
+            && tokens[tokens.len() - 1].1.is_some()
+            && !(tokens.len() > start + 1
+                && is_colon_adjacent(text, &tokens[tokens.len() - 2], &tokens[tokens.len() - 1]))
+            && {
+                let (raw, oq, _, _) = &tokens[tokens.len() - 1];
+                let s = summarize_action_slice(raw, *oq);
+                s.has_known_non_chain || (in_chain && s.has_chain && s.item_count == 1)
+            };
+        let last_tok_off = tokens.last().map_or(usize::MAX, |t| t.2);
+
         // Phase 1: linear O(N) left-to-right scan of unquoted action-list
-        // starter tokens. Whenever a clean scan stops before EOL (e.g. an
-        // earlier `@pm` operand `tag:a,chain foo`), advance `j` directly past
-        // `start_off + scan.consumed_bytes` so clean intervals are pairwise
-        // disjoint with zero fixed-budget exhaustion even on thousands of
-        // decoy `log` words inside `msg:'...'` or `@pm` operands. Only
-        // pathological unclosed / stray-quote retries consume `retry_budget`.
+        // starter tokens. Whenever a clean scan stops before EOL without
+        // swallowing another starter token inside a quoted span, advance `j`
+        // directly past `start_off + scan.consumed_bytes` in O(N) total time.
+        // Pathological unclosed / swallowed-starter / stray-quote retries
+        // consume `retry_budget`.
         let mut retry_budget = 32usize;
+        let mut best_clean_no_id: Option<bool> = None;
         let mut best_stray_eol: Option<StrayEolCandidate> = None;
         let mut j = start;
         while j < tokens.len() {
@@ -2749,42 +2798,82 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 continue;
             }
             let start_off = tokens[j].2;
-            let scan = scan_raw_unquoted_actions(&text[start_off..], true);
+            let scan = scan_raw_unquoted_actions(&text[start_off..], true, start_off);
             if scan.closed_quotes && !scan.bad_quote_close && !scan.reached_eol {
-                // Clean non-EOL segment: jump past every token covered by this
-                // segment in strictly linear total time.
                 let jump_to = start_off + scan.consumed_bytes;
-                j += 1;
-                while j < tokens.len() && tokens[j].2 < jump_to {
+                let mut next_j = j + 1;
+                let mut swallowed_starter = false;
+                while next_j < tokens.len() && tokens[next_j].2 < jump_to {
+                    if !scan.quoted_spans.is_empty()
+                        && tokens[next_j].1.is_none()
+                        && (first_item_is_known_action(&tokens[next_j].0)
+                            || (in_chain && tokens[next_j].0.trim().eq_ignore_ascii_case("chain")))
+                    {
+                        swallowed_starter = true;
+                    }
+                    next_j += 1;
+                }
+                if swallowed_starter && retry_budget > 0 {
+                    retry_budget -= 1;
                     j += 1;
+                } else {
+                    j = next_j;
                 }
                 continue;
             }
             if scan.closed_quotes && !scan.bad_quote_close && scan.reached_eol {
                 let s = summarize_action_slice(&scan.raw, None);
                 if s.has_known_non_chain || (in_chain && s.has_chain && s.item_count == 1) {
-                    if scan.stray_quotes == 0 {
-                        return s.has_chain;
-                    }
-                    let enclosed_by_best = best_stray_eol.as_ref().is_some_and(|best| {
-                        start_off > best.start_off && {
-                            let rel = start_off - best.start_off;
-                            best.quoted_spans
-                                .iter()
-                                .any(|&(qs, qe)| rel > qs && rel < qe)
-                        }
-                    });
-                    if !enclosed_by_best
-                        && best_stray_eol
-                            .as_ref()
-                            .is_none_or(|best| scan.stray_quotes < best.stray_quotes)
-                    {
-                        best_stray_eol = Some(StrayEolCandidate {
-                            start_off,
-                            stray_quotes: scan.stray_quotes,
-                            quoted_spans: scan.quoted_spans,
-                            summary: s,
+                    let encloses_last_quoted = last_is_standalone_quoted
+                        && last_tok_off > start_off
+                        && scan.quoted_spans.iter().any(|&(qs, qe)| {
+                            let rel = last_tok_off - start_off;
+                            rel > qs && rel < qe
                         });
+                    if !encloses_last_quoted {
+                        if scan.stray_quotes == 0 {
+                            let encloses_id_starter = retry_budget > 0
+                                && !s.has_id
+                                && !scan.quoted_spans.is_empty()
+                                && tokens[(j + 1)..].iter().any(|t| {
+                                    t.1.is_none()
+                                        && t.0
+                                            .split(':')
+                                            .next()
+                                            .is_some_and(|n| n.trim().eq_ignore_ascii_case("id"))
+                                        && scan.quoted_spans.iter().any(|&(qs, qe)| {
+                                            let rel = t.2.saturating_sub(start_off);
+                                            rel > qs && rel < qe
+                                        })
+                                });
+                            if !encloses_id_starter {
+                                return s.has_chain;
+                            }
+                            if best_clean_no_id.is_none() {
+                                best_clean_no_id = Some(s.has_chain);
+                            }
+                        } else {
+                            let enclosed_by_best = best_stray_eol.as_ref().is_some_and(|best| {
+                                start_off > best.start_off && {
+                                    let rel = start_off - best.start_off;
+                                    best.quoted_spans
+                                        .iter()
+                                        .any(|&(qs, qe)| rel > qs && rel < qe)
+                                }
+                            });
+                            if !enclosed_by_best
+                                && best_stray_eol
+                                    .as_ref()
+                                    .is_none_or(|best| scan.stray_quotes < best.stray_quotes)
+                            {
+                                best_stray_eol = Some(StrayEolCandidate {
+                                    start_off,
+                                    stray_quotes: scan.stray_quotes,
+                                    quoted_spans: scan.quoted_spans,
+                                    summary: s,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -2794,15 +2883,15 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             retry_budget -= 1;
             j += 1;
         }
+        if let Some(best) = &best_stray_eol {
+            if !last_is_standalone_quoted && best.summary.has_id {
+                return best.summary.has_chain;
+            }
+        }
+        if let Some(has_chain) = best_clean_no_id {
+            return has_chain;
+        }
         if let Some(best) = best_stray_eol {
-            let last_is_standalone_quoted = tokens.len() > start
-                && tokens[tokens.len() - 1].1.is_some()
-                && !(tokens.len() > start + 1
-                    && is_colon_adjacent(
-                        text,
-                        &tokens[tokens.len() - 2],
-                        &tokens[tokens.len() - 1],
-                    ));
             if !last_is_standalone_quoted {
                 return best.summary.has_chain;
             }

@@ -83,6 +83,19 @@ pub struct Waf {
 #[derive(Clone)]
 pub struct PendingHead(Arc<Mutex<Option<(u64, wafi_modsec::engine::Transaction)>>>);
 
+/// Snapshot of the unmodified client wire headers preserved across ingress
+/// `Connection`-nominated header stripping so deferred WAF Phase 2
+/// (`WafBodyPending` / `PendingHead`) and Phase 3/4 inspection still see the
+/// exact headers observed during Phase 1.
+#[derive(Clone)]
+pub struct WafWireHeaders(pub HeaderMap);
+
+/// Return the preserved pre-strip wire headers when present in `extensions`,
+/// falling back to `headers`.
+pub fn wire_headers<'a>(headers: &'a HeaderMap, extensions: &'a http::Extensions) -> &'a HeaderMap {
+    extensions.get::<WafWireHeaders>().map_or(headers, |w| &w.0)
+}
+
 /// What phase 1 read of a request, hashed with a key random per process: a
 /// body phase whose head differs (a later step changed a header) evaluates
 /// the head again, as it did before phase 1 was kept.

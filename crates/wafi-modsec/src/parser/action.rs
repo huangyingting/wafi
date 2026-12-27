@@ -317,6 +317,8 @@ pub(crate) struct RawActionsSummary {
     /// Whether any top-level item has a recognized ModSecurity action name
     /// other than `chain`.
     pub(crate) has_known_non_chain: bool,
+    /// Whether any top-level item is an `id:` action.
+    pub(crate) has_id: bool,
     /// Number of non-empty top-level comma-separated items observed.
     pub(crate) item_count: usize,
 }
@@ -398,21 +400,95 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
     let mut summary = RawActionsSummary::default();
     let last_sq = raw.rfind('\'');
 
-    // Precompute total unescaped `'` and `"` counts in O(N) so we can check
-    // remaining unescaped-quote parity in O(1) per escaped inner quote.
-    let (mut rem_unescaped_sq, mut rem_unescaped_dq) = (0usize, 0usize);
+    // Precompute unescaped `'` / `"` positions and whether each one is a plain
+    // closing quote (not an `action:'` value opener, not a mid-word apostrophe,
+    // not inside a `known_action:` unquoted value, and followed by a clean
+    // delimiter), plus positions of `:` belonging to known action names.
+    // All in a single O(N) pass so escaped inner quotes before clean delimiters
+    // make a strictly local decision without global parity inversion.
+    let mut unescaped_sq: Vec<(usize, bool)> = Vec::new();
+    let mut unescaped_dq: Vec<(usize, bool)> = Vec::new();
+    let mut known_colon_positions: Vec<usize> = Vec::new();
     if outer_quote.is_some() {
-        let mut scan = raw.chars();
-        while let Some(c) = scan.next() {
+        let mut scan = raw.char_indices().peekable();
+        let mut item_name = String::new();
+        let mut item_has_colon = false;
+        let mut item_known_colon = false;
+        let mut after_colon_ws_only = false;
+        let mut prev_scan: Option<char> = None;
+        while let Some((idx, c)) = scan.next() {
             if c == '\\' {
-                scan.next();
-            } else if c == '\'' {
-                rem_unescaped_sq += 1;
-            } else if c == '"' {
-                rem_unescaped_dq += 1;
+                if let Some((_, next_c)) = scan.next() {
+                    if !matches!(next_c, '\\' | '"' | '\'' | 'n' | 't' | 'r' | '\n' | '\r') {
+                        if !item_has_colon {
+                            item_name.push('\\');
+                            item_name.push(next_c);
+                        } else if !next_c.is_whitespace() {
+                            after_colon_ws_only = false;
+                        }
+                    } else if item_has_colon && !matches!(next_c, '\n' | '\r') {
+                        after_colon_ws_only = false;
+                    }
+                    prev_scan = Some(next_c);
+                }
+                continue;
             }
+            if c == ',' {
+                item_name.clear();
+                item_has_colon = false;
+                item_known_colon = false;
+                after_colon_ws_only = false;
+                prev_scan = Some(c);
+                continue;
+            }
+            if c == ':' && !item_has_colon {
+                item_has_colon = true;
+                item_known_colon = is_known_action_name(item_name.trim());
+                if item_known_colon {
+                    known_colon_positions.push(idx);
+                }
+                after_colon_ws_only = true;
+                prev_scan = Some(c);
+                continue;
+            }
+            if matches!(c, '\'' | '"') {
+                let is_opener = item_has_colon && after_colon_ws_only;
+                let after_next = super::lexer::skip_line_continuations(&raw[idx + 1..])
+                    .chars()
+                    .next();
+                let is_clean_after = after_next.is_none_or(|n| {
+                    super::lexer::is_line_terminator(n)
+                        || n.is_whitespace()
+                        || matches!(n, ',' | '#')
+                });
+                let is_mid_word = c == '\''
+                    && prev_scan.is_some_and(|p| p.is_ascii_alphanumeric())
+                    && after_next.is_some_and(|n| n.is_ascii_alphanumeric());
+                let is_plain_closer =
+                    !is_opener && !is_mid_word && !item_known_colon && is_clean_after;
+                if c == '\'' {
+                    unescaped_sq.push((idx, is_plain_closer));
+                } else {
+                    unescaped_dq.push((idx, is_plain_closer));
+                }
+                if item_has_colon {
+                    after_colon_ws_only = false;
+                } else {
+                    item_name.push(c);
+                }
+                prev_scan = Some(c);
+                continue;
+            }
+            if !item_has_colon {
+                item_name.push(c);
+            } else if !c.is_whitespace() {
+                after_colon_ws_only = false;
+            }
+            prev_scan = Some(c);
         }
     }
+    let mut sq_cursor = 0usize;
+    let mut dq_cursor = 0usize;
 
     let mut record_item = |item: &str| {
         let trimmed = item.trim();
@@ -425,23 +501,38 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
             summary.has_chain = true;
         } else if is_known_action_name(name) {
             summary.has_known_non_chain = true;
+            if name.eq_ignore_ascii_case("id") {
+                summary.has_id = true;
+            }
         }
     };
 
     let mut feed = |c: char, was_escaped: bool, raw_pos: usize, raw_end: usize| {
-        if !was_escaped {
-            if c == '\'' {
-                rem_unescaped_sq = rem_unescaped_sq.saturating_sub(1);
-            } else if c == '"' {
-                rem_unescaped_dq = rem_unescaped_dq.saturating_sub(1);
-            }
-        }
         if in_quotes {
             if c == quote_char {
-                let rem_unescaped = if quote_char == '\'' {
-                    rem_unescaped_sq
-                } else {
-                    rem_unescaped_dq
+                let next_is_local_plain_closer =
+                    |table: &[(usize, bool)], cursor: &mut usize| -> bool {
+                        while *cursor < table.len() && table[*cursor].0 < raw_end {
+                            *cursor += 1;
+                        }
+                        let Some(&(qpos, is_plain_closer)) = table.get(*cursor) else {
+                            return false;
+                        };
+                        if !is_plain_closer {
+                            return false;
+                        }
+                        let k = known_colon_positions.partition_point(|&p| p < raw_end);
+                        known_colon_positions.get(k).is_none_or(|&p| p >= qpos)
+                    };
+                let mut escaped_inner_continues = || -> bool {
+                    if !(was_escaped && outer_quote.is_some_and(|oq| oq != quote_char as u8)) {
+                        return false;
+                    }
+                    if quote_char == '\'' {
+                        next_is_local_plain_closer(&unescaped_sq, &mut sq_cursor)
+                    } else {
+                        next_is_local_plain_closer(&unescaped_dq, &mut dq_cursor)
+                    }
                 };
                 let keep_open = if quote_char == '\'' && last_sq.is_some_and(|p| p > raw_pos) {
                     let after_next = super::lexer::skip_line_continuations(&raw[raw_end..])
@@ -460,14 +551,10 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
                     {
                         true
                     } else {
-                        was_escaped
-                            && outer_quote.is_some_and(|oq| oq != quote_char as u8)
-                            && rem_unescaped % 2 == 1
+                        escaped_inner_continues()
                     }
                 } else {
-                    was_escaped
-                        && outer_quote.is_some_and(|oq| oq != quote_char as u8)
-                        && rem_unescaped % 2 == 1
+                    escaped_inner_continues()
                 };
                 if !keep_open {
                     in_quotes = false;

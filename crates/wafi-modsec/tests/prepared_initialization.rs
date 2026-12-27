@@ -797,3 +797,62 @@ SecRule ARGS:q "@streq tea" "id:3,phase:2,pass"
         assert_eq!(tx.matched_data().len(), 3);
     }
 }
+
+/// Pass-17 E17-4 & E17-5:
+/// - E17-4: `ctl:ruleRemoveTargetByMsg=foo;bar;TX:a` uses `rsplit_once(';')`
+///   via `CtlDirective::parse`, so prepared initialization must NOT treat it
+///   as independent or desync from the reference engine.
+/// - E17-5: `ctl:ruleRemoveTargetById`/`ByTag`/`ByMsg` with a backtracking
+///   selection regex (or excluded backtracking regex) must be rejected from
+///   independent prepared initialization so ruleset compilation never triggers
+///   catastrophic backtracking or diverges from per-transaction execution.
+#[test]
+fn prepared_initialization_ctl_remove_target_parity_and_redos_guard() {
+    // E17-4: semicolon inside msg (`foo;bar;TX:a`) targets `TX:a`, NOT `bar;TX:a`.
+    let rules_msg = r#"
+SecRuleEngine On
+SecAction "id:10,phase:1,pass,setvar:tx.a=1,ctl:ruleRemoveTargetByMsg=foo;bar;TX:a"
+SecRule TX:a "@streq 1" "id:20,phase:1,deny,status:403,msg:'foo;bar'"
+"#;
+    let compiled = engine(rules_msg, Start::Plain);
+    let reference = engine(rules_msg, Start::BehindRequestReader);
+    let got = seen(&finish(request(&compiled, Start::Plain)));
+    let want = seen(&finish(request(&reference, Start::Plain)));
+    assert_eq!(got, want, "E17-4 prepared vs reference parity");
+    assert_eq!(
+        got.intervention, None,
+        "E17-4 ctl:ruleRemoveTargetByMsg=foo;bar;TX:a must remove TX:a from rule 20"
+    );
+
+    // E17-5: backtracking regex targets in `ctl:ruleRemoveTargetBy*` must not
+    // be folded into prepared init and must preserve reference behavior.
+    for (label, ctl) in [
+        (
+            "ById regex",
+            "ctl:ruleRemoveTargetById=20;ARGS:/^(?=a)(a+)+$/",
+        ),
+        (
+            "ByTag regex",
+            "ctl:ruleRemoveTargetByTag=t1;ARGS:/^(?=a)(a+)+$/",
+        ),
+        (
+            "ByMsg regex",
+            "ctl:ruleRemoveTargetByMsg=m1;ARGS:/^(?=a)(a+)+$/",
+        ),
+        (
+            "ById excluded regex",
+            "ctl:ruleRemoveTargetById=20;ARGS|!ARGS:/^(?=a)(a+)+$/",
+        ),
+    ] {
+        let rules_re = format!(
+            "SecRuleEngine On\n\
+             SecAction \"id:10,phase:1,pass,{ctl}\"\n\
+             SecRule ARGS \"@streq tea\" \"id:20,phase:2,deny,status:403,tag:'t1',msg:'m1'\"\n"
+        );
+        let compiled = engine(&rules_re, Start::Plain);
+        let reference = engine(&rules_re, Start::BehindRequestReader);
+        let got = seen(&finish(request(&compiled, Start::Plain)));
+        let want = seen(&finish(request(&reference, Start::Plain)));
+        assert_eq!(got, want, "E17-5 ({label}) prepared vs reference parity");
+    }
+}

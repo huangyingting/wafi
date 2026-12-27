@@ -203,12 +203,7 @@ fn is_protected_from_connection_list(n: &str) -> bool {
     )
 }
 
-/// Snapshot of the unmodified client wire headers preserved across
-/// [`strip_client_connection_headers`] so deferred WAF Phase 2 (`WafBodyPending`
-/// / `PendingHead`) and Phase 3/4 (`inspect_responses`) still inspect the exact
-/// `Connection` and client-nominated headers seen on the wire.
-#[derive(Clone)]
-pub(crate) struct WafWireHeaders(pub(crate) HeaderMap);
+pub(crate) use crate::waf::WafWireHeaders;
 
 #[inline]
 fn has_connection_extras(headers: &HeaderMap) -> bool {

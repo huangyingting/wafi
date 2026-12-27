@@ -265,21 +265,27 @@ fn independent(rule: &CompiledRule) -> bool {
             .flatten()
             .all(|text| no_macro(text))
         && on_match.control_ops.iter().all(|ctl| {
-            let directive = ctl.directive.to_ascii_lowercase();
             no_macro(&ctl.value)
-                && match directive.as_str() {
-                    "requestbodyprocessor" | "forcerequestbodyvariable" | "requestbodyaccess" => {
-                        true
+                && match crate::engine::control::CtlDirective::parse(ctl) {
+                    crate::engine::control::CtlDirective::RequestBodyProcessor(_)
+                    | crate::engine::control::CtlDirective::ForceRequestBodyVariable(_)
+                    | crate::engine::control::CtlDirective::RequestBodyAccess(_) => true,
+                    crate::engine::control::CtlDirective::RuleRemoveTargetById {
+                        target, ..
                     }
-                    "ruleremovetargetbyid" | "ruleremovetargetbytag" | "ruleremovetargetbymsg" => {
-                        ctl.value.split_once(';').is_some_and(|(_, targets)| {
-                            targets.split('|').all(|target| {
-                                let name = target.trim().trim_start_matches(['!', '&']);
-                                let name = name.split(':').next().unwrap_or(name);
-                                !name.eq_ignore_ascii_case("tx")
-                            })
-                        })
+                    | crate::engine::control::CtlDirective::RuleRemoveTargetByTag {
+                        target, ..
                     }
+                    | crate::engine::control::CtlDirective::RuleRemoveTargetByMsg {
+                        target, ..
+                    } => crate::parser::parse_single_variable(&target).is_ok_and(|spec| {
+                        spec.name != VariableName::Tx
+                            && !matches!(
+                                &spec.selection,
+                                Some(crate::parser::Selection::Regex(re)) if re.backtracks()
+                            )
+                            && spec.exclusions.iter().all(|ex| !ex.backtracks())
+                    }),
                     _ => false,
                 }
         })

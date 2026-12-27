@@ -289,7 +289,7 @@ pub async fn completions(
     let app = llm.app.clone();
     let started = Instant::now();
     let path = req.uri().path().to_string();
-    let headers = req.headers().clone();
+    let headers = wafi_core::waf::wire_headers(req.headers(), req.extensions()).clone();
     let ctx = context(&app, peer, &req);
     let ip = ctx.ip;
     let request_uri = req.uri().clone();

@@ -4326,3 +4326,130 @@ fn pass16_audit_redaction_invariants() {
         "A16-8 trailing-WS DoS payload leaked P16A8_SECRET"
     );
 }
+
+/// Pass-17 adversarial multipart audit redaction invariants (E17-1..E17-3):
+/// - E17-1: A leading-WS ` Content-Disposition:` line on part 2 (immediately
+///   after `--boundary\r\n`) must NEVER be absorbed as a folded continuation of
+///   part 1's `Content-Disposition:` (even after a >64KB preamble).
+/// - E17-2: A bare `\r` or `\n` preceding `Content-Disposition:` (e.g.
+///   `X-Foo: bar\rContent-Disposition: form-data; name="password"`) must open a
+///   lenient CD span while preserving CRLF-mode `filename="a\rContent-Disposition: x"; name="password"`.
+/// - E17-3: Variant-fanout (e.g. single-quoted boundaries expanding into 2
+///   variants) and pool flooding across >32 decoys must NEVER evict a distinct
+///   pool's or lowercase >256-byte real boundary from the multiline fallback.
+#[test]
+fn pass17_audit_redaction_invariants() {
+    let dir = scratch("pass17");
+    let log = dir.join("p17-multipart.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p17\" \"id:171700,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    // E17-1b long preamble (>64 KiB) before boundary + leading-WS CD on part 2.
+    let mut e17_1b_body = vec![b'x'; 70 * 1024];
+    e17_1b_body.extend_from_slice(
+        b"\r\n--P17E1B\r\nContent-Disposition: form-data; name=\"safe\"\r\n--P17E1B\r\n Content-Disposition: form-data; name=\"password\"\r\n\r\nP17E1B_SECRET\r\n--P17E1B--\r\n",
+    );
+
+    // E17-3a: 10 uppercase >256-byte single-quoted decoys (20 variants!) before
+    // a lowercase >256-byte real boundary with non-LF preamble.
+    let e17_3a_decoys = (0..10)
+        .map(|i| format!("boundary='A{i:02}{}'", "X".repeat(260)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let e17_3a_real = format!("z{}", "y".repeat(265));
+
+    // E17-3b: 12 strict + 12 cfws_relaxed + 12 ws_strict decoys flooding early
+    // pools while the real >256-byte boundary sits in `rfc2231` / `quoted_primary`.
+    let e17_3b_strict = (0..12)
+        .map(|i| format!("boundary=S{i:02}{}", "A".repeat(260)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let e17_3b_cfws = (0..12)
+        .map(|i| format!("boundary(c)=C{i:02}{}", "B".repeat(260)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let e17_3b_real = format!("q{}", "r".repeat(265));
+
+    type Case<'a> = (&'a str, Vec<String>, Vec<u8>, Vec<&'a str>);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "E17-1a leading-WS Content-Disposition on part 2 not absorbed by part 1",
+            vec!["multipart/form-data; boundary=P17E1A".to_string()],
+            b"--P17E1A\r\nContent-Disposition: form-data; name=\"safe\"\r\n--P17E1A\r\n Content-Disposition: form-data; name=\"password\"\r\n\r\nP17E1A_SECRET\r\n--P17E1A--\r\n".to_vec(),
+            vec!["P17E1A_SECRET"],
+        ),
+        (
+            "E17-1b >64KB preamble + leading-WS Content-Disposition on part 2",
+            vec!["multipart/form-data; boundary=P17E1B".to_string()],
+            e17_1b_body,
+            vec!["P17E1B_SECRET"],
+        ),
+        (
+            "E17-2a bare CR before Content-Disposition opens lenient CD span",
+            vec!["multipart/form-data; boundary=P17E2A".to_string()],
+            b"--P17E2A\r\nX-Foo: bar\rContent-Disposition: form-data; name=\"password\"\r\n\r\nP17E2A_SECRET\r\n--P17E2A--\r\n".to_vec(),
+            vec!["P17E2A_SECRET"],
+        ),
+        (
+            "E17-2b bare LF before Content-Disposition opens lenient CD span",
+            vec!["multipart/form-data; boundary=P17E2B".to_string()],
+            b"--P17E2B\r\nX-Foo: bar\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP17E2B_SECRET\r\n--P17E2B--\r\n".to_vec(),
+            vec!["P17E2B_SECRET"],
+        ),
+        (
+            "E17-2c CRLF-mode filename containing bare CR + Content-Disposition still redacted",
+            vec!["multipart/form-data; boundary=P17E2C".to_string()],
+            b"--P17E2C\r\nContent-Disposition: form-data; filename=\"foo\rContent-Disposition: x\"; name=\"password\"\r\n\r\nP17E2C_SECRET\r\n--P17E2C--\r\n".to_vec(),
+            vec!["P17E2C_SECRET"],
+        ),
+        (
+            "E17-3a single-quoted variant fanout cannot evict lowercase >256B fallback boundary",
+            vec![format!(
+                "multipart/form-data; {e17_3a_decoys}; boundary='{e17_3a_real}'"
+            )],
+            format!(
+                "preamble--{e17_3a_real}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP17E3A_SECRET\r\n--{e17_3a_real}--\r\n"
+            )
+            .into_bytes(),
+            vec!["P17E3A_SECRET"],
+        ),
+        (
+            "E17-3b multi-pool decoy flood cannot evict quoted/rfc2231 >256B fallback boundary",
+            vec![
+                format!("multipart/form-data; {e17_3b_strict}; {e17_3b_cfws}"),
+                format!("multipart/form-data; x=(; boundary={e17_3b_real}; y=)"),
+            ],
+            format!(
+                "preamble--{e17_3b_real}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP17E3B_SECRET\r\n--{e17_3b_real}--\r\n"
+            )
+            .into_bytes(),
+            vec!["P17E3B_SECRET"],
+        ),
+    ];
+
+    for (label, cts, body, secrets) in cases {
+        let _ = std::fs::remove_file(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p17", "POST", "HTTP/1.1").unwrap();
+        for ct in &cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-17 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+}

@@ -641,3 +641,125 @@ fn batch_counts() -> (u64, u64) {
     let h = &wafi_llm::metrics::GUARD_BATCH;
     (h.cumulative_counts()[0], h.get_sample_count())
 }
+
+/// Pass-17 H17-1: LLM `/v1/chat/completions` WAF inspection must inspect
+/// pre-stripped wire headers (`WafWireHeaders`) rather than post-`Connection`
+/// stripped headers, preventing `Connection: User-Agent` or
+/// `Connection: X-Phase1-Flag` from bypassing Phase 1 or Phase 1->2 WAF rules.
+#[tokio::test]
+async fn llm_waf_inspects_wire_headers_before_connection_stripping() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wafi_core::waf::{WafConfig, WafMode};
+
+    let dir = wafi_common::scratch::Scratch::dir("wafi-llm-wire-headers");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("llm-waf.conf");
+    std::fs::write(
+        &rules,
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule REQUEST_HEADERS:User-Agent \"@contains evil-bot\" \
+             \"id:170001,phase:1,deny,status:403\"\n\
+         SecRule REQUEST_HEADERS:X-Phase1-Flag \"@streq score\" \
+             \"id:170002,phase:1,pass,setvar:tx.llm_score=1\"\n\
+         SecRule REQUEST_BODY \"@contains trigger-body\" \
+             \"id:170003,phase:2,deny,status:403,chain\"\n\
+         SecRule TX:llm_score \"@eq 1\" \"\"\n",
+    )
+    .unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let backend = scripted_backend(seen.clone()).await;
+    let (entry, secret) = new_key("t", 10_000, 10_000_000, 64, None);
+    let config = Config {
+        waf: Some(WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules],
+        }),
+        ..Config::default()
+    };
+    let app = build(Settings {
+        llm: LlmConfig {
+            pools: vec![StaticPool {
+                name: "m".into(),
+                backends: vec![format!("http://{backend}")],
+            }],
+            ..Default::default()
+        },
+        ..Settings::new(config, KeyStore::from_entries(vec![entry]))
+    })
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = public_router(app);
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
+
+    async fn send_raw(addr: SocketAddr, req: &str) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    let ok_body = r#"{"model":"m","messages":[{"role":"user","content":"say:hi"}]}"#;
+    let trigger_body = r#"{"model":"m","messages":[{"role":"user","content":"trigger-body"}]}"#;
+
+    // Attack A: `Connection: close, User-Agent` must NOT hide `User-Agent: evil-bot` from WAF.
+    let req_a = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Authorization: Bearer {secret}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close, User-Agent\r\n\
+         User-Agent: evil-bot\r\n\r\n\
+         {ok_body}",
+        ok_body.len()
+    );
+    let resp_a = send_raw(addr, &req_a).await;
+    assert!(
+        resp_a.starts_with("HTTP/1.1 403 "),
+        "H17-1a Connection-stripped User-Agent bypassed LLM WAF:\n{resp_a}"
+    );
+
+    // Attack B: `Connection: close, X-Phase1-Flag` must NOT break Phase-1 -> Phase-2 TX rule.
+    let req_b = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Authorization: Bearer {secret}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close, X-Phase1-Flag\r\n\
+         X-Phase1-Flag: score\r\n\r\n\
+         {trigger_body}",
+        trigger_body.len()
+    );
+    let resp_b = send_raw(addr, &req_b).await;
+    assert!(
+        resp_b.starts_with("HTTP/1.1 403 "),
+        "H17-1b Connection-stripped Phase-1 header bypassed LLM Phase-2 WAF rule:\n{resp_b}"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "blocked LLM requests must never reach the upstream model"
+    );
+
+    // Benign control: non-matching hop-by-hop header passes through with 200.
+    let req_ok = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Authorization: Bearer {secret}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close, X-Benign-Hop\r\n\
+         X-Benign-Hop: 1\r\n\r\n\
+         {ok_body}",
+        ok_body.len()
+    );
+    let resp_ok = send_raw(addr, &req_ok).await;
+    assert!(
+        resp_ok.starts_with("HTTP/1.1 200 "),
+        "benign LLM request with Connection header should succeed:\n{resp_ok}"
+    );
+}
