@@ -1153,6 +1153,10 @@ close the connection with 1008 (policy), 1003 (binary) or 1009 (size).
 
 ### LLM protection
 
+These sections go in the **security policy file** (`[security]
+policy_file`, reloaded when it changes), like the `[sites."…"]` and
+`[antivirus]` sections above; the main configuration refuses `[llm]`.
+
 ```toml
 [llm]
 input = { pii = "redact", secrets = "block", injection = "log" }   # off | log | redact | block
