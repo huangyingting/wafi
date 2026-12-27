@@ -1341,6 +1341,7 @@ max_header_bytes = 32768           # request line + headers (431 beyond)
 http2_max_concurrent_streams = 128
 per_core_runtime = true            # a single-threaded runtime per core, as nginx's workers
 ktls = false                       # TLS 1.3 records en/decrypted by the kernel (see below)
+waf_offload_bytes = 16384          # WAF inspections of a body this long run on the WAF's threads (0: inline)
 ```
 
 * **Kernel TLS (`ktls`, off by default).** After a TLS 1.3 handshake with
@@ -1361,6 +1362,18 @@ ktls = false                       # TLS 1.3 records en/decrypted by the kernel 
     the main runtime.
   * How the gateway was tuned, step by step, and the measurements:
     [performance-tuning.md](performance-tuning.md).
+
+* **Long WAF inspections off the core.** A body of `waf_offload_bytes` or
+  more is inspected on the WAF's own threads, half the cores (`waf_pool`).
+  The request waits for the verdict without holding up its core. Inline, a
+  64 KiB form (~30 ms of CRS) or a 1 MiB body (~65 ms) stalled every other
+  connection of that core.
+  * On rig D4s_v5, small WAF requests at 2,000/s with four connections
+    sending 64 KiB JSON alongside: p99.9 40–104 ms inline, 5–9 ms offloaded.
+    Next to 1 MiB raw uploads, p99 went from 3.8–12.8 s to 3.5–7.7 ms.
+  * Smaller inspections stay inline: a handoff would cost more than they do.
+  * When the threads' queue is full, a request is refused with 503 in block
+    mode (it cannot go on uninspected) and goes on in detect mode.
 
 * **Idle connections.** A connection with no request in flight is closed
   after `idle_timeout_ms`. HTTP/2 clients otherwise keep a connection

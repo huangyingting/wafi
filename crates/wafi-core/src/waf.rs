@@ -408,6 +408,93 @@ impl Waf {
             }
         }
     }
+
+    /// [`check_body_after`](Self::check_body_after), on the WAF's own threads
+    /// ([`crate::waf_pool`]) when `body` holds at least `offload` bytes (0:
+    /// always inline), so that a long inspection does not hold up the other
+    /// connections of this core. `Err(Busy)`: the threads' queue was full and
+    /// the body was not inspected.
+    pub async fn check_body_after_offloaded(
+        self: &Arc<Self>,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        pending: Option<&PendingHead>,
+        offload: usize,
+    ) -> Result<Option<Verdict>, crate::waf_pool::Busy> {
+        if offload == 0 || body.len() < offload {
+            return Ok(self.check_body_after(head, body, pending));
+        }
+        let (waf, head, body, pending) = (
+            Arc::clone(self),
+            OwnedHead::of(head),
+            bytes::Bytes::copy_from_slice(body),
+            pending.cloned(),
+        );
+        crate::waf_pool::run(move || waf.check_body_after(&head.head(), &body, pending.as_ref()))
+            .await
+    }
+
+    /// [`check_response`](Self::check_response), on the WAF's own threads when
+    /// the request and response bodies together hold at least `offload`
+    /// bytes, as [`check_body_after_offloaded`](Self::check_body_after_offloaded).
+    pub async fn check_response_offloaded(
+        self: &Arc<Self>,
+        head: &RequestHead<'_>,
+        request_body: &[u8],
+        status: u16,
+        headers: &HeaderMap,
+        body: &[u8],
+        offload: usize,
+    ) -> Result<Option<Verdict>, crate::waf_pool::Busy> {
+        if offload == 0 || request_body.len() + body.len() < offload {
+            return Ok(self.check_response(head, request_body, status, headers, body));
+        }
+        let (waf, head, request_body, headers, body) = (
+            Arc::clone(self),
+            OwnedHead::of(head),
+            bytes::Bytes::copy_from_slice(request_body),
+            headers.clone(),
+            bytes::Bytes::copy_from_slice(body),
+        );
+        crate::waf_pool::run(move || {
+            waf.check_response(&head.head(), &request_body, status, &headers, &body)
+        })
+        .await
+    }
+}
+
+/// A [`RequestHead`] owned, to take to the WAF's threads.
+struct OwnedHead {
+    method: String,
+    uri: String,
+    version: String,
+    headers: HeaderMap,
+    authority: Option<String>,
+    peer: SocketAddr,
+}
+
+impl OwnedHead {
+    fn of(head: &RequestHead<'_>) -> Self {
+        Self {
+            method: head.method.to_owned(),
+            uri: head.uri.to_owned(),
+            version: head.version.to_owned(),
+            headers: head.headers.clone(),
+            authority: head.authority.map(str::to_owned),
+            peer: head.peer,
+        }
+    }
+
+    fn head(&self) -> RequestHead<'_> {
+        RequestHead {
+            method: &self.method,
+            uri: &self.uri,
+            version: &self.version,
+            headers: &self.headers,
+            authority: self.authority.as_deref(),
+            peer: self.peer,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -594,6 +681,45 @@ mod tests {
 
     /// The body phase gone on from a kept phase 1, and evaluating the head
     /// again, as before phase 1 was kept.
+    /// A body inspected on the WAF's threads gets the verdict it gets inline,
+    /// kept head or not, request or response, and never on the caller's
+    /// thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn offloaded_inspections_judge_as_inline_ones() {
+        let waf = Arc::new(test_waf());
+        let h = headers(&[("content-type", "application/json")]);
+        let attack = format!(
+            r#"{{"pad":"{}","q":"1' UNION SELECT password FROM users--"}}"#,
+            "a".repeat(20_000)
+        );
+        let clean = format!(r#"{{"pad":"{}","q":"blue shoes"}}"#, "a".repeat(20_000));
+        for body in [attack.as_bytes(), clean.as_bytes()] {
+            let head = head("POST", "/v1/other", &h);
+            let inline = waf.check_body(&head, body);
+            let offloaded = waf
+                .check_body_after_offloaded(&head, body, None, 1)
+                .await
+                .unwrap();
+            assert_eq!(offloaded, inline);
+            let (_, pending) = waf.check_head_keeping(&head);
+            let kept = waf
+                .check_body_after_offloaded(&head, body, Some(&pending), 1)
+                .await
+                .unwrap();
+            assert_eq!(kept, inline);
+            let response_inline = waf.check_response(&head, body, 200, &h, b"{}");
+            let response = waf
+                .check_response_offloaded(&head, body, 200, &h, b"{}", 1)
+                .await
+                .unwrap();
+            assert_eq!(response, response_inline);
+        }
+        assert!(
+            waf.check_body(&head("POST", "/v1/other", &h), attack.as_bytes())
+                .is_some()
+        );
+    }
+
     fn kept_and_replayed(
         waf: &Waf,
         head: &RequestHead<'_>,

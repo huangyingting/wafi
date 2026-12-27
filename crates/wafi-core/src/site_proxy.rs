@@ -2463,7 +2463,7 @@ async fn serve_files(
 async fn body_phase(
     app: &Arc<App>,
     ctx: &crate::security::RequestContext,
-    waf: &crate::waf::Waf,
+    waf: &Arc<crate::waf::Waf>,
     mode: WafMode,
     parts: &http::request::Parts,
     peer: SocketAddr,
@@ -2480,7 +2480,13 @@ async fn body_phase(
         peer: SocketAddr::new(ctx.ip, peer.port()),
     };
     let pending = parts.extensions.get::<crate::waf::PendingHead>();
-    let verdict = waf.check_body_after(&head, bytes, pending)?;
+    let verdict = match waf
+        .check_body_after_offloaded(&head, bytes, pending, app.config.edge.waf_offload_bytes)
+        .await
+    {
+        Ok(verdict) => verdict?,
+        Err(crate::waf_pool::Busy) => return waf_busy(app, mode),
+    };
     let (tag, denial) = crate::guard::waf_verdict(
         app,
         ctx,
@@ -2491,6 +2497,32 @@ async fn body_phase(
     )
     .await;
     denial.map(|d| (tag, d))
+}
+
+/// The WAF's threads had no room for a large inspection: in block mode the
+/// request is shed (503, as the other overload limits shed), as it cannot be
+/// let through uninspected; in detect mode, which never blocks, it goes on.
+fn waf_busy(app: &App, mode: WafMode) -> Option<(String, crate::security::Denial)> {
+    app.metrics
+        .bulkhead_rejected
+        .with_label_values(&["waf", "waf_pool"])
+        .inc();
+    tracing::warn!(
+        mode = mode.as_str(),
+        "WAF threads busy: a large body was not inspected"
+    );
+    (mode == WafMode::Block).then(|| {
+        (
+            "waf_busy".to_owned(),
+            crate::security::Denial {
+                status: 503,
+                source: "waf",
+                rule: Some("waf_busy".into()),
+                action: "block",
+                retry_after: Some(1),
+            },
+        )
+    })
 }
 
 fn check_schema(
@@ -2534,7 +2566,7 @@ fn check_schema(
 #[allow(clippy::too_many_arguments)]
 async fn inspect_response(
     app: &App,
-    waf: &crate::waf::Waf,
+    waf: &Arc<crate::waf::Waf>,
     mode: WafMode,
     request: (&RequestContext, &RequestHead<'_>, &Bytes, &http::Uri),
     status_code: u16,
@@ -2623,13 +2655,26 @@ async fn inspect_response(
         (None, std::borrow::Cow::Borrowed(&prefix))
     };
     let waf_headers = waf_headers_owned.as_ref().unwrap_or(headers);
-    if let Some(verdict) = waf.check_response(
-        head,
-        request_body,
-        status_code,
-        waf_headers,
-        &inspected_resp_body,
-    ) {
+    let verdict = match waf
+        .check_response_offloaded(
+            head,
+            request_body,
+            status_code,
+            waf_headers,
+            &inspected_resp_body,
+            app.config.edge.waf_offload_bytes,
+        )
+        .await
+    {
+        Ok(verdict) => verdict,
+        // As a request body the WAF's threads had no room for: refused in
+        // block mode, let through in detect mode.
+        Err(crate::waf_pool::Busy) => match waf_busy(app, mode) {
+            Some((_, denial)) => return Err(denial),
+            None => None,
+        },
+    };
+    if let Some(verdict) = verdict {
         let (_, denial) = crate::guard::waf_verdict(
             app,
             ctx,

@@ -1339,6 +1339,11 @@ pub struct Edge {
     /// module (`modprobe tls`); connections stay with rustls without it, or
     /// for ciphers the kernel does not take. See `ktls.rs`.
     pub ktls: bool,
+    /// WAF inspections of a request or response body at least this long run
+    /// on the WAF's own threads (`waf_pool`) rather than inline, so that a
+    /// large body does not hold up the other connections of its core. 0
+    /// keeps every inspection inline.
+    pub waf_offload_bytes: usize,
     /// Close connections whose client has not taken response data for this
     /// long (slow-read attacks hold upstream connections otherwise).
     pub send_timeout_ms: u64,
@@ -1382,6 +1387,7 @@ impl Default for Edge {
             idle_timeout_ms: 60_000,
             per_core_runtime: true,
             ktls: false,
+            waf_offload_bytes: 16 * 1024,
             send_timeout_ms: 60_000,
             websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),

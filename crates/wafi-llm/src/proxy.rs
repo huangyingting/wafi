@@ -406,7 +406,31 @@ pub async fn completions(
             authority: authority.as_deref(),
             peer: SocketAddr::new(ip, peer.port()),
         };
-        if let Some(verdict) = waf.check_body_after(&head, &body, pending_head.as_ref()) {
+        let verdict = match waf
+            .check_body_after_offloaded(
+                &head,
+                &body,
+                pending_head.as_ref(),
+                app.config.edge.waf_offload_bytes,
+            )
+            .await
+        {
+            Ok(verdict) => verdict,
+            // The WAF's threads had no room for a large prompt: refused in
+            // block mode (it cannot go on uninspected), let through in
+            // detect mode.
+            Err(wafi_core::waf_pool::Busy) if mode == WafMode::Block => {
+                return reject(
+                    fin,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "waf_busy",
+                    "server_error",
+                    "the gateway is busy; retry shortly",
+                );
+            }
+            Err(wafi_core::waf_pool::Busy) => None,
+        };
+        if let Some(verdict) = verdict {
             let (tag, denial) = waf_verdict(
                 &app,
                 &ctx,
