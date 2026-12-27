@@ -2940,3 +2940,287 @@ fn pass11_audit_redaction_invariants() {
         );
     }
 }
+
+/// Pass-12 adversarial multipart audit redaction invariants (Alerts 8–13):
+/// - P12-8: Independent per-tier `seen` isolation (`boundary(c)=REAL` /
+///   `boundary =REAL` in `cfws_relaxed_primary` can never poison `strict_primary`
+///   or `rfc2231_boundaries`), plus `push_groups` variant merging across
+///   multiple `Content-Type` headers (`boundary="REAL"` then `boundary='REAL'`).
+/// - P12-9: Independent per-mode `seen` and separate `noesc_cfws`/`noesc_quoted`/
+///   `quoted` pools so `a="x\"; boundary=f1..f2; z=\""` can never starve
+///   `x=(; boundary=REAL; y=)`.
+/// - P12-10: Stateless `parity_anomalous` / `tail_interior` isolation fixes all
+///   `pending_reopen` bypasses (EOF, ws-split, intervening `e="ok"`, `d=" ; foo"`,
+///   `d=(c)"x"`, `name=(c)"password"`, `filename=Bob"s.txt`, and decoy flooding
+///   `a="x; boundary=f1..f4" g`).
+/// - P12-11: RFC 2231 Go `mime.ParseMediaType` + Python `email` parity
+///   (leading-zero `00`/`000` immunity, `base*N` vs `base*N*` separation,
+///   >64 sections, RFC 2045 literal `'`, and empty/unsupported charset skip).
+/// - P12-12: Strict RFC 9110 boundary value filtering (`boundary= f1`,
+///   `boundary=(c)f1`, `boundary=f1(c)`, `boundary=" "` routed to relaxed tiers)
+///   and `ws_strict` / `ws_relaxed` split.
+/// - P12-13: `a= name = "password"` / `a = name = "password"` / `a= boundary = B`
+///   lookahead plus strictly `O(L)` quote-agnostic multi-unclosed-quote recovery
+///   (`a="x b="y name = "password"`, `a="x b="y name="my pass"`,
+///   `a="x b="y boundary = "REAL"`).
+#[test]
+fn pass12_audit_redaction_invariants() {
+    let dir = scratch("pass12");
+    let log = dir.join("p12-multipart.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p12\" \"id:121200,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    // Build 70-section RFC 2231 `name*0..name*69` spelling `"password"` (62 empty
+    // prefix sections + 8 letters) and 70-section `boundary*0..boundary*69`.
+    let mut name_70 = String::from("form-data");
+    for i in 0..62 {
+        name_70.push_str(&format!("; name*{i}=\"\""));
+    }
+    for (idx, ch) in "password".chars().enumerate() {
+        name_70.push_str(&format!("; name*{}=\"{ch}\"", 62 + idx));
+    }
+    let mut ct_70 = String::from("multipart/form-data");
+    for i in 0..60 {
+        ct_70.push_str(&format!("; boundary*{i}=\"\""));
+    }
+    for (idx, ch) in "P1211C_B70".chars().enumerate() {
+        ct_70.push_str(&format!("; boundary*{}=\"{ch}\"", 60 + idx));
+    }
+
+    let cases: Vec<(&str, Vec<&str>, String, &str)> = vec![
+        // P12-8a: `cfws_relaxed_primary` cannot poison `strict_primary` across decoys.
+        (
+            "P12-8a cfws_relaxed_primary seen poisoning strict_primary",
+            vec![
+                "multipart/form-data; boundary(c)=f1; boundary(c)=f2; boundary(c)=P128A_REAL; boundary=P128A_REAL; boundary(c)=t1; boundary(c)=t2",
+            ],
+            "--P128A_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP128A_SECRET\r\n--P128A_REAL--\r\n".into(),
+            "P128A_SECRET",
+        ),
+        // P12-8b: `cfws_relaxed_primary` cannot poison `rfc2231_boundaries`.
+        (
+            "P12-8b cfws_relaxed_primary seen poisoning rfc2231_boundaries",
+            vec![
+                "multipart/form-data; boundary =f1; boundary =f2; boundary =P128B_REAL; boundary*0=P128B_; boundary*1=REAL; boundary =t1; boundary =t2",
+            ],
+            "--P128B_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP128B_SECRET\r\n--P128B_REAL--\r\n".into(),
+            "P128B_SECRET",
+        ),
+        // P12-8c: `push_groups` merges `"'P128C_REAL'"` variant from second `Content-Type` header.
+        (
+            "P12-8c multi-CT push_groups variant merge for single-quoted literal boundary",
+            vec![
+                "multipart/form-data; boundary=\"P128C_REAL\"",
+                "multipart/form-data; boundary='P128C_REAL'",
+            ],
+            "--'P128C_REAL'\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP128C_SECRET\r\n--'P128C_REAL'--\r\n".into(),
+            "P128C_SECRET",
+        ),
+        // P12-9: `noesc_cfws` + `noesc_quoted` cannot starve `quoted_primary`.
+        (
+            "P12-9 noesc_cfws/noesc_quoted isolation from quoted_primary",
+            vec![
+                r#"multipart/form-data; a="x\"; boundary=f1; boundary=f2; z=\""; x=(; boundary=P129_REAL; y=); p=(; boundary=t1; boundary=t2; q=)"#,
+            ],
+            "--P129_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP129_SECRET\r\n--P129_REAL--\r\n".into(),
+            "P129_SECRET",
+        ),
+        // P12-10a..i: All `pending_reopen` bypasses and decoy-eviction defenses.
+        (
+            "P12-10a EOF after parity flip boundary",
+            vec![r#"multipart/form-data; c="unclosed; boundary=P1210A_REAL; d="x"#],
+            "--P1210A_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP1210A_SECRET\r\n--P1210A_REAL--\r\n".into(),
+            "P1210A_SECRET",
+        ),
+        (
+            "P12-10b ws-delimited parity flip at EOF",
+            vec![r#"multipart/form-data; a="x boundary=P1210B_REAL y="z"#],
+            "--P1210B_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP1210B_SECRET\r\n--P1210B_REAL--\r\n".into(),
+            "P1210B_SECRET",
+        ),
+        (
+            "P12-10c Content-Disposition parity flip at EOF",
+            vec!["multipart/form-data; boundary=P1210C"],
+            "--P1210C\r\nContent-Disposition: form-data; a=\"unclosed; name=password; filename=\"a.txt\r\n\r\nP1210C_SECRET\r\n--P1210C--\r\n".into(),
+            "P1210C_SECRET",
+        ),
+        (
+            "P12-10d intervening quoted param e=\"ok\" before stray quote",
+            vec![r#"multipart/form-data; c="unclosed; boundary=P1210D_REAL; d="x; e="ok"; z""#],
+            "--P1210D_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP1210D_SECRET\r\n--P1210D_REAL--\r\n".into(),
+            "P1210D_SECRET",
+        ),
+        (
+            "P12-10e space right after reopening quote d=\" ; foo\"",
+            vec![r#"multipart/form-data; c="unclosed; boundary=P1210E_REAL; d=" ; foo""#],
+            "--P1210E_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP1210E_SECRET\r\n--P1210E_REAL--\r\n".into(),
+            "P1210E_SECRET",
+        ),
+        (
+            "P12-10f CFWS before reopening quote d=(c)\"x\" and name=(c)\"password\"",
+            vec![r#"multipart/form-data; c="unclosed; boundary=P1210F_REAL; d=(c)"x""#],
+            "--P1210F_REAL\r\nContent-Disposition: form-data; a=\"unclosed; name=(c)\"password\"\r\n\r\nP1210F_SECRET\r\n--P1210F_REAL--\r\n".into(),
+            "P1210F_SECRET",
+        ),
+        (
+            "P12-10g non-equals stray quote filename=Bob\"s.txt in Content-Disposition",
+            vec!["multipart/form-data; boundary=P1210G"],
+            "--P1210G\r\nContent-Disposition: form-data; a=\"unclosed; name=password; filename=Bob\"s.txt\r\n\r\nP1210G_SECRET\r\n--P1210G--\r\n".into(),
+            "P1210G_SECRET",
+        ),
+        (
+            "P12-10h parity decoys cannot flood anomaly_clean",
+            vec![
+                r#"multipart/form-data; a="x; boundary=f1; boundary=f2; boundary=f3; boundary=f4; y="g"; c="unclosed; boundary=P1210H_REAL; boundary=t1; boundary=t2; boundary=t3; boundary=t4"#,
+            ],
+            "--P1210H_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP1210H_SECRET\r\n--P1210H_REAL--\r\n".into(),
+            "P1210H_SECRET",
+        ),
+        (
+            "P12-10i trailing-garbage decoys a=\"...\" g cannot evict parity_clean",
+            vec![
+                r#"multipart/form-data; a="x; boundary=f1; boundary=f2; boundary=f3; boundary=f4" g; c="unclosed; boundary=P1210I_REAL; d="x; b="x; boundary=t1; boundary=t2; boundary=t3; boundary=t4" h"#,
+            ],
+            "--P1210I_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP1210I_SECRET\r\n--P1210I_REAL--\r\n".into(),
+            "P1210I_SECRET",
+        ),
+        // P12-11a..e: RFC 2231 Go + Python parity.
+        (
+            "P12-11a leading-zero section 00/000 cannot overwrite canonical 0",
+            vec![
+                "multipart/form-data; boundary*0=P1211A_; boundary*00=BAD1; boundary*000=BAD2; boundary*1=REAL",
+            ],
+            "--P1211A_REAL\r\nContent-Disposition: form-data; name*0=\"pass\"; name*00=\"x\"; name*000=\"y\"; name*1=\"word\"\r\n\r\nP1211A_SECRET\r\n--P1211A_REAL--\r\n".into(),
+            "P1211A_SECRET",
+        ),
+        (
+            "P12-11b base*0 preferred over base*0* (Go) while preserving ext-preferred",
+            vec![
+                "multipart/form-data; boundary*0*=utf-8''DECOY; boundary*0=P1211B_; boundary*1=REAL",
+            ],
+            "--P1211B_REAL\r\nContent-Disposition: form-data; name*0*=\"utf-8''decoy\"; name*0=\"pass\"; name*1=\"word\"\r\n\r\nP1211B_SECRET\r\n--P1211B_REAL--\r\n".into(),
+            "P1211B_SECRET",
+        ),
+        (
+            "P12-11c unbounded >64 RFC 2231 sections (70 sections)",
+            vec![ct_70.as_str()],
+            format!(
+                "--P1211C_B70\r\nContent-Disposition: {name_70}\r\n\r\nP1211C_SECRET\r\n--P1211C_B70--\r\n"
+            ),
+            "P1211C_SECRET",
+        ),
+        (
+            "P12-11d RFC 2045 literal single quote in RFC 2231 token section",
+            vec!["multipart/form-data; boundary*0='P1211D_; boundary*1=REAL"],
+            "--'P1211D_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP1211D_SECRET\r\n--'P1211D_REAL--\r\n".into(),
+            "P1211D_SECRET",
+        ),
+        (
+            "P12-11e Go strict charset skip on empty/non-UTF-8 section 0*",
+            vec!["multipart/form-data; boundary*0*=''DECOY; boundary*1=P1211E_REAL"],
+            "--P1211E_REAL\r\nContent-Disposition: form-data; name*0*=iso-8859-1''decoy; name*1=password\r\n\r\nP1211E_SECRET\r\n--P1211E_REAL--\r\n".into(),
+            "P1211E_SECRET",
+        ),
+        // P12-12a..b: Strict RFC 9110 boundary value filtering & ws_strict split.
+        (
+            "P12-12a non-strict boundary= f1 / (c)f1 / f1(c) / \" \" decoys cannot evict strict boundary=",
+            vec![
+                "multipart/form-data; boundary= f1; boundary= f2; boundary=(c)f3; boundary=(c)f4; boundary=f5(c); boundary=f6(c); boundary=\" \"; boundary=\"f7 \"; boundary=P1212A_REAL; boundary= t1; boundary= t2; boundary=(c)t3; boundary=(c)t4; boundary=t5(c); boundary=t6(c); boundary=\"  \"; boundary=\"t7 \"",
+            ],
+            "--P1212A_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP1212A_SECRET\r\n--P1212A_REAL--\r\n".into(),
+            "P1212A_SECRET",
+        ),
+        (
+            "P12-12b ws_relaxed decoys cannot evict ws_strict boundary=",
+            vec![
+                "multipart/form-data; a=1 boundary = f1 boundary = f2 boundary=P1212B_REAL boundary = t1 boundary = t2",
+            ],
+            "--P1212B_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP1212B_SECRET\r\n--P1212B_REAL--\r\n".into(),
+            "P1212B_SECRET",
+        ),
+        // P12-13a..d: Empty `a=`/`a =` before spaced `name = "password"` / `boundary =`
+        // AND multi-unclosed-quote recovery.
+        (
+            "P12-13a empty a= before spaced name = \"password\" and boundary = B",
+            vec!["multipart/form-data; a= boundary = P1213A_REAL"],
+            "--P1213A_REAL\r\nContent-Disposition: form-data; a= name = \"password\"\r\n\r\nP1213A_SECRET\r\n--P1213A_REAL--\r\n".into(),
+            "P1213A_SECRET",
+        ),
+        (
+            "P12-13b standalone a = before spaced name = \"password\"",
+            vec!["multipart/form-data; a = boundary = P1213B_REAL"],
+            "--P1213B_REAL\r\nContent-Disposition: form-data; a = name = \"password\"\r\n\r\nP1213B_SECRET\r\n--P1213B_REAL--\r\n".into(),
+            "P1213B_SECRET",
+        ),
+        (
+            "P12-13c multiple unclosed quotes before spaced name = \"password\" and boundary = \"REAL\"",
+            vec![r#"multipart/form-data; a="x b="y boundary = "P1213C_REAL""#],
+            "--P1213C_REAL\r\nContent-Disposition: form-data; a=\"x b=\"y name = \"password\"\r\n\r\nP1213C_SECRET\r\n--P1213C_REAL--\r\n".into(),
+            "P1213C_SECRET",
+        ),
+        (
+            "P12-13d multiple unclosed quotes before quoted name containing space",
+            vec!["multipart/form-data; boundary=P1213D_REAL"],
+            "--P1213D_REAL\r\nContent-Disposition: form-data; a=\"x b=\"y name=\"password\"\r\n\r\nP1213D_SECRET\r\n--P1213D_REAL--\r\n".into(),
+            "P1213D_SECRET",
+        ),
+    ];
+
+    for (label, cts, body, secret) in &cases {
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p12", "POST", "HTTP/1.1").unwrap();
+        for ct in cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            !text.contains(secret),
+            "{label}: Pass-12 multipart audit redaction leaked {secret}:\n{text}"
+        );
+    }
+
+    // P12-13e: Verify `sanitiseArg` with a space inside the quoted name
+    // (`a="x b="y name="my pass"`) AND linear-time performance on 2,000 unclosed
+    // quotes in a single segment.
+    let log_sp = dir.join("p12-space-name.log");
+    let rules_sp = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p12sp\" \"id:121300,phase:2,pass,auditlog,sanitiseArg:my pass\"",
+        log_sp.display()
+    );
+    let waf_sp = ModSecurity::from_string(&rules_sp).unwrap();
+    let flood_quotes = format!("{} name=\"my pass\"", "a=\"x ".repeat(2_000));
+    let body_sp = format!(
+        "--P1213E\r\nContent-Disposition: form-data; {flood_quotes}\r\n\r\nP1213E_SPACE_SECRET\r\n--P1213E--\r\n"
+    );
+    let start = std::time::Instant::now();
+    let mut tx = waf_sp.new_transaction();
+    tx.process_uri("/p12sp", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "multipart/form-data; boundary=P1213E")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(body_sp.as_bytes()).unwrap();
+    tx.process_request_body().unwrap();
+    tx.process_logging().unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "P12-13e 2000-unclosed-quote redaction took {:?} (expected O(L) < 2s)",
+        start.elapsed()
+    );
+    let text_sp = read(&log_sp);
+    assert!(
+        !text_sp.contains("P1213E_SPACE_SECRET"),
+        "P12-13e multi-unclosed-quote spaced name leaked secret:\n{text_sp}"
+    );
+}

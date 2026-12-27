@@ -57,10 +57,11 @@ pub(super) enum WordQuoteMode {
     ActionList,
 }
 
-/// Whether a trimmed variable item (with leading `!` / `&` already stripped)
-/// targets an XML XPath expression (`XML:`, `REQUEST_XML:`, `RESPONSE_XML:`).
+/// Whether a variable item (with optional leading whitespace and `!` / `&`
+/// prefixes) targets an XML XPath expression (`XML:`, `REQUEST_XML:`,
+/// `RESPONSE_XML:`).
 pub(super) fn is_xml_xpath_item(item: &str) -> bool {
-    let trimmed = item.trim_start_matches(['!', '&']);
+    let trimmed = item.trim_start().trim_start_matches(['!', '&']);
     let bytes = trimmed.as_bytes();
     (bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"xml:"))
         || (bytes.len() >= 12 && bytes[..12].eq_ignore_ascii_case(b"request_xml:"))
@@ -69,19 +70,49 @@ pub(super) fn is_xml_xpath_item(item: &str) -> bool {
 
 /// Whether the text immediately following an unquoted `|` inside an `XML:`
 /// variable word begins a separate ModSecurity variable target (e.g.
-/// `|ARGS:foo`, `|!ARGS:x`, `|&REQUEST_HEADERS`) rather than an XPath union
-/// branch (`|/b[@x='...']`, `|b[@x='...']`, `|//node`).
+/// `|ARGS:foo`, `| ARGS:foo`, `|!ARGS:x`, `|&REQUEST_HEADERS`) rather than an
+/// XPath union branch (`|/b[@x='...']`, `|soap:Header`, `|descendant::item`,
+/// `|xml:lang`).
 pub(super) fn starts_next_modsec_target(rest: &str) -> bool {
-    let stripped = rest.trim_start_matches(['!', '&']);
-    let mut chars = stripped.chars();
-    let Some(first) = chars.next() else {
+    let after_ws = rest.trim_start();
+    let had_prefix = after_ws.starts_with(['!', '&']);
+    let stripped = after_ws.trim_start_matches(['!', '&']);
+    let Some(first) = stripped.chars().next() else {
         return false;
     };
     if !(first.is_ascii_alphabetic() || first == '_') {
         return false;
     }
-    let after_ident = chars.find(|c| !(c.is_ascii_alphanumeric() || *c == '_'));
-    matches!(after_ident, None | Some(':' | '|' | ',' | '"' | '#'))
+    let ident_len = stripped
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(stripped.len());
+    let ident = &stripped[..ident_len];
+    let tail = &stripped[ident_len..];
+    // XPath axes (`descendant::item`, `child::node`, `attribute::id`) use `::`.
+    if tail.starts_with("::") {
+        return false;
+    }
+    if super::variable::VariableName::from_str(ident).is_none() {
+        return false;
+    }
+    let after_ident = tail.chars().next();
+    if after_ident == Some(':') {
+        // Reserve unprefixed lowercase `xml:<NCNameStart>` (`xml:lang`,
+        // `xml:space`, `xml:id`, `xml:base`) for XML namespace QNames inside
+        // XPath unions (`XML://a|xml:lang`), while still splitting explicit
+        // targets like `XML:/*`, `!xml:/*`, `xml:/*`, and `xml://a`.
+        if !had_prefix
+            && ident == "xml"
+            && tail[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            return false;
+        }
+        return true;
+    }
+    matches!(after_ident, None | Some('|' | ',' | '"' | '#'))
         || after_ident.is_some_and(char::is_whitespace)
 }
 
@@ -97,21 +128,92 @@ pub(super) fn word_starts_single_quoted_span(
     match mode {
         WordQuoteMode::None => false,
         WordQuoteMode::Variable => {
-            let trimmed = item.trim_start_matches(['!', '&']);
-            if trimmed.ends_with(':') {
-                trimmed.len() > 1
+            let trimmed = item.trim_start().trim_start_matches(['!', '&']);
+            if is_xml_xpath_item(trimmed) {
+                let rtrimmed = trimmed.trim_end();
+                let ends_delim = rtrimmed.as_bytes().last().is_some_and(|&b| {
+                    matches!(
+                        b,
+                        b':' | b'=' | b'(' | b',' | b'[' | b'<' | b'>' | b'+' | b'-'
+                    )
+                });
+                let ends_xpath_op = !ends_delim
+                    && rtrimmed.len() < trimmed.len()
+                    && ["or", "and", "div", "mod"].iter().any(|kw| {
+                        rtrimmed.strip_suffix(kw).is_some_and(|prefix| {
+                            prefix
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                        })
+                    });
+                ends_delim || ends_xpath_op
             } else {
-                is_xml_xpath_item(trimmed)
-                    && trimmed
-                        .as_bytes()
-                        .last()
-                        .is_some_and(|&b| matches!(b, b':' | b'=' | b'(' | b',' | b'['))
+                // Only open a non-XML variable single-quoted span when `:` is
+                // the FIRST (collection) colon, not a secondary `:` inside a
+                // key or regex (`ARGS:/foo:'/`, `ARGS:a:'|ARGS:b:'`).
+                trimmed.len() > 1 && trimmed.find(':') == Some(trimmed.len() - 1)
             }
         }
         WordQuoteMode::ActionList => item.find(':').is_some_and(|i| {
             item[i + 1..].trim().is_empty() && super::action::is_known_action_name(item[..i].trim())
         }),
     }
+}
+
+/// Look ahead from immediately after an opening `quote` (`"` or `'`) to check
+/// whether a matching closing `quote` exists on the current logical line
+/// without crossing into a standalone `Sec*` / `Include` directive or `#`
+/// comment on a continued line.
+fn quote_closes_on_logical_line(ahead: &str, quote: char) -> bool {
+    let mut chars = ahead.chars().peekable();
+    let mut escaped = false;
+    let mut saw_hash_before_cont = false;
+    let mut crossed_cont = false;
+    while let Some(c) = chars.next() {
+        if escaped {
+            escaped = false;
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if c == '\n' || c == '\r' {
+                crossed_cont = true;
+                // Inspect the start of the continued line: never follow an
+                // unclosed quote across `\`+newline into a standalone directive
+                // (`SecRule`, `SecAction`, `Include`, etc.) or into a `#`
+                // comment when `#` already appeared before `\`.
+                let mut rest = chars.clone();
+                while rest.peek().is_some_and(|&ch| ch == ' ' || ch == '\t') {
+                    rest.next();
+                }
+                if saw_hash_before_cont && rest.peek() == Some(&'#') {
+                    return false;
+                }
+                let word: String = rest
+                    .take_while(|&ch| !ch.is_whitespace() && ch != quote)
+                    .collect();
+                let lower = word.to_ascii_lowercase();
+                if lower.starts_with("sec") || lower == "include" {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if is_line_terminator(c) {
+            return false;
+        }
+        if c == quote {
+            return true;
+        }
+        if c == '#' && !crossed_cont {
+            saw_hash_before_cont = true;
+        }
+    }
+    false
 }
 
 /// Whether ModSecurity v3 accepts `c` between tokens or as part of a line
@@ -130,6 +232,7 @@ pub struct Lexer<'a> {
     line: usize,
     column: usize,
     at_line_start: bool,
+    at_logical_line_start: bool,
     /// Separators ModSecurity v3 rejects that have been warned about, so
     /// that each one is reported once per input.
     reported_separators: Vec<char>,
@@ -145,13 +248,15 @@ impl<'a> Lexer<'a> {
             line: 1,
             column: 1,
             at_line_start: true,
+            at_logical_line_start: true,
             reported_separators: Vec::new(),
         }
     }
 
-    /// Whether the lexer is currently positioned at the start of a line.
-    pub(super) fn is_at_line_start(&self) -> bool {
-        self.at_line_start
+    /// Whether the lexer is currently positioned at the start of a new logical
+    /// line (not merely after a `\`+newline continuation).
+    pub(super) fn is_at_logical_line_start(&self) -> bool {
+        self.at_logical_line_start
     }
 
     /// Read a directive whose full argument is one literal, including unquoted spaces.
@@ -262,10 +367,12 @@ impl<'a> Lexer<'a> {
                 self.line += 1;
                 self.column = 1;
                 self.at_line_start = true;
+                self.at_logical_line_start = true;
             } else {
                 self.column += 1;
                 if !ch.is_whitespace() {
                     self.at_line_start = false;
+                    self.at_logical_line_start = false;
                 }
             }
         }
@@ -304,19 +411,24 @@ impl<'a> Lexer<'a> {
                     self.advance_separator();
                 }
                 Some(&'\\') => {
-                    // Check for line continuation
+                    // Check for line continuation; preserve `at_logical_line_start`
+                    // because `\`+newline continues the SAME logical line, while
+                    // letting physical `at_line_start` advance across `\n`.
                     let mut chars = self.input.clone();
                     chars.next(); // consume the backslash
                     if chars.peek() == Some(&'\n') {
+                        let saved_logical = self.at_logical_line_start;
                         self.advance(); // consume backslash
                         self.advance(); // consume newline
-                                        // Continue skipping whitespace on next line
+                        self.at_logical_line_start = saved_logical;
                     } else if chars.peek() == Some(&'\r') {
                         chars.next();
                         if chars.peek() == Some(&'\n') {
+                            let saved_logical = self.at_logical_line_start;
                             self.advance(); // consume backslash
                             self.advance(); // consume \r
                             self.advance(); // consume \n
+                            self.at_logical_line_start = saved_logical;
                         } else {
                             break;
                         }
@@ -455,6 +567,8 @@ impl<'a> Lexer<'a> {
                 match c {
                     '\n' => {
                         // Line continuation inside quoted string - skip newline and leading whitespace
+                        self.at_line_start = false;
+                        self.at_logical_line_start = false;
                         while self.peek().map(|c| c == ' ' || c == '\t').unwrap_or(false) {
                             self.advance();
                         }
@@ -464,6 +578,8 @@ impl<'a> Lexer<'a> {
                         if self.peek() == Some('\n') {
                             self.advance();
                         }
+                        self.at_line_start = false;
+                        self.at_logical_line_start = false;
                         // Skip leading whitespace
                         while self.peek().map(|c| c == ' ' || c == '\t').unwrap_or(false) {
                             self.advance();
@@ -495,15 +611,20 @@ impl<'a> Lexer<'a> {
     }
 
     /// Raw line-oriented recovery skip: advances to the next unescaped line
-    /// terminator (respecting `\`+LF / `\`+CRLF continuations, and stopping at
-    /// `#` comments outside double quotes on the same line) without invoking
-    /// `read_quoted_string`, so an unmatched `"` or `'` on a broken rule line
-    /// can never swallow subsequent standalone directives.
+    /// terminator (respecting `\`+LF / `\`+CRLF continuations, tracking both
+    /// `"` and `'` strings only when they open cleanly and close safely on the
+    /// logical line, and stopping at `#` comments outside quotes) so an
+    /// unmatched `"` or `'` on a broken rule line can never swallow subsequent
+    /// standalone directives.
     pub(super) fn skip_to_end_of_line(&mut self) {
-        if self.at_line_start {
+        if self.at_logical_line_start {
             return;
         }
-        let mut in_dquote = false;
+        let prev_char = self.source[..self.offset].chars().next_back();
+        let mut at_token_start = prev_char.is_none_or(char::is_whitespace);
+        let mut seen_colon_in_token = !at_token_start && prev_char == Some(':');
+        let mut prev_was_first_colon = prev_char == Some(':');
+        let mut in_quote: Option<char> = None;
         while let Some(c) = self.peek() {
             if is_line_terminator(c) {
                 self.advance_separator();
@@ -513,18 +634,30 @@ impl<'a> Lexer<'a> {
                 self.advance();
                 self.skip_cr_before_lf();
                 if self.peek() == Some('\n') {
+                    let saved_logical = self.at_logical_line_start;
                     self.advance();
+                    self.at_logical_line_start = saved_logical;
+                    if in_quote.is_none() {
+                        at_token_start = true;
+                        seen_colon_in_token = false;
+                        prev_was_first_colon = false;
+                    }
                     continue;
                 }
-                if in_dquote && self.peek().is_some_and(|next| !is_line_terminator(next)) {
+                if in_quote.is_some() && self.peek().is_some_and(|next| !is_line_terminator(next)) {
                     self.advance();
+                } else {
+                    at_token_start = false;
+                    prev_was_first_colon = false;
                 }
                 continue;
             }
-            if in_dquote {
+            if let Some(q) = in_quote {
                 self.advance();
-                if c == '"' {
-                    in_dquote = false;
+                if c == q {
+                    in_quote = None;
+                    at_token_start = false;
+                    prev_was_first_colon = false;
                 }
                 continue;
             }
@@ -538,10 +671,30 @@ impl<'a> Lexer<'a> {
                 }
                 break;
             }
-            if c == '"' {
-                in_dquote = true;
+            if (c == '"' && at_token_start)
+                || (c == '\'' && (at_token_start || prev_was_first_colon))
+            {
+                self.advance();
+                if quote_closes_on_logical_line(&self.source[self.offset..], c) {
+                    in_quote = Some(c);
+                }
+                at_token_start = false;
+                prev_was_first_colon = false;
+                continue;
             }
             self.advance();
+            if c.is_whitespace() {
+                at_token_start = true;
+                seen_colon_in_token = false;
+                prev_was_first_colon = false;
+            } else if c == ':' && !seen_colon_in_token {
+                at_token_start = false;
+                seen_colon_in_token = true;
+                prev_was_first_colon = true;
+            } else {
+                at_token_start = false;
+                prev_was_first_colon = false;
+            }
         }
     }
 
@@ -556,10 +709,14 @@ impl<'a> Lexer<'a> {
         while let Some(&c) = self.input.peek() {
             if c == '\\' {
                 // Check for line continuation
+                let saved = self.at_line_start;
+                let saved_logical = self.at_logical_line_start;
                 self.advance();
                 self.skip_cr_before_lf();
                 if self.peek() == Some('\n') {
                     self.advance();
+                    self.at_line_start = saved;
+                    self.at_logical_line_start = saved_logical;
                     // Continue reading on next line
                     continue;
                 } else {

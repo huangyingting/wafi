@@ -843,30 +843,53 @@ fn key_selector(sel: &str) -> Result<KeySelector<'_>> {
 }
 
 /// The targets of `input`, separated by `|` or, as v3's scanner reads it,
-/// `,` (`ARGS:user,ARGS:comment`). Neither separates inside a quoted key;
-/// a `,` does not inside an unquoted `/regex/` key (`{1,3}`) or inside an
-/// `XML:` XPath predicate/function (`contains(.,'a,b')`).
+/// `,` (`ARGS:user,ARGS:comment`). Neither separates inside a quoted key or
+/// XPath string literal (`'...'` / `"..."`); a `,` does not inside an unquoted
+/// `/regex/` key (`{1,3}`) or inside an `XML:` XPath predicate/function
+/// (`contains(.,'a,b')`).
 fn split_targets(input: &str) -> impl Iterator<Item = &str> {
     let bytes = input.as_bytes();
-    let mut quoted = false;
+    let mut squote = false;
+    let mut dquote = false;
     let mut regex = false;
     let mut paren_depth = 0u32;
     let mut bracket_depth = 0u32;
     let mut start = 0;
     let mut parts = Vec::new();
-    for (i, &c) in bytes.iter().enumerate() {
-        let is_xml = super::lexer::is_xml_xpath_item(&input[start..i]);
-        match c {
-            b'\'' if !regex => quoted = !quoted,
-            b'(' if !quoted && !regex => paren_depth = paren_depth.saturating_add(1),
-            b')' if !quoted && !regex => paren_depth = paren_depth.saturating_sub(1),
-            b'[' if !quoted && !regex => bracket_depth = bracket_depth.saturating_add(1),
-            b']' if !quoted && !regex => bracket_depth = bracket_depth.saturating_sub(1),
-            b'/' if !quoted && !is_xml && i > 0 && bytes[i - 1] == b':' => regex = true,
-            b'/' if regex => {
+    for (i, ch) in input.char_indices() {
+        let item = &input[start..i];
+        let is_xml = super::lexer::is_xml_xpath_item(item);
+        let in_quote = squote || dquote;
+        match ch {
+            '\'' if !regex && !dquote => {
+                if squote {
+                    squote = false;
+                } else if super::lexer::word_starts_single_quoted_span(
+                    &input[..i],
+                    start,
+                    super::lexer::WordQuoteMode::Variable,
+                ) {
+                    squote = true;
+                }
+            }
+            '"' if is_xml && !squote && !regex => {
+                dquote = !dquote;
+            }
+            '(' if !in_quote && !regex => paren_depth = paren_depth.saturating_add(1),
+            ')' if !in_quote && !regex => paren_depth = paren_depth.saturating_sub(1),
+            '[' if !in_quote && !regex => bracket_depth = bracket_depth.saturating_add(1),
+            ']' if !in_quote && !regex => bracket_depth = bracket_depth.saturating_sub(1),
+            '/' if !in_quote
+                && !is_xml
+                && item.len() > 1
+                && item.find(':') == Some(item.len() - 1) =>
+            {
+                regex = true;
+            }
+            '/' if regex => {
                 regex = !matches!(bytes.get(i + 1), None | Some(b'|' | b',' | b' ' | b'\t'));
             }
-            b'|' if !quoted => {
+            '|' if !in_quote => {
                 // Keep XPath union branches (`XML:/a|/b`) intact when inside
                 // an XML XPath target and the next slice is not a new target.
                 let keep_xml_union = is_xml
@@ -882,7 +905,7 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
                     start = i + 1;
                 }
             }
-            b',' if !quoted && !regex && !(is_xml && (paren_depth > 0 || bracket_depth > 0)) => {
+            ',' if !in_quote && !regex && !(is_xml && (paren_depth > 0 || bracket_depth > 0)) => {
                 paren_depth = 0;
                 bracket_depth = 0;
                 parts.push(&input[start..i]);

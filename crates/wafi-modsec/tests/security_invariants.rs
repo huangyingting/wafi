@@ -2548,3 +2548,174 @@ fn pass11_parser_invariants() {
         );
     }
 }
+
+/// Pass-12 adversarial parser & recovery invariants (Alerts 1–7):
+/// - P12-1: UTF-8 multi-byte characters in variable targets (`ARGS:café`) must
+///   never panic on non-char-boundary slicing in `split_targets`.
+/// - P12-2: Whitespace around `|` / `,` in quoted variable lists (`"XML:/* |
+///   ARGS:secret"`, `"ARGS:a, XML:/*,ARGS:secret"`) must preserve every target.
+/// - P12-3: Bare apostrophes (`ARGS:o'brien|ARGS:secret`), XPath `"..."`
+///   literals containing `'` (`XML://*[contains(.,"'")]|ARGS:secret`), regex
+///   keys with `:'` (`ARGS:/foo:'/`), and secondary colons (`ARGS:a:'|ARGS:b:'`)
+///   must never desync single-quote spans or drop subsequent targets.
+/// - P12-4: `skip_to_end_of_line` tracks `'...'`, ignores mid-line stray `"`,
+///   preserves `#` inside `'@rx a#b' \`, and preserves `at_line_start` across
+///   `\`+LF continuations (`SecComponentSignature "foo" \\\n "bar"`).
+/// - P12-5: Per-quote fallback in `failed_rule_declares_chain` preserves valid
+///   odd-`"` spans (`ARGS:'a"b'`), handles `#` trailing and XML `!` misalignment,
+///   preserves earlier `ARGS:'a#b'|ARGS:'unclosed`, and catches even-`"` swallowed
+///   lines (`ARGS:'bad "@rx a" "id:...,chain" '`).
+/// - P12-6: Unquoted multi-word / unknown operators (`@pm union id:'`,
+///   `@badop msg:'bad`, `@pm union tag:'a b',chain`) stay in `WordQuoteMode::None`
+///   on Pass A so real quoted actions tokens are never swallowed or overshadowed.
+/// - P12-7: XML namespace QNames (`XML://soap:Body|soap:Header`,
+///   `XML://a|xml:lang`) and XPath `::` axes (`XML:/root|descendant::item`)
+///   must never be mis-split as ModSecurity targets.
+#[test]
+fn pass12_parser_invariants() {
+    // P12-1, P12-2, P12-3, P12-7 (strict compilation, no SecIgnoreRuleCompilationErrors):
+    let strict = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecRequestBodyAccess On\n",
+        // P12-1: Multi-byte UTF-8 keys (previously panicked on `bytes[i-1]`).
+        "SecRule ARGS:café|ARGS:p12_1a \"@streq boom\" \"id:12100,phase:1,deny,status:403\"\n",
+        "SecRule \"ARGS:日本語|ARGS:p12_1b\" \"@streq boom\" \"id:12101,phase:1,deny,status:403\"\n",
+        // P12-2: Leading whitespace around `|` and `,` with `XML:`.
+        "SecRule \"XML:/* | ARGS:p12_2a\" \"@streq boom\" \"id:12200,phase:1,deny,status:403\"\n",
+        "SecRule \"ARGS:dummy, XML:/*,ARGS:p12_2b\" \"@streq boom\" \"id:12201,phase:1,deny,status:403\"\n",
+        "SecRule \"ARGS:dummy, XML://*[contains(.,'x,y')],ARGS:p12_2c\" \"@streq boom\" \"id:12202,phase:1,deny,status:403\"\n",
+        // P12-3: Bare apostrophes, XPath double-quoted `'`, regex `:'`, secondary `:`.
+        "SecRule \"ARGS:o'brien|ARGS:p12_3a\" \"@streq boom\" \"id:12300,phase:1,deny,status:403\"\n",
+        "SecRule \"ARGS:p12_3b|!ARGS:o'brien|ARGS:p12_3c\" \"@streq boom\" \"id:12301,phase:1,deny,status:403\"\n",
+        "SecRule \"XML://*[contains(.,\\\"'\\\")]|ARGS:p12_3d\" \"@streq boom\" \"id:12302,phase:1,deny,status:403\"\n",
+        "SecRule \"ARGS:/foo:'/ |ARGS:p12_3e\" \"@streq boom\" \"id:12303,phase:1,deny,status:403\"\n",
+        "SecRule \"ARGS:a:'|ARGS:b:'|ARGS:p12_3f\" \"@streq boom\" \"id:12304,phase:1,deny,status:403\"\n",
+        "SecRule ARGS:a:'|ARGS:b:'|ARGS:p12_3g \"@streq boom\" \"id:12305,phase:1,deny,status:403\"\n",
+        // P12-7: XML namespace QNames and XPath `::` axes compile strictly without mis-split.
+        "SecRule XML://soap:Body|soap:Header|ARGS:p12_7a \"@streq boom\" \"id:12700,phase:1,deny,status:403\"\n",
+        "SecRule XML://a|xml:lang|ARGS:p12_7b \"@streq boom\" \"id:12701,phase:1,deny,status:403\"\n",
+        "SecRule XML:/root|descendant::item|ARGS:p12_7c \"@streq boom\" \"id:12702,phase:1,deny,status:403\"\n",
+    ))
+    .expect("P12 strict compilation rules (Alerts 1, 2, 3, 7) must all parse without error");
+
+    for key in [
+        "caf%C3%A9",
+        "p12_1a",
+        "p12_1b",
+        "p12_2a",
+        "p12_2b",
+        "p12_2c",
+        "p12_3a",
+        "p12_3b",
+        "p12_3c",
+        "p12_3d",
+        "p12_3e",
+        "p12_3f",
+        "p12_3g",
+        "p12_7a",
+        "p12_7b",
+        "p12_7c",
+    ] {
+        let mut tx = strict.new_transaction();
+        tx.process_uri(&format!("/?{key}=boom"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P12 strict target `{key}` must match and deny"
+        );
+    }
+
+    // P12-4, P12-5, P12-6, P12-7 (failed-rule & line-skip recovery under SecIgnoreRuleCompilationErrors On):
+    let recovery = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P12-4a: Single-quoted `"` before `# comment \` must NOT swallow standalone rule 12401.
+        "SecCustomDirective 'a\"b' # comment \\\n",
+        "SecRule ARGS:p12_4a \"@streq 1\" \"id:12401,phase:1,deny,status:403\"\n",
+        // P12-4b: Failed `SecRule BAD_VAR '@rx a"b' # comment \` must NOT swallow rule 12402.
+        "SecRule BAD_VAR '@rx a\"b' # comment \\\n",
+        "SecRule ARGS:p12_4b \"@streq 1\" \"id:12402,phase:1,deny,status:403\"\n",
+        // P12-4c: Broken `ARGS:'bad` leaving mid-line `"` before `# note \` must NOT swallow rule 12404.
+        "SecRule ARGS:'bad \"@rx a\" \"id:12403,msg:'hello world',deny\" # note \\\n",
+        "SecRule ARGS:p12_4c \"@streq 1\" \"id:12404,phase:1,deny,status:403\"\n",
+        // P12-4d: Valid `#` inside `'@rx a#b' \` followed by chained actions on next line MUST drop child.
+        "SecRule BAD_VAR '@rx a#b' \\\n",
+        "    \"id:12405,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p12_4d \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_4d \"@streq 1\" \"id:12406,phase:1,deny,status:403\"\n",
+        // P12-4e: Continued `SecComponentSignature` across `\`+LF must preserve `at_line_start = false`
+        // so `"bar"` is consumed on the same directive and rule 12407 survives.
+        "SecComponentSignature \"foo\" \\\n",
+        "    \"bar\"\n",
+        "SecRule ARGS:p12_4e \"@streq 1\" \"id:12407,phase:1,deny,status:403\"\n",
+        // P12-4f: Failed `SecRule` with unquoted actions after `\`+LF continuation must
+        // keep `at_logical_line_start = false` so `skip_to_end_of_line` consumes the
+        // continued actions line, detects `,chain`, drops the `allow` child, and keeps 12408.
+        "SecRule ARGS:x \"@rx a\" \\\n",
+        "    id:12409,phase:1,deny,chain\n",
+        "    SecRule ARGS:p12_4f \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_4f \"@streq 1\" \"id:12408,phase:1,deny,status:403\"\n",
+        // P12-5a: Valid odd `"` inside `ARGS:'a"b'` must NOT disable variable quoting.
+        "SecRule ARGS:'a\"b' \"@badop 1\" \"id:12501,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p12_5a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_5a \"@streq 1\" \"id:12502,phase:1,deny,status:403\"\n",
+        // P12-5b: Valid odd `"` inside `XML://*[contains(.,'a"b')]` must NOT break chain detection.
+        "SecRule XML://*[contains(.,'a\"b')] \"@badop 1\" \"id:12503,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p12_5b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_5b \"@streq 1\" \"id:12504,phase:1,deny,status:403\"\n",
+        // P12-5c: `ARGS:'bad '#foo'` (`#` immediately after closing `'`) must detect broken quote & drop child.
+        "SecRule ARGS:'bad '#foo' \"id:12505,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p12_5c \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_5c \"@streq 1\" \"id:12506,phase:1,deny,status:403\"\n",
+        // P12-5d: XML `!@rx` misalignment must detect broken quote & drop child.
+        "SecRule XML:/a[@b='bad '!@rx a#b' \"id:12507,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p12_5d \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_5d \"@streq 1\" \"id:12508,phase:1,deny,status:403\"\n",
+        // P12-5e: XML `!@contains foo chain,id:1` (non-chain!) must NOT drop standalone rule 12510.
+        "SecRule XML:/a[@b='bad '!@contains foo chain,id:1' \"id:12509,phase:1,deny\"\n",
+        "SecRule ARGS:p12_5e \"@streq 1\" \"id:12510,phase:1,deny,status:403\"\n",
+        // P12-5f: Per-quote fallback keeps earlier `ARGS:'a#b'` intact when later `ARGS:'unclosed` fails.
+        "SecRule ARGS:'a#b'|ARGS:'unclosed \"@rx foo\" \"id:12511,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p12_5f \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_5f \"@streq 1\" \"id:12512,phase:1,deny,status:403\"\n",
+        // P12-5g: Even-`"` count swallowed line with trailing stray `'` still drops chained child.
+        "SecRule ARGS:'bad \"@rx a\" \"id:12513,phase:1,deny,chain\" '\n",
+        "    SecRule ARGS:p12_5g \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_5g \"@streq 1\" \"id:12514,phase:1,deny,status:403\"\n",
+        // P12-6a: Unquoted multi-word `@pm` operand `id:'` must NOT swallow quoted actions token.
+        "SecRule ARGS @pm union id:' \"id:12601,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p12_6a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_6a \"@streq 1\" \"id:12602,phase:1,deny,status:403\"\n",
+        // P12-6b: Unknown unquoted operator `@badop` operand `msg:'bad` must NOT swallow quoted actions.
+        "SecRule ARGS @badop msg:'bad \"id:12603,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p12_6b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_6b \"@streq 1\" \"id:12604,phase:1,deny,status:403\"\n",
+        // P12-6c: Unquoted multi-word `@pm` operand `tag:'a b',chain` before non-chained quoted actions
+        // must NOT trigger false-positive chain and drop standalone rule 12606.
+        "SecRule ARGS @pm union tag:'a b',chain \"id:12605,phase:1,deny\"\n",
+        "SecRule ARGS:p12_6c \"@streq 1\" \"id:12606,phase:1,deny,status:403\"\n",
+        // P12-7d: Failed XML union with QName `soap:b[@x='a#b']` must preserve `#` inside `'...'`
+        // so `"...,chain"` stays visible and drops the chained `allow` child.
+        "SecRule XML://a|soap:b[@x='a#b'] \"@badop 1\" \"id:12703,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p12_7d \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p12_7d \"@streq 1\" \"id:12704,phase:1,deny,status:403\"\n",
+    ))
+    .unwrap();
+
+    for key in [
+        "p12_4a", "p12_4b", "p12_4c", "p12_4d", "p12_4e", "p12_4f", "p12_5a", "p12_5b", "p12_5c",
+        "p12_5d", "p12_5e", "p12_5f", "p12_5g", "p12_6a", "p12_6b", "p12_6c", "p12_7d",
+    ] {
+        let mut tx = recovery.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P12 parser recovery invariant: standalone deny rule for `{key}` must fire"
+        );
+    }
+}
