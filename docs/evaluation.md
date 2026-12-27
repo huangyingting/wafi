@@ -136,3 +136,51 @@ shows up in section 2 beside its speed.
 
 Each scenario is a script with a fixed seed and pinned tools. `eval/all.sh`
 runs every scenario on the rigs scripts/bench/proxies creates.
+
+## Running it
+
+The scripts are in `scripts/bench/eval/`. They use the rigs of
+`scripts/bench/proxies` (`RIG=n`, default 7; created with `up.sh` and
+installed with `setup.sh`) and start a deallocated rig themselves. Results
+go to `$OUT` (default `~/wafi-work/reports/eval/<date>`), one JSON-lines
+file per scenario.
+
+```bash
+scripts/bench/eval/all.sh                         # everything, then $OUT/scorecard.md (about 2.5 hours)
+scripts/bench/eval/all.sh gotestwaf evasion       # some scenarios
+PLAIN="wafi nginx" WAF="wafi-waf nginx-waf" scripts/bench/eval/all.sh slo
+python3 scripts/bench/eval/report.py "$OUT"       # the scorecard again
+```
+
+| Scenario | Script | Status |
+| --- | --- | --- |
+| production mix | `mix.py` (seeded; wrk2 script, h2load URI list, labelled request list), `mixcheck.py` | done |
+| P1/P2 SLO capacity | `slo.sh` | done (HTTP/1.1; the HTTP/2 mix replay is the next step) |
+| P3 head-of-line isolation | `hol.sh` | done |
+| P4, P5, P8 handshakes, many connections, large objects | `scripts/bench/proxies/run.sh` (plain, extreme) | covered by the proxy kit |
+| P6 scale-up, P7 cost | — | to do (P7: the scorecard can price SLO capacity per Azure size) |
+| E1 CRS corpus | `scripts/bench/proxies/accuracy.sh` | covered by the proxy kit |
+| E2 GoTestWAF | `gotestwaf.sh` | done |
+| E3 real benign traffic | `verdicts.sh` (the mix) | done; a larger technical/multilingual corpus is to do |
+| E4 paranoia-level curves | `paranoia.sh` | done |
+| E5/E6 evasion and body coverage | `evasion.py`, `evasion.sh` | done |
+| C1 h2spec | `h2spec.sh` | done |
+| C2/C3 smuggling and edge cases | `recorder.py`, `smuggle.py`, `smuggle.sh` | done |
+| C4 TLS | — | to do (testssl.sh) |
+| R1/R3 floods, HTTP/2 abuse | `scripts/bench/proxies/attack.sh` | covered by the proxy kit |
+| R2 slow read, R4 WAF exhaustion | `exhaust.py`, `exhaust.sh` | done |
+| R5 backend trouble | — | to do |
+| O1 reload under load, O3 start-up | `ops.sh` | done (Envoy and Caddy: no reload path in the bench setup) |
+| O2 rule update, O4 soak | — | to do |
+| L1/L2 LLM gateway | — | to do |
+
+Notes:
+- **Engine switching.** `bench-proxy` stops every engine and waits for :443
+  to be free before starting the next; a leftover engine sharing the port
+  (reuseport) would otherwise take part of the next one's traffic.
+- **Tool fixes.** go-ftw's cloud mode (proxy kit, `go-ftw-cloud.patch`);
+  GoTestWAF panics on a random delay of 0 (1 ms is used); h2spec's release
+  binary offers only TLS 1.2 (it is rebuilt with a current Go).
+- **Security findings.** A scenario that finds a weakness in WaFi records it
+  outside the repository until the fix is pushed (the public-repo rule,
+  AGENTS.md §5).
