@@ -251,6 +251,16 @@ impl Profile {
         self.set[usize::from(byte >> 6)] & (1 << (byte & 63)) != 0
     }
 
+    /// Whether some byte of `bytes` occurs.
+    #[inline]
+    pub(crate) fn holds_any(&self, bytes: &ByteSet) -> bool {
+        (self.set[0] & bytes[0])
+            | (self.set[1] & bytes[1])
+            | (self.set[2] & bytes[2])
+            | (self.set[3] & bytes[3])
+            != 0
+    }
+
     /// Whether every byte is in `alphabet` (also when there is none).
     #[inline]
     pub(crate) fn within(&self, alphabet: &ByteSet) -> bool {
