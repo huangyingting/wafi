@@ -127,14 +127,25 @@ def main():
         card.table("1. Performance", "P1/P2 SLO capacity on the production mix", rows, "requests/s", True, "slo.jsonl")
     sc = collections.defaultdict(dict)
     eff = collections.defaultdict(dict)
+    smt = collections.defaultdict(dict)
     for r in load(run, "scale.jsonl"):
         e = base(r["engine"]) + ("+WAF" if r["engine"].endswith("-waf") else "")
-        sc[f"{r['cores']} core{'s' if r['cores'] > 1 else ''}"][e] = r["rps"]
-        if r["cores"] > 1:
-            eff[f"{r['cores']} cores"][e] = r["efficiency"]
+        # Older runs have no topology fields: a vCPU was taken for a core.
+        physical = r.get("physical", r["cores"])
+        if r.get("smt"):
+            label = f"{r['cores']} vCPUs ({physical} cores, hyperthreaded)"
+            if r.get("smt_gain") is not None:
+                smt[f"{r['cores']} vCPUs on {physical} cores"][e] = r["smt_gain"]
+        else:
+            label = f"{physical} core{'s' if physical > 1 else ''}"
+            if physical > 1 and r.get("efficiency") is not None:
+                eff[f"{physical} cores"][e] = r["efficiency"]
+        sc[label][e] = r["rps"]
     if sc:
         card.table("1. Performance", "P6 scale-up: saturated HTTP/1.1 GET /1k", sorted(sc.items()), "requests/s", True, "scale.jsonl")
-        card.table("1. Performance", "P6 scaling efficiency (1.0: linear)", sorted(eff.items()), "ratio", True, "scale.jsonl")
+        card.table("1. Performance", "P6 scaling efficiency over physical cores (1.0: linear)", sorted(eff.items()), "ratio", True, "scale.jsonl")
+    if smt:
+        card.table("1. Performance", "P6 hyperthreading gain (all vCPUs over one a core)", sorted(smt.items()), "ratio", True, "scale.jsonl")
     pr = prices(run) if cap else {}
     cost_rows = []
     for label, src in (("plain proxy", plain), ("with WAF", waf)):

@@ -158,7 +158,8 @@ python3 scripts/bench/eval/report.py "$OUT"       # the scorecard again
 | P1/P2 SLO capacity | `slo.sh` | done (HTTP/1.1; the HTTP/2 mix replay is the next step) |
 | P3 head-of-line isolation | `hol.sh` | done |
 | P4, P5, P8 handshakes, many connections, large objects | `scripts/bench/proxies/run.sh` (plain, extreme) | covered by the proxy kit |
-| P6 scale-up, P7 cost | — | to do (P7: the scorecard can price SLO capacity per Azure size) |
+| P6 scale-up | `scale.sh` | done: one vCPU, one vCPU on each physical core, then every vCPU, from the proxy's topology. Efficiency is over physical cores; hyperthreading is reported as its own gain. On a D4s_v5 (2 cores, 2 threads each) WaFi and nginx scale 0.95–0.98 over cores and gain 1.31× from hyperthreading. A first version counted vCPUs 0-1, one shared core, as "2 cores", and read hyperthreading's yield as poor scaling. |
+| P7 cost | `report.py` | done: the scorecard prices SLO capacity at the run's Azure Spot and list prices |
 | E1 CRS corpus | `scripts/bench/proxies/accuracy.sh` | covered by the proxy kit |
 | E2 GoTestWAF | `gotestwaf.sh` | done |
 | E3 real benign traffic | `verdicts.sh` (the mix) | done; a larger technical/multilingual corpus is to do |
