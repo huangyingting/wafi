@@ -95,7 +95,7 @@ fn repo(path: &str) -> PathBuf {
 struct Gateway {
     url: String,
     admin: String,
-    dir: PathBuf,
+    dir: wafi_common::scratch::Scratch,
     app: Arc<App>,
     /// A valid API key (the LLM site authenticates before its WAF).
     secret: String,
@@ -104,8 +104,7 @@ struct Gateway {
 
 impl Gateway {
     async fn start(policy: &str, customize: impl FnOnce(&mut Config)) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("wafi-security-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-security");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("policy.toml"), policy).unwrap();
         let up = upstream().await;
@@ -199,12 +198,6 @@ impl Gateway {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
-    }
-}
-
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -332,7 +325,7 @@ async fn rules_allow_block_rate_limit_and_log() {
 
 #[tokio::test]
 async fn geography_and_networks() {
-    let dir = std::env::temp_dir().join(format!("wafi-geo-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-geo");
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("geo.mmdb");
     std::fs::write(
@@ -776,7 +769,7 @@ async fn crawlers_are_verified_through_dns_and_blocklists_apply() {
 
 #[tokio::test]
 async fn ja4_fingerprints_are_recorded_and_matchable() {
-    let dir = std::env::temp_dir().join(format!("wafi-ja4-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-ja4");
     std::fs::create_dir_all(&dir).unwrap();
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_pem = generated.cert.pem();

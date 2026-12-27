@@ -1027,7 +1027,7 @@ mod handshake_tests {
     /// the challenge certificate.
     #[tokio::test]
     async fn tls_alpn_01_challenge_is_served() {
-        let dir = std::env::temp_dir().join(format!("wafi-acme-{}", std::process::id()));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-acme");
         let tls: Tls = toml::from_str(&format!(
             "mode = \"acme\"\ncache_dir = \"{}\"\n",
             dir.display()
@@ -1137,8 +1137,8 @@ mod dns_tests {
         format!("http://{addr}")
     }
 
-    fn token_file(test: &str) -> PathBuf {
-        let file = std::env::temp_dir().join(format!("wafi-dns-{test}-{}", std::process::id()));
+    fn token_file(test: &str) -> wafi_common::scratch::Scratch {
+        let file = wafi_common::scratch::Scratch::file(&format!("wafi-dns-{test}"), "token");
         std::fs::write(&file, "t0ken").unwrap();
         file
     }
@@ -1147,6 +1147,7 @@ mod dns_tests {
     /// values are merged in and taken out one by one.
     #[tokio::test]
     async fn azure_dns_merges_txt_values() {
+        let token = token_file("azure");
         let records: Records = Default::default();
         let path = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/dnsZones/example.com/TXT/{name}";
         let router =
@@ -1187,7 +1188,7 @@ mod dns_tests {
                 resource_group: "rg".into(),
                 zone: "example.com".into(),
                 managed_identity_client_id: None,
-                token_file: Some(token_file("azure")),
+                token_file: Some(token.to_path_buf()),
                 management_url: Some(base),
             },
             wafi_http::client::Client::new(),
@@ -1219,6 +1220,7 @@ mod dns_tests {
 
     #[tokio::test]
     async fn cloudflare_dns_creates_and_deletes_records() {
+        let token = token_file("cloudflare");
         let records: Records = Default::default();
         let router =
             wafi_http::router::Router::new()
@@ -1253,7 +1255,7 @@ mod dns_tests {
         let dns = Dns::new(
             &DnsProvider::Cloudflare {
                 zone_id: "z1".into(),
-                api_token_file: token_file("cloudflare"),
+                api_token_file: token.to_path_buf(),
                 api_url: Some(base),
             },
             wafi_http::client::Client::new(),

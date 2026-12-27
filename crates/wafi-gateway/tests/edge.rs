@@ -125,7 +125,7 @@ fn chat_body() -> serde_json::Value {
 
 #[tokio::test]
 async fn tls_with_certificate_files() {
-    let dir = std::env::temp_dir().join(format!("wafi-tls-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-tls");
     std::fs::create_dir_all(&dir).unwrap();
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_pem = generated.cert.pem();
@@ -600,7 +600,7 @@ async fn h3_request(
 
 #[tokio::test]
 async fn http3_serves_the_same_router() {
-    let dir = std::env::temp_dir().join(format!("wafi-h3-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-h3");
     std::fs::create_dir_all(&dir).unwrap();
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_pem = generated.cert.pem();

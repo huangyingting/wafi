@@ -1613,7 +1613,7 @@ mod tests {
 
     #[tokio::test]
     async fn geo_conditions_and_rate_limit_keys() {
-        let dir = std::env::temp_dir().join(format!("wafi-policy-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-policy");
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("geo.mmdb");
         std::fs::write(

@@ -418,7 +418,7 @@ mod tests {
                 .unwrap();
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
-        let dir = std::env::temp_dir().join(format!("wafi-ssdeep-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::dir("wafi-ssdeep");
         std::fs::create_dir_all(&dir).unwrap();
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {

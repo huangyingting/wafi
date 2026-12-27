@@ -92,7 +92,7 @@ async fn instances_share_rate_limits_and_bans() {
         eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("wafi-shared-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-shared");
     std::fs::create_dir_all(&dir).unwrap();
     let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
         std::fs::write(dir.join("redis.pass"), p).unwrap();
@@ -221,7 +221,7 @@ async fn instances_share_reputation_and_enforcement() {
         eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("wafi-shared-rep-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-shared-rep");
     std::fs::create_dir_all(&dir).unwrap();
     let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
         std::fs::write(dir.join("redis.pass"), p).unwrap();
@@ -429,7 +429,7 @@ connections_per_second = 5
 
 #[tokio::test]
 async fn redis_outage_falls_back_to_local_state() {
-    let dir = std::env::temp_dir().join(format!("wafi-shared-down-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-shared-down");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("policy.toml"),
@@ -481,8 +481,7 @@ async fn policies_reach_canaries_first_then_everyone() {
         eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
         return;
     };
-    let dir =
-        std::env::temp_dir().join(format!("wafi-shared-policy-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-shared-policy");
     std::fs::create_dir_all(&dir).unwrap();
     let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
         std::fs::write(dir.join("redis.pass"), p).unwrap();

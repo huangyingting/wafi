@@ -41,7 +41,7 @@ fn repo(path: &str) -> PathBuf {
 struct Gw {
     url: String,
     secret: String,
-    dir: PathBuf,
+    dir: wafi_common::scratch::Scratch,
     http: reqwest::Client,
 }
 
@@ -54,7 +54,7 @@ impl Gw {
     /// authentications that lock it out.
     async fn with(sites: &str, ban_after: u32, lockout_after: u32) -> Self {
         wafi_gateway::install();
-        let dir = std::env::temp_dir().join(format!("wafi-modules-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-modules");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("policy.toml"),
@@ -130,12 +130,6 @@ audit_log = "{dir}/audit.jsonl"
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
-    }
-}
-
-impl Drop for Gw {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

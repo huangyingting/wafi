@@ -122,12 +122,12 @@ impl Idp {
 
 struct Admin {
     base: String,
-    dir: std::path::PathBuf,
+    dir: wafi_common::scratch::Scratch,
     http: reqwest::Client,
 }
 
 async fn start(idp: &Idp) -> Admin {
-    let dir = std::env::temp_dir().join(format!("wafi-admin-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-admin");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("policy.toml"), "").unwrap();
     let config = Config {

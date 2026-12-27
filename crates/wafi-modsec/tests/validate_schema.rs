@@ -4,10 +4,8 @@
 use wafi_modsec::ModSecurity;
 
 /// A schema file of this test's own.
-fn schema_file(name: &str, schema: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafi-schema-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("schema.json");
+fn schema_file(name: &str, schema: &str) -> wafi_common::scratch::Scratch {
+    let path = wafi_common::scratch::Scratch::file(&format!("wafi-schema-{name}"), "json");
     std::fs::write(&path, schema).unwrap();
     path
 }
@@ -44,7 +42,6 @@ fn a_body_the_schema_refuses_matches() {
     // Not JSON, and a repeated name (which one counts depends on the backend).
     assert_eq!(post(&waf, r#"{"age": 30"#), ["1"]);
     assert_eq!(post(&waf, r#"{"age": -1, "age": 30}"#), ["1"]);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
@@ -57,5 +54,4 @@ fn a_schema_that_does_not_load_refuses_the_rules() {
         path.display()
     );
     assert!(ModSecurity::from_string(&rules).is_err());
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

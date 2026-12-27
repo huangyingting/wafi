@@ -5824,7 +5824,7 @@ mod tests {
     #[tokio::test]
     async fn pass5_alert3_prompt_shields_checks_empty_trailing_text_tool_only_and_gt5_docs() {
         let addr = content_safety::fake_service().await;
-        let dir = std::env::temp_dir().join(format!("wafi-cs-p5-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-cs-p5");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("key"), "test-key\n").unwrap();
         let g = guard(&format!(
@@ -5892,7 +5892,7 @@ mod tests {
     #[tokio::test]
     async fn pass6_alert16_content_safety_limits_fail_closed_even_when_fail_open() {
         let addr = content_safety::fake_service().await;
-        let dir = std::env::temp_dir().join(format!("wafi-cs-p6-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-cs-p6");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("key"), "test-key\n").unwrap();
         let g = guard(&format!(

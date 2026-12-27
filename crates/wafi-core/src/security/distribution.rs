@@ -420,7 +420,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_versions_publish_promote_and_list() {
-        let dir = std::env::temp_dir().join(format!("wafi-dist-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-dist");
         let d = Distribution::new(dir.join("policy.toml"), Some(&dir), None, Stage::All).unwrap();
         let v1 = d
             .publish("a = 1\n", "ann", "first", Stage::All)

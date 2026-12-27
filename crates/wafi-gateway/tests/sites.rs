@@ -465,7 +465,7 @@ async fn compressed_bodies_are_inspected_decoded() {
     let up = upstream("app").await;
     // CRS refuses Content-Encoding on requests (920450); sites that accept
     // compressed uploads lift that, and then the body must still be read.
-    let dir = std::env::temp_dir().join(format!("wafi-coding-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-coding");
     std::fs::create_dir_all(&dir).unwrap();
     let lift = dir.join("allow-compressed.conf");
     std::fs::write(&lift, "SecRuleRemoveById 920450\n").unwrap();
@@ -681,7 +681,7 @@ async fn http2_clients_keep_body_and_host_on_proxy_sites() {
 
 #[tokio::test]
 async fn serves_static_files() {
-    let dir = std::env::temp_dir().join(format!("wafi-static-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-static");
     let root = dir.join("www");
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("index.html"), "<h1>home</h1>").unwrap();

@@ -152,15 +152,11 @@ struct Gateway {
     url: String,
     secret: String,
     http: reqwest::Client,
+    _dir: wafi_common::scratch::Scratch,
 }
 
 async fn gateway(mut config: Config) -> Gateway {
-    let dir = std::env::temp_dir().join(format!(
-        "wafi-routing-{}-{}",
-        std::process::id(),
-        fastrand_id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-routing");
     for provider in &mut config.providers {
         if let ProviderAuth::ApiKey { key_file, .. } = &mut provider.auth {
             *key_file = dir.join("provider.key");
@@ -188,14 +184,8 @@ async fn gateway(mut config: Config) -> Gateway {
         url: format!("http://{addr}"),
         secret,
         http: reqwest::Client::new(),
+        _dir: dir,
     }
-}
-
-fn fastrand_id() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64
 }
 
 fn provider(base: SocketAddr) -> Provider {
@@ -584,7 +574,7 @@ async fn any_oauth_provider_authenticates_by_jwt_or_introspection() {
             }),
         );
     tokio::spawn(async move { wafi_http::router::serve(listener, idp).await.unwrap() });
-    let secret = std::env::temp_dir().join(format!("wafi-oauth-secret-{}", fastrand_id()));
+    let secret = wafi_common::scratch::Scratch::file("wafi-oauth-secret", "txt");
     std::fs::write(&secret, "s3cret").unwrap();
     let oauth = |text: String| -> OAuth { toml::from_str(&text).unwrap() };
     let gw = gateway(Config {
@@ -646,13 +636,12 @@ async fn any_oauth_provider_authenticates_by_jwt_or_introspection() {
     );
     // WaFi keys keep working next to OAuth.
     assert_eq!(gw.chat("llama").await.0, 200);
-    std::fs::remove_file(secret).unwrap();
 }
 
 #[tokio::test]
 async fn unreachable_introspection_is_503_not_a_lockout() {
     let backend = mock_backend("llama", "a").await;
-    let secret = std::env::temp_dir().join(format!("wafi-oauth-secret-{}", fastrand_id()));
+    let secret = wafi_common::scratch::Scratch::file("wafi-oauth-secret", "txt");
     std::fs::write(&secret, "s3cret").unwrap();
     let gw = gateway(Config {
         pools: vec![StaticPool {
@@ -685,5 +674,4 @@ async fn unreachable_introspection_is_503_not_a_lockout() {
     }
     // The client was not locked out for the provider's outage.
     assert_eq!(gw.chat("llama").await.0, 200);
-    std::fs::remove_file(secret).unwrap();
 }

@@ -28,7 +28,7 @@ fn post(waf: &ModSecurity, body: &str) -> Vec<String> {
 
 #[test]
 fn a_similar_value_matches() {
-    let dir = std::env::temp_dir().join(format!("wafi-fuzzy-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-fuzzy");
     std::fs::create_dir_all(&dir).unwrap();
     let list = dir.join("ssdeep.txt");
     let digest = wafi_common::ssdeep::hash(text(0).as_bytes()).unwrap();

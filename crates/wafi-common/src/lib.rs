@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod mmdb;
 pub mod multi_literal;
 pub mod ordered;
+pub mod scratch;
 pub mod sha256;
 pub mod simd;
 pub mod ssdeep;

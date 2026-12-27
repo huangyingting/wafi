@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use wafi_auth::keys::KeyStore;
+use wafi_common::scratch::Scratch;
 use wafi_core::config::{Config, Edge, SecurityConfig, Site, SiteKind, Tls};
 use wafi_core::{App, admin_router, public_router};
 use wafi_gateway::{Settings, build};
@@ -59,7 +60,9 @@ async fn upstream() -> SocketAddr {
 struct Edge2 {
     url: String,
     admin: String,
-    dir: PathBuf,
+    dir: Scratch,
+    /// Files the configuration names outside `dir`.
+    files: Option<Scratch>,
     app: Arc<App>,
     http: reqwest::Client,
 }
@@ -72,7 +75,7 @@ impl Edge2 {
     }
 
     async fn start_with(policy: &str, customize: impl FnOnce(&mut Config)) -> Self {
-        let dir = std::env::temp_dir().join(format!("wafi-enforce-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-enforce");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("policy.toml"), policy).unwrap();
         let up = upstream().await;
@@ -106,6 +109,7 @@ impl Edge2 {
             url: format!("http://{}", serve(public_router(gw.clone())).await),
             admin: format!("http://{}", serve(admin_router(gw.clone())).await),
             dir,
+            files: None,
             app: gw.app.clone(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -311,7 +315,7 @@ async fn the_reputation_ladder_escalates_step_by_step() {
 
 #[tokio::test]
 async fn bans_spread_to_networks_and_autonomous_systems() {
-    let dir = std::env::temp_dir().join(format!("wafi-esc-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-esc");
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("geo.mmdb");
     std::fs::write(
@@ -698,11 +702,11 @@ async fn our_ja4(edge: &Edge2, client: &reqwest::Client, url: &str) -> String {
 /// connecting directly (no trusted proxy).
 async fn start_tls(policy: &str) -> (Edge2, String, SocketAddr) {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let dir = std::env::temp_dir().join(format!("wafi-tls-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-tls");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("cert.pem"), generated.cert.pem()).unwrap();
     std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
-    let edge = Edge2::start_with(policy, |config| {
+    let mut edge = Edge2::start_with(policy, |config| {
         config.listen = "127.0.0.1:0".parse().unwrap();
         config.edge.trusted_proxies = vec![];
         config.sites[0].hosts = vec!["localhost".into()];
@@ -712,6 +716,7 @@ async fn start_tls(policy: &str) -> (Edge2, String, SocketAddr) {
         });
     })
     .await;
+    edge.files = Some(dir);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1193,7 +1198,7 @@ async fn deployments_share_threat_intelligence() {
 
     // B subscribes to A's list: blocks those clients and seeds their
     // reputation.
-    let dir = std::env::temp_dir().join(format!("wafi-intel-b-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-intel-b");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("partner.token"), "intel-token-0123456789").unwrap();
     let b = Edge2::start(&format!(
@@ -1269,14 +1274,14 @@ components:
 "##;
 
 async fn start_api(enforce: &str) -> Edge2 {
-    let dir = std::env::temp_dir().join(format!("wafi-api-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
     let enforce = match enforce {
         "block" => wafi_core::api::ApiEnforce::Block,
         _ => wafi_core::api::ApiEnforce::Detect,
     };
-    Edge2::start_with("[reputation.signals]\napi_violation = 3\n", |config| {
+    let mut edge = Edge2::start_with("[reputation.signals]\napi_violation = 3\n", |config| {
         config.sites[0].api = Some(wafi_core::api::ApiConfig {
             discover: true,
             schema: Some(dir.join("shop.yaml")),
@@ -1284,7 +1289,9 @@ async fn start_api(enforce: &str) -> Edge2 {
             max_endpoints: 100,
         });
     })
-    .await
+    .await;
+    edge.files = Some(dir);
+    edge
 }
 
 #[tokio::test]
@@ -1737,7 +1744,7 @@ async fn virtual_patches_detect_then_block() {
 
 #[tokio::test]
 async fn upstreams_can_tell_requests_came_through_wafi() {
-    let dir = std::env::temp_dir().join(format!("wafi-origin-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-origin");
     std::fs::create_dir_all(&dir).unwrap();
     let secret = "0123456789abcdef0123456789abcdef-site";
     std::fs::write(dir.join("origin.secret"), secret).unwrap();
@@ -1800,7 +1807,7 @@ async fn upstreams_can_tell_requests_came_through_wafi() {
 
 #[tokio::test]
 async fn a_full_link_is_reported_and_turns_the_mode_on() {
-    let dir = std::env::temp_dir().join(format!("wafi-link-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-link");
     let stats = dir.join("eth9/statistics");
     std::fs::create_dir_all(&stats).unwrap();
     let write = |bytes: u64, packets: u64| {
@@ -1816,7 +1823,7 @@ async fn a_full_link_is_reported_and_turns_the_mode_on() {
             threshold: 0.8,
             for_secs: 2,
             under_attack: true,
-            statistics_dir: dir.clone(),
+            statistics_dir: dir.to_path_buf(),
         });
     })
     .await;

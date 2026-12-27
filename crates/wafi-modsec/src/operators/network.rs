@@ -755,10 +755,7 @@ mod tests {
 
     #[test]
     fn from_file_invalid_line_redacts_raw_contents() {
-        let path = std::env::temp_dir().join(format!(
-            "wafi-modsec-ipmatch-redact-{}.txt",
-            std::process::id()
-        ));
+        let path = wafi_common::scratch::Scratch::file("wafi-modsec-ipmatch-redact", "txt");
         std::fs::write(&path, "secret-line-alpha-98765\n").unwrap();
         let err = match IpMatchOperator::from_file(path.to_str().unwrap()) {
             Ok(_) => {

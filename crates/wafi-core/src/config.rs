@@ -2607,7 +2607,7 @@ mod tests {
 
     #[test]
     fn upstream_access_is_checked() {
-        let dir = std::env::temp_dir().join(format!("wafi-config-upstream-{}", std::process::id()));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-config-upstream");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("secret");
         std::fs::write(&file, "s").unwrap();

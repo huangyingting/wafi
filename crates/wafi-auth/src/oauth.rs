@@ -1140,7 +1140,7 @@ mod tests {
     #[tokio::test]
     async fn opaque_tokens_are_introspected_and_cached() {
         let server = idp(&[], None).await;
-        let dir = std::env::temp_dir().join(format!("wafi-oauth-{}", std::process::id()));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-oauth");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("secret"), "secret\n").unwrap();
         let config = |url: &str, scopes: &str| -> Provider {

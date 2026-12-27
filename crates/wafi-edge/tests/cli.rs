@@ -2,14 +2,14 @@
 //! binary checks configurations and serves proxy sites.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_wafi-edge");
 
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafi-edge-{}", wafi_common::rand::u64(..)));
+fn temp_dir() -> wafi_common::scratch::Scratch {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-edge");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("admin.token"), "admin-token").unwrap();
     std::fs::write(dir.join("keys.json"), "{\"keys\":[]}").unwrap();

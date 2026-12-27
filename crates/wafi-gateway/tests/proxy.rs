@@ -413,11 +413,11 @@ async fn client_disconnect_aborts_backend_generation() {
 #[tokio::test]
 async fn restarted_gateway_restores_the_last_node_table() {
     let (addr, _) = spawn_mock("n1", "m", 1000).await;
-    let file = std::env::temp_dir().join(format!("wafi-table-{}.json", std::process::id()));
+    let file = wafi_common::scratch::Scratch::file("wafi-table", "json");
     let _ = std::fs::remove_file(&file);
     let settings = Settings {
         llm: LlmConfig {
-            node_table_file: Some(file.clone()),
+            node_table_file: Some(file.to_path_buf()),
             ..Default::default()
         },
         admin_token: ADMIN_TOKEN.into(),

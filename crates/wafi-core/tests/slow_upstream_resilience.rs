@@ -591,8 +591,7 @@ async fn global_memory_budget_sheds_concurrent_buffered_bodies_and_recovers() {
 
     // Enabling WAF detection forces request body buffering; global budget is
     // 1024 B so only one 700 B body can be buffered concurrently.
-    let rule_path =
-        std::env::temp_dir().join(format!("wafi-membuf-test-{}.conf", std::process::id()));
+    let rule_path = wafi_common::scratch::Scratch::file("wafi-membuf-test", "conf");
     std::fs::write(&rule_path, "SecRuleEngine DetectionOnly\n").unwrap();
     let cfg = format!(
         r#"

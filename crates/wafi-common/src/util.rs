@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn atomic_write_replaces_file() {
-        let dir = std::env::temp_dir().join(format!("wafi-common-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::dir("wafi-common");
         let path = dir.join("state.json");
         atomic_write(&path, b"one", 0o600).unwrap();
         atomic_write(&path, b"two", 0o600).unwrap();

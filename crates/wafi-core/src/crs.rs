@@ -575,8 +575,7 @@ mod tests {
 
     #[test]
     fn unpack_rejects_symlinks_traversal_and_duplicates() {
-        let root =
-            std::env::temp_dir().join(format!("wafi-crs-test-{}", wafi_common::rand::u64(..)));
+        let root = wafi_common::scratch::Scratch::dir("wafi-crs-test");
         let crs_dir = root.join("crs");
         std::fs::create_dir_all(&root).unwrap();
 

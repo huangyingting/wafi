@@ -321,8 +321,7 @@ mod tests {
 
     #[test]
     fn sessions_are_signed_and_expire() {
-        let dir =
-            std::env::temp_dir().join(format!("wafi-sessions-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-sessions");
         let sessions = Sessions::open(Some(&dir)).unwrap();
         let cookie = sessions.issue(&ann(Role::Operator), 60);
         assert_eq!(sessions.verify(&cookie), Some(ann(Role::Operator)));

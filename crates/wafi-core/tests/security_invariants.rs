@@ -190,11 +190,7 @@ fn response_decompression_prefix_matrix_all_codecs() {
 /// + duplicate / non-UTF-8 `Content-Type` response headers matrix.
 #[test]
 fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
-    let rules = std::env::temp_dir().join(format!(
-        "wafi-inv-p4-{}-{:?}.conf",
-        std::process::id(),
-        std::thread::current().id()
-    ));
+    let rules = wafi_common::scratch::Scratch::file("wafi-inv-p4", "conf");
     // Reproduces OWASP CRS RESPONSE-950-DATA-LEAKAGES.conf rule 950020 verbatim
     // alongside an inbound Phase 2 rule and an outbound Phase 4 leakage rule.
     std::fs::write(
@@ -211,7 +207,7 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
     .unwrap();
     let waf = Waf::load(&WafConfig {
         mode: WafMode::Block,
-        rules: vec![rules.clone()],
+        rules: vec![rules.to_path_buf()],
     })
     .unwrap()
     .unwrap();

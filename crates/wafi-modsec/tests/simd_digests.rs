@@ -49,7 +49,7 @@ fn sha_instructions_agree_with_the_portable_rounds() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    let dir = std::env::temp_dir().join(format!("wafi-digests-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-digests");
     std::fs::create_dir_all(&dir).unwrap();
     let mut runs = Vec::new();
     for level in wafi_common::simd::supported() {

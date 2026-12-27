@@ -218,20 +218,14 @@ fn repo(path: &str) -> PathBuf {
 struct Gw {
     addr: SocketAddr,
     secret: String,
-    dir: PathBuf,
-}
-
-impl Drop for Gw {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    _dir: wafi_common::scratch::Scratch,
 }
 
 /// A gateway with the WAF (blocking), a policy refusing `/test.Echo/Admin`,
 /// and the given sites (`{up}`: the gRPC server).
 async fn gateway(sites: &str, up: SocketAddr) -> Gw {
     wafi_gateway::install();
-    let dir = std::env::temp_dir().join(format!("wafi-grpc-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-grpc");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("policy.toml"),
@@ -270,7 +264,11 @@ policy_file = "{dir}/policy.toml"
     let addr = listener.local_addr().unwrap();
     let router = public_router(gw);
     tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
-    Gw { addr, secret, dir }
+    Gw {
+        addr,
+        secret,
+        _dir: dir,
+    }
 }
 
 const SITES: &str = r#"
@@ -529,7 +527,7 @@ async fn grpc_tls_server(
 
 #[tokio::test]
 async fn calls_upstreams_with_client_certificates_and_credentials() {
-    let dir = std::env::temp_dir().join(format!("wafi-grpc-tls-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-grpc-tls");
     std::fs::create_dir_all(&dir).unwrap();
     let (ca, server, (cert, key)) = pki(&dir);
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -610,7 +608,6 @@ upstream_auth = {{ kind = "oauth", token_url = "http://{dead}/token", client_id 
         out.message.as_deref(),
         Some("upstream credentials unavailable")
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

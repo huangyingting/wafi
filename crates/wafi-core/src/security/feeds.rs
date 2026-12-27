@@ -398,7 +398,7 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_caches_and_survives_failures() {
-        let dir = std::env::temp_dir().join(format!("wafi-feeds-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-feeds");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -423,7 +423,7 @@ mod tests {
         let url = format!("http://{addr}/drop.txt");
         let client = wafi_http::client::Client::new();
 
-        let feeds = Feeds::new(Some(dir.clone()));
+        let feeds = Feeds::new(Some(dir.to_path_buf()));
         let feed = feeds.register(&url, 3600);
         assert!(!feed.contains("192.0.2.9".parse().unwrap()));
         feeds.refresh_due(&client).await;
@@ -436,7 +436,7 @@ mod tests {
         assert!(feed.contains("192.0.2.9".parse().unwrap()));
 
         // A new process starts from the cache.
-        let restarted = Feeds::new(Some(dir.clone()));
+        let restarted = Feeds::new(Some(dir.to_path_buf()));
         assert!(
             restarted
                 .register(&url, 3600)

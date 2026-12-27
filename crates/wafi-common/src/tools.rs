@@ -719,7 +719,7 @@ mod tests {
         assert_eq!(glob::escape("dir[1]/a*b?"), "dir[[]1[]]/a[*]b[?]");
         assert!(m(&glob::escape("x[1]*"), "x[1]*") && !m(&glob::escape("x*"), "xy"));
 
-        let dir = std::env::temp_dir().join(format!("wafi-glob-{}", rand::u64(..)));
+        let dir = crate::scratch::Scratch::dir("wafi-glob");
         for f in [
             "rules/b.conf",
             "rules/a.conf",

@@ -612,8 +612,7 @@ mod tests {
 
     #[test]
     fn a_phase_one_rule_removal_carries_into_the_body_phase() {
-        let rules =
-            std::env::temp_dir().join(format!("wafi-kept-head-{}.conf", std::process::id()));
+        let rules = wafi_common::scratch::Scratch::file("wafi-kept-head", "conf");
         std::fs::write(
             &rules,
             "SecRuleEngine On\nSecRequestBodyAccess On\n\
@@ -623,7 +622,7 @@ mod tests {
         .unwrap();
         let waf = Waf::load(&WafConfig {
             mode: WafMode::Block,
-            rules: vec![rules.clone()],
+            rules: vec![rules.to_path_buf()],
         })
         .unwrap()
         .unwrap();
@@ -660,7 +659,7 @@ mod tests {
 
     #[test]
     fn pass14_check_response_runs_phase3_and_phase4_after_inbound_hit() {
-        let rules = std::env::temp_dir().join(format!("wafi-p14-resp-{}.conf", std::process::id()));
+        let rules = wafi_common::scratch::Scratch::file("wafi-p14-resp", "conf");
         std::fs::write(
             &rules,
             "SecRuleEngine On\n\
@@ -673,7 +672,7 @@ mod tests {
         .unwrap();
         let waf = Waf::load(&WafConfig {
             mode: WafMode::Block,
-            rules: vec![rules.clone()],
+            rules: vec![rules.to_path_buf()],
         })
         .unwrap()
         .unwrap();

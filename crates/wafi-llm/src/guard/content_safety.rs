@@ -452,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn calls_the_service() {
         let addr = fake_service().await;
-        let dir = std::env::temp_dir().join(format!("wafi-cs-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-cs");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("key"), "k").unwrap();
         let cs = ContentSafety::new(ContentSafetyConfig {

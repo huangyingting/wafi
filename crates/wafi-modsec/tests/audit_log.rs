@@ -2,16 +2,14 @@
 //! the parts asked for, `RelevantOnly` with `SecAuditLogRelevantStatus`,
 //! `ctl:auditEngine` and `ctl:auditLogParts`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use wafi_common::scratch::Scratch;
 use wafi_modsec::ModSecurity;
 
 /// A directory of this test's own, empty.
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafi-audit-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(name: &str) -> Scratch {
+    Scratch::dir(&format!("wafi-audit-{name}"))
 }
 
 /// A POST of `body` to `uri` through `rules`, the transaction logged.

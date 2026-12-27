@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -82,9 +82,8 @@ async fn get(gw: &Gw, host: &str, path: &str, headers: &[(&str, &str)]) -> (u16,
     (status, response.json().await.unwrap_or(Value::Null))
 }
 
-fn temp_dir() -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("wafi-upstream-auth-{}", wafi_common::rand::u64(..)));
+fn temp_dir() -> wafi_common::scratch::Scratch {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-upstream-auth");
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

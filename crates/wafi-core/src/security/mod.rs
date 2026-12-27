@@ -1876,7 +1876,7 @@ mod tests {
 
     #[tokio::test]
     async fn pass6_alert13_api_policy_provenance_survives_restart() {
-        let dir = std::env::temp_dir().join(format!("wafi-prov-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-prov");
         std::fs::create_dir_all(&dir).unwrap();
         let policy_path = dir.join("policy.toml");
         let state_dir = dir.join("state");

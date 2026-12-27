@@ -285,8 +285,7 @@ mod tests {
 
     #[test]
     fn key_persists() {
-        let dir =
-            std::env::temp_dir().join(format!("wafi-challenge-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-challenge");
         let a = Challenger::open(Some(&dir)).unwrap();
         let b = Challenger::open(Some(&dir)).unwrap();
         let ip: IpAddr = "2001:db8::1".parse().unwrap();

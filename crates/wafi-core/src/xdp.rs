@@ -1020,7 +1020,7 @@ mod tests {
 
     #[test]
     fn metrics_from_the_statistics_file() {
-        let path = std::env::temp_dir().join(format!("wafi-xdp-stats-{}.json", std::process::id()));
+        let path = wafi_common::scratch::Scratch::file("wafi-xdp-stats", "json");
         assert_eq!(metrics(&path), "", "no file, no metrics");
         let state = |updated: f64| {
             json!({"updated": updated, "mode": "native", "deny_entries": 1717, "allow_entries": 3,

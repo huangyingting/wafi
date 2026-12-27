@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn reloads_changed_file() {
-        let dir = std::env::temp_dir().join(format!("wafi-keys-{}", std::process::id()));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-keys");
         let path = dir.join("keys.json");
         let (entry, secret) = new_key("a", 60, 1000, 4, None);
         KeyFile {

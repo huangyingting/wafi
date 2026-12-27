@@ -3,7 +3,6 @@
 //! filtered both whole and streamed.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -101,15 +100,9 @@ async fn scripted_backend(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
 struct Gateway {
     url: String,
     secret: String,
-    dir: PathBuf,
+    dir: wafi_common::scratch::Scratch,
     seen: Arc<Mutex<Vec<String>>>,
     http: reqwest::Client,
-}
-
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 async fn start(policy: &str) -> Gateway {
@@ -118,7 +111,7 @@ async fn start(policy: &str) -> Gateway {
 
 /// `files` are written first; `{dir}` in the policy is the test directory.
 async fn start_with(files: &[(&str, &str)], policy: &str) -> Gateway {
-    let dir = std::env::temp_dir().join(format!("wafi-llm-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-llm");
     std::fs::create_dir_all(&dir).unwrap();
     for (name, content) in files {
         std::fs::write(dir.join(name), content).unwrap();

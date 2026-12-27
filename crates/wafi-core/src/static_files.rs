@@ -526,7 +526,7 @@ mod tests {
 
     #[tokio::test]
     async fn stays_under_the_root() {
-        let dir = std::env::temp_dir().join(format!("wafi-files-{}", std::process::id()));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-files");
         let root = dir.join("www");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("a.txt"), "inside").unwrap();
@@ -576,7 +576,7 @@ mod tests {
 
     #[tokio::test]
     async fn large_files_stream_and_conditions_hold() {
-        let dir = std::env::temp_dir().join(format!("wafi-files-big-{}", std::process::id()));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-files-big");
         std::fs::create_dir_all(&dir).unwrap();
         let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(dir.join("big.bin"), &data).unwrap();

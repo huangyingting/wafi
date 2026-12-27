@@ -298,7 +298,7 @@ async fn passes_tls_through_by_name() {
 async fn terminates_tls() {
     let connections = Arc::new(AtomicUsize::new(0));
     let up = echo_upstream(connections).await;
-    let dir = std::env::temp_dir().join(format!("wafi-tcp-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-tcp");
     std::fs::create_dir_all(&dir).unwrap();
     let (cert_pem, key_pem) = cert(&["tls.example.com"]);
     let (cert_file, key_file): (PathBuf, PathBuf) = (dir.join("cert.pem"), dir.join("key.pem"));
@@ -348,7 +348,7 @@ async fn presents_client_certificates_to_upstreams() {
     };
     let (server_cert, server_key) = leaf("127.0.0.1", ExtendedKeyUsagePurpose::ServerAuth);
     let (client_cert, client_key) = leaf("gateway", ExtendedKeyUsagePurpose::ClientAuth);
-    let dir = std::env::temp_dir().join(format!("wafi-tcp-mtls-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-tcp-mtls");
     std::fs::create_dir_all(&dir).unwrap();
     let file = |name: &str, content: &str| {
         let path = dir.join(name);
@@ -433,7 +433,7 @@ async fn requires_client_certificates_when_terminating() {
     };
     let connections = Arc::new(AtomicUsize::new(0));
     let up = echo_upstream(connections.clone()).await;
-    let dir = std::env::temp_dir().join(format!("wafi-tcp-client-certs-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-tcp-client-certs");
     std::fs::create_dir_all(&dir).unwrap();
     let ca_key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();

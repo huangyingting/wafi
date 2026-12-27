@@ -106,7 +106,7 @@ fn every_kernel_agrees_with_the_plain_code() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    let dir = std::env::temp_dir().join(format!("wafi-simd-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-simd");
     std::fs::create_dir_all(&dir).unwrap();
     let mut runs = Vec::new();
     for level in simd::supported() {

@@ -975,7 +975,7 @@ mod tests {
 
     #[tokio::test]
     async fn bans_expire_and_persist() {
-        let dir = std::env::temp_dir().join(format!("wafi-state-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-state");
         let file = dir.join("bans.json");
         let state = State::new(Some(file.clone()));
         let ip: IpAddr = "198.51.100.4".parse().unwrap();
@@ -1043,7 +1043,7 @@ mod tests {
 
     #[tokio::test]
     async fn throttles_flags_and_modes_persist_and_expire() {
-        let dir = std::env::temp_dir().join(format!("wafi-state-{}", wafi_common::rand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-state");
         let file = dir.join("bans.json");
         let state = State::new(Some(file.clone()));
         let ip: IpAddr = "198.51.100.8".parse().unwrap();

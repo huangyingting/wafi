@@ -2,16 +2,14 @@
 //! `SecTmpSaveUploadedFiles`, `SecUploadFileLimit`, `SecUploadFileMode`),
 //! `FILES_TMPNAMES` and `FILES_TMP_CONTENT`, and `@inspectFile`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use wafi_common::scratch::Scratch;
 use wafi_modsec::ModSecurity;
 
 /// A directory of this test's own, empty.
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafi-uploads-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(name: &str) -> Scratch {
+    Scratch::dir(&format!("wafi-uploads-{name}"))
 }
 
 const BODY: &str = "--b\r\nContent-Disposition: form-data; name=\"a\"; filename=\"../../etc/x.php\"\r\n\r\n<?php evil(); ?>\r\n--b\r\nContent-Disposition: form-data; name=\"c\"; filename=\"c.txt\"\r\n\r\nsecond\r\n--b--\r\n";
@@ -31,7 +29,7 @@ fn upload(rules: &str, check: impl FnOnce(&wafi_modsec::Transaction)) -> Vec<Str
     tx.matched_rules().to_vec()
 }
 
-fn files_in(dir: &PathBuf) -> Vec<PathBuf> {
+fn files_in(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())

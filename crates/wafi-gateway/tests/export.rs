@@ -122,7 +122,7 @@ async fn received(seen: &Seen, path: &str, events: usize) -> (Vec<HeaderMap>, Ve
 
 #[tokio::test]
 async fn http_collectors_receive_batches() {
-    let dir = std::env::temp_dir().join(format!("wafi-export-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-export");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("token"), "t0k3n").unwrap();
     let seen: Seen = Arc::default();
@@ -180,7 +180,7 @@ async fn http_collectors_receive_batches() {
 
 #[tokio::test]
 async fn azure_monitor_logs_ingestion() {
-    let dir = std::env::temp_dir().join(format!("wafi-export-az-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-export-az");
     std::fs::create_dir_all(&dir).unwrap();
     let tokens: Seen = Arc::default();
     let token_log = tokens.clone();

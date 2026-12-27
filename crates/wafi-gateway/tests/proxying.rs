@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -801,7 +801,7 @@ cache = {{}}
 /// A CA, a server certificate for the test names, a client certificate,
 /// and one from no known CA.
 struct Pki {
-    dir: PathBuf,
+    dir: wafi_common::scratch::Scratch,
     ca: String,
     server: (String, String),
     client: (String, String),
@@ -812,7 +812,7 @@ fn pki() -> Pki {
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     };
-    let dir = std::env::temp_dir().join(format!("wafi-mtls-{}", wafi_common::rand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-mtls");
     std::fs::create_dir_all(&dir).unwrap();
     let write = |name: &str, content: &str| {
         let path = dir.join(name);
