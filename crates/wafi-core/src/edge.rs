@@ -107,8 +107,28 @@ impl ConnInfo for TcpStream {}
 
 /// A TLS connection, with what the handshake established.
 pub struct TlsConn {
-    inner: tokio_rustls::server::TlsStream<TcpStream>,
+    inner: TlsIo,
     info: Arc<TlsInfo>,
+}
+
+impl TlsConn {
+    /// Whether the kernel does this connection's TLS (`edge.ktls`).
+    pub fn is_kernel(&self) -> bool {
+        matches!(self.inner, TlsIo::Kernel { .. })
+    }
+}
+
+/// Who does the connection's TLS: rustls, or the kernel (`edge.ktls`).
+// Rustls is the usual case: boxing it would add an allocation to every
+// connection to shrink the rare kernel one; the enum is no larger than the
+// rustls stream alone was.
+#[allow(clippy::large_enum_variant)]
+enum TlsIo {
+    Rustls(tokio_rustls::server::TlsStream<crate::ktls::CorkStream>),
+    Kernel {
+        stream: crate::ktls::KtlsStream,
+        alpn: Option<Box<[u8]>>,
+    },
 }
 
 impl ConnInfo for TlsConn {
@@ -116,44 +136,112 @@ impl ConnInfo for TlsConn {
         Some(self.info.clone())
     }
     fn alpn(&self) -> Option<&[u8]> {
-        self.inner.get_ref().1.alpn_protocol()
+        match &self.inner {
+            TlsIo::Rustls(tls) => tls.get_ref().1.alpn_protocol(),
+            TlsIo::Kernel { alpn, .. } => alpn.as_deref(),
+        }
     }
+}
+
+/// `$call` on whichever stream does the connection's TLS.
+macro_rules! tls_io {
+    ($self:expr, $s:ident => $call:expr) => {
+        match &mut $self.get_mut().inner {
+            TlsIo::Rustls($s) => {
+                let $s = Pin::new($s);
+                $call
+            }
+            TlsIo::Kernel { stream: $s, .. } => {
+                let $s = Pin::new($s);
+                $call
+            }
+        }
+    };
 }
 
 impl AsyncRead for TlsConn {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        tls_io!(self, s => s.poll_read(cx, buf))
     }
 }
 
 impl AsyncWrite for TlsConn {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        tls_io!(self, s => s.poll_write(cx, buf))
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        tls_io!(self, s => s.poll_flush(cx))
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        tls_io!(self, s => s.poll_shutdown(cx))
     }
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        tls_io!(self, s => s.poll_write_vectored(cx, bufs))
     }
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        match &self.inner {
+            TlsIo::Rustls(tls) => tls.is_write_vectored(),
+            TlsIo::Kernel { stream, .. } => stream.is_write_vectored(),
+        }
     }
+}
+
+/// Hand a finished handshake to the kernel when it can take it (TLS 1.3, a
+/// cipher it knows, the `tls` module present); otherwise the connection
+/// stays with rustls, its reads no longer corked.
+async fn hand_over(
+    mut tls: tokio_rustls::server::TlsStream<crate::ktls::CorkStream>,
+) -> io::Result<TlsIo> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use tokio::io::AsyncWriteExt;
+    let (io, conn) = tls.get_ref();
+    let can = crate::ktls::supported(conn)
+        && io.at_record_boundary()
+        && {
+            match crate::ktls::attach(io.get_ref().as_raw_fd()) {
+                Ok(()) => true,
+                Err(e) => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                    tracing::warn!(error = %e, "kernel TLS unavailable (modprobe tls); staying with rustls")
+                });
+                    false
+                }
+            }
+        };
+    if !can {
+        tls.get_mut().0.uncork();
+        return Ok(TlsIo::Rustls(tls));
+    }
+    let alpn = conn.alpn_protocol().map(Box::<[u8]>::from);
+    // The records rustls still holds (session tickets) go out under its
+    // keys and sequence numbers first.
+    tls.flush().await?;
+    let (io, mut conn) = tls.into_inner();
+    let mut plaintext = Vec::new();
+    if let Err(e) = conn.reader().read_to_end(&mut plaintext)
+        && e.kind() != io::ErrorKind::WouldBlock
+    {
+        return Err(e);
+    }
+    let secrets = conn
+        .dangerous_extract_secrets()
+        .map_err(|e| io::Error::other(format!("kernel TLS: {e}")))?;
+    let stream = crate::ktls::into_kernel(io.into_inner(), secrets, plaintext)?;
+    Ok(TlsIo::Kernel { stream, alpn })
 }
 
 pub struct ConnectionLimiter {
@@ -1154,6 +1242,15 @@ pub struct TlsAcceptor {
     /// How long a handshake waits for an on-demand certificate; issuance
     /// goes on after that, for the client's next attempt.
     wait: Duration,
+    /// Hand finished TLS 1.3 handshakes to the kernel (`edge.ktls`).
+    ktls: bool,
+}
+
+/// `config` with its traffic secrets extractable, for kernel TLS.
+fn with_secret_extraction(config: &Arc<rustls::ServerConfig>) -> Arc<rustls::ServerConfig> {
+    let mut config = (**config).clone();
+    config.enable_secret_extraction = true;
+    Arc::new(config)
 }
 
 impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
@@ -1164,7 +1261,11 @@ impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         let (config, acme, wait) = (self.config.clone(), self.acme.clone(), self.wait);
         let client_auth = self.client_auth.clone();
+        let ktls = self.ktls;
         Box::pin(async move {
+            // With kernel TLS, the handshake reads one record at a time
+            // (nothing of the first request is read before the hand-over).
+            let stream = crate::ktls::CorkStream::new(stream, ktls);
             let start =
                 tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
                     .await?;
@@ -1198,9 +1299,14 @@ impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
                 asked,
                 client_cert: connection.peer_certificates().and_then(ClientCert::new),
             };
+            let inner = if ktls {
+                hand_over(tls).await?
+            } else {
+                TlsIo::Rustls(tls)
+            };
             Ok((
                 TlsConn {
-                    inner: tls,
+                    inner,
                     info: Arc::new(info),
                 },
                 service,
@@ -1317,10 +1423,20 @@ pub async fn serve_public(
             tracing::info!(%listen, "serving HTTPS");
             let acceptor = edge_acceptor!(
                 TlsAcceptor {
-                    config: tls.config,
+                    config: if edge.ktls {
+                        with_secret_extraction(&tls.config)
+                    } else {
+                        tls.config
+                    },
                     acme: tls.acme,
-                    client_auth: tls.client_auth,
+                    client_auth: tls.client_auth.map(|mut auth| {
+                        if edge.ktls {
+                            auth.config = with_secret_extraction(&auth.config);
+                        }
+                        auth
+                    }),
                     wait: handshake_timeout.saturating_sub(Duration::from_secs(2)),
+                    ktls: edge.ktls,
                 },
                 Some(app.security.ja4.clone())
             );
@@ -1747,6 +1863,195 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kTLS acceptor on loopback, and a blocking rustls client (its own
+    /// thread) that sends `first` in the same flight as its Finished, then
+    /// runs `client` on the stream. Returns the server's side.
+    async fn ktls_connection(
+        versions: &'static [&'static rustls::SupportedProtocolVersion],
+        first: &'static [u8],
+        client: impl FnOnce(&mut rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>)
+        + Send
+        + 'static,
+    ) -> (TlsConn, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        let cert = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+        let key =
+            PrivateKeyDer::from_pem_slice(cert.signing_key.serialize_pem().as_bytes()).unwrap();
+        let certified = rustls::sign::CertifiedKey::from_der(
+            vec![cert.cert.der().clone()],
+            key,
+            &rustls::crypto::aws_lc_rs::default_provider(),
+        )
+        .unwrap();
+        let config = rustls_config(Arc::new(FixedCert(Arc::new(certified))), None).unwrap();
+        let acceptor = TlsAcceptor {
+            config: with_secret_extraction(&config),
+            acme: None,
+            client_auth: None,
+            wait: Duration::from_secs(1),
+            ktls: true,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let thread = std::thread::spawn(move || {
+            let sock = std::net::TcpStream::connect(addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut conn = rustls::ClientConnection::new(
+                Arc::new(client_config),
+                "a.test".try_into().unwrap(),
+            )
+            .unwrap();
+            // Written before the handshake ends: goes out with the Finished.
+            conn.writer().write_all(first).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, sock);
+            // The client's Finished and `first` leave together.
+            while stream.conn.is_handshaking() {
+                stream.conn.complete_io(&mut stream.sock).unwrap();
+            }
+            stream.conn.complete_io(&mut stream.sock).unwrap();
+            client(&mut stream);
+        });
+        let (tcp, _) = listener.accept().await.unwrap();
+        let (conn, ()) = Accept::<TcpStream, ()>::accept(&acceptor, tcp, ())
+            .await
+            .unwrap();
+        (conn, thread)
+    }
+
+    static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
+    /// Whether this kernel can do TLS (the `tls` module loaded).
+    fn kernel_tls_available() -> bool {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let _server = probe.accept().unwrap();
+        crate::ktls::attach(std::os::fd::AsRawFd::as_raw_fd(&client)).is_ok()
+    }
+
+    #[tokio::test]
+    async fn kernel_tls_carries_data_both_ways_from_the_first_flight() {
+        use std::io::{Read, Write};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let available = kernel_tls_available();
+        let request: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let sent = request.clone();
+        let (mut conn, client) = ktls_connection(TLS13_ONLY, b"first", move |stream| {
+            stream.write_all(&sent).unwrap();
+            stream.flush().unwrap();
+            let mut answer = vec![0u8; 200_000];
+            stream.read_exact(&mut answer).unwrap();
+            assert!(answer.iter().enumerate().all(|(i, &b)| b == (i % 13) as u8));
+        })
+        .await;
+        assert_eq!(
+            conn.is_kernel(),
+            available,
+            "kernel TLS used when available"
+        );
+        let mut got = vec![0u8; 5 + request.len()];
+        conn.read_exact(&mut got).await.unwrap();
+        assert_eq!(
+            &got[..5],
+            b"first",
+            "the first flight's data survives the hand-over"
+        );
+        assert_eq!(&got[5..], &request[..]);
+        let answer: Vec<u8> = (0..200_000u32).map(|i| (i % 13) as u8).collect();
+        conn.write_all(&answer).await.unwrap();
+        conn.flush().await.unwrap();
+        client.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn kernel_tls_close_notify_both_ways() {
+        use std::io::Read;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // The server's close_notify reads as a clean end at the client.
+        let (mut conn, client) = ktls_connection(TLS13_ONLY, b"x", |stream| {
+            let mut rest = Vec::new();
+            stream
+                .read_to_end(&mut rest)
+                .expect("a clean close_notify, not a truncation");
+            assert_eq!(rest, b"bye");
+        })
+        .await;
+        let mut first = [0u8; 1];
+        conn.read_exact(&mut first).await.unwrap();
+        conn.write_all(b"bye").await.unwrap();
+        conn.shutdown().await.unwrap();
+        client.join().unwrap();
+        // The client's close_notify reads as the end of the stream.
+        let (mut conn, client) = ktls_connection(TLS13_ONLY, b"x", |stream| {
+            stream.conn.send_close_notify();
+            stream.conn.complete_io(&mut stream.sock).unwrap();
+        })
+        .await;
+        let mut all = Vec::new();
+        conn.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, b"x");
+        client.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn kernel_tls_refuses_a_key_update() {
+        use std::io::Write;
+        use tokio::io::AsyncReadExt;
+        if !kernel_tls_available() {
+            eprintln!("no kernel TLS here (modprobe tls): skipped");
+            return;
+        }
+        let (mut conn, client) = ktls_connection(TLS13_ONLY, b"x", |stream| {
+            stream.conn.refresh_traffic_keys().unwrap();
+            let _ = stream.write_all(b"after the update");
+            let _ = stream.flush();
+        })
+        .await;
+        assert!(conn.is_kernel());
+        let mut buf = [0u8; 64];
+        let mut outcome = Ok(0);
+        for _ in 0..4 {
+            outcome = conn.read(&mut buf).await;
+            if !matches!(outcome, Ok(n) if n > 0) {
+                break;
+            }
+        }
+        assert!(
+            outcome.is_err(),
+            "a key update ends the connection: {outcome:?}"
+        );
+        client.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls12_clients_stay_with_rustls() {
+        use std::io::Read;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut conn, client) = ktls_connection(TLS12_ONLY, b"hello", |stream| {
+            let mut answer = [0u8; 5];
+            stream.read_exact(&mut answer).unwrap();
+            assert_eq!(&answer, b"world");
+        })
+        .await;
+        assert!(!conn.is_kernel());
+        let mut got = [0u8; 5];
+        conn.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+        conn.write_all(b"world").await.unwrap();
+        conn.flush().await.unwrap();
+        client.join().unwrap();
+    }
 
     #[test]
     fn x25519_shares_are_taken_without_a_retry() {

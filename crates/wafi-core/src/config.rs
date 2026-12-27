@@ -1333,6 +1333,12 @@ pub struct Edge {
     /// (as nginx's workers): a connection, and the upstream connections its
     /// requests use, stay on one core. Otherwise one work-stealing runtime.
     pub per_core_runtime: bool,
+    /// Hand TLS 1.3 connections to the kernel after the handshake (kTLS):
+    /// the kernel encrypts and decrypts their records, and bodies can be
+    /// sent without a copy through user space. Needs the `tls` kernel
+    /// module (`modprobe tls`); connections stay with rustls without it, or
+    /// for ciphers the kernel does not take. See `ktls.rs`.
+    pub ktls: bool,
     /// Close connections whose client has not taken response data for this
     /// long (slow-read attacks hold upstream connections otherwise).
     pub send_timeout_ms: u64,
@@ -1375,6 +1381,7 @@ impl Default for Edge {
             http2_max_concurrent_streams: 128,
             idle_timeout_ms: 60_000,
             per_core_runtime: true,
+            ktls: false,
             send_timeout_ms: 60_000,
             websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),

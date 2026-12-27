@@ -1340,8 +1340,17 @@ websocket_idle_timeout_ms = 600000 # no WebSocket traffic either way
 max_header_bytes = 32768           # request line + headers (431 beyond)
 http2_max_concurrent_streams = 128
 per_core_runtime = true            # a single-threaded runtime per core, as nginx's workers
+ktls = false                       # TLS 1.3 records en/decrypted by the kernel (see below)
 ```
 
+* **Kernel TLS (`ktls`, off by default).** After a TLS 1.3 handshake with
+  AES-GCM or ChaCha20-Poly1305, the traffic keys go to the kernel (`modprobe
+  tls`), which then encrypts and decrypts the connection's records. Without
+  the module, for TLS 1.2 or for other ciphers, rustls keeps the connection.
+  A client KeyUpdate ends a kernel TLS connection (browsers do not send one).
+  It is off because on Azure, where the NIC does no TLS offload, it costs
+  more CPU than rustls with aws-lc (docs/performance-tuning.md §22); it is
+  for hosts whose NIC encrypts.
 * **A runtime per core.** With `per_core_runtime` (the default), each core
   runs its own single-threaded runtime and accepts connections from the
   shared listening socket.
