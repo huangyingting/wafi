@@ -21,8 +21,21 @@ fi
 slow_dir=$(mktemp -d)
 trap 'rm -rf "$slow_dir"' EXIT
 (cd "$slow_dir" && cp "$HERE/slow.go" . && HOME=/root GOCACHE=/root/.cache/go /usr/local/go/bin/go build -o /usr/local/bin/slow slow.go)
-systemctl stop bench-slow 2> /dev/null || true
-systemd-run --quiet --unit=bench-slow --collect -p LimitNOFILE=1000000 /usr/local/bin/slow
+# A persistent unit, so it comes back when a stopped rig starts (up.sh start).
+cat > /etc/systemd/system/bench-slow.service <<'UNIT'
+[Unit]
+Description=proxy comparison rig: slow upstream (/slow, /upload)
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/slow
+LimitNOFILE=1000000
+Restart=always
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now bench-slow > /dev/null 2>&1
+systemctl restart bench-slow
 cat > /etc/nginx/nginx.conf <<'CONF'
 user www-data;
 worker_processes auto;
