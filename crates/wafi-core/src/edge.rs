@@ -1468,7 +1468,11 @@ fn peer_ip_header(peer: SocketAddr) -> Option<http::HeaderValue> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn serve_h1<S>(
+/// Serve HTTP/1.1 on `stream`: the server's future itself. Not an `async fn`
+/// (nor an `async` block around the future): either keeps room for what it
+/// moves into the server future besides the server future, on every
+/// connection.
+fn serve_h1<S>(
     stream: GuardedStream<S>,
     read_buf: wafi_http::buf::ConnBuf,
     peer: SocketAddr,
@@ -1476,18 +1480,21 @@ async fn serve_h1<S>(
     public: crate::PublicService,
     cfg: wafi_http::h1::server::ServerConfig,
     drain: tokio::sync::watch::Receiver<bool>,
-) where
+) -> impl Future<Output = std::io::Result<()>>
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let hooks = EdgeH1Hooks {
         activity: stream.activity.activity.clone(),
     };
     let peer_ip = peer_ip_header(peer);
-    let _ = wafi_http::h1::server::serve(stream, read_buf, cfg, drain, hooks, move |req| {
+    wafi_http::h1::server::serve(stream, read_buf, cfg, drain, hooks, move |req| {
         let public = public.clone();
         let tls = tls.clone();
         let peer_ip = peer_ip.clone();
-        async move {
+        // Boxed: a keep-alive connection waiting for its next request then
+        // keeps no room for one in flight (about 3.5 KiB).
+        Box::pin(async move {
             let (parts, body) = req.into_parts();
             let body = match body {
                 wafi_http::h1::server::ServerBody::Empty => wafi_http::Body::empty(),
@@ -1509,29 +1516,31 @@ async fn serve_h1<S>(
                     router.call(req).await
                 }
             }
-        }
+        })
     })
-    .await;
 }
 
+/// Serve HTTP/2 on `stream`: the server's future itself, for the reason
+/// given at [`serve_h1`].
 #[allow(clippy::too_many_arguments)]
-async fn serve_h2<S>(
+fn serve_h2<'a, S>(
     stream: GuardedStream<S>,
-    prefix: &[u8],
+    prefix: &'a [u8],
     flooded: wafi_common::metrics::IntCounter,
     peer: SocketAddr,
     tls: Option<Arc<TlsInfo>>,
     public: crate::PublicService,
     cfg: wafi_http::h2::server::H2ServerConfig,
     drain: tokio::sync::watch::Receiver<bool>,
-) where
+) -> impl Future<Output = std::io::Result<()>> + 'a
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let activity = stream.activity.activity.clone();
     let served = activity.clone();
     let hooks = EdgeH2Hooks { activity, flooded };
     let peer_ip = peer_ip_header(peer);
-    let _ = wafi_http::h2::server::serve(stream, prefix, cfg, drain, hooks, move |req| {
+    wafi_http::h2::server::serve(stream, prefix, cfg, drain, hooks, move |req| {
         let public = public.clone();
         let tls = tls.clone();
         let served = served.clone();
@@ -1563,7 +1572,6 @@ async fn serve_h2<S>(
             }
         }
     })
-    .await;
 }
 
 /// Sniff cleartext or non-ALPN connections for HTTP/2 prior knowledge
@@ -1669,8 +1677,11 @@ where
                     };
                     let tls = stream.tls.clone().filter(|_| tls_details);
                     match stream.alpn() {
+                        // (Each protocol's future boxed: the task itself then
+                        // is the size of the handshake, not of the largest of
+                        // the protocols.)
                         Some(b"http/1.1") => {
-                            serve_h1(
+                            let _ = Box::pin(serve_h1(
                                 stream,
                                 wafi_http::buf::ConnBuf::new(),
                                 peer,
@@ -1678,11 +1689,12 @@ where
                                 public,
                                 h1,
                                 drain,
-                            )
+                            ))
                             .await;
                         }
                         Some(b"h2") => {
-                            serve_h2(stream, &[], flooded, peer, tls, public, h2, drain).await;
+                            let _ = Box::pin(serve_h2(stream, &[], flooded, peer, tls, public, h2, drain))
+                                .await;
                         }
                         _ => {
                             let Some((is_h2, buf)) =
@@ -1691,7 +1703,7 @@ where
                                 return;
                             };
                             if is_h2 {
-                                serve_h2(
+                                let _ = Box::pin(serve_h2(
                                     stream,
                                     buf.filled(),
                                     flooded,
@@ -1700,10 +1712,10 @@ where
                                     public,
                                     h2,
                                     drain,
-                                )
+                                ))
                                 .await;
                             } else {
-                                serve_h1(stream, buf, peer, tls, public, h1, drain).await;
+                                let _ = Box::pin(serve_h1(stream, buf, peer, tls, public, h1, drain)).await;
                             }
                         }
                     }
