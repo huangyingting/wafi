@@ -209,10 +209,30 @@ impl ValueCache {
             self.text.push_str(&transformed);
             (start as u32, transformed.len() as u32)
         });
+        // A chain that left the value as it is shares the value's profile,
+        // worked out once: a long value (a request body) is not read again
+        // for each of the dozens of chains that leave it alone.
+        let profile = if changed || chain == UNTRANSFORMED {
+            Profile::of(&transformed)
+        } else if let Some(index) = self.find(value, UNTRANSFORMED) {
+            self.entries[index].profile
+        } else {
+            let profile = Profile::of(value);
+            if self.entries.len() + 1 < MAX_ENTRIES {
+                self.index
+                    .insert(key(value, UNTRANSFORMED), self.entries.len() as u32);
+                self.entries.push(Entry {
+                    text: None,
+                    profile,
+                    marks: None,
+                });
+            }
+            profile
+        };
         let index = self.entries.len();
         self.entries.push(Entry {
             text,
-            profile: Profile::of(&transformed),
+            profile,
             marks: None,
         });
         self.index.insert(key(value, chain), index as u32);

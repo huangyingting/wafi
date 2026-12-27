@@ -180,6 +180,27 @@ macro_rules! byte_set {
 }
 pub(crate) use byte_set;
 
+/// The byte values `bytes` holds. Setting their bits directly makes each
+/// byte wait for the last update of its word; a long input instead marks a
+/// table, a store a byte with nothing to wait for, folded once at the end.
+fn byte_set_of(bytes: &[u8]) -> ByteSet {
+    let mut set: ByteSet = [0; 4];
+    if bytes.len() < 512 {
+        for &b in bytes {
+            set[usize::from(b >> 6)] |= 1 << (b & 63);
+        }
+        return set;
+    }
+    let mut seen = [0u8; 256];
+    for &b in bytes {
+        seen[usize::from(b)] = 1;
+    }
+    for (b, &s) in seen.iter().enumerate() {
+        set[b >> 6] |= u64::from(s) << (b & 63);
+    }
+    set
+}
+
 /// What the bytes an operator reads of a value ([`request_bytes`]) hold:
 /// their number and which byte values occur. Worked out in one pass, it
 /// answers in constant time the checks made before a regex runs (the
@@ -198,13 +219,9 @@ impl Profile {
     /// The profile of `s`'s bytes as [`request_bytes`] gives them.
     pub(crate) fn of(s: &str) -> Self {
         let bytes = request_bytes(s);
-        let mut set = [0u64; 4];
-        for &b in bytes.iter() {
-            set[usize::from(b >> 6)] |= 1 << (b & 63);
-        }
         Self {
             len: bytes.len(),
-            set,
+            set: byte_set_of(&bytes),
             stand_in: matches!(bytes, Cow::Owned(_)),
         }
     }
@@ -258,6 +275,29 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_values_profile_as_short_ones() {
+        // The table a long input marks gives the bits set one by one.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for len in [0, 1, 511, 512, 513, 4096, 70_000] {
+            for spread in [1u64, 7, 256] {
+                let bytes: Vec<u8> = (0..len)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        (seed % spread * (255 / spread.clamp(2, 255))) as u8
+                    })
+                    .collect();
+                let mut direct: ByteSet = [0; 4];
+                for &b in &bytes {
+                    direct[usize::from(b >> 6)] |= 1 << (b & 63);
+                }
+                assert_eq!(byte_set_of(&bytes), direct, "len {len} spread {spread}");
+            }
+        }
+    }
 
     #[test]
     fn invalid_bytes_round_trip() {

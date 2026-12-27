@@ -51,6 +51,12 @@ pub trait MutableCollection: Collection {
 #[derive(Debug, Clone, Default)]
 pub struct HashMapCollection {
     data: OrderedMap<MemberValues>,
+    /// How many keys PHP might file under another name
+    /// ([`may_have_php_name`](crate::variables::may_have_php_name)), counted
+    /// as keys come and go: with none, the search for such names that rules
+    /// selecting arguments make is skipped, rather than reading every key
+    /// again for each rule.
+    php_keys: usize,
 }
 
 /// Most keys have one value. Allocate a list when another value arrives.
@@ -91,11 +97,14 @@ impl HashMapCollection {
     /// Add a value to a key.
     pub fn add(&mut self, key: String, value: String) {
         let mut value = Some(value);
+        let new_php_key = crate::variables::may_have_php_name(&key);
         let (values, had) = self
             .data
             .get_or_insert_with(key, || MemberValues::One(value.take().expect("once")));
         if had {
             values.push(value.take().expect("unused"));
+        } else {
+            self.php_keys += usize::from(new_php_key);
         }
     }
 
@@ -105,6 +114,7 @@ impl HashMapCollection {
         match self.data.get_mut(key) {
             Some(values) => *values = MemberValues::One(value),
             None => {
+                self.php_keys += usize::from(crate::variables::may_have_php_name(key));
                 self.data.insert(key.to_owned(), MemberValues::One(value));
             }
         }
@@ -121,6 +131,13 @@ impl HashMapCollection {
     /// Clear all data.
     pub fn clear(&mut self) {
         self.data.clear();
+        self.php_keys = 0;
+    }
+
+    /// Whether some key might be filed by PHP under another name.
+    #[inline]
+    pub(crate) fn has_php_keys(&self) -> bool {
+        self.php_keys > 0
     }
 
     /// Every `(key, value)` pair in insertion order, read in place.
@@ -218,13 +235,18 @@ impl Collection for HashMapCollection {
 
 impl MutableCollection for HashMapCollection {
     fn set(&mut self, key: String, value: String) {
-        self.data.insert(key, MemberValues::One(value));
+        let php_key = crate::variables::may_have_php_name(&key);
+        if self.data.insert(key, MemberValues::One(value)).is_none() {
+            self.php_keys += usize::from(php_key);
+        }
     }
 
     fn delete(&mut self, key: &str) {
         // `shift_remove`, not `swap_remove`: the latter moves the last key
         // into the gap and so reorders what is left.
-        self.data.shift_remove(key);
+        if self.data.shift_remove(key).is_some() {
+            self.php_keys -= usize::from(crate::variables::may_have_php_name(key));
+        }
     }
 
     fn increment(&mut self, key: &str, amount: i64) {
@@ -254,6 +276,30 @@ mod tests {
         c.add("b".to_string(), "3".to_string());
         c.add("ab".to_string(), "".to_string());
         c
+    }
+
+    #[test]
+    fn keys_php_renames_are_counted_as_they_come_and_go() {
+        // The count lets the PHP-name search be skipped: it must never miss
+        // a key PHP renames, however keys are added, replaced and removed.
+        let mut c = sample();
+        assert!(!c.has_php_keys());
+        c.add("user.id".into(), "1".into());
+        c.add("user.id".into(), "2".into());
+        c.set_ref("a b", "x".into());
+        c.set("a b".into(), "y".into());
+        c.set("arr[".into(), "z".into());
+        assert_eq!(c.php_keys, 3);
+        c.delete("user.id");
+        c.delete("user.id");
+        c.delete("a b");
+        assert!(c.has_php_keys());
+        c.delete("arr[");
+        assert!(!c.has_php_keys());
+        c.add("x\0y".into(), "1".into());
+        assert!(c.has_php_keys());
+        c.clear();
+        assert!(!c.has_php_keys());
     }
 
     #[test]

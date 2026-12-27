@@ -19,7 +19,7 @@ pub use key_regex::KeyRegex;
 pub(crate) use multipart::extract_boundary as extract_multipart_boundary;
 pub use multipart::{parse as parse_multipart, Multipart, MultipartFlags, Part};
 pub use request::{BodyLimits, RequestData};
-pub(crate) use resolver::{php_name, same_key, since_epoch};
+pub(crate) use resolver::{may_have_php_name, php_name, same_key, since_epoch};
 pub use resolver::{
     PersistentVars, ResolvedName, ResolvedValue, RuleContext, TransactionVars, VariableResolver,
     MODSEC_BUILD,

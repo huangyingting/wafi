@@ -1143,6 +1143,13 @@ fn visit_names<'s>(
     }
 }
 
+/// Whether PHP might file `name` under another name ([`php_name`]): it holds
+/// a byte PHP changes or cuts at.
+#[inline]
+pub(crate) fn may_have_php_name(name: &str) -> bool {
+    name.bytes().any(|b| matches!(b, b' ' | b'.' | b'[' | 0))
+}
+
 /// The name PHP files a request argument or cookie sent as `name` under
 /// (`php_register_variable_ex`): cut at a NUL, leading spaces dropped, and
 /// up to the first `[` each space and `.` made `_`; a `[` that no `]`
@@ -1150,7 +1157,7 @@ fn visit_names<'s>(
 /// index. `None` when that is `name` itself, or when PHP drops the
 /// argument (nothing left, or a name that starts with `[`).
 pub(crate) fn php_name(name: &str) -> Option<String> {
-    if !name.bytes().any(|b| matches!(b, b' ' | b'.' | b'[' | 0)) {
+    if !may_have_php_name(name) {
         return None;
     }
     let sent = name;
@@ -1189,7 +1196,7 @@ fn visit_php_collection<'s>(
     php: bool,
 ) {
     visit_collection(visit, collection, prefix, selection, false);
-    if !php || selection.is_none() {
+    if !php || selection.is_none() || !collection.has_php_keys() {
         return;
     }
     let found = |name: &str, alias: &str| match selection {
@@ -1215,6 +1222,9 @@ fn visit_php_names<'s>(
     prefix: &'static str,
     selection: &Option<Selection>,
 ) {
+    if !collection.has_php_keys() {
+        return;
+    }
     for (key, _) in collection.iter() {
         let Some(alias) = php_name(key) else {
             continue;
