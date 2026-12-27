@@ -269,7 +269,8 @@ fi
 # --- the switch --------------------------------------------------------------
 cat > /usr/local/bin/bench-proxy <<'CTL'
 #!/usr/bin/env bash
-# bench-proxy <wafi|nginx|haproxy|envoy|caddy[-waf|-acc]|stop>
+# bench-proxy <wafi|nginx|haproxy|envoy|caddy[-waf|-acc]|stop> [cpus]
+# cpus (taskset's list, e.g. 0 or 0-1) confines the proxy to those cores.
 [[ "${1:-}" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid proxy: ${1:-}" >&2; exit 2; }
 # (Patterns anchored at the start of the command line, so that no shell whose
 # command merely mentions them, such as the caller's, is matched.)
@@ -290,15 +291,22 @@ for i in $(seq 50); do
   sleep 0.2
 done
 ulimit -n 1000000
+CPUSET=${2:-}
+[ -z "$CPUSET" ] || [[ "$CPUSET" =~ ^[0-9,-]+$ ]] || { echo "invalid cpus: $CPUSET" >&2; exit 2; }
+PIN=(); AFFINITY=(); THREADS=$(nproc)
+if [ -n "$CPUSET" ]; then
+  PIN=(taskset -c "$CPUSET"); AFFINITY=(-p "CPUAffinity=${CPUSET//,/ }")
+  THREADS=$(taskset -c "$CPUSET" nproc)
+fi
 case "$1" in
-  wafi|wafi-*) setsid nohup wafi-gateway serve --config "/etc/bench/$1.toml" < /dev/null > "/var/log/bench-$1.log" 2>&1 & ;;
-  nginx|nginx-*) nginx -c "/etc/bench/$1.conf" < /dev/null > /dev/null 2>&1 ;;
-  haproxy) haproxy -D -f /etc/bench/haproxy.cfg < /dev/null > /dev/null 2>&1 ;;
+  wafi|wafi-*) setsid nohup "${PIN[@]}" wafi-gateway serve --config "/etc/bench/$1.toml" < /dev/null > "/var/log/bench-$1.log" 2>&1 & ;;
+  nginx|nginx-*) "${PIN[@]}" nginx -c "/etc/bench/$1.conf" < /dev/null > /dev/null 2>&1 ;;
+  haproxy) "${PIN[@]}" haproxy -D -f /etc/bench/haproxy.cfg < /dev/null > /dev/null 2>&1 ;;
   # (A transient unit: Envoy otherwise caught a SIGTERM as sudo's session ended.)
-  envoy|envoy-*) systemd-run --quiet --unit="bench-$1" --collect -p LimitNOFILE=1000000 \
-      envoy -c "/etc/bench/$1.yaml" --concurrency "$(nproc)" -l warning ;;
-  caddy) setsid nohup caddy run --config /etc/bench/Caddyfile --adapter caddyfile < /dev/null > /var/log/bench-caddy.log 2>&1 & ;;
-  caddy-*) setsid nohup caddy run --config "/etc/bench/Caddyfile-${1#caddy-}" --adapter caddyfile < /dev/null \
+  envoy|envoy-*) systemd-run --quiet --unit="bench-$1" --collect -p LimitNOFILE=1000000 "${AFFINITY[@]}" \
+      envoy -c "/etc/bench/$1.yaml" --concurrency "$THREADS" -l warning ;;
+  caddy) setsid nohup "${PIN[@]}" caddy run --config /etc/bench/Caddyfile --adapter caddyfile < /dev/null > /var/log/bench-caddy.log 2>&1 & ;;
+  caddy-*) setsid nohup "${PIN[@]}" caddy run --config "/etc/bench/Caddyfile-${1#caddy-}" --adapter caddyfile < /dev/null \
       > "/var/log/bench-$1.log" 2>&1 & ;;
   stop) exit 0 ;;
   *) echo "unknown proxy: $1" >&2; exit 2 ;;

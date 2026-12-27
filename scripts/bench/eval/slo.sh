@@ -9,7 +9,9 @@
 #   [RIG=7] [OUT=dir] slo.sh <engine>...      e.g. slo.sh wafi nginx wafi-waf nginx-waf
 #
 # SLO_MS     the p99 target (10 for plain engines, 50 for *-waf ones)
-# START      first rate (5000 plain, 200 WAF); STEP the ratio between rates (1.25)
+# START      first rate for plain engines (5000); WAF_START for *-waf ones (25:
+#            the slowest WAFs miss a 50 ms p99 at a few hundred requests/s);
+#            STEP the ratio between rates (1.25)
 # SECS       each point's duration (20; wrk2 calibrates in the first seconds)
 # CONNS      connections (256)
 set -uo pipefail
@@ -29,7 +31,7 @@ scp -q "$OUT/mix/mix.lua" "$OUT/mix/mix-h2.txt" "$CLIENT:eval/"
 CPUS=$(ssh -n "$PROXY" nproc)
 
 for engine in "$@"; do
-  case $engine in *-waf) slo=${SLO_MS:-50} rate=${START:-200} ;; *) slo=${SLO_MS:-10} rate=${START:-5000} ;; esac
+  case $engine in *-waf) slo=${SLO_MS:-50} rate=${WAF_START:-25} ;; *) slo=${SLO_MS:-10} rate=${START:-5000} ;; esac
   use_proxy "$engine"
   best=0 fails=0
   while [ "$fails" -lt 2 ]; do

@@ -12,9 +12,31 @@ import collections
 import json
 import pathlib
 import sys
+import urllib.parse
+import urllib.request
 
 ORDER = ["wafi", "nginx", "haproxy", "envoy", "caddy"]
 TIE = float(sys.argv[sys.argv.index("--tie") + 1]) if "--tie" in sys.argv else 0.05
+
+
+def prices(run, size="Standard_D4s_v5", region="southeastasia"):
+    """US$ an hour for the proxy's VM size, Spot and pay-as-you-go (Azure's
+    public retail price API; cached in the run directory)."""
+    cache = run / "prices.json"
+    if cache.exists():
+        return json.loads(cache.read_text())
+    q = urllib.parse.quote(f"armRegionName eq '{region}' and armSkuName eq '{size}' and priceType eq 'Consumption'")
+    try:
+        with urllib.request.urlopen(f"https://prices.azure.com/api/retail/prices?$filter={q}", timeout=20) as r:
+            items = json.load(r)["Items"]
+    except OSError:
+        return {}
+    linux = [i for i in items if "Windows" not in i["productName"]]
+    got = {"size": size, "region": region,
+           "spot": next((i["retailPrice"] for i in linux if i["skuName"].endswith("Spot")), None),
+           "list": next((i["retailPrice"] for i in linux if not i["skuName"].endswith(("Spot", "Low Priority"))), None)}
+    cache.write_text(json.dumps(got))
+    return got
 
 
 def base(engine):
@@ -103,6 +125,27 @@ def main():
         rows.append(("with WAF, CRS PL1 (p99 ≤ 50 ms)", waf))
     if rows:
         card.table("1. Performance", "P1/P2 SLO capacity on the production mix", rows, "requests/s", True, "slo.jsonl")
+    sc = collections.defaultdict(dict)
+    eff = collections.defaultdict(dict)
+    for r in load(run, "scale.jsonl"):
+        e = base(r["engine"]) + ("+WAF" if r["engine"].endswith("-waf") else "")
+        sc[f"{r['cores']} core{'s' if r['cores'] > 1 else ''}"][e] = r["rps"]
+        if r["cores"] > 1:
+            eff[f"{r['cores']} cores"][e] = r["efficiency"]
+    if sc:
+        card.table("1. Performance", "P6 scale-up: saturated HTTP/1.1 GET /1k", sorted(sc.items()), "requests/s", True, "scale.jsonl")
+        card.table("1. Performance", "P6 scaling efficiency (1.0: linear)", sorted(eff.items()), "ratio", True, "scale.jsonl")
+    pr = prices(run) if cap else {}
+    cost_rows = []
+    for label, src in (("plain proxy", plain), ("with WAF", waf)):
+        for kind in ("spot", "list"):
+            if src and pr.get(kind):
+                cost_rows.append((f"{label}, {kind} price", {e: round(pr[kind] / (v * 3600) * 1e9, 2)
+                                                             for e, v in src.items() if v}))
+    if cost_rows:
+        card.table("1. Performance", f"P7 cost per billion requests at SLO capacity ({pr['size']}, {pr['region']})",
+                   cost_rows, "US$", False, "slo.jsonl + prices.json",
+                   f"Prices an hour: Spot {pr.get('spot')}, pay-as-you-go {pr.get('list')}")
     hol = collections.defaultdict(dict)
     for r in load(run, "hol.jsonl"):
         hol[r["case"]][base(r["engine"])] = r["p99_us"] / 1000
@@ -156,6 +199,13 @@ def main():
         card.table("3. Protocol correctness", "C1 h2spec (strict)", [
             ("cases failed", {e: r["failed"] for e, r in h2.items()}),
         ], f"of {next(iter(h2.values()))['total']}", False, "h2spec.jsonl")
+    tl = {base(r["engine"]): r for r in load(run, "tls.jsonl")}
+    if tl:
+        card.table("3. Protocol correctness", "C4 TLS (testssl.sh; certificate trust apart)", [
+            ("critical and high findings", {e: r["critical"] + r["high"] for e, r in tl.items()}),
+            ("medium findings", {e: r["medium"] for e, r in tl.items()}),
+        ], "findings", False, "tls.jsonl",
+            "Ratings: " + ", ".join(f"{e} {r['rating']}" for e, r in tl.items()))
     sm = collections.defaultdict(collections.Counter)
     for r in load(run, "smuggle.jsonl"):
         sm[base(r["engine"])][r["verdict"]] += 1
@@ -203,6 +253,22 @@ def main():
     if att:
         card.table("4. Resilience", "R1/R3 legitimate requests served during floods and HTTP/2 abuse",
                    sorted(att.items()), "of 1,000/s wanted", True, "attack.jsonl")
+    # 6. LLM gateway (WaFi only: no other engine here has one)
+    llm = load(run, "llm.jsonl")
+    if llm:
+        rows = []
+        for n in sorted({r["streams"] for r in llm}):
+            d = next((r for r in llm if r["streams"] == n and r["path"] == "direct"), None)
+            g = next((r for r in llm if r["streams"] == n and r["path"] == "gateway"), None)
+            if not (d and g):
+                continue
+            add = lambda k: round(g[k] - d[k], 2) if g.get(k) is not None and d.get(k) is not None else None
+            rows += [(f"{n} streams: TTFT p99 added (ms)", {"wafi": add("ttft_p99_ms")}),
+                     (f"{n} streams: token gap p99 added (ms)", {"wafi": add("gap_p99_ms")}),
+                     (f"{n} streams: failed through the gateway", {"wafi": g["failed"]}),
+                     (f"{n} streams: proxy CPU cores busy", {"wafi": round(g.get("cpu_cores", 0), 2)})]
+        card.table("6. LLM gateway", "L1 streamed completions (mock upstream)", rows, "as labelled", False, "llm.jsonl",
+                   "Through the gateway (TLS, API key) against straight to the mock")
     print(card.render())
 
 
