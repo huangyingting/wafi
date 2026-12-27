@@ -920,11 +920,12 @@ where
 
         std::future::poll_fn(|cx| {
             // Every frame is written while the connection is polled: between
-            // polls, with nothing left to send, the write buffer goes back to
-            // the thread's pool, so an idle connection holds none.
+            // polls, with nothing left to send and no stream open, the write
+            // buffer goes back to the thread's pool, so an idle connection
+            // holds none (a busy one keeps it warm).
             self.write_buf.ensure_large();
             let polled = self.poll_loop(cx, &mut timer, &mut armed_deadline);
-            if polled.is_pending() && self.write_buf.is_empty() {
+            if polled.is_pending() && self.write_buf.is_empty() && self.active_streams.is_empty() {
                 self.write_buf.release();
             }
             polled
@@ -974,10 +975,15 @@ where
             //    isn't past our hard memory cap.
             if !self.read_eof && self.pending_write_bytes() < WRITE_BUF_HARD_CAP {
                 let min_spare = self.desired_read_spare();
-                match self
-                    .read_buf
-                    .poll_read_more_lazy(cx, &mut self.io, min_spare)
-                {
+                // An idle connection gives its read buffer back while it
+                // waits; one serving streams keeps it (it reads again soon).
+                let read = if self.active_streams.is_empty() {
+                    self.read_buf
+                        .poll_read_more_lazy(cx, &mut self.io, min_spare)
+                } else {
+                    self.read_buf.poll_read_more(cx, &mut self.io, min_spare)
+                };
+                match read {
                     Poll::Ready(Ok(0)) => {
                         self.read_eof = true;
                         self.on_read_eof();

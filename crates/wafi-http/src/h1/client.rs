@@ -485,10 +485,12 @@ impl UpstreamConn {
         } else {
             UpstreamStream::Tcp(tcp)
         };
+        // (Buffers are taken when the first request is written and its answer
+        // read: a connection waiting for a slow request body holds none.)
         Ok(Self {
             io,
-            read_buf: ConnBuf::new_large(),
-            write_buf: PooledBuf::new(),
+            read_buf: ConnBuf::new_large_unallocated(),
+            write_buf: PooledBuf::unallocated(),
             parsed_headers: ParsedHeaders::with_capacity(24),
             created_at: Instant::now(),
         })
@@ -941,7 +943,7 @@ impl HttpBody for StreamingBody {
                     let want = (*remaining).min(16 * 1024) as usize;
                     match conn
                         .read_buf
-                        .poll_read_more(cx, &mut conn.io, want.max(4096))
+                        .poll_read_more_lazy(cx, &mut conn.io, want.max(4096))
                     {
                         Poll::Pending => return this.poll_pending_timeout(cx),
                         Poll::Ready(Err(e)) => {
@@ -989,7 +991,7 @@ impl HttpBody for StreamingBody {
                             return Poll::Ready(None);
                         }
                         Ok(ChunkStep::NeedMore) => {
-                            match conn.read_buf.poll_read_more(cx, &mut conn.io, 8192) {
+                            match conn.read_buf.poll_read_more_lazy(cx, &mut conn.io, 8192) {
                                 Poll::Pending => return this.poll_pending_timeout(cx),
                                 Poll::Ready(Err(e)) => {
                                     this.finish(false);
@@ -1026,7 +1028,10 @@ impl HttpBody for StreamingBody {
                         conn.read_buf.clear();
                         return Poll::Ready(Some(Ok(Frame::data(chunk))));
                     }
-                    match conn.read_buf.poll_read_more(cx, &mut conn.io, 16 * 1024) {
+                    match conn
+                        .read_buf
+                        .poll_read_more_lazy(cx, &mut conn.io, 16 * 1024)
+                    {
                         Poll::Pending => return this.poll_pending_timeout(cx),
                         Poll::Ready(Err(e)) => {
                             this.finish(false);
@@ -1244,6 +1249,8 @@ where
         .write_all(&conn.write_buf)
         .await
         .map_err(SendConnError::Retryable)?;
+    // The head is out; a body may take long to come: hold no buffer for it.
+    conn.write_buf.release();
     let use_chunked = streaming_len.is_none();
     let mut written: u64 = 0;
     while let Some(frame) = stream.frame().await {
@@ -1264,19 +1271,16 @@ where
                 }
             }
             if use_chunked {
-                conn.write_buf.clear();
-                use std::io::Write;
-                let _ = write!(&mut conn.write_buf, "{:x}\r\n", data.len());
-                conn.io
-                    .write_all(&conn.write_buf)
-                    .await
-                    .map_err(|e| SendConnError::Fatal(e.into()))?;
-                conn.io
-                    .write_all(&data)
-                    .await
-                    .map_err(|e| SendConnError::Fatal(e.into()))?;
-                conn.io
-                    .write_all(b"\r\n")
+                // Size line, data and CRLF in one vectored write (was three
+                // writes), the size line formatted on the stack.
+                let mut line = [0u8; 18];
+                let len = {
+                    use std::io::Write;
+                    let mut cursor = std::io::Cursor::new(&mut line[..]);
+                    let _ = write!(cursor, "{:x}\r\n", data.len());
+                    cursor.position() as usize
+                };
+                write_all_slices(&mut conn.io, &line[..len], &[&data[..], &b"\r\n"[..]])
                     .await
                     .map_err(|e| SendConnError::Fatal(e.into()))?;
             } else {

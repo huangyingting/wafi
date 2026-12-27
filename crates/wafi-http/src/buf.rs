@@ -28,6 +28,13 @@ impl PooledBuf {
     pub fn new_large() -> Self {
         Self(take_large_buf())
     }
+
+    /// No allocation until [`Self::ensure`]: a connection that may never
+    /// write (or not for a while) takes nothing from the pool yet.
+    #[inline]
+    pub fn unallocated() -> Self {
+        Self(Vec::new())
+    }
 }
 
 impl Default for PooledBuf {
@@ -155,13 +162,6 @@ pub struct ConnBuf {
     large: bool,
 }
 
-thread_local! {
-    /// Where [`ConnBuf::read_more_lazy`] reads while it holds no buffer.
-    /// `AsyncRead::poll_read` uses the buffer it is given only during the
-    /// call, so one area serves every connection a thread polls.
-    static SCRATCH: RefCell<Box<[u8]>> = RefCell::new(vec![0; LARGE_BUF_CAP].into_boxed_slice());
-}
-
 impl ConnBuf {
     /// Acquire a warm buffer from the thread-local pool.
     pub fn new() -> Self {
@@ -176,6 +176,16 @@ impl ConnBuf {
     pub fn new_large() -> Self {
         Self {
             buf: take_large_buf(),
+            pos: 0,
+            large: true,
+        }
+    }
+
+    /// [`Self::new_large`] without the allocation, taken on the first read:
+    /// a new upstream connection holds none while its request goes out.
+    pub fn new_large_unallocated() -> Self {
+        Self {
+            buf: Vec::new(),
             pos: 0,
             large: true,
         }
@@ -310,21 +320,18 @@ impl ConnBuf {
     }
 
     /// [`Self::read_more`], holding no buffer while it waits when nothing
-    /// unread is buffered: the allocation goes back to the thread's pool,
-    /// the read lands in the thread's scratch area, and what arrives is
-    /// copied into a pooled buffer taken then. Idle keep-alive connections
-    /// and requests waiting for an upstream's answer then hold no buffer,
-    /// as in nginx, for one copy of each read that ends a wait.
+    /// unread is buffered: a pooled buffer is taken for the read itself and
+    /// goes back to the thread's pool if the read would wait (a reader keeps
+    /// no hold on a buffer it returned `Pending` for). Idle keep-alive
+    /// connections, requests waiting for an upstream's answer and slowly
+    /// sent bodies then hold no buffer, as in nginx; a wait costs a pool
+    /// pop and push, and no copy.
     pub async fn read_more_lazy<R: AsyncRead + Unpin>(
         &mut self,
         io: &mut R,
         min_spare: usize,
     ) -> io::Result<usize> {
-        if !self.is_empty() {
-            return self.read_more(io, min_spare).await;
-        }
-        self.release();
-        std::future::poll_fn(|cx| self.poll_read_scratch(cx, io)).await
+        std::future::poll_fn(|cx| self.poll_read_more_lazy(cx, io, min_spare)).await
     }
 
     /// Poll-based [`Self::read_more_lazy`], for connection state machines.
@@ -338,39 +345,12 @@ impl ConnBuf {
         if !self.is_empty() {
             return self.poll_read_more(cx, io, min_spare);
         }
-        self.release();
-        self.poll_read_scratch(cx, io)
-    }
-
-    fn poll_read_scratch<R: AsyncRead + Unpin>(
-        &mut self,
-        cx: &mut Context<'_>,
-        io: &mut R,
-    ) -> Poll<io::Result<usize>> {
-        let polled = SCRATCH.try_with(|scratch| {
-            let mut scratch = scratch.try_borrow_mut().ok()?;
-            let mut read = tokio::io::ReadBuf::new(&mut scratch[..]);
-            Some(
-                match std::pin::Pin::new(&mut *io).poll_read(cx, &mut read) {
-                    Poll::Ready(Ok(())) => {
-                        let got = read.filled();
-                        if !got.is_empty() {
-                            self.acquire();
-                            self.buf.extend_from_slice(got);
-                        }
-                        Poll::Ready(Ok(got.len()))
-                    }
-                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                    Poll::Pending => Poll::Pending,
-                },
-            )
-        });
-        match polled {
-            Ok(Some(poll)) => poll,
-            // The scratch area is gone (thread teardown) or in use: read the
-            // usual way.
-            _ => self.poll_read_more(cx, io, DEFAULT_BUF_CAP / 2),
+        let polled = self.poll_read_more(cx, io, min_spare);
+        if self.is_empty() {
+            // Pending, end of stream or an error: nothing to keep.
+            self.release();
         }
+        polled
     }
 
     /// Poll-based version of [`Self::read_more`] for `http_body::Body::poll_frame`

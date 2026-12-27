@@ -260,7 +260,8 @@ where
         // 1. Read the next request head (with header_read_timeout once bytes arrive,
         //    or immediately for a brand-new connection). While it waits, the
         //    connection holds no buffer: the write buffer goes back to the
-        //    thread's pool here, the read buffer in `read_more_lazy`.
+        //    thread's pool here (taken again to write the response), the read
+        //    buffer in `read_more_lazy`.
         write_buf.release();
         let head = match read_request_head(
             &mut io,
@@ -273,10 +274,7 @@ where
         )
         .await?
         {
-            ReadHeadOutcome::Parsed(head) => {
-                write_buf.ensure();
-                head
-            }
+            ReadHeadOutcome::Parsed(head) => head,
             ReadHeadOutcome::Closed => return Ok(()),
             ReadHeadOutcome::ProtocolError(status) => {
                 let _ = write_error_response(&mut io, &mut write_buf, status).await;
@@ -494,6 +492,9 @@ where
         }
 
         // 6. Write HTTP/1.x response (coalesced single-write fast path or streaming).
+        //    The write buffer is taken only now: a request whose body is slow
+        //    to come holds none while it waits.
+        write_buf.ensure();
         let write_res = write_response(
             &mut io,
             &mut write_buf,
@@ -685,14 +686,16 @@ async fn read_body_more<S: AsyncRead + Unpin>(
     idle_timeout: Option<Duration>,
 ) -> io::Result<usize> {
     match idle_timeout {
-        Some(limit) => match tokio::time::timeout(limit, read_buf.read_more(io, 16 * 1024)).await {
-            Ok(res) => res,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "request body read timed out",
-            )),
-        },
-        None => read_buf.read_more(io, 16 * 1024).await,
+        Some(limit) => {
+            match tokio::time::timeout(limit, read_buf.read_more_lazy(io, 16 * 1024)).await {
+                Ok(res) => res,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request body read timed out",
+                )),
+            }
+        }
+        None => read_buf.read_more_lazy(io, 16 * 1024).await,
     }
 }
 
