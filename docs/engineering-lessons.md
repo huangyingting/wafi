@@ -115,3 +115,21 @@ something that went wrong or nearly did.
    directories under the system temp directory and do not all remove them,
    and 2,183 had piled up in `/tmp`. A test's scratch directory belongs to
    a guard that deletes it on drop, so it goes even when the test fails.
+9. **A fix that fails closed still runs after the rules.** An engine-level
+   backstop (a body over a limit refused) that acted before phase 2 took
+   the decision from the operator's own rule (200002's 400 became a 403)
+   and broke v3's suite cases. A backstop decides only when no rule did;
+   its scope follows what v3, v2 and Coraza do, not past them.
+10. **Check that a copy arrived before measuring it.** Under zsh,
+    `scp bin $P:wafi-gateway.new` reads `:w` as a modifier of `$P`, and the
+    binary was copied to a local file named after the host; the rig kept
+    running the old build, and the A/B compared a binary with itself. Brace
+    the host (`"${P}:path"`), and check the binary's hash (or a version
+    string) on the rig before every measured run.
+11. **Measure before building, and keep the result either way.** A union
+    automaton for the CRS regexes, kernel TLS and io_uring were each
+    measured before adoption: none paid on Azure (the prefilter already
+    leaves few regexes to run; the kernel's AES-GCM costs more than
+    aws-lc without NIC offload; io_uring saved no CPU at a fixed rate).
+    Each is written up (docs/performance-tuning.md §22) so it is not
+    tried again blind.
