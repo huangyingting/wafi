@@ -2598,21 +2598,46 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 let mut try_disabled = disabled_var_quotes.clone();
                 try_disabled.push(pos);
                 let alt = tokenize_rule(&try_disabled);
+                // Reject re-lexes that hide a previously closed single-quoted
+                // variable span + real operator token behind an interior `#`
+                // (`ARGS:'a "@rx b" "id:100,chain"#' "[unclosed"`).
+                let alt_truncated_by_var_hash = res.tokens.len() >= 2
+                    && alt.tokens.last().is_some_and(|last| {
+                        let var_end = res.tokens[0].3;
+                        last.3 < var_end && text[last.3..var_end].trim_start().starts_with('#')
+                    });
+                if alt_truncated_by_var_hash {
+                    continue;
+                }
                 let alt_good_shape = alt.tokens.len() >= 3
                     && looks_like_operator_tok(&alt.tokens)
                     && !has_broken_exact_tail(&alt.tokens);
-                let res_has_at_op = res.tokens.get(1).is_some_and(|t| {
+                let res_op_idx =
+                    if res.tokens.len() >= 4 && res.tokens[1].1.is_none() && res.tokens[1].0 == "!"
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                let res_has_at_op = res.tokens.get(res_op_idx).is_some_and(|t| {
                     let s = t.0.trim_start();
                     s.starts_with('@') || s.starts_with("!@")
                 });
+                let alt_op_idx =
+                    if alt.tokens.len() >= 4 && alt.tokens[1].1.is_none() && alt.tokens[1].0 == "!"
+                    {
+                        2
+                    } else {
+                        1
+                    };
                 let alt_exposes_at_op_and_actions = !res_has_at_op
-                    && alt.tokens.len() >= 3
+                    && alt.tokens.len() > alt_op_idx + 1
                     && {
-                        let op_s = alt.tokens[1].0.trim_start();
+                        let op_s = alt.tokens[alt_op_idx].0.trim_start();
                         op_s.starts_with('@') || op_s.starts_with("!@")
                     }
                     && {
-                        let act = &alt.tokens[2];
+                        let act = &alt.tokens[alt_op_idx + 1];
                         let is_act = first_item_is_known_action(&act.0)
                             || (in_chain && act.0.trim().eq_ignore_ascii_case("chain"));
                         if !is_act {
@@ -2621,7 +2646,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                             // Quoted actions token must be the final token on
                             // the line; trailing tokens (`'`, `"foo"`) prove
                             // we split a valid single-quoted variable key.
-                            alt.tokens.len() == 3
+                            alt.tokens.len() == alt_op_idx + 2
                         } else {
                             // Unquoted actions tail must reach EOL cleanly
                             // rather than stopping before a closing `'` and
@@ -2783,7 +2808,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         // Pathological unclosed / swallowed-starter / stray-quote retries
         // consume `retry_budget`.
         let mut retry_budget = 32usize;
-        let mut best_clean_no_id: Option<bool> = None;
+        let mut best_clean_single: Option<bool> = None;
         let mut best_stray_eol: Option<StrayEolCandidate> = None;
         let mut j = start;
         while j < tokens.len() {
@@ -2799,7 +2824,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             }
             let start_off = tokens[j].2;
             let scan = scan_raw_unquoted_actions(&text[start_off..], true, start_off);
-            if scan.closed_quotes && !scan.bad_quote_close && !scan.reached_eol {
+            if scan.closed_quotes && !scan.reached_eol {
                 let jump_to = start_off + scan.consumed_bytes;
                 let mut next_j = j + 1;
                 let mut swallowed_starter = false;
@@ -2832,25 +2857,33 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         });
                     if !encloses_last_quoted {
                         if scan.stray_quotes == 0 {
-                            let encloses_id_starter = retry_budget > 0
-                                && !s.has_id
+                            // Only defer a clean single-item fragment (e.g.
+                            // `@pm ... msg:'x` enclosing a multi-item action
+                            // list `phase:1,id:100,deny,...,chain,tag:b'`); a
+                            // clean multi-item action list (`phase:1,deny,msg:'...'`)
+                            // is already a complete action list and must not be
+                            // overridden by text inside its own `msg:'...'`.
+                            let encloses_multi_action_starter = retry_budget > 0
+                                && s.item_count == 1
                                 && !scan.quoted_spans.is_empty()
                                 && tokens[(j + 1)..].iter().any(|t| {
                                     t.1.is_none()
-                                        && t.0
-                                            .split(':')
-                                            .next()
-                                            .is_some_and(|n| n.trim().eq_ignore_ascii_case("id"))
+                                        && t.0.contains(',')
+                                        && (first_item_is_known_action(&t.0)
+                                            || (in_chain
+                                                && t.0.split(',').next().is_some_and(|n| {
+                                                    n.trim().eq_ignore_ascii_case("chain")
+                                                })))
                                         && scan.quoted_spans.iter().any(|&(qs, qe)| {
                                             let rel = t.2.saturating_sub(start_off);
                                             rel > qs && rel < qe
                                         })
                                 });
-                            if !encloses_id_starter {
+                            if !encloses_multi_action_starter {
                                 return s.has_chain;
                             }
-                            if best_clean_no_id.is_none() {
-                                best_clean_no_id = Some(s.has_chain);
+                            if best_clean_single.is_none() {
+                                best_clean_single = Some(s.has_chain);
                             }
                         } else {
                             let enclosed_by_best = best_stray_eol.as_ref().is_some_and(|best| {
@@ -2883,12 +2916,52 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             retry_budget -= 1;
             j += 1;
         }
+        // If pathological unclosed decoys exhausted `retry_budget`, probe a
+        // bounded number of rightmost unquoted starter tokens in O(N) so a
+        // spaced unquoted action list at the tail is still recovered.
+        if j < tokens.len() && !last_is_standalone_quoted {
+            let mut tail_probes = 8usize;
+            let mut k = tokens.len();
+            while k > j && tail_probes > 0 {
+                k -= 1;
+                if tokens[k].1.is_some() {
+                    continue;
+                }
+                let is_starter = first_item_is_known_action(&tokens[k].0)
+                    || (in_chain && tokens[k].0.trim().eq_ignore_ascii_case("chain"));
+                if !is_starter {
+                    continue;
+                }
+                tail_probes -= 1;
+                let start_off = tokens[k].2;
+                let scan = scan_raw_unquoted_actions(&text[start_off..], true, start_off);
+                if scan.closed_quotes && !scan.bad_quote_close && scan.reached_eol {
+                    let s = summarize_action_slice(&scan.raw, None);
+                    if s.has_known_non_chain || (in_chain && s.has_chain && s.item_count == 1) {
+                        if scan.stray_quotes == 0 {
+                            return s.has_chain;
+                        }
+                        if best_stray_eol
+                            .as_ref()
+                            .is_none_or(|best| scan.stray_quotes < best.stray_quotes)
+                        {
+                            best_stray_eol = Some(StrayEolCandidate {
+                                start_off,
+                                stray_quotes: scan.stray_quotes,
+                                quoted_spans: scan.quoted_spans,
+                                summary: s,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         if let Some(best) = &best_stray_eol {
-            if !last_is_standalone_quoted && best.summary.has_id {
+            if !last_is_standalone_quoted && (best.summary.has_id || best.summary.item_count >= 2) {
                 return best.summary.has_chain;
             }
         }
-        if let Some(has_chain) = best_clean_no_id {
+        if let Some(has_chain) = best_clean_single {
             return has_chain;
         }
         if let Some(best) = best_stray_eol {

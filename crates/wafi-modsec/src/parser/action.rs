@@ -410,50 +410,34 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
     let mut unescaped_dq: Vec<(usize, bool)> = Vec::new();
     let mut known_colon_positions: Vec<usize> = Vec::new();
     if outer_quote.is_some() {
-        let mut scan = raw.char_indices().peekable();
         let mut item_name = String::new();
         let mut item_has_colon = false;
         let mut item_known_colon = false;
         let mut after_colon_ws_only = false;
         let mut prev_scan: Option<char> = None;
-        while let Some((idx, c)) = scan.next() {
-            if c == '\\' {
-                if let Some((_, next_c)) = scan.next() {
-                    if !matches!(next_c, '\\' | '"' | '\'' | 'n' | 't' | 'r' | '\n' | '\r') {
-                        if !item_has_colon {
-                            item_name.push('\\');
-                            item_name.push(next_c);
-                        } else if !next_c.is_whitespace() {
-                            after_colon_ws_only = false;
-                        }
-                    } else if item_has_colon && !matches!(next_c, '\n' | '\r') {
-                        after_colon_ws_only = false;
-                    }
-                    prev_scan = Some(next_c);
-                }
-                continue;
-            }
+
+        let mut pre_feed = |c: char, was_escaped: bool, raw_pos: usize| {
             if c == ',' {
                 item_name.clear();
                 item_has_colon = false;
                 item_known_colon = false;
                 after_colon_ws_only = false;
                 prev_scan = Some(c);
-                continue;
+                return;
             }
             if c == ':' && !item_has_colon {
                 item_has_colon = true;
                 item_known_colon = is_known_action_name(item_name.trim());
                 if item_known_colon {
-                    known_colon_positions.push(idx);
+                    known_colon_positions.push(raw_pos);
                 }
                 after_colon_ws_only = true;
                 prev_scan = Some(c);
-                continue;
+                return;
             }
-            if matches!(c, '\'' | '"') {
+            if !was_escaped && matches!(c, '\'' | '"') {
                 let is_opener = item_has_colon && after_colon_ws_only;
-                let after_next = super::lexer::skip_line_continuations(&raw[idx + 1..])
+                let after_next = super::lexer::skip_line_continuations(&raw[raw_pos + 1..])
                     .chars()
                     .next();
                 let is_clean_after = after_next.is_none_or(|n| {
@@ -467,17 +451,10 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
                 let is_plain_closer =
                     !is_opener && !is_mid_word && !item_known_colon && is_clean_after;
                 if c == '\'' {
-                    unescaped_sq.push((idx, is_plain_closer));
+                    unescaped_sq.push((raw_pos, is_plain_closer));
                 } else {
-                    unescaped_dq.push((idx, is_plain_closer));
+                    unescaped_dq.push((raw_pos, is_plain_closer));
                 }
-                if item_has_colon {
-                    after_colon_ws_only = false;
-                } else {
-                    item_name.push(c);
-                }
-                prev_scan = Some(c);
-                continue;
             }
             if !item_has_colon {
                 item_name.push(c);
@@ -485,6 +462,39 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
                 after_colon_ws_only = false;
             }
             prev_scan = Some(c);
+        };
+
+        let mut scan = raw.char_indices().peekable();
+        while let Some((idx, c)) = scan.next() {
+            if c == '\\' {
+                match scan.next() {
+                    Some((_, '\n')) => {
+                        while matches!(scan.peek(), Some((_, ' ' | '\t'))) {
+                            scan.next();
+                        }
+                    }
+                    Some((_, '\r')) => {
+                        if matches!(scan.peek(), Some((_, '\n'))) {
+                            scan.next();
+                        }
+                        while matches!(scan.peek(), Some((_, ' ' | '\t'))) {
+                            scan.next();
+                        }
+                    }
+                    Some((nidx, '\\')) => pre_feed('\\', true, nidx),
+                    Some((nidx, q @ ('"' | '\''))) => pre_feed(q, true, nidx),
+                    Some((nidx, 'n')) => pre_feed('\n', true, nidx),
+                    Some((nidx, 't')) => pre_feed('\t', true, nidx),
+                    Some((nidx, 'r')) => pre_feed('\r', true, nidx),
+                    Some((nidx, other)) => {
+                        pre_feed('\\', false, idx);
+                        pre_feed(other, false, nidx);
+                    }
+                    None => pre_feed('\\', false, idx),
+                }
+                continue;
+            }
+            pre_feed(c, false, idx);
         }
     }
     let mut sq_cursor = 0usize;

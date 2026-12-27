@@ -2470,11 +2470,7 @@ async fn body_phase(
     bytes: &[u8],
 ) -> Option<(String, crate::security::Denial)> {
     let uri = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-    let waf_req_headers = parts
-        .extensions
-        .get::<WafWireHeaders>()
-        .map(|h| &h.0)
-        .unwrap_or(&parts.headers);
+    let waf_req_headers = crate::waf::wire_headers(&parts.headers, &parts.extensions);
     let head = RequestHead {
         method: parts.method.as_str(),
         uri,
@@ -2490,7 +2486,7 @@ async fn body_phase(
         ctx,
         mode,
         &verdict,
-        (parts.method.as_str(), &parts.uri, &parts.headers),
+        (parts.method.as_str(), &parts.uri, waf_req_headers),
         "waf",
     )
     .await;
@@ -2961,7 +2957,10 @@ async fn websocket(
     *out.headers_mut() = resp_headers;
     let base = upstream.base.clone();
     let ctx = ctx.clone();
-    let (uri, headers) = (req.uri().clone(), req.headers().clone());
+    let (uri, headers) = (
+        req.uri().clone(),
+        crate::waf::wire_headers(req.headers(), req.extensions()).clone(),
+    );
     tokio::spawn(async move {
         let _route_permit = route_permit;
         match client_upgrade.upgraded().await {

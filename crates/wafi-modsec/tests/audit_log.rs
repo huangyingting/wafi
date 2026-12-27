@@ -4453,3 +4453,117 @@ fn pass17_audit_redaction_invariants() {
         }
     }
 }
+
+#[test]
+fn pass18_multipart_audit_redaction_invariants() {
+    let dir = scratch("pass18");
+    let log = dir.join("p18-audit.log");
+    let rules = format!(
+        r#"
+SecRuleEngine On
+SecRequestBodyAccess On
+SecAuditEngine On
+SecAuditLogType Serial
+SecAuditLog {}
+SecAuditLogParts ABCEFHZ
+SecAction "id:18001,phase:2,pass,auditlog,sanitiseArg:password"
+"#,
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    // E18-2a: 100 absent multiline decoy boundaries across headers/pools
+    // cannot evict a real multiline boundary that actually appears in `raw`.
+    let e18_2a_decoys: Vec<String> = (0..100)
+        .map(|i| format!("multipart/form-data; boundary=\"D{i:03}\nX\""))
+        .collect();
+    let mut e18_2a_cts = e18_2a_decoys;
+    e18_2a_cts.push("multipart/form-data; boundary*0=\"REAL\n\"; boundary*1=\"ML\"".to_string());
+
+    // E18-2b: 100 absent >256-byte decoy boundaries (plus plain-text /
+    // non-EOL copies inside `raw`) cannot evict a real >256-byte non-LF
+    // preamble boundary.
+    let e18_2b_decoys: Vec<String> = (0..100)
+        .map(|i| format!("multipart/form-data; boundary=L{i:03}{}", "A".repeat(260)))
+        .collect();
+    let e18_2b_real = format!("real{}", "z".repeat(265));
+    let mut e18_2b_cts = e18_2b_decoys;
+    e18_2b_cts.push(format!("multipart/form-data; boundary='{e18_2b_real}'"));
+    let e18_2b_body = format!(
+        "preamble--L000{}non_eol--{e18_2b_real}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP18E2B_SECRET\r\n--{e18_2b_real}--\r\n",
+        "A".repeat(260)
+    );
+
+    type Case<'a> = (&'a str, Vec<String>, Vec<u8>, Vec<&'a str>);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "E18-1a all-LF part 2 with embedded bare CR-CR in filename",
+            vec!["multipart/form-data; boundary=P18E1A".to_string()],
+            b"--P18E1A\nContent-Disposition: form-data; name=\"safe\"\n--P18E1A\nContent-Disposition: form-data; filename=\"a\r\rb\"; name=\"password\"\n\nP18E1A_SECRET\n--P18E1A--\n".to_vec(),
+            vec!["P18E1A_SECRET"],
+        ),
+        (
+            "E18-1a2 mixed-CRLF preamble + all-LF part 2 with X-Foo header and embedded CR-CR",
+            vec!["multipart/form-data; boundary=P18E1A2".to_string()],
+            b"preamble\r\n--P18E1A2\nContent-Disposition: form-data; name=\"safe\"\n\nbody1\n--P18E1A2\nX-Foo: 1\nContent-Disposition: form-data; filename=\"a\r\rb\"; name=\"password\"\n\nP18E1A2_SECRET\n--P18E1A2--\n".to_vec(),
+            vec!["P18E1A2_SECRET"],
+        ),
+        (
+            "E18-1b strict-CRLF leading-WS Content-Disposition on part 2 with embedded bare LF + colon",
+            vec!["multipart/form-data; boundary=P18E1B".to_string()],
+            b"Content-Disposition: x\r\n--P18E1B\r\n Content-Disposition: form-data; filename=\"a\nx:y\"; name=\"password\"\r\n\r\nP18E1B_SECRET\r\n--P18E1B--\r\n".to_vec(),
+            vec!["P18E1B_SECRET"],
+        ),
+        (
+            "E18-1c1 strict-CRLF leading-WS Content-Disposition with decoy preamble suffix + folded name",
+            vec![
+                "multipart/form-data; boundary=P18E1C_REAL".to_string(),
+                "multipart/form-data; boundary=P18E1C_DEC".to_string(),
+            ],
+            b"Content-Disposition: x\r\n--P18E1C_REAL\r\n Content-Disposition: form-data; filename=foo--P18E1C_DEC\r\n ; name=\"password\"\r\n\r\nP18E1C1_SECRET\r\n--P18E1C_REAL--\r\n".to_vec(),
+            vec!["P18E1C1_SECRET"],
+        ),
+        (
+            "E18-1c2 all-LF leading-WS Content-Disposition with decoy preamble suffix + folded name",
+            vec![
+                "multipart/form-data; boundary=P18E1C_REAL".to_string(),
+                "multipart/form-data; boundary=P18E1C_DEC".to_string(),
+            ],
+            b"Content-Disposition: x\n--P18E1C_REAL\n Content-Disposition: form-data; filename=foo--P18E1C_DEC\n ; name=\"password\"\n\nP18E1C2_SECRET\n--P18E1C_REAL--\n".to_vec(),
+            vec!["P18E1C2_SECRET"],
+        ),
+        (
+            "E18-2a 100 absent multiline decoys cannot evict present RFC 2231 multiline boundary",
+            e18_2a_cts,
+            b"--REAL\nML\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP18E2A_SECRET\r\n--REAL\nML--\r\n".to_vec(),
+            vec!["P18E2A_SECRET"],
+        ),
+        (
+            "E18-2b 100 absent >256B decoys cannot evict present >256B non-LF preamble boundary",
+            e18_2b_cts,
+            e18_2b_body.into_bytes(),
+            vec!["P18E2B_SECRET"],
+        ),
+    ];
+
+    for (label, cts, body, secrets) in cases {
+        let _ = std::fs::remove_file(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p18", "POST", "HTTP/1.1").unwrap();
+        for ct in &cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-18 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+}

@@ -752,6 +752,116 @@ async fn proxies_websockets() {
 }
 
 #[tokio::test]
+async fn websocket_waf_sees_connection_nominated_headers_on_messages() {
+    // H18-1: After an accepted 101 WebSocket upgrade, per-message WAF
+    // inspection and WebSocket audit logging must receive the pre-strip
+    // `WafWireHeaders` so a client cannot nominate a Phase-1 header or
+    // `User-Agent` in `Connection: Upgrade, X-Ws-Flag, User-Agent` to hide
+    // it from `relay_messages()` / `message_violation()` / `audit_message()`.
+    let up = upstream("app").await;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-ws-conn-hdr");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("ws-conn.conf");
+    std::fs::write(
+        &rules,
+        "SecRuleEngine On\n\
+         SecRule REQUEST_HEADERS:X-Ws-Flag \"@streq armed\" \
+         \"id:991801,phase:1,pass,setvar:tx.ws_armed=1\"\n\
+         SecRule REQUEST_BODY \"@contains ws-evil\" \
+         \"id:991802,phase:2,deny,status:403,chain\"\n\
+         SecRule TX:ws_armed \"@eq 1\" \"\"\n",
+    )
+    .unwrap();
+    let policy = dir.join("policy.toml");
+    std::fs::write(
+        &policy,
+        "[sites.\"block.test\"]\n\
+         websocket = { max_message_bytes = 1024, max_messages_per_minute = 5, allow_binary = false }\n",
+    )
+    .unwrap();
+    let audit_log = dir.join("audit.jsonl");
+    let gw = gateway(Config {
+        waf: Some(WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules],
+        }),
+        security: wafi_core::config::SecurityConfig {
+            policy_file: Some(policy),
+            audit_log: Some(audit_log.clone()),
+            ..Default::default()
+        },
+        sites: vec![proxy_site(
+            "block.test",
+            vec![format!("http://{up}")],
+            vec![],
+            Some(WafMode::Block),
+        )],
+        ..Config::default()
+    })
+    .await;
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{gw}/ws"
+        ))
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("host", "block.test".parse().unwrap());
+    request.headers_mut().insert(
+        "connection",
+        "Upgrade, X-Ws-Flag, User-Agent".parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert("x-ws-flag", "armed".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("user-agent", "ws-probe/1.0".parse().unwrap());
+    let (mut ws, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+    assert_eq!(response.status(), 101);
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        "ws-evil".into(),
+    ))
+    .await
+    .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("expected WAF to close WebSocket on ws-evil");
+    match next {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
+            assert_eq!(
+                u16::from(frame.code),
+                1008,
+                "H18-1: expected WAF policy close 1008, got {frame:?}"
+            );
+        }
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+            panic!(
+                "H18-1: WebSocket WAF bypassed via Connection-nominated header; upstream echoed {t:?}"
+            );
+        }
+        other => panic!("unexpected WebSocket frame: {other:?}"),
+    }
+    // Wait briefly for the async audit writer to flush the WebSocket block event.
+    let mut found_ua = false;
+    for _ in 0..20 {
+        if let Ok(text) = std::fs::read_to_string(&audit_log)
+            && text.contains("\"source\":\"websocket\"")
+            && text.contains("\"user_agent\":\"ws-probe/1.0\"")
+        {
+            found_ua = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        found_ua,
+        "H18-1: WebSocket audit event lost Connection-nominated User-Agent: {:?}",
+        std::fs::read_to_string(&audit_log)
+    );
+}
+
+#[tokio::test]
 async fn redirects_http_to_https() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();

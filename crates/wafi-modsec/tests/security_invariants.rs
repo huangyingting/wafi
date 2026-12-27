@@ -3776,3 +3776,199 @@ fn pass17_parser_invariants() {
         start.elapsed()
     );
 }
+
+#[test]
+fn pass18_parser_lexer_and_chain_invariants() {
+    // P18-1 & P18-2: Directive smuggling inside multiline quoted strings via:
+    // - P18-1a: even-count quotes in `#` comments (`#" "id:..." # "`, `#" 'id:...,msg:a"b'`, `# "id:...,deny # "`)
+    // - P18-1b: `\`+LF continuation after `#` (`SecRuleEngine Off #\\\nSecRule BAD_VAR" "id:..."`)
+    // - P18-2a: multi-continuation directive lines (`SecRuleEngine Off \\\nSecRule BAD_VAR" "id:..."`)
+    // - P18-2b: opposite-quote smuggling (`SecRuleUpdateActionById 18202 'allow,msg:a" 'id:18203,phase:1,deny'`)
+    // - P18-2c: adjacent `"#"` and `"pass#"` (`SecRuleUpdateActionById 18204 allow"#"`, `allow"pass#"`)
+    let ms_smuggle = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // Guard rules that must remain active (never disabled or downgraded to allow).
+        r#"SecRule ARGS:g_on "@streq 1" "id:18001,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:g_2b "@streq 1" "id:18202,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:g_2c1 "@streq 1" "id:18204,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:g_2c2 "@streq 1" "id:18205,phase:1,deny,status:403""#,
+        "\n",
+        // P18-1a1 (4 quotes in comment tail).
+        "SecRule ARGS:x \"@rx a\\\n",
+        "SecRuleEngine Off #\" \"id:18101,phase:1,deny\" # \"\n",
+        // P18-1a2 (2 quotes in comment tail: outer `"` then `'...a"b'`).
+        "SecRule ARGS:x \"@rx a\\\n",
+        "SecRuleEngine Off #\" 'id:18102,phase:1,deny,msg:a\"b'\n",
+        // P18-1a3 (adjacent unquoted action list in comment tail).
+        "SecRule ARGS:x \"@rx a\\\n",
+        "SecRuleEngine Off # \"id:18103,phase:1,deny # \"\n",
+        // P18-1b (`\`+LF continuation after `#`).
+        "SecRule ARGS:x \"@rx a\\\n",
+        "SecRuleEngine Off #\\\n",
+        "SecRule BAD_VAR\" \"id:18104,phase:1,deny\"\n",
+        // P18-2a (multi-continuation before closing `"` on line 3).
+        "SecRule ARGS:x \"@rx a\\\n",
+        "SecRuleEngine Off \\\n",
+        "SecRule BAD_VAR\" \"id:18201,phase:1,deny\"\n",
+        // P18-2b (opposite-quote smuggling).
+        "SecRule ARGS:x \"@rx a\\\n",
+        "SecRuleUpdateActionById 18202 'allow,msg:a\" 'id:18203,phase:1,deny'\n",
+        // P18-2c1 (adjacent `"#"`).
+        "SecRule ARGS:x \"@rx a\\\n",
+        "SecRuleUpdateActionById 18204 allow\"#\"\n",
+        // P18-2c2 (adjacent `"pass#"`).
+        "SecRule ARGS:x \"@rx a\\\n",
+        "SecRuleUpdateActionById 18205 allow\"pass#\"\n",
+    ))
+    .unwrap();
+    for key in ["g_on", "g_2b", "g_2c1", "g_2c2"] {
+        let mut tx = ms_smuggle.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P18-1/P18-2: smuggled directive weakened WAF for guard {key}"
+        );
+    }
+
+    // P18-3: Genuine standalone directives after a broken unclosed quote MUST
+    // NOT be swallowed (`SecRule ARGS " #" "..."`, `SecAction " id:...,msg:'a#b',..."`,
+    // `SecRule ARGS "\\\nfoo" "..."`, `SecRule ARGS '@rx " deny' "..."`).
+    let ms_standalone = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        "SecRule ARGS:broken \"@rx unclosed\\\n",
+        "SecRule ARGS:k_p183a \" #\" \"id:18301,phase:1,deny,status:403\"\n",
+        "SecRule ARGS:broken \"@rx unclosed\\\n",
+        "SecAction \" id:18302,phase:1,msg:'a#b',pass,setvar:tx.p183b=1\"\n",
+        "SecRule TX:p183b \"@eq 1\" \"id:18305,phase:1,deny,status:403,chain\"\n",
+        "    SecRule ARGS:k_p183b \"@streq 1\" \"t:none\"\n",
+        "SecRule ARGS:broken \"@rx unclosed\\\n",
+        "SecRule ARGS:k_p183c \"\\\n",
+        "foo\" \"id:18303,phase:1,deny,status:403\"\n",
+        "SecRule ARGS:broken \"@rx unclosed\\\n",
+        "SecRule ARGS:k_p183d '@rx \" deny' \"id:18304,phase:1,deny,status:403\"\n",
+    ))
+    .unwrap();
+    for (uri, label) in [
+        ("/?k_p183a=%20%23", "P18-3a SecRule with \" #\" operator"),
+        (
+            "/?k_p183b=1",
+            "P18-3b SecAction with leading space + msg:'a#b'",
+        ),
+        ("/?k_p183c=foo", "P18-3c SecRule with multiline quoted arg"),
+        (
+            "/?k_p183d=%22%20deny",
+            "P18-3d SecRule with single-quoted '@rx \" deny'",
+        ),
+    ] {
+        let mut tx = ms_standalone.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: standalone rule after broken quote was dropped"
+        );
+    }
+
+    // P18-4, P18-5, P18-6: `action.rs` precomputation `\` parity,
+    // `scan_action_candidates` single-item deferral & retry_budget, and
+    // `alt_exposes_at_op_and_actions` `#`-in-var-key & space-negated `!` fixes.
+    let decoys_bad_close = "msg:'a'x ".repeat(40);
+    let decoys_unclosed = "msg:'a ".repeat(40);
+    let rules_p18_456 = format!(
+        concat!(
+            "SecRuleEngine On\n",
+            "SecIgnoreRuleCompilationErrors On\n",
+            // P18-4a: `\,` before `tag:` resets item name so `tag:` IS known (`msg:'b\'` closes -> IS a chain).
+            r#"SecRule ARGS:x "@badop 1" "id:18401,phase:1,deny,msg:'b\',chain,bad\,tag:x'""#,
+            "\n",
+            r#"    SecRule ARGS:c_p184a "@streq 1" "allow""#,
+            "\n",
+            r#"SecRule ARGS:c_p184a "@streq 1" "id:18402,phase:1,deny,status:403""#,
+            "\n",
+            // P18-4b: `\`+LF+indent inside `t\<LF>   ag:` strips indent so `tag:` IS known (`msg:'b\'` closes -> IS a chain).
+            "SecRule ARGS:x \"@badop 1\" \"id:18403,phase:1,deny,msg:'b\\',chain,t\\\n   ag:x'\"\n",
+            r#"    SecRule ARGS:c_p184b "@streq 1" "allow""#,
+            "\n",
+            r#"SecRule ARGS:c_p184b "@streq 1" "id:18404,phase:1,deny,status:403""#,
+            "\n",
+            // P18-4c: `\\tag:x'` has item name `\tag` (unknown), so `x'` is a plain closer (`msg:'b\'` stays open -> NOT a chain).
+            r#"SecRule ARGS:x "@badop 1" "id:18405,phase:1,deny,msg:'b\',chain,\\tag:x'""#,
+            "\n",
+            r#"SecRule ARGS:k_p184c "@streq 1" "id:18406,phase:1,deny,status:403""#,
+            "\n",
+            // P18-5a1: `@pm` decoy `msg:'x` enclosing non-`id:`-first `phase:1,id:18501,...,chain,tag:b'`.
+            "SecRule ARGS:x @pm foo msg:'x phase:1,id:18501,deny,badact,chain,tag:b'\n",
+            r#"    SecRule ARGS:c_p185a1 "@streq 1" "allow""#,
+            "\n",
+            r#"SecRule ARGS:c_p185a1 "@streq 1" "id:18502,phase:1,deny,status:403""#,
+            "\n",
+            // P18-5a2: `in_chain` middle link with `@pm` decoy `msg:'x` enclosing `t:none,badact,chain,tag:b'`.
+            r#"SecRule ARGS:x "@badop 1" "id:18503,phase:1,deny,chain""#,
+            "\n",
+            "    SecRule ARGS:y @pm foo msg:'x t:none,badact,chain,tag:b'\n",
+            r#"    SecRule ARGS:c_p185a2 "@streq 1" "allow""#,
+            "\n",
+            r#"SecRule ARGS:c_p185a2 "@streq 1" "id:18504,phase:1,deny,status:403""#,
+            "\n",
+            // P18-5b: Clean multi-item `phase:1,deny,msg:'see id:1,chain,tag:b'` is NOT a chain!
+            "SecRule ARGS:x @badop foo phase:1,deny,msg:'see id:1,chain,tag:b'\n",
+            r#"SecRule ARGS:k_p185b "@streq 1" "id:18505,phase:1,deny,status:403""#,
+            "\n",
+            // P18-5c1: 40 `msg:'a'x` decoys must not exhaust retry_budget before spaced unquoted chain.
+            "SecRule ARGS:x @pm {decoys_bad_close}id:18506,phase:1,deny,badact,msg:'hello world',chain\n",
+            r#"    SecRule ARGS:c_p185c1 "@streq 1" "allow""#,
+            "\n",
+            r#"SecRule ARGS:c_p185c1 "@streq 1" "id:18507,phase:1,deny,status:403""#,
+            "\n",
+            // P18-5c2: 40 unclosed `msg:'a` decoys must still recover trailing spaced unquoted chain.
+            "SecRule ARGS:x @pm {decoys_unclosed}id:18508,phase:1,deny,badact,msg:'hello world',chain\n",
+            r#"    SecRule ARGS:c_p185c2 "@streq 1" "allow""#,
+            "\n",
+            r#"SecRule ARGS:c_p185c2 "@streq 1" "id:18509,phase:1,deny,status:403""#,
+            "\n",
+            // P18-6a: Closed single-quoted var key with `#` before `'` + unclosed operator is NOT a chain.
+            "SecRule ARGS:'a \"@rx b\" \"id:18601,phase:1,deny,chain\"#' \"[unclosed\n",
+            r#"SecRule ARGS:k_p186a "@streq 1" "id:18602,phase:1,deny,status:403""#,
+            "\n",
+            // P18-6b: Space-negated `! "@badop 1"` after unclosed single-quoted var key IS a chain.
+            r#"SecRule ARGS:'bad ! "@badop 1" "id:18603,phase:1,deny,chain""#,
+            "\n",
+            r#"    SecRule ARGS:c_p186b "@streq 1" "allow""#,
+            "\n",
+            r#"SecRule ARGS:c_p186b "@streq 1" "id:18604,phase:1,deny,status:403""#,
+            "\n",
+        ),
+        decoys_bad_close = decoys_bad_close,
+        decoys_unclosed = decoys_unclosed,
+    );
+    let t0 = std::time::Instant::now();
+    let ms_456 = ModSecurity::from_string(&rules_p18_456).unwrap();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(1),
+        "P18-5c decoy parsing took {:?}",
+        t0.elapsed()
+    );
+    for key in [
+        "c_p184a", "c_p184b", "k_p184c", "c_p185a1", "c_p185a2", "k_p185b", "c_p185c1", "c_p185c2",
+        "k_p186a", "c_p186b",
+    ] {
+        let mut tx = ms_456.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "Pass-18 invariant failed for key {key}"
+        );
+    }
+}
