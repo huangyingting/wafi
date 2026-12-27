@@ -111,6 +111,14 @@ impl Operator for RestPathOperator {
     }
 }
 
+fn is_placeholder_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// The regex of `template`: its text quoted, each `{name}` a group `name`
 /// of `class` repeated, anchored at the start (after an optional
 /// `scheme://host` with `scheme_and_host`).
@@ -127,8 +135,15 @@ fn compile(template: &str, class: &str, scheme_and_host: bool) -> Result<Regex> 
         let after = &rest[open + 1..];
         match after.find('}') {
             Some(close) if close > 0 => {
+                let name = &after[..close];
+                if !is_placeholder_name(name) {
+                    return Err(Error::parse(
+                        format!("@restpath {template}: invalid placeholder name '{name}'"),
+                        "",
+                    ));
+                }
                 pattern.push_str(&regex::escape(&rest[..open]));
-                pattern.push_str(&format!("(?P<{}>{class}+)", &after[..close]));
+                pattern.push_str(&format!("(?P<{name}>{class}+)"));
                 rest = &after[close + 1..];
             }
             _ => {
@@ -278,16 +293,11 @@ fn percent_decode(s: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The target without a `#fragment` before or without a query (Coraza's
-/// `StripRawFragment`).
+/// The target without any `#fragment`, matching `RequestData::set_uri`.
 fn strip_fragment(uri: &[u8]) -> Vec<u8> {
-    let Some(hash) = uri.iter().position(|&b| b == b'#') else {
-        return uri.to_vec();
-    };
-    match uri.iter().position(|&b| b == b'?') {
-        None => uri[..hash].to_vec(),
-        Some(query) if hash < query => [&uri[..hash], &uri[query..]].concat(),
-        Some(_) => uri.to_vec(),
+    match uri.iter().position(|&b| b == b'#') {
+        Some(hash) => uri[..hash].to_vec(),
+        None => uri.to_vec(),
     }
 }
 

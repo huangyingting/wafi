@@ -917,3 +917,23 @@ fn origin_signature_tamper_and_replay_invariants() {
         60
     ));
 }
+
+/// 8. `IpSet` IPv4-mapped IPv6 canonicalization: `::ffff:a.b.c.d/96..128`
+///    entries in allowlists/blocklists must normalize into the IPv4 table so
+///    canonicalized IPv4 clients match consistently across `IpSet` and XDP.
+#[test]
+fn ipset_ipv4_mapped_ipv6_canonicalization_invariants() {
+    use wafi_core::security::ipset::IpSet;
+
+    let set = IpSet::parse(["::ffff:203.0.113.0/120", "::ffff:198.51.100.7"]).unwrap();
+    assert!(set.contains("203.0.113.42".parse().unwrap()));
+    assert!(set.contains("::ffff:203.0.113.42".parse().unwrap()));
+    assert!(set.contains("198.51.100.7".parse().unwrap()));
+    assert!(set.contains("::ffff:198.51.100.7".parse().unwrap()));
+    assert!(!set.contains("203.0.114.1".parse().unwrap()));
+    assert!(!set.contains("::ffff:203.0.114.1".parse().unwrap()));
+
+    let v4_set = IpSet::parse(["203.0.113.0/24"]).unwrap();
+    assert!(v4_set.contains("::ffff:203.0.113.9".parse().unwrap()));
+    assert!(v4_set.contains("203.0.113.9".parse().unwrap()));
+}

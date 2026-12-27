@@ -473,6 +473,28 @@ pub(crate) enum Program<'r> {
     Backtrack(&'r crate::pcre::Regex),
 }
 
+/// Shared PCRE step budget across multi-candidate operator loops (`@verifyCC`,
+/// `@verifySSN`, `@verifyCPF`, `@verifySVNR`, `@validateNid`, `@rxGlobal`).
+pub(crate) struct SearchBudget {
+    remaining: u64,
+    failed: bool,
+}
+
+impl SearchBudget {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: crate::pcre::match_limit(),
+            failed: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+}
+
 impl Program<'_> {
     /// The number of groups, the whole match included.
     #[inline]
@@ -530,6 +552,18 @@ impl Program<'_> {
     /// finds it; the bytes before `start` are there for assertions to read.
     #[inline]
     pub(crate) fn find_at<'h>(&self, haystack: &'h [u8], start: usize) -> Option<Found<'h>> {
+        let mut budget = SearchBudget::new();
+        self.find_at_in(haystack, start, &mut budget)
+    }
+
+    /// [`find_at`](Self::find_at) charging backtracking steps against `budget`.
+    #[inline]
+    pub(crate) fn find_at_in<'h>(
+        &self,
+        haystack: &'h [u8],
+        start: usize,
+        budget: &mut SearchBudget,
+    ) -> Option<Found<'h>> {
         match self {
             Self::Automata {
                 regex,
@@ -548,7 +582,13 @@ impl Program<'_> {
                     })
             }
             Self::Backtrack(regex) => {
-                let groups = regex.search_reporting(haystack, start)?;
+                let before = crate::pcre::error_count();
+                let groups =
+                    regex.search_reporting_with_budget(haystack, start, &mut budget.remaining);
+                if crate::pcre::error_count() != before {
+                    budget.failed = true;
+                }
+                let groups = groups?;
                 let (start, end) = groups[0]?;
                 Some(Found {
                     haystack,
@@ -579,6 +619,20 @@ impl Program<'_> {
         haystack: &'h [u8],
         start: usize,
     ) -> Option<Found<'h>> {
+        let mut budget = SearchBudget::new();
+        self.captures_read_at_in(locations, haystack, start, &mut budget)
+    }
+
+    /// [`captures_read_at`](Self::captures_read_at) charging backtracking
+    /// steps against `budget`.
+    #[inline]
+    pub(crate) fn captures_read_at_in<'h>(
+        &self,
+        locations: &mut CaptureLocations,
+        haystack: &'h [u8],
+        start: usize,
+        budget: &mut SearchBudget,
+    ) -> Option<Found<'h>> {
         match (self, locations) {
             (
                 Self::Automata {
@@ -602,7 +656,8 @@ impl Program<'_> {
                     })
             }
             (Self::Backtrack(regex), CaptureLocations::Backtrack(groups)) => {
-                match regex.search_reporting(haystack, start) {
+                let before = crate::pcre::error_count();
+                match regex.search_reporting_with_budget(haystack, start, &mut budget.remaining) {
                     Some(found) => {
                         *groups = found;
                         let (start, end) = groups[0]?;
@@ -613,6 +668,9 @@ impl Program<'_> {
                         })
                     }
                     None => {
+                        if crate::pcre::error_count() != before {
+                            budget.failed = true;
+                        }
                         groups.iter_mut().for_each(|g| *g = None);
                         None
                     }

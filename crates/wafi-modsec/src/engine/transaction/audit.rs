@@ -4,7 +4,10 @@
 //! in `src/rule_message.cc`), handed to the rule set's
 //! [`AuditLog`](crate::engine::audit::AuditLog) (#105).
 
+use std::collections::HashSet;
+
 use super::Transaction;
+use crate::actions::SanitiseOp;
 use crate::engine::audit::{json_escape, AuditLog, AuditLogFormat, Stamp};
 use crate::engine::control::AuditEngineMode;
 use crate::engine::intervention::{limit_to, to_hex_if_needed, RuleMessage};
@@ -61,7 +64,314 @@ pub(crate) struct AuditHeaders {
     response: Vec<(String, String)>,
 }
 
+/// What `sanitise*` actions asked this transaction to mask with `*` when
+/// writing its audit record.
+#[derive(Debug, Default)]
+pub(crate) struct AuditSanitise {
+    request_headers: HashSet<String>,
+    response_headers: HashSet<String>,
+    args: HashSet<String>,
+    /// Matched raw byte slices with `(keep_head, keep_tail)` unmasked bytes.
+    matched_values: Vec<(Vec<u8>, usize, usize)>,
+}
+
+impl AuditSanitise {
+    fn mask_header_value(&self, request: bool, name: &str, raw: &[u8]) -> Vec<u8> {
+        let lower = name.to_ascii_lowercase();
+        let targeted = if request {
+            self.request_headers.contains(&lower)
+        } else {
+            self.response_headers.contains(&lower)
+        };
+        if targeted {
+            return vec![b'*'; raw.len().max(1)];
+        }
+        self.mask_matched_slices(raw)
+    }
+
+    fn mask_uri(&self, raw: &[u8]) -> Vec<u8> {
+        let mut out = if self.args.is_empty() {
+            raw.to_vec()
+        } else if let Some(q) = raw.iter().position(|&b| b == b'?') {
+            let mut buf = Vec::with_capacity(raw.len());
+            buf.extend_from_slice(&raw[..=q]);
+            let rest = &raw[q + 1..];
+            let (query, frag) = match rest.iter().position(|&b| b == b'#') {
+                Some(f) => (&rest[..f], &rest[f..]),
+                None => (rest, &[][..]),
+            };
+            buf.extend_from_slice(&mask_urlencoded_args(query, &self.args));
+            buf.extend_from_slice(frag);
+            buf
+        } else {
+            raw.to_vec()
+        };
+        out = self.mask_matched_slices(&out);
+        out
+    }
+
+    fn mask_request_body(&self, raw: &[u8], content_type: Option<&str>) -> Vec<u8> {
+        let mut out = if self.args.is_empty() {
+            raw.to_vec()
+        } else {
+            let ct = content_type.unwrap_or("").to_ascii_lowercase();
+            if ct.contains("json") || raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+                mask_json_args(raw, &self.args)
+            } else {
+                mask_urlencoded_args(raw, &self.args)
+            }
+        };
+        out = self.mask_matched_slices(&out);
+        out
+    }
+
+    fn mask_matched_slices(&self, raw: &[u8]) -> Vec<u8> {
+        if self.matched_values.is_empty() || raw.is_empty() {
+            return raw.to_vec();
+        }
+        let mut out = raw.to_vec();
+        for (needle, keep_head, keep_tail) in &self.matched_values {
+            if needle.is_empty() || needle.len() > out.len() {
+                continue;
+            }
+            let nlen = needle.len();
+            let (head, tail) = if keep_head.saturating_add(*keep_tail) >= nlen {
+                (0, 0)
+            } else {
+                (*keep_head, *keep_tail)
+            };
+            let mut i = 0;
+            while i + nlen <= out.len() {
+                if &out[i..i + nlen] == needle.as_slice() {
+                    for b in &mut out[i + head..i + nlen - tail] {
+                        *b = b'*';
+                    }
+                    i += nlen;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Mask `name=value` values in a query string or `application/x-www-form-urlencoded` body.
+fn mask_urlencoded_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, part) in raw.split(|&b| b == b'&').enumerate() {
+        if idx > 0 {
+            out.push(b'&');
+        }
+        if let Some(eq) = part.iter().position(|&b| b == b'=') {
+            let key = &part[..eq];
+            let val = &part[eq + 1..];
+            let key_str = String::from_utf8_lossy(key);
+            if args.contains(key_str.as_ref()) {
+                out.extend_from_slice(key);
+                out.push(b'=');
+                out.resize(out.len() + val.len().max(1), b'*');
+            } else {
+                out.extend_from_slice(part);
+            }
+        } else {
+            out.extend_from_slice(part);
+        }
+    }
+    out
+}
+
+/// Mask `"key": "value"` / `"key": literal` values for targeted keys in JSON bodies.
+fn mask_json_args(raw: &[u8], args: &HashSet<String>) -> Vec<u8> {
+    let mut out = raw.to_vec();
+    let mut i = 0;
+    while i < out.len() {
+        if out[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let key_start = i + 1;
+        let Some(key_end) = find_json_string_end(&out, key_start) else {
+            break;
+        };
+        let key = String::from_utf8_lossy(&out[key_start..key_end]).into_owned();
+        let mut j = key_end + 1;
+        while j < out.len() && out[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < out.len() && out[j] == b':' {
+            j += 1;
+            while j < out.len() && out[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if args.contains(&key) && j < out.len() {
+                if out[j] == b'"' {
+                    if let Some(val_end) = find_json_string_end(&out, j + 1) {
+                        for b in &mut out[j + 1..val_end] {
+                            *b = b'*';
+                        }
+                        i = val_end + 1;
+                        continue;
+                    }
+                } else if !matches!(out[j], b'{' | b'[') {
+                    let val_start = j;
+                    while j < out.len()
+                        && !matches!(out[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                    {
+                        j += 1;
+                    }
+                    for b in &mut out[val_start..j] {
+                        *b = b'*';
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i = key_end + 1;
+    }
+    out
+}
+
+fn find_json_string_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let mut escaped = false;
+    while i < bytes.len() {
+        if escaped {
+            escaped = false;
+        } else if bytes[i] == b'\\' {
+            escaped = true;
+        } else if bytes[i] == b'"' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Escape an unquoted space-delimited field for the concurrent audit index
+/// line so whitespace, quotes, backslashes, control chars, or non-ASCII bytes
+/// can never shift column offsets or inject extra lines.
+fn escape_index_token(text: &str) -> String {
+    let raw = bytes(text);
+    if raw.is_empty() {
+        return "-".to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_ref() {
+        if b <= 0x20 || b >= 0x7f || b == b'"' || b == b'\\' {
+            use std::fmt::Write;
+            let _ = write!(out, "\\x{b:02x}");
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
+}
+
+/// Escape a double-quoted field (`"user-agent"`) for the concurrent audit index
+/// line so quotes, backslashes, CR/LF, and control chars cannot break quoting
+/// or inject lines.
+fn escape_index_quoted(text: &str) -> String {
+    let raw = bytes(text);
+    if raw.is_empty() {
+        return "-".to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_ref() {
+        if !(0x20..0x7f).contains(&b) || b == b'"' || b == b'\\' {
+            use std::fmt::Write;
+            let _ = write!(out, "\\x{b:02x}");
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
+}
+
 impl Transaction {
+    /// Record `sanitise*` actions from a rule that just matched.
+    pub(super) fn record_sanitise(&mut self, ops: &[SanitiseOp]) {
+        let sanitise = self.sanitise.get_or_insert_with(Default::default);
+        for op in ops {
+            match op {
+                SanitiseOp::RequestHeader(name) => {
+                    sanitise.request_headers.insert(name.to_ascii_lowercase());
+                }
+                SanitiseOp::ResponseHeader(name) => {
+                    sanitise.response_headers.insert(name.to_ascii_lowercase());
+                }
+                SanitiseOp::Arg(name) => {
+                    sanitise.args.insert(name.clone());
+                }
+                SanitiseOp::Matched => {
+                    for (var_name, value) in &self.matched_vars {
+                        if let Some(hdr) = var_name.strip_prefix("REQUEST_HEADERS:") {
+                            sanitise.request_headers.insert(hdr.to_ascii_lowercase());
+                        } else if let Some(hdr) = var_name.strip_prefix("RESPONSE_HEADERS:") {
+                            sanitise.response_headers.insert(hdr.to_ascii_lowercase());
+                        } else if let Some(arg) = var_name
+                            .strip_prefix("ARGS:")
+                            .or_else(|| var_name.strip_prefix("ARGS_GET:"))
+                            .or_else(|| var_name.strip_prefix("ARGS_POST:"))
+                        {
+                            sanitise.args.insert(arg.to_string());
+                        }
+                        let raw = bytes(value).into_owned();
+                        if !raw.is_empty() {
+                            sanitise.matched_values.push((raw, 0, 0));
+                        }
+                    }
+                }
+                SanitiseOp::MatchedBytes(first, last) => {
+                    for (_, value) in &self.matched_vars {
+                        let raw = bytes(value).into_owned();
+                        if !raw.is_empty() {
+                            sanitise.matched_values.push((raw, *first, *last));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn audit_uri(&self) -> Vec<u8> {
+        let raw = bytes(&self.request.uri_raw);
+        match &self.sanitise {
+            Some(s) => s.mask_uri(&raw),
+            None => raw.into_owned(),
+        }
+    }
+
+    fn audit_header_value(&self, request: bool, name: &str, value: &str) -> Vec<u8> {
+        let raw = bytes(value);
+        match &self.sanitise {
+            Some(s) => s.mask_header_value(request, name, &raw),
+            None => raw.into_owned(),
+        }
+    }
+
+    fn audit_request_body(&self) -> Vec<u8> {
+        match &self.sanitise {
+            Some(s) => {
+                let ct = self
+                    .request
+                    .headers
+                    .values("content-type")
+                    .first()
+                    .map(String::as_str);
+                s.mask_request_body(&self.request.body, ct)
+            }
+            None => self.request.body.clone(),
+        }
+    }
+
+    fn audit_response_body(&self) -> Vec<u8> {
+        match &self.sanitise {
+            Some(s) => s.mask_matched_slices(&self.response.body),
+            None => self.response.body.clone(),
+        }
+    }
+
     /// Keep a header as sent (`name` in its case), when the rule set has an
     /// audit log; its value blanks trimmed, as the collection keeps it.
     pub(super) fn keep_audit_header(&mut self, request: bool, name: &str, value: &str) {
@@ -276,20 +586,20 @@ impl Transaction {
             };
             let mut first = method.as_bytes().to_vec();
             first.push(b' ');
-            first.extend_from_slice(&bytes(&request.uri_raw));
+            first.extend_from_slice(&self.audit_uri());
             first.extend_from_slice(format!(" HTTP/{}", self.http_version()).as_bytes());
             line(&mut out, &first);
             for (name, value) in self.sent_headers(true) {
                 let mut text = bytes(name).into_owned();
                 text.extend_from_slice(b": ");
-                text.extend_from_slice(&bytes(value));
+                text.extend_from_slice(&self.audit_header_value(true, name, value));
                 line(&mut out, &text);
             }
             line(&mut out, b"");
         }
         if has('C') && !request.body.is_empty() {
             header(&mut out, 'C');
-            line(&mut out, &request.body);
+            line(&mut out, &self.audit_request_body());
             line(&mut out, b"");
         }
         if has('D') {
@@ -300,7 +610,7 @@ impl Transaction {
             header(&mut out, 'E');
             line(
                 &mut out,
-                to_hex_if_needed(&self.response.body, false).as_bytes(),
+                to_hex_if_needed(&self.audit_response_body(), false).as_bytes(),
             );
             line(&mut out, b"");
         }
@@ -313,7 +623,7 @@ impl Transaction {
             for (name, value) in self.sent_headers(false) {
                 let mut text = bytes(name).into_owned();
                 text.extend_from_slice(b": ");
-                text.extend_from_slice(&bytes(value));
+                text.extend_from_slice(&self.audit_header_value(false, name, value));
                 line(&mut out, &text);
             }
         }
@@ -391,12 +701,12 @@ impl Transaction {
         field(&mut out, "method", method.as_bytes());
         field(&mut out, "http_version", self.http_version().as_bytes());
         field(&mut out, "hostname", self.host_name().as_bytes());
-        field(&mut out, "uri", &bytes(&request.uri_raw));
+        field(&mut out, "uri", &self.audit_uri());
         if has('C') {
             field(
                 &mut out,
                 "body",
-                to_hex_if_needed(&request.body, false).as_bytes(),
+                to_hex_if_needed(&self.audit_request_body(), false).as_bytes(),
             );
         }
         if has('B') {
@@ -404,7 +714,8 @@ impl Transaction {
             out.push(b'{');
             for (name, value) in self.sent_headers(true) {
                 key(&mut out, &to_hex_if_needed(&bytes(name), false));
-                string(&mut out, to_hex_if_needed(&bytes(value), false).as_bytes());
+                let val = self.audit_header_value(true, name, value);
+                string(&mut out, to_hex_if_needed(&val, false).as_bytes());
             }
             out.push(b'}');
         }
@@ -412,7 +723,7 @@ impl Transaction {
         key(&mut out, "response");
         out.push(b'{');
         if has('E') {
-            field(&mut out, "body", &self.response.body);
+            field(&mut out, "body", &self.audit_response_body());
         }
         key(&mut out, "http_code");
         out.extend_from_slice(status.to_string().as_bytes());
@@ -421,7 +732,8 @@ impl Transaction {
             out.push(b'{');
             for (name, value) in self.sent_headers(false) {
                 key(&mut out, &String::from_utf8_lossy(&bytes(name)));
-                string(&mut out, &bytes(value));
+                let val = self.audit_header_value(false, name, value);
+                string(&mut out, &val);
             }
             out.push(b'}');
         }
@@ -530,33 +842,42 @@ impl Transaction {
     }
 
     /// v3's `toOldAuditLogFormatIndex`: the index line of a concurrent
-    /// log's record.
+    /// log's record. Every request-derived field is escaped so whitespace,
+    /// quotes, backslashes, or control characters cannot inject forged lines
+    /// or shift column positions for `mlogc` / index parsers.
     fn index_line(&self, stamp: &Stamp, status: u16, file: &str, size: usize, md5: &str) -> String {
-        let dash = |s: String| if s.is_empty() { "-".to_string() } else { s };
         let header = |name: &str| {
-            self.request
+            let raw = self
+                .request
                 .headers
                 .values(name)
                 .first()
                 .cloned()
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if raw.is_empty() {
+                raw
+            } else {
+                String::from_utf8_lossy(&self.audit_header_value(true, name, &raw)).into_owned()
+            }
         };
+        let uri = String::from_utf8_lossy(&self.audit_uri()).into_owned();
+        let referer = escape_index_token(&header("referer"));
         let request = &self.request;
         format!(
             "{} {} - {} \"{} {} HTTP/{}\" {} {} {} \"{}\" {} {} {} 0 {:.6} md5:{}\n",
-            dash(self.host_name()),
-            dash(request.client_ip.clone()),
+            escape_index_token(&self.host_name()),
+            escape_index_token(&request.client_ip),
             stamp.bracketed(),
-            dash(request.method.clone()),
-            request.uri_raw,
-            self.http_version(),
+            escape_index_token(&request.method),
+            escape_index_token(&uri),
+            escape_index_token(self.http_version()),
             status,
             self.response.body.len(),
-            dash(header("referer")),
-            dash(header("user-agent")),
-            request.unique_id,
-            dash(header("referer")),
-            file,
+            referer,
+            escape_index_quoted(&header("user-agent")),
+            escape_index_token(&request.unique_id),
+            referer,
+            escape_index_token(file),
             size as f64,
             md5
         )

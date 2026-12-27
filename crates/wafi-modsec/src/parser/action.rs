@@ -166,6 +166,8 @@ pub enum LoggingAction {
     SanitiseMatched,
     /// Sanitize matched variables (alias).
     SanitizeMatched,
+    /// Sanitize matched bytes (`first/last` bytes kept unmasked).
+    SanitiseMatchedBytes(usize, usize),
     /// Sanitize argument.
     SanitiseArg(String),
     /// Sanitize request header.
@@ -556,6 +558,64 @@ fn parse_action(input: &str) -> Result<Action> {
         "noauditlog" => Ok(Action::Logging(LoggingAction::NoAuditLog)),
         "sanitisematched" | "sanitizematched" => {
             Ok(Action::Logging(LoggingAction::SanitiseMatched))
+        }
+        "sanitisematchedbytes" | "sanitizematchedbytes" => {
+            let (first, last) =
+                match argument.as_deref() {
+                    None | Some("") => (0, 0),
+                    Some(spec) => {
+                        let spec = single_quoted(spec.trim());
+                        let Some((a, b)) = spec.split_once('/') else {
+                            return Err(Error::InvalidActionArgument {
+                                action: name.to_string(),
+                                message: format!("expected first/last byte counts, got '{spec}'"),
+                            });
+                        };
+                        let first = a.trim().parse::<usize>().map_err(|_| {
+                            Error::InvalidActionArgument {
+                                action: name.to_string(),
+                                message: format!("invalid byte count '{a}'"),
+                            }
+                        })?;
+                        let last = b.trim().parse::<usize>().map_err(|_| {
+                            Error::InvalidActionArgument {
+                                action: name.to_string(),
+                                message: format!("invalid byte count '{b}'"),
+                            }
+                        })?;
+                        (first, last)
+                    }
+                };
+            Ok(Action::Logging(LoggingAction::SanitiseMatchedBytes(
+                first, last,
+            )))
+        }
+        "sanitisearg" | "sanitizearg" => {
+            let arg = argument.ok_or_else(|| Error::InvalidActionArgument {
+                action: name.to_string(),
+                message: "missing argument name".to_string(),
+            })?;
+            Ok(Action::Logging(LoggingAction::SanitiseArg(
+                single_quoted(arg.trim()).to_string(),
+            )))
+        }
+        "sanitiserequestheader" | "sanitizerequestheader" => {
+            let header = argument.ok_or_else(|| Error::InvalidActionArgument {
+                action: name.to_string(),
+                message: "missing request header name".to_string(),
+            })?;
+            Ok(Action::Logging(LoggingAction::SanitiseRequestHeader(
+                single_quoted(header.trim()).to_string(),
+            )))
+        }
+        "sanitiseresponseheader" | "sanitizeresponseheader" => {
+            let header = argument.ok_or_else(|| Error::InvalidActionArgument {
+                action: name.to_string(),
+                message: "missing response header name".to_string(),
+            })?;
+            Ok(Action::Logging(LoggingAction::SanitiseResponseHeader(
+                single_quoted(header.trim()).to_string(),
+            )))
         }
 
         // Control actions

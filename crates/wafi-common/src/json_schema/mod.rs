@@ -2766,7 +2766,7 @@ impl Graph {
             Node::Bool(b) => return *b,
             Node::Checks {
                 unevaluated: true, ..
-            } => return self.valid_tracked(id, instance, &mut Eval::default()),
+            } => return self.valid_tracked_once(id, instance, &mut Eval::default()),
             Node::Checks { .. } => &self.lean[id],
         };
         match &**checks {
@@ -3249,9 +3249,14 @@ impl Graph {
                 unevaluated,
             } => (*resource, checks, *unevaluated),
         };
-        if unevaluated && eval.is_none() {
-            return self.tracked(id, instance, ctx, report, None);
-        }
+        // Reuse the current cycle frame instead of re-entering `node`/`once`
+        // when this node is both cyclic and tracks `unevaluated*`.
+        let mut own = Eval::default();
+        let mut eval = if unevaluated && eval.is_none() {
+            Some(&mut own)
+        } else {
+            eval
+        };
         let checks = if !report && eval.is_none() {
             &self.lean[id]
         } else {
@@ -3261,7 +3266,6 @@ impl Graph {
         if entered {
             ctx.scope.push(resource);
         }
-        let mut eval = eval;
         let mut valid = true;
         for check in checks {
             if !self.check(check, instance, ctx, report, eval.as_deref_mut()) {

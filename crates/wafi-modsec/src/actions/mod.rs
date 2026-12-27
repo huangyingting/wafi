@@ -39,6 +39,24 @@ pub struct ActionResult {
     /// `initcol`, `setsid`, `setuid`, `setrsc` and `expirevar`, macros not
     /// yet expanded.
     pub collection_ops: Vec<CollectionOp>,
+    /// `sanitise*` / `sanitize*` audit-log masking actions on this rule.
+    pub sanitise_ops: Vec<SanitiseOp>,
+}
+
+/// An audit-log sanitization action applied when a rule matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SanitiseOp {
+    /// Mask every variable matched by this rule (`sanitiseMatched`).
+    Matched,
+    /// Mask bytes of every variable matched by this rule, preserving
+    /// `(first, last)` unmasked bytes (`sanitiseMatchedBytes:first/last`).
+    MatchedBytes(usize, usize),
+    /// Mask request argument by name (`sanitiseArg`).
+    Arg(String),
+    /// Mask request header by name (`sanitiseRequestHeader`).
+    RequestHeader(String),
+    /// Mask response header by name (`sanitiseResponseHeader`).
+    ResponseHeader(String),
 }
 
 /// An action on the persistent collections.
@@ -61,6 +79,7 @@ impl Default for ActionResult {
             control_ops: Vec::new(),
             env_ops: Vec::new(),
             collection_ops: Vec::new(),
+            sanitise_ops: Vec::new(),
         }
     }
 }
@@ -217,9 +236,36 @@ pub fn execute_actions_without_metadata(
             Action::Data(d) => {
                 execute_data(d, &mut result, matched_value);
             }
-            Action::Metadata(_) | Action::Logging(_) => {
+            Action::Metadata(_) => {
                 // Collected by `rule_metadata`.
             }
+            Action::Logging(l) => match l {
+                LoggingAction::SanitiseMatched | LoggingAction::SanitizeMatched => {
+                    result.sanitise_ops.push(SanitiseOp::Matched);
+                }
+                LoggingAction::SanitiseMatchedBytes(first, last) => {
+                    result
+                        .sanitise_ops
+                        .push(SanitiseOp::MatchedBytes(*first, *last));
+                }
+                LoggingAction::SanitiseArg(name) => {
+                    result.sanitise_ops.push(SanitiseOp::Arg(name.clone()));
+                }
+                LoggingAction::SanitiseRequestHeader(name) => {
+                    result
+                        .sanitise_ops
+                        .push(SanitiseOp::RequestHeader(name.clone()));
+                }
+                LoggingAction::SanitiseResponseHeader(name) => {
+                    result
+                        .sanitise_ops
+                        .push(SanitiseOp::ResponseHeader(name.clone()));
+                }
+                LoggingAction::Log
+                | LoggingAction::NoLog
+                | LoggingAction::AuditLog
+                | LoggingAction::NoAuditLog => {}
+            },
             Action::Control(ctl) => {
                 // Applied by the transaction after this returns: ctl: changes
                 // per-transaction state, which is not reachable from here.
@@ -396,13 +442,13 @@ fn execute_logging(action: &LoggingAction, metadata: &mut RuleMetadata) {
             metadata.nolog = true;
             metadata.no_audit_log = true;
         }
-        LoggingAction::SanitiseMatched | LoggingAction::SanitizeMatched => {
-            // Sanitization not implemented yet
-        }
-        LoggingAction::SanitiseArg(_)
+        LoggingAction::SanitiseMatched
+        | LoggingAction::SanitizeMatched
+        | LoggingAction::SanitiseMatchedBytes(_, _)
+        | LoggingAction::SanitiseArg(_)
         | LoggingAction::SanitiseRequestHeader(_)
         | LoggingAction::SanitiseResponseHeader(_) => {
-            // Sanitization not implemented yet
+            // Applied per-transaction into `AuditSanitise` when the rule matches.
         }
     }
 }

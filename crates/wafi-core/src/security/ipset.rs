@@ -89,7 +89,15 @@ impl IpSet {
                     v4.push((u32::from(n.network()), u32::from(n.broadcast())))
                 }
                 wafi_common::ipnet::IpNet::V6(n) => {
-                    v6.push((u128::from(n.network()), u128::from(n.broadcast())))
+                    if n.prefix_len() >= 96
+                        && let Some(mapped) = n.network().to_ipv4_mapped()
+                        && let Ok(n4) =
+                            wafi_common::ipnet::Ipv4Net::new(mapped, n.prefix_len() - 96)
+                    {
+                        v4.push((u32::from(n4.network()), u32::from(n4.broadcast())));
+                    } else {
+                        v6.push((u128::from(n.network()), u128::from(n.broadcast())));
+                    }
                 }
             }
         }

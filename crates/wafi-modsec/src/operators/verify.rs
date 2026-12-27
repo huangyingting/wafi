@@ -75,9 +75,13 @@ impl Operator for VerifyCcOperator {
         // the offset after its start: the candidates are the ones v3 checks,
         // overlapping ones included.
         let regex = self.regex.for_haystack(haystack);
+        let mut budget = crate::line_regex::SearchBudget::new();
         let mut offset = 0;
         while offset < haystack.len() {
-            let candidate = regex.find_at(haystack, offset);
+            let candidate = regex.find_at_in(haystack, offset, &mut budget);
+            if budget.failed() {
+                break;
+            }
             if let Some(candidate) = candidate {
                 if luhn_verify(candidate.as_bytes()) {
                     return OperatorResult::matched(crate::bytes::text(candidate.as_bytes()));
@@ -261,9 +265,13 @@ impl Candidates {
     fn first<'h>(&self, haystack: &'h [u8], passes: impl Fn(&[u8]) -> bool) -> Option<&'h [u8]> {
         let regex = self.regex.as_ref()?.for_haystack(haystack);
         let mut locations = regex.capture_locations();
+        let mut budget = crate::line_regex::SearchBudget::new();
         let mut offset = 0;
         while offset < haystack.len() {
-            let found = regex.captures_read_at(&mut locations, haystack, offset);
+            let found = regex.captures_read_at_in(&mut locations, haystack, offset, &mut budget);
+            if budget.failed() {
+                break;
+            }
             if found.is_some() {
                 let passing = (0..locations.len())
                     .rev()
@@ -428,9 +436,10 @@ impl Operator for ValidateNidOperator {
         let haystack = crate::bytes::request_bytes(value);
         let haystack = &*haystack;
         let regex = self.regex.for_haystack(haystack);
+        let mut budget = crate::line_regex::SearchBudget::new();
         let mut offset = 0;
         while offset <= haystack.len() {
-            let Some(candidate) = regex.find_at(haystack, offset) else {
+            let Some(candidate) = regex.find_at_in(haystack, offset, &mut budget) else {
                 break;
             };
             if (self.valid)(candidate.as_bytes()) {

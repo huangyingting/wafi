@@ -26,11 +26,16 @@
 //! branch reset groups, and the backtracking control verbs but `(*FAIL)`.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 
 /// How deep groups may nest (PCRE2's default parenthesis limit).
 pub(crate) const MAX_NESTING: usize = 250;
 /// The most instructions a compiled pattern may have.
 const MAX_PROGRAM: usize = 1 << 19;
+/// Total character-class ranges allowed across one compiled pattern.
+const MAX_CLASS_RANGES: usize = 65_536;
+/// Maximum compile-time AST/repetition operations per pattern.
+const MAX_COMPILE_WORK: usize = MAX_PROGRAM * 4;
 /// The most backtracking points a search may keep (PCRE2's default heap
 /// limit, 20 MB, holds about as many of its larger frames).
 pub(crate) const MAX_STACK: usize = 1 << 18;
@@ -123,7 +128,7 @@ enum RepKind {
 }
 
 /// A class: code point ranges, negated or not.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Class {
     ranges: Vec<(u32, u32)>,
     negated: bool,
@@ -142,6 +147,25 @@ impl Class {
         self
     }
 
+    fn normalize(&mut self) {
+        if self.ranges.len() <= 1 {
+            return;
+        }
+        self.ranges.sort_unstable();
+        let mut write = 0;
+        for read in 1..self.ranges.len() {
+            let (a, b) = self.ranges[read];
+            let prev = &mut self.ranges[write];
+            if a <= prev.1.saturating_add(1) {
+                prev.1 = prev.1.max(b);
+            } else {
+                write += 1;
+                self.ranges[write] = (a, b);
+            }
+        }
+        self.ranges.truncate(write + 1);
+    }
+
     fn contains(&self, c: u32) -> bool {
         self.ranges.iter().any(|&(a, b)| a <= c && c <= b) != self.negated
     }
@@ -149,6 +173,7 @@ impl Class {
     /// Add the other case of each ASCII letter, and in UTF mode of each
     /// code point with a single-character simple case mapping.
     fn fold_case(&mut self, utf: bool) {
+        self.normalize();
         let mut extra = Vec::new();
         for &(a, b) in &self.ranges {
             for (lo, hi, delta) in [
@@ -171,6 +196,7 @@ impl Class {
             }
         }
         self.ranges.extend(extra);
+        self.normalize();
     }
 }
 
@@ -349,6 +375,9 @@ impl<'p> Parser<'p> {
                     (0, Some(1))
                 }
                 Some(b'{') => match self.counted() {
+                    Some(_) if quantified => {
+                        return self.err("quantifier does not follow a repeatable item");
+                    }
                     Some(range) => range,
                     None => return Ok(atom),
                 },
@@ -727,7 +756,7 @@ impl<'p> Parser<'p> {
                 let mut v = 0u32;
                 let start = self.i;
                 while let Some(d @ b'0'..=b'7') = self.peek() {
-                    v = v.saturating_mul(8) + u32::from(d - b'0');
+                    v = v.saturating_mul(8).saturating_add(u32::from(d - b'0'));
                     self.i += 1;
                 }
                 if self.i == start || !self.eat(b"}") {
@@ -1183,9 +1212,10 @@ impl Class {
 
 /// How many capturing groups `pattern` opens, counted before it is parsed
 /// so that `\10` can be told from an octal escape, as PCRE2 does.
-fn count_groups(p: &[u8]) -> usize {
+pub(crate) fn count_groups(p: &[u8]) -> usize {
     let (mut i, mut n) = (0, 0);
     let mut in_class = false;
+    let mut class_first = false;
     while i < p.len() {
         match p[i] {
             b'\\' => {
@@ -1195,22 +1225,38 @@ fn count_groups(p: &[u8]) -> usize {
                         _ => return n,
                     }
                 }
+                if in_class {
+                    class_first = false;
+                }
                 i += 1;
             }
-            b'[' if !in_class => in_class = true,
-            b']' if in_class => in_class = false,
+            b'[' if !in_class => {
+                in_class = true;
+                class_first = true;
+            }
+            b'^' if in_class && class_first => {}
+            b']' if in_class && !class_first => in_class = false,
             b'(' if !in_class => {
                 let rest = &p[i + 1..];
-                let plain = !rest.starts_with(b"?") && !rest.starts_with(b"*");
-                let named = rest.starts_with(b"?<")
-                    && !rest.starts_with(b"?<=")
-                    && !rest.starts_with(b"?<!")
-                    || rest.starts_with(b"?'")
-                    || rest.starts_with(b"?P<");
-                if plain || named {
-                    n += 1;
+                if rest.starts_with(b"?#") {
+                    if let Some(close) = rest[2..].iter().position(|&c| c == b')') {
+                        i += 3 + close;
+                    } else {
+                        return n;
+                    }
+                } else {
+                    let plain = !rest.starts_with(b"?") && !rest.starts_with(b"*");
+                    let named = rest.starts_with(b"?<")
+                        && !rest.starts_with(b"?<=")
+                        && !rest.starts_with(b"?<!")
+                        || rest.starts_with(b"?'")
+                        || rest.starts_with(b"?P<");
+                    if plain || named {
+                        n += 1;
+                    }
                 }
             }
+            _ if in_class => class_first = false,
             _ => {}
         }
         i += 1;
@@ -1294,6 +1340,9 @@ struct Compiler {
     prog: Vec<Inst>,
     sets: Vec<[u64; 4]>,
     classes: Vec<Class>,
+    class_index: HashMap<Class, u32>,
+    class_ranges: usize,
+    work: usize,
     regs: u32,
     utf: bool,
 }
@@ -1364,7 +1413,32 @@ impl Compiler {
         })
     }
 
+    fn tick_work(&mut self) -> PResult<()> {
+        self.work += 1;
+        if self.work > MAX_COMPILE_WORK {
+            return Err("regular expression is too large".into());
+        }
+        Ok(())
+    }
+
+    fn push_class(&mut self, mut class: Class) -> PResult<u32> {
+        class.normalize();
+        if let Some(&id) = self.class_index.get(&class) {
+            return Ok(id);
+        }
+        let next_ranges = self.class_ranges.saturating_add(class.ranges.len().max(1));
+        if next_ranges > MAX_CLASS_RANGES {
+            return Err("regular expression is too large".into());
+        }
+        let id = self.classes.len() as u32;
+        self.class_ranges = next_ranges;
+        self.class_index.insert(class.clone(), id);
+        self.classes.push(class);
+        Ok(id)
+    }
+
     fn compile(&mut self, node: &Node) -> PResult<()> {
+        self.tick_work()?;
         match node {
             Node::Empty => {}
             Node::Char(..) | Node::Class(_) | Node::Any(_) if !self.utf => {
@@ -1383,13 +1457,13 @@ impl Compiler {
                     class
                         .ranges
                         .extend(variants.iter().map(|&v| (v as u32, v as u32)));
-                    self.classes.push(class);
-                    self.emit(Inst::UClass((self.classes.len() - 1) as u32))?;
+                    let id = self.push_class(class)?;
+                    self.emit(Inst::UClass(id))?;
                 }
             }
             Node::Class(class) => {
-                self.classes.push(class.clone());
-                self.emit(Inst::UClass((self.classes.len() - 1) as u32))?;
+                let id = self.push_class(class.clone())?;
+                self.emit(Inst::UClass(id))?;
             }
             Node::Any(dotall) => {
                 self.emit(Inst::UAny(*dotall))?;
@@ -1505,7 +1579,12 @@ impl Compiler {
             _ => min,
         };
         for _ in 0..copies {
+            self.tick_work()?;
+            let before = self.pc();
             self.compile(body)?;
+            if self.pc() == before {
+                break;
+            }
         }
         match max {
             None if min > 0 => {
@@ -1814,6 +1893,9 @@ impl Regex {
             prog: Vec::new(),
             sets: Vec::new(),
             classes: Vec::new(),
+            class_index: HashMap::new(),
+            class_ranges: 0,
+            work: 0,
             regs: 0,
             utf,
         };
@@ -1845,13 +1927,28 @@ impl Regex {
     /// The leftmost match starting at `start` or later, with each group's
     /// place, as PCRE2 finds it; the bytes before `start` are there for
     /// look-behind and `\b` to read.
+    #[cfg(test)]
     pub(crate) fn search(&self, hay: &[u8], start: usize) -> Result<Option<Groups>, MatchError> {
+        let mut budget = match_limit();
+        self.search_with_budget(hay, start, &mut budget)
+    }
+
+    /// [`search`](Self::search) charging its steps against a shared `budget`.
+    pub(crate) fn search_with_budget(
+        &self,
+        hay: &[u8],
+        start: usize,
+        budget: &mut u64,
+    ) -> Result<Option<Groups>, MatchError> {
         if self.utf && std::str::from_utf8(hay).is_err() {
             return Err(MatchError::BadUtf8);
         }
+        if *budget == 0 {
+            return Err(MatchError::Limit);
+        }
         let limit = match self.limit {
-            Some(own) => own.min(match_limit()),
-            None => match_limit(),
+            Some(own) => own.min(*budget),
+            None => *budget,
         };
         let mut vm = Vm {
             re: self,
@@ -1864,30 +1961,38 @@ impl Regex {
             steps: 0,
             limit,
             search_start: start,
+            sub_depth: 0,
         };
         let mut at = start;
-        while at <= hay.len() {
+        let result = loop {
+            if at > hay.len() {
+                break Ok(None);
+            }
             if self.anchored && at > 0 {
-                break;
+                break Ok(None);
             }
             if let Some(first) = &self.first {
                 match hay[at..].iter().position(|&b| has_bit(first, b)) {
                     Some(skip) => at += skip,
-                    None => break,
+                    None => break Ok(None),
                 }
             }
             vm.caps.fill(usize::MAX);
             vm.opens.fill(usize::MAX);
             vm.keep = at;
             vm.stack.clear();
-            if let Some(end) = vm.run(0, at, None)? {
-                let mut out = Vec::with_capacity(self.groups);
-                out.push(Some((vm.keep.min(end), end)));
-                for g in 1..self.groups {
-                    let (s, e) = (vm.caps[2 * g], vm.caps[2 * g + 1]);
-                    out.push((s != usize::MAX && e != usize::MAX).then_some((s, e)));
+            match vm.run(0, at, None) {
+                Ok(Some(end)) => {
+                    let mut out = Vec::with_capacity(self.groups);
+                    out.push(Some((vm.keep.min(end), end)));
+                    for g in 1..self.groups {
+                        let (s, e) = (vm.caps[2 * g], vm.caps[2 * g + 1]);
+                        out.push((s != usize::MAX && e != usize::MAX).then_some((s, e)));
+                    }
+                    break Ok(Some(out));
                 }
-                return Ok(Some(out));
+                Ok(None) => {}
+                Err(err) => break Err(err),
             }
             at += 1;
             if self.utf {
@@ -1895,16 +2000,30 @@ impl Regex {
                     at += 1;
                 }
             }
-        }
-        Ok(None)
+        };
+        *budget = budget.saturating_sub(vm.steps);
+        result
     }
 
     /// [`search`](Self::search), its error recorded for the transaction
     /// ([`take_error`]) and taken as no match.
     pub(crate) fn search_reporting(&self, hay: &[u8], start: usize) -> Option<Groups> {
-        match self.search(hay, start) {
+        let mut budget = match_limit();
+        self.search_reporting_with_budget(hay, start, &mut budget)
+    }
+
+    /// [`search_with_budget`](Self::search_with_budget), recording any error
+    /// and exhausting `budget` on failure.
+    pub(crate) fn search_reporting_with_budget(
+        &self,
+        hay: &[u8],
+        start: usize,
+        budget: &mut u64,
+    ) -> Option<Groups> {
+        match self.search_with_budget(hay, start, budget) {
             Ok(found) => found,
             Err(error) => {
+                *budget = 0;
                 report(error);
                 None
             }
@@ -1944,6 +2063,7 @@ struct Vm<'r, 'h> {
     steps: u64,
     limit: u64,
     search_start: usize,
+    sub_depth: usize,
 }
 
 fn is_word(b: u8) -> bool {
@@ -1974,10 +2094,40 @@ impl Vm<'_, '_> {
         Some((text.chars().next()? as u32, len))
     }
 
+    /// Compare two equal-length byte slices while charging `self.steps` per
+    /// 64-byte chunk so long backreferences cannot bypass `SecPcreMatchLimit`.
+    fn match_bytes_budgeted(
+        &mut self,
+        a: &[u8],
+        b: &[u8],
+        caseless: bool,
+    ) -> Result<bool, MatchError> {
+        for (ca, cb) in a.chunks(64).zip(b.chunks(64)) {
+            let same = if caseless {
+                ca.eq_ignore_ascii_case(cb)
+            } else {
+                ca == cb
+            };
+            if !same {
+                return Ok(false);
+            }
+            self.steps += 1;
+            if self.steps > self.limit {
+                return Err(MatchError::Limit);
+            }
+        }
+        Ok(true)
+    }
+
     /// Where a caseless back-reference to `hay[s..e]` ends at `pos` (UTF
     /// mode: code points compared by their simple case folding), if it
     /// matches there.
-    fn caseless_utf_backref(&self, s: usize, e: usize, mut pos: usize) -> Option<usize> {
+    fn caseless_utf_backref(
+        &mut self,
+        s: usize,
+        e: usize,
+        mut pos: usize,
+    ) -> Result<Option<usize>, MatchError> {
         let fold = |c: u32| {
             char::from_u32(c).map_or(c, |ch| {
                 let mut lower = ch.to_lowercase();
@@ -1988,16 +2138,28 @@ impl Vm<'_, '_> {
             })
         };
         let mut at = s;
+        let mut compared = 0usize;
         while at < e {
-            let (want, len) = self.char_at(at)?;
-            let (got, got_len) = self.char_at(pos)?;
+            let Some((want, len)) = self.char_at(at) else {
+                return Ok(None);
+            };
+            let Some((got, got_len)) = self.char_at(pos) else {
+                return Ok(None);
+            };
             if want != got && fold(want) != fold(got) {
-                return None;
+                return Ok(None);
+            }
+            compared += 1;
+            if compared & 63 == 0 {
+                self.steps += 1;
+                if self.steps > self.limit {
+                    return Err(MatchError::Limit);
+                }
             }
             at += len;
             pos += got_len;
         }
-        Some(pos)
+        Ok(Some(pos))
     }
 
     fn assert(&self, a: Assert, pos: usize) -> bool {
@@ -2206,7 +2368,7 @@ impl Vm<'_, '_> {
                     if s == usize::MAX || e == usize::MAX {
                         false
                     } else if *caseless && self.re.utf {
-                        match self.caseless_utf_backref(s, e, pos) {
+                        match self.caseless_utf_backref(s, e, pos)? {
                             Some(after) => {
                                 pos = after;
                                 pc += 1;
@@ -2216,13 +2378,11 @@ impl Vm<'_, '_> {
                         }
                     } else {
                         let len = e - s;
-                        let same = hay.get(pos..pos + len).is_some_and(|here| {
-                            if *caseless {
-                                here.eq_ignore_ascii_case(&hay[s..e])
-                            } else {
-                                here == &hay[s..e]
-                            }
-                        });
+                        let same = if let Some(here) = hay.get(pos..pos + len) {
+                            self.match_bytes_budgeted(here, &hay[s..e], *caseless)?
+                        } else {
+                            false
+                        };
                         if same {
                             pos += len;
                             pc += 1;
@@ -2235,25 +2395,38 @@ impl Vm<'_, '_> {
                     negate,
                     end,
                 } => {
+                    if self.sub_depth >= MAX_NESTING {
+                        return Err(MatchError::Limit);
+                    }
                     let (body, end, negate, behind) = (pc + 1, *end, *negate, *behind);
                     let inner = self.stack.len();
+                    self.sub_depth += 1;
                     let found = match behind {
-                        None => self.run(body, pos, None)?.is_some(),
+                        None => self.run(body, pos, None).map(|r| r.is_some()),
                         Some((min, max)) => {
-                            let mut found = false;
+                            let mut matched = Ok(false);
                             for len in (min..=max.min(pos)).rev() {
                                 let from = pos - len;
                                 if self.re.utf && from < hay.len() && (hay[from] & 0xc0) == 0x80 {
                                     continue;
                                 }
-                                if self.run(body, from, Some(pos))?.is_some() {
-                                    found = true;
-                                    break;
+                                match self.run(body, from, Some(pos)) {
+                                    Ok(Some(_)) => {
+                                        matched = Ok(true);
+                                        break;
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        matched = Err(err);
+                                        break;
+                                    }
                                 }
                             }
-                            found
+                            matched
                         }
                     };
+                    self.sub_depth -= 1;
+                    let found = found?;
                     match (found, negate) {
                         (true, false) => {
                             self.commit(inner);
@@ -2272,9 +2445,15 @@ impl Vm<'_, '_> {
                     }
                 }
                 Inst::Atomic { end } => {
+                    if self.sub_depth >= MAX_NESTING {
+                        return Err(MatchError::Limit);
+                    }
                     let end = *end;
                     let inner = self.stack.len();
-                    match self.run(pc + 1, pos, None)? {
+                    self.sub_depth += 1;
+                    let res = self.run(pc + 1, pos, None);
+                    self.sub_depth -= 1;
+                    match res? {
                         Some(after) => {
                             self.commit(inner);
                             pos = after;
@@ -2326,6 +2505,9 @@ impl Vm<'_, '_> {
                         k += 1;
                     }
                     self.steps += (k / 64) as u64;
+                    if self.steps > self.limit {
+                        return Err(MatchError::Limit);
+                    }
                     if k < min {
                         false
                     } else if greedy {

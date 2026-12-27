@@ -206,8 +206,11 @@ pub fn validate_inline_secrule(rule: &str) -> Result<u64> {
         sec_rule.operator.name,
         OperatorName::PmFromFile
             | OperatorName::Pmf
+            | OperatorName::PmFromDataset
             | OperatorName::IpMatchFromFile
             | OperatorName::IpMatchF
+            | OperatorName::IpMatchFromDataset
+            | OperatorName::RestPath
             | OperatorName::InspectFile
             | OperatorName::GeoLookup
             | OperatorName::Rbl
@@ -315,8 +318,8 @@ pub struct Parser {
     /// `SecIgnoreRuleCompilationErrors On` (Coraza): a rule that does not
     /// load is left out, with its whole chain, instead of failing the load.
     ignore_rule_errors: bool,
-    /// Where the open chain's starter is among `directives`.
-    chain_start: Option<usize>,
+    /// Positions of the open chain's rule directives among `directives`.
+    chain_indices: Vec<usize>,
     /// The rest of a chain a faulty rule broke is being left out.
     dropping_chain: bool,
 }
@@ -333,7 +336,7 @@ impl Parser {
             open_chain_phase: None,
             datasets: HashMap::new(),
             ignore_rule_errors: false,
-            chain_start: None,
+            chain_indices: Vec::new(),
             dropping_chain: false,
         }
     }
@@ -351,13 +354,15 @@ impl Parser {
         let count = self.directives.len();
         let defaults = self.default_actions.clone();
         let open_chain_phase = self.open_chain_phase;
-        let (chain_start, dropping_chain) = (self.chain_start, self.dropping_chain);
+        let chain_indices = self.chain_indices.clone();
+        let dropping_chain = self.dropping_chain;
         let location = self.location.clone();
         if let Err(error) = parse(self) {
             self.directives.truncate(count);
             self.default_actions = defaults;
             self.open_chain_phase = open_chain_phase;
-            (self.chain_start, self.dropping_chain) = (chain_start, dropping_chain);
+            self.chain_indices = chain_indices;
+            self.dropping_chain = dropping_chain;
             self.location = location;
             return Err(error);
         }
@@ -396,8 +401,15 @@ impl Parser {
                                 && (name.eq_ignore_ascii_case("SecRule")
                                     || name.eq_ignore_ascii_case("SecAction")) =>
                         {
-                            self.skip_to_end_of_line(&mut lexer);
-                            self.leave_out_rule(&error, lexer.read_since(start), in_chain);
+                            if !lexer.is_at_line_start() {
+                                self.skip_to_end_of_line(&mut lexer);
+                            }
+                            self.leave_out_rule(
+                                &error,
+                                lexer.read_since(start),
+                                name.eq_ignore_ascii_case("SecAction"),
+                                in_chain,
+                            );
                         }
                         Err(error) => return Err(error),
                     }
@@ -425,20 +437,32 @@ impl Parser {
     fn add_directive(&mut self, directive: Directive, in_chain: bool) {
         let is_rule = matches!(directive, Directive::SecRule(_) | Directive::SecAction(_));
         if self.dropping_chain {
-            if is_rule && self.open_chain_phase.is_some() {
-                return;
-            }
-            self.dropping_chain = false;
-            self.open_chain_phase = None;
             if is_rule {
+                if self.open_chain_phase.is_none() {
+                    self.dropping_chain = false;
+                }
                 return;
             }
+            if matches!(directive, Directive::SecMarker(_)) {
+                self.dropping_chain = false;
+                self.open_chain_phase = None;
+                self.chain_indices.clear();
+            }
+            self.directives.push(directive);
+            return;
         }
-        if is_rule && !in_chain && self.open_chain_phase.is_some() {
-            self.chain_start = Some(self.directives.len());
-        }
-        if matches!(directive, Directive::SecMarker(_)) {
+        if is_rule {
+            if !in_chain {
+                self.chain_indices.clear();
+            }
+            if self.open_chain_phase.is_some() {
+                self.chain_indices.push(self.directives.len());
+            } else {
+                self.chain_indices.clear();
+            }
+        } else if matches!(directive, Directive::SecMarker(_)) {
             self.open_chain_phase = None;
+            self.chain_indices.clear();
         }
         self.directives.push(directive);
     }
@@ -446,20 +470,22 @@ impl Parser {
     /// Leave out a rule that did not load (`SecIgnoreRuleCompilationErrors`,
     /// as Coraza): its chain with it, the links before it and, when it says
     /// `chain`, the links after it.
-    fn leave_out_rule(&mut self, error: &Error, text: &str, in_chain: bool) {
+    fn leave_out_rule(&mut self, error: &Error, text: &str, is_sec_action: bool, in_chain: bool) {
         tracing::warn!(
             location = %self.location,
             %error,
             "rule left out (SecIgnoreRuleCompilationErrors On): it does not load"
         );
         if in_chain && !self.dropping_chain {
-            if let Some(start) = self.chain_start.take() {
-                self.directives.truncate(start);
+            for idx in self.chain_indices.drain(..).rev() {
+                if idx < self.directives.len() {
+                    self.directives.remove(idx);
+                }
             }
+        } else {
+            self.chain_indices.clear();
         }
-        let declares_chain = text
-            .split(|c: char| c == ',' || c == '"' || c == '\'' || c.is_whitespace())
-            .any(|word| word.eq_ignore_ascii_case("chain"));
+        let declares_chain = failed_rule_declares_chain(text, is_sec_action);
         self.dropping_chain = declares_chain;
         self.open_chain_phase = declares_chain.then_some(DEFAULT_PHASE);
     }
@@ -1622,6 +1648,65 @@ fn glob_files(pattern: &str) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(files)
+}
+
+/// Whether a failed `SecRule` or `SecAction`'s raw line declares the `chain`
+/// action in its actions argument (ignoring words inside `msg:`, operator
+/// operands, or trailing `#` comments).
+fn failed_rule_declares_chain(text: &str, is_sec_action: bool) -> bool {
+    let mut lexer = Lexer::new(text);
+    let mut args = Vec::new();
+    while let Some(token) = lexer.next_token() {
+        match token.kind {
+            TokenKind::Word(s) | TokenKind::QuotedString(s) | TokenKind::Directive(s) => {
+                args.push(s);
+            }
+            TokenKind::Newline
+            | TokenKind::Comment
+            | TokenKind::UnterminatedString(_)
+            | TokenKind::Eof => break,
+        }
+    }
+    let actions = if is_sec_action {
+        args.first()
+    } else {
+        args.get(2)
+    };
+    let Some(actions) = actions else {
+        return false;
+    };
+    let mut start = 0;
+    let mut in_single = false;
+    let mut escaped = false;
+    let bytes = actions.as_bytes();
+    for i in 0..=bytes.len() {
+        let split = if i == bytes.len() {
+            true
+        } else {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                false
+            } else if b == b'\\' {
+                escaped = true;
+                false
+            } else if b == b'\'' {
+                in_single = !in_single;
+                false
+            } else {
+                b == b',' && !in_single
+            }
+        };
+        if split {
+            let part = actions[start..i].trim();
+            let name = part.split(':').next().unwrap_or("").trim();
+            if name.eq_ignore_ascii_case("chain") {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    false
 }
 
 /// The phase ModSecurity assigns when a rule does not name one.

@@ -16,13 +16,24 @@ pub struct OperatorSpec {
 }
 
 impl OperatorSpec {
-    /// Whether the operand has `%{...}` macros to expand per transaction. A
-    /// dataset operator's operand is the dataset's entries, taken as
-    /// written (Coraza expands nothing in them).
+    /// Whether the operand has `%{...}` macros to expand per transaction.
+    /// Dataset, file-path, program-path, DNS zone, and route-template
+    /// operators never expand request-controlled macros in their operand.
     pub fn expands_macros(&self) -> bool {
         !matches!(
             self.name,
-            OperatorName::PmFromDataset | OperatorName::IpMatchFromDataset
+            OperatorName::PmFromDataset
+                | OperatorName::IpMatchFromDataset
+                | OperatorName::PmFromFile
+                | OperatorName::Pmf
+                | OperatorName::IpMatchFromFile
+                | OperatorName::IpMatchF
+                | OperatorName::InspectFile
+                | OperatorName::ValidateSchema
+                | OperatorName::ValidateDtd
+                | OperatorName::FuzzyHash
+                | OperatorName::Rbl
+                | OperatorName::RestPath
         ) && self.argument.contains("%{")
     }
 }

@@ -409,6 +409,8 @@ pub struct Transaction {
     /// The headers as sent, names in their case and in order, kept only
     /// for an audit log (whose records list them so).
     audit_headers: Option<Box<audit::AuditHeaders>>,
+    /// Fields masked with `*` in the audit log by `sanitise*` actions.
+    sanitise: Option<Box<audit::AuditSanitise>>,
     /// ENV (what `setenv` set), HIGHEST_SEVERITY and the persistent
     /// collections named.
     vars: TransactionVars,
@@ -636,6 +638,7 @@ impl Transaction {
             captures: Vec::new(),
             pending_effects: Default::default(),
             audit_headers: None,
+            sanitise: None,
             vars: TransactionVars::default(),
             store: None,
             running_rule: None,
@@ -2490,6 +2493,9 @@ impl Transaction {
         if !rule.on_match.collection_ops.is_empty() {
             self.name_collections(&rule.on_match.collection_ops);
             self.expire_variables(&rule.on_match.collection_ops);
+        }
+        if !rule.on_match.sanitise_ops.is_empty() {
+            self.record_sanitise(&rule.on_match.sanitise_ops);
         }
     }
 

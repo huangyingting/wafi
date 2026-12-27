@@ -549,3 +549,265 @@ fn validate_inline_secrule_dangerous_directive_and_action_matrix() {
     );
     assert_eq!(iv.unwrap().status, 403);
 }
+
+/// 6. Pass-1 security hardening invariants for PCRE engine, `@restpath`, `@rx`,
+///    `@rxGlobal`, `@pmFromDataset`, `@rbl`, operator macro restrictions,
+///    `Engine::plan` PHP alias widths, and `SecIgnoreRuleCompilationErrors`.
+#[test]
+fn modsec_hardening_pcre_operators_plan_and_parser_invariants() {
+    // A1: `@restpath` rejects metacharacter/ReDoS placeholders and inline rules
+    //     forbid `@restpath`, `@pmFromDataset`, `@ipMatchFromDataset`.
+    for bad_path in [
+        "/users/{(a+)+$}",
+        "/users/{a.b}",
+        "/users/{1bad}",
+        "/users/{a)b}",
+        "/users/{a|b}",
+    ] {
+        let rule = format!(
+            "SecRuleEngine On\nSecRule REQUEST_URI \"@restpath {bad_path}\" \"id:9001,phase:1,deny\""
+        );
+        assert!(
+            ModSecurity::from_string(&rule).is_err(),
+            "@restpath must reject invalid placeholder {bad_path:?}"
+        );
+    }
+    for bad_inline in [
+        "SecRule REQUEST_URI \"@restpath /users/{id}\" \"id:101010,phase:1,deny\"",
+        "SecRule REQUEST_URI \"@pmFromDataset list\" \"id:101011,phase:1,deny\"",
+        "SecRule REQUEST_URI \"@ipMatchFromDataset list\" \"id:101012,phase:1,deny\"",
+    ] {
+        assert!(
+            validate_inline_secrule(bad_inline).is_err(),
+            "validate_inline_secrule must reject {bad_inline:?}"
+        );
+    }
+
+    // A2: `@restpath` strips `#fragment` consistently with `REQUEST_FILENAME`.
+    let ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRule REQUEST_URI \"@restpath /users/{id}\" \"id:9010,phase:1,pass\"\n\
+         SecRule ARGS_PATH:id \"@streq admin\" \"id:9011,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    let mut tx = ms.new_transaction();
+    tx.process_uri("/users/admin#bypass", "GET", "HTTP/1.1")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "@restpath must strip #fragment so /users/admin#bypass matches id=admin"
+    );
+
+    // A3: `\10` backreference with >= 10 capture groups matches group 10 rather
+    //     than being rewritten to octal `\x08`, while `[\10]` stays octal.
+    let ms = ModSecurity::from_string(
+        r#"SecRuleEngine On
+SecRule ARGS:q "@rx (a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\10" "id:9020,phase:1,deny,status:403""#,
+    )
+    .unwrap();
+    let mut tx = ms.new_transaction();
+    tx.process_uri("/?q=abcdefghijj", "GET", "HTTP/1.1")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        r"\10 must refer to capture group 10 when >= 10 groups exist"
+    );
+
+    // A4, A5, A6, A9: PCRE parser/compiler DoS & overflow guards.
+    for hostile_rx in [
+        // A4: stacked quantifiers (forces PCRE path via backreference)
+        "(a)\\1{1,2}{3,4}",
+        "(a)\\1+{1,2}",
+        // A5: nested counted repetition compile work explosion (> MAX_PROGRAM / MAX_COMPILE_WORK)
+        "(a)(?:(?:\\1{0,100}){0,100}){0,100}",
+        // A6: case-folded Unicode class explosion (> MAX_CLASS_RANGES)
+        "(?i)(a)[\\x{0000}-\\x{10ffff}]\\1",
+        // A9: octal escape integer overflow
+        "(a)\\o{777777777777777777777777}\\1",
+    ] {
+        assert!(
+            wafi_modsec::operators::RxOperator::new(hostile_rx).is_err(),
+            "hostile PCRE pattern must be rejected by RxOperator::new: {hostile_rx:?}"
+        );
+    }
+
+    // A7 & A8: PCRE backref step budget & `@rxGlobal` cumulative budget stay bounded.
+    let ms = ModSecurity::from_string(
+        r#"SecRuleEngine On
+SecRule ARGS:q "@rxGlobal (a+)+$" "id:9040,phase:1,pass,capture""#,
+    )
+    .unwrap();
+    let mut tx = ms.new_transaction();
+    let payload = format!("/?q={}", "a".repeat(32) + "!");
+    tx.process_uri(&payload, "GET", "HTTP/1.1").unwrap();
+    let start = std::time::Instant::now();
+    tx.process_request_headers().unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "@rxGlobal backtracking must stay bounded by cumulative SearchBudget"
+    );
+
+    // A10: `@pmFromDataset` preserves hex-encoded (`|20|`) leading/trailing whitespace.
+    let ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecDataset spaces `\n\
+           |20|secret|20|\n\
+         `\n\
+         SecRule ARGS:q \"@pmFromDataset spaces\" \"id:9050,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    let mut tx_hit = ms.new_transaction();
+    tx_hit
+        .process_uri("/?q=x%20secret%20y", "GET", "HTTP/1.1")
+        .unwrap();
+    tx_hit.process_request_headers().unwrap();
+    assert_eq!(tx_hit.intervention().map(|i| i.status), Some(403));
+    let mut tx_miss = ms.new_transaction();
+    tx_miss
+        .process_uri("/?q=xsecrety", "GET", "HTTP/1.1")
+        .unwrap();
+    tx_miss.process_request_headers().unwrap();
+    assert!(
+        tx_miss.intervention().is_none(),
+        "@pmFromDataset must not strip decoded |20| boundary spaces"
+    );
+
+    // B5: File/program/schema/fuzzyHash/restpath operators fail closed when given
+    //     `%{...}` macros instead of expanding request-controlled paths at request time.
+    for macro_op in [
+        "@inspectFile %{ARGS.p}",
+        "@pmFromFile %{ARGS.p}",
+        "@ipMatchFromFile %{ARGS.p}",
+        "@validateSchema %{ARGS.p}.json",
+        "@fuzzyHash %{ARGS.p} 50",
+        "@restpath /users/%{ARGS.p}",
+    ] {
+        let rule =
+            format!("SecRuleEngine On\nSecRule ARGS:q \"{macro_op}\" \"id:9060,phase:2,deny\"");
+        assert!(
+            ModSecurity::from_string(&rule).is_err(),
+            "non-macro-expanding operator {macro_op:?} must fail closed at load"
+        );
+    }
+
+    // B6: `@rbl` must not leak SecHttpBlKey to `httpbl.org.attacker.com`, must
+    //     require key for `DNSBL.HTTPBL.ORG.` (trailing dot / uppercase), and
+    //     must canonicalize IPv4-mapped IPv6 + reject malformed hostnames.
+    struct RecordingDns(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    impl wafi_modsec::engine::dns::DnsResolver for RecordingDns {
+        fn resolve_ipv4(&self, name: &str) -> Option<std::net::Ipv4Addr> {
+            self.0.lock().unwrap().push(name.to_string());
+            None
+        }
+    }
+    let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let rules = "\
+        SecRuleEngine On\n\
+        SecHttpBlKey secretkey123\n\
+        SecRule ARGS:ip \"@rbl httpbl.org.attacker.com\" \"id:9070,phase:1,pass\"\n\
+        SecRule ARGS:ip \"@rbl DNSBL.HTTPBL.ORG.\" \"id:9071,phase:1,pass\"";
+    let waf = ModSecurity::from_string(rules)
+        .unwrap()
+        .with_dns_resolver(std::sync::Arc::new(RecordingDns(queries.clone())));
+    let mut tx = waf.new_transaction();
+    tx.process_uri("/?ip=::ffff:1.2.3.4", "GET", "HTTP/1.1")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    let seen = queries.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(|q| q == "4.3.2.1.httpbl.org.attacker.com"),
+        "httpbl.org.attacker.com must NOT receive SecHttpBlKey: {seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|q| q.contains("secretkey123") && q.contains("attacker.com")),
+        "SecHttpBlKey leaked to attacker zone: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|q| q == "secretkey123.4.3.2.1.DNSBL.HTTPBL.ORG"),
+        "DNSBL.HTTPBL.ORG. must receive SecHttpBlKey + canonicalized IPv4: {seen:?}"
+    );
+
+    // Malformed non-DNS values must produce zero DNS queries.
+    queries.lock().unwrap().clear();
+    let mut tx_bad = waf.new_transaction();
+    tx_bad
+        .process_uri("/?ip=bad%20host:evil", "GET", "HTTP/1.1")
+        .unwrap();
+    tx_bad.process_request_headers().unwrap();
+    assert!(
+        queries.lock().unwrap().is_empty(),
+        "malformed @rbl value must not issue DNS query: {:?}",
+        queries.lock().unwrap()
+    );
+
+    // C1: `Engine::plan` `Widths::of` must include PHP `.` -> `_` aliases for
+    //     `ARGS_GET_NAMES`, `ARGS_POST_NAMES`, and `REQUEST_COOKIES_NAMES` so
+    //     `Alphabet::Dotted` pruning never skips CRS prototype-pollution rules.
+    let ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRule ARGS_NAMES|ARGS_GET_NAMES|REQUEST_COOKIES_NAMES \"@rx __proto__\" \"id:9080,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    let mut tx = ms.new_transaction();
+    tx.process_uri("/?..proto..=1", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "plan pruning must not skip ARGS_NAMES rule on PHP alias ?..proto..=1"
+    );
+    let mut tx_cookie = ms.new_transaction();
+    tx_cookie.process_uri("/", "GET", "HTTP/1.1").unwrap();
+    tx_cookie
+        .add_request_header("Cookie", "..proto..=1")
+        .unwrap();
+    tx_cookie.process_request_headers().unwrap();
+    assert_eq!(
+        tx_cookie.intervention().map(|i| i.status),
+        Some(403),
+        "plan pruning must not skip COOKIE_NAMES rule on PHP alias Cookie: ..proto..=1"
+    );
+
+    // C2: `SecIgnoreRuleCompilationErrors On` must not swallow the next line
+    //     after a truncated directive, must not misclassify `msg:'Supply chain'`
+    //     as `chain`, and must preserve intervening non-rule directives.
+    let ms = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS\n\
+         SecRule ARGS:a \"@streq hit1\" \"id:9090,phase:1,deny,status:403\"\n\
+         SecRule ARGS:x \"@unknownOp bad\" \"id:9091,phase:1,deny,msg:'Supply chain attack'\"\n\
+         SecRule ARGS:b \"@streq hit2\" \"id:9092,phase:1,deny,status:403\"\n\
+         SecRule ARGS:c \"@streq ok\" \"id:9093,phase:1,pass,chain\"\n\
+         SecDataset keep_me `\n\
+           sentinel_token\n\
+         `\n\
+         SecRule ARGS:d \"@unknownOp bad\" \"\"\n\
+         SecRule ARGS:e \"@pmFromDataset keep_me\" \"id:9094,phase:1,deny,status:403\"",
+    )
+    .unwrap();
+    for (uri, label) in [
+        ("/?a=hit1", "rule after truncated SecRule ARGS"),
+        ("/?b=hit2", "rule after failed rule with msg:'Supply chain'"),
+        (
+            "/?e=sentinel_token",
+            "SecDataset between failed chain links must be preserved",
+        ),
+    ] {
+        let mut tx = ms.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "SecIgnoreRuleCompilationErrors broke {label}"
+        );
+    }
+}

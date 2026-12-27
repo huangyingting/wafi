@@ -125,13 +125,17 @@ struct SharedFile {
 }
 
 impl SharedFile {
-    fn open(path: &PathBuf, mode: u32) -> Result<Self> {
+    fn open(path: &PathBuf, mode: u32, create_new: bool) -> Result<Self> {
         let mut options = std::fs::OpenOptions::new();
-        options.append(true).create(true);
+        if create_new {
+            options.write(true).create_new(true);
+        } else {
+            options.append(true).create(true);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
+            options.mode(mode).custom_flags(libc::O_NOFOLLOW);
         }
         #[cfg(not(unix))]
         let _ = mode;
@@ -141,6 +145,11 @@ impl SharedFile {
                 "",
             )
         })?;
+        #[cfg(unix)]
+        if create_new {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+        }
         Ok(Self {
             path: path.clone(),
             file: Mutex::new(file),
@@ -196,7 +205,7 @@ impl AuditLog {
         let open = |path: &Option<PathBuf>| {
             path.as_ref()
                 .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| SharedFile::open(p, file_mode))
+                .map(|p| SharedFile::open(p, file_mode, false))
                 .transpose()
         };
         let (path1, path2) = match log_type {
@@ -275,8 +284,9 @@ impl AuditLog {
                     "{:04}{:02}{:02}-{:02}{:02}",
                     stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute
                 ));
-                if create_dir(&day, self.dir_mode).is_err()
-                    || create_dir(&minute, self.dir_mode).is_err()
+                if ensure_real_dir(dir).is_err()
+                    || create_single_dir(&day, self.dir_mode).is_err()
+                    || create_single_dir(&minute, self.dir_mode).is_err()
                 {
                     tracing::warn!(dir = %minute.display(), "audit log directory not created");
                     return;
@@ -289,7 +299,7 @@ impl AuditLog {
                     "{:04}{:02}{:02}-{:02}{:02}{:02}-{safe_id}",
                     stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute, stamp.second
                 ));
-                match SharedFile::open(&path, self.file_mode) {
+                match SharedFile::open(&path, self.file_mode, true) {
                     Ok(file) => file.append(record),
                     Err(e) => {
                         tracing::warn!(error = %e, "audit log file not written");
@@ -307,7 +317,83 @@ impl AuditLog {
     }
 }
 
+fn ensure_real_dir(dir: &std::path::Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| Error::parse(format!("audit log directory {}: {e}", dir.display()), ""))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Error::parse(
+            format!(
+                "audit log directory {} is not a regular directory",
+                dir.display()
+            ),
+            "",
+        ));
+    }
+    Ok(())
+}
+
+fn create_single_dir(dir: &std::path::Path, mode: u32) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::parse(
+                    format!(
+                        "audit log directory {} is not a regular directory",
+                        dir.display()
+                    ),
+                    "",
+                ));
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Error::parse(
+                format!("audit log directory {}: {e}", dir.display()),
+                "",
+            ));
+        }
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ensure_real_dir(dir),
+        Err(e) => Err(Error::parse(
+            format!("audit log directory {}: {e}", dir.display()),
+            "",
+        )),
+    }
+}
+
 fn create_dir(dir: &PathBuf, mode: u32) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::parse(
+                    format!(
+                        "audit log directory {} is not a regular directory",
+                        dir.display()
+                    ),
+                    "",
+                ));
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Error::parse(
+                format!("audit log directory {}: {e}", dir.display()),
+                "",
+            ));
+        }
+    }
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -319,7 +405,8 @@ fn create_dir(dir: &PathBuf, mode: u32) -> Result<()> {
     let _ = mode;
     builder
         .create(dir)
-        .map_err(|e| Error::parse(format!("audit log directory {}: {e}", dir.display()), ""))
+        .map_err(|e| Error::parse(format!("audit log directory {}: {e}", dir.display()), ""))?;
+    ensure_real_dir(dir)
 }
 
 /// A time, broken down (UTC).
@@ -394,21 +481,27 @@ impl Stamp {
     }
 }
 
-/// `bytes` as a JSON string's contents, as yajl writes them: `"` and `\`
+/// `bytes` as a valid UTF-8 JSON string's contents (RFC 8259): `"` and `\`
 /// escaped, control characters as `\b`, `\f`, `\n`, `\r`, `\t` or `\u00XX`,
-/// every other byte as it is.
+/// valid UTF-8 sequences passed through, and every invalid UTF-8 byte escaped
+/// as `\u00XX` so malformed wire bytes never corrupt JSON audit logs.
 pub(crate) fn json_escape(out: &mut Vec<u8>, bytes: &[u8]) {
-    for &b in bytes {
-        match b {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            b if b < 0x20 => out.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
-            b => out.push(b),
+    for chunk in bytes.utf8_chunks() {
+        for &b in chunk.valid().as_bytes() {
+            match b {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x0c => out.extend_from_slice(b"\\f"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                b if b < 0x20 => out.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
+                b => out.push(b),
+            }
+        }
+        for &b in chunk.invalid() {
+            out.extend_from_slice(format!("\\u{b:04x}").as_bytes());
         }
     }
 }

@@ -74,6 +74,11 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Whether the lexer is currently positioned at the start of a line.
+    pub(super) fn is_at_line_start(&self) -> bool {
+        self.at_line_start
+    }
+
     /// Read a directive whose full argument is one literal, including unquoted spaces.
     pub(super) fn remaining_argument(&mut self) -> String {
         let mut text = String::new();

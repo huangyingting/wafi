@@ -449,22 +449,48 @@ struct Width {
 }
 
 impl Width {
+    fn extend(&mut self, text: &str) {
+        if self.alphabet == Alphabet::Any {
+            return;
+        }
+        let bytes = text.as_bytes();
+        if bytes.len() > 64 || !bytes.iter().copied().all(is_token) {
+            self.alphabet = Alphabet::Any;
+            return;
+        }
+        if self.alphabet != Alphabet::Token && !bytes.iter().all(u8::is_ascii_alphanumeric) {
+            self.alphabet = if bytes.iter().copied().all(is_dotted) {
+                Alphabet::Dotted
+            } else {
+                Alphabet::Token
+            };
+        }
+        self.longest = self.longest.max(bytes.len());
+    }
+
     fn of<'a>(texts: impl Iterator<Item = &'a str>) -> Self {
         let mut width = Self::default();
         for text in texts {
-            let bytes = text.as_bytes();
-            if bytes.len() > 64 || !bytes.iter().copied().all(is_token) {
-                width.alphabet = Alphabet::Any;
+            width.extend(text);
+            if width.alphabet == Alphabet::Any {
                 break;
             }
-            if width.alphabet != Alphabet::Token && !bytes.iter().all(u8::is_ascii_alphanumeric) {
-                width.alphabet = if bytes.iter().copied().all(is_dotted) {
-                    Alphabet::Dotted
-                } else {
-                    Alphabet::Token
-                };
+        }
+        width
+    }
+
+    fn of_names<'a>(texts: impl Iterator<Item = &'a str>, include_php_aliases: bool) -> Self {
+        let mut width = Self::default();
+        for text in texts {
+            width.extend(text);
+            if include_php_aliases && width.alphabet != Alphabet::Any {
+                if let Some(alias) = crate::variables::php_name(text) {
+                    width.extend(&alias);
+                }
             }
-            width.longest = width.longest.max(bytes.len());
+            if width.alphabet == Alphabet::Any {
+                break;
+            }
         }
         width
     }
@@ -493,7 +519,6 @@ impl Widths {
 
     pub(super) fn of(request: &RequestData) -> Self {
         let values = |c: &'_ HashMapCollection| Width::of(c.iter().map(|(_, value)| value));
-        let names = |c: &'_ HashMapCollection| Width::of(c.entries().map(|(name, _)| name));
         // Bound the work for requests with many headers by treating every
         // header key as potentially present.
         let mut present = ALWAYS
@@ -521,6 +546,13 @@ impl Widths {
                 present |= bit;
             }
         }
+        let mut get_names = Width::of_names(request.args_get.entries().map(|(name, _)| name), true);
+        for (name, _) in request.args_path.entries() {
+            get_names.extend(name);
+            if get_names.alphabet == Alphabet::Any {
+                break;
+            }
+        }
         Self {
             present,
             collections: [
@@ -531,17 +563,14 @@ impl Widths {
                         .chain(request.args_path.iter())
                         .map(|(_, value)| value),
                 ),
-                Width::of(
-                    request
-                        .args_get
-                        .entries()
-                        .chain(request.args_path.entries())
-                        .map(|(name, _)| name),
-                ),
+                get_names,
                 values(&request.args_post),
-                names(&request.args_post),
+                Width::of_names(
+                    request.args_post.entries().map(|(name, _)| name),
+                    request.php_post_names(),
+                ),
                 values(&request.cookies),
-                names(&request.cookies),
+                Width::of_names(request.cookies.entries().map(|(name, _)| name), true),
                 Width::of(std::iter::once(request.path.as_str())),
             ],
         }

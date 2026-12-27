@@ -385,6 +385,12 @@ fn encode_name(name: &str, out: &mut Vec<u8>) -> anyhow::Result<()> {
                 !label.is_empty() && label.len() <= 63,
                 "DNS name has an empty or long label: {name}"
             );
+            ensure!(
+                label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "DNS name has an invalid label character: {name}"
+            );
             out.push(label.len() as u8);
             out.extend_from_slice(label.as_bytes());
         }
@@ -1003,25 +1009,68 @@ pub struct RblCache {
 /// What [`RblCache`] shares with its lookups in the background.
 #[derive(Default)]
 struct RblShared {
-    answers: Mutex<HashMap<String, (Option<Ipv4Addr>, Instant)>>,
+    tables: Mutex<RblTables>,
     in_flight: AtomicUsize,
 }
 
+/// Positive hits and negative misses are bounded separately so a flood of
+/// misses cannot evict cached blocklist hits.
+#[derive(Default)]
+struct RblTables {
+    positive: HashMap<String, (Ipv4Addr, Instant)>,
+    negative: HashMap<String, Instant>,
+}
+
+fn evict_soonest<V>(
+    map: &mut HashMap<String, V>,
+    limit: usize,
+    now: Instant,
+    deadline: fn(&V) -> Instant,
+) {
+    map.retain(|_, v| now < deadline(v));
+    if map.len() < limit {
+        return;
+    }
+    let drop_count = (map.len() / 4).max(1);
+    let mut keys: Vec<(Instant, String)> =
+        map.iter().map(|(k, v)| (deadline(v), k.clone())).collect();
+    keys.select_nth_unstable_by_key(drop_count - 1, |(until, _)| *until);
+    for (_, key) in keys.into_iter().take(drop_count) {
+        map.remove(&key);
+    }
+}
+
 impl RblShared {
-    fn store(&self, name: String, answer: Option<Ipv4Addr>, ttl: Duration) {
-        let Ok(mut answers) = self.answers.lock() else {
+    fn store(&self, name: String, answer: Option<Ipv4Addr>, ttl: Duration, authoritative: bool) {
+        let Ok(mut tables) = self.tables.lock() else {
             return;
         };
-        if answers.len() >= RBL_ENTRIES {
-            answers.clear();
+        let now = Instant::now();
+        let until = now + ttl;
+        match answer {
+            Some(ip) => {
+                tables.negative.remove(&name);
+                if tables.positive.len() >= RBL_ENTRIES && !tables.positive.contains_key(&name) {
+                    evict_soonest(&mut tables.positive, RBL_ENTRIES, now, |&(_, t)| t);
+                }
+                tables.positive.insert(name, (ip, until));
+            }
+            None => {
+                if authoritative {
+                    tables.positive.remove(&name);
+                }
+                if tables.negative.len() >= RBL_ENTRIES && !tables.negative.contains_key(&name) {
+                    evict_soonest(&mut tables.negative, RBL_ENTRIES, now, |&t| t);
+                }
+                tables.negative.insert(name, until);
+            }
         }
-        answers.insert(name, (answer, Instant::now() + ttl));
     }
 }
 
 /// Most `@rbl` lookups running at once.
 pub const RBL_IN_FLIGHT: usize = 256;
-/// Most names [`RblCache`] keeps.
+/// Most names [`RblCache`] keeps in each table (positive and negative).
 pub const RBL_ENTRIES: usize = 100_000;
 
 impl RblCache {
@@ -1051,11 +1100,16 @@ impl wafi_modsec::engine::dns::DnsResolver for RblCache {
         let name = name.trim_end_matches('.').to_ascii_lowercase();
         let shared = &self.shared;
         {
-            let answers = shared.answers.lock().ok()?;
-            if let Some((answer, until)) = answers.get(&name)
-                && now < *until
+            let tables = shared.tables.lock().ok()?;
+            if let Some(&(ip, until)) = tables.positive.get(&name)
+                && now < until
             {
-                return *answer;
+                return Some(ip);
+            }
+            if let Some(&until) = tables.negative.get(&name)
+                && now < until
+            {
+                return None;
             }
         }
         // Asked once at a time: the slot is taken before the lookup starts,
@@ -1065,23 +1119,27 @@ impl wafi_modsec::engine::dns::DnsResolver for RblCache {
             return None;
         }
         // A placeholder, so the requests before the answer do not ask again.
-        shared.store(name.clone(), None, Duration::from_secs(10));
+        shared.store(name.clone(), None, Duration::from_secs(10), false);
         let shared = Arc::clone(shared);
         let resolver = self.resolver.clone();
         self.runtime.spawn(async move {
             let answer = resolver.lookup_with_ttl(&name, A).await;
-            let (ip, ttl) = match answer {
-                Ok(records) => records
-                    .into_iter()
-                    .find_map(|(data, ttl)| match data {
-                        Data::A(ip) => Some((Some(ip), ttl)),
+            let (ip, ttl, authoritative) = match answer {
+                Ok(records) => {
+                    let hit = records.into_iter().find_map(|(data, ttl)| match data {
+                        Data::A(ip) => {
+                            Some((ip, Duration::from_secs(u64::from(ttl).clamp(60, 3600))))
+                        }
                         _ => None,
-                    })
-                    .unwrap_or((None, 60)),
-                Err(_) => (None, 60),
+                    });
+                    match hit {
+                        Some((ip, ttl)) => (Some(ip), ttl, true),
+                        None => (None, Duration::from_secs(60), true),
+                    }
+                }
+                Err(_) => (None, Duration::from_secs(15), false),
             };
-            let ttl = Duration::from_secs(u64::from(ttl).clamp(60, 3600));
-            shared.store(name, ip, ttl);
+            shared.store(name, ip, ttl, authoritative);
             shared.in_flight.fetch_sub(1, Ordering::AcqRel);
         });
         None
@@ -1514,10 +1572,13 @@ mod tests {
                 let first = cache.resolve_ipv4(&name);
                 for _ in 0..200 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
-                    let entry = cache.shared.answers.lock().unwrap().get(&name).copied();
-                    if entry
-                        .is_some_and(|(_, until)| until > Instant::now() + Duration::from_secs(30))
-                    {
+                    let tables = cache.shared.tables.lock().unwrap();
+                    let until = tables
+                        .positive
+                        .get(&name)
+                        .map(|&(_, u)| u)
+                        .or_else(|| tables.negative.get(&name).copied());
+                    if until.is_some_and(|u| u > Instant::now() + Duration::from_secs(30)) {
                         break;
                     }
                 }
@@ -1530,5 +1591,54 @@ mod tests {
         );
         assert_eq!(settled("9.9.9.9.zen.test").await, (None, None));
         assert_eq!(cache.shared.in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rbl_cache_isolates_positive_from_negative_flood_and_validates_labels() {
+        // Malformed DNS labels must fail closed in `encode_name`.
+        for bad in [
+            "bad host.example",
+            "bad:port.example",
+            "bad\0null.example",
+            "bad\r\n.example",
+            "a..b.example",
+            "bad/slash.example",
+        ] {
+            let mut out = Vec::new();
+            assert!(
+                encode_name(bad, &mut out).is_err(),
+                "encode_name must reject malformed DNS name {bad:?}"
+            );
+        }
+
+        // Positive entries survive negative-table eviction and non-authoritative
+        // transient failures.
+        let shared = RblShared::default();
+        shared.store(
+            "hit.zen.test".into(),
+            Some(Ipv4Addr::new(127, 0, 0, 2)),
+            Duration::from_secs(300),
+            true,
+        );
+        // Transient (non-authoritative) error does not wipe the positive entry.
+        shared.store("hit.zen.test".into(), None, Duration::from_secs(15), false);
+        // Filling the negative table past a small synthetic limit triggers
+        // partial eviction without touching the positive table.
+        {
+            let mut tables = shared.tables.lock().unwrap();
+            let now = Instant::now();
+            for i in 0..64u64 {
+                tables.negative.insert(
+                    format!("miss-{i}.zen.test"),
+                    now + Duration::from_secs(10 + i),
+                );
+            }
+            evict_soonest(&mut tables.negative, 64, now, |&t| t);
+            assert!(tables.negative.len() < 64);
+            assert_eq!(
+                tables.positive.get("hit.zen.test").map(|&(ip, _)| ip),
+                Some(Ipv4Addr::new(127, 0, 0, 2))
+            );
+        }
     }
 }

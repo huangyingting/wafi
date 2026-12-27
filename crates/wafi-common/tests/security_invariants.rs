@@ -632,3 +632,85 @@ fn multi_literal_memory_bound_duplicate_suffix_and_dfa_nfa_equivalence_invariant
         }
     }
 }
+
+/// 6. Cyclic JSON Schema + `unevaluatedProperties`/`unevaluatedItems` must
+///    reject undeclared properties/items even when recursion hits the cycle
+///    guard, and MMDB `Reader::from_bytes` must reject `node_count` / tree-size
+///    overflow headers without truncating or panicking.
+#[test]
+fn cyclic_json_schema_unevaluated_and_mmdb_overflow_invariants() {
+    use serde_json::json;
+    use wafi_common::{json_schema, mmdb};
+
+    // (a) Cyclic schema with `unevaluatedProperties: false`: the root schema
+    //     references itself recursively. A payload with an undeclared property
+    //     must be rejected (no double-entry cycle bypass).
+    let cyclic_obj_schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": {
+            "node": {
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "integer" },
+                    "child": { "$ref": "#/$defs/node" }
+                },
+                "unevaluatedProperties": false
+            }
+        },
+        "$ref": "#/$defs/node",
+        "unevaluatedProperties": false
+    });
+    let compiled = json_schema::Validator::new(&cyclic_obj_schema).expect("compile cyclic schema");
+    let parse = |s: &str| json_schema::Value::parse_bytes_unique(s.as_bytes()).unwrap();
+    assert!(compiled.is_valid(&parse(r#"{"ok": 1, "child": {"ok": 2}}"#)));
+    assert!(
+        !compiled.is_valid(&parse(r#"{"ok": 1, "injected": true}"#)),
+        "cyclic schema with unevaluatedProperties: false must reject undeclared root property"
+    );
+    assert!(
+        !compiled.is_valid(&parse(r#"{"ok": 1, "child": {"ok": 2, "injected": true}}"#)),
+        "cyclic schema with unevaluatedProperties: false must reject undeclared nested property"
+    );
+
+    // Self-recursive root schema with `allOf` + `unevaluatedProperties: false`.
+    let self_ref_schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "next": { "$ref": "#" }
+        },
+        "allOf": [{ "$ref": "#" }],
+        "unevaluatedProperties": false
+    });
+    let self_compiled =
+        json_schema::Validator::new(&self_ref_schema).expect("compile self-ref schema");
+    assert!(self_compiled.is_valid(&parse(r#"{"next": {}}"#)));
+    assert!(
+        !self_compiled.is_valid(&parse(r#"{"evil": 1}"#)),
+        "self-referential allOf + unevaluatedProperties: false must reject extra property"
+    );
+
+    // (b) MMDB `Reader::from_bytes` must reject `node_count > u32::MAX` (would
+    //     truncate to u32) and tree-size + 16 overflow cleanly.
+    const MARKER: &[u8] = b"\xAB\xCD\xEFMaxMind.com";
+    let mut mmdb_buf = vec![0u8; 64];
+    mmdb_buf.extend_from_slice(MARKER);
+    // Encode a minimal MMDB metadata map:
+    //   map(2): "record_size" => uint16(24), "node_count" => uint64(0x1_0000_0001)
+    // MMDB extended/map header: map (type 7) of size 2 => 0xE2
+    mmdb_buf.push(0xE2);
+    // key 1: utf8_string (type 2) len 11 => (2<<5)|11 = 0x4B
+    mmdb_buf.push(0x4B);
+    mmdb_buf.extend_from_slice(b"record_size");
+    // val 1: uint16 (type 5) size 1 => (5<<5)|1 = 0xA1, 0x18 (24)
+    mmdb_buf.extend_from_slice(&[0xA1, 24]);
+    // key 2: utf8_string (type 2) len 10 => (2<<5)|10 = 0x4A
+    mmdb_buf.push(0x4A);
+    mmdb_buf.extend_from_slice(b"node_count");
+    // val 2: uint64 (extended type 9 => type 0, size 5 => 0x05, ext type 9-7=2)
+    mmdb_buf.extend_from_slice(&[0x05, 0x02, 0x01, 0x00, 0x00, 0x00, 0x01]);
+    assert!(
+        mmdb::Reader::from_bytes(mmdb_buf).is_err(),
+        "MMDB reader must reject node_count > u32::MAX"
+    );
+}

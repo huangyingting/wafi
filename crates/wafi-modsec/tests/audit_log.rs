@@ -180,3 +180,177 @@ fn bad_directives_refuse_the_rules() {
         assert!(ModSecurity::from_string(line).is_err(), "{line}");
     }
 }
+
+#[test]
+fn audit_index_escaping_json_utf8_sanitise_and_symlink_hardening() {
+    // 1. Concurrent index line escapes whitespace, quotes, backslashes, CR/LF
+    //    in Host, URI, Referer, and User-Agent so line count and column layout
+    //    cannot be forged.
+    let dir = scratch("index-inject");
+    let index = dir.join("index.log");
+    let storage = dir.join("store");
+    let rules = format!(
+        "{RULES}\nSecAuditEngine On\nSecAuditLogType Concurrent\nSecAuditLog {}\n\
+         SecAuditLogStorageDir {}",
+        index.display(),
+        storage.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+    let mut tx = waf.new_transaction();
+    tx.set_client_addr("192.0.2.7", 40000);
+    tx.set_server_addr("198.51.100.1", 443);
+    tx.process_uri("/buy?x=1", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Host", "evil.example\nforged")
+        .unwrap();
+    tx.add_request_header("Referer", "http://a.test/x y \"quoted\"\r\nforged")
+        .unwrap();
+    tx.add_request_header("User-Agent", "UA\" injected\nline2")
+        .unwrap();
+    tx.add_request_header("Content-Type", "application/x-www-form-urlencoded")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(b"q=attack").unwrap();
+    tx.process_request_body().unwrap();
+    tx.set_response_status(403, "HTTP/1.1");
+    tx.process_response_headers().unwrap();
+    tx.process_response_body().unwrap();
+    tx.process_logging().unwrap();
+
+    let index_text = read(&index);
+    let lines: Vec<&str> = index_text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "index log must contain exactly one line: {index_text:?}"
+    );
+    assert!(
+        lines[0].contains("\\x0a"),
+        "LF must be escaped: {}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("\\x22"),
+        "quotes must be escaped: {}",
+        lines[0]
+    );
+    let fields: Vec<&str> = lines[0].split_whitespace().collect();
+    assert!(
+        fields[fields.len() - 4].starts_with(&storage.display().to_string()),
+        "record path column must remain at fields[len-4]: {fields:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. JSON audit log with invalid UTF-8 bytes in URI and response body must
+    //    produce valid RFC 8259 UTF-8 JSON parseable by serde_json.
+    let dir = scratch("json-utf8");
+    let log = dir.join("audit.json");
+    let rules = format!(
+        "{RULES}\nSecAuditEngine On\nSecAuditLog {}\nSecAuditLogFormat JSON\nSecAuditLogParts ABCEFHZ",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+    let mut tx = waf.new_transaction();
+    tx.set_client_addr("192.0.2.7", 40000);
+    tx.set_server_addr("198.51.100.1", 443);
+    // Raw invalid UTF-8 byte 0xFF represented in URI via raw byte path.
+    tx.process_uri_bytes(b"/buy/\xff\xfe?a=1", b"POST", b"HTTP/1.1")
+        .unwrap();
+    tx.add_request_header("Host", "shop.example").unwrap();
+    tx.add_request_header("Content-Type", "application/x-www-form-urlencoded")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(b"q=attack").unwrap();
+    tx.process_request_body().unwrap();
+    tx.set_response_status(403, "HTTP/1.1");
+    tx.add_response_header("Content-Type", "text/plain")
+        .unwrap();
+    tx.process_response_headers().unwrap();
+    tx.append_response_body(&[0x80, 0xFF, b'o', b'k']).unwrap();
+    tx.process_response_body().unwrap();
+    tx.process_logging().unwrap();
+
+    let raw_json = std::fs::read(&log).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&raw_json).expect("audit JSON with non-UTF-8 wire bytes must parse");
+    assert!(parsed["transaction"]["request"]["uri"].is_string());
+    assert!(parsed["transaction"]["response"]["body"].is_string());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. sanitiseRequestHeader, sanitiseResponseHeader, sanitiseArg,
+    //    sanitiseMatched, and sanitiseMatchedBytes mask secrets with `*`.
+    let dir = scratch("sanitise");
+    let log = dir.join("audit.log");
+    let json_log = dir.join("audit.json");
+    for (fmt, path) in [("Native", &log), ("JSON", &json_log)] {
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\nSecResponseBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogFormat {fmt}\nSecAuditLogParts ABCEFHZ\n\
+             SecRule REQUEST_HEADERS:Authorization \"@rx .\" \"id:1,phase:1,pass,nolog,sanitiseRequestHeader:Authorization\"\n\
+             SecRule ARGS:password \"@rx .\" \"id:2,phase:2,pass,nolog,sanitiseArg:password\"\n\
+             SecRule ARGS:card \"@rx [0-9]{{8}}\" \"id:3,phase:2,pass,nolog,sanitiseMatchedBytes:2/2\"\n\
+             SecRule RESPONSE_HEADERS:Set-Cookie \"@rx .\" \"id:4,phase:3,pass,nolog,sanitiseResponseHeader:Set-Cookie\"",
+            path.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/login?password=topsecret1", "POST", "HTTP/1.1")
+            .unwrap();
+        tx.add_request_header("Host", "shop.example").unwrap();
+        tx.add_request_header("Authorization", "Bearer super-secret-jwt")
+            .unwrap();
+        tx.add_request_header("Content-Type", "application/x-www-form-urlencoded")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(b"password=topsecret1&card=41112222")
+            .unwrap();
+        tx.process_request_body().unwrap();
+        tx.set_response_status(200, "HTTP/1.1");
+        tx.add_response_header("Content-Type", "text/plain")
+            .unwrap();
+        tx.add_response_header("Set-Cookie", "sid=very-secret-cookie")
+            .unwrap();
+        tx.process_response_headers().unwrap();
+        tx.process_response_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(path);
+        assert!(
+            !text.contains("super-secret-jwt"),
+            "{fmt}: Authorization secret leaked:\n{text}"
+        );
+        assert!(
+            !text.contains("topsecret1"),
+            "{fmt}: password arg secret leaked:\n{text}"
+        );
+        assert!(
+            !text.contains("41112222"),
+            "{fmt}: card matched bytes leaked:\n{text}"
+        );
+        assert!(
+            text.contains("41****22"),
+            "{fmt}: sanitiseMatchedBytes:2/2 should preserve head/tail:\n{text}"
+        );
+        assert!(
+            !text.contains("very-secret-cookie"),
+            "{fmt}: Set-Cookie secret leaked:\n{text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 4. Symlink refusal (`O_NOFOLLOW`) on SecAuditLog.
+    #[cfg(unix)]
+    {
+        let dir = scratch("symlink");
+        let target = dir.join("victim.txt");
+        std::fs::write(&target, "untouched").unwrap();
+        let link = dir.join("audit.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let rules = format!("SecAuditEngine On\nSecAuditLog {}", link.display());
+        assert!(
+            ModSecurity::from_string(&rules).is_err(),
+            "SecAuditLog must refuse to open a symlink target"
+        );
+        assert_eq!(read(&target), "untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

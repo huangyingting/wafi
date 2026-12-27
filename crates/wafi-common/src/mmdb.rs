@@ -395,6 +395,10 @@ impl Reader {
             "MaxMind format version {major} is not supported"
         );
         let node_count = number("node_count")?;
+        ensure!(
+            node_count <= u32::MAX as usize,
+            "MaxMind node_count too large"
+        );
         let record_size = number("record_size")?;
         ensure!(
             matches!(record_size, 24 | 28 | 32),
@@ -408,7 +412,7 @@ impl Reader {
         let tree = node_count
             .checked_mul(record_size / 4)
             .context("MaxMind tree too large")?;
-        let data = tree + 16;
+        let data = tree.checked_add(16).context("MaxMind tree too large")?;
         ensure!(
             data <= window + marker,
             "MaxMind tree does not fit in the file"

@@ -391,13 +391,52 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Borrowed(pattern);
     }
     let b = pattern.as_bytes();
+    let total_groups = if octal {
+        crate::pcre::count_groups(b)
+    } else {
+        0
+    };
     let mut out = String::with_capacity(pattern.len());
+    let mut in_class = false;
+    let mut class_first = false;
+    let mut in_quote = false;
     let mut i = 0;
     while i < b.len() {
-        if b[i] != b'\\' || i + 1 >= b.len() {
+        if in_quote {
+            if b[i] == b'\\' && b.get(i + 1) == Some(&b'E') {
+                out.push_str("\\E");
+                i += 2;
+                in_quote = false;
+                continue;
+            }
             let c = pattern[i..].chars().next().expect("on a char boundary");
             out.push(c);
             i += c.len_utf8();
+            continue;
+        }
+        if b[i] != b'\\' || i + 1 >= b.len() {
+            match b[i] {
+                b'[' if !in_class => {
+                    in_class = true;
+                    class_first = true;
+                }
+                b'^' if in_class && class_first => {}
+                b']' if in_class && !class_first => in_class = false,
+                _ if in_class => class_first = false,
+                _ => {}
+            }
+            let c = pattern[i..].chars().next().expect("on a char boundary");
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        }
+        if in_class {
+            class_first = false;
+        }
+        if b[i + 1] == b'Q' {
+            out.push_str("\\Q");
+            i += 2;
+            in_quote = true;
             continue;
         }
         if b[i + 1] == b'x' && b.get(i + 2) == Some(&b'{') {
@@ -413,9 +452,22 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
             }
         }
         // PCRE's octal escapes: `\0` and up to two more octal digits, or
-        // two or three octal digits from 1 (a single digit, or one starting
-        // with 8 or 9, would be a back-reference, which this engine refuses).
+        // two or three octal digits from 1..=7 when inside `[...]` or when
+        // the full decimal run exceeds the number of capturing groups
+        // (otherwise PCRE treats `\10`..`\377` outside `[...]` as a backref).
         if let Some(len) = octal_escape(&b[i + 1..]) {
+            let is_backref = !in_class && (b'1'..=b'7').contains(&b[i + 1]) && {
+                let dec_len = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                pattern[i + 1..i + 1 + dec_len]
+                    .parse::<usize>()
+                    .is_ok_and(|n| n <= total_groups)
+            };
+            if is_backref {
+                let dec_len = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                out.push_str(&pattern[i..i + 1 + dec_len]);
+                i += 1 + dec_len;
+                continue;
+            }
             let digits = &pattern[i + 1..i + 1 + len];
             if let Ok(byte) = u8::from_str_radix(digits, 8) {
                 out.push_str(&format!("\\x{byte:02x}"));
@@ -609,10 +661,13 @@ impl Operator for RxGlobalOperator {
         };
         let regex = regex.for_haystack(haystack);
         let mut locations = regex.capture_locations();
+        let mut budget = crate::line_regex::SearchBudget::new();
         let mut flat: Vec<String> = Vec::new();
         let mut start = 0;
-        while start <= haystack.len() {
-            let Some(found) = regex.captures_read_at(&mut locations, haystack, start) else {
+        while start <= haystack.len() && flat.len() < GLOBAL_CAPTURES {
+            let Some(found) =
+                regex.captures_read_at_in(&mut locations, haystack, start, &mut budget)
+            else {
                 break;
             };
             for group in 0..locations.len() {
@@ -878,12 +933,15 @@ impl PmOperator {
     pub fn from_dataset(entries: &str) -> Result<Self> {
         let mut patterns: Vec<Box<[u8]>> = Vec::new();
         for entry in entries.split('\n') {
-            let phrase = decode_hex_phrase(entry.as_bytes());
-            let phrase = phrase.trim_ascii();
+            let entry = entry.as_bytes().trim_ascii();
+            if entry.is_empty() {
+                continue;
+            }
+            let phrase = decode_hex_phrase(entry);
             if phrase.is_empty() {
                 continue;
             }
-            patterns.push(Box::from(phrase));
+            patterns.push(Box::from(phrase.as_ref()));
         }
         Self::from_phrases(patterns)
     }

@@ -15,7 +15,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::traits::{Operator, OperatorResult};
 use crate::error::{Error, Result};
@@ -78,6 +78,7 @@ impl InspectFileOperator {
             let _ = child.wait();
             return true;
         };
+        let deadline = Instant::now() + TIMEOUT;
         // Read in a thread, so the wait can end at the timeout.
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -85,11 +86,26 @@ impl InspectFileOperator {
             let read = stdout.take(MAX_OUTPUT).read_to_end(&mut output);
             let _ = sender.send(read.map(|_| output));
         });
-        match receiver.recv_timeout(TIMEOUT) {
-            Ok(Ok(output)) => {
-                let _ = child.wait();
-                output.first() != Some(&b'1')
-            }
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(output)) => loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return output.first() != Some(&b'1'),
+                    Ok(None) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return true;
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return true;
+                    }
+                }
+            },
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

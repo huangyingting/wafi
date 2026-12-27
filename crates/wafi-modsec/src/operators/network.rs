@@ -448,28 +448,62 @@ pub struct RblOperator {
     needs_key: bool,
 }
 
+/// Strict RFC 1035/1123 DNS name check for `@rbl` zones and non-IPv4 values.
+fn is_valid_dns_name(name: &str) -> bool {
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
 impl RblOperator {
     /// The operator for blocklist `zone`.
     pub fn new(zone: &str) -> Self {
-        let zone = zone.trim().to_owned();
-        Self {
-            needs_key: zone.contains("httpbl.org"),
-            zone,
-        }
+        let zone = zone.trim().trim_end_matches('.').to_owned();
+        let lower = zone.to_ascii_lowercase();
+        let needs_key = lower == "httpbl.org" || lower.ends_with(".httpbl.org");
+        Self { zone, needs_key }
     }
 
     /// The name to ask about `value`, with `key` the SecHttpBlKey; `None`
-    /// when the zone demands a key and none is set.
+    /// when the value or zone is not a valid DNS query or when the zone
+    /// demands a key and none is set.
     pub(crate) fn query(&self, value: &str, key: Option<&str>) -> Option<String> {
-        let Ok(ip) = value.trim().parse::<std::net::Ipv4Addr>() else {
-            return Some(format!("{value}.{}", self.zone));
+        if !is_valid_dns_name(&self.zone) {
+            return None;
+        }
+        let trimmed = value.trim();
+        let name = match trimmed.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => {
+                let [a, b, c, d] = ip.octets();
+                format!("{d}.{c}.{b}.{a}.{}", self.zone)
+            }
+            Ok(std::net::IpAddr::V6(v6)) => {
+                let ip = v6.to_ipv4_mapped()?;
+                let [a, b, c, d] = ip.octets();
+                format!("{d}.{c}.{b}.{a}.{}", self.zone)
+            }
+            Err(_) => {
+                let host = trimmed.trim_end_matches('.');
+                if !is_valid_dns_name(host) {
+                    return None;
+                }
+                format!("{host}.{}", self.zone)
+            }
         };
-        let [a, b, c, d] = ip.octets();
-        let name = format!("{d}.{c}.{b}.{a}.{}", self.zone);
         if !self.needs_key {
             return Some(name);
         }
-        key.filter(|key| !key.is_empty())
+        key.filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric()))
             .map(|key| format!("{key}.{name}"))
     }
 }
