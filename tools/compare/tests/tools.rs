@@ -1,4 +1,4 @@
-//! `wafi_common::{httpdate, glob, rand, util::ct_eq}` against `httpdate`
+//! `wafi_common::{http_date, glob, rand, util::ct_eq}` against `httpdate`
 //! 1.0.4, `glob` 0.3.4, `fastrand` 2.5.0 and `subtle` 2.6.1.
 //!
 //! Deliberate differences (README.md lists them all):
@@ -13,7 +13,7 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use wafi_common::{glob, httpdate, rand, util::ct_eq};
+use wafi_common::{glob, http_date, rand, util::ct_eq};
 use wafi_compare::{self as compare, Rng, each, same};
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -39,7 +39,7 @@ fn date(rng: &mut Rng, _: usize) -> String {
         _ => rng.u64(0..2_000_000_000),
     };
     let t = UNIX_EPOCH + Duration::from_secs(secs);
-    let fixdate = httpdate::format(t);
+    let fixdate = http_date::format(t);
     let [w, d, mon, y, clock]: [&str; 5] = fixdate
         .trim_end_matches(" GMT")
         .split([' ', ','])
@@ -103,7 +103,7 @@ fn httpdate_agrees() {
         253_402_300_799,
     ] {
         let t = UNIX_EPOCH + Duration::from_secs(secs);
-        assert_eq!(httpdate::format(t), ::httpdate::fmt_http_date(t), "{secs}");
+        assert_eq!(http_date::format(t), ::httpdate::fmt_http_date(t), "{secs}");
     }
 }
 

@@ -15,7 +15,7 @@ Spot GPU LLM service for Asia (README.md); the gateway grew into the product.
 
 | Crate | What it holds |
 | --- | --- |
-| `wafi-common` | in-house replacements: codecs, LRU (S3-FIFO), metrics, YAML, Unicode (NFC/NFD/NFKC/UTS #39 skeletons/IDNA), ECMA-262 regex checker, SIMD level selection (`simd`), httpdate/glob/rand/ct_eq |
+| `wafi-common` | in-house replacements: codecs, a bounded cache (S3-FIFO), metrics, YAML, Unicode (NFC/NFD/NFKC/UTS #39 skeletons/IDNA), ECMA-262 regex checker, SIMD level selection (`simd`), httpdate/glob/rand/ct_eq |
 | `wafi-core` | gateway core: proxy, static files, WAF glue, TLS/ACME, edge security, JSON + JSON Schema, Redis/DNS clients, MaxMind reader, L4 protocol inspectors (PostgreSQL, MySQL, Redis, SSH) |
 | `wafi-http` | in-house HTTP/1.1 & HTTP/2 server and client stack, router, WHATWG URL parser, SSE, headers, and body framing (replaced `hyper`, `reqwest`, `tower`, `tower-http`) |
 | `wafi-modsec` | the WAF engine: SecLang parser, ModSecurity v3.0.19 semantics, operators, transformations, libinjection port |

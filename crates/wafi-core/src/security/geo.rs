@@ -77,10 +77,10 @@ fn code_word(code: &str) -> Option<u32> {
 }
 
 /// The networks a reader lists, as `IpNet`s.
-fn net(networks: Vec<(IpAddr, u8)>) -> anyhow::Result<Vec<wafi_common::ipnet::IpNet>> {
+fn net(networks: Vec<(IpAddr, u8)>) -> anyhow::Result<Vec<wafi_common::cidr::IpNet>> {
     networks
         .into_iter()
-        .map(|(addr, prefix)| Ok(wafi_common::ipnet::IpNet::new(addr, prefix)?))
+        .map(|(addr, prefix)| Ok(wafi_common::cidr::IpNet::new(addr, prefix)?))
         .collect()
 }
 
@@ -119,7 +119,7 @@ impl Geo {
         &self,
         countries: &[String],
         asns: &[u32],
-    ) -> anyhow::Result<Vec<wafi_common::ipnet::IpNet>> {
+    ) -> anyhow::Result<Vec<wafi_common::cidr::IpNet>> {
         let mut out = Vec::new();
         if !countries.is_empty() {
             let db = self
@@ -155,7 +155,7 @@ impl Geo {
                 Ok(keep)
             })?)?);
         }
-        Ok(wafi_common::ipnet::IpNet::aggregate(&out))
+        Ok(wafi_common::cidr::IpNet::aggregate(&out))
     }
 
     pub fn lookup(&self, ip: IpAddr) -> GeoInfo {
@@ -234,7 +234,7 @@ pub mod testdb {
         let mut data = Vec::new();
         let mut nodes: Vec<[Rec; 2]> = vec![[Rec::Empty, Rec::Empty]];
         for (cidr, country, asn) in entries {
-            let net: wafi_common::ipnet::Ipv4Net = cidr.parse().unwrap();
+            let net: wafi_common::cidr::Ipv4Net = cidr.parse().unwrap();
             let offset = data.len();
             control(7, 2, &mut data);
             string("country", &mut data);

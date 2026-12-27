@@ -359,7 +359,7 @@ impl Shared {
     /// Lift a client ban (`net` its client network) or a network ban.
     pub async fn unban(
         &self,
-        net: wafi_common::ipnet::IpNet,
+        net: wafi_common::cidr::IpNet,
         prefix_len: Option<u8>,
     ) -> anyhow::Result<()> {
         let field = match prefix_len {

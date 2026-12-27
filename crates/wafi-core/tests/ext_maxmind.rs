@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use wafi_common::ipnet::IpNet;
+use wafi_common::cidr::IpNet;
 use wafi_core::security::geo::Geo;
 
 fn data_dir() -> Option<PathBuf> {

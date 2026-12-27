@@ -6,7 +6,7 @@
 //!   orphaned extension headers, `MAX_META` cap, deterministic wire fuzzing)
 //! - Unicode normalization (`nfc`/`nfd`/`nfkc`/`skeleton`) & IDNA/Punycode
 //!   (idempotence, combining-mark floods, confusables, bidi/joiner/DNS bounds)
-//! - S3-FIFO `Lru` cache (capacity/weight bounds under adversarial weights,
+//! - S3-FIFO `Cache` cache (capacity/weight bounds under adversarial weights,
 //!   TTL expiry/refresh consistency, concurrent multi-thread stress)
 //! - YAML, ECMA-262 regex checker, form/base64/hex/percent codecs, and
 //!   constant-time comparison (`ct_eq`) / RFC 9110 `bearer_token` invariants
@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use wafi_common::cache::Cache;
 use wafi_common::idna::{self, Options as IdnaOptions};
-use wafi_common::lru::Lru;
 use wafi_common::tar::{Archive, Kind};
 use wafi_common::{base64, ecma_regex, form, hex, percent, unicode, util, yaml};
 
@@ -340,13 +340,13 @@ fn unicode_and_idna_security_invariants() {
     );
 }
 
-/// 3. S3-FIFO `Lru` invariants: weight never exceeds capacity under adversarial
+/// 3. S3-FIFO `Cache` invariants: weight never exceeds capacity under adversarial
 ///    weights, oversized values are not retained, TTL expires accurately, and
 ///    concurrent readers/writers never deadlock or violate capacity bounds.
 #[test]
 fn lru_capacity_ttl_and_concurrency_invariants() {
     let cap = 1024u64;
-    let cache: Arc<Lru<String, Vec<u8>>> = Arc::new(Lru::new(cap));
+    let cache: Arc<Cache<String, Vec<u8>>> = Arc::new(Cache::new(cap));
 
     // (a) Oversized entry (> capacity) must never be retained or corrupt total weight.
     cache.insert("huge".into(), vec![0u8; 2048], 2048, None);
@@ -374,7 +374,7 @@ fn lru_capacity_ttl_and_concurrency_invariants() {
     }
 
     // (c) TTL expiry and huge-TTL overflow safety.
-    let ttl_cache: Lru<String, u32> = Lru::new(1024);
+    let ttl_cache: Cache<String, u32> = Cache::new(1024);
     ttl_cache.insert("short".into(), 1, 8, Some(Duration::from_millis(20)));
     ttl_cache.insert("huge_ttl".into(), 2, 8, Some(Duration::MAX));
     assert_eq!(ttl_cache.get("short"), Some(1));
@@ -403,7 +403,7 @@ fn lru_capacity_ttl_and_concurrency_invariants() {
     );
 
     // (e) Multi-threaded concurrent stress must keep weight <= capacity once quiescent.
-    let shared: Arc<Lru<u64, u64>> = Arc::new(Lru::new(4096));
+    let shared: Arc<Cache<u64, u64>> = Arc::new(Cache::new(4096));
     let mut handles = Vec::new();
     for t in 0..6u64 {
         let c = shared.clone();

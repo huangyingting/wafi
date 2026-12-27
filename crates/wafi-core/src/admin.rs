@@ -271,7 +271,7 @@ pub async fn put_ban(
     });
     let reason = format!("admin:{}", request.reason.as_deref().unwrap_or("manual"));
     let ban = match request.prefix_len {
-        Some(len) => match wafi_common::ipnet::IpNet::new(ip.to_canonical(), len) {
+        Some(len) => match wafi_common::cidr::IpNet::new(ip.to_canonical(), len) {
             Ok(net) => app.security.state.ban_net(net, request.secs, &reason).await,
             Err(_) => return (StatusCode::BAD_REQUEST, "bad prefix_len").into_response(),
         },

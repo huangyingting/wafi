@@ -6,7 +6,7 @@
 /// asctime forms recipients must still accept. IMF-fixdate is read at
 /// fixed places first; the forms are split into fields without
 /// allocating.
-pub mod httpdate {
+pub mod http_date {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     const MONTHS: [&str; 12] = [
@@ -696,19 +696,19 @@ mod tests {
             "Sunday, 06-Nov-94 08:49:37 GMT",
             "Sun Nov  6 08:49:37 1994",
         ] {
-            assert_eq!(httpdate::parse(text), Some(t), "{text}");
+            assert_eq!(http_date::parse(text), Some(t), "{text}");
         }
-        assert_eq!(httpdate::format(t), "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(http_date::format(t), "Sun, 06 Nov 1994 08:49:37 GMT");
         // Two-digit years: this century unless more than 50 years ahead.
-        let now: i64 = httpdate::format(std::time::SystemTime::now())[12..16]
+        let now: i64 = http_date::format(std::time::SystemTime::now())[12..16]
             .parse()
             .unwrap();
-        assert_eq!(httpdate::full_year(now % 100), now);
-        assert_eq!(httpdate::full_year((now + 50) % 100), now + 50);
-        assert_eq!(httpdate::full_year((now + 51) % 100), now - 49);
-        assert_eq!(httpdate::full_year((now + 99) % 100), now - 1);
-        let leap = httpdate::parse("Tue, 29 Feb 2000 00:00:00 GMT").unwrap();
-        assert_eq!(httpdate::format(leap), "Tue, 29 Feb 2000 00:00:00 GMT");
+        assert_eq!(http_date::full_year(now % 100), now);
+        assert_eq!(http_date::full_year((now + 50) % 100), now + 50);
+        assert_eq!(http_date::full_year((now + 51) % 100), now - 49);
+        assert_eq!(http_date::full_year((now + 99) % 100), now - 1);
+        let leap = http_date::parse("Tue, 29 Feb 2000 00:00:00 GMT").unwrap();
+        assert_eq!(http_date::format(leap), "Tue, 29 Feb 2000 00:00:00 GMT");
         for bad in [
             "Mon, 06 Nov 1994 08:49:37 GMT", // the wrong day of the week
             "Sun, 6 Nov 1994 08:49:37 GMT",
@@ -720,12 +720,12 @@ mod tests {
             "0",
             "",
         ] {
-            assert_eq!(httpdate::parse(bad), None, "{bad}");
+            assert_eq!(http_date::parse(bad), None, "{bad}");
         }
         // Round trips over a few decades.
         for secs in (0..2_000_000_000u64).step_by(86_399_993) {
             let t = UNIX_EPOCH + Duration::from_secs(secs);
-            assert_eq!(httpdate::parse(&httpdate::format(t)), Some(t));
+            assert_eq!(http_date::parse(&http_date::format(t)), Some(t));
         }
     }
 

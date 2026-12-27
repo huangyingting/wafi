@@ -260,7 +260,7 @@ fn shared_subtrees_do_not_run_away() {
     if let Ok(networks) = listed {
         assert_eq!(
             networks,
-            ["0.0.0.0/0".parse::<wafi_common::ipnet::IpNet>().unwrap()]
+            ["0.0.0.0/0".parse::<wafi_common::cidr::IpNet>().unwrap()]
         );
     }
 }

@@ -9,10 +9,10 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | ours | replaced | test | bench |
 | --- | --- | --- | --- |
 | `wafi_common::{hex, base64, percent}` (with AVX2/AVX-512/NEON kernels) | hex 0.4.3, base64 0.22.1, percent-encoding 2.3.2, form_urlencoded 1.2.3 | `codec.rs` | `codec` |
-| `wafi_common::{httpdate, glob, rand, util::ct_eq}` | httpdate 1.0.4, glob 0.3.4, fastrand 2.5.0, subtle 2.6.1 | `tools.rs` | `tools` |
+| `wafi_common::{http_date, glob, rand, util::ct_eq}` | httpdate 1.0.4, glob 0.3.4, fastrand 2.5.0, subtle 2.6.1 | `tools.rs` | `tools` |
 | `wafi_common::cli` | clap 4.6.10 | `cli.rs` | (none: start-up only) |
 | `wafi_common::metrics` | prometheus 0.14.0 | `metrics.rs` | `cache` |
-| `wafi_common::lru` | moka 0.12.16 | `lru.rs` | `cache` |
+| `wafi_common::cache` | moka 0.12.16 | `cache.rs` | `cache` |
 | `wafi_common::yaml` | serde_yaml 0.9.34 | `yaml.rs` | `text` |
 | `wafi_common::{unicode, idna, ecma_regex}` | icu_normalizer 2.4.0, idna 1.1.0, jsonschema 0.67.0's formats; V8 for ECMA-262 | `unicode.rs` | `text` |
 | `wafi_common::unicode::{nfd, nfkc, skeleton, is_default_ignorable}` | unicode-normalization 0.1.26, unicode-security 0.1.4 | `nfkc_skeleton.rs` | `text` |
@@ -33,7 +33,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_http::Body::from_channel` (bodies fed by a task) | tokio-stream 0.1.19 (`ReceiverStream`) | `crates/wafi-http/src/body.rs` | `http_client` |
 | `wafi_common::tar` (reading CRS releases) | tar 0.4.47 | `tar.rs` | `io` |
 | `wafi_common::multi_literal` (the WAF's literal prefilter, `@pm`, `@rx`'s required strings) | aho-corasick 1.1.5 | `multi_literal.rs` (random sets; the CRS's groups on captured values, `benches/data/`) | `modsec` |
-| `wafi_common::ipnet` (networks: allow/deny lists, bans, GeoIP networks) | ipnet 2.12.3 | `ipnet.rs` (text, networks, aggregation) | `tools` |
+| `wafi_common::cidr` (networks: allow/deny lists, bans, GeoIP networks) | ipnet 2.12.3 | `ipnet.rs` (text, networks, aggregation) | `tools` |
 | `wafi_common::sha256` (`t:sha256`, fingerprints, PKCE, release digests; SHA-NI and Armv8 SHA2 kernels) | sha2 0.10.9 | `sha256.rs` | `modsec` |
 | `wafi_common::json` (the LLM API's values: reading, writing, `json!`, serde conversions) | serde_json 1.0.157 (in wafi-llm) | `json.rs` (documents, edits, nesting, floats, typed values) | `json` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |

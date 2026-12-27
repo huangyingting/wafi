@@ -16,9 +16,9 @@ fn httpdate(c: &mut Criterion) {
         ("RFC 850", "Sunday, 06-Nov-94 08:49:37 GMT"),
         ("asctime", "Sun Nov  6 08:49:37 1994"),
     ] {
-        let mut g = c.benchmark_group(format!("httpdate::parse/{name}"));
+        let mut g = c.benchmark_group(format!("http_date::parse/{name}"));
         g.bench_function("ours", |b| {
-            b.iter(|| wafi_common::httpdate::parse(black_box(text)))
+            b.iter(|| wafi_common::http_date::parse(black_box(text)))
         });
         g.bench_function("httpdate", |b| {
             b.iter(|| ::httpdate::parse_http_date(black_box(text)).ok())
@@ -26,9 +26,9 @@ fn httpdate(c: &mut Criterion) {
         g.finish();
     }
     let t = UNIX_EPOCH + Duration::from_secs(784_111_777);
-    let mut g = c.benchmark_group("httpdate::format");
+    let mut g = c.benchmark_group("http_date::format");
     g.bench_function("ours", |b| {
-        b.iter(|| wafi_common::httpdate::format(black_box(t)))
+        b.iter(|| wafi_common::http_date::format(black_box(t)))
     });
     g.bench_function("httpdate", |b| {
         b.iter(|| ::httpdate::fmt_http_date(black_box(t)))
@@ -198,11 +198,11 @@ fn ipnet(c: &mut Criterion) {
         ("v6", "2001:db8:85a3::8a2e:370:7334/64"),
         ("v4 in v6", "::ffff:198.51.100.7/128"),
     ] {
-        let mut g = c.benchmark_group(format!("ipnet::parse/{name}"));
+        let mut g = c.benchmark_group(format!("cidr::parse/{name}"));
         g.bench_function("ours", |b| {
             b.iter(|| {
                 black_box(text)
-                    .parse::<wafi_common::ipnet::IpNet>()
+                    .parse::<wafi_common::cidr::IpNet>()
                     .unwrap()
             })
         });
@@ -211,10 +211,10 @@ fn ipnet(c: &mut Criterion) {
         });
         g.finish();
     }
-    let ours: wafi_common::ipnet::IpNet = "10.64.0.0/10".parse().unwrap();
+    let ours: wafi_common::cidr::IpNet = "10.64.0.0/10".parse().unwrap();
     let theirs: ::ipnet::IpNet = "10.64.0.0/10".parse().unwrap();
     let addr: std::net::IpAddr = "10.99.1.2".parse().unwrap();
-    let mut g = c.benchmark_group("ipnet::contains");
+    let mut g = c.benchmark_group("cidr::contains");
     g.bench_function("ours", |b| {
         b.iter(|| black_box(&ours).contains(black_box(&addr)))
     });
@@ -226,11 +226,11 @@ fn ipnet(c: &mut Criterion) {
     let texts: Vec<String> = (0..1000)
         .map(|_| format!("10.{}.{}.0/{}", rng.u8(..16), rng.u8(..), rng.u8(20..=24)))
         .collect();
-    let ours: Vec<wafi_common::ipnet::IpNet> = texts.iter().map(|t| t.parse().unwrap()).collect();
+    let ours: Vec<wafi_common::cidr::IpNet> = texts.iter().map(|t| t.parse().unwrap()).collect();
     let theirs: Vec<::ipnet::IpNet> = texts.iter().map(|t| t.parse().unwrap()).collect();
-    let mut g = c.benchmark_group("ipnet::aggregate/1000 IPv4 blocks");
+    let mut g = c.benchmark_group("cidr::aggregate/1000 IPv4 blocks");
     g.bench_function("ours", |b| {
-        b.iter(|| wafi_common::ipnet::IpNet::aggregate(black_box(&ours)).len())
+        b.iter(|| wafi_common::cidr::IpNet::aggregate(black_box(&ours)).len())
     });
     g.bench_function("ipnet", |b| {
         b.iter(|| ::ipnet::IpNet::aggregate(black_box(&theirs)).len())
@@ -246,11 +246,11 @@ fn ipnet(c: &mut Criterion) {
             )
         })
         .collect();
-    let ours: Vec<wafi_common::ipnet::IpNet> = texts.iter().map(|t| t.parse().unwrap()).collect();
+    let ours: Vec<wafi_common::cidr::IpNet> = texts.iter().map(|t| t.parse().unwrap()).collect();
     let theirs: Vec<::ipnet::IpNet> = texts.iter().map(|t| t.parse().unwrap()).collect();
-    let mut g = c.benchmark_group("ipnet::aggregate/1000 IPv6 blocks");
+    let mut g = c.benchmark_group("cidr::aggregate/1000 IPv6 blocks");
     g.bench_function("ours", |b| {
-        b.iter(|| wafi_common::ipnet::IpNet::aggregate(black_box(&ours)).len())
+        b.iter(|| wafi_common::cidr::IpNet::aggregate(black_box(&ours)).len())
     });
     g.bench_function("ipnet", |b| {
         b.iter(|| ::ipnet::IpNet::aggregate(black_box(&theirs)).len())

@@ -52,7 +52,7 @@ directory.
 | WPT `toascii.json`, RFC 3492 | IDNA, Punycode | `wafi-common/tests/ext_wpt_idna.rs` |
 | WPT base64, percent-encoding, urlencoded parser | codecs | `wafi-common/tests/ext_wpt_codec.rs` |
 | yaml/yaml-test-suite | YAML (a subset) | `wafi-common/tests/ext_yaml_test_suite.rs` |
-| date and glob cases | httpdate, glob | `wafi-common/tests/ext_tools.rs` |
+| date and glob cases | HTTP dates, globs | `wafi-common/tests/ext_tools.rs` |
 | MaxMind-DB test-data and bad-data | MMDB reader | `wafi-core/tests/ext_maxmind.rs` |
 | safetensors header cases | safetensors reader | `wafi-guard/tests/ext_safetensors.rs` |
 
@@ -62,7 +62,7 @@ WAFI_TEST_DATA=~/wafi-work/testdata cargo test -p wafi-modsec --test 'ext_*' -- 
 ```
 
 Each runner skips cleanly when its variable is unset, so a plain
-`cargo test` is unaffected. The glob/httpdate and safetensors runners carry
+`cargo test` is unaffected. The glob, HTTP-date and safetensors runners carry
 their cases in the repository, so they always run. It prints passed, failed and unsupported counts,
 with reasons.
 

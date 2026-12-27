@@ -1,4 +1,4 @@
-//! `wafi_common::lru::Lru` against `moka` 0.12.16 (`sync::Cache` with a
+//! `wafi_common::cache::Cache` against `moka` 0.12.16 (`sync::Cache` with a
 //! weigher and per-entry expiry, as the response cache used it), and
 //! against an exact model of what ours promises.
 //!
@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
-use wafi_common::lru::Lru;
+use wafi_common::cache::Cache;
 use wafi_compare::{self as compare, Rng, each, same};
 
 #[derive(Clone, Debug)]
@@ -82,7 +82,7 @@ fn exact_lru_on_one_thread() {
         3_000,
         |rng, _| (rng.u64(1..100), ops(rng, 40, 30)),
         |(capacity, ops)| {
-            let lru: Lru<u16, u32> = Lru::new(*capacity);
+            let lru: Cache<u16, u32> = Cache::new(*capacity);
             let mut model = Model {
                 capacity: *capacity,
                 entries: VecDeque::new(),
@@ -119,7 +119,7 @@ fn same_as_moka_without_evictions() {
         2_000,
         |rng, _| ops(rng, 50, 10),
         |ops| {
-            let lru: Lru<u16, u32> = Lru::new(1 << 20);
+            let lru: Cache<u16, u32> = Cache::new(1 << 20);
             let moka: moka::sync::Cache<u16, u32> = moka::sync::Cache::builder()
                 .max_capacity(1 << 20)
                 .weigher(|_, _| 1)
@@ -165,7 +165,7 @@ fn expiry_agrees_with_moka() {
             Some(v.1)
         }
     }
-    let lru: Lru<u16, u32> = Lru::new(1000);
+    let lru: Cache<u16, u32> = Cache::new(1000);
     let moka: moka::sync::Cache<u16, (u32, Duration)> =
         moka::sync::Cache::builder().expire_after(Expiry).build();
     let (short, long) = (Duration::from_millis(50), Duration::from_secs(60));
@@ -190,7 +190,7 @@ fn expiry_agrees_with_moka() {
 /// the capacity; then, quiet, exact again.
 #[test]
 fn many_threads() {
-    let lru: Lru<u32, u64> = Lru::new(500);
+    let lru: Cache<u32, u64> = Cache::new(500);
     std::thread::scope(|s| {
         for t in 0..8u64 {
             let lru = &lru;
@@ -244,7 +244,7 @@ fn colliding_keys() {
         1_000,
         |rng, _| (rng.u64(1..60), ops(rng, 30, 20)),
         |(capacity, ops)| {
-            let lru: Lru<Colliding, u32> = Lru::new(*capacity);
+            let lru: Cache<Colliding, u32> = Cache::new(*capacity);
             let mut model = Model {
                 capacity: *capacity,
                 entries: VecDeque::new(),

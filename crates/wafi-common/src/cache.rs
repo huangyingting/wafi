@@ -66,7 +66,7 @@ const NEVER: u64 = u64::MAX;
 /// Uses an entry counts, at most.
 const USES: u8 = 3;
 
-pub struct Lru<K, V> {
+pub struct Cache<K, V> {
     capacity: u64,
     keys: Keys,
     shards: Box<[Shard<K, V>]>,
@@ -379,7 +379,7 @@ fn now() -> u64 {
         let epoch = Instant::now();
         let since = move || u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(NEVER - 1);
         let ticking = std::thread::Builder::new()
-            .name("wafi-lru-clock".into())
+            .name("wafi-cache-clock".into())
             .spawn(move || {
                 loop {
                     NOW.store(since(), Relaxed);
@@ -406,7 +406,7 @@ fn shards() -> usize {
     })
 }
 
-impl<K: Hash + Eq + Clone, V: Clone> Lru<K, V> {
+impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
     /// A map holding values of at most `capacity` total weight.
     pub fn new(capacity: u64) -> Self {
         Self::with_shards(capacity, shards())
@@ -835,7 +835,7 @@ mod tests {
 
     #[test]
     fn evicts_by_weight_used_entries_last() {
-        let lru: Lru<String, u32> = Lru::with_shards(10, 1);
+        let lru: Cache<String, u32> = Cache::with_shards(10, 1);
         lru.insert("a".into(), 1, 4, None);
         lru.insert("b".into(), 2, 4, None);
         assert_eq!(lru.get("a"), Some(1)); // a is used, b not
@@ -857,7 +857,7 @@ mod tests {
 
     #[test]
     fn expires_and_retains() {
-        let lru: Lru<String, u32> = Lru::new(100);
+        let lru: Cache<String, u32> = Cache::new(100);
         lru.insert("short".into(), 1, 1, Some(Duration::ZERO));
         lru.insert("long".into(), 2, 1, Some(Duration::from_secs(3600)));
         lru.insert("site/x".into(), 3, 1, None);
@@ -877,7 +877,7 @@ mod tests {
     #[test]
     fn keeps_entries_used_again_through_a_scan() {
         for shards in [1, 4] {
-            let lru: Lru<u32, u32> = Lru::with_shards(1000, shards);
+            let lru: Cache<u32, u32> = Cache::with_shards(1000, shards);
             for key in 0..100 {
                 lru.insert(key, key, 1, None);
                 lru.get(&key);
@@ -900,7 +900,7 @@ mod tests {
     /// weight and length are those of the entries present.
     #[test]
     fn agrees_with_a_map() {
-        let lru: Lru<u32, u32> = Lru::with_shards(100, 2);
+        let lru: Cache<u32, u32> = Cache::with_shards(100, 2);
         let mut map = std::collections::HashMap::new();
         for n in 0..50_000 {
             let key = crate::rand::u32(..40);
@@ -956,8 +956,8 @@ mod tests {
     /// two maps hash alike keys differently.
     #[test]
     fn hashes_by_secret_keys() {
-        let a: Lru<String, ()> = Lru::new(1);
-        let b: Lru<String, ()> = Lru::new(1);
+        let a: Cache<String, ()> = Cache::new(1);
+        let b: Cache<String, ()> = Cache::new(1);
         let mut seen = std::collections::HashMap::new();
         for n in 0..40 {
             let key = "x".repeat(n);
@@ -976,7 +976,7 @@ mod tests {
     /// weight that of its entries.
     #[test]
     fn stays_consistent_under_threads() {
-        let lru: Lru<u32, u64> = Lru::with_shards(1000, 8);
+        let lru: Cache<u32, u64> = Cache::with_shards(1000, 8);
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {

@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use wafi_common::{ecma_regex, glob, httpdate, idna, percent, unicode, yaml};
+use wafi_common::{ecma_regex, glob, http_date, idna, percent, unicode, yaml};
 
 /// `f` on a thread with a 2 MiB stack (tokio's workers'), within `limit`.
 fn bounded<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -173,6 +173,6 @@ fn decoders_are_linear() {
     bounded(Duration::from_secs(5), move || unicode::nfc(&marks).len());
     let date = "Sun, 06 Nov 1994 08:49:37 GMT".repeat(100_000);
     bounded(Duration::from_secs(2), move || {
-        assert!(httpdate::parse(&date).is_none())
+        assert!(http_date::parse(&date).is_none())
     });
 }

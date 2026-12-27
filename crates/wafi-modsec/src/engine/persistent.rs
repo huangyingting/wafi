@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use wafi_common::lru::Lru;
+use wafi_common::cache::Cache;
 
 /// The most variables a record holds; writes of new ones beyond it are
 /// dropped.
@@ -114,13 +114,13 @@ struct Record {
     variables: HashMap<String, Variable>,
     /// When it was last written: past `timeout` it is gone.
     written: Instant,
-    /// When the record's LRU slot TTL was last refreshed.
+    /// When the record's cache slot TTL was last refreshed.
     ttl_refreshed_at: Instant,
 }
 
 /// The records of an engine's persistent collections.
 pub struct CollectionStore {
-    records: Lru<RecordKey, Arc<Mutex<Record>>>,
+    records: Cache<RecordKey, Arc<Mutex<Record>>>,
     timeout: Duration,
     /// Held while a missing record is made, so two transactions making the
     /// same one share it (neither one's first write lost).
@@ -148,7 +148,7 @@ impl CollectionStore {
     /// was last written.
     pub fn new(capacity: u64, timeout: Duration) -> Self {
         Self {
-            records: Lru::new(capacity.max(1)),
+            records: Cache::new(capacity.max(1)),
             timeout,
             making: Mutex::new(()),
         }
@@ -176,8 +176,8 @@ impl CollectionStore {
         }
     }
 
-    /// LRU slot TTL with headroom (`1.5 * timeout`) so records written up to
-    /// `timeout / 2` after the last LRU refresh still live a full `timeout`
+    /// cache slot TTL with headroom (`1.5 * timeout`) so records written up to
+    /// `timeout / 2` after the last cache refresh still live a full `timeout`
     /// after their last write while `existing()` enforces the exact `timeout`.
     fn lru_ttl(&self) -> Duration {
         self.timeout.saturating_add(self.timeout / 2)
@@ -291,7 +291,7 @@ impl CollectionStore {
             }
         };
         drop(guard);
-        // Written: refresh the LRU slot TTL periodically based on the last
+        // Written: refresh the cache slot TTL periodically based on the last
         // refresh timestamp so frequent writes never starve TTL renewal.
         if fresh {
             self.records

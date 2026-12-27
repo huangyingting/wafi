@@ -105,7 +105,7 @@ struct Variants(Arc<Vec<Arc<Entry>>>);
 
 pub struct Cache {
     config: crate::config::Cache,
-    entries: wafi_common::lru::Lru<String, Variants>,
+    entries: wafi_common::cache::Cache<String, Variants>,
     locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     lookups: wafi_common::metrics::IntCounterVec,
     bytes: wafi_common::metrics::IntGauge,
@@ -153,7 +153,7 @@ fn directives(headers: &HeaderMap) -> Directives {
 }
 
 fn date(headers: &HeaderMap, name: header::HeaderName) -> Option<SystemTime> {
-    wafi_common::httpdate::parse(headers.get(name)?.to_str().ok()?)
+    wafi_common::http_date::parse(headers.get(name)?.to_str().ok()?)
 }
 
 /// Cleans up a key's collapsing mutex entry when the last handle drops,
@@ -186,7 +186,7 @@ impl Cache {
         bytes: wafi_common::metrics::IntGauge,
     ) -> Self {
         Self {
-            entries: wafi_common::lru::Lru::new(config.max_bytes),
+            entries: wafi_common::cache::Cache::new(config.max_bytes),
             config: config.clone(),
             locks: Arc::default(),
             lookups,

@@ -1,4 +1,4 @@
-//! `wafi_common::httpdate` against `httpdate` 1.0.4: the comparison
+//! `wafi_common::http_date` against `httpdate` 1.0.4: the comparison
 //! tests/tools.rs and the differential fuzz target make.
 //!
 //! Deliberate differences (README.md):
@@ -19,7 +19,7 @@
 
 use std::time::UNIX_EPOCH;
 
-use wafi_common::httpdate;
+use wafi_common::http_date;
 
 use crate::same;
 
@@ -41,7 +41,7 @@ pub fn compare(text: &str) -> Result<(), String> {
         return Ok(());
     }
     let theirs = ::httpdate::parse_http_date(text).ok();
-    let ours = httpdate::parse(text);
+    let ours = http_date::parse(text);
     if let Some(yy) = rfc850_year(text) {
         let now = 1970 + (UNIX_EPOCH.elapsed().unwrap().as_secs() / 31_556_952) as i64;
         let ours_year = now - now.rem_euclid(100) + yy;
@@ -71,7 +71,7 @@ pub fn compare(text: &str) -> Result<(), String> {
     }
     same("parse", ours, theirs)?;
     if let Some(t) = theirs {
-        same("format", httpdate::format(t), ::httpdate::fmt_http_date(t))?;
+        same("format", http_date::format(t), ::httpdate::fmt_http_date(t))?;
     }
     Ok(())
 }

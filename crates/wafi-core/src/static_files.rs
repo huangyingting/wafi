@@ -19,7 +19,7 @@ use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderValue};
 use http::{Method, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use wafi_common::tools::httpdate;
+use wafi_common::tools::http_date;
 use wafi_http::router::Response;
 
 /// Files up to this size are read at once; larger ones are streamed in
@@ -184,7 +184,7 @@ async fn respond(method: &Method, headers: &HeaderMap, mut found: Found) -> Resp
         headers
             .get(name)
             .and_then(|v| v.to_str().ok())
-            .and_then(httpdate::parse)
+            .and_then(http_date::parse)
     };
     if let (Some(modified), Some(since)) = (modified, date(header::IF_UNMODIFIED_SINCE))
         && modified > since
@@ -202,7 +202,7 @@ async fn respond(method: &Method, headers: &HeaderMap, mut found: Found) -> Resp
     );
     out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Some(modified) = modified
-        && let Ok(value) = HeaderValue::from_str(&httpdate::format(modified))
+        && let Ok(value) = HeaderValue::from_str(&http_date::format(modified))
     {
         out.insert(header::LAST_MODIFIED, value);
     }
@@ -219,7 +219,7 @@ async fn respond(method: &Method, headers: &HeaderMap, mut found: Found) -> Resp
     // One range, unless If-Range names another version.
     let if_range_holds = match headers.get(header::IF_RANGE) {
         None => true,
-        Some(v) => modified.is_some_and(|m| v.to_str().ok().and_then(httpdate::parse) == Some(m)),
+        Some(v) => modified.is_some_and(|m| v.to_str().ok().and_then(http_date::parse) == Some(m)),
     };
     let len = found.len;
     let (start, end) = match headers

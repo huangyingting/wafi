@@ -6,16 +6,16 @@
 
 pub mod actuator;
 pub mod agent;
+pub mod cache;
+pub mod cidr;
 pub mod cli;
 pub mod codec;
 pub mod ecma_regex;
 pub mod form;
 pub mod gateway;
 pub mod idna;
-pub mod ipnet;
 pub mod json;
 pub mod json_schema;
-pub mod lru;
 pub mod metrics;
 pub mod mmdb;
 pub mod multi_literal;
@@ -35,4 +35,4 @@ pub mod util;
 pub mod yaml;
 
 pub use codec::{base64, hex, percent};
-pub use tools::{glob, httpdate, rand};
+pub use tools::{glob, http_date, rand};

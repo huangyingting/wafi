@@ -1,9 +1,9 @@
-//! `wafi_common::ipnet` against `ipnet` 2.12.3: network text read by both
+//! `wafi_common::cidr` against `ipnet` 2.12.3: network text read by both
 //! (accepted or not, the value and its text), the comparison
 //! tests/ipnet.rs and the differential fuzz target make. No deliberate
 //! difference.
 
-use wafi_common::ipnet as ours;
+use wafi_common::cidr as ours;
 
 use crate::same;
 

@@ -1,11 +1,11 @@
-//! `wafi_common::ipnet` against ipnet 2.12.3 (which it replaced): random
+//! `wafi_common::cidr` against ipnet 2.12.3 (which it replaced): random
 //! network text, well formed and broken, read by both (accepted or not,
 //! the value, its text); random networks' first and last address,
 //! truncation, containment and order; random lists aggregated by both.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use wafi_common::ipnet as ours;
+use wafi_common::cidr as ours;
 use wafi_compare::{Rng, each, same};
 
 /// A network written as people and tools write them, or mangled.

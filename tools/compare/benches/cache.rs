@@ -31,7 +31,7 @@ fn mix(t: usize, i: u64) -> u64 {
 
 fn lru(c: &mut Criterion) {
     const KEYS: u64 = 10_000;
-    let ours: wafi_common::lru::Lru<u64, u64> = wafi_common::lru::Lru::new(KEYS * 2);
+    let ours: wafi_common::cache::Cache<u64, u64> = wafi_common::cache::Cache::new(KEYS * 2);
     let moka: moka::sync::Cache<u64, u64> = moka::sync::Cache::builder()
         .max_capacity(KEYS * 2)
         .weigher(|_, _| 1)
@@ -41,7 +41,7 @@ fn lru(c: &mut Criterion) {
         moka.insert(k, k);
     }
     moka.run_pending_tasks();
-    let mut g = c.benchmark_group("lru/get hit, 1 thread");
+    let mut g = c.benchmark_group("cache/get hit, 1 thread");
     let mut i = 0u64;
     g.bench_function("ours", |b| {
         b.iter(|| {
@@ -56,7 +56,7 @@ fn lru(c: &mut Criterion) {
         })
     });
     g.finish();
-    let mut g = c.benchmark_group("lru/get miss, 1 thread");
+    let mut g = c.benchmark_group("cache/get miss, 1 thread");
     g.bench_function("ours", |b| {
         b.iter(|| {
             i += 1;
@@ -70,7 +70,7 @@ fn lru(c: &mut Criterion) {
         })
     });
     g.finish();
-    let mut g = c.benchmark_group("lru/get hit, 8 threads");
+    let mut g = c.benchmark_group("cache/get hit, 8 threads");
     g.throughput(Throughput::Elements(THREADS as u64 * OPS));
     g.bench_function("ours", |b| {
         b.iter(|| {
@@ -88,7 +88,7 @@ fn lru(c: &mut Criterion) {
     });
     g.finish();
     // 90% get, 10% insert, over three times the keys the capacity holds.
-    let small_ours: wafi_common::lru::Lru<u64, u64> = wafi_common::lru::Lru::new(KEYS / 3);
+    let small_ours: wafi_common::cache::Cache<u64, u64> = wafi_common::cache::Cache::new(KEYS / 3);
     let small_moka: moka::sync::Cache<u64, u64> = moka::sync::Cache::builder()
         .max_capacity(KEYS / 3)
         .weigher(|_, _| 1)
@@ -109,7 +109,7 @@ fn lru(c: &mut Criterion) {
             black_box(small_moka.get(&k));
         }
     };
-    let mut g = c.benchmark_group("lru/90% get 10% insert evicting, 1 thread");
+    let mut g = c.benchmark_group("cache/90% get 10% insert evicting, 1 thread");
     g.bench_function("ours", |b| {
         b.iter(|| {
             i += 1;
@@ -123,7 +123,7 @@ fn lru(c: &mut Criterion) {
         })
     });
     g.finish();
-    let mut g = c.benchmark_group("lru/90% get 10% insert evicting, 8 threads");
+    let mut g = c.benchmark_group("cache/90% get 10% insert evicting, 8 threads");
     g.throughput(Throughput::Elements(THREADS as u64 * OPS));
     g.bench_function("ours", |b| b.iter(|| par(op_ours)));
     g.bench_function("moka", |b| b.iter(|| par(op_moka)));

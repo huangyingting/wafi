@@ -7,7 +7,7 @@
 //! order of the rest (indexmap's `shift_remove`) and rebuilds the table,
 //! rare as it is (`setvar:!`).
 
-use crate::lru::FastState;
+use crate::cache::FastState;
 
 /// The most entries kept without a table.
 const SMALL: usize = 8;

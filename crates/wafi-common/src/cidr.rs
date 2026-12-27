@@ -1,14 +1,12 @@
 //! IP networks (CIDR blocks): what the gateway's allow and deny lists,
-//! bans and GeoIP networks are made of. In place of the `ipnet` crate:
-//! the same types and methods, the same text accepted and written
-//! (`tools/compare` checks both against it), and [`IpNet::aggregate`]
-//! merging lists of networks into the fewest blocks.
+//! bans and GeoIP networks are made of, and [`IpNet::aggregate`] merging
+//! lists of networks into the fewest blocks.
 //!
 //! The text form is `address/prefix`, the prefix written in decimal with at
-//! most two digits (IPv4) or three (IPv6). Addresses are read as the `ipnet`
-//! crate reads them: IPv4 as four decimal octets, none with a leading zero;
-//! IPv6 as up to eight groups of one to four hex digits, one `::`, and an
-//! IPv4 address in place of the last two groups.
+//! most two digits (IPv4) or three (IPv6). IPv4 addresses are four decimal
+//! octets, none with a leading zero; IPv6 addresses up to eight groups of
+//! one to four hex digits, one `::`, and an IPv4 address in place of the
+//! last two groups.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -704,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn text_is_read_as_the_ipnet_crate_reads_it() {
+    fn text_is_read_strictly() {
         for ok in [
             "10.0.0.0/8",
             "0.0.0.0/0",

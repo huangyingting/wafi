@@ -39,7 +39,7 @@ nothing hangs or exhausts memory). Each also checks:
 | `tokenizer` | prompts (`tokenizer::Tokenizer`, on `data/tokenizer-mini.json`: the model's tokenizer.json, vocabulary cut to 3000) | ids within the vocabulary |
 | `idna` | domain names: UTS #46 ToASCII/ToUnicode, IDNA2008 host names, Punycode | ToASCII gives ASCII within DNS lengths and is idempotent; Punycode round trip |
 | `codecs` | hex, Base64 (both alphabets), percent-encoding, forms; also run at `WAFI_SIMD=portable` | round trips both ways (the decoders are strict); percent-decoding never grows; form values read back |
-| `httpdate` | HTTP dates (three forms) | a date read, written, reads back the same |
+| `http_date` | HTTP dates (three forms) | a date read, written, reads back the same |
 | `ecma_regex` | ECMA-262 patterns (`format: regex` on request strings) | no stack overflow; `is_valid` agrees with `check` |
 | `glob` | glob patterns and names, split at NUL | an escaped name matches itself |
 | `html_entities` | `t:htmlEntityDecode` | `leaves_unchanged` keeps its promise |
