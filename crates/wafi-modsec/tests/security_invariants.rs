@@ -2872,3 +2872,215 @@ fn pass13_parser_invariants() {
         );
     }
 }
+
+/// Pass-14 adversarial parser, lexer, variable & chain-recovery invariants (`P1`–`P9`):
+/// - P1/P2/P3: Unterminated quoted strings (`SecRule`, `SecRuleUpdateActionById`),
+///   unescaped line terminators (`\n`, `\r\n`, U+0085/U+2028/U+2029), mid-line
+///   `\`+LF before standalone directives, exact directive keywords (rejecting
+///   `second`/`secret`, accepting `Include`), and horizontal-only WS trim.
+/// - P4: Unclosed regex variable keys (`ARGS:/foo`, `ARGS:/a\/b`) never swallow
+///   operators/actions, while valid escaped-slash regex keys (`ARGS:/a\/b/`) work.
+/// - P5/P6/P7/P8/P9: `failed_rule_declares_chain` handles spaces after `:` (`id: 100`),
+///   attached quoted action values (`msg:"a b"`, `customact:'a b'`), deferred orphan
+///   tail fragments (`end',deny`, `x,deny,chain,x'`), `has_broken_exact_tail` for
+///   quoted/`KnownNoArg` ops, `\`+LF continuations inside spans, and bounded `O(N)`
+///   `relex_budget` recovery.
+#[test]
+fn pass14_parser_invariants() {
+    // P1a: Strict mode (no SecIgnoreRuleCompilationErrors): `SecRuleUpdateActionById`
+    // with an unterminated quoted string MUST return a parse error rather than
+    // silently swallowing the next directive!
+    let err = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecRule ARGS:x \"@streq 1\" \"id:14001,phase:1,deny,status:403\"\n",
+        "SecRuleUpdateActionById 14001 \"status:404\n",
+        "SecRule ARGS:p14_strict \"@streq 1\" \"id:14002,phase:1,deny,status:403\"\n",
+    ));
+    assert!(
+        err.is_err(),
+        "P14-P1a: SecRuleUpdateActionById with unterminated quoted string must fail in strict mode"
+    );
+
+    // P4a: Strict mode valid escaped-slash regex variable keys (unquoted with comma + quoted with space).
+    let valid_rx = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        r#"SecRule ARGS:/a\/b/ "@streq 1" "id:14010,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:/a\/b,x/ "@streq 1" "id:14011,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:'/c\/d e/' "@streq 1" "id:14012,phase:1,deny,status:403""#,
+        "\n",
+        r#"SecRule "ARGS:/f\/g h/" "@streq 1" "id:14013,phase:1,deny,status:403""#,
+        "\n",
+    ))
+    .expect("P14-P4a: valid escaped-slash regex variable keys must compile");
+    for uri in ["/?a/b=1", "/?a/b,x=1", "/?c/d%20e=1", "/?f/g%20h=1"] {
+        let mut tx = valid_rx.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P14-P4a: escaped-slash regex key rule must match {uri}"
+        );
+    }
+
+    // P2a: Exact directive keyword check — a `\`+LF continuation line starting with
+    // `second` or `secret` (not a directive) MUST continue the rule normally!
+    let non_dir_cont = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecRule ARGS:p14_nondir \"@pm first \\\n",
+        "second secret\" \"id:14014,phase:1,deny,status:403\"\n",
+    ))
+    .expect("P14-P2a: continuation line starting with `second`/`secret` must not be treated as a directive");
+    for val in ["first", "second", "secret"] {
+        let mut tx = non_dir_cont.new_transaction();
+        tx.process_uri(&format!("/?p14_nondir={val}"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P14-P2a: continued @pm must match `{val}`"
+        );
+    }
+
+    // P1b: Even under `SecIgnoreRuleCompilationErrors On`, an unterminated quoted
+    // string in `SecRuleUpdateActionById` fails closed instead of swallowing rule 14102.
+    let err_ignore = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        "SecRule ARGS:base \"@streq 1\" \"id:14101,phase:1,deny,status:403\"\n",
+        "SecRuleUpdateActionById 14101 \"status:404\n",
+        "SecRule ARGS:p14_1b \"@streq 1\" \"id:14102,phase:1,deny,status:403\"\n",
+    ));
+    assert!(
+        err_ignore.is_err(),
+        "P14-P1b: SecRuleUpdateActionById unterminated quote must fail closed even under SecIgnoreRuleCompilationErrors On"
+    );
+
+    // Comprehensive recovery suite under `SecIgnoreRuleCompilationErrors On`.
+    let recovery = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P1b_graceful: `SecRuleUpdateActionById` with closed unknown action skips cleanly
+        // without swallowing rule 14102.
+        "SecRule ARGS:base \"@streq 1\" \"id:14101,phase:1,deny,status:403\"\n",
+        "SecRuleUpdateActionById 14101 \"unknownaction:1\"\n",
+        "SecRule ARGS:p14_1b \"@streq 1\" \"id:14102,phase:1,deny,status:403\"\n",
+        // P1c / P3a: Unterminated double-quoted operator on `\n` must NOT swallow rule 14104.
+        "SecRule ARGS:x \"@rx unclosed\n",
+        "SecRule ARGS:p14_1c \"@streq 1\" \"id:14104,phase:1,deny,status:403\"\n",
+        // P1d / P3b: Unterminated double-quoted string with `\`+LF before standalone `SecRule`
+        // must NOT swallow rule 14106.
+        "SecRule ARGS:x \"@rx unclosed\\\n",
+        "SecRule ARGS:p14_1d \"@streq 1\" \"id:14106,phase:1,deny,status:403\"\n",
+        // P3c: Unescaped Unicode line separator U+2028 terminates unclosed quote so 14108 survives.
+        "SecRule ARGS:x \"@rx unclosed\u{2028}",
+        "SecRule ARGS:p14_3c \"@streq 1\" \"id:14108,phase:1,deny,status:403\"\n",
+        // P2b: Mid-line `\`+LF in whitespace before standalone `SecRule` must NOT swallow 14202.
+        "SecRule BAD_VAR \"@rx a\" \\\n",
+        "SecRule ARGS:p14_2b \"@streq 1\" \"id:14202,phase:1,deny,status:403\"\n",
+        // P2c: `\`+LF followed by blank line then `SecRule` (horizontal-only WS trim) must NOT swallow 14204.
+        "SecRule BAD_VAR \"@rx a\" \\\n",
+        "\n",
+        "SecRule ARGS:p14_2c \"@streq 1\" \"id:14204,phase:1,deny,status:403\"\n",
+        // P2d: Positive control — multi-line quoted continuation whose 2nd line starts with
+        // `SecRuleEngine Off #"` (odd unescaped quotes -> continues!) MUST still close the quote
+        // and drop the chained `allow` child.
+        "SecRule BAD_VAR \"@rx a\\\n",
+        "SecRuleEngine Off #\" \"id:14205,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p14_2d \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p14_2d \"@streq 1\" \"id:14206,phase:1,deny,status:403\"\n",
+        // P4b: Unclosed regex key `ARGS:/foo` (with or without escaped `\/`) must NOT swallow
+        // `"id:...,chain"`; chained `allow` child MUST be dropped!
+        "SecRule ARGS:/unclosed \"@rx a\" \"id:14401,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p14_4b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p14_4b \"@streq 1\" \"id:14402,phase:1,deny,status:403\"\n",
+        r#"SecRule ARGS:/unclosed\/still "@rx a" "id:14403,phase:1,deny,chain""#,
+        "\n",
+        "    SecRule ARGS:p14_4c \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p14_4c \"@streq 1\" \"id:14404,phase:1,deny,status:403\"\n",
+        // P5a: Orphan tail fragment `end',deny` after unquoted action starter with single-quoted
+        // span MUST defer to earlier `id:14501,...,chain` and drop chained `allow`.
+        "SecRule ARGS @pm foo id:14501,phase:1,msg:'start end',deny,chain\n",
+        "    SecRule ARGS:p14_5a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p14_5a \"@streq 1\" \"id:14502,phase:1,deny,status:403\"\n",
+        // P5b: Orphan unbalanced tail `x,deny,chain,x'` inside non-chained rule must NOT falsely
+        // drop standalone rule 14504.
+        "SecRule ARGS @pm foo id:14503,phase:1,msg:'start x,deny,chain,x',deny\n",
+        "SecRule ARGS:p14_5b \"@streq 1\" \"id:14504,phase:1,deny,status:403\"\n",
+        // P5c: Unquoted `id: 14505` (space after `:`) + attached `msg:"a b"` + `customact:'a b'`
+        // in failed chained rule MUST drop chained `allow`.
+        "SecRule ARGS @pm foo id: 14505,phase:1,msg:\"a b\",customact:'c d',deny,chain\n",
+        "    SecRule ARGS:p14_5c \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p14_5c \"@streq 1\" \"id:14506,phase:1,deny,status:403\"\n",
+        // P6a: Broken `ARGS:'bad` + quoted operator `"@rx a"` + stray `x'` tail triggers
+        // `has_broken_exact_tail` recovery and drops chained `allow`.
+        "SecRule ARGS:'bad \"@rx a\" x' \"id:14601,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p14_6a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p14_6a \"@streq 1\" \"id:14602,phase:1,deny,status:403\"\n",
+        // P6b: Broken `ARGS:'bad` + `KnownNoArg` (`@detectSQLi`) + stray `x'` tail triggers
+        // `has_broken_exact_tail` recovery and drops chained `allow`.
+        "SecRule ARGS:'bad @detectSQLi x' \"id:14603,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p14_6b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p14_6b \"@streq 1\" \"id:14604,phase:1,deny,status:403\"\n",
+        // P7a: Unquoted exact-action position (`tokens[2]`) with `id: 14701`, `msg:"a b"`,
+        // `customact:'c d'`, and `\`+LF continuation MUST drop chained `allow`.
+        "SecRule BAD_VAR \"@rx a\" id: 14701,phase:1,msg:\"a b\",\\\n",
+        "    customact:'c d',deny,chain\n",
+        "    SecRule ARGS:p14_7a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p14_7a \"@streq 1\" \"id:14702,phase:1,deny,status:403\"\n",
+        // P7b: Non-chained exact-action position with `msg:"a,chain b"` must NOT drop 14704.
+        "SecRule BAD_VAR \"@rx a\" id: 14703,phase:1,msg:\"a,chain b\",deny\n",
+        "SecRule ARGS:p14_7b \"@streq 1\" \"id:14704,phase:1,deny,status:403\"\n",
+        // P8a: `\`+LF inside `opens_span` in `ActionList` (`msg:'a \\\nb',chain`) continues cleanly
+        // and drops chained `allow`.
+        "SecRule BAD_VAR \"@rx a\" id:14801,phase:1,msg:'a \\\n",
+        "b',deny,chain\n",
+        "    SecRule ARGS:p14_8a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p14_8a \"@streq 1\" \"id:14802,phase:1,deny,status:403\"\n",
+    ))
+    .unwrap();
+
+    for key in [
+        "p14_1b", "p14_1c", "p14_1d", "p14_3c", "p14_2b", "p14_2c", "p14_2d", "p14_4b", "p14_4c",
+        "p14_5a", "p14_5b", "p14_5c", "p14_6a", "p14_6b", "p14_7a", "p14_7b", "p14_8a",
+    ] {
+        let mut tx = recovery.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P14 parser invariant: standalone deny rule for `{key}` must fire"
+        );
+    }
+
+    // P9: Bounded `relex_budget` DoS check — 400 `foo:'` tokens in a failed rule must
+    // compile in well under 1s while still dropping the chained `allow` child.
+    let flood = "foo:'a ".repeat(400);
+    let dos_rules = format!(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS @pm {flood} id:14901,phase:1,deny,chain\n\
+         \tSecRule ARGS:p14_9 \"@streq 1\" \"allow\"\n\
+         SecRule ARGS:p14_9 \"@streq 1\" \"id:14902,phase:1,deny,status:403\"\n"
+    );
+    let start = std::time::Instant::now();
+    let dos_waf = ModSecurity::from_string(&dos_rules).unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "P14-P9 relex_budget DoS took {:?} (expected < 1s)",
+        start.elapsed()
+    );
+    let mut tx = dos_waf.new_transaction();
+    tx.process_uri("/?p14_9=1", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(
+        tx.intervention().map(|i| i.status),
+        Some(403),
+        "P14-P9: chained allow child must be dropped after flooded @pm rule"
+    );
+}

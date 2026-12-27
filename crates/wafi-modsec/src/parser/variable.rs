@@ -852,6 +852,7 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
     let mut squote = false;
     let mut dquote = false;
     let mut regex = false;
+    let mut regex_escaped = false;
     let mut paren_depth = 0u32;
     let mut bracket_depth = 0u32;
     let mut start = 0;
@@ -860,8 +861,25 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
         let item = &input[start..i];
         let is_xml = super::lexer::is_xml_xpath_item(item);
         let in_quote = squote || dquote;
+        if regex {
+            if regex_escaped {
+                regex_escaped = false;
+            } else if ch == '\\' {
+                regex_escaped = true;
+            } else if ch == '/' {
+                regex = !matches!(bytes.get(i + 1), None | Some(b'|' | b',' | b' ' | b'\t'));
+            } else if ch == '|' {
+                // A `|` ends the target even inside a regex, as in v3.
+                regex = false;
+                paren_depth = 0;
+                bracket_depth = 0;
+                parts.push(&input[start..i]);
+                start = i + 1;
+            }
+            continue;
+        }
         match ch {
-            '\'' if !regex && !dquote => {
+            '\'' if !dquote => {
                 if squote {
                     squote = false;
                 } else if super::lexer::word_starts_single_quoted_span(
@@ -872,22 +890,21 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
                     squote = true;
                 }
             }
-            '"' if is_xml && !squote && !regex => {
+            '"' if is_xml && !squote => {
                 dquote = !dquote;
             }
-            '(' if !in_quote && !regex => paren_depth = paren_depth.saturating_add(1),
-            ')' if !in_quote && !regex => paren_depth = paren_depth.saturating_sub(1),
-            '[' if !in_quote && !regex => bracket_depth = bracket_depth.saturating_add(1),
-            ']' if !in_quote && !regex => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' if !in_quote => paren_depth = paren_depth.saturating_add(1),
+            ')' if !in_quote => paren_depth = paren_depth.saturating_sub(1),
+            '[' if !in_quote => bracket_depth = bracket_depth.saturating_add(1),
+            ']' if !in_quote => bracket_depth = bracket_depth.saturating_sub(1),
             '/' if !in_quote
                 && !is_xml
                 && item.len() > 1
-                && item.find(':') == Some(item.len() - 1) =>
+                && item.find(':') == Some(item.len() - 1)
+                && super::lexer::regex_key_closes_cleanly(&input[i + 1..], false) =>
             {
                 regex = true;
-            }
-            '/' if regex => {
-                regex = !matches!(bytes.get(i + 1), None | Some(b'|' | b',' | b' ' | b'\t'));
+                regex_escaped = false;
             }
             '|' if !in_quote => {
                 // Keep XPath union branches (`XML:/a|/b`) intact when inside
@@ -897,15 +914,13 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
                         || bracket_depth > 0
                         || !super::lexer::starts_next_modsec_target(&input[i + 1..]));
                 if !keep_xml_union {
-                    // A `|` ends the target even inside a regex, as in v3.
-                    regex = false;
                     paren_depth = 0;
                     bracket_depth = 0;
                     parts.push(&input[start..i]);
                     start = i + 1;
                 }
             }
-            ',' if !in_quote && !regex && !(is_xml && (paren_depth > 0 || bracket_depth > 0)) => {
+            ',' if !in_quote && !(is_xml && (paren_depth > 0 || bracket_depth > 0)) => {
                 paren_depth = 0;
                 bracket_depth = 0;
                 parts.push(&input[start..i]);

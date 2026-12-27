@@ -564,7 +564,7 @@ impl Parser {
                     Directive::SecRuleUpdateTargetByMsg,
                 )),
             "secruleupdateactionbyid" => Ok(self
-                .parse_update_action_by_id(lexer)
+                .parse_update_action_by_id(lexer)?
                 .unwrap_or_else(|| Directive::Unknown(name.to_string()))),
             "secrequestbodyaccess" => self.parse_boolean_directive(lexer, "SecRequestBodyAccess"),
             "secresponsebodyaccess" => self.parse_boolean_directive(lexer, "SecResponseBodyAccess"),
@@ -1196,27 +1196,22 @@ impl Parser {
     /// rule 100 only. The same is done here,
     /// with a warning. What v3 rejects (no number, no actions, an action it
     /// does not know) is skipped with a warning, returning `None`.
-    fn parse_update_action_by_id(&mut self, lexer: &mut Lexer) -> Option<Directive> {
+    fn parse_update_action_by_id(&mut self, lexer: &mut Lexer) -> Result<Option<Directive>> {
         const DIRECTIVE: &str = "SecRuleUpdateActionById";
-        let selector = self
-            .peek_more_arguments(lexer)
-            .then(|| {
-                self.expect_argument(lexer, "SecRuleUpdateActionById id")
-                    .ok()
-            })
-            .flatten()
-            .unwrap_or_default();
-        let actions = self
-            .peek_more_arguments(lexer)
-            .then(|| {
-                self.expect_argument_with_mode(
-                    lexer,
-                    "SecRuleUpdateActionById actions",
-                    lexer::WordQuoteMode::ActionList,
-                )
-                .ok()
-            })
-            .flatten();
+        let selector = if self.peek_more_arguments(lexer) {
+            self.expect_argument(lexer, "SecRuleUpdateActionById id")?
+        } else {
+            String::new()
+        };
+        let actions = if self.peek_more_arguments(lexer) {
+            Some(self.expect_argument_with_mode(
+                lexer,
+                "SecRuleUpdateActionById actions",
+                lexer::WordQuoteMode::ActionList,
+            )?)
+        } else {
+            None
+        };
         self.skip_to_end_of_line(lexer);
 
         let digits = selector.trim_start();
@@ -1230,7 +1225,7 @@ impl Parser {
                 location = %self.location,
                 "not a rule id; the directive was skipped"
             );
-            return None;
+            return Ok(None);
         };
         if digits.len() != selector.trim().len() {
             tracing::warn!(
@@ -1251,7 +1246,7 @@ impl Parser {
                     %error,
                     "invalid action list; the directive was skipped"
                 );
-                return None;
+                return Ok(None);
             }
             _ => {
                 tracing::warn!(
@@ -1260,10 +1255,10 @@ impl Parser {
                     location = %self.location,
                     "no actions given; the directive was skipped"
                 );
-                return None;
+                return Ok(None);
             }
         };
-        Some(Directive::SecRuleUpdateActionById { id, actions })
+        Ok(Some(Directive::SecRuleUpdateActionById { id, actions }))
     }
 
     /// Parse a SecRuleUpdateTargetByTag or SecRuleUpdateTargetByMsg directive.
@@ -1753,20 +1748,22 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
     }
     let bytes = text.as_bytes();
     struct TokenizeResult {
-        tokens: Vec<(String, Option<u8>)>,
+        tokens: Vec<(String, Option<u8>, usize)>,
         explicit_broken_quotes: Vec<usize>,
         candidate_var_quotes: Vec<usize>,
         has_unterminated_quote: bool,
+        has_unterminated_action_sq: bool,
         skipped_stray_backslash: bool,
     }
     let tokenize_rule = |disabled_var_quotes: &[usize],
                          allow_action_quotes_from: Option<usize>|
      -> TokenizeResult {
         let mut i = 0;
-        let mut tokens: Vec<(String, Option<u8>)> = Vec::new();
+        let mut tokens: Vec<(String, Option<u8>, usize)> = Vec::new();
         let mut explicit_broken_quotes: Vec<usize> = Vec::new();
         let mut candidate_var_quotes: Vec<usize> = Vec::new();
         let mut has_unterminated_quote = false;
+        let mut has_unterminated_action_sq = false;
         let mut skipped_stray_backslash = false;
         while i < bytes.len() {
             // Match `Lexer::skip_whitespace` and stray-backslash handling verbatim:
@@ -1779,8 +1776,16 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     i += ch.len_utf8();
                 } else if ch == '\\' {
                     if bytes.get(i + 1) == Some(&b'\n') {
+                        if !tokens.is_empty() && lexer::line_starts_with_directive(&text[i + 2..]) {
+                            i += 1;
+                            break;
+                        }
                         i += 2;
                     } else if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                        if !tokens.is_empty() && lexer::line_starts_with_directive(&text[i + 3..]) {
+                            i += 2;
+                            break;
+                        }
                         i += 3;
                     } else {
                         let starts_word = text[i..]
@@ -1805,6 +1810,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             if lexer::is_line_terminator(first) || first == '#' {
                 break;
             }
+            let tok_start = i;
             if matches!(first, '"' | '\'') {
                 let quote = first as u8;
                 i += 1;
@@ -1812,22 +1818,40 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 let mut closed = false;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        if bytes[i + 1] == b'\n'
+                            && lexer::line_is_standalone_directive(&text[i + 2..], quote as char)
+                        {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i + 1] == b'\r'
+                            && bytes.get(i + 2) == Some(&b'\n')
+                            && lexer::line_is_standalone_directive(&text[i + 3..], quote as char)
+                        {
+                            i += 2;
+                            break;
+                        }
                         i += 1;
                         let ch = text[i..].chars().next().unwrap();
                         i += ch.len_utf8();
                         continue;
                     }
+                    let ch = text[i..].chars().next().unwrap();
+                    if lexer::is_line_terminator(ch)
+                        || (ch == '\r' && bytes.get(i + 1) == Some(&b'\n'))
+                    {
+                        break;
+                    }
                     if bytes[i] == quote {
                         closed = true;
                         break;
                     }
-                    let ch = text[i..].chars().next().unwrap();
                     i += ch.len_utf8();
                 }
                 if !closed {
                     has_unterminated_quote = true;
                 }
-                tokens.push((text[start..i].to_owned(), Some(quote)));
+                tokens.push((text[start..i].to_owned(), Some(quote), tok_start));
                 if closed {
                     i += 1;
                 }
@@ -1850,14 +1874,25 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 let mut paren_depth = 0u32;
                 let mut bracket_depth = 0u32;
                 let mut regex = false;
+                let mut regex_escaped = false;
                 while i < bytes.len() {
                     let ch = text[i..].chars().next().unwrap();
                     if ch == '\\' {
                         if bytes.get(i + 1) == Some(&b'\n') {
+                            if !tokens.is_empty()
+                                && lexer::line_starts_with_directive(&text[i + 2..])
+                            {
+                                break;
+                            }
                             i += 2;
                             continue;
                         }
                         if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                            if !tokens.is_empty()
+                                && lexer::line_starts_with_directive(&text[i + 3..])
+                            {
+                                break;
+                            }
                             i += 3;
                             continue;
                         }
@@ -1874,8 +1909,34 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                             let mut closed = false;
                             let mut dquotes = 0usize;
                             let mut saw_ws = false;
+                            let mut broke_on_cont = false;
                             while i < bytes.len() {
                                 let c = text[i..].chars().next().unwrap();
+                                if c == '\\'
+                                    && (bytes.get(i + 1) == Some(&b'\n')
+                                        || (bytes.get(i + 1) == Some(&b'\r')
+                                            && bytes.get(i + 2) == Some(&b'\n')))
+                                {
+                                    let cont_len = if bytes.get(i + 1) == Some(&b'\n') {
+                                        2
+                                    } else {
+                                        3
+                                    };
+                                    if mode == lexer::WordQuoteMode::ActionList
+                                        && !lexer::line_is_standalone_directive(
+                                            &text[i + cont_len..],
+                                            '\'',
+                                        )
+                                    {
+                                        i += cont_len;
+                                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                                            i += 1;
+                                        }
+                                        continue;
+                                    }
+                                    broke_on_cont = true;
+                                    break;
+                                }
                                 if lexer::is_line_terminator(c) {
                                     break;
                                 }
@@ -1890,11 +1951,15 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                                     break;
                                 }
                             }
+                            if mode == lexer::WordQuoteMode::ActionList && !closed {
+                                has_unterminated_action_sq = true;
+                            }
                             if mode == lexer::WordQuoteMode::Variable {
-                                let next_ch = text[i..].chars().next();
+                                let after = lexer::skip_line_continuations(&text[i..]);
+                                let next_ch = after.chars().next();
                                 let trailing_non_sep = !is_xml
                                     && next_ch.is_some_and(|c| {
-                                        !c.is_whitespace() && !matches!(c, '|' | ',')
+                                        !c.is_whitespace() && !matches!(c, '|' | ',' | '"')
                                     });
                                 // Strict XPath 1.0 post-string allowlist: any
                                 // other char (e.g. `^`, `@`, `#`, `/`, `\`,
@@ -1915,13 +1980,16 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                                                     | '-'
                                                     | '*'
                                             )
-                                            && !(c == '!' && text[i..].starts_with("!="))
+                                            && !(c == '!' && after.starts_with("!="))
                                     });
                                 if !closed || trailing_non_sep || xml_misaligned {
                                     explicit_broken_quotes.push(open_pos);
                                 } else if saw_ws || dquotes > 0 {
                                     candidate_var_quotes.push(open_pos);
                                 }
+                            }
+                            if broke_on_cont {
+                                break;
                             }
                         }
                         continue;
@@ -1932,61 +2000,68 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     word.push(ch);
                     i += ch.len_utf8();
                     match mode {
-                        lexer::WordQuoteMode::Variable => match ch {
-                            '/' if !regex => {
-                                let item = &word[item_start..word.len() - 1];
-                                if !lexer::is_xml_xpath_item(item)
-                                    && item.len() > 1
-                                    && item.find(':') == Some(item.len() - 1)
-                                {
-                                    regex = true;
-                                }
-                            }
-                            '/' if regex => {
-                                let mut peek_rest = &text[i..];
-                                loop {
-                                    if let Some(r) = peek_rest.strip_prefix("\\\n") {
-                                        peek_rest = r;
-                                    } else if let Some(r) = peek_rest.strip_prefix("\\\r\n") {
-                                        peek_rest = r;
-                                    } else {
-                                        break;
+                        lexer::WordQuoteMode::Variable => {
+                            if regex {
+                                if regex_escaped {
+                                    regex_escaped = false;
+                                } else if ch == '\\' {
+                                    regex_escaped = true;
+                                } else if ch == '/' {
+                                    let next =
+                                        lexer::skip_line_continuations(&text[i..]).chars().next();
+                                    if next.is_none_or(|n| {
+                                        n.is_whitespace() || matches!(n, '|' | ',' | '"' | '#')
+                                    }) {
+                                        regex = false;
                                     }
-                                }
-                                let next = peek_rest.chars().next();
-                                if next.is_none_or(|n| {
-                                    n.is_whitespace() || matches!(n, '|' | ',' | '"' | '#')
-                                }) {
-                                    regex = false;
-                                }
-                            }
-                            '(' if !regex => paren_depth = paren_depth.saturating_add(1),
-                            ')' if !regex => paren_depth = paren_depth.saturating_sub(1),
-                            '[' if !regex => bracket_depth = bracket_depth.saturating_add(1),
-                            ']' if !regex => bracket_depth = bracket_depth.saturating_sub(1),
-                            ',' if !regex
-                                && !(lexer::is_xml_xpath_item(&word[item_start..])
-                                    && (paren_depth > 0 || bracket_depth > 0)) =>
-                            {
-                                item_start = word.len();
-                                paren_depth = 0;
-                                bracket_depth = 0;
-                            }
-                            '|' => {
-                                let keep_xml_union = !regex
-                                    && lexer::is_xml_xpath_item(&word[item_start..])
-                                    && (paren_depth > 0
-                                        || bracket_depth > 0
-                                        || !lexer::starts_next_modsec_target(&text[i..]));
-                                if !keep_xml_union {
+                                } else if ch == '|' {
                                     regex = false;
                                     item_start = word.len();
                                     paren_depth = 0;
                                     bracket_depth = 0;
                                 }
+                            } else {
+                                match ch {
+                                    '/' => {
+                                        let item = &word[item_start..word.len() - 1];
+                                        if !lexer::is_xml_xpath_item(item)
+                                            && item.len() > 1
+                                            && item.find(':') == Some(item.len() - 1)
+                                            && lexer::regex_key_closes_cleanly(&text[i..], true)
+                                        {
+                                            regex = true;
+                                            regex_escaped = false;
+                                        }
+                                    }
+                                    '(' => paren_depth = paren_depth.saturating_add(1),
+                                    ')' => paren_depth = paren_depth.saturating_sub(1),
+                                    '[' => bracket_depth = bracket_depth.saturating_add(1),
+                                    ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                                    ',' if !(lexer::is_xml_xpath_item(&word[item_start..])
+                                        && (paren_depth > 0 || bracket_depth > 0)) =>
+                                    {
+                                        item_start = word.len();
+                                        paren_depth = 0;
+                                        bracket_depth = 0;
+                                    }
+                                    '|' => {
+                                        let keep_xml_union =
+                                            lexer::is_xml_xpath_item(&word[item_start..])
+                                                && (paren_depth > 0
+                                                    || bracket_depth > 0
+                                                    || !lexer::starts_next_modsec_target(
+                                                        &text[i..],
+                                                    ));
+                                        if !keep_xml_union {
+                                            item_start = word.len();
+                                            paren_depth = 0;
+                                            bracket_depth = 0;
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
-                            _ => {}
-                        },
+                        }
                         lexer::WordQuoteMode::ActionList => match ch {
                             '(' => paren_depth = paren_depth.saturating_add(1),
                             ')' => paren_depth = paren_depth.saturating_sub(1),
@@ -1996,7 +2071,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         lexer::WordQuoteMode::None => {}
                     }
                 }
-                tokens.push((word, None));
+                tokens.push((word, None, tok_start));
             }
         }
         TokenizeResult {
@@ -2004,12 +2079,135 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             explicit_broken_quotes,
             candidate_var_quotes,
             has_unterminated_quote,
+            has_unterminated_action_sq,
             skipped_stray_backslash,
         }
     };
 
-    let looks_like_operator_tok = |toks: &[(String, Option<u8>)]| -> bool {
-        let Some((raw, quote)) = toks.get(1) else {
+    fn first_item_is_known_action(raw: &str) -> bool {
+        let first = raw.split(',').next().unwrap_or("").trim();
+        let name = first.split(':').next().unwrap_or("").trim();
+        !name.is_empty() && action::is_known_action_name(name)
+    }
+
+    fn token_has_known_action_sq(tok: &str) -> bool {
+        let mut paren_depth = 0u32;
+        let mut item_start = 0usize;
+        for (idx, ch) in tok.char_indices() {
+            match ch {
+                '(' => paren_depth = paren_depth.saturating_add(1),
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                ',' if paren_depth == 0 => item_start = idx + 1,
+                '\'' => {
+                    let item = &tok[item_start..idx];
+                    if let Some(colon) = item.find(':') {
+                        if colon + 1 == item.len()
+                            && action::is_known_action_name(item[..colon].trim())
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn extract_raw_unquoted_actions(tail: &str) -> String {
+        let bytes = tail.as_bytes();
+        let mut out = String::with_capacity(tail.len());
+        let mut i = 0usize;
+        let mut item_start = 0usize;
+        let mut paren_depth = 0u32;
+        let mut in_quote: Option<char> = None;
+        while i < bytes.len() {
+            let ch = tail[i..].chars().next().unwrap();
+            if ch == '\\' {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    if lexer::line_starts_with_directive(&tail[i + 2..])
+                        && in_quote
+                            .is_none_or(|q| lexer::line_is_standalone_directive(&tail[i + 2..], q))
+                    {
+                        break;
+                    }
+                    i += 2;
+                    if in_quote.is_some() {
+                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                    if lexer::line_starts_with_directive(&tail[i + 3..])
+                        && in_quote
+                            .is_none_or(|q| lexer::line_is_standalone_directive(&tail[i + 3..], q))
+                    {
+                        break;
+                    }
+                    i += 3;
+                    if in_quote.is_some() {
+                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if lexer::is_line_terminator(ch) || (ch == '\r' && bytes.get(i + 1) == Some(&b'\n')) {
+                break;
+            }
+            if let Some(q) = in_quote {
+                if ch == '\\' && i + 1 < bytes.len() {
+                    let next = tail[i + 1..].chars().next().unwrap();
+                    if !lexer::is_line_terminator(next) {
+                        out.push(ch);
+                        out.push(next);
+                        i += 1 + next.len_utf8();
+                        continue;
+                    }
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == q {
+                    in_quote = None;
+                }
+                continue;
+            }
+            if ch == '#' {
+                break;
+            }
+            if matches!(ch, '\'' | '"') {
+                let prefix = out[item_start..].trim();
+                if let Some(name) = prefix.strip_suffix(':') {
+                    let name = name.trim();
+                    if !name.is_empty()
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        in_quote = Some(ch);
+                    }
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if ch == '(' {
+                paren_depth = paren_depth.saturating_add(1);
+            } else if ch == ')' {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == ',' && paren_depth == 0 {
+                item_start = out.len();
+            }
+        }
+        out
+    }
+
+    let looks_like_operator_tok = |toks: &[(String, Option<u8>, usize)]| -> bool {
+        let Some((raw, quote, _)) = toks.get(1) else {
             return false;
         };
         if quote.is_some() {
@@ -2022,7 +2220,32 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             && !raw.ends_with('\'')
             && !toks
                 .get(2)
-                .is_some_and(|(t, _)| t.trim_start().starts_with('@'))
+                .is_some_and(|(t, _, _)| t.trim_start().starts_with('@'))
+    };
+
+    // Whether a quoted or no-arg operator has extra unexpected tokens after it
+    // whose first token is NOT a valid action starter (e.g.
+    // `SecRule ARGS:'bad ' "@rx foo" x' "id:100,...,chain"` where a misaligned
+    // variable quote exposed `@rx foo` as token 1 and left stray `x'` at token 2).
+    let has_broken_exact_tail = |toks: &[(String, Option<u8>, usize)]| -> bool {
+        if !looks_like_operator_tok(toks) {
+            return false;
+        }
+        let op_idx = if toks[1].1.is_none() && toks[1].0 == "!" && toks.len() >= 4 {
+            2
+        } else {
+            1
+        };
+        if toks.len() <= op_idx + 2 {
+            return false;
+        }
+        let op_takes_exact_actions = toks[op_idx].1.is_some()
+            || classify_unquoted_operator(&toks[op_idx].0) == UnquotedOperatorArity::KnownNoArg;
+        if !op_takes_exact_actions {
+            return false;
+        }
+        let next_tok = &toks[op_idx + 1];
+        next_tok.1.is_some() || !first_item_is_known_action(&next_tok.0)
     };
 
     // Disable only the specific broken `'` offsets in token 0 (preserving
@@ -2045,10 +2268,11 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 continue;
             }
         }
-        let needs_recovery = res.tokens.len() < 3
-            || res.has_unterminated_quote
-            || res.skipped_stray_backslash
-            || !looks_like_operator_tok(&res.tokens);
+        let res_good_shape = res.tokens.len() >= 3
+            && looks_like_operator_tok(&res.tokens)
+            && !has_broken_exact_tail(&res.tokens);
+        let needs_recovery =
+            !res_good_shape || res.has_unterminated_quote || res.skipped_stray_backslash;
         if needs_recovery && !res.candidate_var_quotes.is_empty() {
             let mut improved = None;
             for &pos in res.candidate_var_quotes.iter().rev() {
@@ -2058,13 +2282,23 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 let mut try_disabled = disabled_var_quotes.clone();
                 try_disabled.push(pos);
                 let alt = tokenize_rule(&try_disabled, None);
+                let alt_good_shape = alt.tokens.len() >= 3
+                    && looks_like_operator_tok(&alt.tokens)
+                    && !has_broken_exact_tail(&alt.tokens);
                 let alt_clean = !alt.has_unterminated_quote
                     && !alt.skipped_stray_backslash
-                    && alt.tokens.len() >= 3;
-                let better = if res.has_unterminated_quote || res.skipped_stray_backslash {
+                    && alt.tokens.len() >= 3
+                    && !has_broken_exact_tail(&alt.tokens);
+                let better = if !res_good_shape && alt_good_shape {
+                    // Structural repair: turning a misaligned variable span into
+                    // a valid `<var> <op> <actions>` rule wins even when the real
+                    // rule itself also contains a stray backslash or an unclosed
+                    // trailing quote.
+                    true
+                } else if res.has_unterminated_quote || res.skipped_stray_backslash {
                     alt_clean
                 } else {
-                    alt_clean && looks_like_operator_tok(&alt.tokens)
+                    alt_clean && alt_good_shape
                 };
                 if better {
                     improved = Some((pos, alt));
@@ -2112,10 +2346,10 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         };
 
     fn extract_candidate(
-        toks: &[(String, Option<u8>)],
+        toks: &[(String, Option<u8>, usize)],
         idx: usize,
     ) -> Option<(std::borrow::Cow<'_, str>, Option<u8>, usize)> {
-        let (raw, outer_quote) = toks.get(idx)?;
+        let (raw, outer_quote, _) = toks.get(idx)?;
         if outer_quote.is_some() {
             return Some((
                 std::borrow::Cow::Borrowed(raw.as_str()),
@@ -2125,15 +2359,28 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         }
         let mut next = idx + 1;
         let mut joined: Option<String> = None;
-        while next < toks.len()
-            && toks[next].1.is_none()
-            && (joined.as_deref().unwrap_or(raw.as_str()).ends_with(',')
-                || toks[next].0.starts_with(','))
-        {
-            let buf = joined.get_or_insert_with(|| raw.clone());
-            buf.push(' ');
-            buf.push_str(&toks[next].0);
-            next += 1;
+        while next < toks.len() {
+            let cur = joined.as_deref().unwrap_or(raw.as_str());
+            if toks[next].1.is_none()
+                && (cur.ends_with(',') || cur.ends_with(':') || toks[next].0.starts_with(','))
+            {
+                let buf = joined.get_or_insert_with(|| raw.clone());
+                buf.push(' ');
+                buf.push_str(&toks[next].0);
+                next += 1;
+            } else if let Some(q) = toks[next].1 {
+                if cur.ends_with(':') {
+                    let buf = joined.get_or_insert_with(|| raw.clone());
+                    buf.push(q as char);
+                    buf.push_str(&toks[next].0);
+                    buf.push(q as char);
+                    next += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
         let text = match joined {
             Some(buf) => std::borrow::Cow::Owned(buf),
@@ -2166,14 +2413,13 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         if tokens[idx].1.is_some() {
             return summarize_action_slice(&tokens[idx].0, tokens[idx].1).has_chain;
         }
-        // Unquoted actions at the exact actions position: re-tokenize with
-        // `ActionList` enabled from `idx` so `msg:'hello world',chain` stays
-        // intact.
-        let al_tokens = tokenize_rule(&disabled_var_quotes, Some(idx)).tokens;
-        let Some((raw, outer_quote, _)) = extract_candidate(&al_tokens, idx) else {
-            return false;
-        };
-        summarize_action_slice(&raw, outer_quote).has_chain
+        // Unquoted actions at the exact actions position: scan the raw tail of
+        // the logical line from `tokens[idx].2` (stripping any trailing
+        // unquoted `#` comment and collapsing `\`+LF continuations) so spaced
+        // values (`id: 100`), double-quoted values (`msg:"foo"`), and unknown
+        // single-quoted actions (`customact:'a b'`) never truncate `,chain`.
+        let raw_tail = extract_raw_unquoted_actions(&text[tokens[idx].2..]);
+        summarize_action_slice(&raw_tail, None).has_chain
     };
 
     if tokens[op_idx].1.is_some() {
@@ -2188,11 +2434,12 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         // `@pm union "drop" ...`, `@pm union id:' ...`) never overshadow or
         // swallow the real trailing actions list.
         let mut saw_bare_chain = false;
-        let mut relex_budget = 8usize;
+        let mut fallback_unbalanced_chain: Option<bool> = None;
+        let mut relex_budget = 32usize;
         let mut idx = tokens.len();
         while idx > start {
             idx -= 1;
-            let (raw, outer_quote) = &tokens[idx];
+            let (raw, outer_quote, _) = &tokens[idx];
             if outer_quote.is_some() {
                 let s = summarize_action_slice(raw, *outer_quote);
                 if s.has_known_non_chain {
@@ -2205,11 +2452,21 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             }
 
             let mut group_start = idx;
-            while group_start > start
-                && tokens[group_start - 1].1.is_none()
-                && (tokens[group_start - 1].0.ends_with(',')
-                    || tokens[group_start].0.starts_with(','))
-            {
+            while group_start > start {
+                let prev = &tokens[group_start - 1];
+                let cur = &tokens[group_start];
+                let joins = if prev.1.is_none() && cur.1.is_none() {
+                    prev.0.ends_with(',') || prev.0.ends_with(':') || cur.0.starts_with(',')
+                } else if prev.1.is_some() && cur.1.is_none() && cur.0.starts_with(',') {
+                    group_start >= start + 2
+                        && tokens[group_start - 2].1.is_none()
+                        && tokens[group_start - 2].0.ends_with(':')
+                } else {
+                    prev.1.is_none() && prev.0.ends_with(':') && cur.1.is_some()
+                };
+                if !joins {
+                    break;
+                }
                 group_start -= 1;
             }
 
@@ -2218,24 +2475,31 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 let mut matched_span: Option<(usize, action::RawActionsSummary)> = None;
                 let trailing_after_idx = tokens.len() - 1 - idx;
                 for j in (start..=group_start).rev() {
-                    if tokens[j].1.is_some() || !tokens[j].0.contains(":'") {
+                    if tokens[j].1.is_some() || !token_has_known_action_sq(&tokens[j].0) {
                         continue;
                     }
                     if relex_budget == 0 {
                         break;
                     }
                     relex_budget -= 1;
-                    let al_tokens = tokenize_rule(&disabled_var_quotes, Some(j)).tokens;
+                    let al_res = tokenize_rule(&disabled_var_quotes, Some(j));
+                    if al_res.has_unterminated_action_sq {
+                        continue;
+                    }
                     if let Some((cand_raw, cand_quote, next_after)) =
-                        extract_candidate(&al_tokens, j)
+                        extract_candidate(&al_res.tokens, j)
                     {
-                        let trailing_after_cand = al_tokens.len().saturating_sub(next_after);
+                        let trailing_after_cand = al_res.tokens.len().saturating_sub(next_after);
                         if trailing_after_cand == trailing_after_idx {
                             let s = summarize_action_slice(&cand_raw, cand_quote);
                             if s.has_known_non_chain
                                 || (in_chain && s.has_chain && s.item_count == 1)
                             {
+                                // Stop immediately on the rightmost clean balanced
+                                // action list so earlier `@pm` operands (`tag:'a`,
+                                // `chain,tag:'a`) can never overwrite it.
                                 matched_span = Some((j, s));
+                                break;
                             }
                         }
                     }
@@ -2253,15 +2517,24 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             if let Some((cand_raw, cand_quote, _)) = extract_candidate(&tokens, group_start) {
                 let s = summarize_action_slice(&cand_raw, cand_quote);
                 if s.has_known_non_chain {
-                    return s.has_chain;
-                }
-                if in_chain && s.has_chain && s.item_count == 1 {
+                    let odd_squote = cand_quote.is_none()
+                        && cand_raw.bytes().filter(|&b| b == b'\'').count() % 2 == 1;
+                    if odd_squote && !first_item_is_known_action(&cand_raw) {
+                        // Likely a broken tail fragment (e.g. `end',deny` or
+                        // `x,deny,chain,x'`) from an earlier malformed `msg:'...'`
+                        // action token: keep scanning left for a clean action-list
+                        // starter before falling back to this fragment.
+                        fallback_unbalanced_chain.get_or_insert(s.has_chain);
+                    } else {
+                        return s.has_chain;
+                    }
+                } else if in_chain && s.has_chain && s.item_count == 1 {
                     saw_bare_chain = true;
                 }
             }
             idx = group_start;
         }
-        saw_bare_chain
+        fallback_unbalanced_chain.unwrap_or(saw_bare_chain)
     };
 
     match classify_unquoted_operator(&tokens[op_idx].0) {

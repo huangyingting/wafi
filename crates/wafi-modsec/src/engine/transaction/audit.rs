@@ -1665,7 +1665,7 @@ fn split_header_params<'a>(
     let mut closed_eq_anomalous = Vec::new();
     let mut tail_interior = Vec::new();
     let mut start = 0;
-    let mut quote: Option<u8> = None;
+    let mut quote: Option<char> = None;
     let mut opened_quote_pos: Option<usize> = None;
     let mut comment_depth = 0usize;
     let mut inline_comment_depth = 0usize;
@@ -1709,14 +1709,13 @@ fn split_header_params<'a>(
             }
         }
     };
-    let b = value.as_bytes();
-    for (i, &ch) in b.iter().enumerate() {
+    for (i, ch) in value.char_indices() {
         if escaped {
             escaped = false;
             continue;
         }
         if let Some(q) = quote {
-            if allow_backslash_escape && ch == b'\\' {
+            if allow_backslash_escape && ch == '\\' {
                 escaped = true;
             } else if ch == q {
                 quote = None;
@@ -1724,16 +1723,16 @@ fn split_header_params<'a>(
                 closed_quote_end = Some(i);
             }
         } else if comment_depth > 0 {
-            if allow_backslash_escape && ch == b'\\' {
+            if allow_backslash_escape && ch == '\\' {
                 escaped = true;
-            } else if ch == b'(' {
+            } else if ch == '(' {
                 comment_depth += 1;
-            } else if ch == b')' {
+            } else if ch == ')' {
                 comment_depth -= 1;
             }
-        } else if allow_cfws && ch == b'(' {
+        } else if allow_cfws && ch == '(' {
             comment_depth = 1;
-        } else if ch == b';' {
+        } else if ch == ';' {
             let seg = &value[start..i];
             parts.push(seg);
             if seg_full_anomalous || (inline_comment_depth > 0 && !after_closed_quote) {
@@ -1765,41 +1764,41 @@ fn split_header_params<'a>(
             // `=`, or after a closing quote when `!allow_cfws`, so valid RFC
             // 2045 CFWS (`a(c=1)="..."`, `a=(c)"..."`, `a="..." (c)`) stays
             // cleanly quoted while `x=(; boundary=REAL; y=)` splits on `;`.
-            if allow_backslash_escape && ch == b'\\' {
+            if allow_backslash_escape && ch == '\\' {
                 escaped = true;
-            } else if ch == b'(' {
+            } else if ch == '(' {
                 inline_comment_depth += 1;
-            } else if ch == b')' {
+            } else if ch == ')' {
                 inline_comment_depth -= 1;
             }
         } else if after_closed_quote {
-            if ch == b' ' || ch == b'\t' {
+            if ch.is_whitespace() {
                 continue;
             }
-            if !allow_cfws && ch == b'(' {
+            if !allow_cfws && ch == '(' {
                 inline_comment_depth = 1;
                 continue;
             }
             seg_tail_anomalous = true;
-        } else if !after_eq && !allow_cfws && ch == b'(' {
+        } else if !after_eq && !allow_cfws && ch == '(' {
             inline_comment_depth = 1;
-        } else if ch == b'=' && !after_eq {
+        } else if ch == '=' && !after_eq {
             after_eq = true;
             expect_quote = true;
         } else if expect_quote {
-            if ch == b' ' || ch == b'\t' {
+            if ch.is_whitespace() {
                 continue;
             }
-            if !allow_cfws && ch == b'(' {
+            if !allow_cfws && ch == '(' {
                 inline_comment_depth = 1;
                 continue;
             }
             expect_quote = false;
-            if ch == b'"' || (allow_single_quotes && ch == b'\'') {
+            if ch == '"' || (allow_single_quotes && ch == '\'') {
                 quote = Some(ch);
                 opened_quote_pos = Some(i);
             }
-        } else if ch == b'"' || (allow_single_quotes && ch == b'\'') {
+        } else if ch == '"' || (allow_single_quotes && ch == '\'') {
             seg_full_anomalous = true;
         }
     }
@@ -2006,11 +2005,19 @@ fn push_quote_agnostic_ws_params<'a>(seg: &'a str, push: &mut impl FnMut(&'a str
     }
 
     // Precompute `comment_end[i]` = byte index immediately after all
-    // consecutive balanced `(...)` blocks starting at `i` (or `n` if unclosed).
+    // consecutive balanced `(...)` blocks starting at `i` (or `n` if unclosed),
+    // honoring `\`-escapes inside `(...)` (`\)` does not close a comment).
     let mut comment_end = vec![usize::MAX; n];
     let mut paren_stack: Vec<usize> = Vec::new();
+    let mut paren_esc = false;
     for (i, &ch) in bytes.iter().enumerate() {
-        if ch == b'(' {
+        if paren_esc {
+            paren_esc = false;
+            continue;
+        }
+        if ch == b'\\' && !paren_stack.is_empty() {
+            paren_esc = true;
+        } else if ch == b'(' {
             paren_stack.push(i);
         } else if ch == b')' {
             if let Some(open) = paren_stack.pop() {
@@ -2073,21 +2080,22 @@ fn push_quote_agnostic_ws_params<'a>(seg: &'a str, push: &mut impl FnMut(&'a str
         }
         default_end
     };
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
     for idx in 0..raw_spans.len() {
         let (s, e) = raw_spans[idx];
         let tok = &seg[s..e];
         if let Some(eq_rel) = tok.find('=') {
-            push(tok);
+            spans.push((s, e));
             let eq_pos = s + eq_rel;
             if eq_pos + 1 < e {
                 let end = finish_val_end(eq_pos + 1, e);
                 if end > e {
-                    push(&seg[s..end]);
+                    spans.push((s, end));
                 }
             } else if idx + 1 < raw_spans.len() {
                 let (ns, ne) = raw_spans[idx + 1];
                 let end = finish_val_end(ns, ne);
-                push(&seg[s..end]);
+                spans.push((s, end));
             }
         } else if idx + 1 < raw_spans.len() {
             let (ns, ne) = raw_spans[idx + 1];
@@ -2095,17 +2103,179 @@ fn push_quote_agnostic_ws_params<'a>(seg: &'a str, push: &mut impl FnMut(&'a str
             if next == "=" && idx + 2 < raw_spans.len() {
                 let (vs, ve) = raw_spans[idx + 2];
                 let end = finish_val_end(vs, ve);
-                push(&seg[s..end]);
+                spans.push((s, end));
             } else if next.starts_with('=') {
                 let end = if ns + 1 < ne {
                     finish_val_end(ns + 1, ne)
                 } else {
                     ne
                 };
-                push(&seg[s..end]);
+                spans.push((s, end));
             }
         }
     }
+
+    // Emit spans under a strict linear `O(L)` byte budget: all non-overlapping
+    // spans (whose total length is `<= 2 * seg.len()`) plus bounded short
+    // overlapping spans from both head and tail (`<= 32 KiB`), preventing
+    // nested `name=( name=( ... )"" )""` inputs from triggering `O(L^2)` heap
+    // or CPU DoS in downstream parameter parsing.
+    const MAX_OVERLAP_BYTES: usize = 32 * 1024;
+    const HALF_OVERLAP_BYTES: usize = MAX_OVERLAP_BYTES / 2;
+    const MAX_OVERLAP_SPAN_LEN: usize = 512;
+    let max_total_bytes = n.saturating_mul(2).saturating_add(MAX_OVERLAP_BYTES);
+    let mut emitted = vec![false; spans.len()];
+    let mut total_emitted = 0usize;
+    let mut head_overlap_emitted = 0usize;
+    let mut tail_overlap_emitted = 0usize;
+    let mut max_end_seen = 0usize;
+    for (idx, &(s, e)) in spans.iter().enumerate() {
+        let len = e.saturating_sub(s);
+        if s >= max_end_seen {
+            if total_emitted.saturating_add(len) <= max_total_bytes {
+                push(&seg[s..e]);
+                emitted[idx] = true;
+                total_emitted += len;
+                max_end_seen = e;
+            }
+        } else if len <= MAX_OVERLAP_SPAN_LEN
+            && head_overlap_emitted.saturating_add(len) <= HALF_OVERLAP_BYTES
+        {
+            push(&seg[s..e]);
+            emitted[idx] = true;
+            head_overlap_emitted += len;
+            total_emitted += len;
+        }
+    }
+    let mut tail_min_start = n;
+    for (idx, &(s, e)) in spans.iter().enumerate().rev() {
+        if emitted[idx] {
+            if s < tail_min_start {
+                tail_min_start = s;
+            }
+            continue;
+        }
+        let len = e.saturating_sub(s);
+        if e <= tail_min_start && total_emitted.saturating_add(len) <= max_total_bytes {
+            push(&seg[s..e]);
+            emitted[idx] = true;
+            total_emitted += len;
+            tail_min_start = s;
+        } else if len <= MAX_OVERLAP_SPAN_LEN
+            && tail_overlap_emitted.saturating_add(len) <= HALF_OVERLAP_BYTES
+        {
+            push(&seg[s..e]);
+            emitted[idx] = true;
+            tail_overlap_emitted += len;
+            total_emitted += len;
+        }
+    }
+}
+
+/// Split header parameters on unquoted `;` AND `,` (matching Apache Tomcat /
+/// Commons FileUpload `ParameterParser.parse(header, new char[]{';', ','})`).
+fn split_header_params_comma(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut quote = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (i, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quote = false;
+            }
+        } else if ch == '"' {
+            quote = true;
+        } else if ch == ';' || ch == ',' {
+            let seg = value[start..i].trim();
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+            start = i + 1;
+        }
+    }
+    let tail = value[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Extract multipart boundary candidates using PHP's `main/rfc1867.c:743-778`
+/// raw `strstr("boundary")` -> `strstr("BOUNDARY")` (plus case-insensitive
+/// fallback), which ignores surrounding quotes and terminates at `,`, `;`, or
+/// closing `"`.
+fn extract_php_rfc1867_boundaries(ct: &str) -> Vec<String> {
+    let extract_from = |start_after_kw: usize| -> Vec<String> {
+        let rest = &ct[start_after_kw..];
+        let Some(eq_rel) = rest.find('=') else {
+            return Vec::new();
+        };
+        let raw_after_eq = &rest[eq_rel + 1..];
+        let after_eq = raw_after_eq.trim_start_matches([' ', '\t']);
+        let mut out = Vec::new();
+        let mut push_cand = |s: &str| {
+            if !s.is_empty() && !out.iter().any(|x: &String| x == s) {
+                out.push(s.to_string());
+            }
+        };
+        if let Some(quoted) = after_eq.strip_prefix('"') {
+            if let Some(end) = quoted.find('"') {
+                push_cand(&quoted[..end]);
+            }
+            let up_to_delim = quoted
+                .split(['"', ';', ','])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches([' ', '\t']);
+            push_cand(up_to_delim);
+        } else {
+            let raw_delim = raw_after_eq.split([';', ',']).next().unwrap_or("");
+            let up_to_delim = after_eq
+                .split([';', ','])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches([' ', '\t']);
+            push_cand(up_to_delim);
+            if let Some(stripped) = up_to_delim.strip_suffix('"') {
+                push_cand(stripped);
+            }
+            if raw_delim != up_to_delim {
+                push_cand(raw_delim);
+            }
+            if let Some(first_ws) = up_to_delim.split_whitespace().next() {
+                push_cand(first_ws);
+            }
+        }
+        out
+    };
+    let mut results = Vec::new();
+    let lower_pos = ct.find("boundary");
+    let upper_pos = ct.find("BOUNDARY");
+    let ci_pos = ct
+        .as_bytes()
+        .windows(8)
+        .position(|w| w.eq_ignore_ascii_case(b"boundary"));
+    let mut seen_pos = [None; 3];
+    let mut seen_len = 0;
+    for pos in [lower_pos, upper_pos, ci_pos].into_iter().flatten() {
+        if !seen_pos[..seen_len].contains(&Some(pos)) {
+            seen_pos[seen_len] = Some(pos);
+            seen_len += 1;
+            for b in extract_from(pos + 8) {
+                if !results.contains(&b) {
+                    results.push(b);
+                }
+            }
+        }
+    }
+    results
 }
 
 /// Isolated header parameter candidate tiers, each with its OWN deduplication
@@ -2311,11 +2481,178 @@ fn collect_header_param_candidates<'a>(value: &'a str) -> HeaderParamTiers<'a> {
     }
 }
 
-/// Unquote a header parameter value (`"..."`, `'...'`, or unquoted), handling
-/// `\` escapes inside quotes (plus RFC 7578 non-backslash-escaped `"..."` up
-/// to the first `"`), leading and trailing RFC 2045 CFWS comments
-/// (`(c) "REAL" (d)`, `(c) REAL (d)`), literal single-quoted RFC 9110 tokens
-/// (`'B'` emits both `B` and `'B'`), and stray trailing quotes.
+/// RFC 2045 §5.1 / Go `mime.ParseMediaType` `isTSpecial` character set.
+#[inline]
+fn is_rfc2045_tspecial(c: char) -> bool {
+    matches!(
+        c,
+        '(' | ')' | '<' | '>' | '@' | ',' | ';' | ':' | '\\' | '"' | '/' | '[' | ']' | '?' | '='
+    )
+}
+
+/// Decode standard Base64 (ignoring optional `=` padding) for RFC 2047 `B`
+/// encoded-words.
+fn decode_rfc2047_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in input.as_bytes() {
+        if b == b'=' {
+            break;
+        }
+        let v = val(b)?;
+        acc = (acc << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Decode RFC 2047 encoded-words (`=?charset?[BQ]?encoded-text?=`) used by
+/// Apache Tomcat / Spring Boot (`MimeUtility.decodeText`) in multipart
+/// `boundary=` and `name=` parameters.
+fn decode_rfc2047_words(s: &str) -> Option<String> {
+    if !s.contains("=?") {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let mut decoded_any = false;
+    let mut prev_was_ew = false;
+    while let Some(pos) = rest.find("=?") {
+        let prefix = &rest[..pos];
+        let after_open = &rest[pos + 2..];
+        let parsed = (|| -> Option<(&str, char, &str, usize)> {
+            let q1 = after_open.find('?')?;
+            let charset_raw = &after_open[..q1];
+            if charset_raw.is_empty() || charset_raw.chars().any(char::is_whitespace) {
+                return None;
+            }
+            let charset = charset_raw.split('*').next().unwrap_or(charset_raw);
+            let after_q1 = &after_open[q1 + 1..];
+            let q2 = after_q1.find('?')?;
+            if q2 != 1 {
+                return None;
+            }
+            let enc = after_q1.as_bytes()[0] as char;
+            if !matches!(enc, 'B' | 'b' | 'Q' | 'q') {
+                return None;
+            }
+            let after_q2 = &after_q1[2..];
+            let close = after_q2.find("?=")?;
+            let payload = &after_q2[..close];
+            if payload.chars().any(char::is_whitespace) {
+                return None;
+            }
+            let consumed = pos + 2 + q1 + 1 + 2 + close + 2;
+            Some((charset, enc, payload, consumed))
+        })();
+        if let Some((charset, enc, payload, consumed)) = parsed {
+            let bytes_opt = match enc {
+                'B' | 'b' => decode_rfc2047_base64(payload),
+                'Q' | 'q' => {
+                    let mut b = Vec::with_capacity(payload.len());
+                    let pb = payload.as_bytes();
+                    let mut i = 0;
+                    while i < pb.len() {
+                        if pb[i] == b'_' {
+                            b.push(b' ');
+                            i += 1;
+                        } else if pb[i] == b'=' && i + 2 < pb.len() {
+                            if let (Some(h), Some(l)) = (
+                                (pb[i + 1] as char).to_digit(16),
+                                (pb[i + 2] as char).to_digit(16),
+                            ) {
+                                b.push(((h << 4) | l) as u8);
+                                i += 3;
+                                continue;
+                            }
+                            b.push(pb[i]);
+                            i += 1;
+                        } else {
+                            b.push(pb[i]);
+                            i += 1;
+                        }
+                    }
+                    Some(b)
+                }
+                _ => None,
+            };
+            if let Some(bytes) = bytes_opt {
+                if let Some(decoded) = decode_rfc2231_charset_bytes(charset, &bytes)
+                    .into_iter()
+                    .next()
+                {
+                    if !(prev_was_ew && prefix.chars().all(char::is_whitespace)) {
+                        out.push_str(prefix);
+                    }
+                    out.push_str(&decoded);
+                    decoded_any = true;
+                    prev_was_ew = true;
+                    rest = &rest[consumed..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(&rest[..pos + 2]);
+        prev_was_ew = false;
+        rest = after_open;
+    }
+    if !decoded_any {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Replace `%22` (case-insensitive) with `"` (Werkzeug `unquote_header_value`).
+fn decode_percent_22(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if i + 2 < bytes.len() && bytes[i] == b'%' && bytes[i + 1] == b'2' && bytes[i + 2] == b'2' {
+            if !changed {
+                out.push_str(&s[..i]);
+                changed = true;
+            }
+            out.push('"');
+            i += 3;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            if changed {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Unquote a header parameter value (`"..."`, `'...'`, `<...>`, or unquoted),
+/// handling full RFC 2045 `\` escapes, `\"`/`\\`-only escapes (Node `busboy`,
+/// Python `compat32`, FastAPI `python-multipart`, PHP, Spring), Go `isTSpecial`
+/// escapes, Apache Tomcat `ParameterParser` raw-between-escaped-quotes, RFC
+/// 7578 non-backslash-escaped `"..."` up to the first `"`, RFC 2047
+/// `=?charset?[BQ]?...?=`, Werkzeug `%22`, leading/trailing RFC 2045 CFWS
+/// comments, literal single-quoted RFC 9110 tokens, and stray trailing quotes.
 fn unquote_param_values(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -2326,23 +2663,52 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
     };
     let v = strip_rfc2045_cfws(raw);
     if let Some(q) = v.chars().next().filter(|&c| c == '"' || c == '\'') {
-        let mut unescaped = String::with_capacity(v.len());
-        let mut chars = v[q.len_utf8()..].chars();
-        while let Some(c) = chars.next() {
+        let mut full = String::with_capacity(v.len());
+        let mut qbs = String::with_capacity(v.len());
+        let mut go_ts = String::with_capacity(v.len());
+        let mut tomcat_end: Option<usize> = None;
+        let rest = &v[q.len_utf8()..];
+        let mut chars = rest.char_indices();
+        while let Some((idx, c)) = chars.next() {
             if c == '\\' {
-                if let Some(n) = chars.next() {
-                    unescaped.push(n);
+                if let Some((_, n)) = chars.next() {
+                    full.push(n);
+                    if n == '\\' || n == q {
+                        qbs.push(n);
+                    } else {
+                        qbs.push('\\');
+                        qbs.push(n);
+                    }
+                    if is_rfc2045_tspecial(n) {
+                        go_ts.push(n);
+                    } else {
+                        go_ts.push('\\');
+                        go_ts.push(n);
+                    }
+                } else {
+                    qbs.push('\\');
+                    go_ts.push('\\');
                 }
             } else if c == q {
+                tomcat_end = Some(idx);
                 break;
             } else {
-                unescaped.push(c);
+                full.push(c);
+                qbs.push(c);
+                go_ts.push(c);
             }
         }
-        push_unique(unescaped);
+        push_unique(full);
         if q == '"' {
-            if let Some(end) = v[1..].find('"') {
-                push_unique(v[1..1 + end].to_string());
+            push_unique(qbs);
+            push_unique(go_ts);
+            if let Some(end) = tomcat_end {
+                push_unique(rest[..end].to_string());
+            } else if !rest.is_empty() {
+                push_unique(rest.to_string());
+            }
+            if let Some(end) = rest.find('"') {
+                push_unique(rest[..end].to_string());
             }
         } else {
             // RFC 9110 treats `'` as an ordinary tchar token byte (e.g.
@@ -2360,6 +2726,28 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
         }
     } else {
         push_unique(v.to_string());
+        if let Some(inner) = v.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+            push_unique(inner.to_string());
+            let mut qbs = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(n) = chars.next() {
+                        if n == '\\' || n == '"' {
+                            qbs.push(n);
+                        } else {
+                            qbs.push('\\');
+                            qbs.push(n);
+                        }
+                    } else {
+                        qbs.push('\\');
+                    }
+                } else {
+                    qbs.push(c);
+                }
+            }
+            push_unique(qbs);
+        }
         let raw_trimmed = raw.trim();
         if raw_trimmed != v {
             push_unique(raw_trimmed.to_string());
@@ -2379,6 +2767,20 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
             push_unique(stripped.trim().to_string());
         }
     }
+    let mut extra: Vec<String> = Vec::new();
+    for cand in &out {
+        if let Some(decoded) = decode_percent_22(cand) {
+            extra.push(decoded);
+        }
+        if let Some(decoded) = decode_rfc2047_words(cand) {
+            extra.push(decoded);
+        }
+    }
+    for decoded in extra {
+        if !decoded.is_empty() && seen.insert(decoded.clone()) {
+            out.push(decoded);
+        }
+    }
     out
 }
 
@@ -2393,18 +2795,21 @@ fn is_strict_rfc9110_param_name(raw_key: &str, expected: &str) -> bool {
 
 #[derive(Clone, Copy)]
 enum Rfc2231UnescapeMode {
-    /// RFC 2045 / Go `mime.ParseMediaType`: unescape any `\c` -> `c`.
+    /// RFC 2045 full quoted-pair unescape: unescape any `\c` -> `c`.
     Full,
     /// Python `email` `_unquotevalue`: unescape only `\\` -> `\` and `\"` -> `"`.
     QuoteBackslashOnly,
+    /// Go `mime.ParseMediaType`: unescape `\c` -> `c` only when `isTSpecial(c)`.
+    GoTSpecialOnly,
 }
 
-/// Unquote an RFC 2231 parameter value (extended or plain) per RFC 2045 / Go
-/// (`Full`) or Python `email` (`QuoteBackslashOnly`), optionally preserving
-/// leading `'` as a literal RFC 2045 token byte.
+/// Unquote an RFC 2231 parameter value (extended or plain) per RFC 2045
+/// (`Full`), Python `email` (`QuoteBackslashOnly`, including `<...>`), or Go
+/// `mime.ParseMediaType` (`GoTSpecialOnly`), optionally preserving leading `'`
+/// as a literal RFC 2045 token byte.
 fn unquote_rfc2231_value(raw: &str, mode: Rfc2231UnescapeMode, strip_squote: bool) -> String {
     let v = strip_rfc2045_cfws(raw);
-    if let Some(rest) = v.strip_prefix('"') {
+    let unescape_str = |rest: &str, stop_at_dq: bool| -> String {
         let mut out = String::with_capacity(rest.len());
         let mut chars = rest.chars();
         while let Some(c) = chars.next() {
@@ -2420,17 +2825,34 @@ fn unquote_rfc2231_value(raw: &str, mode: Rfc2231UnescapeMode, strip_squote: boo
                                 out.push(n);
                             }
                         }
+                        Rfc2231UnescapeMode::GoTSpecialOnly => {
+                            if is_rfc2045_tspecial(n) {
+                                out.push(n);
+                            } else {
+                                out.push('\\');
+                                out.push(n);
+                            }
+                        }
                     }
                 } else {
                     out.push('\\');
                 }
-            } else if c == '"' {
+            } else if stop_at_dq && c == '"' {
                 break;
             } else {
                 out.push(c);
             }
         }
         out
+    };
+    if let Some(rest) = v.strip_prefix('"') {
+        unescape_str(rest, true)
+    } else if matches!(mode, Rfc2231UnescapeMode::QuoteBackslashOnly)
+        && v.starts_with('<')
+        && v.ends_with('>')
+        && v.len() >= 2
+    {
+        unescape_str(&v[1..v.len() - 1], false)
     } else if strip_squote {
         v.strip_prefix('\'')
             .and_then(|s| s.strip_suffix('\''))
@@ -2441,8 +2863,61 @@ fn unquote_rfc2231_value(raw: &str, mode: Rfc2231UnescapeMode, strip_squote: boo
     }
 }
 
-/// Decode raw percent-decoded RFC 2231 bytes under the declared charset
-/// (UTF-8/US-ASCII, ISO-8859-1/Latin-1, Windows-1252/CP1252, UTF-16BE/LE/BOM).
+/// Decode RFC 2152 UTF-7 bytes (`+...[-]` modified Base64 -> UTF-16BE).
+fn decode_utf7_bytes(bytes: &[u8]) -> String {
+    fn b64_val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'-' {
+                out.push('+');
+                i += 1;
+                continue;
+            }
+            let mut acc: u32 = 0;
+            let mut bits: u32 = 0;
+            let mut utf16: Vec<u16> = Vec::new();
+            while i < bytes.len() {
+                if let Some(v) = b64_val(bytes[i]) {
+                    acc = (acc << 6) | (v as u32);
+                    bits += 6;
+                    if bits >= 16 {
+                        bits -= 16;
+                        utf16.push(((acc >> bits) & 0xFFFF) as u16);
+                    }
+                    i += 1;
+                } else {
+                    if bytes[i] == b'-' {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+            for r in char::decode_utf16(utf16) {
+                out.push(r.unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Decode raw percent-decoded RFC 2231 / RFC 2047 bytes under the declared
+/// charset (normalizing `_` to `-`, supporting UTF-8/US-ASCII, ISO-8859-1,
+/// Windows-1252, UTF-16BE/LE/BOM, UTF-32BE/LE/BOM, UTF-7, and EBCDIC CP037).
 fn decode_rfc2231_charset_bytes(charset: &str, bytes: &[u8]) -> Vec<String> {
     const CP1252_80_9F: [char; 32] = [
         '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
@@ -2450,6 +2925,45 @@ fn decode_rfc2231_charset_bytes(charset: &str, bytes: &[u8]) -> Vec<String> {
         '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
         '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
         '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    const CP037_TABLE: [char; 256] = [
+        '\u{0000}', '\u{0001}', '\u{0002}', '\u{0003}', '\u{009C}', '\u{0009}', '\u{0086}',
+        '\u{007F}', '\u{0097}', '\u{008D}', '\u{008E}', '\u{000B}', '\u{000C}', '\u{000D}',
+        '\u{000E}', '\u{000F}', '\u{0010}', '\u{0011}', '\u{0012}', '\u{0013}', '\u{009D}',
+        '\u{0085}', '\u{0008}', '\u{0087}', '\u{0018}', '\u{0019}', '\u{0092}', '\u{008F}',
+        '\u{001C}', '\u{001D}', '\u{001E}', '\u{001F}', '\u{0080}', '\u{0081}', '\u{0082}',
+        '\u{0083}', '\u{0084}', '\u{000A}', '\u{0017}', '\u{001B}', '\u{0088}', '\u{0089}',
+        '\u{008A}', '\u{008B}', '\u{008C}', '\u{0005}', '\u{0006}', '\u{0007}', '\u{0090}',
+        '\u{0091}', '\u{0016}', '\u{0093}', '\u{0094}', '\u{0095}', '\u{0096}', '\u{0004}',
+        '\u{0098}', '\u{0099}', '\u{009A}', '\u{009B}', '\u{0014}', '\u{0015}', '\u{009E}',
+        '\u{001A}', '\u{0020}', '\u{00A0}', '\u{00E2}', '\u{00E4}', '\u{00E0}', '\u{00E1}',
+        '\u{00E3}', '\u{00E5}', '\u{00E7}', '\u{00F1}', '\u{00A2}', '\u{002E}', '\u{003C}',
+        '\u{0028}', '\u{002B}', '\u{007C}', '\u{0026}', '\u{00E9}', '\u{00EA}', '\u{00EB}',
+        '\u{00E8}', '\u{00ED}', '\u{00EE}', '\u{00EF}', '\u{00EC}', '\u{00DF}', '\u{0021}',
+        '\u{0024}', '\u{002A}', '\u{0029}', '\u{003B}', '\u{00AC}', '\u{002D}', '\u{002F}',
+        '\u{00C2}', '\u{00C4}', '\u{00C0}', '\u{00C1}', '\u{00C3}', '\u{00C5}', '\u{00C7}',
+        '\u{00D1}', '\u{00A6}', '\u{002C}', '\u{0025}', '\u{005F}', '\u{003E}', '\u{003F}',
+        '\u{00F8}', '\u{00C9}', '\u{00CA}', '\u{00CB}', '\u{00C8}', '\u{00CD}', '\u{00CE}',
+        '\u{00CF}', '\u{00CC}', '\u{0060}', '\u{003A}', '\u{0023}', '\u{0040}', '\u{0027}',
+        '\u{003D}', '\u{0022}', '\u{00D8}', '\u{0061}', '\u{0062}', '\u{0063}', '\u{0064}',
+        '\u{0065}', '\u{0066}', '\u{0067}', '\u{0068}', '\u{0069}', '\u{00AB}', '\u{00BB}',
+        '\u{00F0}', '\u{00FD}', '\u{00FE}', '\u{00B1}', '\u{00B0}', '\u{006A}', '\u{006B}',
+        '\u{006C}', '\u{006D}', '\u{006E}', '\u{006F}', '\u{0070}', '\u{0071}', '\u{0072}',
+        '\u{00AA}', '\u{00BA}', '\u{00E6}', '\u{00B8}', '\u{00C6}', '\u{00A4}', '\u{00B5}',
+        '\u{007E}', '\u{0073}', '\u{0074}', '\u{0075}', '\u{0076}', '\u{0077}', '\u{0078}',
+        '\u{0079}', '\u{007A}', '\u{00A1}', '\u{00BF}', '\u{00D0}', '\u{00DD}', '\u{00DE}',
+        '\u{00AE}', '\u{005E}', '\u{00A3}', '\u{00A5}', '\u{00B7}', '\u{00A9}', '\u{00A7}',
+        '\u{00B6}', '\u{00BC}', '\u{00BD}', '\u{00BE}', '\u{005B}', '\u{005D}', '\u{00AF}',
+        '\u{00A8}', '\u{00B4}', '\u{00D7}', '\u{007B}', '\u{0041}', '\u{0042}', '\u{0043}',
+        '\u{0044}', '\u{0045}', '\u{0046}', '\u{0047}', '\u{0048}', '\u{0049}', '\u{00AD}',
+        '\u{00F4}', '\u{00F6}', '\u{00F2}', '\u{00F3}', '\u{00F5}', '\u{007D}', '\u{004A}',
+        '\u{004B}', '\u{004C}', '\u{004D}', '\u{004E}', '\u{004F}', '\u{0050}', '\u{0051}',
+        '\u{0052}', '\u{00B9}', '\u{00FB}', '\u{00FC}', '\u{00F9}', '\u{00FA}', '\u{00FF}',
+        '\u{005C}', '\u{00F7}', '\u{0053}', '\u{0054}', '\u{0055}', '\u{0056}', '\u{0057}',
+        '\u{0058}', '\u{0059}', '\u{005A}', '\u{00B2}', '\u{00D4}', '\u{00D6}', '\u{00D2}',
+        '\u{00D3}', '\u{00D5}', '\u{0030}', '\u{0031}', '\u{0032}', '\u{0033}', '\u{0034}',
+        '\u{0035}', '\u{0036}', '\u{0037}', '\u{0038}', '\u{0039}', '\u{00B3}', '\u{00DB}',
+        '\u{00DC}', '\u{00D9}', '\u{00DA}', '\u{009F}',
     ];
     let decode_utf16 = |data: &[u8], big_endian: bool| -> String {
         let units = data.as_chunks::<2>().0.iter().map(|&pair| {
@@ -2464,16 +2978,32 @@ fn decode_rfc2231_charset_bytes(charset: &str, bytes: &[u8]) -> Vec<String> {
             .collect();
         s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_string()
     };
+    let decode_utf32 = |data: &[u8], big_endian: bool| -> String {
+        let s: String = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&quad| {
+                let code = if big_endian {
+                    u32::from_be_bytes(quad)
+                } else {
+                    u32::from_le_bytes(quad)
+                };
+                char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
+            })
+            .collect();
+        s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_string()
+    };
 
-    let lower = charset.trim().to_ascii_lowercase();
-    match lower.as_str() {
+    let norm = charset.trim().to_ascii_lowercase().replace('_', "-");
+    match norm.as_str() {
         "" | "utf-8" | "utf8" | "us-ascii" | "ascii" => {
             vec![String::from_utf8_lossy(bytes).into_owned()]
         }
-        "iso-8859-1" | "iso_8859-1" | "iso8859-1" | "latin-1" | "latin1" | "l1" => {
+        "iso-8859-1" | "iso8859-1" | "latin-1" | "latin1" | "l1" => {
             vec![bytes.iter().map(|&b| b as char).collect()]
         }
-        "windows-1252" | "cp1252" | "x-cp1252" => {
+        "windows-1252" | "cp1252" | "cp-1252" | "x-cp1252" => {
             let s: String = bytes
                 .iter()
                 .map(|&b| {
@@ -2486,8 +3016,8 @@ fn decode_rfc2231_charset_bytes(charset: &str, bytes: &[u8]) -> Vec<String> {
                 .collect();
             vec![s]
         }
-        "utf-16be" | "utf16be" => vec![decode_utf16(bytes, true)],
-        "utf-16le" | "utf16le" => vec![decode_utf16(bytes, false)],
+        "utf-16be" | "utf-16-be" | "utf16be" => vec![decode_utf16(bytes, true)],
+        "utf-16le" | "utf-16-le" | "utf16le" => vec![decode_utf16(bytes, false)],
         "utf-16" | "utf16" => {
             if bytes.starts_with(&[0xFE, 0xFF]) {
                 vec![decode_utf16(&bytes[2..], true)]
@@ -2497,16 +3027,31 @@ fn decode_rfc2231_charset_bytes(charset: &str, bytes: &[u8]) -> Vec<String> {
                 vec![decode_utf16(bytes, true), decode_utf16(bytes, false)]
             }
         }
+        "utf-32be" | "utf-32-be" | "utf32be" => vec![decode_utf32(bytes, true)],
+        "utf-32le" | "utf-32-le" | "utf32le" => vec![decode_utf32(bytes, false)],
+        "utf-32" | "utf32" => {
+            if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+                vec![decode_utf32(&bytes[4..], true)]
+            } else if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+                vec![decode_utf32(&bytes[4..], false)]
+            } else {
+                vec![decode_utf32(bytes, true), decode_utf32(bytes, false)]
+            }
+        }
+        "utf-7" | "utf7" => vec![decode_utf7_bytes(bytes)],
+        "cp037" | "cp-037" | "ibm037" | "ibm-037" | "ebcdic-cp-us" | "037" | "csibm037" => {
+            vec![bytes.iter().map(|&b| CP037_TABLE[b as usize]).collect()]
+        }
         _ => vec![String::from_utf8_lossy(bytes).into_owned()],
     }
 }
 
-/// Strip ALL RFC 2045 comments `(...)` and ASCII whitespace from a raw
-/// parameter key and classify it as an RFC 2231 `base*=`, `base*N=`, or
-/// `base*N*=` key. Returns `(kind, is_strict_clean_key)` where
-/// `is_strict_clean_key` is true iff `raw_key` has no whitespace or CFWS
-/// comments anywhere (`boundary*=`, `boundary*0=`, never `boundary*(c)=` or
-/// `boundary *0=`).
+/// Strip ALL RFC 2045 comments `(...)` and Unicode whitespace (matching Go
+/// `mime.ParseMediaType` `unicode.IsSpace`) from a raw parameter key and
+/// classify it as an RFC 2231 `base*=`, `base*N=`, or `base*N*=` key.
+/// Returns `(kind, is_strict_clean_key)` where `is_strict_clean_key` is true
+/// iff `raw_key` has no trailing/internal whitespace, Unicode whitespace, or
+/// CFWS comments.
 enum Rfc2231KeyKind {
     SingleExt,
     Section {
@@ -2524,27 +3069,27 @@ fn parse_rfc2231_param_key(raw_key: &str, base_name: &str) -> Option<(Rfc2231Key
     let mut depth = 0usize;
     let mut escaped = false;
     let mut has_ws_or_cfws = false;
-    for b in raw_key.bytes() {
+    for ch in raw_key.chars() {
         if escaped {
             escaped = false;
             continue;
         }
         if depth > 0 {
             has_ws_or_cfws = true;
-            if b == b'\\' {
+            if ch == '\\' {
                 escaped = true;
-            } else if b == b'(' {
+            } else if ch == '(' {
                 depth += 1;
-            } else if b == b')' {
+            } else if ch == ')' {
                 depth -= 1;
             }
-        } else if b == b'(' {
+        } else if ch == '(' {
             has_ws_or_cfws = true;
             depth = 1;
-        } else if b.is_ascii_whitespace() {
+        } else if ch.is_whitespace() {
             has_ws_or_cfws = true;
         } else {
-            clean.push(b as char);
+            clean.push(ch);
         }
     }
     let base_len = base_name.len();
@@ -2555,14 +3100,15 @@ fn parse_rfc2231_param_key(raw_key: &str, base_name: &str) -> Option<(Rfc2231Key
         return None;
     }
     let after_star = clean[base_len..].strip_prefix('*')?;
-    // Allow leading whitespace only for the strict-key check (matching
-    // `is_strict_rfc9110_param_name`), rejecting trailing/internal WS or CFWS.
+    // Allow leading ASCII whitespace only for the strict-key check (matching
+    // `is_strict_rfc9110_param_name`), rejecting trailing/internal WS, non-ASCII
+    // Unicode whitespace (routed to `relaxed`), or CFWS comments.
+    let trimmed_ascii = raw_key.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let is_strict_clean_key = !has_ws_or_cfws
-        || (raw_key.trim_start().len() == clean.len()
-            && !raw_key
-                .trim_start()
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')')));
+        || (trimmed_ascii.len() == clean.len()
+            && !trimmed_ascii
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '(' | ')')));
     if after_star.is_empty() {
         return Some((Rfc2231KeyKind::SingleExt, is_strict_clean_key));
     }
@@ -2783,6 +3329,7 @@ fn decode_rfc2231_param_groups(params: &[&str], base_name: &str) -> Rfc2231Decod
                 for mode in [
                     Rfc2231UnescapeMode::Full,
                     Rfc2231UnescapeMode::QuoteBackslashOnly,
+                    Rfc2231UnescapeMode::GoTSpecialOnly,
                 ] {
                     for strip_squote in [false, true] {
                         if let Some((cs, bytes)) =
@@ -2796,12 +3343,25 @@ fn decode_rfc2231_param_groups(params: &[&str], base_name: &str) -> Rfc2231Decod
                     }
                 }
                 for unquoted in unquote_param_values(v) {
-                    let (cs, encoded) = unquoted
+                    if let Some((cs, encoded)) = unquoted
                         .split_once('\'')
                         .and_then(|(c, rest)| rest.split_once('\'').map(|(_, val)| (c, val)))
-                        .unwrap_or(("", unquoted.as_str()));
-                    let (decoded, _) = decode_urlencoded_with_spans(encoded.as_bytes(), false);
-                    cands.extend(decode_rfc2231_charset_bytes(cs, &decoded));
+                    {
+                        let (decoded, _) = decode_urlencoded_with_spans(encoded.as_bytes(), false);
+                        cands.extend(decode_rfc2231_charset_bytes(cs, &decoded));
+                    } else {
+                        // Python `email` `compat32` (`decode_rfc2231(unquote(val))`)
+                        // percent-decodes `%27` BEFORE splitting on `'`
+                        // (e.g. `name*=utf-8%27%27password`).
+                        let (decoded, _) = decode_urlencoded_with_spans(unquoted.as_bytes(), false);
+                        if let Some((cs, payload)) = split_rfc2231_charset_prefix_bytes(&decoded) {
+                            if !payload.is_empty() {
+                                cands.extend(decode_rfc2231_charset_bytes(cs, payload));
+                            }
+                        } else {
+                            cands.extend(decode_rfc2231_charset_bytes("", &decoded));
+                        }
+                    }
                 }
                 if is_strict_key {
                     push_into(&mut out.ext_strict, &mut seen_ext, cands);
@@ -2837,6 +3397,7 @@ fn decode_rfc2231_param_groups(params: &[&str], base_name: &str) -> Rfc2231Decod
                     for mode in [
                         Rfc2231UnescapeMode::Full,
                         Rfc2231UnescapeMode::QuoteBackslashOnly,
+                        Rfc2231UnescapeMode::GoTSpecialOnly,
                     ] {
                         for strip_squote in [false, true] {
                             let mut combined: Vec<u8> = Vec::new();
@@ -2904,6 +3465,12 @@ fn decode_rfc2231_param_groups(params: &[&str], base_name: &str) -> Rfc2231Decod
         let mut seqs: Vec<Vec<(usize, bool, &str)>> = Vec::new();
         // 1. All occurrences in `(sec_idx, order)` order (Python concatenation).
         seqs.push(sorted.iter().map(|&(s, _, e, v)| (s, e, v)).collect());
+        // 1b. Original header scan order when section indices appear out of
+        //     order (`name*1=pass; name*0=word` — Werkzeug `parse_options_header`).
+        let is_out_of_order = secs.windows(2).any(|w| w[0].0 > w[1].0);
+        if is_out_of_order {
+            seqs.push(secs.iter().map(|&(s, _, e, v)| (s, e, v)).collect());
+        }
         // 2. First-per-section and last-per-section if duplicates exist.
         let has_dups = sorted.windows(2).any(|w| w[0].0 == w[1].0);
         if has_dups {
@@ -2930,6 +3497,7 @@ fn decode_rfc2231_param_groups(params: &[&str], base_name: &str) -> Rfc2231Decod
             for mode in [
                 Rfc2231UnescapeMode::QuoteBackslashOnly,
                 Rfc2231UnescapeMode::Full,
+                Rfc2231UnescapeMode::GoTSpecialOnly,
             ] {
                 for strip_squote in [false, true] {
                     if !any_encoded {
@@ -3144,22 +3712,23 @@ struct BoundaryTierPool {
 
 impl BoundaryTierPool {
     fn push_value(&mut self, raw_val: &str) {
-        let mut group = Vec::new();
-        for boundary in unquote_param_values(raw_val) {
-            if !boundary.is_empty() && self.seen.insert(boundary.clone()) {
-                group.push(boundary);
-            }
-        }
-        if !group.is_empty() {
-            self.groups.push(group);
-        }
+        self.push_group(unquote_param_values(raw_val));
     }
 
     fn push_group(&mut self, cands: Vec<String>) {
         let mut group = Vec::new();
         for boundary in cands {
             if !boundary.is_empty() && self.seen.insert(boundary.clone()) {
-                group.push(boundary);
+                group.push(boundary.clone());
+            }
+            // Python `email` `get_boundary()` applies `.rstrip()` on quoted
+            // boundaries (e.g. `boundary="REAL "` -> `REAL`).
+            let rtrimmed = boundary.trim_end();
+            if !rtrimmed.is_empty()
+                && rtrimmed.len() < boundary.len()
+                && self.seen.insert(rtrimmed.to_string())
+            {
+                group.push(rtrimmed.to_string());
             }
         }
         if !group.is_empty() {
@@ -3175,11 +3744,14 @@ const MAX_MULTIPART_BOUNDARIES: usize = 16;
 
 /// Extracted candidate multipart boundaries partitioned into fully isolated,
 /// per-tier-deduplicated pools so neither `boundary =` / `boundary(c)=` /
-/// `boundary= f1` / `boundary=" "` decoys, cross-mode `seen` poisoning,
-/// whitespace pseudo-parameters, quote-parity decoys, nor RFC 2231
-/// continuations can evict a genuine boundary.
+/// `boundary= f1` / `boundary=" "` / uppercase `BOUNDARY=` decoys, cross-mode
+/// `seen` poisoning, cross-slice RFC 2231 eviction, whitespace pseudo-params,
+/// nor quote-parity decoys can evict a genuine boundary.
 struct MultipartBoundaryTiers {
     strict_primary: Vec<Vec<String>>,
+    lowercase_boundary_primary: Vec<Vec<String>>,
+    php_raw_strstr: Vec<Vec<String>>,
+    tomcat_comma: Vec<Vec<String>>,
     quoted_ws_primary: Vec<Vec<String>>,
     leading_ws_primary: Vec<Vec<String>>,
     cfws_relaxed_primary: Vec<Vec<String>>,
@@ -3193,8 +3765,12 @@ struct MultipartBoundaryTiers {
     quoted_relaxed: Vec<Vec<String>>,
     v3_quoted_strict: Vec<Vec<String>>,
     v3_quoted_relaxed: Vec<Vec<String>>,
-    rfc2231_cont_strict: Vec<Vec<String>>,
-    rfc2231_ext_strict: Vec<Vec<String>>,
+    rfc2231_cfws_cont: Vec<Vec<String>>,
+    rfc2231_cfws_ext: Vec<Vec<String>>,
+    rfc2231_quoted_cont: Vec<Vec<String>>,
+    rfc2231_quoted_ext: Vec<Vec<String>>,
+    rfc2231_noesc_cont: Vec<Vec<String>>,
+    rfc2231_noesc_ext: Vec<Vec<String>>,
     rfc2231_relaxed: Vec<Vec<String>>,
     ws_strict: Vec<Vec<String>>,
     ws_relaxed: Vec<Vec<String>>,
@@ -3212,6 +3788,9 @@ struct MultipartBoundaryTiers {
 /// value into isolated per-parameter tiers in `O(P)` time.
 fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTiers {
     let mut strict_primary = BoundaryTierPool::default();
+    let mut lowercase_boundary_primary = BoundaryTierPool::default();
+    let mut php_raw_strstr = BoundaryTierPool::default();
+    let mut tomcat_comma = BoundaryTierPool::default();
     let mut quoted_ws_primary = BoundaryTierPool::default();
     let mut leading_ws_primary = BoundaryTierPool::default();
     let mut cfws_relaxed_primary = BoundaryTierPool::default();
@@ -3225,8 +3804,12 @@ fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTier
     let mut quoted_relaxed = BoundaryTierPool::default();
     let mut v3_quoted_strict = BoundaryTierPool::default();
     let mut v3_quoted_relaxed = BoundaryTierPool::default();
-    let mut rfc2231_cont_strict = BoundaryTierPool::default();
-    let mut rfc2231_ext_strict = BoundaryTierPool::default();
+    let mut rfc2231_cfws_cont = BoundaryTierPool::default();
+    let mut rfc2231_cfws_ext = BoundaryTierPool::default();
+    let mut rfc2231_quoted_cont = BoundaryTierPool::default();
+    let mut rfc2231_quoted_ext = BoundaryTierPool::default();
+    let mut rfc2231_noesc_cont = BoundaryTierPool::default();
+    let mut rfc2231_noesc_ext = BoundaryTierPool::default();
     let mut rfc2231_relaxed = BoundaryTierPool::default();
     let mut ws_strict = BoundaryTierPool::default();
     let mut ws_relaxed = BoundaryTierPool::default();
@@ -3238,6 +3821,11 @@ fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTier
     let mut closed_eq_dirty = BoundaryTierPool::default();
     let mut tail_clean = BoundaryTierPool::default();
     let mut tail_dirty = BoundaryTierPool::default();
+
+    let php_cands = extract_php_rfc1867_boundaries(content_type);
+    if !php_cands.is_empty() {
+        php_raw_strstr.push_group(php_cands);
+    }
 
     let push_split_params = |params: &[&str],
                              cfws_only_split: bool,
@@ -3275,22 +3863,53 @@ fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTier
     let tiers = collect_header_param_candidates(content_type);
 
     // Track exact byte spans emitted by `rfc_cfws_primary` so secondary modes
-    // (`noesc_*`, `rfc_quoted`) only consume their bounded slots on parameters
-    // newly uncovered beyond `rfc_cfws_primary` (preventing ordinary top-level
-    // `boundary=f1..` parameters from starving secondary cap-2 pools, without
-    // ever allowing value-based poisoning).
+    // (`noesc_*`, `rfc_quoted`, `tomcat_comma`) only consume their bounded
+    // slots on parameters newly uncovered beyond `rfc_cfws_primary`.
     let rfc_cfws_spans: HashSet<(usize, usize)> = tiers
         .rfc_cfws_primary
         .iter()
         .map(|s| (s.as_ptr() as usize, s.len()))
         .collect();
 
+    // Apache Tomcat / Commons FileUpload comma-delimited parameters
+    // (`multipart/form-data,boundary=REAL` and `multipart/form-data; x=1,boundary=REAL`).
+    if content_type.contains(',') {
+        let comma_params = split_header_params_comma(content_type);
+        for &param in &comma_params {
+            if rfc_cfws_spans.contains(&(param.as_ptr() as usize, param.len())) {
+                continue;
+            }
+            if let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('='))
+            {
+                if strip_rfc2045_cfws(k).eq_ignore_ascii_case("boundary") {
+                    tomcat_comma.push_value(v);
+                }
+            }
+        }
+        let decoded_comma = decode_rfc2231_param_groups(&comma_params, "boundary");
+        for group in decoded_comma
+            .cont_strict
+            .into_iter()
+            .chain(decoded_comma.ext_strict)
+            .chain(decoded_comma.relaxed)
+        {
+            tomcat_comma.push_group(group);
+        }
+    }
+
     for &param in &tiers.rfc_cfws_primary {
         let Some((k, v)) = split_param_key_val_cfws(param) else {
             continue;
         };
-        if !strip_rfc2045_cfws(k).eq_ignore_ascii_case("boundary") {
+        let stripped_k = strip_rfc2045_cfws(k);
+        if !stripped_k.eq_ignore_ascii_case("boundary") {
             continue;
+        }
+        // PHP `main/rfc1867.c:743-754` prefers exact lowercase `"boundary"`
+        // before falling back to case-insensitive search; isolate it so
+        // uppercase `BOUNDARY=` decoys can never evict lowercase `boundary=`.
+        if stripped_k == "boundary" {
+            lowercase_boundary_primary.push_value(v);
         }
         if !is_strict_rfc9110_param_name(k, "boundary") {
             cfws_relaxed_primary.push_value(v);
@@ -3376,22 +3995,49 @@ fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTier
     );
 
     // Decode RFC 2231 `boundary*=` and `boundary*0`..`boundary*N` continuations
-    // per isolated tier first (so no cross-tier section poisoning occurs), into
-    // isolated strict-continuation, strict-extended, and relaxed pools.
+    // per slice family (CFWS, comment-agnostic quoted, and noesc) into separate
+    // isolated pools so slice 0 (`rfc_cfws`) and slices 4-5 (`noesc_*`) can
+    // never evict slice 2 (`rfc_quoted`, e.g. Werkzeug/Flask).
     for slice in [
         tiers.rfc_cfws_primary.as_slice(),
         tiers.v3_cfws_primary.as_slice(),
+    ] {
+        let decoded = decode_rfc2231_param_groups(slice, "boundary");
+        for group in decoded.cont_strict {
+            rfc2231_cfws_cont.push_group(group);
+        }
+        for group in decoded.ext_strict {
+            rfc2231_cfws_ext.push_group(group);
+        }
+        for group in decoded.relaxed {
+            rfc2231_relaxed.push_group(group);
+        }
+    }
+    for slice in [
         tiers.rfc_quoted_primary.as_slice(),
         tiers.v3_quoted_primary.as_slice(),
+    ] {
+        let decoded = decode_rfc2231_param_groups(slice, "boundary");
+        for group in decoded.cont_strict {
+            rfc2231_quoted_cont.push_group(group);
+        }
+        for group in decoded.ext_strict {
+            rfc2231_quoted_ext.push_group(group);
+        }
+        for group in decoded.relaxed {
+            rfc2231_relaxed.push_group(group);
+        }
+    }
+    for slice in [
         tiers.noesc_cfws_primary.as_slice(),
         tiers.noesc_quoted_primary.as_slice(),
     ] {
         let decoded = decode_rfc2231_param_groups(slice, "boundary");
         for group in decoded.cont_strict {
-            rfc2231_cont_strict.push_group(group);
+            rfc2231_noesc_cont.push_group(group);
         }
         for group in decoded.ext_strict {
-            rfc2231_ext_strict.push_group(group);
+            rfc2231_noesc_ext.push_group(group);
         }
         for group in decoded.relaxed {
             rfc2231_relaxed.push_group(group);
@@ -3441,6 +4087,9 @@ fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTier
 
     MultipartBoundaryTiers {
         strict_primary: strict_primary.groups,
+        lowercase_boundary_primary: lowercase_boundary_primary.groups,
+        php_raw_strstr: php_raw_strstr.groups,
+        tomcat_comma: tomcat_comma.groups,
         quoted_ws_primary: quoted_ws_primary.groups,
         leading_ws_primary: leading_ws_primary.groups,
         cfws_relaxed_primary: cfws_relaxed_primary.groups,
@@ -3454,8 +4103,12 @@ fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTier
         quoted_relaxed: quoted_relaxed.groups,
         v3_quoted_strict: v3_quoted_strict.groups,
         v3_quoted_relaxed: v3_quoted_relaxed.groups,
-        rfc2231_cont_strict: rfc2231_cont_strict.groups,
-        rfc2231_ext_strict: rfc2231_ext_strict.groups,
+        rfc2231_cfws_cont: rfc2231_cfws_cont.groups,
+        rfc2231_cfws_ext: rfc2231_cfws_ext.groups,
+        rfc2231_quoted_cont: rfc2231_quoted_cont.groups,
+        rfc2231_quoted_ext: rfc2231_quoted_ext.groups,
+        rfc2231_noesc_cont: rfc2231_noesc_cont.groups,
+        rfc2231_noesc_ext: rfc2231_noesc_ext.groups,
         rfc2231_relaxed: rfc2231_relaxed.groups,
         ws_strict: ws_strict.groups,
         ws_relaxed: ws_relaxed.groups,
@@ -3471,18 +4124,22 @@ fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTier
 }
 
 /// Unfold continuation lines (any C `isspace`: SP, HTAB, VT, FF, matching
-/// `variables/multipart.rs`) and extract ALL candidate field names (`name=`,
-/// RFC 5987 `name*=`, and RFC 2231 `name*0`/`name*0*` continuations) across
-/// ALL `Content-Disposition` headers in a part in `O(P)` time.
+/// `variables/multipart.rs`, plus colon-less continuation lines matching PHP
+/// `main/rfc1867.c:427-441`) and extract ALL candidate field names (`name=`,
+/// RFC 5987 `name*=`, RFC 2231 `name*0`/`name*0*` continuations, RFC 2047
+/// `=?...?=`, Tomcat comma-delimited params, and trimmed names) across ALL
+/// `Content-Disposition` headers in a part in `O(P)` time.
 fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(headers);
     let mut logical_lines: Vec<String> = Vec::new();
     for raw_line in text.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line
-            .bytes()
-            .next()
-            .is_some_and(|b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c))
+        if !line.is_empty()
+            && (line
+                .bytes()
+                .next()
+                .is_some_and(|b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c))
+                || !line.contains(':'))
         {
             if let Some(last) = logical_lines.last_mut() {
                 last.push(' ');
@@ -3496,7 +4153,13 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
     let mut push_unique = |cand: String| {
         if !cand.is_empty() && seen.insert(cand.clone()) {
-            names.push(cand);
+            names.push(cand.clone());
+        }
+        // Apache Tomcat / Commons FileUpload (`FileUploadBase.java:192`) trims
+        // leading and trailing whitespace from extracted `name` values.
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() && trimmed.len() < cand.len() && seen.insert(trimmed.to_string()) {
+            names.push(trimmed.to_string());
         }
     };
     for line in logical_lines {
@@ -3507,13 +4170,19 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
             continue;
         }
         let tiers = collect_header_param_candidates(hdr_val);
-        let tier_slices: [&[&str]; 11] = [
+        let comma_params = if hdr_val.contains(',') {
+            split_header_params_comma(hdr_val)
+        } else {
+            Vec::new()
+        };
+        let tier_slices: [&[&str]; 12] = [
             tiers.rfc_cfws_primary.as_slice(),
             tiers.v3_cfws_primary.as_slice(),
             tiers.noesc_cfws_primary.as_slice(),
             tiers.noesc_quoted_primary.as_slice(),
             tiers.rfc_quoted_primary.as_slice(),
             tiers.v3_quoted_primary.as_slice(),
+            comma_params.as_slice(),
             tiers.ws_fallback.as_slice(),
             tiers.anomaly_fallback.as_slice(),
             tiers.parity_fallback.as_slice(),
@@ -3581,6 +4250,17 @@ fn find_multipart_header_body_split(part: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// Find the first strict CRLF header/body split (`\r\n\r\n`, or leading
+/// `\r\n`) inside a multipart part (matching Apache Tomcat `MultipartStream`
+/// `HEADER_SEPARATOR = "\r\n\r\n"` so an earlier bare `\n\n` in a malformed
+/// header cannot hide a later `Content-Disposition` header).
+fn find_multipart_strict_crlf_header_body_split(part: &[u8]) -> Option<(usize, usize)> {
+    if part.starts_with(b"\r\n") {
+        return Some((0, 2));
+    }
+    wafi_common::find::sub(part, b"\r\n\r\n").map(|pos| (pos, pos + 4))
+}
+
 /// Multipart body redactor across all candidate `Content-Type` headers,
 /// reading structure from immutable `raw` and writing `*` masks into `out`:
 /// applies `variables/multipart.rs` spans first, then scans up to
@@ -3615,17 +4295,26 @@ fn mask_multipart_bodies_into(
             }
         }
     }
+    // Cap variants per merged group (`O(1)` lookup and zero unbounded growth
+    // under comma-flooded `boundary='a'!1..N` headers); all pools are then
+    // scanned together in a single `O(|raw|)` pass over the body.
+    const MAX_VARIANTS_PER_GROUP: usize = 8;
     let push_groups =
         |groups: Vec<Vec<String>>, pool: &mut Vec<Vec<String>>, cap: usize, rev: bool| {
             let mut add = |g: Vec<String>| {
                 if let Some(existing) = pool.iter_mut().find(|e| e[0] == g[0]) {
                     for variant in g {
+                        if existing.len() >= MAX_VARIANTS_PER_GROUP {
+                            break;
+                        }
                         if !existing.contains(&variant) {
                             existing.push(variant);
                         }
                     }
                 } else if pool.len() < cap {
-                    pool.push(g);
+                    let mut bounded = g;
+                    bounded.truncate(MAX_VARIANTS_PER_GROUP);
+                    pool.push(bounded);
                 }
             };
             if rev {
@@ -3640,6 +4329,12 @@ fn mask_multipart_bodies_into(
         };
     let mut strict_head: Vec<Vec<String>> = Vec::new();
     let mut strict_tail: Vec<Vec<String>> = Vec::new();
+    let mut lowercase_head: Vec<Vec<String>> = Vec::new();
+    let mut lowercase_tail: Vec<Vec<String>> = Vec::new();
+    let mut php_raw_head: Vec<Vec<String>> = Vec::new();
+    let mut php_raw_tail: Vec<Vec<String>> = Vec::new();
+    let mut tomcat_comma_head: Vec<Vec<String>> = Vec::new();
+    let mut tomcat_comma_tail: Vec<Vec<String>> = Vec::new();
     let mut quoted_ws_head: Vec<Vec<String>> = Vec::new();
     let mut quoted_ws_tail: Vec<Vec<String>> = Vec::new();
     let mut leading_ws_head: Vec<Vec<String>> = Vec::new();
@@ -3666,10 +4361,18 @@ fn mask_multipart_bodies_into(
     let mut v3_quoted_strict_tail: Vec<Vec<String>> = Vec::new();
     let mut v3_quoted_relaxed_head: Vec<Vec<String>> = Vec::new();
     let mut v3_quoted_relaxed_tail: Vec<Vec<String>> = Vec::new();
-    let mut rfc2231_cont_head: Vec<Vec<String>> = Vec::new();
-    let mut rfc2231_cont_tail: Vec<Vec<String>> = Vec::new();
-    let mut rfc2231_ext_head: Vec<Vec<String>> = Vec::new();
-    let mut rfc2231_ext_tail: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_cfws_cont_head: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_cfws_cont_tail: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_cfws_ext_head: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_cfws_ext_tail: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_quoted_cont_head: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_quoted_cont_tail: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_quoted_ext_head: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_quoted_ext_tail: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_noesc_cont_head: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_noesc_cont_tail: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_noesc_ext_head: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_noesc_ext_tail: Vec<Vec<String>> = Vec::new();
     let mut rfc2231_relaxed_head: Vec<Vec<String>> = Vec::new();
     let mut rfc2231_relaxed_tail: Vec<Vec<String>> = Vec::new();
     let mut ws_strict_head: Vec<Vec<String>> = Vec::new();
@@ -3696,6 +4399,14 @@ fn mask_multipart_bodies_into(
     for &ct in content_types {
         let tiers = extract_all_multipart_boundaries(ct);
         push_groups(tiers.strict_primary, &mut strict_head, head_cap, false);
+        push_groups(
+            tiers.lowercase_boundary_primary,
+            &mut lowercase_head,
+            4,
+            false,
+        );
+        push_groups(tiers.php_raw_strstr, &mut php_raw_head, 2, false);
+        push_groups(tiers.tomcat_comma, &mut tomcat_comma_head, 2, false);
         push_groups(tiers.quoted_ws_primary, &mut quoted_ws_head, 2, false);
         push_groups(tiers.leading_ws_primary, &mut leading_ws_head, 2, false);
         push_groups(tiers.cfws_relaxed_primary, &mut relaxed_head, 2, false);
@@ -3734,8 +4445,37 @@ fn mask_multipart_bodies_into(
             2,
             false,
         );
-        push_groups(tiers.rfc2231_cont_strict, &mut rfc2231_cont_head, 4, false);
-        push_groups(tiers.rfc2231_ext_strict, &mut rfc2231_ext_head, 4, false);
+        push_groups(
+            tiers.rfc2231_cfws_cont,
+            &mut rfc2231_cfws_cont_head,
+            4,
+            false,
+        );
+        push_groups(tiers.rfc2231_cfws_ext, &mut rfc2231_cfws_ext_head, 4, false);
+        push_groups(
+            tiers.rfc2231_quoted_cont,
+            &mut rfc2231_quoted_cont_head,
+            4,
+            false,
+        );
+        push_groups(
+            tiers.rfc2231_quoted_ext,
+            &mut rfc2231_quoted_ext_head,
+            4,
+            false,
+        );
+        push_groups(
+            tiers.rfc2231_noesc_cont,
+            &mut rfc2231_noesc_cont_head,
+            2,
+            false,
+        );
+        push_groups(
+            tiers.rfc2231_noesc_ext,
+            &mut rfc2231_noesc_ext_head,
+            2,
+            false,
+        );
         push_groups(tiers.rfc2231_relaxed, &mut rfc2231_relaxed_head, 4, false);
         push_groups(tiers.ws_strict, &mut ws_strict_head, 2, false);
         push_groups(tiers.ws_relaxed, &mut ws_relaxed_head, 2, false);
@@ -3751,6 +4491,14 @@ fn mask_multipart_bodies_into(
     for &ct in content_types.iter().rev() {
         let tiers = extract_all_multipart_boundaries(ct);
         push_groups(tiers.strict_primary, &mut strict_tail, tail_cap, true);
+        push_groups(
+            tiers.lowercase_boundary_primary,
+            &mut lowercase_tail,
+            4,
+            true,
+        );
+        push_groups(tiers.php_raw_strstr, &mut php_raw_tail, 2, true);
+        push_groups(tiers.tomcat_comma, &mut tomcat_comma_tail, 2, true);
         push_groups(tiers.quoted_ws_primary, &mut quoted_ws_tail, 2, true);
         push_groups(tiers.leading_ws_primary, &mut leading_ws_tail, 2, true);
         push_groups(tiers.cfws_relaxed_primary, &mut relaxed_tail, 2, true);
@@ -3789,8 +4537,37 @@ fn mask_multipart_bodies_into(
             2,
             true,
         );
-        push_groups(tiers.rfc2231_cont_strict, &mut rfc2231_cont_tail, 4, true);
-        push_groups(tiers.rfc2231_ext_strict, &mut rfc2231_ext_tail, 4, true);
+        push_groups(
+            tiers.rfc2231_cfws_cont,
+            &mut rfc2231_cfws_cont_tail,
+            4,
+            true,
+        );
+        push_groups(tiers.rfc2231_cfws_ext, &mut rfc2231_cfws_ext_tail, 4, true);
+        push_groups(
+            tiers.rfc2231_quoted_cont,
+            &mut rfc2231_quoted_cont_tail,
+            4,
+            true,
+        );
+        push_groups(
+            tiers.rfc2231_quoted_ext,
+            &mut rfc2231_quoted_ext_tail,
+            4,
+            true,
+        );
+        push_groups(
+            tiers.rfc2231_noesc_cont,
+            &mut rfc2231_noesc_cont_tail,
+            2,
+            true,
+        );
+        push_groups(
+            tiers.rfc2231_noesc_ext,
+            &mut rfc2231_noesc_ext_tail,
+            2,
+            true,
+        );
         push_groups(tiers.rfc2231_relaxed, &mut rfc2231_relaxed_tail, 4, true);
         push_groups(tiers.ws_strict, &mut ws_strict_tail, 2, true);
         push_groups(tiers.ws_relaxed, &mut ws_relaxed_tail, 2, true);
@@ -3803,90 +4580,465 @@ fn mask_multipart_bodies_into(
         push_groups(tiers.tail_clean, &mut tail_clean_tail, 2, true);
         push_groups(tiers.tail_dirty, &mut tail_dirty_tail, 2, true);
     }
+
+    // Round-robin across all isolated pools up to `MAX_SELECTED_BOUNDARIES` so
+    // every pool's top entries are guaranteed a slot while worst-case full-body
+    // scan count stays strictly `O(1)`.
+    let pools: [Vec<Vec<String>>; 68] = [
+        strict_head,
+        strict_tail,
+        lowercase_head,
+        lowercase_tail,
+        php_raw_head,
+        php_raw_tail,
+        tomcat_comma_head,
+        tomcat_comma_tail,
+        quoted_ws_head,
+        quoted_ws_tail,
+        leading_ws_head,
+        leading_ws_tail,
+        relaxed_head,
+        relaxed_tail,
+        v3_cfws_strict_head,
+        v3_cfws_strict_tail,
+        v3_cfws_relaxed_head,
+        v3_cfws_relaxed_tail,
+        noesc_cfws_strict_head,
+        noesc_cfws_strict_tail,
+        noesc_cfws_relaxed_head,
+        noesc_cfws_relaxed_tail,
+        noesc_quoted_strict_head,
+        noesc_quoted_strict_tail,
+        noesc_quoted_relaxed_head,
+        noesc_quoted_relaxed_tail,
+        quoted_strict_head,
+        quoted_strict_tail,
+        quoted_relaxed_head,
+        quoted_relaxed_tail,
+        v3_quoted_strict_head,
+        v3_quoted_strict_tail,
+        v3_quoted_relaxed_head,
+        v3_quoted_relaxed_tail,
+        rfc2231_cfws_cont_head,
+        rfc2231_cfws_cont_tail,
+        rfc2231_cfws_ext_head,
+        rfc2231_cfws_ext_tail,
+        rfc2231_quoted_cont_head,
+        rfc2231_quoted_cont_tail,
+        rfc2231_quoted_ext_head,
+        rfc2231_quoted_ext_tail,
+        rfc2231_noesc_cont_head,
+        rfc2231_noesc_cont_tail,
+        rfc2231_noesc_ext_head,
+        rfc2231_noesc_ext_tail,
+        rfc2231_relaxed_head,
+        rfc2231_relaxed_tail,
+        ws_strict_head,
+        ws_strict_tail,
+        ws_relaxed_head,
+        ws_relaxed_tail,
+        clean_fb_head,
+        clean_fb_tail,
+        dirty_fb_head,
+        dirty_fb_tail,
+        parity_clean_head,
+        parity_clean_tail,
+        parity_dirty_head,
+        parity_dirty_tail,
+        closed_eq_clean_head,
+        closed_eq_clean_tail,
+        closed_eq_dirty_head,
+        closed_eq_dirty_tail,
+        tail_clean_head,
+        tail_clean_tail,
+        tail_dirty_head,
+        tail_dirty_tail,
+    ];
     let mut seen: HashSet<String> = HashSet::new();
-    let mut selected: Vec<String> = Vec::with_capacity(MAX_MULTIPART_BOUNDARIES + 96);
-    for group in strict_head
-        .into_iter()
-        .chain(strict_tail)
-        .chain(quoted_ws_head)
-        .chain(quoted_ws_tail)
-        .chain(leading_ws_head)
-        .chain(leading_ws_tail)
-        .chain(relaxed_head)
-        .chain(relaxed_tail)
-        .chain(v3_cfws_strict_head)
-        .chain(v3_cfws_strict_tail)
-        .chain(v3_cfws_relaxed_head)
-        .chain(v3_cfws_relaxed_tail)
-        .chain(noesc_cfws_strict_head)
-        .chain(noesc_cfws_strict_tail)
-        .chain(noesc_cfws_relaxed_head)
-        .chain(noesc_cfws_relaxed_tail)
-        .chain(noesc_quoted_strict_head)
-        .chain(noesc_quoted_strict_tail)
-        .chain(noesc_quoted_relaxed_head)
-        .chain(noesc_quoted_relaxed_tail)
-        .chain(quoted_strict_head)
-        .chain(quoted_strict_tail)
-        .chain(quoted_relaxed_head)
-        .chain(quoted_relaxed_tail)
-        .chain(v3_quoted_strict_head)
-        .chain(v3_quoted_strict_tail)
-        .chain(v3_quoted_relaxed_head)
-        .chain(v3_quoted_relaxed_tail)
-        .chain(rfc2231_cont_head)
-        .chain(rfc2231_cont_tail)
-        .chain(rfc2231_ext_head)
-        .chain(rfc2231_ext_tail)
-        .chain(rfc2231_relaxed_head)
-        .chain(rfc2231_relaxed_tail)
-        .chain(ws_strict_head)
-        .chain(ws_strict_tail)
-        .chain(ws_relaxed_head)
-        .chain(ws_relaxed_tail)
-        .chain(clean_fb_head)
-        .chain(clean_fb_tail)
-        .chain(dirty_fb_head)
-        .chain(dirty_fb_tail)
-        .chain(parity_clean_head)
-        .chain(parity_clean_tail)
-        .chain(parity_dirty_head)
-        .chain(parity_dirty_tail)
-        .chain(closed_eq_clean_head)
-        .chain(closed_eq_clean_tail)
-        .chain(closed_eq_dirty_head)
-        .chain(closed_eq_dirty_tail)
-        .chain(tail_clean_head)
-        .chain(tail_clean_tail)
-        .chain(tail_dirty_head)
-        .chain(tail_dirty_tail)
-    {
-        for b in group {
-            if seen.insert(b.clone()) {
-                selected.push(b);
+    let mut selected: Vec<String> = Vec::with_capacity(192);
+    for pool in pools {
+        for group in pool {
+            for b in group {
+                if seen.insert(b.clone()) {
+                    selected.push(b);
+                }
             }
         }
     }
-    for boundary in &selected {
-        mask_multipart_for_boundary(raw, out, boundary, matcher);
+    mask_multipart_boundaries_single_pass(raw, out, &selected, matcher);
+}
+
+#[derive(Default)]
+struct ReversedBoundaryTrieNode {
+    children: Vec<(u8, usize)>,
+    boundary_id: Option<usize>,
+}
+
+struct ReversedBoundaryTrie {
+    nodes: Vec<ReversedBoundaryTrieNode>,
+}
+
+impl ReversedBoundaryTrie {
+    fn new() -> Self {
+        Self {
+            nodes: vec![ReversedBoundaryTrieNode::default()],
+        }
+    }
+
+    fn insert(&mut self, boundary: &[u8], boundary_id: usize) {
+        let mut cur = 0usize;
+        for &byte in boundary.iter().rev().chain(b"--".iter()) {
+            let next = match self.nodes[cur]
+                .children
+                .binary_search_by_key(&byte, |&(b, _)| b)
+            {
+                Ok(idx) => self.nodes[cur].children[idx].1,
+                Err(idx) => {
+                    let id = self.nodes.len();
+                    self.nodes.push(ReversedBoundaryTrieNode::default());
+                    self.nodes[cur].children.insert(idx, (byte, id));
+                    id
+                }
+            };
+            cur = next;
+        }
+        self.nodes[cur].boundary_id = Some(boundary_id);
+    }
+
+    fn match_suffixes<F>(&self, line: &[u8], mut on_match: F)
+    where
+        F: FnMut(usize, usize),
+    {
+        let mut cur = 0usize;
+        for (rev_idx, &byte) in line.iter().rev().enumerate() {
+            let Ok(idx) = self.nodes[cur]
+                .children
+                .binary_search_by_key(&byte, |&(b, _)| b)
+            else {
+                break;
+            };
+            cur = self.nodes[cur].children[idx].1;
+            if let Some(bid) = self.nodes[cur].boundary_id {
+                let start_rel = line.len() - 1 - rev_idx;
+                on_match(start_rel, bid);
+            }
+        }
     }
 }
 
-fn mask_multipart_for_boundary(
+fn line_starts_content_disposition(line: &[u8]) -> Option<bool> {
+    let colon = wafi_common::find::byte(b':', line)?;
+    let name = &line[..colon];
+    if name.len() < 19 {
+        return None;
+    }
+    let is_cd = if name.is_ascii() {
+        name.trim_ascii()
+            .eq_ignore_ascii_case(b"content-disposition")
+    } else {
+        String::from_utf8_lossy(name)
+            .trim()
+            .eq_ignore_ascii_case("content-disposition")
+    };
+    if is_cd {
+        let has_leading_ws = line
+            .first()
+            .is_some_and(|&b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c));
+        Some(has_leading_ws)
+    } else {
+        None
+    }
+}
+
+/// Mask sensitive multipart fields across ALL candidate `boundaries` in a
+/// single `O(|raw|)` body pass (with a reversed trie for Tomcat non-LF
+/// `skipPreamble` first boundaries, `O(log |raw|)` blank-line lookup,
+/// memoized `Content-Disposition` header parsing, and interval-merged masking).
+fn mask_multipart_boundaries_single_pass(
     raw: &[u8],
     out: &mut [u8],
-    boundary: &str,
+    boundaries: &[String],
     matcher: &SanitiseArgMatcher,
 ) {
-    let mut delim = Vec::with_capacity(boundary.len() + 2);
-    delim.extend_from_slice(b"--");
-    delim.extend_from_slice(boundary.as_bytes());
+    if raw.len() < 3 || boundaries.is_empty() {
+        return;
+    }
+    // RFC 2046 max boundary is 70 bytes; bound trie entries at 256 bytes so
+    // trie construction stays small even on adversarial multi-KB headers.
+    const MAX_PREAMBLE_TRIE_BOUNDARY_LEN: usize = 256;
+    let mut active: Vec<&[u8]> = Vec::new();
+    let mut candidate_map: HashMap<&[u8], usize> = HashMap::new();
+    let mut preamble_trie = ReversedBoundaryTrie::new();
+    let mut long_preamble_fallback: Vec<usize> = Vec::new();
+    let mut multiline_fallback: Vec<&str> = Vec::new();
 
-    let mut boundaries: Vec<(usize, bool, usize)> = Vec::new();
-    for start in wafi_common::find::sub_iter(raw, &delim) {
-        if start > 0 && raw[start - 1] != b'\n' {
+    for b in boundaries {
+        let bytes = b.as_bytes();
+        if bytes.is_empty() || bytes.len() + 2 > raw.len() {
             continue;
         }
+        if bytes.iter().any(|&c| c == b'\r' || c == b'\n') {
+            if multiline_fallback.len() < 4 {
+                multiline_fallback.push(b.as_str());
+            }
+            continue;
+        }
+        let bid = active.len();
+        active.push(bytes);
+        candidate_map.insert(bytes, bid);
+        if bytes.len() <= MAX_PREAMBLE_TRIE_BOUNDARY_LEN {
+            preamble_trie.insert(bytes, bid);
+        } else if long_preamble_fallback.len() < 4 {
+            long_preamble_fallback.push(bid);
+        }
+    }
+
+    for b in multiline_fallback {
+        mask_multipart_for_boundary(raw, out, b, matcher);
+    }
+    if active.is_empty() {
+        return;
+    }
+
+    let has_crlf_in_raw = wafi_common::find::sub(raw, b"\r\n").is_some();
+    let mut lenient_occ: Vec<Vec<(usize, bool, usize)>> = vec![Vec::new(); active.len()];
+    let mut strict_occ: Vec<Vec<(usize, bool, usize)>> = if has_crlf_in_raw {
+        vec![Vec::new(); active.len()]
+    } else {
+        Vec::new()
+    };
+    let mut lenient_blanks: Vec<(usize, usize)> = Vec::new();
+    let mut strict_crlf_blanks: Vec<(usize, usize)> = Vec::new();
+    let mut cd_line_starts: Vec<(usize, bool)> = Vec::new();
+
+    // Pre-scan Tomcat non-LF first boundary for rare >256-byte boundaries.
+    for &bid in &long_preamble_fallback {
+        let mut delim = Vec::with_capacity(active[bid].len() + 2);
+        delim.extend_from_slice(b"--");
+        delim.extend_from_slice(active[bid]);
+        for start in wafi_common::find::sub_iter(raw, &delim) {
+            let mut cursor = start + delim.len();
+            let is_closing = if raw.get(cursor..cursor + 2) == Some(b"--") {
+                cursor += 2;
+                true
+            } else {
+                false
+            };
+            while matches!(raw.get(cursor), Some(b' ' | b'\t')) {
+                cursor += 1;
+            }
+            let valid_eol = raw.get(cursor..cursor + 2) == Some(b"\r\n")
+                || raw.get(cursor) == Some(&b'\n')
+                || (is_closing && cursor == raw.len());
+            if !valid_eol {
+                continue;
+            }
+            if start == 0 || raw[start - 1] == b'\n' {
+                break;
+            }
+            if !is_closing && raw.get(cursor..cursor + 2) == Some(b"\r\n") {
+                lenient_occ[bid].push((start, false, cursor + 2));
+                if has_crlf_in_raw {
+                    strict_occ[bid].push((start, false, cursor + 2));
+                }
+                break;
+            }
+        }
+    }
+
+    let mut line_start = 0usize;
+    while line_start < raw.len() {
+        let (line_end, has_lf) = match wafi_common::find::byte(b'\n', &raw[line_start..]) {
+            Some(rel) => (line_start + rel, true),
+            None => (raw.len(), false),
+        };
+        let next_line_start = if has_lf { line_end + 1 } else { raw.len() };
+        let has_crlf = has_lf && line_end > line_start && raw[line_end - 1] == b'\r';
+        let content_end = if has_crlf { line_end - 1 } else { line_end };
+        let prev_is_crlf = line_start == 0
+            || (line_start >= 2 && raw[line_start - 2] == b'\r' && raw[line_start - 1] == b'\n');
+
+        if has_lf && content_end == line_start {
+            lenient_blanks.push((line_start, next_line_start));
+            if has_crlf
+                && line_start >= 2
+                && raw[line_start - 2] == b'\r'
+                && raw[line_start - 1] == b'\n'
+            {
+                strict_crlf_blanks.push((line_start - 2, next_line_start));
+            }
+        } else if let Some(has_leading_ws) =
+            line_starts_content_disposition(&raw[line_start..content_end])
+        {
+            cd_line_starts.push((line_start, has_leading_ws));
+        }
+
+        let mut trimmed_end = content_end;
+        while trimmed_end > line_start && matches!(raw[trimmed_end - 1], b' ' | b'\t') {
+            trimmed_end -= 1;
+        }
+        if trimmed_end >= line_start + 2 && &raw[line_start..line_start + 2] == b"--" {
+            let token = &raw[line_start + 2..trimmed_end];
+            if has_lf {
+                if let Some(&bid) = candidate_map.get(token) {
+                    lenient_occ[bid].push((line_start, false, next_line_start));
+                    if has_crlf_in_raw && has_crlf && (prev_is_crlf || strict_occ[bid].is_empty()) {
+                        strict_occ[bid].push((line_start, false, next_line_start));
+                    }
+                }
+            }
+            if token.len() >= 2 && &token[token.len() - 2..] == b"--" {
+                let closing_key = &token[..token.len() - 2];
+                if let Some(&bid) = candidate_map.get(closing_key) {
+                    lenient_occ[bid].push((line_start, true, next_line_start));
+                    if has_crlf_in_raw && (has_crlf || !has_lf) && prev_is_crlf {
+                        strict_occ[bid].push((line_start, true, next_line_start));
+                    }
+                }
+            }
+        }
+
+        if has_crlf && trimmed_end > line_start + 2 {
+            preamble_trie.match_suffixes(&raw[line_start..trimmed_end], |start_rel, bid| {
+                if start_rel == 0 {
+                    return;
+                }
+                let abs_start = line_start + start_rel;
+                if lenient_occ[bid].is_empty() {
+                    lenient_occ[bid].push((abs_start, false, next_line_start));
+                }
+                if has_crlf_in_raw && strict_occ[bid].is_empty() {
+                    strict_occ[bid].push((abs_start, false, next_line_start));
+                }
+            });
+        }
+
+        line_start = next_line_start;
+    }
+
+    if cd_line_starts.is_empty() {
+        return;
+    }
+
+    let mut hdr_match_cache: HashMap<(usize, usize), bool> = HashMap::new();
+    let mut mask_intervals: Vec<(usize, usize)> = Vec::new();
+    let mut check_header = |part_start: usize, hdr_end: usize| -> bool {
+        let mut idx = cd_line_starts.partition_point(|&(pos, _)| pos < part_start);
+        let first_cd = loop {
+            let Some(&(pos, has_leading_ws)) = cd_line_starts.get(idx) else {
+                return false;
+            };
+            if pos >= hdr_end {
+                return false;
+            }
+            if !has_leading_ws || pos == part_start {
+                break pos;
+            }
+            idx += 1;
+        };
+        *hdr_match_cache
+            .entry((first_cd, hdr_end))
+            .or_insert_with(|| {
+                extract_multipart_field_names(&raw[first_cd..hdr_end])
+                    .iter()
+                    .any(|name| matcher.matches(name))
+            })
+    };
+
+    let mut collect_pass = |occ: &[(usize, bool, usize)], strict_crlf: bool| {
+        for (idx, &(_, is_closing, part_start)) in occ.iter().enumerate() {
+            if is_closing {
+                continue;
+            }
+            let next_boundary = occ
+                .get(idx + 1)
+                .map(|(pos, _, _)| *pos)
+                .unwrap_or(raw.len());
+            let part_end = if next_boundary >= part_start + 2
+                && &raw[next_boundary - 2..next_boundary] == b"\r\n"
+            {
+                next_boundary - 2
+            } else if !strict_crlf && next_boundary > part_start && raw[next_boundary - 1] == b'\n'
+            {
+                next_boundary - 1
+            } else {
+                next_boundary
+            };
+            if part_start >= part_end {
+                continue;
+            }
+
+            let l_idx = lenient_blanks.partition_point(|&(bs, _)| bs < part_start);
+            let lenient_split = lenient_blanks
+                .get(l_idx)
+                .copied()
+                .filter(|&(_, ae)| ae <= part_end);
+            if let Some((hdr_end, body_start)) = lenient_split {
+                if check_header(part_start, hdr_end) && body_start < part_end {
+                    mask_intervals.push((body_start, part_end));
+                }
+            }
+
+            let strict_split = if raw[part_start..part_end].starts_with(b"\r\n") {
+                Some((part_start, part_start + 2))
+            } else {
+                let s_idx = strict_crlf_blanks.partition_point(|&(bs, _)| bs < part_start);
+                strict_crlf_blanks
+                    .get(s_idx)
+                    .copied()
+                    .filter(|&(_, ae)| ae <= part_end)
+            };
+            if let Some((hdr_end, body_start)) = strict_split {
+                if lenient_split != Some((hdr_end, body_start))
+                    && check_header(part_start, hdr_end)
+                    && body_start < part_end
+                {
+                    mask_intervals.push((body_start, part_end));
+                }
+            }
+        }
+    };
+
+    for occ in &lenient_occ {
+        if !occ.is_empty() {
+            collect_pass(occ, false);
+        }
+    }
+    for occ in &strict_occ {
+        if !occ.is_empty() {
+            collect_pass(occ, true);
+        }
+    }
+
+    if mask_intervals.is_empty() {
+        return;
+    }
+    mask_intervals.sort_unstable();
+    let mut cur_lo = mask_intervals[0].0;
+    let mut cur_hi = mask_intervals[0].1;
+    for &(lo, hi) in &mask_intervals[1..] {
+        if lo <= cur_hi {
+            if hi > cur_hi {
+                cur_hi = hi;
+            }
+        } else {
+            out[cur_lo..cur_hi].fill(b'*');
+            cur_lo = lo;
+            cur_hi = hi;
+        }
+    }
+    out[cur_lo..cur_hi].fill(b'*');
+}
+
+fn mask_multipart_for_boundary_pass(
+    raw: &[u8],
+    out: &mut [u8],
+    delim: &[u8],
+    matcher: &SanitiseArgMatcher,
+    strict_crlf: bool,
+) {
+    let mut boundaries: Vec<(usize, bool, usize)> = Vec::new();
+    for start in wafi_common::find::sub_iter(raw, delim) {
         let mut cursor = start + delim.len();
         let is_closing = if raw.get(cursor..cursor + 2) == Some(b"--") {
             cursor += 2;
@@ -3897,13 +5049,30 @@ fn mask_multipart_for_boundary(
         while matches!(raw.get(cursor), Some(b' ' | b'\t')) {
             cursor += 1;
         }
-        if raw.get(cursor..cursor + 2) == Some(b"\r\n") {
-            boundaries.push((start, is_closing, cursor + 2));
-        } else if raw.get(cursor) == Some(&b'\n') {
-            boundaries.push((start, is_closing, cursor + 1));
+        let next_after = if raw.get(cursor..cursor + 2) == Some(b"\r\n") {
+            Some((cursor + 2, true))
+        } else if !strict_crlf && raw.get(cursor) == Some(&b'\n') {
+            Some((cursor + 1, false))
         } else if is_closing && cursor == raw.len() {
-            boundaries.push((start, true, cursor));
+            Some((cursor, true))
+        } else {
+            None
+        };
+        let Some((part_start, has_crlf_or_eof)) = next_after else {
+            continue;
+        };
+        let valid_prefix = if start == 0 {
+            true
+        } else if strict_crlf {
+            (start >= 2 && raw[start - 2] == b'\r' && raw[start - 1] == b'\n')
+                || (boundaries.is_empty() && !is_closing && has_crlf_or_eof)
+        } else {
+            raw[start - 1] == b'\n' || (boundaries.is_empty() && !is_closing && has_crlf_or_eof)
+        };
+        if !valid_prefix {
+            continue;
         }
+        boundaries.push((start, is_closing, part_start));
     }
     if boundaries.is_empty() {
         return;
@@ -3921,7 +5090,7 @@ fn mask_multipart_for_boundary(
             && &raw[next_boundary - 2..next_boundary] == b"\r\n"
         {
             next_boundary - 2
-        } else if next_boundary > part_start && raw[next_boundary - 1] == b'\n' {
+        } else if !strict_crlf && next_boundary > part_start && raw[next_boundary - 1] == b'\n' {
             next_boundary - 1
         } else {
             next_boundary
@@ -3929,19 +5098,45 @@ fn mask_multipart_for_boundary(
         if part_start >= part_end {
             continue;
         }
-        let Some((hdr_len, body_rel)) =
-            find_multipart_header_body_split(&raw[part_start..part_end])
-        else {
-            continue;
+        let part = &raw[part_start..part_end];
+        let mut try_split = |hdr_len: usize, body_rel: usize| {
+            if extract_multipart_field_names(&part[..hdr_len])
+                .iter()
+                .any(|name| matcher.matches(name))
+            {
+                for b in &mut out[part_start + body_rel..part_end] {
+                    *b = b'*';
+                }
+            }
         };
-        if extract_multipart_field_names(&raw[part_start..part_start + hdr_len])
-            .iter()
-            .any(|name| matcher.matches(name))
-        {
-            for b in &mut out[part_start + body_rel..part_end] {
-                *b = b'*';
+        let lenient_split = find_multipart_header_body_split(part);
+        if let Some((hdr_len, body_rel)) = lenient_split {
+            try_split(hdr_len, body_rel);
+        }
+        if let Some((hdr_len, body_rel)) = find_multipart_strict_crlf_header_body_split(part) {
+            if lenient_split != Some((hdr_len, body_rel)) {
+                try_split(hdr_len, body_rel);
             }
         }
+    }
+}
+
+fn mask_multipart_for_boundary(
+    raw: &[u8],
+    out: &mut [u8],
+    boundary: &str,
+    matcher: &SanitiseArgMatcher,
+) {
+    let mut delim = Vec::with_capacity(boundary.len() + 2);
+    delim.extend_from_slice(b"--");
+    delim.extend_from_slice(boundary.as_bytes());
+
+    mask_multipart_for_boundary_pass(raw, out, &delim, matcher, false);
+    // Strict CRLF pass so a bare `\n--<boundary>` embedded inside a field value
+    // cannot truncate redaction in CRLF-strict parsers (Go, Node busboy,
+    // FastAPI python-multipart, Apache Tomcat).
+    if wafi_common::find::sub(raw, b"\r\n").is_some() {
+        mask_multipart_for_boundary_pass(raw, out, &delim, matcher, true);
     }
 }
 

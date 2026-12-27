@@ -3480,3 +3480,349 @@ fn pass13_audit_redaction_invariants() {
         );
     }
 }
+
+/// Pass-14 adversarial audit redaction & DoS invariants (`A1`–`A10`):
+/// - A1: `push_quote_agnostic_ws_params` linear `O(L)` byte budget + escaped
+///   `\)` inside `(...)` prevents `O(L^2)` memory/CPU DoS while redacting head & tail.
+/// - A2: `MAX_VARIANTS_PER_GROUP` + single-pass `O(|raw|)` multipart indexing
+///   prevents `O(M^2)` merging and `O(K * |raw|)` body-scan DoS.
+/// - A3: Isolated per-slice RFC 2231 pools (`cfws`, `quoted`, `noesc`) prevent
+///   Werkzeug/Flask `rfc_quoted` continuations from being evicted.
+/// - A4: Dedicated lowercase `boundary=` pool prevents uppercase `BOUNDARY=`
+///   decoys from evicting PHP's preferred lowercase `boundary=`.
+/// - A5: Go `mime.ParseMediaType` `isTSpecial`-only unescape in `unquote_param_values`
+///   and RFC 2231 continuations (`boundary="a\/b\c"` -> `a/b\c`).
+/// - A6: Strict CRLF multipart pass prevents embedded bare `\n--REAL--\n` or
+///   `\n--REAL\r\n` inside a field value from truncating redaction.
+/// - A7: Apache Tomcat / Commons FileUpload parity (escaped `\"` verbatim,
+///   RFC 2047 `=?...?=` single & adjacent words, comma-delimited params +
+///   comma RFC 2231, trimmed `name`, non-LF preamble `skipPreamble`, and strict
+///   `\r\n\r\n` split after bare `\n\n`).
+/// - A8: Python `email` & Werkzeug parity (UTF-32BE/LE/BOM, UTF-7, EBCDIC
+///   CP037, `_`-normalized charsets, quoted boundary `.rstrip()`, `<...>`
+///   angle-bracketed values, `%22` -> `"`, `%27` `SingleExt` delimiters, and
+///   out-of-order RFC 2231 scan-order assembly).
+/// - A9: Go Unicode whitespace (`\u{00A0}`) in `split_header_params` and
+///   `parse_rfc2231_param_key`.
+/// - A10: PHP `rfc1867.c` raw `strstr("boundary")` / `strstr("BOUNDARY")`
+///   (`xboundary=`, `x="boundary=..."`, unclosed `"`, mixed-case decoy before
+///   all-caps `BOUNDARY=`) and colon-less header continuation unfolding.
+#[test]
+fn pass14_audit_redaction_invariants() {
+    let dir = scratch("pass14");
+    let log = dir.join("p14-audit.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p14\" \"id:140000,phase:2,pass,auditlog,\
+           sanitiseArg:password,sanitiseArg:pass\\\"word\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let upper_decoys: String = (1..=20)
+        .map(|i| format!("BOUNDARY=P14U{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let cfws_2231_decoys: String = (1..=6)
+        .map(|i| format!("boundary*0=CF{i}; boundary*1=X{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let cases: Vec<(&str, String, String, &str)> = vec![
+        // A3: Werkzeug `rfc_quoted` RFC 2231 continuation inside `x=(; ... )` behind CFWS decoys.
+        (
+            "A3 isolated rfc_quoted RFC 2231 continuation",
+            format!(
+                "multipart/form-data; {cfws_2231_decoys}; x=(; boundary*0=P14A3_; boundary*1=REAL; y=)"
+            ),
+            "--P14A3_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A3_SECRET\r\n--P14A3_REAL--\r\n"
+                .to_string(),
+            "P14A3_SECRET",
+        ),
+        // A4: 20 uppercase `BOUNDARY=` decoys before lowercase `boundary=`.
+        (
+            "A4 PHP lowercase boundary isolated from 20 uppercase decoys",
+            format!("multipart/form-data; {upper_decoys}; boundary=P14A4_REAL"),
+            "--P14A4_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A4_SECRET\r\n--P14A4_REAL--\r\n"
+                .to_string(),
+            "P14A4_SECRET",
+        ),
+        // A5a: Go `isTSpecial`-only unescape in quoted boundary (`\/` -> `/`, `\c` -> `\c`).
+        (
+            "A5a Go isTSpecial-only unescape in boundary",
+            "multipart/form-data; boundary=\"P14\\/A5\\c\"".to_string(),
+            "--P14/A5\\c\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A5A_SECRET\r\n--P14/A5\\c--\r\n"
+                .to_string(),
+            "P14A5A_SECRET",
+        ),
+        // A5b: Go `isTSpecial`-only unescape in RFC 2231 continuation.
+        (
+            "A5b Go isTSpecial-only unescape in RFC 2231 continuation",
+            "multipart/form-data; boundary*0=\"P14\\/\"; boundary*1=\"A5\\z\"".to_string(),
+            "--P14/A5\\z\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A5B_SECRET\r\n--P14/A5\\z--\r\n"
+                .to_string(),
+            "P14A5B_SECRET",
+        ),
+        // A6a: Embedded bare `\n--P14A6A--\n` inside password value must NOT truncate redaction.
+        (
+            "A6a strict CRLF pass defeats bare LF closing delimiter truncation",
+            "multipart/form-data; boundary=P14A6A".to_string(),
+            "--P14A6A\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A6A_HEAD\n--P14A6A--\nP14A6A_TAIL_SECRET\r\n--P14A6A--\r\n"
+                .to_string(),
+            "P14A6A_TAIL_SECRET",
+        ),
+        // A6b: Embedded bare `\n--P14A6B\r\n` (preceded by bare LF) must NOT truncate redaction.
+        (
+            "A6b strict CRLF pass defeats bare-LF-prefixed CRLF delimiter truncation",
+            "multipart/form-data; boundary=P14A6B".to_string(),
+            "--P14A6B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A6B_HEAD\n--P14A6B\r\nP14A6B_TAIL_SECRET\r\n--P14A6B--\r\n"
+                .to_string(),
+            "P14A6B_TAIL_SECRET",
+        ),
+        // A7.1a: Tomcat keeps `\"` verbatim inside quoted boundary and name.
+        (
+            "A7.1a Tomcat verbatim escaped quote in boundary and name",
+            "multipart/form-data; boundary=\"P14\\\"A71A\"".to_string(),
+            "--P14\\\"A71A\r\nContent-Disposition: form-data; name=\"pass\\\"word\"\r\n\r\nP14A71A_SECRET\r\n--P14\\\"A71A--\r\n"
+                .to_string(),
+            "P14A71A_SECRET",
+        ),
+        // A7.1b: Tomcat RFC 2047 Base64 encoded word in `name`.
+        (
+            "A7.1b Tomcat RFC 2047 Base64 name",
+            "multipart/form-data; boundary=P14A71B".to_string(),
+            "--P14A71B\r\nContent-Disposition: form-data; name=\"=?utf-8?b?cGFzc3dvcmQ=?=\"\r\n\r\nP14A71B_SECRET\r\n--P14A71B--\r\n"
+                .to_string(),
+            "P14A71B_SECRET",
+        ),
+        // A7.1c: Tomcat adjacent RFC 2047 Q-encoded words separated by whitespace.
+        (
+            "A7.1c Tomcat adjacent RFC 2047 Q-encoded words",
+            "multipart/form-data; boundary=P14A71C".to_string(),
+            "--P14A71C\r\nContent-Disposition: form-data; name=\"=?utf-8?q?pass?= =?utf-8?q?word?=\"\r\n\r\nP14A71C_SECRET\r\n--P14A71C--\r\n"
+                .to_string(),
+            "P14A71C_SECRET",
+        ),
+        // A7.2a: Tomcat comma-delimited `multipart/form-data,boundary=REAL` + `form-data,name="password"`.
+        (
+            "A7.2a Tomcat comma-delimited boundary and name",
+            "multipart/form-data,boundary=P14A72A".to_string(),
+            "--P14A72A\r\nContent-Disposition: form-data,name=\"password\"\r\n\r\nP14A72A_SECRET\r\n--P14A72A--\r\n"
+                .to_string(),
+            "P14A72A_SECRET",
+        ),
+        // A7.2b: Tomcat comma-delimited RFC 2231 boundary continuation.
+        (
+            "A7.2b Tomcat comma-delimited RFC 2231 boundary",
+            "multipart/form-data; x=1, boundary*0=P14A72, boundary*1=B".to_string(),
+            "--P14A72B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A72B_SECRET\r\n--P14A72B--\r\n"
+                .to_string(),
+            "P14A72B_SECRET",
+        ),
+        // A7.3: Tomcat trims whitespace around extracted `name`.
+        (
+            "A7.3 Tomcat trimmed whitespace in field name",
+            "multipart/form-data; boundary=P14A73".to_string(),
+            "--P14A73\r\nContent-Disposition: form-data; name=\"  password  \"\r\n\r\nP14A73_SECRET\r\n--P14A73--\r\n"
+                .to_string(),
+            "P14A73_SECRET",
+        ),
+        // A7.4a: Tomcat `skipPreamble` non-LF preamble bytes before first `--boundary\r\n`.
+        (
+            "A7.4a Tomcat skipPreamble non-LF prefix before first boundary",
+            "multipart/form-data; boundary=P14A74A".to_string(),
+            "preamble_junk--P14A74A\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A74A_SECRET\r\n--P14A74A--\r\n"
+                .to_string(),
+            "P14A74A_SECRET",
+        ),
+        // A7.4b: Tomcat strict `\r\n\r\n` header/body split after bare `\n\n` decoy.
+        (
+            "A7.4b Tomcat strict CRLFCRLF split ignores earlier bare LFLF",
+            "multipart/form-data; boundary=P14A74B".to_string(),
+            "--P14A74B\r\nX-Junk: 1\n\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A74B_SECRET\r\n--P14A74B--\r\n"
+                .to_string(),
+            "P14A74B_SECRET",
+        ),
+        // A8.1a: Python UTF-32BE (with underscore charset `utf_32_be`).
+        (
+            "A8.1a Python UTF-32BE with underscore charset",
+            "multipart/form-data; boundary=P14A81A".to_string(),
+            "--P14A81A\r\nContent-Disposition: form-data; name*=utf_32_be''%00%00%00%70%00%00%00%61%00%00%00%73%00%00%00%73%00%00%00%77%00%00%00%6f%00%00%00%72%00%00%00%64\r\n\r\nP14A81A_SECRET\r\n--P14A81A--\r\n"
+                .to_string(),
+            "P14A81A_SECRET",
+        ),
+        // A8.1b: Python UTF-32 with LE BOM.
+        (
+            "A8.1b Python UTF-32 with LE BOM",
+            "multipart/form-data; boundary=P14A81B".to_string(),
+            "--P14A81B\r\nContent-Disposition: form-data; name*=utf-32''%FF%FE%00%00%70%00%00%00%61%00%00%00%73%00%00%00%73%00%00%00%77%00%00%00%6f%00%00%00%72%00%00%00%64\r\n\r\nP14A81B_SECRET\r\n--P14A81B--\r\n"
+                .to_string(),
+            "P14A81B_SECRET",
+        ),
+        // A8.1c: Python UTF-7 (`+AHAAYQBzAHMAdwBvAHIAZA-` == `"password"`).
+        (
+            "A8.1c Python UTF-7 RFC 2231 charset",
+            "multipart/form-data; boundary=P14A81C".to_string(),
+            "--P14A81C\r\nContent-Disposition: form-data; name*=utf-7''+AHAAYQBzAHMAdwBvAHIAZA-\r\n\r\nP14A81C_SECRET\r\n--P14A81C--\r\n"
+                .to_string(),
+            "P14A81C_SECRET",
+        ),
+        // A8.1d: Python EBCDIC CP037 (`%97%81%A2%A2%A6%96%99%84` == `"password"`).
+        (
+            "A8.1d Python EBCDIC CP037 RFC 2231 charset",
+            "multipart/form-data; boundary=P14A81D".to_string(),
+            "--P14A81D\r\nContent-Disposition: form-data; name*=cp037''%97%81%A2%A2%A6%96%99%84\r\n\r\nP14A81D_SECRET\r\n--P14A81D--\r\n"
+                .to_string(),
+            "P14A81D_SECRET",
+        ),
+        // A8.2: Python `get_boundary().rstrip()` strips trailing spaces from quoted boundary.
+        (
+            "A8.2 Python get_boundary().rstrip() trailing spaces",
+            "multipart/form-data; boundary=\"P14A82   \"".to_string(),
+            "--P14A82\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A82_SECRET\r\n--P14A82--\r\n"
+                .to_string(),
+            "P14A82_SECRET",
+        ),
+        // A8.3a: Python `<...>` angle-bracketed boundary & name values.
+        (
+            "A8.3a Python angle-bracketed <...> boundary and name",
+            "multipart/form-data; boundary=<P14A83A>".to_string(),
+            "--P14A83A\r\nContent-Disposition: form-data; name=<password>\r\n\r\nP14A83A_SECRET\r\n--P14A83A--\r\n"
+                .to_string(),
+            "P14A83A_SECRET",
+        ),
+        // A8.3b: Werkzeug `%22` -> `"` in quoted parameter value.
+        (
+            "A8.3b Werkzeug %22 decoding in boundary",
+            "multipart/form-data; boundary=\"P14%22A83B\"".to_string(),
+            "--P14\"A83B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A83B_SECRET\r\n--P14\"A83B--\r\n"
+                .to_string(),
+            "P14A83B_SECRET",
+        ),
+        // A8.3c: RFC 2231 `SingleExt` percent-encoded `%27` delimiters (`utf-8%27%27password`).
+        (
+            "A8.3c RFC 2231 SingleExt percent-encoded %27 delimiters",
+            "multipart/form-data; boundary=P14A83C".to_string(),
+            "--P14A83C\r\nContent-Disposition: form-data; name*=utf-8%27%27password\r\n\r\nP14A83C_SECRET\r\n--P14A83C--\r\n"
+                .to_string(),
+            "P14A83C_SECRET",
+        ),
+        // A8.4: Out-of-order RFC 2231 continuations — Python scan-order assembly (`A84_P14`).
+        (
+            "A8.4 Python scan-order out-of-order RFC 2231 continuations",
+            "multipart/form-data; boundary*1=A84_; boundary*0=P14".to_string(),
+            "--A84_P14\r\nContent-Disposition: form-data; name*1=word; name*0=pass\r\n\r\nP14A84_SECRET\r\n--A84_P14--\r\n"
+                .to_string(),
+            "P14A84_SECRET",
+        ),
+        // A9: Go Unicode whitespace (`\u{00A0}`) in `split_header_params` and RFC 2231 key.
+        (
+            "A9 Go Unicode NBSP whitespace in header params and RFC 2231 key",
+            "multipart/form-data; boundary=\u{00A0}\"P14A9\"\u{00A0}; x=1".to_string(),
+            "--P14A9\r\nContent-Disposition: form-data; name\u{00A0}*=utf-8''password\r\n\r\nP14A9_SECRET\r\n--P14A9--\r\n"
+                .to_string(),
+            "P14A9_SECRET",
+        ),
+        // A10.1a: PHP `strstr("boundary")` substring `xboundary=`.
+        (
+            "A10.1a PHP raw strstr substring xboundary=",
+            "multipart/form-data; xboundary=P14A10A".to_string(),
+            "--P14A10A\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A10A_SECRET\r\n--P14A10A--\r\n"
+                .to_string(),
+            "P14A10A_SECRET",
+        ),
+        // A10.1b: PHP `strstr("boundary")` inside quotes `x="boundary=P14A10B"` (literal trailing `"`).
+        (
+            "A10.1b PHP raw strstr inside quoted parameter value",
+            "multipart/form-data; x=\"boundary=P14A10B\"".to_string(),
+            "--P14A10B\"\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A10B_SECRET\r\n--P14A10B\"--\r\n"
+                .to_string(),
+            "P14A10B_SECRET",
+        ),
+        // A10.1c: PHP `strstr("BOUNDARY")` skips mixed-case `Boundary=` decoys.
+        (
+            "A10.1c PHP all-caps BOUNDARY skips mixed-case Boundary decoys",
+            "multipart/form-data; Boundary=D1; Boundary=D2; Boundary=D3; Boundary=D4; Boundary=D5; Boundary=D6; Boundary=D7; Boundary=D8; Boundary=D9; BOUNDARY=P14A10C; Boundary=T1; Boundary=T2; Boundary=T3; Boundary=T4; Boundary=T5; Boundary=T6; Boundary=T7; Boundary=T8; Boundary=T9"
+                .to_string(),
+            "--P14A10C\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14A10C_SECRET\r\n--P14A10C--\r\n"
+                .to_string(),
+            "P14A10C_SECRET",
+        ),
+        // A10.2: PHP colon-less header continuation unfolding (no leading space on line 2).
+        (
+            "A10.2 PHP colon-less header continuation unfolding",
+            "multipart/form-data; boundary=P14A10D".to_string(),
+            "--P14A10D\r\nContent-Disposition: form-data;\r\nname=\"password\"\r\n\r\nP14A10D_SECRET\r\n--P14A10D--\r\n"
+                .to_string(),
+            "P14A10D_SECRET",
+        ),
+    ];
+
+    for (label, ct, body, secret) in cases {
+        let _ = std::fs::remove_file(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p14", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", &ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            !text.contains(secret),
+            "{label}: Pass-14 multipart audit redaction leaked {secret}:\n{text}"
+        );
+    }
+
+    // A1 & A2 DoS invariants: bounded `O(L)` / `O(|raw|)` runtime and memory
+    // while still redacting the genuine secret!
+    let _ = std::fs::remove_file(&log);
+    let a1_ct = format!(
+        "multipart/form-data; a=\"unclosed; {} {} boundary=P14DOS_A1 {}",
+        "x=(".repeat(3_000),
+        "\\)".repeat(3_000),
+        ")\"\"".repeat(3_000)
+    );
+    let a1_name_hdr = format!(
+        "Content-Disposition: form-data; a=\"unclosed; {} name=\"password\" {}",
+        "y=(".repeat(3_000),
+        ")\"\"".repeat(3_000)
+    );
+    let a1_body =
+        format!("--P14DOS_A1\r\n{a1_name_hdr}\r\n\r\nP14DOS_A1_SECRET\r\n--P14DOS_A1--\r\n");
+
+    let a2_decoys: String = (1..=1_000)
+        .map(|i| format!("boundary='a'!{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let a2_ct = format!("multipart/form-data; {a2_decoys}; boundary=P14DOS_A2");
+    let a2_pad = "Z".repeat(256 * 1024);
+    let a2_body = format!(
+        "--P14DOS_A2\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP14DOS_A2_SECRET\r\n--P14DOS_A2\r\nContent-Disposition: form-data; name=\"pad\"\r\n\r\n{a2_pad}\r\n--P14DOS_A2--\r\n"
+    );
+
+    let start = std::time::Instant::now();
+    for (ct, body) in [(&a1_ct, &a1_body), (&a2_ct, &a2_body)] {
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p14", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "Pass-14 A1/A2 adversarial DoS suite took {elapsed:?} (expected O(N) < 2s)"
+    );
+    let text = read(&log);
+    for leaked in ["P14DOS_A1_SECRET", "P14DOS_A2_SECRET"] {
+        assert!(
+            !text.contains(leaked),
+            "Pass-14 A1/A2 DoS payload leaked {leaked}"
+        );
+    }
+}
