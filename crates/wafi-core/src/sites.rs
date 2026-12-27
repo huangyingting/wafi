@@ -1019,7 +1019,21 @@ pub async fn dispatch(
     if let Some(resp) = crate::site_proxy::check_rss_shed(&app, &site, &req) {
         return resp;
     }
-    crate::site_proxy::strip_client_connection_headers(req.headers_mut());
+    if req
+        .extensions()
+        .get::<crate::security::RequestContext>()
+        .is_none()
+    {
+        let ctx = crate::guard::context(&app, peer, &req);
+        req.extensions_mut().insert(ctx);
+    }
+    crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |req| {
+        req.extensions()
+            .get::<crate::guard::WafBodyPending>()
+            .is_some()
+            || req.extensions().get::<crate::waf::PendingHead>().is_some()
+            || app.waf().is_some()
+    });
     let web = site.kind.is_web();
     if web
         && site.forward_auth.is_some()
@@ -1107,7 +1121,7 @@ pub(crate) async fn dispatch_fast(
     if let Some(resp) = crate::site_proxy::check_rss_shed(&gw.app, &site, &req) {
         return resp;
     }
-    crate::site_proxy::strip_client_connection_headers(req.headers_mut());
+    crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |_| false);
     let web = site.kind.is_web();
     if (web && site.forward_auth.is_some())
         || site.cache.is_some()
@@ -1157,7 +1171,13 @@ pub(crate) async fn dispatch_direct(
     if let Some(resp) = crate::site_proxy::check_rss_shed(app, &site, &req) {
         return resp;
     }
-    crate::site_proxy::strip_client_connection_headers(req.headers_mut());
+    crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |req| {
+        req.extensions()
+            .get::<crate::guard::WafBodyPending>()
+            .is_some()
+            || req.extensions().get::<crate::waf::PendingHead>().is_some()
+            || app.waf().is_some()
+    });
     let web = site.kind.is_web();
     if web && site.forward_auth.is_some() {
         crate::guard::ensure_request_id(&mut ctx);

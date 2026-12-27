@@ -384,16 +384,35 @@ pub(crate) fn is_known_action_name(name: &str) -> bool {
 /// Single-pass raw actions scanner used as a fallback when `parse_actions`
 /// rejects a malformed or unknown-action list.
 ///
-/// Resolves outer-lexer escapes (`\\`, `\"` / `\'` matching `outer_quote`) and
-/// inner-quote escapes (`\'` inside outer `"..."`, `\"` inside outer `'...'`,
-/// or `\'`/`\"` opening a quoted value after `:`) without double-unescaping
-/// `\\\"` into an escaped quote.
+/// Matches `Lexer::read_quoted_string` + `parse_actions` semantics: when
+/// `outer_quote.is_some()`, BOTH `\"` and `\'` unescape to bare quote
+/// characters (never remaining escaped inside the decoded string). Inside a
+/// single-quoted value, an interior apostrophe (`don't`, `don\'t`) followed by
+/// a non-delimiter character when a later `'` exists stays inside the value
+/// rather than prematurely closing it.
 pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActionsSummary {
     let mut current = String::new();
     let mut in_quotes = false;
     let mut quote_char = '"';
-    let mut opened_escaped = false;
+    let mut prev_char: Option<char> = None;
     let mut summary = RawActionsSummary::default();
+    let last_sq = raw.rfind('\'');
+
+    // Precompute total unescaped `'` and `"` counts in O(N) so we can check
+    // remaining unescaped-quote parity in O(1) per escaped inner quote.
+    let (mut rem_unescaped_sq, mut rem_unescaped_dq) = (0usize, 0usize);
+    if outer_quote.is_some() {
+        let mut scan = raw.chars();
+        while let Some(c) = scan.next() {
+            if c == '\\' {
+                scan.next();
+            } else if c == '\'' {
+                rem_unescaped_sq += 1;
+            } else if c == '"' {
+                rem_unescaped_dq += 1;
+            }
+        }
+    }
 
     let mut record_item = |item: &str| {
         let trimmed = item.trim();
@@ -409,12 +428,53 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
         }
     };
 
-    let mut feed = |c: char, is_escaped_inner_quote: bool| {
+    let mut feed = |c: char, was_escaped: bool, raw_pos: usize, raw_end: usize| {
+        if !was_escaped {
+            if c == '\'' {
+                rem_unescaped_sq = rem_unescaped_sq.saturating_sub(1);
+            } else if c == '"' {
+                rem_unescaped_dq = rem_unescaped_dq.saturating_sub(1);
+            }
+        }
         if in_quotes {
-            if c == quote_char && (is_escaped_inner_quote == opened_escaped) {
-                in_quotes = false;
+            if c == quote_char {
+                let rem_unescaped = if quote_char == '\'' {
+                    rem_unescaped_sq
+                } else {
+                    rem_unescaped_dq
+                };
+                let keep_open = if quote_char == '\'' && last_sq.is_some_and(|p| p > raw_pos) {
+                    let after_next = super::lexer::skip_line_continuations(&raw[raw_end..])
+                        .chars()
+                        .next();
+                    let is_clean_delim = after_next.is_none_or(|n| {
+                        super::lexer::is_line_terminator(n)
+                            || n.is_whitespace()
+                            || matches!(n, ',' | '#')
+                    });
+                    if !is_clean_delim
+                        && (was_escaped
+                            || prev_char == Some('\\')
+                            || (prev_char.is_some_and(|p| p.is_ascii_alphanumeric())
+                                && after_next.is_some_and(|n| n.is_ascii_alphanumeric())))
+                    {
+                        true
+                    } else {
+                        was_escaped
+                            && outer_quote.is_some_and(|oq| oq != quote_char as u8)
+                            && rem_unescaped % 2 == 1
+                    }
+                } else {
+                    was_escaped
+                        && outer_quote.is_some_and(|oq| oq != quote_char as u8)
+                        && rem_unescaped % 2 == 1
+                };
+                if !keep_open {
+                    in_quotes = false;
+                }
             }
             current.push(c);
+            prev_char = Some(c);
             return;
         }
         match c {
@@ -425,7 +485,6 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
                 if starts_quoted_value {
                     in_quotes = true;
                     quote_char = c;
-                    opened_escaped = is_escaped_inner_quote;
                 }
                 current.push(c);
             }
@@ -435,74 +494,73 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
             }
             _ => current.push(c),
         }
+        prev_char = Some(c);
     };
 
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut chars = raw.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        let end = idx + c.len_utf8();
         if c == '\\' {
-            if let Some(oq) = outer_quote {
+            if outer_quote.is_some() {
                 match chars.next() {
-                    Some('\n') => {
-                        while matches!(chars.peek(), Some(' ' | '\t')) {
+                    Some((_, '\n')) => {
+                        while matches!(chars.peek(), Some((_, ' ' | '\t'))) {
                             chars.next();
                         }
                     }
-                    Some('\r') => {
-                        if chars.peek() == Some(&'\n') {
+                    Some((_, '\r')) => {
+                        if matches!(chars.peek(), Some((_, '\n'))) {
                             chars.next();
                         }
-                        while matches!(chars.peek(), Some(' ' | '\t')) {
+                        while matches!(chars.peek(), Some((_, ' ' | '\t'))) {
                             chars.next();
                         }
                     }
-                    Some('\\') => feed('\\', false),
-                    Some(q @ ('"' | '\'')) => {
-                        // When `q` matches `oq`, the outer lexer turns `\"` (or
-                        // `\'`) into a real quote delimiter (`false`), NEVER an
-                        // inner escape. Only the *other* quote acts as an escaped
-                        // inner quote (`true`).
-                        let is_inner_escape = oq as char != q;
-                        feed(q, is_inner_escape);
+                    Some((nidx, '\\')) => feed('\\', true, nidx, nidx + 1),
+                    Some((nidx, q @ ('"' | '\''))) => {
+                        // `Lexer::read_quoted_string` unescapes BOTH `\"` and
+                        // `\'` to bare quotes regardless of `outer_quote`.
+                        feed(q, true, nidx, nidx + 1);
                     }
-                    Some('n') => feed('\n', false),
-                    Some('t') => feed('\t', false),
-                    Some('r') => feed('\r', false),
-                    Some(other) => {
-                        feed('\\', false);
-                        feed(other, false);
+                    Some((nidx, 'n')) => feed('\n', true, nidx, nidx + 1),
+                    Some((nidx, 't')) => feed('\t', true, nidx, nidx + 1),
+                    Some((nidx, 'r')) => feed('\r', true, nidx, nidx + 1),
+                    Some((nidx, other)) => {
+                        feed('\\', false, idx, end);
+                        feed(other, false, nidx, nidx + other.len_utf8());
                     }
-                    None => feed('\\', false),
+                    None => feed('\\', false, idx, end),
                 }
             } else {
                 // Unquoted actions token: `Lexer::read_word` and `parse_actions`
                 // only strip `\<LF>` / `\<CRLF>` continuations and keep every
                 // other `\` literal, so `msg:'a\',chain` closes at `'`.
                 match chars.peek().copied() {
-                    Some('\n') => {
+                    Some((_, '\n')) => {
                         chars.next();
-                        while matches!(chars.peek(), Some(' ' | '\t')) {
+                        while matches!(chars.peek(), Some((_, ' ' | '\t'))) {
                             chars.next();
                         }
                     }
-                    Some('\r') => {
+                    Some((_, '\r')) => {
                         let mut ahead = chars.clone();
                         ahead.next();
-                        if ahead.peek() == Some(&'\n') {
+                        if matches!(ahead.peek(), Some((_, '\n'))) {
                             chars.next();
                             chars.next();
-                            while matches!(chars.peek(), Some(' ' | '\t')) {
+                            while matches!(chars.peek(), Some((_, ' ' | '\t'))) {
                                 chars.next();
                             }
                         } else {
-                            feed('\\', false);
+                            feed('\\', false, idx, end);
                         }
                     }
-                    _ => feed('\\', false),
+                    _ => feed('\\', false, idx, end),
                 }
             }
             continue;
         }
-        feed(c, false);
+        feed(c, false, idx, end);
     }
 
     if !in_quotes {

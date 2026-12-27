@@ -4103,3 +4103,226 @@ fn pass15_audit_redaction_invariants() {
         );
     }
 }
+
+/// Pass-16 adversarial multipart audit-redaction, panic & DoS invariants (`A16-1`..`A16-8`):
+/// - A16-1: Strict CRLF boundary pass requires trailing `\r\n` on opening/preamble
+///   boundaries (and `\r\n`/EOF on closing boundaries) so embedded `\r\n--B\n` /
+///   `\r\n--B--\n` inside a field value never truncates strict redaction.
+/// - A16-2: LF-only `\n\n` header-body split pass ignores earlier bare `\r\r`
+///   fake blank lines so PHP/Go/Python LF-only parts after `\r\r` are redacted.
+/// - A16-3: `skip_false` path compression flushes before non-compressible spans
+///   (leading-WS, clipped, internal-blank) so a later strict/part query never
+///   skips over a matching `Content-Disposition` span.
+/// - A16-4: `strip_rfc2045_cfws` trims vertical tab `\x0b` around CFWS comments
+///   (`boundary\x0b(c)=REAL`, `(c)\x0bboundary=REAL`, `name\x0b(c)="password"`).
+/// - A16-5: `cd_spans` and `extract_multipart_field_names` preserve folded
+///   ` Content-Disposition:` continuations, `\x0b`/`\x0c` folded lines containing
+///   `:`, and bare `\r` or bare `\n` before `a:b` inside filenames.
+/// - A16-6: `lowercase_boundary_primary` excludes `boundary(c)=`, uncommented
+///   relaxed boundaries (`boundary="a"REAL`, `boundary="REAL\nB"`) get an
+///   isolated `exact_relaxed_primary` pool, true round-robin across `pools`,
+///   and raised `FALLBACK_HEAD_OR_TAIL_CAP` survive decoy floods.
+/// - A16-7: Raw non-UTF-8 bytes (`\xFF`) inside RFC 2047 `=?...?=` charset at
+///   `MAX_CHARSET_LEN` boundary MUST NOT panic (no non-char-boundary `&str` slice).
+/// - A16-8: Long trailing-whitespace boundary (`"a" + " "*4096`) on a body with
+///   thousands of space-padded lines completes in O(|raw|) (< 2s) and redacts.
+#[test]
+fn pass16_audit_redaction_invariants() {
+    let dir = scratch("pass16");
+    let log = dir.join("p16-audit.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p16\" \"id:99600,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    // A16-6a: 10 `boundary(c)=...` CFWS decoys before uncommented `boundary="a"REAL`.
+    let cfws_decoys: String = (1..=10)
+        .map(|i| format!("boundary(c)=D{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    // A16-6b: 10 strict >256-byte head decoys before uncommented lowercase >256-byte boundary.
+    let long_pad = "B".repeat(260);
+    let long_head_decoys: String = (1..=10)
+        .map(|i| format!("BOUNDARY={long_pad}_{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let long_real = format!("{long_pad}_REAL");
+
+    // A16-7: Raw non-UTF-8 `\xFF` bytes inside `=?...?=` spanning `MAX_CHARSET_LEN` (64).
+    // Each `\xFF` becomes 3-byte UTF-8 `U+FFFD` (`\xEF\xBF\xBD`), so 25 copies = 75 bytes,
+    // guaranteeing byte offset `after_open + 64` falls strictly inside a multi-byte char!
+    let mut a16_7_body: Vec<u8> = Vec::new();
+    a16_7_body.extend_from_slice(b"--P16A7\r\nContent-Disposition: form-data; name=\"=?");
+    a16_7_body.extend(std::iter::repeat_n(0xFFu8, 25));
+    a16_7_body.extend_from_slice(
+        b"?B?a?=\"; name=\"password\"\r\n\r\nP16A7_PANIC_SAFE_SECRET\r\n--P16A7--\r\n",
+    );
+
+    type AuditCase<'a> = (&'a str, Vec<String>, Vec<u8>, Vec<&'a str>);
+    let cases: Vec<AuditCase<'_>> = vec![
+        // A16-1a: Embedded `\r\n--B\n` inside strict-CRLF part value must NOT truncate redaction.
+        (
+            "A16-1a strict CRLF opening boundary ignores bare-LF decoy inside value",
+            vec!["multipart/form-data; boundary=P16A1A".to_string()],
+            b"--P16A1A\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP16A1A_HEAD\r\n--P16A1A\nP16A1A_TAIL_SECRET\r\n--P16A1A--\r\n".to_vec(),
+            vec!["P16A1A_HEAD", "P16A1A_TAIL_SECRET"],
+        ),
+        // A16-1b: Embedded `\r\n--B--\n` inside strict-CRLF part value must NOT truncate redaction.
+        (
+            "A16-1b strict CRLF closing boundary ignores bare-LF closing decoy inside value",
+            vec!["multipart/form-data; boundary=P16A1B".to_string()],
+            b"--P16A1B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP16A1B_HEAD\r\n--P16A1B--\nP16A1B_TAIL_SECRET\r\n--P16A1B--\r\n".to_vec(),
+            vec!["P16A1B_HEAD", "P16A1B_TAIL_SECRET"],
+        ),
+        // A16-1c: Non-LF preamble decoy `junk--B\n` before real `--B\r\n` in strict CRLF body.
+        (
+            "A16-1c strict CRLF preamble trie ignores bare-LF preamble decoy",
+            vec!["multipart/form-data; boundary=P16A1C".to_string()],
+            b"junk--P16A1C\n--P16A1C\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP16A1C_SECRET\r\n--P16A1C--\r\n".to_vec(),
+            vec!["P16A1C_SECRET"],
+        ),
+        // A16-2a: LF-only body with earlier bare `\r\r\n` decoy before `Content-Disposition` + `\n\n`.
+        (
+            "A16-2a LF-only blank split ignores earlier bare CR+CRLF decoy",
+            vec!["multipart/form-data; boundary=P16A2A".to_string()],
+            b"--P16A2A\nX-Pad: 1\r\r\nContent-Disposition: form-data; name=\"password\"\n\nP16A2A_SECRET\n--P16A2A--\n".to_vec(),
+            vec!["P16A2A_SECRET"],
+        ),
+        // A16-2b: LF-only body with earlier bare `\r\r` decoy before `Content-Disposition` + `\n\r\n`.
+        (
+            "A16-2b LF-only blank split ignores earlier bare CRCR before LF+CRLF",
+            vec!["multipart/form-data; boundary=P16A2B".to_string()],
+            b"--P16A2B\nX-Pad: 1\r\rContent-Disposition: form-data; name=\"password\"\n\r\nP16A2B_SECRET\n--P16A2B--\n".to_vec(),
+            vec!["P16A2B_SECRET"],
+        ),
+        // A16-3: `skip_false` must NOT jump over a leading-WS or internal-blank matching CD span.
+        (
+            "A16-3 skip_false path compression does not skip leading-WS CD span in later query",
+            vec!["multipart/form-data; boundary=P16A3A; boundary=P16A3B".to_string()],
+            b"--P16A3A\r\nContent-Disposition: form-data; name=\"safe\"\r\n--P16A3B\r\n Content-Disposition: form-data; name=\"password\"\r\n\r\nP16A3_SECRET\r\n--P16A3A--\r\n--P16A3B--\r\n".to_vec(),
+            vec!["P16A3_SECRET"],
+        ),
+        // A16-4: Vertical tab `\x0b` around RFC 2045 CFWS comments in `boundary` and `name`.
+        (
+            "A16-4 vertical tab around CFWS comments in boundary and name",
+            vec!["multipart/form-data; boundary\x0b(c)=P16A4".to_string()],
+            b"--P16A4\r\nContent-Disposition: form-data; (c)\x0bname\x0b(c)=\"password\"\r\n\r\nP16A4_SECRET\r\n--P16A4--\r\n".to_vec(),
+            vec!["P16A4_SECRET"],
+        ),
+        // A16-5a: Folded continuation whose own text starts with ` Content-Disposition:`.
+        (
+            "A16-5a folded Content-Disposition continuation preserves open CD span",
+            vec!["multipart/form-data; boundary=P16A5A".to_string()],
+            b"--P16A5A\r\nContent-Disposition: form-data;\r\n Content-Disposition: foo; name=\"password\"\r\n\r\nP16A5A_SECRET\r\n--P16A5A--\r\n".to_vec(),
+            vec!["P16A5A_SECRET"],
+        ),
+        // A16-5b: `\x0b` folded continuation containing `:` (`\x0bfilename="a:b"; name="password"`).
+        (
+            "A16-5b VT continuation with colon stays inside Content-Disposition",
+            vec!["multipart/form-data; boundary=P16A5B".to_string()],
+            b"--P16A5B\r\nContent-Disposition: form-data;\r\n\x0bfilename=\"a:b\"; name=\"password\"\r\n\r\nP16A5B_SECRET\r\n--P16A5B--\r\n".to_vec(),
+            vec!["P16A5B_SECRET"],
+        ),
+        // A16-5c: Bare `\r` inside filename before `bar:baz"; name="password"`.
+        (
+            "A16-5c bare CR before colon inside filename does not truncate CD span",
+            vec!["multipart/form-data; boundary=P16A5C".to_string()],
+            b"--P16A5C\r\nContent-Disposition: form-data; filename=\"foo\rbar:baz\"; name=\"password\"\r\n\r\nP16A5C_SECRET\r\n--P16A5C--\r\n".to_vec(),
+            vec!["P16A5C_SECRET"],
+        ),
+        // A16-5d: Bare `\n` inside filename before `bar:baz"; name="password"`.
+        (
+            "A16-5d bare LF before colon inside filename does not truncate CD span",
+            vec!["multipart/form-data; boundary=P16A5D".to_string()],
+            b"--P16A5D\r\nContent-Disposition: form-data; filename=\"foo\nbar:baz\"; name=\"password\"\r\n\r\nP16A5D_SECRET\r\n--P16A5D--\r\n".to_vec(),
+            vec!["P16A5D_SECRET"],
+        ),
+        // A16-6a: 10 `boundary(c)=...` CFWS decoys cannot evict uncommented `boundary="a"REAL`.
+        (
+            "A16-6a CFWS decoys cannot evict uncommented relaxed boundary",
+            vec![format!(
+                "multipart/form-data; {cfws_decoys}; boundary=\"P16\"A6A_REAL; {cfws_decoys}"
+            )],
+            b"--\"P16\"A6A_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP16A6A_SECRET\r\n--\"P16\"A6A_REAL--\r\n".to_vec(),
+            vec!["P16A6A_SECRET"],
+        ),
+        // A16-6b: 10 uppercase >256-byte decoys cannot evict lowercase >256-byte boundary with non-LF preamble.
+        (
+            "A16-6b round-robin + raised fallback cap preserves lowercase >256-byte boundary",
+            vec![format!(
+                "multipart/form-data; {long_head_decoys}; boundary={long_real}"
+            )],
+            format!(
+                "preamble--{long_real}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP16A6B_SECRET\r\n--{long_real}--\r\n"
+            )
+            .into_bytes(),
+            vec!["P16A6B_SECRET"],
+        ),
+        // A16-7: Raw non-UTF-8 bytes in RFC 2047 charset across `MAX_CHARSET_LEN` must NOT panic.
+        (
+            "A16-7 raw non-UTF-8 bytes at RFC 2047 MAX_CHARSET_LEN do not panic",
+            vec!["multipart/form-data; boundary=P16A7".to_string()],
+            a16_7_body,
+            vec!["P16A7_PANIC_SAFE_SECRET"],
+        ),
+    ];
+
+    for (label, cts, body, secrets) in cases {
+        let _ = std::fs::remove_file(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p16", "POST", "HTTP/1.1").unwrap();
+        for ct in &cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-16 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+
+    // A16-8 DoS: A boundary ending in 4,096 spaces combined with a body containing
+    // 2,000 space-padded lines must complete in strictly O(|raw|) (< 2s) and still
+    // redact `password`.
+    let _ = std::fs::remove_file(&log);
+    let long_ws_boundary = format!("P16A8{}", " ".repeat(4_096));
+    let a16_8_ct = format!("multipart/form-data; boundary=\"{long_ws_boundary}\"");
+    let padded_line = format!("--x{}\r\n", " ".repeat(200));
+    let mut a16_8_body = String::with_capacity(450 * 1024);
+    a16_8_body.push_str(&format!(
+        "--{long_ws_boundary}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP16A8_SECRET\r\n"
+    ));
+    for _ in 0..2_000 {
+        a16_8_body.push_str(&padded_line);
+    }
+    a16_8_body.push_str(&format!("--{long_ws_boundary}--\r\n"));
+
+    let start = std::time::Instant::now();
+    let mut tx = waf.new_transaction();
+    tx.process_uri("/p16", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", &a16_8_ct).unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(a16_8_body.as_bytes()).unwrap();
+    tx.process_request_body().unwrap();
+    tx.process_logging().unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "A16-8 trailing-WS DoS payload took {elapsed:?} (expected O(|raw|) < 2s)"
+    );
+    let text = read(&log);
+    assert!(
+        !text.contains("P16A8_SECRET"),
+        "A16-8 trailing-WS DoS payload leaked P16A8_SECRET"
+    );
+}

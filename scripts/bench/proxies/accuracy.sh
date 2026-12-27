@@ -24,8 +24,14 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 CORPUS=$2; shift 2
 RIG=${RIG:-2}
+VARIANT=${VARIANT:-acc}
+[[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG: $RIG" >&2; exit 2; }
+[[ "$VARIANT" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid VARIANT: $VARIANT" >&2; exit 2; }
 PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 TARGET=10.0.0.${RIG}0
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi nginx envoy caddy)
+for engine in "${ENGINES[@]}"; do
+  [[ "$engine" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid engine: $engine" >&2; exit 2; }
+done
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 
@@ -33,6 +39,7 @@ if [ -z "${FTW:-}" ]; then
   FTW=$OUT/ftw-cloud
   if [ ! -x "$FTW" ]; then
     src=$(mktemp -d)
+    trap 'rm -rf "$src"' EXIT
     curl -fsSL https://github.com/coreruleset/go-ftw/archive/refs/tags/v2.7.0.tar.gz | tar -xz -C "$src"
     (cd "$src/go-ftw-2.7.0" && patch -s -p1 < "$HERE/go-ftw-cloud.patch" && CGO_ENABLED=0 go build -o "$FTW" .)
     rm -rf "$src"
@@ -45,7 +52,7 @@ printf -- '---\nmode: cloud\ntestoverride:\n  input:\n    dest_addr: %s\n    por
   | ssh "$CLIENT" 'cat > ftw/cloud.yaml'
 
 for engine in "${ENGINES[@]}"; do
-  ssh -n "$PROXY" "sudo bench-proxy $engine-${VARIANT:-acc} < /dev/null" | tail -1
+  ssh -n "$PROXY" "$(printf 'sudo bench-proxy %q < /dev/null' "$engine-$VARIANT")" | tail -1
   start=$(date +%s)
   ssh -n "$CLIENT" "cd ftw && ./ftw-cloud run --cloud --config cloud.yaml -d tests -e '^9[5-8]' -o json \
     --skip-tls-verification --read-timeout 5s" > "$OUT/$engine.json" 2> "$OUT/$engine.stat" || true

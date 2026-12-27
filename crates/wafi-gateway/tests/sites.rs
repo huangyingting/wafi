@@ -463,10 +463,11 @@ async fn enforces_body_limit_and_site_waf() {
 #[tokio::test]
 async fn waf_sees_the_connection_header_the_client_sent() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    // `close` is a connection option, not a header the client nominates:
-    // the gateway once took it for one and dropped `Connection` before the
-    // WAF read it, so CRS 920210 (conflicting `keep-alive, close`) never
-    // matched through the gateway.
+    // `close` is a connection option, not a header the client nominates, and
+    // client-nominated hop-by-hop headers (e.g. `Connection: keep-alive, close, x`
+    // or `Connection: Transfer-Encoding, x`) must not be stripped before the
+    // WAF sees the unmodified wire headers — including when Phase 2 inspects a
+    // request body using `PendingHead`.
     let up = upstream("app").await;
     let dir = wafi_common::scratch::Scratch::dir("wafi-connection");
     std::fs::create_dir_all(&dir).unwrap();
@@ -475,7 +476,15 @@ async fn waf_sees_the_connection_header_the_client_sent() {
         &rules,
         "SecRuleEngine On\n\
          SecRule REQUEST_HEADERS:Connection \"@rx \\b(?:keep-alive|close),\\s?(?:keep-alive|close)\\b\" \
-         \"id:920210,phase:1,deny,status:403\"\n",
+         \"id:920210,phase:1,deny,status:403\"\n\
+         SecRule REQUEST_METHOD \"@rx ^(?:GET|HEAD)$\" \
+         \"id:920171,phase:1,deny,status:403,chain\"\n\
+         SecRule &REQUEST_HEADERS:Transfer-Encoding \"@gt 0\" \"\"\n\
+         SecRule REQUEST_HEADERS:X-Body-Phase1 \"@streq score\" \
+         \"id:990001,phase:1,pass,setvar:tx.score=1\"\n\
+         SecRule REQUEST_BODY \"@contains evil-payload\" \
+         \"id:990002,phase:2,deny,status:403,chain\"\n\
+         SecRule TX:score \"@eq 1\" \"\"\n",
     )
     .unwrap();
     let gw = gateway(Config {
@@ -492,23 +501,108 @@ async fn waf_sees_the_connection_header_the_client_sent() {
         ..Config::default()
     })
     .await;
-    for (connection, want) in [
-        ("keep-alive, close", "403"),
-        ("close, close", "403"),
-        ("close", "200"),
-        ("keep-alive", "200"),
+    for (raw_req, label, want) in [
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nConnection: keep-alive, close\r\n\r\n",
+            "keep-alive, close",
+            "403",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nConnection: keep-alive, close, x\r\nX: 1\r\n\r\n",
+            "keep-alive, close, x",
+            "403",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nConnection: close, close\r\n\r\n",
+            "close, close",
+            "403",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nTransfer-Encoding: chunked\r\nConnection: Transfer-Encoding, x\r\n\r\n4\r\nbody\r\n0\r\n\r\n",
+            "GET chunked + Connection: Transfer-Encoding, x",
+            "403",
+        ),
+        (
+            "POST / HTTP/1.1\r\nHost: block.test\r\nConnection: x-drop-me\r\nX-Drop-Me: 1\r\nX-Body-Phase1: score\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n\r\nevil-payload",
+            "POST Phase 1+2 PendingHead preserved across Connection stripping",
+            "403",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nConnection: close\r\n\r\n",
+            "close",
+            "200",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nConnection: keep-alive\r\n\r\n",
+            "keep-alive",
+            "200",
+        ),
     ] {
         let mut s = tokio::net::TcpStream::connect(gw).await.unwrap();
-        s.write_all(
-            format!("GET / HTTP/1.1\r\nHost: block.test\r\nConnection: {connection}\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
+        s.write_all(raw_req.as_bytes()).await.unwrap();
         let mut head = [0u8; 12];
         s.read_exact(&mut head).await.unwrap();
         let status = String::from_utf8_lossy(&head[9..12]).into_owned();
-        assert_eq!(status, want, "Connection: {connection}");
+        assert_eq!(status, want, "{label}");
+    }
+
+    // Benign client-nominated hop-by-hop header must still be stripped before
+    // reaching upstream.
+    let mut s = tokio::net::TcpStream::connect(gw).await.unwrap();
+    s.write_all(
+        b"GET /echo HTTP/1.1\r\nHost: block.test\r\nConnection: close, x-hop-secret\r\nX-Hop-Secret: leak\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.starts_with("HTTP/1.1 200"), "{resp_str}");
+    assert!(
+        !resp_str.contains("x-hop-secret") && !resp_str.contains("leak"),
+        "client-nominated Connection header reached upstream: {resp_str}"
+    );
+}
+
+#[tokio::test]
+async fn connection_header_cannot_strip_forwarded_client_ip_or_bypass_bans() {
+    use std::net::IpAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let up = upstream("app").await;
+    let mut config = Config {
+        sites: vec![proxy_site(
+            "ban.test",
+            vec![format!("http://{up}")],
+            vec![],
+            None,
+        )],
+        ..Config::default()
+    };
+    config.edge.trusted_proxies = vec!["127.0.0.1".into()];
+    let app = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+    let banned_ip: IpAddr = "203.0.113.77".parse().unwrap();
+    app.app.security.ban(banned_ip, 300, "test ban").await;
+    let gw = serve(public_router(app)).await;
+
+    for (raw_req, label, want) in [
+        (
+            "GET / HTTP/1.1\r\nHost: ban.test\r\nX-Forwarded-For: 203.0.113.77\r\nConnection: close, X-Forwarded-For\r\n\r\n",
+            "banned IP trying to strip X-Forwarded-For via Connection",
+            "403",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: ban.test\r\nX-Forwarded-For: 198.51.100.42\r\nConnection: close, X-Forwarded-For\r\n\r\n",
+            "unbanned IP still allowed",
+            "200",
+        ),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(gw).await.unwrap();
+        s.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await.unwrap();
+        let status = String::from_utf8_lossy(&head[9..12]).into_owned();
+        assert_eq!(status, want, "{label}");
     }
 }
 

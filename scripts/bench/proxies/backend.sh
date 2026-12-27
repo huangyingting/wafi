@@ -18,7 +18,9 @@ if [ ! -x /usr/local/go/bin/go ]; then
   go=$(curl -fsSL 'https://go.dev/dl/?mode=json' | jq -r '.[0].version')
   curl -fsSL "https://go.dev/dl/$go.linux-amd64.tar.gz" | tar -xz -C /usr/local
 fi
-(cd /tmp && cp "$HERE/slow.go" . && HOME=/root GOCACHE=/root/.cache/go /usr/local/go/bin/go build -o /usr/local/bin/slow slow.go)
+slow_dir=$(mktemp -d)
+trap 'rm -rf "$slow_dir"' EXIT
+(cd "$slow_dir" && cp "$HERE/slow.go" . && HOME=/root GOCACHE=/root/.cache/go /usr/local/go/bin/go build -o /usr/local/bin/slow slow.go)
 systemctl stop bench-slow 2> /dev/null || true
 systemd-run --quiet --unit=bench-slow --collect -p LimitNOFILE=1000000 /usr/local/bin/slow
 cat > /etc/nginx/nginx.conf <<'CONF'

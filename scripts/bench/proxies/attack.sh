@@ -20,9 +20,16 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1; shift
 RIG=${RIG:-2}
+[[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG: $RIG" >&2; exit 2; }
 PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 TARGET=10.0.0.${RIG}0
 PROXIES=("$@"); [ ${#PROXIES[@]} -eq 0 ] && PROXIES=(wafi nginx haproxy envoy caddy)
 read -r -a ATTACKS <<< "${ATTACKS:-none flood tls-flood slowloris slow-post rapid-reset continuation hpack ping settings}"
+for proxy in "${PROXIES[@]}"; do
+  [[ "$proxy" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid proxy: $proxy" >&2; exit 2; }
+done
+for attack in "${ATTACKS[@]}"; do
+  [[ "$attack" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid attack: $attack" >&2; exit 2; }
+done
 H2ATTACK=${H2ATTACK:-$HOME/wafi-work/tools/h2attack}
 [ -x "$H2ATTACK" ] || (cd "$HERE/h2attack" && CGO_ENABLED=0 go build -o "$H2ATTACK" .)
 CPUS=$(ssh -n "$PROXY" nproc)
@@ -32,28 +39,31 @@ scp -q "$HERE/load.sh" "$H2ATTACK" "$CLIENT:bench/"
 scp -q "$HERE/sample.sh" "$PROXY:bench/"
 
 attacker() { # the attack's command line on the client (40 s)
-  local url=https://$TARGET/
+  local url="https://$TARGET/"
   case $1 in
     none) echo "sleep 40" ;;
-    flood) echo "wrk -t8 -c256 -d40s -H 'Host: bench.test' ${url}1k > /dev/null; echo '{}'" ;;
-    tls-flood) echo "wrk -t8 -c512 -d40s -H 'Host: bench.test' -H 'Connection: close' ${url}1k > /dev/null; echo '{}'" ;;
+    flood) printf "wrk -t8 -c256 -d40s -H 'Host: bench.test' %q > /dev/null; echo '{}'" "${url}1k" ;;
+    tls-flood) printf "wrk -t8 -c512 -d40s -H 'Host: bench.test' -H 'Connection: close' %q > /dev/null; echo '{}'" "${url}1k" ;;
     # (slowhttptest's statistics: the last line of its CSV, "seconds,closed,
     # pending,connected,service available".)
-    slowloris) echo "slowhttptest -H -c 20000 -r 2000 -i 10 -s 8192 -l 40 -u $url -x 24 -p 3 -g -o /tmp/sl > /dev/null 2>&1; tail -1 /tmp/sl.csv" ;;
-    slow-post) echo "slowhttptest -B -c 20000 -r 2000 -i 10 -s 1000000 -l 40 -u $url -x 24 -p 3 -g -o /tmp/sp > /dev/null 2>&1; tail -1 /tmp/sp.csv" ;;
-    *) echo "bench/h2attack -mode $1 -target $TARGET:443 -c 16 -d 40s" ;;
+    slowloris) printf 'd=$(mktemp -d); trap '\''rm -rf "$d"'\'' EXIT; slowhttptest -H -c 20000 -r 2000 -i 10 -s 8192 -l 40 -u %q -x 24 -p 3 -g -o "$d/sl" > /dev/null 2>&1; tail -1 "$d/sl.csv"' "$url" ;;
+    slow-post) printf 'd=$(mktemp -d); trap '\''rm -rf "$d"'\'' EXIT; slowhttptest -B -c 20000 -r 2000 -i 10 -s 1000000 -l 40 -u %q -x 24 -p 3 -g -o "$d/sp" > /dev/null 2>&1; tail -1 "$d/sp.csv"' "$url" ;;
+    *) printf 'bench/h2attack -mode %q -target %q -c 16 -d 40s' "$1" "$TARGET:443" ;;
   esac
 }
 
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
+
 for proxy in "${PROXIES[@]}"; do
   for attack in "${ATTACKS[@]}"; do
-    ssh -n "$PROXY" "sudo bench-proxy $proxy < /dev/null" | tail -1
+    ssh -n "$PROXY" "$(printf 'sudo bench-proxy %q < /dev/null' "$proxy")" | tail -1
     sleep 2
-    samples=$(mktemp) attack_out=$(mktemp)
+    samples=$(mktemp "$WORK_DIR/samples.XXXXXX") attack_out=$(mktemp "$WORK_DIR/attack.XXXXXX")
     ssh -n "$PROXY" "bench/sample.sh 42" > "$samples" &
     ssh -n "$CLIENT" "ulimit -n 1000000; $(attacker "$attack")" > "$attack_out" 2> /dev/null &
     sleep 5
-    probe=$(ssh -n "$CLIENT" "TARGET=$TARGET SECS=30 bench/load.sh $proxy probe /1k 1000")
+    probe=$(ssh -n "$CLIENT" "$(printf 'TARGET=%q SECS=30 bench/load.sh %q probe /1k 1000' "$TARGET" "$proxy")")
     wait
     stats=$(awk 'NR >= 6 && NR <= 35 { u += $1; s += $2; q += $3; i += $4; n++ }
       { if ($5 > peak) peak = $5 }

@@ -21,9 +21,12 @@ apt-get install -y -qq nginx libnginx-mod-http-modsecurity haproxy unzip git > /
 systemctl disable --now nginx haproxy > /dev/null 2>&1 || true
 mkdir -p /etc/bench /opt/bench
 
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 -subj /CN=bench.test \
-  -addext "subjectAltName=DNS:bench.test" -keyout /etc/bench/key.pem -out /etc/bench/cert.pem 2>/dev/null
-cat /etc/bench/cert.pem /etc/bench/key.pem > /etc/bench/both.pem
+(umask 077 && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 -subj /CN=bench.test \
+  -addext "subjectAltName=DNS:bench.test" -keyout /etc/bench/key.pem -out /etc/bench/cert.pem 2>/dev/null)
+chmod 0644 /etc/bench/cert.pem
+chmod 0600 /etc/bench/key.pem
+(umask 077 && cat /etc/bench/cert.pem /etc/bench/key.pem > /etc/bench/both.pem)
+chmod 0600 /etc/bench/both.pem
 
 # The rules every WAF gets.
 rm -rf /opt/bench/coreruleset && cp -r "$HERE/coreruleset" /opt/bench/coreruleset
@@ -36,8 +39,10 @@ awk -v acc="$ACC" '/^Include .*crs-setup/ { print acc } { print }' /etc/bench/wa
 
 # --- wafi-gateway ----------------------------------------------------------
 install -m 0755 "$HERE/wafi-gateway" /usr/local/bin/wafi-gateway
-head -c 32 /dev/urandom | base64 > /etc/bench/admin.token
-[ -f /etc/bench/keys.json ] || wafi-gateway keys --file /etc/bench/keys.json create --name bench > /dev/null
+(umask 077 && head -c 32 /dev/urandom | base64 > /etc/bench/admin.token)
+chmod 0600 /etc/bench/admin.token
+[ -f /etc/bench/keys.json ] || (umask 077 && wafi-gateway keys --file /etc/bench/keys.json create --name bench > /dev/null)
+chmod 0600 /etc/bench/keys.json
 base() {
 cat <<CONF
 listen = "0.0.0.0:443"
@@ -127,8 +132,12 @@ fi
 if [ ! -f /opt/bench/coraza-proxy-wasm.wasm ]; then
   url=$(curl -fsSL https://api.github.com/repos/corazawaf/coraza-proxy-wasm/releases/latest \
     | jq -r '.assets[] | select(.name | test("zip$")) | .browser_download_url' | head -1)
-  curl -fsSL -o /tmp/cpw.zip "$url" && unzip -o -q /tmp/cpw.zip -d /tmp/cpw
-  find /tmp/cpw -name '*.wasm' -exec cp {} /opt/bench/coraza-proxy-wasm.wasm \;
+  cpw_dir=$(mktemp -d)
+  (
+    trap 'rm -rf "$cpw_dir"' EXIT
+    curl -fsSL -o "$cpw_dir/cpw.zip" "$url" && unzip -o -q "$cpw_dir/cpw.zip" -d "$cpw_dir/out"
+    find "$cpw_dir/out" -name '*.wasm' -exec cp {} /opt/bench/coraza-proxy-wasm.wasm \;
+  )
 fi
 envoy_conf() { # extra http filters
 cat <<CONF
@@ -208,7 +217,11 @@ if [ ! -x /usr/local/bin/caddy ]; then
   curl -fsSL "https://go.dev/dl/$go.linux-amd64.tar.gz" | tar -xz -C /usr/local
   export PATH=/usr/local/go/bin:$HOME/go/bin:$PATH GOPATH=/root/go GOCACHE=/root/.cache/go
   go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
-  (cd /tmp && /root/go/bin/xcaddy build --with github.com/corazawaf/coraza-caddy/v2 --output /usr/local/bin/caddy > /tmp/xcaddy.log 2>&1)
+  xcaddy_dir=$(mktemp -d)
+  (
+    trap 'rm -rf "$xcaddy_dir"' EXIT
+    cd "$xcaddy_dir" && /root/go/bin/xcaddy build --with github.com/corazawaf/coraza-caddy/v2 --output /usr/local/bin/caddy > /var/log/bench-xcaddy.log 2>&1
+  )
 fi
 cat > /etc/bench/Caddyfile <<CONF
 {
@@ -257,6 +270,7 @@ fi
 cat > /usr/local/bin/bench-proxy <<'CTL'
 #!/usr/bin/env bash
 # bench-proxy <wafi|nginx|haproxy|envoy|caddy[-waf|-acc]|stop>
+[[ "${1:-}" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid proxy: ${1:-}" >&2; exit 2; }
 pkill -f 'wafi-gateway serve' || true
 [ -f /run/nginx-bench.pid ] && kill "$(cat /run/nginx-bench.pid)" 2>/dev/null || true
 pkill -x haproxy || true; pkill -x caddy || true
@@ -264,22 +278,23 @@ systemctl stop 'bench-envoy*' 2> /dev/null || true
 sleep 1.5
 ulimit -n 1000000
 case "$1" in
-  wafi|wafi-*) setsid nohup wafi-gateway serve --config /etc/bench/$1.toml < /dev/null > /var/log/bench-$1.log 2>&1 & ;;
-  nginx|nginx-*) nginx -c /etc/bench/$1.conf < /dev/null > /dev/null 2>&1 ;;
+  wafi|wafi-*) setsid nohup wafi-gateway serve --config "/etc/bench/$1.toml" < /dev/null > "/var/log/bench-$1.log" 2>&1 & ;;
+  nginx|nginx-*) nginx -c "/etc/bench/$1.conf" < /dev/null > /dev/null 2>&1 ;;
   haproxy) haproxy -D -f /etc/bench/haproxy.cfg < /dev/null > /dev/null 2>&1 ;;
   # (A transient unit: Envoy otherwise caught a SIGTERM as sudo's session ended.)
   envoy|envoy-*) systemd-run --quiet --unit="bench-$1" --collect -p LimitNOFILE=1000000 \
-      envoy -c /etc/bench/$1.yaml --concurrency "$(nproc)" -l warning ;;
+      envoy -c "/etc/bench/$1.yaml" --concurrency "$(nproc)" -l warning ;;
   caddy) setsid nohup caddy run --config /etc/bench/Caddyfile --adapter caddyfile < /dev/null > /var/log/bench-caddy.log 2>&1 & ;;
-  caddy-*) setsid nohup caddy run --config /etc/bench/Caddyfile-${1#caddy-} --adapter caddyfile < /dev/null \
-      > /var/log/bench-$1.log 2>&1 & ;;
+  caddy-*) setsid nohup caddy run --config "/etc/bench/Caddyfile-${1#caddy-}" --adapter caddyfile < /dev/null \
+      > "/var/log/bench-$1.log" 2>&1 & ;;
   stop) exit 0 ;;
+  *) echo "unknown proxy: $1" >&2; exit 2 ;;
 esac
 for _ in $(seq 150); do
   curl -sk -o /dev/null --resolve bench.test:443:127.0.0.1 https://bench.test/1k && { echo "$1 up"; exit 0; }
   sleep 0.2
 done
-echo "$1 did not start"; tail -5 /var/log/bench-$1.log 2>/dev/null; exit 1
+echo "$1 did not start"; tail -5 "/var/log/bench-$1.log" 2>/dev/null; exit 1
 CTL
 chmod +x /usr/local/bin/bench-proxy
 

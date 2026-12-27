@@ -3331,3 +3331,212 @@ fn pass15_parser_invariants() {
     }
     assert_eq!(tx.intervention().map(|i| i.status), Some(403));
 }
+
+/// Pass-16 adversarial parser/lexer security invariants (P16-1 through P16-8):
+/// - P16-1: `comment_tail_closes_open_quote` handles mixed outer/inner quotes,
+///   single closing quote at EOL (`SecDefaultAction`), unquoted actions after
+///   closing quote, and trailing `\`+LF continuations without false-triggering
+///   on ordinary comments (`# enable "WAF`, `# ""`).
+/// - P16-2: `line_is_standalone_directive` handles adjacent quoted args
+///   (`"@streq 1""id:..."`), mid-word `"` (`ARGS:x"@streq 1"`), `XML:` XPath
+///   single-quoted strings containing `"`, bare `\r` before directives, and
+///   colon-containing words ending with the closing outer quote.
+/// - P16-3: `skip_to_end_of_line` tracks mid-word/adjacent `"` and `quote_closes_on_logical_line`
+///   verifies `#`+continuation closing quotes via `tail_follows_closing_outer_quote`.
+/// - P16-4: Bare `\r` before a standalone directive breaks `remaining_argument`,
+///   `dataset_argument`, `read_word_with_mode` single-quoted spans, and `skip_whitespace`.
+/// - P16-5: `action::scan_raw_actions` matches `Lexer::read_quoted_string` by
+///   unescaping BOTH `\"` and `\'` under `outer_quote.is_some()`.
+/// - P16-6: Colon-attached quoted action values require strict byte adjacency
+///   (`@pm javascript: data: "id:..."` and `@pm foo msg: "id:..."` keep the
+///   trailing quoted action list standalone).
+/// - P16-7: Interior apostrophes (`don't`, `don\'t`) inside single-quoted
+///   action values neither hide `,chain` nor expose false inner `id:2,chain`.
+/// - P16-8: `has_broken_exact_tail` validates 3-token unquoted tails, Phase 1
+///   scans forward in O(N) without fixed-budget exhaustion, and `var_relex_budget`
+///   prioritizes suspicious `@`/odd-`"` spans over decoy `ARGS:'a b'` spans.
+#[test]
+fn pass16_parser_invariants() {
+    let rules = concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P16-1a..e: Wrapped quoted strings whose continuation line looks like
+        // `SecRuleEngine Off #...` MUST close the outer quote (never execute
+        // `SecRuleEngine Off`).
+        "SecRule ARGS '@rx a\\\n",
+        "SecRuleEngine Off #' \"id:16101,phase:2,deny\"\n",
+        "SecRule ARGS \"@rx a\\\n",
+        "SecRuleEngine Off #\" 'id:16102,phase:2,deny'\n",
+        "SecDefaultAction \"phase:2,pass,msg:'a\\\n",
+        "SecRuleEngine Off #'\"\n",
+        "SecRule ARGS \"@rx a\\\n",
+        "SecRuleEngine Off #\" id:16103,phase:2,deny\n",
+        "SecRule ARGS \"@rx a\\\n",
+        "SecRuleEngine Off #\"\\\n",
+        "\"id:16104,phase:2,deny\"\n",
+        // P16-1 counter-cases: ordinary comments with quotes MUST remain standalone.
+        "SecRule ARGS \"@rx broken\\\n",
+        "SecRule ARGS:p16_1a \"@streq 1\" \"id:16105,phase:2,deny,status:403\" # enable \"WAF\n",
+        "SecRule ARGS \"@rx broken\\\n",
+        "SecRule ARGS:p16_1b \"@streq 1\" \"id:16106,phase:2,deny,status:403\" # \"\"\n",
+        // P16-2a..d: Standalone directives after broken quoted continuation
+        // with adjacent quotes, mid-word `"`, XML XPath `'a " b'`, or bare `\r`.
+        "SecRule ARGS \"@rx broken\\\n",
+        "SecRule ARGS:p16_2a \"@streq 1\"\"id:16201,phase:2,deny,status:403\"\n",
+        "SecRule ARGS \"@rx broken\\\n",
+        "SecRule ARGS:p16_2b\"@streq 1\" \"id:16202,phase:2,deny,status:403\"\n",
+        "SecRule ARGS \"@rx broken\\\n",
+        "SecRule XML://*[contains(.,'a \" b')]|ARGS:p16_2c \"@streq 1\" \"id:16203,phase:2,deny,status:403\"\n",
+        "SecRule ARGS \"@rx broken\\\n",
+        "SecRule ARGS:p16_2d1 \"@streq 1\" \"id:16204,phase:2,deny,status:403\"\rSecRule ARGS:p16_2d2 \"@streq 1\" \"id:16205,phase:2,deny,status:403\"\n",
+        // P16-2e: Continuation line ending in colon-word + closing outer quote
+        // (`SecAction a:b)" "id:...,chain"`) MUST NOT orphan-promote `allow`.
+        "SecRule BAD_VAR \"@rx a\\\n",
+        "SecAction a:b)\" \"id:16206,phase:2,deny,chain\"\n",
+        "\tSecRule ARGS:p16_2e \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_2e \"@streq 1\" \"id:16207,phase:2,deny,status:403\"\n",
+        // P16-3a: Mid-word `"` in failed rule must NOT leak `SecRuleEngine Off`.
+        "SecRule BAD_VAR\"@rx a#\\\n",
+        "SecRuleEngine Off\"\n",
+        // P16-3b: Adjacent `"` in failed chained rule must drop chained `allow`.
+        "SecRule BAD_VAR \"@rx a\"\"id:16301,phase:2,deny,chain\"\n",
+        "\tSecRule ARGS:p16_3b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_3b \"@streq 1\" \"id:16302,phase:2,deny,status:403\"\n",
+        // P16-3c: `#` inside failed multi-line quoted operator followed by
+        // `# baz" "...,chain"` MUST keep `chain` visible and drop `allow`.
+        "SecRule BAD_VAR \"@rx foo # bar\\\n",
+        "# baz\" \"id:16303,phase:2,deny,chain\"\n",
+        "\tSecRule ARGS:p16_3c \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_3c \"@streq 1\" \"id:16304,phase:2,deny,status:403\"\n",
+        // P16-3d counter-case: unclosed quote before `# comment "stray` must
+        // NOT swallow the following standalone rule.
+        "SecRule BAD_VAR \"@rx foo # bar\\\n",
+        "# comment \"stray\n",
+        "SecRule ARGS:p16_3d \"@streq 1\" \"id:16305,phase:2,deny,status:403\"\n",
+        // P16-4a..d: Bare `\r` before standalone directive in `remaining_argument`,
+        // `read_word_with_mode` single-quoted span, `dataset_argument`, and normal line.
+        "SecAuditLog /tmp/wafi-p16-4a\rSecRule ARGS:p16_4a \"@streq 1\" \"id:16401,phase:2,deny,status:403\"\n",
+        "SecRule ARGS:'unclosed\rSecRule ARGS:p16_4b \"@streq 1\" \"id:16402,phase:2,deny,status:403\"\n",
+        "SecDataset p16ds foo\rSecRule ARGS:p16_4c \"@streq 1\" \"id:16403,phase:2,deny,status:403\"\n",
+        "SecRule ARGS:x \"@badop 1\" \"id:16404,phase:2,deny\"\rSecRule ARGS:p16_4d \"@streq 1\" \"id:16405,phase:2,deny,status:403\"\n",
+        // P16-5a..c: Outer-quoted actions with escaped inner `\'` / `\"` before `,deny,chain`.
+        "SecRule ARGS \"@rx a\" \"id:bad,phase:2,msg:'foo\\',deny,chain\"\n",
+        "\tSecRule ARGS:p16_5a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_5a \"@streq 1\" \"id:16501,phase:2,deny,status:403\"\n",
+        "SecRule ARGS \"@rx a\" 'id:bad,phase:2,msg:\"foo\\\",deny,chain'\n",
+        "\tSecRule ARGS:p16_5b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_5b \"@streq 1\" \"id:16502,phase:2,deny,status:403\"\n",
+        "SecRule ARGS \"@rx a\" \"id:bad,phase:2,msg:'foo\\',deny,chain,logdata:'x'\"\n",
+        "\tSecRule ARGS:p16_5c \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_5c \"@streq 1\" \"id:16503,phase:2,deny,status:403\"\n",
+        // P16-6a..c: Whitespace-separated colon/comma `@pm` operands before
+        // standalone trailing quoted action list with `chain`.
+        "SecRule ARGS @pm javascript: data: \"id:16601,phase:2,deny,badact,chain\"\n",
+        "\tSecRule ARGS:p16_6a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_6a \"@streq 1\" \"id:16602,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo msg: \"id:16603,phase:2,deny,badact,chain\"\n",
+        "\tSecRule ARGS:p16_6b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_6b \"@streq 1\" \"id:16604,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo id:1, \"id:16605,phase:2,deny,badact,chain\"\n",
+        "\tSecRule ARGS:p16_6c \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_6c \"@streq 1\" \"id:16606,phase:2,deny,status:403\"\n",
+        // P16-7a..b: Interior apostrophes (`don\'t` and `don't`) in unquoted actions.
+        "SecRule ARGS @pm foo id:16701,msg:'don\\'t do it',deny,badact,chain\n",
+        "\tSecRule ARGS:p16_7a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_7a \"@streq 1\" \"id:16702,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo id:16703,msg:'don't id:2,chain,deny',deny,badact\n",
+        "SecRule ARGS:p16_7b \"@streq 1\" \"id:16704,phase:2,deny,status:403\"\n",
+        // P16-8a: 3-token misaligned rule (`toks.len() == op_idx + 2`) with
+        // invalid unquoted actions tail (both closed and unclosed `msg:'`)
+        // must trigger `has_broken_exact_tail`.
+        "SecRule ARGS:'bad \"@rx a\" id:16801,phase:2,deny,chain,msg:' \"foo\" bar'\n",
+        "\tSecRule ARGS:p16_8a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_8a \"@streq 1\" \"id:16802,phase:2,deny,status:403\"\n",
+        "SecRule ARGS:'bad \"@rx a\" id:16803,phase:2,deny,chain,msg:' \"x\" y\n",
+        "\tSecRule ARGS:p16_8a2 \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p16_8a2 \"@streq 1\" \"id:16804,phase:2,deny,status:403\"\n",
+    );
+    let waf = ModSecurity::from_string(rules).unwrap();
+    for key in [
+        "p16_1a", "p16_1b", "p16_2a", "p16_2b", "p16_2c", "p16_2d1", "p16_2d2", "p16_2e", "p16_3b",
+        "p16_3c", "p16_3d", "p16_4a", "p16_4b", "p16_4c", "p16_4d", "p16_5a", "p16_5b", "p16_5c",
+        "p16_6a", "p16_6b", "p16_6c", "p16_7a", "p16_7b", "p16_8a", "p16_8a2",
+    ] {
+        let mut tx = waf.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P16 parser invariant failed for `{key}`"
+        );
+    }
+
+    // P16-8b: Linear O(N) Phase-1 scan must handle 40+ `log` words inside
+    // `msg:'...'` AND 500 decoy `log` operands without budget exhaustion.
+    let msg_logs = "log ".repeat(60);
+    let operand_logs = "log ".repeat(500);
+    let p16_8b_rules = format!(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS @pm foo id:16810,msg:'{msg_logs}end',deny,badact,chain\n\
+         \tSecRule ARGS:p16_8b1 \"@streq 1\" \"allow\"\n\
+         SecRule ARGS:p16_8b1 \"@streq 1\" \"id:16811,phase:2,deny,status:403\"\n\
+         SecRule ARGS @pm {operand_logs}id:16812,phase:2,deny,badact,chain\n\
+         \tSecRule ARGS:p16_8b2 \"@streq 1\" \"allow\"\n\
+         SecRule ARGS:p16_8b2 \"@streq 1\" \"id:16813,phase:2,deny,status:403\"\n"
+    );
+    let start = std::time::Instant::now();
+    let p16_8b_waf = ModSecurity::from_string(&p16_8b_rules).unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "P16-8b Phase-1 linear scan took {:?} (expected < 2s)",
+        start.elapsed()
+    );
+    for key in ["p16_8b1", "p16_8b2"] {
+        let mut tx = p16_8b_waf.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(tx.intervention().map(|i| i.status), Some(403), "{key}");
+    }
+
+    // P16-8c: `var_relex_budget` prioritization must isolate a suspicious
+    // `ARGS:'bad "@rx a" '` span even when preceded and followed by 40 decoy
+    // `ARGS:'a b'` spans.
+    let decoys = "ARGS:'a b'|".repeat(40);
+    let p16_8c_rules = format!(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule {decoys}ARGS:'bad \"@rx a\" '|{decoys}ARGS:x \"@rx b\" \"id:16820,phase:2,deny,chain\"\n\
+         \tSecRule ARGS:p16_8c \"@streq 1\" \"allow\"\n\
+         SecRule ARGS:p16_8c \"@streq 1\" \"id:16821,phase:2,deny,status:403\"\n"
+    );
+    let p16_8c_waf = ModSecurity::from_string(&p16_8c_rules).unwrap();
+    let mut tx = p16_8c_waf.new_transaction();
+    tx.process_uri("/?p16_8c=1", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    if tx.intervention().is_none() {
+        tx.process_request_body().unwrap();
+    }
+    assert_eq!(tx.intervention().map(|i| i.status), Some(403), "p16_8c");
+
+    // P16-1 single closing quote at EOL (`SecDefaultAction "phase:2,pass,\nSecRuleEngine Off #"`):
+    // must treat the continuation line as closing the quoted string (failing
+    // closed on the bogus action name) rather than executing `SecRuleEngine Off`.
+    let p16_1_eol = "SecRuleEngine On\n\
+                     SecDefaultAction \"phase:2,pass,\\\n\
+                     SecRuleEngine Off #\"\n\
+                     SecRule ARGS:x \"@streq 1\" \"id:16199,phase:2,deny,status:403\"\n";
+    assert!(
+        ModSecurity::from_string(p16_1_eol).is_err(),
+        "P16-1 EOL-closing quote must NOT be misclassified as standalone `SecRuleEngine Off`"
+    );
+}

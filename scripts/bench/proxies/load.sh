@@ -18,6 +18,11 @@
 set -euo pipefail
 label=$1 kind=$2 what=$3 n=$4
 target=${TARGET:-10.0.0.20} secs=${SECS:-30} threads=${THREADS:-16}
+[[ "$label" =~ ^[a-zA-Z0-9_.-]+$ ]] || { echo "invalid label: $label" >&2; exit 2; }
+[[ "$n" =~ ^[0-9]+$ ]] || { echo "invalid n: $n" >&2; exit 2; }
+[[ "$secs" =~ ^[0-9]+$ ]] || { echo "invalid SECS: $secs" >&2; exit 2; }
+[[ "$threads" =~ ^[0-9]+$ ]] || { echo "invalid THREADS: $threads" >&2; exit 2; }
+[[ "$target" =~ ^[a-zA-Z0-9.:-]+$ ]] || { echo "invalid TARGET: $target" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 ulimit -n 1000000
 report() { # the wrk script that prints the summary as JSON
@@ -30,20 +35,32 @@ done = function(summary, latency, requests)
 end
 LUA
 }
-script=/tmp/load-$$.lua
+script=$(mktemp --suffix=.lua)
+trap 'rm -f "$script"' EXIT
 url="https://$target"
 case $kind in
-  h1|tls) report > $script; path=$what ;;
-  waf) { cat "$HERE/fixtures/$what.lua"; report; } > $script; path=/ ;;
-  rate|probe) report > $script; path=$what ;;
-  upload) { printf 'wrk.method = "POST"\nwrk.headers["Content-Type"] = "application/octet-stream"\n'
-            printf 'wrk.body = string.rep("u", %d)\n' "$what"; report; } > $script; path=/upload ;;
-  mpupload) { printf 'wrk.method = "POST"\nwrk.headers["Content-Type"] = "multipart/form-data; boundary=XbenchX"\n'
-            printf 'wrk.body = "--XbenchX\\r\\nContent-Disposition: form-data; name=\\"file\\"; filename=\\"data.bin\\"\\r\\n'
-            printf 'Content-Type: application/octet-stream\\r\\n\\r\\n" .. string.rep("u", %d) .. "\\r\\n--XbenchX--\\r\\n"\n' "$what"
-            report; } > $script; path=/upload ;;
-  slow) report > $script; path="/slow?ms=$what" ;;
-  form|json) { cat <<LUA
+  h1|tls|h2|rate|probe)
+    [[ "$what" =~ ^/[a-zA-Z0-9._/?=\&%-]*$ ]] || { echo "invalid path: $what" >&2; exit 2; }
+    report > "$script"; path=$what ;;
+  waf)
+    [[ "$what" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid fixture: $what" >&2; exit 2; }
+    { cat "$HERE/fixtures/$what.lua"; report; } > "$script"; path=/ ;;
+  upload)
+    [[ "$what" =~ ^[0-9]+$ ]] || { echo "invalid byte count: $what" >&2; exit 2; }
+    { printf 'wrk.method = "POST"\nwrk.headers["Content-Type"] = "application/octet-stream"\n'
+      printf 'wrk.body = string.rep("u", %d)\n' "$what"; report; } > "$script"; path=/upload ;;
+  mpupload)
+    [[ "$what" =~ ^[0-9]+$ ]] || { echo "invalid byte count: $what" >&2; exit 2; }
+    { printf 'wrk.method = "POST"\nwrk.headers["Content-Type"] = "multipart/form-data; boundary=XbenchX"\n'
+      printf 'wrk.body = "--XbenchX\\r\\nContent-Disposition: form-data; name=\\"file\\"; filename=\\"data.bin\\"\\r\\n'
+      printf 'Content-Type: application/octet-stream\\r\\n\\r\\n" .. string.rep("u", %d) .. "\\r\\n--XbenchX--\\r\\n"\n' "$what"
+      report; } > "$script"; path=/upload ;;
+  slow)
+    [[ "$what" =~ ^[0-9]+$ ]] || { echo "invalid slow ms: $what" >&2; exit 2; }
+    report > "$script"; path="/slow?ms=$what" ;;
+  form|json)
+    [[ "$what" =~ ^[0-9]+$ ]] || { echo "invalid body size: $what" >&2; exit 2; }
+    { cat <<LUA
 local words = {"alpha", "order", "delivery", "customer", "note", "please", "call", "before", "the", "weekend"}
 local parts, size, i = {}, 0, 0
 while size < $what do
@@ -62,23 +79,24 @@ else
   wrk.body = "{" .. table.concat(parts, ",") .. "}"
 end
 LUA
-            report; } > $script; path=/submit ;;
+      report; } > "$script"; path=/submit ;;
+  *) echo "unknown kind: $kind" >&2; exit 2 ;;
 esac
 start=$(date +%s.%N)
 case $kind in
   h1|tls|waf|upload|mpupload|slow|form|json)
     extra=(); [ "$kind" = tls ] && extra=(-H "Connection: close")
     [ "$kind" = slow ] && extra=(--timeout 20s)
-    wrk -t"$threads" -c"$n" -d5s -H 'Host: bench.test' "${extra[@]}" -s $script "$url$path" > /dev/null 2>&1 || true
+    wrk -t"$threads" -c"$n" -d5s -H 'Host: bench.test' "${extra[@]}" -s "$script" "$url$path" > /dev/null 2>&1 || true
     start=$(date +%s.%N)
-    out=$(wrk -t"$threads" -c"$n" -d"${secs}s" -H 'Host: bench.test' "${extra[@]}" -s $script "$url$path" | tail -1) ;;
+    out=$(wrk -t"$threads" -c"$n" -d"${secs}s" -H 'Host: bench.test' "${extra[@]}" -s "$script" "$url$path" | tail -1) ;;
   rate)
-    wrk2 -t"$threads" -c128 -d5s -R"$n" -H 'Host: bench.test' -s $script "$url$path" > /dev/null 2>&1 || true
+    wrk2 -t"$threads" -c128 -d5s -R"$n" -H 'Host: bench.test' -s "$script" "$url$path" > /dev/null 2>&1 || true
     start=$(date +%s.%N)
-    out=$(wrk2 -t"$threads" -c128 -d"${secs}s" -R"$n" -H 'Host: bench.test' -s $script "$url$path" | tail -1) ;;
+    out=$(wrk2 -t"$threads" -c128 -d"${secs}s" -R"$n" -H 'Host: bench.test' -s "$script" "$url$path" | tail -1) ;;
   probe)
     out=$(wrk2 -t4 -c32 -d"${secs}s" -R"$n" --timeout 5s -H 'Host: bench.test' -H 'Connection: close' \
-      -s $script "$url$path" | tail -1) ;;
+      -s "$script" "$url$path" | tail -1) ;;
   h2)
     h2load -c"$n" -m10 -t"$threads" -D5 "$url$what" > /dev/null 2>&1 || true
     start=$(date +%s.%N)
@@ -90,7 +108,7 @@ case $kind in
     out=$(printf '{"requests":%d,"seconds":%d,"errors":%d,"non2xx":0,"mean_us":%s}' "$done" "$secs" "$failed" "$(to_us "$mean")") ;;
 esac
 end=$(date +%s.%N)
-rm -f $script
+rm -f "$script"
 echo "$out" | jq -c --arg label "$label" --arg kind "$kind" --arg what "$what" --argjson n "$n" \
   --argjson start "$start" --argjson end "$end" \
   '. + {label: $label, kind: $kind, what: $what, n: $n, start: $start, end: $end, rps: (.requests / .seconds | floor)}'

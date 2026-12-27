@@ -25,27 +25,33 @@ ssh -n "$PROXY" 'sudo install -m 0755 wafi-gateway-prof /usr/local/bin/wafi-gate
 
 for spec in "${SPECS[@]}"; do
   read -r kind what n <<< "$spec"
+  [[ "$kind" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid kind: $kind" >&2; exit 2; }
+  [[ "$what" =~ ^[a-zA-Z0-9._/?=\&%-]+$ ]] || { echo "invalid workload target: $what" >&2; exit 2; }
+  [[ "$n" =~ ^[0-9]+$ ]] || { echo "invalid concurrency: $n" >&2; exit 2; }
   name="$kind-${what//\//}"
+  [[ "$name" =~ ^[a-zA-Z0-9_.-]+$ ]] || { echo "invalid workload name: $name" >&2; exit 2; }
   config=wafi; [ "$kind" = waf ] && config=wafi-waf
   echo "== $name"
   # (The previous workload's unit stopped first: systemd-run refuses a unit
   # name in use, and the old process would go on serving.)
-  ssh -n "$PROXY" "sudo bench-proxy stop < /dev/null > /dev/null 2>&1
+  start_cmd=$(printf 'sudo bench-proxy stop < /dev/null > /dev/null 2>&1
     sudo systemctl stop bench-prof 2> /dev/null
     ulimit -n 1000000
     sudo systemd-run --quiet --unit=bench-prof --collect -p LimitNOFILE=1000000 \
-      /usr/local/bin/wafi-gateway-prof serve --config /etc/bench/$config.toml
-    for _ in \$(seq 50); do curl -sk -o /dev/null --resolve bench.test:443:127.0.0.1 https://bench.test/1k && break; sleep 0.2; done"
-  ssh -n "$CLIENT" "SECS=32 bench/load.sh prof $kind $what $n" > "$OUT/$name.load.json" &
-  ssh -n "$PROXY" "sleep 9; pid=\$(systemctl show -p MainPID --value bench-prof)
+      /usr/local/bin/wafi-gateway-prof serve --config %q
+    for _ in $(seq 50); do curl -sk -o /dev/null --resolve bench.test:443:127.0.0.1 https://bench.test/1k && break; sleep 0.2; done' "/etc/bench/$config.toml")
+  ssh -n "$PROXY" "$start_cmd"
+  ssh -n "$CLIENT" "$(printf 'SECS=32 bench/load.sh prof %q %q %q' "$kind" "$what" "$n")" > "$OUT/$name.load.json" &
+  perf_cmd=$(printf 'sleep 9; pid=$(systemctl show -p MainPID --value bench-prof)
     rm -rf prof && mkdir prof && cd prof
-    sudo perf stat -e task-clock,context-switches,cpu-migrations,page-faults -p \$pid -o stat.txt -- sleep 8
-    sudo perf record -F 1999 -g --call-graph dwarf,16384 -p \$pid -o perf.data -- sleep 8 2> /dev/null
+    sudo perf stat -e task-clock,context-switches,cpu-migrations,page-faults -p "$pid" -o stat.txt -- sleep 8
+    sudo perf record -F 1999 -g --call-graph dwarf,16384 -p "$pid" -o perf.data -- sleep 8 2> /dev/null
     sudo perf report -i perf.data --no-children --sort sym --stdio 2> /dev/null > by-sym.txt
     python3 ../by_crate.py < by-sym.txt > by-crate.txt
     sudo perf script -i perf.data 2> /dev/null | ../FlameGraph/stackcollapse-perf.pl > folded.txt
-    ../FlameGraph/flamegraph.pl --title '$name' folded.txt > flame.svg
-    sudo chown -R \$USER: ."
+    ../FlameGraph/flamegraph.pl --title %q folded.txt > flame.svg
+    sudo chown -R "$USER:" .' "$name")
+  ssh -n "$PROXY" "$perf_cmd"
   wait
   mkdir -p "$OUT/$name"
   # (One file a copy: scp's SFTP mode expands no braces on the far side.)

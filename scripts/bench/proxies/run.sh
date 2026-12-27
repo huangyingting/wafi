@@ -28,8 +28,10 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 CATEGORY=$2; shift 2
 RIG=${RIG:-2}
-PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 TARGET=10.0.0.${RIG}0
 SECS=${SECS:-30}
+[[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG: $RIG" >&2; exit 2; }
+[[ "$SECS" =~ ^[0-9]+$ ]] || { echo "invalid SECS: $SECS" >&2; exit 2; }
+PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 TARGET=10.0.0.${RIG}0
 CPUS=$(ssh -n "$PROXY" nproc)
 MODEL=$(ssh -n "$PROXY" "lscpu | sed -n 's/^Model name: *//p'")
 PROXIES=("$@")
@@ -44,26 +46,39 @@ case $CATEGORY in
   wafbig) specs=("mpupload 1048576 32" "upload 1048576 32"); default=("${waf_proxies[@]}") ;;
   wafsize) specs=("form 1024 256" "form 8192 256" "form 65536 64" "json 1024 256" "json 8192 256" "json 65536 64")
            default=("${waf_proxies[@]}") ;;
-  latency) specs=(); for r in ${RATES:-10000 30000 60000}; do specs+=("rate /1k $r"); done
+  latency) specs=(); for r in ${RATES:-10000 30000 60000}; do
+             [[ "$r" =~ ^[0-9]+$ ]] || { echo "invalid rate: $r" >&2; exit 2; }
+             specs+=("rate /1k $r")
+           done
            default=("${plain_proxies[@]}") ;;
   calib) specs=("h1 /1k 256"); default=(nginx) ;;
   *) echo "unknown category $CATEGORY" >&2; exit 2 ;;
 esac
 [ ${#PROXIES[@]} -eq 0 ] && PROXIES=("${default[@]}")
+for proxy in "${PROXIES[@]}"; do
+  [[ "$proxy" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid proxy: $proxy" >&2; exit 2; }
+done
 
 # The client's and the proxy machine's scripts.
-python3 -I "$HERE/fixtures.py" /tmp/bench-fixtures > /dev/null
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
+FIXTURES_DIR="$WORK_DIR/fixtures"
+mkdir -p "$FIXTURES_DIR"
+python3 -I "$HERE/fixtures.py" "$FIXTURES_DIR" > /dev/null
 ssh -n "$CLIENT" 'mkdir -p ~/bench/fixtures'
-scp -q "$HERE/load.sh" "$CLIENT:bench/" && scp -q /tmp/bench-fixtures/*.lua "$CLIENT:bench/fixtures/"
+scp -q "$HERE/load.sh" "$CLIENT:bench/" && scp -q "$FIXTURES_DIR"/*.lua "$CLIENT:bench/fixtures/"
 scp -q "$HERE/sample.sh" "$PROXY:bench/"
 
 rss_now() { ssh -n "$PROXY" "ps -eo rss,comm | awk '/wafi-gateway|nginx|haproxy|envoy|caddy/ { s += \$1 } END { print s + 0 }'"; }
 
 measure() { # proxy, idle rss, kind what n
-  local proxy=$1 idle=$2 spec=$3 samples m
-  samples=$(mktemp)
-  ssh -n "$PROXY" "bench/sample.sh $((SECS + 7))" > "$samples" &
-  m=$(ssh -n "$CLIENT" "TARGET=$TARGET SECS=$SECS bench/load.sh $proxy $spec")
+  local proxy=$1 idle=$2 spec=$3 kind what n samples m sample_cmd load_cmd
+  read -r kind what n <<< "$spec"
+  samples=$(mktemp "$WORK_DIR/samples.XXXXXX")
+  sample_cmd=$(printf 'bench/sample.sh %q' "$((SECS + 7))")
+  load_cmd=$(printf 'TARGET=%q SECS=%q bench/load.sh %q %q %q %q' "$TARGET" "$SECS" "$proxy" "$kind" "$what" "$n")
+  ssh -n "$PROXY" "$sample_cmd" > "$samples" &
+  m=$(ssh -n "$CLIENT" "$load_cmd")
   wait
   # The steady seconds (after the warm-up, before the end): the CPU split's
   # averages; the memory's peak over the whole run.
@@ -82,7 +97,7 @@ measure() { # proxy, idle rss, kind what n
 }
 
 for proxy in "${PROXIES[@]}"; do
-  ssh -n "$PROXY" "sudo bench-proxy $proxy < /dev/null" | tail -1
+  ssh -n "$PROXY" "$(printf 'sudo bench-proxy %q < /dev/null' "$proxy")" | tail -1
   sleep 3
   idle=$(rss_now)
   for spec in "${specs[@]}"; do

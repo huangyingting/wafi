@@ -195,10 +195,20 @@ fn is_protected_from_connection_list(n: &str) -> bool {
             | "content-type"
             | "content-encoding"
             | "content-range"
+            | "transfer-encoding"
+            | "x-forwarded-for"
+            | "x-forwarded-proto"
             | "x-wafi-principal"
             | "x-wafi-principal-name"
     )
 }
+
+/// Snapshot of the unmodified client wire headers preserved across
+/// [`strip_client_connection_headers`] so deferred WAF Phase 2 (`WafBodyPending`
+/// / `PendingHead`) and Phase 3/4 (`inspect_responses`) still inspect the exact
+/// `Connection` and client-nominated headers seen on the wire.
+#[derive(Clone)]
+pub(crate) struct WafWireHeaders(pub(crate) HeaderMap);
 
 #[inline]
 fn has_connection_extras(headers: &HeaderMap) -> bool {
@@ -216,6 +226,24 @@ fn has_connection_extras(headers: &HeaderMap) -> bool {
                     && !t.eq_ignore_ascii_case("close")
                     && !HOP_BY_HOP.iter().any(|h| t.eq_ignore_ascii_case(h))
             })
+}
+
+/// Strip client-nominated hop-by-hop headers listed in `Connection` at dispatch
+/// ingress, preserving a [`WafWireHeaders`] snapshot beforehand whenever
+/// deferred WAF body or response inspection still needs the original wire
+/// headers.
+pub(crate) fn strip_client_connection_headers_for_dispatch(
+    req: &mut Request,
+    preserve_for_waf: impl FnOnce(&Request) -> bool,
+) {
+    if !has_connection_extras(req.headers()) {
+        return;
+    }
+    if req.extensions().get::<WafWireHeaders>().is_none() && preserve_for_waf(req) {
+        let wire = req.headers().clone();
+        req.extensions_mut().insert(WafWireHeaders(wire));
+    }
+    strip_client_connection_headers(req.headers_mut());
 }
 
 /// Strip client-nominated hop-by-hop headers listed in `Connection` at ingress,
@@ -941,13 +969,22 @@ pub async fn forward_auth(
 ) -> Option<Response> {
     use crate::forward_auth::{Decision, check, excluded, strip_identity};
     let auth = site.forward_auth.as_ref()?;
-    strip_client_connection_headers(req.headers_mut());
+    // Resolve client IP / context before stripping any client-nominated
+    // Connection headers so a custom `edge.client_ip_header` cannot be stripped
+    // before `client_ip()` reads it.
+    let ctx = crate::guard::context(app, peer, req);
+    strip_client_connection_headers_for_dispatch(req, |req| {
+        req.extensions()
+            .get::<crate::guard::WafBodyPending>()
+            .is_some()
+            || req.extensions().get::<crate::waf::PendingHead>().is_some()
+            || app.waf().is_some()
+    });
     strip_identity(auth, req.headers_mut());
     let path = req.uri().path().to_string();
     if excluded(auth, &path) {
         return None;
     }
-    let ctx = crate::guard::context(app, peer, req);
     let log = if app.reqlog.enabled() {
         Logged::enabled(RequestRecord {
             ts: wafi_common::util::unix_now(),
@@ -2237,11 +2274,16 @@ async fn handle_inner(
                         if inspect_responses && insp.inspects_headers(&headers) =>
                     {
                         crate::guard::ensure_request_id(&mut ctx);
+                        let waf_req_headers = parts
+                            .extensions
+                            .get::<WafWireHeaders>()
+                            .map(|h| &h.0)
+                            .unwrap_or(&parts.headers);
                         let head = RequestHead {
                             method: parts.method.as_str(),
                             uri: path_and_query,
                             version: crate::guard::http_version(parts.version),
-                            headers: &parts.headers,
+                            headers: waf_req_headers,
                             authority: parts.uri.authority().map(|a| a.as_str()),
                             peer: SocketAddr::new(ip, peer.port()),
                         };
@@ -2433,11 +2475,16 @@ async fn body_phase(
     bytes: &[u8],
 ) -> Option<(String, crate::security::Denial)> {
     let uri = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let waf_req_headers = parts
+        .extensions
+        .get::<WafWireHeaders>()
+        .map(|h| &h.0)
+        .unwrap_or(&parts.headers);
     let head = RequestHead {
         method: parts.method.as_str(),
         uri,
         version: crate::guard::http_version(parts.version),
-        headers: &parts.headers,
+        headers: waf_req_headers,
         authority: parts.uri.authority().map(|a| a.as_str()),
         peer: SocketAddr::new(ctx.ip, peer.port()),
     };
@@ -2813,11 +2860,16 @@ async fn websocket(
                 (Some(waf), Some(insp))
                     if inspect_responses && insp.inspects_headers(&resp_headers) =>
                 {
+                    let waf_req_headers = req
+                        .extensions()
+                        .get::<WafWireHeaders>()
+                        .map(|h| &h.0)
+                        .unwrap_or_else(|| req.headers());
                     let head = RequestHead {
                         method: req.method().as_str(),
                         uri: &path_and_query,
                         version: crate::guard::http_version(req.version()),
-                        headers: req.headers(),
+                        headers: waf_req_headers,
                         authority: req.uri().authority().map(|a| a.as_str()),
                         peer: SocketAddr::new(ip, peer.port()),
                     };

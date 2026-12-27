@@ -189,15 +189,181 @@ pub(super) fn line_starts_with_directive(rest: &str) -> bool {
     is_known_directive_keyword(&word.to_ascii_lowercase())
 }
 
+/// Whether the text immediately after a closing `open_quote` on a continued
+/// line (`tail`) matches what can validly follow the end of a wrapped quoted
+/// ModSecurity argument:
+/// - end of line / `\r\n` / bare `\r` before a directive / `\`+newline
+///   continuation / trailing `#` comment (with whitespace, or without an
+///   unmatched quote inside `#...`);
+/// - one or more balanced quoted arguments (`"..."` / `'...'`, adjacent or
+///   whitespace-separated) followed by EOL, continuation, or `#` comment; or
+/// - horizontal whitespace followed by a recognized ModSecurity action name
+///   (unquoted actions list such as `id:100,phase:2,deny`).
+///
+/// Rejects ordinary comments containing quotes (`# enable "WAF`, `# ""`,
+/// `# note "foo"`).
+fn tail_follows_closing_outer_quote(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    let mut pos = 0usize;
+    let mut has_ws = false;
+    while pos < bytes.len() {
+        let c = tail[pos..].chars().next().unwrap();
+        if c.is_whitespace() && !is_line_terminator(c) && c != '\r' {
+            has_ws = true;
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let rest = &tail[pos..];
+    if rest.is_empty() {
+        return true;
+    }
+    let first = rest.chars().next().unwrap();
+    if is_line_terminator(first)
+        || (first == '\r'
+            && (rest.as_bytes().get(1) == Some(&b'\n') || line_starts_with_directive(&rest[1..])))
+    {
+        return true;
+    }
+    if first == '\\' && (rest.starts_with("\\\n") || rest.starts_with("\\\r\n")) {
+        return true;
+    }
+    if first == '#' {
+        if has_ws {
+            return true;
+        }
+        // Adjacent `"#comment` (no space) closes an outer quote unless `#...`
+        // itself contains an unescaped closing quote (e.g. `# foo "#bar"`).
+        let mut escaped = false;
+        let mut prev: Option<char> = None;
+        let mut chars = rest[1..].chars().peekable();
+        while let Some(c) = chars.next() {
+            if escaped {
+                escaped = false;
+                if is_line_terminator(c) || c == '\r' {
+                    break;
+                }
+                prev = Some(c);
+                continue;
+            }
+            if c == '\\' {
+                escaped = true;
+                prev = Some(c);
+                continue;
+            }
+            if is_line_terminator(c) || c == '\r' {
+                break;
+            }
+            if matches!(c, '"' | '\'') {
+                let next = chars.peek().copied();
+                let mid_word = c == '\''
+                    && prev.is_some_and(|p| p.is_ascii_alphanumeric())
+                    && next.is_some_and(|n| n.is_ascii_alphanumeric());
+                if !mid_word {
+                    return false;
+                }
+            }
+            prev = Some(c);
+        }
+        return true;
+    }
+    if matches!(first, '"' | '\'') {
+        // One or more balanced quoted arguments (`"id:1,..."`, `'id:1,...'`,
+        // `"@rx a" "id:1,..."`) terminated by EOL, continuation, or `#` comment.
+        let mut cur = rest;
+        let mut args = 0usize;
+        while args < 4 {
+            let Some(q @ ('"' | '\'')) = cur.chars().next() else {
+                break;
+            };
+            args += 1;
+            let b = cur.as_bytes();
+            let mut i = 1usize;
+            let mut closed = false;
+            while i < b.len() {
+                let c = cur[i..].chars().next().unwrap();
+                if c == '\\' {
+                    if b.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                        continue;
+                    }
+                    if b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n') {
+                        i += 3;
+                        continue;
+                    }
+                    if let Some(n) = cur[i + 1..].chars().next() {
+                        if is_line_terminator(n) || n == '\r' {
+                            break;
+                        }
+                        i += 1 + n.len_utf8();
+                        continue;
+                    }
+                    break;
+                }
+                if is_line_terminator(c)
+                    || (c == '\r'
+                        && (b.get(i + 1) == Some(&b'\n')
+                            || line_starts_with_directive(&cur[i + 1..])))
+                {
+                    break;
+                }
+                i += c.len_utf8();
+                if c == q {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return false;
+            }
+            let after_arg = &cur[i..];
+            let trimmed = after_arg.trim_start_matches(|c: char| {
+                c.is_whitespace() && !is_line_terminator(c) && c != '\r'
+            });
+            if trimmed.is_empty() {
+                return true;
+            }
+            let nf = trimmed.chars().next().unwrap();
+            if is_line_terminator(nf)
+                || (nf == '\r'
+                    && (trimmed.as_bytes().get(1) == Some(&b'\n')
+                        || line_starts_with_directive(&trimmed[1..])))
+                || (nf == '\\' && (trimmed.starts_with("\\\n") || trimmed.starts_with("\\\r\n")))
+                || nf == '#'
+            {
+                return true;
+            }
+            if matches!(nf, '"' | '\'') {
+                cur = trimmed;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    if has_ws && (first.is_ascii_alphabetic() || first == '_') {
+        let name_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        if !name.is_empty() && super::action::is_known_action_name(name) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether the text after `#` on a quote-less directive line actually closes
-/// an outer `open_quote` from the prior line and is followed by a balanced
-/// quoted argument (e.g. `SecRuleEngine Off #" "id:14205,phase:2,deny"`), as
-/// opposed to an ordinary comment containing a stray quote (`# enable "WAF`).
+/// an outer `open_quote` from the prior line (e.g.
+/// `SecRuleEngine Off #" "id:14205,phase:2,deny"`,
+/// `SecRuleEngine Off #' "id:14205,phase:2,deny"`,
+/// `SecRuleEngine Off #"`, `SecRuleEngine Off #" id:100,phase:2,deny`, or
+/// `SecRuleEngine Off #"\`), as opposed to an ordinary comment containing a
+/// stray quote (`# enable "WAF`, `# ""`).
 fn comment_tail_closes_open_quote(after_hash: &str, open_quote: char) -> bool {
     let mut chars = after_hash.char_indices().peekable();
     let mut escaped = false;
-    let mut quotes = 0usize;
-    let mut first_quote_followed_by_ws_and_quote = false;
     let mut prev: Option<char> = None;
     while let Some((idx, c)) = chars.next() {
         if escaped {
@@ -213,7 +379,11 @@ fn comment_tail_closes_open_quote(after_hash: &str, open_quote: char) -> bool {
             prev = Some(c);
             continue;
         }
-        if is_line_terminator(c) {
+        if is_line_terminator(c)
+            || (c == '\r'
+                && (after_hash[idx + 1..].starts_with('\n')
+                    || line_starts_with_directive(&after_hash[idx + 1..])))
+        {
             break;
         }
         if c == open_quote {
@@ -222,23 +392,12 @@ fn comment_tail_closes_open_quote(after_hash: &str, open_quote: char) -> bool {
                 && prev.is_some_and(|p| p.is_ascii_alphanumeric())
                 && next.is_some_and(|n| n.is_ascii_alphanumeric());
             if !mid_word_apostrophe {
-                if quotes == 0 {
-                    let tail = &after_hash[idx + c.len_utf8()..];
-                    let has_ws = tail
-                        .chars()
-                        .next()
-                        .is_some_and(|n| n.is_whitespace() && !is_line_terminator(n));
-                    let trimmed = tail
-                        .trim_start_matches(|n: char| n.is_whitespace() && !is_line_terminator(n));
-                    first_quote_followed_by_ws_and_quote =
-                        has_ws && trimmed.starts_with(['"', '\'']);
-                }
-                quotes += 1;
+                return tail_follows_closing_outer_quote(&after_hash[idx + c.len_utf8()..]);
             }
         }
         prev = Some(c);
     }
-    quotes >= 3 && quotes % 2 == 1 && first_quote_followed_by_ws_and_quote
+    false
 }
 
 /// Whether `rest` (immediately after `\`+newline while inside an open
@@ -248,7 +407,9 @@ fn comment_tail_closes_open_quote(after_hash: &str, open_quote: char) -> bool {
 /// `SecRuleEngine Off" "id:100,phase:2,deny"`).
 ///
 /// Tracks both `"` and `'` across the full logical directive (bounded in bytes
-/// and continuation count) so multi-line wrapped CRS rules, opposite quotes
+/// and continuation count) so multi-line wrapped CRS rules, adjacent quoted
+/// arguments (`"@streq 1""id:1,..."`, `REQUEST_URI"@contains /x"`), XPath
+/// single-quoted predicates (`XML://*[contains(.,'a " b')]`), opposite quotes
 /// inside quoted operands (`"@rx ' or 1=1"`), and `#` comments containing
 /// unmatched quotes (`SecRuleEngine On # enable "WAF`) are all recognized as
 /// standalone directives.
@@ -264,12 +425,19 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
     let limit = bytes.len().min(MAX_SCAN_BYTES);
     let mut i = 0usize;
     let mut continuations = 0usize;
-    // `(quote_char, is_attached)`: attached `:`+quote spans do not escape `\'`/`\"`.
+    // `(quote_char, is_attached)`: attached `:`+`'` and XPath `'` spans do not
+    // escape `\'`. Double-quoted strings always use `read_quoted_string` rules
+    // (`is_attached = false`).
     let mut active_quote: Option<(char, bool)> = None;
     let mut saw_any_quote = false;
     let mut at_token_start = true;
+    let mut after_closed_quote = false;
     let mut seen_colon_in_token = false;
     let mut prev_was_colon = false;
+    let mut cur_word = String::new();
+    let mut item_start = 0usize;
+    let mut paren_depth = 0u32;
+    let mut bracket_depth = 0u32;
     let mut prev: Option<char> = None;
 
     while i < limit {
@@ -319,13 +487,21 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
                 prev = Some('\\');
                 continue;
             }
-            if is_line_terminator(c) || (c == '\r' && bytes.get(i + 1) == Some(&b'\n')) {
+            if is_line_terminator(c)
+                || (c == '\r'
+                    && (bytes.get(i + 1) == Some(&b'\n')
+                        || line_starts_with_directive(&rest[i + 1..])))
+            {
                 break;
             }
             i += clen;
+            if is_attached {
+                cur_word.push(c);
+            }
             if c == q {
                 active_quote = None;
                 at_token_start = false;
+                after_closed_quote = !is_attached;
                 prev_was_colon = false;
             }
             prev = Some(c);
@@ -344,8 +520,13 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
                 }
                 i += 2;
                 at_token_start = true;
+                after_closed_quote = false;
                 seen_colon_in_token = false;
                 prev_was_colon = false;
+                cur_word.clear();
+                item_start = 0;
+                paren_depth = 0;
+                bracket_depth = 0;
                 prev = Some('\n');
                 continue;
             }
@@ -359,18 +540,29 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
                 }
                 i += 3;
                 at_token_start = true;
+                after_closed_quote = false;
                 seen_colon_in_token = false;
                 prev_was_colon = false;
+                cur_word.clear();
+                item_start = 0;
+                paren_depth = 0;
+                bracket_depth = 0;
                 prev = Some('\n');
                 continue;
             }
             i += 1;
             at_token_start = false;
+            after_closed_quote = false;
             prev_was_colon = false;
+            cur_word.push('\\');
             prev = Some('\\');
             continue;
         }
-        if is_line_terminator(c) {
+        if is_line_terminator(c)
+            || (c == '\r'
+                && bytes.get(i + 1) != Some(&b'\n')
+                && line_starts_with_directive(&rest[i + 1..]))
+        {
             break;
         }
         if c == '#' {
@@ -380,54 +572,142 @@ pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool
             break;
         }
         if matches!(c, '"' | '\'') {
+            let opens_xml_quote = c == '\''
+                && !at_token_start
+                && !after_closed_quote
+                && word_starts_single_quoted_span(&cur_word, item_start, WordQuoteMode::Variable);
             let next = rest[i + clen..].chars().next();
             let mid_word_apostrophe = c == '\''
+                && !opens_xml_quote
                 && prev.is_some_and(|p| p.is_ascii_alphanumeric())
                 && next.is_some_and(|n| n.is_ascii_alphanumeric());
             if mid_word_apostrophe {
                 i += clen;
                 at_token_start = false;
+                after_closed_quote = false;
                 prev_was_colon = false;
+                cur_word.push(c);
                 prev = Some(c);
                 continue;
             }
-            if at_token_start || prev_was_colon {
-                active_quote = Some((c, !at_token_start));
+            if at_token_start || after_closed_quote || prev_was_colon || opens_xml_quote {
+                let is_attached = c == '\'' && !at_token_start && !after_closed_quote;
+                active_quote = Some((c, is_attached));
                 saw_any_quote = true;
+                if is_attached {
+                    cur_word.push(c);
+                } else {
+                    cur_word.clear();
+                    item_start = 0;
+                    paren_depth = 0;
+                    bracket_depth = 0;
+                }
                 i += clen;
                 at_token_start = false;
+                after_closed_quote = false;
                 prev_was_colon = false;
                 prev = Some(c);
                 continue;
             }
-            // A bare `open_quote` glued onto the end of an unquoted word with
-            // no `:` in that word (e.g. `SecRuleEngine Off" "id:100,..."`)
-            // closes the outer open quote from the prior line.
-            if c == open_quote && !seen_colon_in_token {
+            // A bare `open_quote` glued onto the end of an unquoted word (even
+            // one containing `:`, e.g. `SecAction a:b)" "id:100,..."` or
+            // `SecRuleEngine Off" "id:100,..."`) closes the outer open quote
+            // when what follows matches a closing-quote tail.
+            if c == open_quote && tail_follows_closing_outer_quote(&rest[i + clen..]) {
                 return false;
+            }
+            // `Lexer::read_word_with_mode` always terminates an unquoted word
+            // at `"` and begins a new `QuotedString` token (e.g.
+            // `SecRule REQUEST_URI"@contains /x" "id:100,..."`).
+            if c == '"' {
+                active_quote = Some(('"', false));
+                saw_any_quote = true;
+                cur_word.clear();
+                item_start = 0;
+                paren_depth = 0;
+                bracket_depth = 0;
+                i += clen;
+                at_token_start = false;
+                after_closed_quote = false;
+                prev_was_colon = false;
+                prev = Some(c);
+                continue;
             }
             i += clen;
             at_token_start = false;
+            after_closed_quote = false;
             prev_was_colon = false;
+            cur_word.push(c);
             prev = Some(c);
             continue;
         }
         i += clen;
+        after_closed_quote = false;
         if c.is_whitespace() {
             at_token_start = true;
             seen_colon_in_token = false;
             prev_was_colon = false;
-        } else if matches!(c, ',' | '|') {
-            at_token_start = false;
-            seen_colon_in_token = false;
-            prev_was_colon = false;
-        } else if c == ':' && !seen_colon_in_token {
-            at_token_start = false;
-            seen_colon_in_token = true;
-            prev_was_colon = true;
+            cur_word.clear();
+            item_start = 0;
+            paren_depth = 0;
+            bracket_depth = 0;
         } else {
-            at_token_start = false;
-            prev_was_colon = false;
+            cur_word.push(c);
+            match c {
+                '(' => {
+                    paren_depth = paren_depth.saturating_add(1);
+                    at_token_start = false;
+                    prev_was_colon = false;
+                }
+                ')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    at_token_start = false;
+                    prev_was_colon = false;
+                }
+                '[' => {
+                    bracket_depth = bracket_depth.saturating_add(1);
+                    at_token_start = false;
+                    prev_was_colon = false;
+                }
+                ']' => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    at_token_start = false;
+                    prev_was_colon = false;
+                }
+                ',' if !(is_xml_xpath_item(&cur_word[item_start..])
+                    && (paren_depth > 0 || bracket_depth > 0)) =>
+                {
+                    at_token_start = false;
+                    seen_colon_in_token = false;
+                    prev_was_colon = false;
+                    item_start = cur_word.len();
+                    paren_depth = 0;
+                    bracket_depth = 0;
+                }
+                '|' => {
+                    let keep_xml_union = is_xml_xpath_item(&cur_word[item_start..])
+                        && (paren_depth > 0
+                            || bracket_depth > 0
+                            || !starts_next_modsec_target(&rest[i..]));
+                    at_token_start = false;
+                    prev_was_colon = false;
+                    if !keep_xml_union {
+                        seen_colon_in_token = false;
+                        item_start = cur_word.len();
+                        paren_depth = 0;
+                        bracket_depth = 0;
+                    }
+                }
+                ':' if !seen_colon_in_token => {
+                    at_token_start = false;
+                    seen_colon_in_token = true;
+                    prev_was_colon = true;
+                }
+                _ => {
+                    at_token_start = false;
+                    prev_was_colon = false;
+                }
+            }
         }
         prev = Some(c);
     }
@@ -674,6 +954,7 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
     let mut saw_hash = false;
     let mut saw_hash_before_cont = false;
     let mut crossed_cont = false;
+    let mut crossed_hash_cont = false;
     let mut prev: Option<char> = None;
     while let Some((idx, c)) = chars.next() {
         if escaped {
@@ -684,7 +965,7 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
                 let trimmed = rest
                     .trim_start_matches(|ch: char| ch.is_whitespace() && !is_line_terminator(ch));
                 if saw_hash_before_cont && trimmed.starts_with('#') {
-                    return false;
+                    crossed_hash_cont = true;
                 }
                 if line_is_standalone_directive(trimmed, quote) {
                     return false;
@@ -701,7 +982,7 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
                         ch.is_whitespace() && !is_line_terminator(ch)
                     });
                     if saw_hash_before_cont && trimmed.starts_with('#') {
-                        return false;
+                        crossed_hash_cont = true;
                     }
                     if line_is_standalone_directive(trimmed, quote) {
                         return false;
@@ -721,8 +1002,8 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
                 prev = Some(c);
                 continue;
             }
-            // Attached spans (`:`+quote) never escape `\'`/`\"`; fall through
-            // and process `c` as an unescaped character.
+            // Attached spans (`:`+`'`, XPath `'...'`) never escape `\'`; fall
+            // through and process `c` as an unescaped character.
         }
         if c == '\\' {
             escaped = true;
@@ -737,8 +1018,18 @@ fn quote_closes_on_logical_line(ahead: &str, quote: char, is_attached: bool) -> 
             return false;
         }
         if c == quote {
+            let next = chars.peek().map(|&(_, n)| n);
+            if crossed_hash_cont {
+                let mid_word = quote == '\''
+                    && prev.is_some_and(|p| p.is_ascii_alphanumeric())
+                    && next.is_some_and(|n| n.is_ascii_alphanumeric());
+                if mid_word {
+                    prev = Some(c);
+                    continue;
+                }
+                return tail_follows_closing_outer_quote(&ahead[idx + c.len_utf8()..]);
+            }
             if is_attached && saw_hash {
-                let next = chars.peek().map(|&(_, n)| n);
                 let after = &ahead[idx + c.len_utf8()..];
                 let clean_delim = next
                     .is_none_or(|n| n.is_whitespace() || matches!(n, ',' | '|' | ']' | ')' | '#'))
@@ -813,6 +1104,9 @@ impl<'a> Lexer<'a> {
         loop {
             let mut line = String::new();
             while self.peek().is_some_and(|ch| !is_line_terminator(ch)) {
+                if self.is_bare_cr_before_directive() {
+                    break;
+                }
                 line.push(self.advance().unwrap());
             }
             let line = line.trim();
@@ -843,7 +1137,7 @@ impl<'a> Lexer<'a> {
             {
                 break;
             }
-            if self.advance().is_none() {
+            if self.is_bare_cr_before_directive() || self.advance().is_none() {
                 break;
             }
         }
@@ -865,14 +1159,20 @@ impl<'a> Lexer<'a> {
     pub(super) fn dataset_argument(&mut self) -> Option<(String, Vec<String>)> {
         let mut line = String::new();
         while self.peek().is_some_and(|ch| !is_line_terminator(ch)) {
+            if self.is_bare_cr_before_directive() {
+                break;
+            }
             line.push(self.advance().unwrap());
         }
         let mut text = line.trim().to_owned();
         if text.ends_with('`') {
             let mut closed = false;
-            while self.advance().is_some() {
+            while !self.is_bare_cr_before_directive() && self.advance().is_some() {
                 let mut raw = String::new();
                 while self.peek().is_some_and(|ch| !is_line_terminator(ch)) {
+                    if self.is_bare_cr_before_directive() {
+                        break;
+                    }
                     raw.push(self.advance().unwrap());
                 }
                 let inner = raw.trim_matches(|c: char| c.is_ascii_whitespace());
@@ -919,6 +1219,15 @@ impl<'a> Lexer<'a> {
         self.input.peek().copied()
     }
 
+    /// Whether the lexer is currently positioned at a bare `\r` (not `\r\n`)
+    /// immediately followed by a standalone ModSecurity directive keyword.
+    #[inline]
+    fn is_bare_cr_before_directive(&self) -> bool {
+        self.source.as_bytes().get(self.offset) == Some(&b'\r')
+            && self.source.as_bytes().get(self.offset + 1) != Some(&b'\n')
+            && line_starts_with_directive(&self.source[self.offset + 1..])
+    }
+
     /// Consume the next character.
     fn advance(&mut self) -> Option<char> {
         let c = self.input.next();
@@ -963,15 +1272,20 @@ impl<'a> Lexer<'a> {
     /// Skip whitespace (but not newlines), including backslash-newline continuations.
     pub fn skip_whitespace(&mut self) {
         loop {
-            match self.input.peek() {
+            match self.peek() {
                 // Every whitespace character read_word stops at, '\r' and
                 // form feed included, has to be consumed here: otherwise the
                 // token stream ends at it and silently drops every directive
-                // after it. Line terminators are left for next_token.
-                Some(&c) if c.is_whitespace() && !is_line_terminator(c) => {
+                // after it. Line terminators (and bare `\r` immediately
+                // preceding a standalone directive) are left for next_token.
+                Some(c)
+                    if c.is_whitespace()
+                        && !is_line_terminator(c)
+                        && !(c == '\r' && self.is_bare_cr_before_directive()) =>
+                {
                     self.advance_separator();
                 }
-                Some(&'\\') => {
+                Some('\\') => {
                     // Check for line continuation; preserve `at_logical_line_start`
                     // because `\`+newline continues the SAME logical line, while
                     // letting physical `at_line_start` advance across `\n`.
@@ -1063,6 +1377,18 @@ impl<'a> Lexer<'a> {
                         column,
                     });
                 }
+                '\r' if self.is_bare_cr_before_directive() => {
+                    self.advance_separator();
+                    self.line += 1;
+                    self.column = 1;
+                    self.at_line_start = true;
+                    self.at_logical_line_start = true;
+                    return Some(Token {
+                        kind: TokenKind::Newline,
+                        line,
+                        column,
+                    });
+                }
                 '#' => {
                     // Comment - skip to end of line. As v3's scanner, a
                     // commented-out directive (`#SecAction \`, `# SecRule
@@ -1081,6 +1407,10 @@ impl<'a> Lexer<'a> {
                                 continue;
                             }
                             break;
+                        }
+                        if c == '\r' && self.source[self.offset + 1..].starts_with('\n') {
+                            self.advance();
+                            continue;
                         }
                         if c == '\r'
                             && !self.source[self.offset + 1..].starts_with('\n')
@@ -1276,22 +1606,26 @@ impl<'a> Lexer<'a> {
         }
         let prev_char = self.source[..self.offset].chars().next_back();
         let mut at_token_start = prev_char.is_none_or(char::is_whitespace);
+        let mut after_closed_quote = matches!(prev_char, Some('"' | '\''));
         let mut seen_colon_in_item = !at_token_start && prev_char == Some(':');
         let mut prev_was_first_colon = prev_char == Some(':');
-        // `(quote_char, is_attached)`: attached `:`+quote spans (`msg:"..."`,
-        // `msg:'...'`) never escape `\"`/`\'` but may cross `\`+LF / `\`+CRLF
-        // continuations when not leading into a standalone directive.
+        let mut cur_word = String::new();
+        let mut item_start = 0usize;
+        let mut paren_depth = 0u32;
+        let mut bracket_depth = 0u32;
+        // `(quote_char, is_attached)`: attached `:`+`'` and XPath `'` spans
+        // never escape `\'`, whereas double-quoted strings always use
+        // `read_quoted_string` rules (`is_attached = false`).
         let mut in_quote: Option<(char, bool)> = None;
         while let Some(c) = self.peek() {
             if is_line_terminator(c) {
                 self.advance_separator();
                 break;
             }
-            if c == '\r'
-                && !self.source[self.offset + 1..].starts_with('\n')
-                && line_starts_with_directive(&self.source[self.offset + 1..])
-            {
+            if self.is_bare_cr_before_directive() {
                 self.advance_separator();
+                self.line += 1;
+                self.column = 1;
                 self.at_line_start = true;
                 self.at_logical_line_start = true;
                 break;
@@ -1325,9 +1659,13 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 self.advance();
+                if is_attached {
+                    cur_word.push(c);
+                }
                 if c == q {
                     in_quote = None;
                     at_token_start = false;
+                    after_closed_quote = !is_attached;
                     prev_was_first_colon = false;
                 }
                 continue;
@@ -1345,12 +1683,19 @@ impl<'a> Lexer<'a> {
                     }
                     self.at_logical_line_start = saved_logical;
                     at_token_start = true;
+                    after_closed_quote = false;
                     seen_colon_in_item = false;
                     prev_was_first_colon = false;
+                    cur_word.clear();
+                    item_start = 0;
+                    paren_depth = 0;
+                    bracket_depth = 0;
                     continue;
                 }
                 at_token_start = false;
+                after_closed_quote = false;
                 prev_was_first_colon = false;
+                cur_word.push('\\');
                 continue;
             }
             if c == '#' {
@@ -1359,11 +1704,10 @@ impl<'a> Lexer<'a> {
                         self.advance_separator();
                         break;
                     }
-                    if ch == '\r'
-                        && !self.source[self.offset + 1..].starts_with('\n')
-                        && line_starts_with_directive(&self.source[self.offset + 1..])
-                    {
+                    if self.is_bare_cr_before_directive() {
                         self.advance_separator();
+                        self.line += 1;
+                        self.column = 1;
                         self.at_line_start = true;
                         self.at_logical_line_start = true;
                         break;
@@ -1372,32 +1716,119 @@ impl<'a> Lexer<'a> {
                 }
                 break;
             }
-            if matches!(c, '"' | '\'') && (at_token_start || prev_was_first_colon) {
-                let is_attached = !at_token_start;
+            if c == '"' {
+                // `Lexer::read_word_with_mode` always stops at `"` and begins
+                // a standalone `QuotedString` token (`is_attached = false`),
+                // even mid-word (`BAD_VAR"@rx a#\`) or adjacent (`"@rx a""id:..."`).
                 self.advance();
-                if quote_closes_on_logical_line(&self.source[self.offset..], c, is_attached) {
-                    in_quote = Some((c, is_attached));
+                if quote_closes_on_logical_line(&self.source[self.offset..], '"', false) {
+                    in_quote = Some(('"', false));
                 }
                 at_token_start = false;
+                after_closed_quote = false;
                 prev_was_first_colon = false;
+                cur_word.clear();
+                item_start = 0;
+                paren_depth = 0;
+                bracket_depth = 0;
                 continue;
             }
+            if c == '\'' {
+                let opens_xml_quote = !at_token_start
+                    && !after_closed_quote
+                    && word_starts_single_quoted_span(
+                        &cur_word,
+                        item_start,
+                        WordQuoteMode::Variable,
+                    );
+                if at_token_start || after_closed_quote || prev_was_first_colon || opens_xml_quote {
+                    let is_attached = !at_token_start && !after_closed_quote;
+                    self.advance();
+                    if is_attached {
+                        cur_word.push('\'');
+                    } else {
+                        cur_word.clear();
+                        item_start = 0;
+                        paren_depth = 0;
+                        bracket_depth = 0;
+                    }
+                    if quote_closes_on_logical_line(&self.source[self.offset..], '\'', is_attached)
+                    {
+                        in_quote = Some(('\'', is_attached));
+                    }
+                    at_token_start = false;
+                    after_closed_quote = false;
+                    prev_was_first_colon = false;
+                    continue;
+                }
+            }
             self.advance();
+            after_closed_quote = false;
             if c.is_whitespace() {
                 at_token_start = true;
                 seen_colon_in_item = false;
                 prev_was_first_colon = false;
-            } else if matches!(c, ',' | '|') {
-                at_token_start = false;
-                seen_colon_in_item = false;
-                prev_was_first_colon = false;
-            } else if c == ':' && !seen_colon_in_item {
-                at_token_start = false;
-                seen_colon_in_item = true;
-                prev_was_first_colon = true;
+                cur_word.clear();
+                item_start = 0;
+                paren_depth = 0;
+                bracket_depth = 0;
             } else {
-                at_token_start = false;
-                prev_was_first_colon = false;
+                cur_word.push(c);
+                match c {
+                    '(' => {
+                        paren_depth = paren_depth.saturating_add(1);
+                        at_token_start = false;
+                        prev_was_first_colon = false;
+                    }
+                    ')' => {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        at_token_start = false;
+                        prev_was_first_colon = false;
+                    }
+                    '[' => {
+                        bracket_depth = bracket_depth.saturating_add(1);
+                        at_token_start = false;
+                        prev_was_first_colon = false;
+                    }
+                    ']' => {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        at_token_start = false;
+                        prev_was_first_colon = false;
+                    }
+                    ',' if !(is_xml_xpath_item(&cur_word[item_start..])
+                        && (paren_depth > 0 || bracket_depth > 0)) =>
+                    {
+                        at_token_start = false;
+                        seen_colon_in_item = false;
+                        prev_was_first_colon = false;
+                        item_start = cur_word.len();
+                        paren_depth = 0;
+                        bracket_depth = 0;
+                    }
+                    '|' => {
+                        let keep_xml_union = is_xml_xpath_item(&cur_word[item_start..])
+                            && (paren_depth > 0
+                                || bracket_depth > 0
+                                || !starts_next_modsec_target(&self.source[self.offset..]));
+                        at_token_start = false;
+                        prev_was_first_colon = false;
+                        if !keep_xml_union {
+                            seen_colon_in_item = false;
+                            item_start = cur_word.len();
+                            paren_depth = 0;
+                            bracket_depth = 0;
+                        }
+                    }
+                    ':' if !seen_colon_in_item => {
+                        at_token_start = false;
+                        seen_colon_in_item = true;
+                        prev_was_first_colon = true;
+                    }
+                    _ => {
+                        at_token_start = false;
+                        prev_was_first_colon = false;
+                    }
+                }
             }
         }
     }
@@ -1454,7 +1885,7 @@ impl<'a> Lexer<'a> {
                     self.advance();
                     let mut broke_on_cont = false;
                     while let Some(&c) = self.input.peek() {
-                        if is_line_terminator(c) {
+                        if is_line_terminator(c) || self.is_bare_cr_before_directive() {
                             break;
                         }
                         if c == '\\'
