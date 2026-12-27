@@ -12,12 +12,23 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 VERSION=2.6.0
+COMMIT=70ac2294010887f48b18e2d64f5cccd48421fad1
+SHA256=791b995048c7e2a2895ed2c019eb9abe46015c3a7a6107cb9ea3f5e5f311da39
 TOOLS=$HOME/wafi-work/tools/h2spec
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
+for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 if [ ! -x "$TOOLS/h2spec-tls13" ]; then
   mkdir -p "$TOOLS"
-  curl -fsSL "https://github.com/summerwind/h2spec/archive/refs/tags/v$VERSION.tar.gz" | tar -xz -C "$TOOLS"
-  (cd "$TOOLS/h2spec-$VERSION" && GOFLAGS=-mod=mod CGO_ENABLED=0 go build -o "$TOOLS/h2spec-tls13" ./cmd/h2spec)
+  (
+    set -e
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    curl -fsSL -o "$tmp/src.tar.gz" "https://github.com/summerwind/h2spec/archive/$COMMIT.tar.gz"
+    printf '%s  %s\n' "$SHA256" "$tmp/src.tar.gz" | sha256sum -c - > /dev/null
+    tar -xz -f "$tmp/src.tar.gz" -C "$TOOLS"
+    cd "$TOOLS/h2spec-$COMMIT"
+    GOFLAGS=-mod=mod CGO_ENABLED=0 go build -o "$TOOLS/h2spec-tls13" ./cmd/h2spec
+  ) || exit 1
 fi
 rig_up
 ssh -n "$CLIENT" 'mkdir -p h2spec'
@@ -25,7 +36,9 @@ scp -q "$TOOLS/h2spec-tls13" "$CLIENT:h2spec/h2spec"
 mkdir -p "$OUT/h2spec"
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"
-  ssh -n "$CLIENT" "cd h2spec && ./h2spec -t -k -S -h $TARGET -p 443 -o 3 -j $engine.xml > $engine.txt 2>&1; true"
+  printf -v h2_cmd 'cd h2spec && ./h2spec -t -k -S -h %q -p 443 -o 3 -j %q > %q 2>&1; true' \
+    "$TARGET" "$engine.xml" "$engine.txt"
+  ssh -n "$CLIENT" "$h2_cmd"
   scp -q "$CLIENT:h2spec/$engine.xml" "$CLIENT:h2spec/$engine.txt" "$OUT/h2spec/"
   python3 -I - "$OUT/h2spec/$engine.xml" "$engine" <<'PY' | tee -a "$OUT/h2spec.jsonl" | cut -c1-200
 import json, re, sys, xml.etree.ElementTree as ET

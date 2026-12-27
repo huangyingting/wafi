@@ -13,6 +13,17 @@ source "$(dirname "$0")/env.sh"
 SCENARIOS=("$@"); [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo hol verdicts gotestwaf paranoia evasion h2spec smuggle exhaust ops)
 read -r -a PLAIN <<< "${PLAIN:-${PLAIN_ENGINES[*]}}"
 read -r -a WAF <<< "${WAF:-${WAF_ENGINES[*]}}"
+for engine in "${PLAIN[@]}" "${WAF[@]}"; do validate_name "$engine" engine; done
+for s in "${SCENARIOS[@]}"; do
+  case $s in
+    slo|hol|verdicts|gotestwaf|paranoia|evasion|h2spec|smuggle|exhaust|ops) ;;
+    *) echo "unknown scenario: $s" >&2; exit 2 ;;
+  esac
+done
+PARANOIA_WAF=()
+for engine in "${WAF[@]}"; do
+  [[ "$engine" == *envoy* ]] || PARANOIA_WAF+=("$engine")
+done
 export OUT RIG
 rig_up
 ssh -n "$PROXY" 'wafi-gateway version | head -1' > "$OUT/wafi-version.txt"
@@ -23,13 +34,12 @@ for s in "${SCENARIOS[@]}"; do
     hol) "$EVAL/hol.sh" "${WAF[@]}" ;;
     verdicts) "$EVAL/verdicts.sh" "${WAF[@]}" ;;
     gotestwaf) "$EVAL/gotestwaf.sh" "${WAF[@]}" ;;
-    paranoia) "$EVAL/paranoia.sh" $(printf '%s\n' "${WAF[@]}" | grep -v envoy) ;;
+    paranoia) "$EVAL/paranoia.sh" "${PARANOIA_WAF[@]}" ;;
     ops) "$EVAL/ops.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
     evasion) "$EVAL/evasion.sh" "${WAF[@]}" ;;
     h2spec) "$EVAL/h2spec.sh" "${PLAIN[@]}" ;;
     smuggle) "$EVAL/smuggle.sh" "${PLAIN[@]}" ;;
     exhaust) "$EVAL/exhaust.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
-    *) echo "unknown scenario $s" >&2 ;;
   esac > "$OUT/$s.log" 2>&1
 done
 python3 -I "$EVAL/report.py" "$OUT" > "$OUT/scorecard.md"

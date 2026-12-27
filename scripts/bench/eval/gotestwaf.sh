@@ -16,25 +16,37 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 VERSION=0.5.11
+COMMIT=5daeba073823a57e79ba922beef0c2d92a8dd776
+SHA256=09de65b11232f56b5dc6b570ba912b89d81ae5fd95511ba049b87f0a85c35265
 TOOLS=$HOME/wafi-work/tools/gotestwaf
+SRC=$TOOLS/gotestwaf-$COMMIT
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${WAF_ENGINES[@]}")
 [ "${ACC:-}" = 1 ] && ENGINES=("${ENGINES[@]/-waf/-acc}")
-if [ ! -x "$TOOLS/gotestwaf" ]; then
+for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
+if [ ! -x "$TOOLS/gotestwaf" ] || [ ! -d "$SRC" ]; then
   mkdir -p "$TOOLS"
-  curl -fsSL "https://github.com/wallarm/gotestwaf/archive/refs/tags/v$VERSION.tar.gz" | tar -xz -C "$TOOLS"
-  (cd "$TOOLS/gotestwaf-$VERSION" && CGO_ENABLED=0 go build -o "$TOOLS/gotestwaf" ./cmd/gotestwaf)
+  (
+    set -e
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    curl -fsSL -o "$tmp/src.tar.gz" "https://github.com/wallarm/gotestwaf/archive/$COMMIT.tar.gz"
+    printf '%s  %s\n' "$SHA256" "$tmp/src.tar.gz" | sha256sum -c - > /dev/null
+    tar -xz -f "$tmp/src.tar.gz" -C "$TOOLS"
+    cd "$SRC"
+    CGO_ENABLED=0 go build -o "$TOOLS/gotestwaf" ./cmd/gotestwaf
+  ) || exit 1
 fi
 rig_up
 ssh -n "$CLIENT" 'rm -rf gtw && mkdir -p gtw/out'
 scp -q "$TOOLS/gotestwaf" "$CLIENT:gtw/"
-scp -q -r "$TOOLS/gotestwaf-$VERSION/testcases" "$TOOLS/gotestwaf-$VERSION/config.yaml" "$CLIENT:gtw/"
+scp -q -r "$SRC/testcases" "$SRC/config.yaml" "$CLIENT:gtw/"
 mkdir -p "$OUT/gotestwaf"
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"
   # (No send delays: the rig is ours. A random delay of 0 makes it panic.)
-  ssh -n "$CLIENT" "cd gtw && ./gotestwaf --url https://$TARGET/ --blockStatusCodes 403 --passStatusCodes 200,404 \
-    --reportFormat json --reportPath out --reportName $engine --noEmailReport --skipWAFIdentification \
-    --sendDelay 0 --randomDelay 1 --workers 16 --wafName $engine > out/$engine.log 2>&1"
+  printf -v gtw_cmd 'cd gtw && ./gotestwaf --url %q --blockStatusCodes 403 --passStatusCodes 200,404 --reportFormat json --reportPath out --reportName %q --noEmailReport --skipWAFIdentification --sendDelay 0 --randomDelay 1 --workers 16 --wafName %q > %q 2>&1' \
+    "https://$TARGET/" "$engine" "$engine" "out/$engine.log"
+  ssh -n "$CLIENT" "$gtw_cmd"
   scp -q "$CLIENT:gtw/out/$engine.json" "$OUT/gotestwaf/"
   jq -c --arg e "$engine" '{kind: "gotestwaf", engine: $e, score,
       tp_score: .summary.true_positive_tests.score, tn_score: .summary.true_negative_tests.score,

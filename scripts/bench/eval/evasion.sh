@@ -12,11 +12,13 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${WAF_ENGINES[@]}")
+for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 rig_up
 push_client
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"
-  ssh -n "$CLIENT" "cd eval && python3 -I evasion.py $TARGET $engine" | grep '^{' | tee -a "$OUT/evasion.jsonl" \
+  printf -v ev_cmd 'cd eval && python3 -I evasion.py %q %q' "$TARGET" "$engine"
+  ssh -n "$CLIENT" "$ev_cmd" | grep '^{' | tee -a "$OUT/evasion.jsonl" \
     | jq -sc 'group_by(.technique)[] | {kind: "evasion-summary", engine: .[0].engine, technique: .[0].technique,
         detected: ([.[] | select(.attack and .status == 403)] | length),
         bypassed: ([.[] | select(.attack and (.status | type == "number") and .status < 400)] | length),

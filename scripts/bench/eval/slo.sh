@@ -15,6 +15,12 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 SECS=${SECS:-20} CONNS=${CONNS:-256} STEP=${STEP:-1.25}
+validate_uint "$SECS" SECS
+validate_uint "$CONNS" CONNS
+validate_decimal "$STEP" STEP
+[ -n "${SLO_MS:-}" ] && validate_uint "$SLO_MS" SLO_MS
+[ -n "${START:-}" ] && validate_uint "$START" START
+for engine in "$@"; do validate_name "$engine" engine; done
 rig_up
 mkdir -p "$OUT/mix"
 python3 -I "$EVAL/mix.py" "$OUT/mix" --target "$TARGET" > "$OUT/mix/summary.json"
@@ -28,7 +34,9 @@ for engine in "$@"; do
   best=0 fails=0
   while [ "$fails" -lt 2 ]; do
     sample_start $((SECS + 3)) "$OUT/.samples"
-    m=$(ssh -n "$CLIENT" "ulimit -n 1000000; wrk2 -t16 -c$CONNS -d${SECS}s -R$rate --timeout 10s -s eval/mix.lua https://$TARGET/ | tail -1")
+    printf -v wrk_cmd 'ulimit -n 1000000; wrk2 -t16 -c%q -d%qs -R%q --timeout 10s -s eval/mix.lua %q | tail -1' \
+      "$CONNS" "$SECS" "$rate" "https://$TARGET/"
+    m=$(ssh -n "$CLIENT" "$wrk_cmd")
     stats=$(sample_stats "$OUT/.samples" 3 $((SECS + 1)))
     line=$(echo "$m" | jq -c --argjson s "$stats" --arg e "$engine" --argjson rate "$rate" --argjson slo "$slo" --argjson cpus "$CPUS" \
       '. + $s + {kind: "point", engine: $e, rate: $rate, slo_ms: $slo,

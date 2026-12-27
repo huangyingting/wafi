@@ -15,6 +15,7 @@ import asyncio
 import base64
 import itertools
 import json
+import os
 import sys
 import time
 
@@ -66,10 +67,12 @@ async def handle(reader, writer, log):
 
 async def main():
     port, path = int(sys.argv[1]), sys.argv[2]
-    log = open(path, "a")
-    server = await asyncio.start_server(lambda r, w: handle(r, w, log), "0.0.0.0", port, limit=1 << 20)
-    async with server:
-        await server.serve_forever()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as log:
+        server = await asyncio.start_server(lambda r, w: handle(r, w, log), "0.0.0.0", port, limit=1 << 20)
+        async with server:
+            await server.serve_forever()
 
 
 asyncio.run(main())

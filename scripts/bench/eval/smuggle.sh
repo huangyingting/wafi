@@ -11,23 +11,33 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
+for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 rig_up
 push_client
-scp -q "$EVAL/recorder.py" "$BACKEND:"
+REC_DIR=$(ssh -n "$BACKEND" 'mktemp -d /tmp/bench-rec.XXXXXXXXXX')
+[[ "$REC_DIR" =~ ^/tmp/bench-rec\.[a-zA-Z0-9]+$ ]] || { echo "unexpected backend temp dir: $REC_DIR" >&2; exit 1; }
+scp -q "$EVAL/recorder.py" "$BACKEND:$REC_DIR/recorder.py"
 ssh -n "$CLIENT" 'python3 -c "import h2" 2> /dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-h2' > /dev/null
-restore() { ssh -n "$BACKEND" 'sudo systemctl stop bench-recorder 2> /dev/null; sudo systemctl start nginx'; }
+restore() {
+  local cleanup_cmd
+  printf -v cleanup_cmd 'sudo systemctl stop bench-recorder 2> /dev/null || true; rm -rf -- %q; sudo systemctl start nginx' "$REC_DIR"
+  ssh -n "$BACKEND" "$cleanup_cmd"
+}
 trap restore EXIT
 ssh -n "$BACKEND" 'sudo systemctl stop nginx'
 mkdir -p "$OUT/smuggle"
 for engine in "${ENGINES[@]}"; do
-  ssh -n "$BACKEND" "sudo systemctl stop bench-recorder 2> /dev/null; sudo rm -f /tmp/rec.jsonl
-    sudo systemd-run --quiet --unit=bench-recorder --collect python3 -I \$HOME/recorder.py 8080 /tmp/rec.jsonl; sleep 1"
+  rec_log="$REC_DIR/$engine.jsonl"
+  printf -v rec_cmd 'sudo systemctl stop bench-recorder 2> /dev/null || true; rm -f -- %q; sudo systemd-run --quiet --unit=bench-recorder --collect -p User=azureuser -p Group=azureuser -- python3 -I %q 8080 %q; sleep 1; systemctl is-active --quiet bench-recorder' \
+    "$rec_log" "$REC_DIR/recorder.py" "$rec_log"
+  ssh -n "$BACKEND" "$rec_cmd" || { echo "bench-recorder failed to start for $engine" >&2; exit 1; }
   use_proxy "$engine"
-  ssh -n "$CLIENT" "cd eval && python3 -I smuggle.py send $TARGET $engine" > "$OUT/smuggle/$engine.probes.jsonl"
+  printf -v send_cmd 'cd eval && python3 -I smuggle.py send %q %q' "$TARGET" "$engine"
+  ssh -n "$CLIENT" "$send_cmd" > "$OUT/smuggle/$engine.probes.jsonl"
   sleep 1
-  scp -q "$BACKEND:/tmp/rec.jsonl" "$OUT/smuggle/$engine.backend.jsonl" 2> /dev/null || : > "$OUT/smuggle/$engine.backend.jsonl"
+  scp -q "$BACKEND:$rec_log" "$OUT/smuggle/$engine.backend.jsonl" 2> /dev/null || : > "$OUT/smuggle/$engine.backend.jsonl"
   python3 -I "$EVAL/smuggle.py" analyze <(grep '"smuggle-probe"' "$OUT/smuggle/$engine.probes.jsonl") \
     "$OUT/smuggle/$engine.backend.jsonl" | tee -a "$OUT/smuggle.jsonl" \
-    | jq -sr 'group_by(.verdict) | map("\(.[0].verdict)=\(length)") | join(" ")' | sed "s/^/$engine: /"
+    | jq -sr --arg e "$engine" '"\($e): " + (group_by(.verdict) | map("\(.[0].verdict)=\(length)") | join(" "))'
 done
 ssh -n "$PROXY" "sudo bench-proxy stop < /dev/null" > /dev/null

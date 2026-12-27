@@ -14,6 +14,14 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 RATE=${RATE:-200} HEAVY=${HEAVY:-json 65536} HEAVY_CONNS=${HEAVY_CONNS:-2} SECS=${SECS:-30}
+validate_uint "$RATE" RATE
+validate_uint "$HEAVY_CONNS" HEAVY_CONNS
+validate_uint "$SECS" SECS
+read -r heavy_kind heavy_size heavy_extra <<< "$HEAVY"
+[ -z "${heavy_extra:-}" ] || { echo "invalid HEAVY: $HEAVY" >&2; exit 2; }
+validate_name "${heavy_kind:-}" "HEAVY kind"
+validate_uint "${heavy_size:-}" "HEAVY size"
+for engine in "$@"; do validate_name "$engine" engine; done
 rig_up
 push_client
 for engine in "$@"; do
@@ -21,11 +29,14 @@ for engine in "$@"; do
   for case_ in alone loaded; do
     heavy_pid=
     if [ "$case_" = loaded ]; then
-      ssh -n "$CLIENT" "TARGET=$TARGET SECS=$((SECS + 15)) THREADS=$HEAVY_CONNS bench/load.sh heavy $HEAVY $HEAVY_CONNS" > "$OUT/.heavy" &
+      printf -v heavy_cmd 'TARGET=%q SECS=%q THREADS=%q bench/load.sh heavy %q %q %q' \
+        "$TARGET" "$((SECS + 15))" "$HEAVY_CONNS" "$heavy_kind" "$heavy_size" "$HEAVY_CONNS"
+      ssh -n "$CLIENT" "$heavy_cmd" > "$OUT/.heavy" &
       heavy_pid=$!
       sleep 8
     fi
-    probe=$(ssh -n "$CLIENT" "TARGET=$TARGET SECS=$SECS bench/load.sh small rate /1k $RATE")
+    printf -v probe_cmd 'TARGET=%q SECS=%q bench/load.sh small rate /1k %q' "$TARGET" "$SECS" "$RATE"
+    probe=$(ssh -n "$CLIENT" "$probe_cmd")
     [ -n "$heavy_pid" ] && wait "$heavy_pid"
     heavy=$(cat "$OUT/.heavy" 2>/dev/null || echo '{}'); [ "$case_" = alone ] && heavy='{}'
     echo "$probe" | jq -c --arg e "$engine" --arg c "$case_" --argjson h "${heavy:-{\}}" --arg heavy "$HEAVY" \

@@ -4567,3 +4567,115 @@ SecAction "id:18001,phase:2,pass,auditlog,sanitiseArg:password"
         }
     }
 }
+
+/// Pass-19 adversarial multipart `Content-Disposition` span invariants (Alerts 2 & 3):
+/// - E19-1a: Repeated `--REAL` suffix in a `filename="...--REAL"` line followed
+///   by a folded ` Content-Disposition: "; name="password"` continuation must not
+///   split the enclosing part's CD span.
+/// - E19-1b: Brand-new decoy `--DEC` preamble suffix (from a duplicate
+///   `Content-Type` header) followed by a folded ` Content-Disposition:` line
+///   must not split the enclosing `REAL` part's CD span.
+/// - E19-1c: `>256B` decoy preamble boundary (`long_preamble_part_starts`)
+///   followed by a folded ` Content-Disposition:` continuation must not split
+///   the enclosing `REAL` part's CD span.
+/// - E19-1d: Genuine preamble-suffix opening boundary (`preamble--REAL\r\n`)
+///   after a preamble decoy `Content-Disposition: x\r\n` whose first part header
+///   starts with leading whitespace (` Content-Disposition: ...`) is still
+///   redacted via `cd_spans_preamble`.
+/// - E19-2a: Pre-part `Content-Disposition: x\r\n` followed by `--REAL\r\n`,
+///   ` X-Foo: 1\r\n`, and `\x0bContent-Disposition: ... filename="a\nx:y"; name="password"\r\n`
+///   must close `open_crlf` on `--REAL\r\n` / `\x0bContent-Disposition:` and redact.
+/// - E19-2b: All-LF part with pre-part `Content-Disposition: x\r\n` and a bare-CR
+///   decoy preamble suffix (`filename="a--DEC\rX: 1"; name="password"\n`) must
+///   not sever `cd_spans_lf`.
+#[test]
+fn pass19_audit_multipart_cd_span_invariants() {
+    let dir = scratch("pass19");
+    let log = dir.join("p19-audit.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p19\" \"id:190000,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let long_dec = format!("P19LDEC_{}", "D".repeat(260));
+    let e19_1c_body = format!(
+        "--P19E1C_REAL\r\n\
+         Content-Disposition: form-data; filename=\"foo--{long_dec}\r\n \
+         Content-Disposition: \"; name=\"password\"\r\n\r\n\
+         P19E1C_SECRET\r\n\
+         --P19E1C_REAL--\r\n"
+    );
+
+    type CdSpanCase<'a> = (&'a str, Vec<String>, Vec<u8>, Vec<&'a str>);
+    let cases: Vec<CdSpanCase<'_>> = vec![
+        (
+            "E19-1a repeated --REAL preamble suffix before folded Content-Disposition",
+            vec!["multipart/form-data; boundary=P19E1A".to_string()],
+            b"--P19E1A\r\nContent-Disposition: form-data; filename=\"a--P19E1A\r\n Content-Disposition: \"; name=\"password\"\r\n\r\nP19E1A_SECRET\r\n--P19E1A--\r\n".to_vec(),
+            vec!["P19E1A_SECRET"],
+        ),
+        (
+            "E19-1b brand-new decoy --DEC preamble suffix before folded Content-Disposition",
+            vec![
+                "multipart/form-data; boundary=P19E1B_REAL".to_string(),
+                "multipart/form-data; boundary=P19E1B_DEC".to_string(),
+            ],
+            b"--P19E1B_REAL\r\nContent-Disposition: form-data; filename=\"a--P19E1B_DEC\r\n Content-Disposition: \"; name=\"password\"\r\n\r\nP19E1B_SECRET\r\n--P19E1B_REAL--\r\n".to_vec(),
+            vec!["P19E1B_SECRET"],
+        ),
+        (
+            "E19-1c >256B long_preamble decoy suffix before folded Content-Disposition",
+            vec![
+                "multipart/form-data; boundary=P19E1C_REAL".to_string(),
+                format!("multipart/form-data; boundary={long_dec}"),
+            ],
+            e19_1c_body.into_bytes(),
+            vec!["P19E1C_SECRET"],
+        ),
+        (
+            "E19-1d real preamble-suffix boundary after decoy CD opening leading-WS part",
+            vec!["multipart/form-data; boundary=P19E1D".to_string()],
+            b"Content-Disposition: x\r\npreamble--P19E1D\r\n Content-Disposition: form-data; name=\"password\"\r\n\r\nP19E1D_SECRET\r\n--P19E1D--\r\n".to_vec(),
+            vec!["P19E1D_SECRET"],
+        ),
+        (
+            "E19-2a pre-part CD + leading-WS X-Foo + VT Content-Disposition with embedded LF colon",
+            vec!["multipart/form-data; boundary=P19E2A".to_string()],
+            b"Content-Disposition: x\r\n--P19E2A\r\n X-Foo: 1\r\n\x0bContent-Disposition: form-data; filename=\"a\nx:y\"; name=\"password\"\r\n\r\nP19E2A_SECRET\r\n--P19E2A--\r\n".to_vec(),
+            vec!["P19E2A_SECRET"],
+        ),
+        (
+            "E19-2b all-LF part with pre-part CRLF CD and bare-CR decoy preamble suffix",
+            vec![
+                "multipart/form-data; boundary=P19E2B_REAL".to_string(),
+                "multipart/form-data; boundary=P19E2B_DEC".to_string(),
+            ],
+            b"Content-Disposition: x\r\n--P19E2B_REAL\nX-Foo: 1\nContent-Disposition: form-data; filename=\"a--P19E2B_DEC\rX: 1\"; name=\"password\"\n\nP19E2B_SECRET\n--P19E2B_REAL--\n".to_vec(),
+            vec!["P19E2B_SECRET"],
+        ),
+    ];
+
+    for (label, cts, body, secrets) in cases {
+        let _ = std::fs::remove_file(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p19", "POST", "HTTP/1.1").unwrap();
+        for ct in &cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-19 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+}

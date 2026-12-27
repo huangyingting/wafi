@@ -7,10 +7,26 @@
 EVAL=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROXIES_DIR=$(cd "$EVAL/../proxies" && pwd)
 RIG=${RIG:-7}
+[[ "$RIG" =~ ^[0-9]+$ ]] && [ "$((10#$RIG))" -ge 1 ] && [ "$((10#$RIG))" -le 25 ] \
+  || { echo "invalid RIG: $RIG" >&2; exit 2; }
 PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 BACKEND=azureuser@10.0.0.${RIG}2
 TARGET=10.0.0.${RIG}0 BACKEND_IP=10.0.0.${RIG}2
 OUT=${OUT:-$HOME/wafi-work/reports/eval/$(date -u +%Y%m%d)}
 mkdir -p "$OUT"
+
+validate_name() {
+  [[ "${1:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || { echo "invalid ${2:-name}: ${1:-}" >&2; exit 2; }
+}
+
+validate_uint() {
+  [[ "${1:-}" =~ ^[0-9]+$ ]] && [ "$((10#$1))" -gt 0 ] \
+    || { echo "invalid ${2:-number}: ${1:-}" >&2; exit 2; }
+}
+
+validate_decimal() {
+  [[ "${1:-}" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v v="$1" 'BEGIN { exit !(v > 0) }' \
+    || { echo "invalid ${2:-number}: ${1:-}" >&2; exit 2; }
+}
 
 # Start the rig if it does not answer.
 rig_up() {
@@ -23,7 +39,13 @@ rig_up() {
 }
 
 # Switch the proxy machine to one proxy (bench-proxy: wafi, nginx-waf, ...).
-use_proxy() { ssh -n "$PROXY" "sudo bench-proxy $1 < /dev/null" | tail -1; sleep 2; }
+use_proxy() {
+  validate_name "${1:-}" proxy
+  local cmd
+  printf -v cmd 'sudo bench-proxy %q < /dev/null' "$1"
+  ssh -n "$PROXY" "$cmd" | tail -1
+  sleep 2
+}
 
 # Copy the evaluation and load scripts to the client.
 push_client() {
@@ -33,7 +55,14 @@ push_client() {
 }
 
 # CPU and memory of the proxy machine over a run: start, then collect.
-sample_start() { scp -q "$PROXIES_DIR/sample.sh" "$PROXY:bench/"; ssh -n "$PROXY" "bench/sample.sh $1" > "$2" & SAMPLER=$!; }
+sample_start() {
+  validate_uint "${1:-}" "sample duration"
+  scp -q "$PROXIES_DIR/sample.sh" "$PROXY:bench/"
+  local cmd
+  printf -v cmd 'bench/sample.sh %q' "$1"
+  ssh -n "$PROXY" "$cmd" > "$2" &
+  SAMPLER=$!
+}
 sample_stats() { # samples file, first and last second to average
   wait "$SAMPLER" 2>/dev/null
   awk -v from="${2:-3}" -v to="${3:-1000000}" '

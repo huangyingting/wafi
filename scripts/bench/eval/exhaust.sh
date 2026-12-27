@@ -15,29 +15,38 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 RATE=${RATE:-100} SECS=${SECS:-30}
+validate_uint "$RATE" RATE
+validate_uint "$SECS" SECS
+for engine in "$@"; do validate_name "$engine" engine; done
 rig_up
 push_client
-ssh -n "$CLIENT" "python3 -I eval/exhaust.py \$HOME/eval/exh > /dev/null
-  command -v slowhttptest > /dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq slowhttptest > /dev/null"
+ssh -n "$CLIENT" 'python3 -I eval/exhaust.py "$HOME/eval/exh" > /dev/null
+  command -v slowhttptest > /dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq slowhttptest > /dev/null'
 CPUS=$(ssh -n "$PROXY" nproc)
 for engine in "$@"; do
-  attacks=${ATTACKS:-}
-  if [ -z "$attacks" ]; then
-    case $engine in *-waf|*-acc) attacks="many-args deep-json many-parts gzip-bomb long-arg many-cookies slow-read" ;;
-      *) attacks="slow-read" ;; esac
+  if [ -n "${ATTACKS:-}" ]; then
+    read -r -a attack_list <<< "$ATTACKS"
+  else
+    case $engine in *-waf|*-acc) attack_list=(many-args deep-json many-parts gzip-bomb long-arg many-cookies slow-read) ;;
+      *) attack_list=(slow-read) ;; esac
   fi
-  for attack in $attacks; do
+  for attack in "${attack_list[@]}"; do
+    validate_name "$attack" attack
     use_proxy "$engine"
     case $attack in
-      slow-read) cmd="slowhttptest -X -c 8000 -r 1000 -w 512 -y 1024 -n 5 -z 32 -k 3 -l $((SECS + 12)) \
-                   -u https://$TARGET/16k -p 3 -g -o /tmp/sr > /dev/null 2>&1; tail -1 /tmp/sr.csv" ;;
-      *) cmd="wrk -t8 -c64 -d$((SECS + 10))s -H 'Host: bench.test' -s eval/exh/$attack.lua https://$TARGET/submit | tail -1" ;;
+      slow-read)
+        printf -v cmd 'ulimit -n 1000000; d=$(mktemp -d); trap '\''rm -rf -- "$d"'\'' EXIT; slowhttptest -X -c 8000 -r 1000 -w 512 -y 1024 -n 5 -z 32 -k 3 -l %q -u %q -p 3 -g -o "$d/sr" > /dev/null 2>&1; tail -1 "$d/sr.csv"' \
+          "$((SECS + 12))" "https://$TARGET/16k" ;;
+      *)
+        printf -v cmd 'ulimit -n 1000000; wrk -t8 -c64 -d%qs -H '\''Host: bench.test'\'' -s %q %q | tail -1' \
+          "$((SECS + 10))" "eval/exh/$attack.lua" "https://$TARGET/submit" ;;
     esac
     sample_start $((SECS + 10)) "$OUT/.samples"
-    ssh -n "$CLIENT" "ulimit -n 1000000; $cmd" > "$OUT/.attack" 2> /dev/null &
+    ssh -n "$CLIENT" "$cmd" > "$OUT/.attack" 2> /dev/null &
     attacker=$!
     sleep 5
-    legit=$(ssh -n "$CLIENT" "TARGET=$TARGET SECS=$SECS bench/load.sh legit probe /1k $RATE")
+    printf -v legit_cmd 'TARGET=%q SECS=%q bench/load.sh legit probe /1k %q' "$TARGET" "$SECS" "$RATE"
+    legit=$(ssh -n "$CLIENT" "$legit_cmd")
     wait "$attacker"
     stats=$(sample_stats "$OUT/.samples" 6 $((SECS + 5)))
     a=$(tail -1 "$OUT/.attack")

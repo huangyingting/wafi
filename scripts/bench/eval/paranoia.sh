@@ -14,18 +14,28 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi-waf nginx-waf caddy-waf)
-LEVELS=${LEVELS:-1 2 3 4}
+for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
+read -r -a level_list <<< "${LEVELS:-1 2 3 4}"
+[ ${#level_list[@]} -gt 0 ] || { echo "invalid LEVELS: ${LEVELS:-}" >&2; exit 2; }
+for n in "${level_list[@]}"; do
+  [[ "$n" =~ ^[1-4]$ ]] || { echo "invalid paranoia level: $n" >&2; exit 2; }
+done
 rig_up
-ssh -n "$PROXY" "for n in $LEVELS; do
-  awk -v n=\$n '/^Include .*crs-setup/ { print \"SecAction \\\"id:900000,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=\" n \"\\\"\" } { print }' \
-    /etc/bench/waf.conf | sudo tee /etc/bench/waf-pl\$n.conf > /dev/null
-  sudo sed \"s|/etc/bench/waf.conf|/etc/bench/waf-pl\$n.conf|\" /etc/bench/wafi-waf.toml | sudo tee /etc/bench/wafi-pl\$n.toml > /dev/null
-  sudo sed \"s|/etc/bench/waf.conf|/etc/bench/waf-pl\$n.conf|\" /etc/bench/nginx-waf.conf | sudo tee /etc/bench/nginx-pl\$n.conf > /dev/null
-  sudo sed \"s|/etc/bench/waf.conf|/etc/bench/waf-pl\$n.conf|\" /etc/bench/Caddyfile-waf | sudo tee /etc/bench/Caddyfile-pl\$n > /dev/null
-done"
+printf -v pl_args '%q ' "${level_list[@]}"
+ssh "$PROXY" "bash -s -- $pl_args" <<'REMOTE'
+set -euo pipefail
+for n in "$@"; do
+  awk -v n="$n" '/^Include .*crs-setup/ { print "SecAction \"id:900000,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=" n "\"" } { print }' \
+    /etc/bench/waf.conf | sudo tee "/etc/bench/waf-pl$n.conf" > /dev/null
+  sudo sed "s|/etc/bench/waf.conf|/etc/bench/waf-pl$n.conf|" /etc/bench/wafi-waf.toml | sudo tee "/etc/bench/wafi-pl$n.toml" > /dev/null
+  sudo sed "s|/etc/bench/waf.conf|/etc/bench/waf-pl$n.conf|" /etc/bench/nginx-waf.conf | sudo tee "/etc/bench/nginx-pl$n.conf" > /dev/null
+  sudo sed "s|/etc/bench/waf.conf|/etc/bench/waf-pl$n.conf|" /etc/bench/Caddyfile-waf | sudo tee "/etc/bench/Caddyfile-pl$n" > /dev/null
+done
+REMOTE
 for engine in "${ENGINES[@]}"; do
   e=${engine%-waf}
-  for n in $LEVELS; do
+  validate_name "$e" engine
+  for n in "${level_list[@]}"; do
     rm -f "$OUT/gotestwaf/$e-pl$n.json"
     OUT=$OUT "$EVAL/gotestwaf.sh" "$e-pl$n" > /dev/null 2>&1
     [ -f "$OUT/gotestwaf/$e-pl$n.json" ] || { echo "no report for $e-pl$n" >&2; continue; }

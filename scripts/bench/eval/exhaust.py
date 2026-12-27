@@ -19,7 +19,6 @@ Each <name>.lua sets wrk's method, headers and body from <name>.body.
 """
 
 import gzip
-import json
 import os
 import sys
 
@@ -35,18 +34,36 @@ end
 os.makedirs(out, exist_ok=True)
 
 
+def lua(s):
+    """A Lua string literal for s (UTF-8 bytes; anything not plain ASCII as \\ddd)."""
+    out_chars = ['"']
+    for b in s.encode("utf-8") if isinstance(s, str) else s:
+        c = chr(b)
+        if c in '"\\':
+            out_chars.append("\\" + c)
+        elif 32 <= b < 127:
+            out_chars.append(c)
+        else:
+            out_chars.append("\\%03d" % b)
+    out_chars.append('"')
+    return "".join(out_chars)
+
+
 def write(name, content_type, body, extra=None):
-    open(os.path.join(out, name + ".body"), "wb").write(body)
+    body_path = os.path.join(out, name + ".body")
+    with open(body_path, "wb") as f:
+        f.write(body)
     hdrs = {"Content-Type": content_type} if content_type else {}
     hdrs.update(extra or {})
     lines = ['wrk.method = "POST"' if body else 'wrk.method = "GET"']
     for k, v in hdrs.items():
-        lines.append(f"wrk.headers[{json.dumps(k)}] = {json.dumps(v)}")
+        lines.append(f"wrk.headers[{lua(k)}] = {lua(v)}")
     if body:
-        lines.append(f'local f = io.open("{os.path.join(out, name + ".body")}", "rb")')
+        lines.append(f'local f = assert(io.open({lua(body_path)}, "rb"))')
         lines.append("wrk.body = f:read('*a')")
         lines.append("f:close()")
-    open(os.path.join(out, name + ".lua"), "w").write("\n".join(lines) + "\n" + DONE)
+    with open(os.path.join(out, name + ".lua"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n" + DONE)
 
 
 write("many-args", "application/x-www-form-urlencoded",

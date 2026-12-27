@@ -400,6 +400,37 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
     let mut summary = RawActionsSummary::default();
     let last_sq = raw.rfind('\'');
 
+    let peek_decoded_next = |mut rem: &str| -> Option<char> {
+        loop {
+            if let Some(after) = rem.strip_prefix("\\\n") {
+                rem = after.trim_start_matches([' ', '\t']);
+                continue;
+            }
+            if let Some(after) = rem.strip_prefix("\\\r\n") {
+                rem = after.trim_start_matches([' ', '\t']);
+                continue;
+            }
+            if let Some(after) = rem.strip_prefix("\\\r") {
+                rem = after.trim_start_matches([' ', '\t']);
+                continue;
+            }
+            break;
+        }
+        let mut it = rem.chars();
+        let c = it.next()?;
+        if c == '\\' && outer_quote.is_some() {
+            return match it.next() {
+                Some('\\') => Some('\\'),
+                Some(q @ ('"' | '\'')) => Some(q),
+                Some('n') => Some('\n'),
+                Some('t') => Some('\t'),
+                Some('r') => Some('\r'),
+                _ => Some('\\'),
+            };
+        }
+        Some(c)
+    };
+
     // Precompute unescaped `'` / `"` positions and whether each one is a plain
     // closing quote (not an `action:'` value opener, not a mid-word apostrophe,
     // not inside a `known_action:` unquoted value, and followed by a clean
@@ -437,9 +468,7 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
             }
             if !was_escaped && matches!(c, '\'' | '"') {
                 let is_opener = item_has_colon && after_colon_ws_only;
-                let after_next = super::lexer::skip_line_continuations(&raw[raw_pos + 1..])
-                    .chars()
-                    .next();
+                let after_next = peek_decoded_next(&raw[raw_pos + 1..]);
                 let is_clean_after = after_next.is_none_or(|n| {
                     super::lexer::is_line_terminator(n)
                         || n.is_whitespace()
@@ -545,9 +574,7 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
                     }
                 };
                 let keep_open = if quote_char == '\'' && last_sq.is_some_and(|p| p > raw_pos) {
-                    let after_next = super::lexer::skip_line_continuations(&raw[raw_end..])
-                        .chars()
-                        .next();
+                    let after_next = peek_decoded_next(&raw[raw_end..]);
                     let is_clean_delim = after_next.is_none_or(|n| {
                         super::lexer::is_line_terminator(n)
                             || n.is_whitespace()

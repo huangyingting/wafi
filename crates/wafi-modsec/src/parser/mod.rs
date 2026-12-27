@@ -2321,7 +2321,21 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 i += ch.len_utf8();
                 prev_char = Some(ch);
                 if ch == q {
-                    let after_next = lexer::skip_line_continuations(&tail[i..]).chars().next();
+                    let after_next = {
+                        let mut rem = &tail[i..];
+                        loop {
+                            if let Some(after) = rem.strip_prefix("\\\n") {
+                                rem = after.trim_start_matches([' ', '\t']);
+                                continue;
+                            }
+                            if let Some(after) = rem.strip_prefix("\\\r\n") {
+                                rem = after.trim_start_matches([' ', '\t']);
+                                continue;
+                            }
+                            break;
+                        }
+                        rem.chars().next()
+                    };
                     let is_clean_delim = after_next.is_none_or(|n| {
                         lexer::is_line_terminator(n) || n.is_whitespace() || matches!(n, ',' | '#')
                     });
@@ -2340,10 +2354,9 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     }
                     in_quote = None;
                     prev_non_ws = Some(ch);
+                    quoted_spans.push((q_start, i));
                     if !is_clean_delim {
                         bad_quote_close = true;
-                    } else {
-                        quoted_spans.push((q_start, i));
                     }
                 }
                 continue;
@@ -2600,13 +2613,36 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 let alt = tokenize_rule(&try_disabled);
                 // Reject re-lexes that hide a previously closed single-quoted
                 // variable span + real operator token behind an interior `#`
-                // (`ARGS:'a "@rx b" "id:100,chain"#' "[unclosed"`).
-                let alt_truncated_by_var_hash = res.tokens.len() >= 2
+                // (including after stray `\`, e.g. `ARGS:'a "@rx b" "id:100,chain" \ #' "[unclosed"`),
+                // while still allowing recovery when `res.tokens[1]` is plain
+                // comment prose after `# users' rule`.
+                let var_end = res.tokens[0].3;
+                let res_has_real_op = res.tokens.len() >= 2 && looks_like_operator_tok(&res.tokens);
+                let alt_truncated_by_var_hash = res_has_real_op
                     && alt.tokens.last().is_some_and(|last| {
-                        let var_end = res.tokens[0].3;
-                        last.3 < var_end && text[last.3..var_end].trim_start().starts_with('#')
+                        last.3 < var_end
+                            && text[last.3..var_end]
+                                .trim_start_matches(|c: char| c.is_whitespace() || c == '\\')
+                                .starts_with('#')
                     });
                 if alt_truncated_by_var_hash {
+                    continue;
+                }
+                // Reject re-lexes that rip open a closed single-quoted variable
+                // key before a real operator token (`ARGS:'a @pm foo id:1,chain' "@badop 1"`),
+                // leaving the original closing `'` stranded as a stray trailing
+                // quote (not a `msg:'` opener spanning to a later closing `'`)
+                // before the untouched operator token.
+                let alt_leaves_stray_var_close_quote = res_has_real_op
+                    && text.as_bytes().get(var_end.saturating_sub(1)) == Some(&b'\'')
+                    && alt.tokens.last().is_some_and(|last| last.2 >= var_end)
+                    && alt.tokens.iter().any(|t| {
+                        t.1.is_none()
+                            && t.3 == var_end
+                            && t.0.ends_with('\'')
+                            && !t.0.ends_with(":'")
+                    });
+                if alt_leaves_stray_var_close_quote {
                     continue;
                 }
                 let alt_good_shape = alt.tokens.len() >= 3
@@ -2868,7 +2904,6 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                                 && !scan.quoted_spans.is_empty()
                                 && tokens[(j + 1)..].iter().any(|t| {
                                     t.1.is_none()
-                                        && t.0.contains(',')
                                         && (first_item_is_known_action(&t.0)
                                             || (in_chain
                                                 && t.0.split(',').next().is_some_and(|n| {
@@ -2876,7 +2911,15 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                                                 })))
                                         && scan.quoted_spans.iter().any(|&(qs, qe)| {
                                             let rel = t.2.saturating_sub(start_off);
-                                            rel > qs && rel < qe
+                                            let span_end = (start_off + qe).min(text.len());
+                                            rel > qs
+                                                && rel < qe
+                                                && (t.0.contains(',')
+                                                    || ((t.0.ends_with(':')
+                                                        || text[t.3.min(span_end)..span_end]
+                                                            .trim_start()
+                                                            .starts_with([':', ',']))
+                                                        && text[t.2..span_end].contains(',')))
                                         })
                                 });
                             if !encloses_multi_action_starter {
@@ -2916,20 +2959,59 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             retry_budget -= 1;
             j += 1;
         }
-        // If pathological unclosed decoys exhausted `retry_budget`, probe a
-        // bounded number of rightmost unquoted starter tokens in O(N) so a
-        // spaced unquoted action list at the tail is still recovered.
+        // If pathological unclosed decoys exhausted `retry_budget`, walk left
+        // across `,`/`:`-connected continuations and quoted action values in
+        // O(N) so spaced tail suffixes (`...,chain, status:403`) or multi-word
+        // `msg:'log pass ...'` values cannot mask the real EOL action list.
         if j < tokens.len() && !last_is_standalone_quoted {
             let mut tail_probes = 8usize;
+            let mut best_tail_clean: Option<bool> = None;
             let mut k = tokens.len();
             while k > j && tail_probes > 0 {
                 k -= 1;
+                // Jump backwards over a multi-word quoted action value
+                // (`msg:'log pass ... t:none'`) to the token containing its
+                // opening quote so interior action words do not burn probes.
+                if tokens[k].1.is_none() && tokens[k].0.ends_with(['\'', '"']) {
+                    let q = tokens[k].0.chars().last().unwrap();
+                    let q_count = tokens[k].0.chars().filter(|&ch| ch == q).count();
+                    if q_count % 2 == 1 {
+                        let mut m = k;
+                        let mut found_open = None;
+                        while m > j {
+                            m -= 1;
+                            if tokens[m].1.is_some() {
+                                continue;
+                            }
+                            if tokens[m].0.contains(q) {
+                                found_open = Some(m);
+                                break;
+                            }
+                        }
+                        if let Some(open_k) = found_open {
+                            k = open_k;
+                        }
+                    }
+                }
+                // Walk left across `,` / `:` bridged tokens (`id:100,chain, status:403`).
+                while k > j
+                    && tokens[k - 1].1.is_none()
+                    && (tokens[k - 1].0.ends_with(',')
+                        || tokens[k - 1].0.ends_with(':')
+                        || tokens[k].0.starts_with(',')
+                        || tokens[k].0.starts_with(':'))
+                {
+                    k -= 1;
+                }
                 if tokens[k].1.is_some() {
                     continue;
                 }
                 let is_starter = first_item_is_known_action(&tokens[k].0)
                     || (in_chain && tokens[k].0.trim().eq_ignore_ascii_case("chain"));
                 if !is_starter {
+                    if best_tail_clean.is_some() {
+                        break;
+                    }
                     continue;
                 }
                 tail_probes -= 1;
@@ -2939,7 +3021,11 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     let s = summarize_action_slice(&scan.raw, None);
                     if s.has_known_non_chain || (in_chain && s.has_chain && s.item_count == 1) {
                         if scan.stray_quotes == 0 {
-                            return s.has_chain;
+                            best_tail_clean = Some(s.has_chain);
+                            if s.has_chain || s.has_id {
+                                return s.has_chain;
+                            }
+                            continue;
                         }
                         if best_stray_eol
                             .as_ref()
@@ -2953,7 +3039,12 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                             });
                         }
                     }
+                } else if best_tail_clean.is_some() {
+                    break;
                 }
+            }
+            if let Some(has_chain) = best_tail_clean {
+                return has_chain;
             }
         }
         if let Some(best) = &best_stray_eol {
