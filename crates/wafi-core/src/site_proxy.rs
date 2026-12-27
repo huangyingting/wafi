@@ -1675,14 +1675,39 @@ async fn handle_inner(
         // during decompression so compressed bodies cannot burst past the
         // gateway memory cap before the permit check runs.
         let mut _decoded_permit: Option<crate::bulkhead::MemoryPermit> = None;
-        let inspected = match crate::coding::decoded_with_budget(
-            &parts.headers,
-            &bytes,
-            site.max_body_bytes,
-            Some(&app.body_budget),
-        ) {
-            Ok((std::borrow::Cow::Borrowed(_), _)) => bytes.clone(),
-            Ok((std::borrow::Cow::Owned(decoded), dp)) => {
+        // A body with a Content-Encoding is decoded on the WAF's threads when
+        // those take large inspections (`edge.waf_offload_bytes`): its size
+        // once decoded is unknown until then, and inflating a decompression
+        // bomb up to the limit on a core's event loop stalled every
+        // connection of that core. A full queue sheds the request: the body
+        // could not be inspected.
+        let decoding = if app.config.edge.waf_offload_bytes > 0
+            && !crate::coding::codings(&parts.headers).is_empty()
+        {
+            let (headers, body) = (parts.headers.clone(), bytes.clone());
+            let (limit, budget) = (site.max_body_bytes, app.body_budget.clone());
+            match crate::waf_pool::run(move || decode_body(&headers, &body, limit, &budget)).await {
+                Ok(decoding) => decoding,
+                Err(crate::waf_pool::Busy) => {
+                    app.metrics
+                        .bulkhead_rejected
+                        .with_label_values(&[site.name.as_str(), "decode_pool"])
+                        .inc();
+                    log.finish(&app, &site, 503, None, "rejected:decode_busy");
+                    return shed_503(1, "gateway busy");
+                }
+            }
+        } else {
+            decode_body(
+                &parts.headers,
+                &bytes,
+                site.max_body_bytes,
+                &app.body_budget,
+            )
+        };
+        let inspected = match decoding {
+            Ok((None, _)) => bytes.clone(),
+            Ok((Some(decoded), dp)) => {
                 _decoded_permit = dp;
                 Bytes::from(decoded)
             }
@@ -2502,6 +2527,24 @@ async fn body_phase(
 /// The WAF's threads had no room for a large inspection: in block mode the
 /// request is shed (503, as the other overload limits shed), as it cannot be
 /// let through uninspected; in detect mode, which never blocks, it goes on.
+/// `body` decoded from its Content-Encoding within `limit` and `budget`
+/// (`crate::coding`): `None` when it has none, so the body as sent is what
+/// is inspected.
+type Decoded = (Option<Vec<u8>>, Option<crate::bulkhead::MemoryPermit>);
+fn decode_body(
+    headers: &HeaderMap,
+    body: &[u8],
+    limit: usize,
+    budget: &Arc<crate::bulkhead::MemoryBudget>,
+) -> Result<Decoded, crate::coding::CodingError> {
+    crate::coding::decoded_with_budget(headers, body, limit, Some(budget)).map(|(out, permit)| {
+        match out {
+            std::borrow::Cow::Borrowed(_) => (None, permit),
+            std::borrow::Cow::Owned(decoded) => (Some(decoded), permit),
+        }
+    })
+}
+
 fn waf_busy(app: &App, mode: WafMode) -> Option<(String, crate::security::Denial)> {
     app.metrics
         .bulkhead_rejected

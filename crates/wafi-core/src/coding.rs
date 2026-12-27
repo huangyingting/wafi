@@ -15,6 +15,20 @@ use http::{HeaderMap, StatusCode, header};
 /// Codings applied on top of each other at most (`gzip, br`, ...).
 const MAX_LAYERS: usize = 4;
 
+/// Past `RATIO_FLOOR` decoded bytes, a request body may decode to at most
+/// `MAX_RATIO` times its size as sent. Forms and JSON compress 3 to 20
+/// times; a decompression bomb, a thousand or more. Without the cap a 64 KiB
+/// bomb was inflated to the site's whole body limit (16 MiB on the bench,
+/// 9 ms of a core each) before it was refused.
+const MAX_RATIO: usize = 64;
+const RATIO_FLOOR: usize = 1 << 20;
+
+/// The most bytes a body of `sent` bytes may decode to under a site limit of
+/// `limit`: the limit, or less for a small body (see [`MAX_RATIO`]).
+fn ratio_limit(sent: usize, limit: usize) -> usize {
+    limit.min(RATIO_FLOOR.max(sent.saturating_mul(MAX_RATIO)))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodingError {
     /// A coding the gateway cannot decode, so cannot inspect.
@@ -89,6 +103,7 @@ pub fn decoded_with_budget<'a>(
     if codings.len() > MAX_LAYERS {
         return Err(CodingError::Unsupported(codings.join(", ")));
     }
+    let limit = ratio_limit(body.len(), limit);
     let mut data = body.to_vec();
     let mut permit: Option<crate::bulkhead::MemoryPermit> = None;
     // The last coding applied is the first to undo.
@@ -563,6 +578,46 @@ mod tests {
             HeaderValue::from_str(coding).unwrap(),
         );
         h
+    }
+
+    /// A decompression bomb stops at MAX_RATIO times its size (past the
+    /// floor), however large the site's limit; ordinary bodies, and small
+    /// ones however compressible, decode as before.
+    #[test]
+    fn a_body_decodes_to_at_most_a_bounded_multiple_of_its_size() {
+        let limit = 16 << 20;
+        // 8 MiB of one byte in a few KiB, under the 16 MiB limit: refused at
+        // the ratio cap, not inflated whole.
+        let bomb = gzip(&vec![b'b'; 8 << 20]);
+        assert!(bomb.len() < (1 << 16));
+        assert_eq!(
+            decoded(&headers("gzip"), &bomb, limit).unwrap_err(),
+            CodingError::TooLarge
+        );
+        // Under the floor any ratio passes: 900 KiB of one byte.
+        let small = gzip(&vec![b'a'; 900 << 10]);
+        assert_eq!(
+            decoded(&headers("gzip"), &small, limit).unwrap().len(),
+            900 << 10
+        );
+        // Past the floor, a body compressed about 4 times decodes whole.
+        let mut seed = 7u64;
+        let text: Vec<u8> = (0..(4 << 20))
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                b"abcdefghijklmnop"[(seed % 16) as usize]
+            })
+            .collect();
+        let body = gzip(&text);
+        assert!(text.len() / body.len() < MAX_RATIO);
+        assert_eq!(
+            decoded(&headers("gzip"), &body, limit).unwrap().len(),
+            text.len()
+        );
+        assert_eq!(ratio_limit(10, limit), RATIO_FLOOR);
+        assert_eq!(ratio_limit(1 << 20, limit), limit);
     }
 
     fn gzip(data: &[u8]) -> Vec<u8> {

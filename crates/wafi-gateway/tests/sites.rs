@@ -660,6 +660,59 @@ async fn bodyless_requests_are_judged_once_on_the_fast_path() {
     assert_eq!(get("detect.test", browser).await.unwrap().status(), 429);
 }
 
+/// A decompression bomb is refused once it decodes past a bounded multiple
+/// of its size, not inflated to the site's whole body limit first (it was:
+/// 16 MiB, about 9 ms of a core each, on the core's event loop).
+#[tokio::test]
+async fn a_decompression_bomb_is_refused_early() {
+    use std::io::Write;
+    let up = upstream("app").await;
+    // Bodies are decoded for whatever inspects them: here a WAF with body
+    // access and no rules that would refuse the request before its body
+    // is read.
+    let dir = wafi_common::scratch::Scratch::dir("wafi-bomb");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("bodies.conf");
+    std::fs::write(&rules, "SecRuleEngine On\nSecRequestBodyAccess On\n").unwrap();
+    let waf = WafConfig {
+        mode: WafMode::Block,
+        rules: vec![rules],
+    };
+    let mut site = proxy_site(
+        "bomb.test",
+        vec![format!("http://{up}")],
+        vec![],
+        Some(WafMode::Block),
+    );
+    site.max_body_bytes = Some(16 << 20);
+    let gw = gateway(Config {
+        waf: Some(waf),
+        sites: vec![site],
+        ..Config::default()
+    })
+    .await;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    e.write_all(b"a=").unwrap();
+    // 8 MiB once decoded, under the site's 16 MiB limit: only the ratio
+    // cap refuses it.
+    e.write_all(&vec![b'b'; 8 << 20]).unwrap();
+    let bomb = e.finish().unwrap();
+    assert!(bomb.len() < 64 << 10);
+    let started = std::time::Instant::now();
+    let r = client()
+        .post(format!("http://{gw}/form"))
+        .header("host", "bomb.test")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("content-encoding", "gzip")
+        .body(bomb)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    // Generous: decoding stops at the ratio cap, a few MiB, not 16 MiB.
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
 #[tokio::test]
 async fn compressed_bodies_are_inspected_decoded() {
     use std::io::Write;
