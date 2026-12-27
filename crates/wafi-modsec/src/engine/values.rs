@@ -29,8 +29,11 @@ pub(crate) const UNTRANSFORMED: u32 = 1;
 
 /// The most entries a phase keeps; later values are transformed by each rule.
 const MAX_ENTRIES: usize = 1 << 14;
-/// The most transformed text a phase keeps, in bytes.
-const MAX_TEXT: usize = 1 << 20;
+/// The most transformed text a phase keeps, in bytes. Room for the stages
+/// of a long value (a body of a few MiB), which the multiMatch rules
+/// otherwise each make again; a thread evaluates one phase at a time, and
+/// gives back more than `RETAIN_TEXT` when the phase ends.
+const MAX_TEXT: usize = 16 << 20;
 /// What a cache may keep allocated between phases, so that one large request
 /// does not hold its memory for good.
 const RETAIN_ENTRIES: usize = 1 << 12;
@@ -116,6 +119,10 @@ pub(crate) struct ValueCache {
     /// Each value's entry in `cross` ([`NO_CROSS`]: none), by where the value
     /// is.
     cross_entries: HashMap<Key, u32, BuildHasherDefault<KeyHasher>>,
+    /// The verdict cache filled up during this phase: a request of more
+    /// values than it keeps (a form of thousands of arguments) gains nothing
+    /// more from it, so the rest of the phase does not look values up.
+    cross_full: bool,
 }
 
 /// A value with no entry in the cache across requests.
@@ -177,21 +184,30 @@ impl ValueCache {
         self.unions.clear();
         self.union_index.clear();
         self.cross_entries.clear();
+        self.cross_full = false;
     }
 
     /// Use, for this phase, the thread's verdicts across requests for the
     /// ruleset of `generation`, whose rules have `slots` slots.
     pub(crate) fn start_cross(&mut self, generation: u64, slots: u32) {
         self.cross = Some(CrossCache::take(generation, slots));
+        self.cross_full = false;
     }
 
     /// The entry of `value` in the cache across requests, if it has one.
     fn cross_entry(&mut self, value: &str) -> Option<u32> {
+        if self.cross_full {
+            return None;
+        }
         let cross = self.cross.as_mut()?;
-        let entry = *self
-            .cross_entries
-            .entry(key(value, 0))
-            .or_insert_with(|| cross.entry(value).unwrap_or(NO_CROSS));
+        let full = &mut self.cross_full;
+        let entry = *self.cross_entries.entry(key(value, 0)).or_insert_with(|| {
+            cross.entry(value).unwrap_or_else(|| {
+                // Refused although short enough to keep: the cache is full.
+                *full |= value.len() <= super::cross::MAX_VALUE;
+                NO_CROSS
+            })
+        });
         (entry != NO_CROSS).then_some(entry)
     }
 
@@ -307,7 +323,12 @@ impl ValueCache {
             Some((start, len)) => &self.text[start as usize..(start + len) as usize],
             None => value,
         };
-        if transformation.leaves_unchanged(current) {
+        // What the transformation reacts to is not in the value, which its
+        // profile tells without a scan; else a scan may tell.
+        let untouched = transformation
+            .reacts_to()
+            .is_some_and(|set| !self.entries[from].profile.holds_any(set));
+        if untouched || transformation.leaves_unchanged(current) {
             return Some((from, false));
         }
         if let Some(index) = self.find(value, chain) {
@@ -480,7 +501,13 @@ impl ValueCache {
         let chain = pipeline.id();
         match self.find(value, chain) {
             Some(index) => Some(index),
-            None => self.insert(value, chain, pipeline.apply(value)).ok(),
+            None => {
+                let transformed = match self.untransformed(value).copied() {
+                    Some(profile) => pipeline.apply_profiled(value, &profile),
+                    None => pipeline.apply(value),
+                };
+                self.insert(value, chain, transformed).ok()
+            }
         }
     }
 

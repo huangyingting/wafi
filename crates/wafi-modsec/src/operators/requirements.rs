@@ -67,6 +67,11 @@ impl MatchRequirements {
         (self.token_len, self.dotted_len, self.alphanumeric_len)
     }
 
+    /// The shortest match, in bytes.
+    pub(crate) fn min_len(&self) -> usize {
+        self.len
+    }
+
     /// No requirement: every value is searched (a pattern the backtracking
     /// matcher runs).
     pub(super) fn none() -> Self {

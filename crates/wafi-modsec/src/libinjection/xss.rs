@@ -269,14 +269,28 @@ fn htmlencode_startswith(a: &[u8], b: &[u8]) -> bool {
     a.is_empty()
 }
 
+/// `cstrcasecmp_with_null(a, s, s.len()) == 0` for a name `s` that
+/// `has_nul` tells whether it holds a NUL: without one, the comparison is
+/// "the same length, equal ignoring ASCII case" (its shortcuts), so `s` is
+/// not scanned for a NUL again for each entry of a list.
+#[inline]
+fn same_name(a: &[u8], s: &[u8], has_nul: bool) -> bool {
+    if has_nul {
+        cstrcasecmp_with_null(a, s, s.len()) == 0
+    } else {
+        a.len() == s.len() && a.eq_ignore_ascii_case(s)
+    }
+}
+
 fn is_black_tag(s: &[u8]) -> bool {
     let len = s.len();
     if len < 3 {
         return false;
     }
 
+    let has_nul = wafi_common::find::byte(0, s).is_some();
     for black in BLACKTAG.iter() {
-        if cstrcasecmp_with_null(black, s, len) == 0 {
+        if same_name(black, s, has_nul) {
             return true;
         }
     }
@@ -322,8 +336,9 @@ fn is_black_attr(s: &[u8]) -> Attribute {
         }
     }
 
+    let has_nul = wafi_common::find::byte(0, s).is_some();
     for (name, atype) in BLACKATTR.iter() {
-        if cstrcasecmp_with_null(name, s, len) == 0 {
+        if same_name(name, s, has_nul) {
             return *atype;
         }
     }

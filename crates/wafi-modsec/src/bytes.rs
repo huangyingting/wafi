@@ -251,6 +251,26 @@ impl Profile {
         self.set[usize::from(byte >> 6)] & (1 << (byte & 63)) != 0
     }
 
+    /// This profile with every ASCII upper-case letter also counted as its
+    /// lower-case one: what a match that folds ASCII case can find.
+    pub(crate) fn ascii_lowercased(&self) -> Self {
+        // `A`..=`Z` are bits 1..=26 of word 1; `a`..=`z` are 32 bits higher.
+        const UPPER: u64 = ((1 << 26) - 1) << 1;
+        let mut folded = *self;
+        folded.set[1] |= (self.set[1] & UPPER) << 32;
+        folded
+    }
+
+    /// Whether every byte of `bytes` occurs.
+    #[inline]
+    pub(crate) fn holds_all(&self, bytes: &ByteSet) -> bool {
+        (bytes[0] & !self.set[0])
+            | (bytes[1] & !self.set[1])
+            | (bytes[2] & !self.set[2])
+            | (bytes[3] & !self.set[3])
+            == 0
+    }
+
     /// Whether some byte of `bytes` occurs.
     #[inline]
     pub(crate) fn holds_any(&self, bytes: &ByteSet) -> bool {

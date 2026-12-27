@@ -22,6 +22,14 @@ pub struct Lowercase;
 /// `tolower`); every other byte stays, so a pattern written for the bytes of
 /// a character still finds them.
 impl Transformation for Lowercase {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::UPPER)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if !input.bytes().any(|b| b.is_ascii_uppercase()) {
             return Cow::Borrowed(input);
@@ -44,6 +52,14 @@ pub struct Uppercase;
 
 /// `a-z` only, as [`Lowercase`] (v3's `toupper`).
 impl Transformation for Uppercase {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::LOWER)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if !input.bytes().any(|b| b.is_ascii_lowercase()) {
             return Cow::Borrowed(input);
@@ -65,6 +81,14 @@ impl Transformation for Uppercase {
 pub struct CompressWhitespace;
 
 impl Transformation for CompressWhitespace {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::SPACE)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let mut result = String::new();
         let mut last_was_space = false;
@@ -130,6 +154,14 @@ fn unicode_space_len(bytes: &[u8]) -> Option<usize> {
 /// of U+0080..=U+00BF, which v3 drops wherever it is). The other Unicode
 /// spaces go too, as Coraza drops them.
 impl Transformation for RemoveWhitespace {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::SPACE)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if self.leaves_unchanged(input) {
             return Cow::Borrowed(input);
@@ -170,6 +202,14 @@ impl Transformation for RemoveWhitespace {
 pub struct RemoveNulls;
 
 impl Transformation for RemoveNulls {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::NUL)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if !input.contains('\0') {
             return Cow::Borrowed(input);
@@ -186,6 +226,14 @@ impl Transformation for RemoveNulls {
 pub struct ReplaceNulls;
 
 impl Transformation for ReplaceNulls {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::NUL)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if !input.contains('\0') {
             return Cow::Borrowed(input);
@@ -202,6 +250,14 @@ impl Transformation for ReplaceNulls {
 pub struct Trim;
 
 impl Transformation for Trim {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::SPACE)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let trimmed = input.trim();
         if trimmed.len() == input.len() {
@@ -220,6 +276,14 @@ impl Transformation for Trim {
 pub struct TrimLeft;
 
 impl Transformation for TrimLeft {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::SPACE)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let trimmed = input.trim_start();
         if trimmed.len() == input.len() {
@@ -238,6 +302,14 @@ impl Transformation for TrimLeft {
 pub struct TrimRight;
 
 impl Transformation for TrimRight {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::SPACE)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let trimmed = input.trim_end();
         if trimmed.len() == input.len() {
@@ -383,6 +455,14 @@ fn normalize_path(input: &str, win: bool) -> Cow<'_, str> {
 pub struct NormalizePath;
 
 impl Transformation for NormalizePath {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::PATH)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         normalize_path(input, false)
     }
@@ -406,6 +486,14 @@ impl Transformation for NormalizePath {
 pub struct NormalizePathWin;
 
 impl Transformation for NormalizePathWin {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::PATH)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         normalize_path(input, true)
     }
@@ -477,6 +565,14 @@ fn strip_comments(input: &str, remove: bool) -> Cow<'_, str> {
 pub struct RemoveComments;
 
 impl Transformation for RemoveComments {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::COMMENTS)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         strip_comments(input, true)
     }
@@ -499,6 +595,14 @@ impl Transformation for RemoveComments {
 pub struct ReplaceComments;
 
 impl Transformation for ReplaceComments {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::COMMENTS)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         strip_comments(input, false)
     }
@@ -517,6 +621,14 @@ impl Transformation for ReplaceComments {
 pub struct RemoveCommentsChar;
 
 impl Transformation for RemoveCommentsChar {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::COMMENTS)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         // Remove /*, */, --, and #
         let mut result = input.to_string();
@@ -553,6 +665,14 @@ impl Transformation for RemoveCommentsChar {
 pub struct SqlHexDecode;
 
 impl Transformation for SqlHexDecode {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::ZERO)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let raw = crate::bytes::request_bytes(input);
         let b = &*raw;
@@ -654,6 +774,10 @@ impl Transformation for Parity7bit {
 pub struct Utf8ToUnicode;
 
 impl Transformation for Utf8ToUnicode {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::WIDE_OR_NUL)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         // Nothing to do for ASCII without a NUL but at the end (a stand-in
         // is not ASCII), told in one pass
@@ -731,6 +855,14 @@ impl Transformation for Utf8ToUnicode {
 pub struct CmdLine;
 
 impl Transformation for CmdLine {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::CMD_LINE)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     /// Normalise a Windows/Unix command line the way ModSecurity does.
     ///
     /// The steps, and the order, are ModSecurity's:
@@ -821,6 +953,14 @@ pub struct EscapeSeqDecode;
 /// `\\xHH` and up to three octal digits; any other escaped byte is that byte,
 /// its backslash dropped; a lone trailing backslash stays.
 impl Transformation for EscapeSeqDecode {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::BACKSLASH)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if !input.contains('\\') {
             return Cow::Borrowed(input);

@@ -146,6 +146,40 @@ impl TransformationPipeline {
         current
     }
 
+    /// [`apply`](Self::apply) to a value whose bytes have `profile`: while
+    /// the value is unchanged, a transformation none of whose trigger bytes
+    /// (`Transformation::reacts_to`) the profile holds is passed over
+    /// without a scan.
+    pub(crate) fn apply_profiled<'a>(
+        &self,
+        input: &'a str,
+        profile: &crate::bytes::Profile,
+    ) -> Cow<'a, str> {
+        let skip = self
+            .transformations
+            .iter()
+            .take_while(|t| t.reacts_to().is_some_and(|set| !profile.holds_any(set)))
+            .count();
+        if skip == 0 {
+            return self.apply(input);
+        }
+        let rest = &self.transformations[skip..];
+        let mut current: Cow<str> = Cow::Borrowed(input);
+        for t in rest {
+            if t.leaves_unchanged(&current) {
+                continue;
+            }
+            current = match current {
+                Cow::Borrowed(s) => t.transform(s),
+                Cow::Owned(s) => match t.transform(&s) {
+                    Cow::Borrowed(_) => Cow::Owned(s),
+                    Cow::Owned(new) => Cow::Owned(new),
+                },
+            };
+        }
+        current
+    }
+
     /// The value at each stage `multiMatch` runs the operator on, as
     /// ModSecurity runs it: the value before any transformation, then after
     /// each transformation that changed it.

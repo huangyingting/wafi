@@ -119,6 +119,14 @@ fn url_decode(input: &str, unicode: bool, map: Option<&UnicodeMap>) -> Option<St
 pub struct UrlDecode;
 
 impl Transformation for UrlDecode {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::PERCENT_PLUS)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         url_decode(input, false, None).map_or(Cow::Borrowed(input), Cow::Owned)
     }
@@ -139,6 +147,14 @@ impl Transformation for UrlDecode {
 pub struct UrlDecodeUni;
 
 impl Transformation for UrlDecodeUni {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::PERCENT_PLUS)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         url_decode(input, true, None).map_or(Cow::Borrowed(input), Cow::Owned)
     }
@@ -159,6 +175,14 @@ impl Transformation for UrlDecodeUni {
 pub(crate) struct MappedUrlDecodeUni(pub(crate) Arc<UnicodeMap>);
 
 impl Transformation for MappedUrlDecodeUni {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::PERCENT_PLUS)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         url_decode(input, true, Some(&self.0)).map_or(Cow::Borrowed(input), Cow::Owned)
     }
@@ -180,6 +204,11 @@ impl Transformation for MappedUrlDecodeUni {
 pub struct Base64Decode;
 
 impl Transformation for Base64Decode {
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        // Four characters make three bytes at most.
+        Some(input_len / 4 * 3 + (input_len % 4).saturating_sub(1))
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if input.is_empty() {
             return Cow::Borrowed(input);
@@ -253,6 +282,11 @@ fn base64_decode_forgiving(input: &[u8], url_safe: bool) -> Vec<u8> {
 }
 
 impl Transformation for Base64DecodeExt {
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        // Four characters make three bytes at most.
+        Some(input_len / 4 * 3 + (input_len % 4).saturating_sub(1))
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if input.is_empty() {
             return Cow::Borrowed(input);
@@ -283,6 +317,10 @@ fn xsingle2c(c: u8) -> u8 {
 }
 
 impl Transformation for HexDecode {
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if input.is_empty() {
             return Cow::Borrowed(input);
@@ -312,6 +350,14 @@ impl Transformation for HexDecode {
 pub struct HtmlEntityDecode;
 
 impl Transformation for HtmlEntityDecode {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::AMPERSAND)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let bytes = crate::bytes::request_bytes(input);
         match decode_entities(&bytes) {
@@ -668,6 +714,14 @@ fn js_decode(input: &[u8], out: &mut Vec<u8>) {
 }
 
 impl Transformation for JsDecode {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::BACKSLASH)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if lacks(input.as_bytes(), b'\\') {
             return Cow::Borrowed(input);
@@ -737,6 +791,14 @@ fn css_decode(input: &[u8], out: &mut Vec<u8>) {
 }
 
 impl Transformation for CssDecode {
+    fn reacts_to(&self) -> Option<&'static crate::bytes::ByteSet> {
+        Some(&super::triggers::BACKSLASH)
+    }
+
+    fn max_len(&self, input_len: usize) -> Option<usize> {
+        Some(input_len)
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if lacks(input.as_bytes(), b'\\') {
             return Cow::Borrowed(input);

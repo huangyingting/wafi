@@ -558,6 +558,10 @@ impl Operator for RxOperator {
         Some(self.requirements.widths())
     }
 
+    fn minimum_match_len(&self) -> usize {
+        self.requirements.min_len()
+    }
+
     fn execute(&self, value: &str) -> OperatorResult {
         // The request's bytes: a byte that was not UTF-8 as itself
         let haystack = crate::bytes::request_bytes(value);
@@ -762,6 +766,10 @@ impl Operator for RxGlobalOperator {
         self.rx.minimum_match_widths()
     }
 
+    fn minimum_match_len(&self) -> usize {
+        self.rx.minimum_match_len()
+    }
+
     fn execute(&self, value: &str) -> OperatorResult {
         let haystack = crate::bytes::request_bytes(value);
         let haystack = &*haystack;
@@ -823,10 +831,17 @@ impl Operator for RxGlobalOperator {
 pub struct PmOperator {
     automaton: MultiLiteral,
     patterns: Vec<Box<[u8]>>,
+    /// The bytes of each phrase, ASCII letters in lower case: a value holds
+    /// a phrase only if its bytes, ASCII case folded, include one of these
+    /// sets.
+    phrase_sets: Box<[crate::bytes::ByteSet]>,
     /// The phrases in lower case, when they are all ASCII
     /// ([`Operator::required_literals`]).
     literals: Option<Box<[Box<[u8]>]>>,
 }
+
+/// The shortest value [`PmOperator`] rules out from its profile.
+const PM_PROFILE_MIN: usize = 4 << 10;
 
 /// The most phrases a [`PmOperator`] offers as its required strings: a
 /// longer list searches a value as well on its own, and would make the
@@ -1034,8 +1049,20 @@ impl PmOperator {
             }
         }
         let automaton = MultiLiteral::with_budget(&deduped, true, DFA_BUDGET);
+        let phrase_sets = deduped
+            .iter()
+            .map(|phrase| {
+                let mut set: crate::bytes::ByteSet = [0; 4];
+                for &b in phrase.iter() {
+                    let c = b.to_ascii_lowercase();
+                    set[usize::from(c >> 6)] |= 1 << (c & 63);
+                }
+                set
+            })
+            .collect();
         Ok(Self {
             automaton,
+            phrase_sets,
             literals: phrase_literals(&deduped),
             patterns: deduped,
         })
@@ -1092,6 +1119,16 @@ impl Operator for PmOperator {
         self.literals.as_deref()
     }
 
+    /// A long value none of whose phrases' bytes all occur in it is not
+    /// searched. Short values are searched as fast as this is checked.
+    fn rules_out_profile(&self, profile: &crate::bytes::Profile) -> bool {
+        if profile.len() < PM_PROFILE_MIN {
+            return false;
+        }
+        let folded = profile.ascii_lowercased();
+        !self.phrase_sets.iter().any(|set| folded.holds_all(set))
+    }
+
     fn execute(&self, value: &str) -> OperatorResult {
         // The request's bytes: a byte that was not UTF-8 as itself
         let haystack = crate::bytes::request_bytes(value);
@@ -1111,6 +1148,63 @@ impl Operator for PmOperator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value [`PmOperator::rules_out_profile`] rules out holds no phrase.
+    #[test]
+    fn pm_rules_out_only_values_without_a_phrase() {
+        let op = PmOperator::new("union select <script> Passwd ../ Админ").unwrap();
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let pieces: &[&[u8]] = &[
+            b"u",
+            b"n",
+            b"i",
+            b"o",
+            b"UNION",
+            b"union",
+            b" ",
+            b"select",
+            b"SELECT",
+            b"<",
+            b">",
+            b"script",
+            b"passwd",
+            b"PASSWD",
+            b"../",
+            b".",
+            b"/",
+            b"x",
+            b"y",
+            b"z",
+            b"0",
+            "админ".as_bytes(),
+            "Админ".as_bytes(),
+            b"\xff",
+            b"\xd0",
+        ];
+        let mut ruled_out = 0;
+        for _ in 0..3_000 {
+            let mut bytes = Vec::new();
+            let alphabet = (next() % pieces.len() as u64) as usize + 1;
+            while bytes.len() < PM_PROFILE_MIN + 100 {
+                bytes.extend_from_slice(pieces[(next() % alphabet as u64) as usize]);
+            }
+            let value = crate::bytes::text(&bytes);
+            let profile = crate::bytes::Profile::of(&value);
+            if op.rules_out_profile(&profile) {
+                ruled_out += 1;
+                assert!(!op.execute(&value).matched, "ruled out but holds a phrase");
+            }
+        }
+        assert!(ruled_out > 100, "the check rules values out: {ruled_out}");
+        // Short values are always searched.
+        assert!(!op.rules_out_profile(&crate::bytes::Profile::of("xyz")));
+    }
 
     #[test]
     fn test_rx_simple() {

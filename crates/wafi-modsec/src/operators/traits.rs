@@ -99,6 +99,12 @@ pub trait Operator: Send + Sync {
         None
     }
 
+    /// The fewest bytes a value the operator matches has; 0 when it is not
+    /// known. A value shorter than this does not match.
+    fn minimum_match_len(&self) -> usize {
+        0
+    }
+
     /// Get the operator name.
     fn name(&self) -> &'static str;
 

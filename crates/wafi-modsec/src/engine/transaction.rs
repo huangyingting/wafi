@@ -2224,7 +2224,11 @@ impl Transaction {
                                 return;
                             }
                         }
-                        match values.insert(value, chain, rule.transformations.apply(value)) {
+                        let transformed = match values.untransformed(value).copied() {
+                            Some(profile) => rule.transformations.apply_profiled(value, &profile),
+                            None => rule.transformations.apply(value),
+                        };
+                        match values.insert(value, chain, transformed) {
                             Ok(entry) => entry,
                             Err(transformed) => {
                                 let result =
@@ -2894,6 +2898,14 @@ fn match_stages(
         .iter()
         .map(TransformationPipeline::id)
         .zip(rule.transformations.transformations());
+    // The shortest value the operator can match, when a value too short
+    // means no match (not for a negated operator, where it means a hit).
+    let mut consumed = 0;
+    let min_len = if rule.operator_negated {
+        0
+    } else {
+        operator.minimum_match_len()
+    };
     loop {
         if changed {
             let (text, profile) = values.get(stage, value);
@@ -2910,15 +2922,43 @@ fn match_stages(
                 return Ok(Some((stage, result)));
             }
         }
+        // No stage left can match once the next transformation makes the
+        // value shorter than any match and none after it lengthens it
+        // (`Transformation::max_len`): a short value is not base64-decoded
+        // for a regex that needs more.
+        if min_len > 0 {
+            let len = values.get(stage, value).1.len();
+            let rest = rule.transformations.transformations().skip(consumed);
+            if rest_cannot_match(len, rest, min_len) {
+                return Ok(None);
+            }
+        }
         let Some((chain, transformation)) = stages.next() else {
             return Ok(None);
         };
+        consumed += 1;
         let (next, stage_changed) = values
             .derive(value, stage, chain, transformation)
             .ok_or(())?;
         changed = stage_changed;
         stage = next;
     }
+}
+
+/// Whether no value the transformations `rest` make, one after another, of a
+/// value of `len` bytes can be `min_len` bytes long: the first makes it
+/// shorter than that, and none after it makes a value longer.
+fn rest_cannot_match<'t>(
+    len: usize,
+    mut rest: impl Iterator<Item = &'t dyn crate::transformations::Transformation>,
+    min_len: usize,
+) -> bool {
+    let Some(first) = rest.next() else {
+        return false;
+    };
+    first
+        .max_len(len)
+        .is_some_and(|bound| bound < min_len && rest.all(|t| t.max_len(bound).is_some()))
 }
 
 /// How a `setvar` right-hand side changes its variable.
