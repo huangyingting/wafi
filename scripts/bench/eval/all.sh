@@ -17,7 +17,7 @@ read -r -a WAF <<< "${WAF:-${WAF_ENGINES[*]}}"
 for engine in "${PLAIN[@]}" "${WAF[@]}"; do validate_name "$engine" engine; done
 for s in "${SCENARIOS[@]}"; do
   case $s in
-    slo|hol|verdicts|gotestwaf|paranoia|evasion|h2spec|smuggle|exhaust|ops) ;;
+    slo|scale|hol|verdicts|gotestwaf|paranoia|evasion|h2spec|tls|smuggle|exhaust|ops|llm) ;;
     *) echo "unknown scenario: $s" >&2; exit 2 ;;
   esac
 done
