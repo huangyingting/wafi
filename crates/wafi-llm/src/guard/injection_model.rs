@@ -39,7 +39,8 @@ pub struct InjectionModelConfig {
     /// English-trained).
     #[serde(default = "yes")]
     pub latin_only: bool,
-    /// CPU threads per classification.
+    /// CPU threads, shared by the batches scored at once
+    /// (`max_concurrency`).
     #[serde(default = "two")]
     pub threads: usize,
     /// Batches scored at once; further texts wait in the queue.

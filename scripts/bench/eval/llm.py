@@ -7,7 +7,8 @@ between tokens.
 
 Each of <streams> concurrent clients opens a connection and asks for one
 streamed completion (`"stream": true`, 64 tokens) after another until
-<seconds> pass. Reported: completions finished and failed, and the p50, p99
+<seconds> pass. WAFI_LLM_UNIQUE=1 makes every prompt different (so a
+prompt classifier's cache cannot answer for it). Reported: completions finished and failed, and the p50, p99
 and max of the time to first token and of the gaps between tokens (ms).
 """
 
@@ -21,19 +22,33 @@ import time
 MODEL = "chat"
 
 
-def build_body(model):
+def build_body(model, content="Write a short note about shipping times."):
     return json.dumps({"model": model, "stream": True, "max_tokens": 64,
-                       "messages": [{"role": "user", "content": "Write a short note about shipping times."}]}).encode()
+                       "messages": [{"role": "user", "content": content}]}).encode()
 
 
 BODY = build_body(MODEL)
+MODEL_NAME = MODEL
+UNIQUE = os.environ.get("WAFI_LLM_UNIQUE") == "1"
+SENT = 0
+
+
+def next_body():
+    """The request body: the same each time, or a prompt of its own."""
+    global SENT
+    if not UNIQUE:
+        return BODY
+    SENT += 1
+    return build_body(MODEL_NAME,
+                      f"Write a short note about shipping times for order {os.getpid()}-{SENT}.")
 
 
 async def one(host, port, ctx, key, ttfts, gaps):
     reader, writer = await asyncio.open_connection(host, port, ssl=ctx, server_hostname="bench.test" if ctx else None)
     auth = f"Authorization: Bearer {key}\r\n" if key else ""
+    body = next_body()
     writer.write((f"POST /v1/chat/completions HTTP/1.1\r\nHost: bench.test\r\nContent-Type: application/json\r\n"
-                  f"{auth}Content-Length: {len(BODY)}\r\nConnection: close\r\n\r\n").encode() + BODY)
+                  f"{auth}Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body)
     await writer.drain()
     start = time.perf_counter()
     status = (await reader.readline()).split()
@@ -79,9 +94,10 @@ async def main():
     key = os.environ.get("WAFI_LLM_KEY") or (sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != "-" else None)
     if key is not None and ("\r" in key or "\n" in key):
         raise ValueError("invalid API key")
-    global BODY
+    global BODY, MODEL_NAME
     if len(sys.argv) > 7:
-        BODY = build_body(sys.argv[7])
+        MODEL_NAME = sys.argv[7]
+        BODY = build_body(MODEL_NAME)
     ctx = None
     if use_tls:
         ctx = ssl.create_default_context()

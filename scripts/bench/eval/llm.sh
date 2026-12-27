@@ -13,6 +13,9 @@
 #   [RIG=7] [OUT=dir] llm.sh <wafi-mock-llm binary>
 #
 # STREAMS ("100 1000 4000"), SECS (30), TTFT_MS (50), TPS (200).
+# LLM_EXTRA: TOML appended to the gateway's configuration (classifier.sh
+# turns the prompt classifier on with it); UNIQUE=1 gives every prompt its
+# own text (no classifier cache hits); KIND labels the result lines ("llm").
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 MOCK=${1:-}
@@ -22,6 +25,9 @@ validate_uint "$SECS" SECS
 validate_uint "$TTFT_MS" TTFT_MS
 validate_uint "$TPS" TPS
 for n in $STREAMS; do validate_uint "$n" STREAMS; done
+UNIQUE=${UNIQUE:-0} KIND=${KIND:-llm} LLM_EXTRA=${LLM_EXTRA:-}
+[[ "$UNIQUE" =~ ^[01]$ ]] || { echo "invalid UNIQUE: $UNIQUE" >&2; exit 2; }
+validate_name "$KIND" KIND
 rig_up
 push_client
 scp -q "$MOCK" "$BACKEND:wafi-mock-llm"
@@ -29,7 +35,7 @@ printf -v mock_cmd 'sudo systemctl stop bench-mock-llm 2> /dev/null; sudo system
   "$TTFT_MS" "$TPS"
 ssh -n "$BACKEND" "$mock_cmd"
 # The gateway's LLM configuration, and a key for the client.
-printf -v toml_snippet '[[pools]]\nname = "mock"\nbackends = ["http://%s:8000"]\n[[models]]\nname = "chat"\ntargets = [{ pool = "mock" }]\n' "$BACKEND_IP"
+printf -v toml_snippet '[[pools]]\nname = "mock"\nbackends = ["http://%s:8000"]\n[[models]]\nname = "chat"\ntargets = [{ pool = "mock" }]\n%s\n' "$BACKEND_IP" "$LLM_EXTRA"
 printf -v llm_cfg_cmd 'sudo sed -n '\''1,/^\[\[sites\]\]/p'\'' /etc/bench/wafi.toml | grep -v '\''^\[\[sites\]\]'\'' | sudo tee /etc/bench/wafi-llm.toml > /dev/null
 printf '\''%%s'\'' %q | sudo tee -a /etc/bench/wafi-llm.toml > /dev/null
 sudo wafi-gateway check --config /etc/bench/wafi-llm.toml > /dev/null
@@ -49,12 +55,12 @@ for n in $STREAMS; do
     each=$(( n / procs ))
     sample_start $((SECS + 2)) "$OUT/.samples"
     if [ "$path" = direct ]; then
-      printf -v client_cmd 'ulimit -n 1000000; for i in $(seq %q); do python3 -I eval/llm.py %q 8000 0 %q %q - mock < /dev/null & done; wait' \
-        "$procs" "$BACKEND_IP" "$each" "$SECS"
+      printf -v client_cmd 'export WAFI_LLM_UNIQUE=%q; ulimit -n 1000000; for i in $(seq %q); do python3 -I eval/llm.py %q 8000 0 %q %q - mock < /dev/null & done; wait' \
+        "$UNIQUE" "$procs" "$BACKEND_IP" "$each" "$SECS"
       raw=$(ssh -n "$CLIENT" "$client_cmd")
     else
-      printf -v client_cmd 'IFS= read -r WAFI_LLM_KEY; export WAFI_LLM_KEY; ulimit -n 1000000; for i in $(seq %q); do python3 -I eval/llm.py %q 443 1 %q %q - < /dev/null & done; wait' \
-        "$procs" "$TARGET" "$each" "$SECS"
+      printf -v client_cmd 'IFS= read -r WAFI_LLM_KEY; export WAFI_LLM_KEY WAFI_LLM_UNIQUE=%q; ulimit -n 1000000; for i in $(seq %q); do python3 -I eval/llm.py %q 443 1 %q %q - < /dev/null & done; wait' \
+        "$UNIQUE" "$procs" "$TARGET" "$each" "$SECS"
       raw=$(printf '%s\n' "$key" | ssh "$CLIENT" "$client_cmd")
     fi
     m=$(printf '%s\n' "$raw" \
@@ -65,9 +71,9 @@ for n in $STREAMS; do
            ttft_max_ms: (map(.ttft_max_ms // empty) | max), gap_p50_ms: (map(.gap_p50_ms // empty) | med),
            gap_p99_ms: (map(.gap_p99_ms // empty) | max), gap_max_ms: (map(.gap_max_ms // empty) | max)}')
     stats=$(sample_stats "$OUT/.samples" 3 $((SECS + 1)))
-    echo "$m" | jq -c --arg p "$path" --argjson s "$stats" --argjson cpus "$CPUS" \
-      '. + {kind: "llm", path: $p, engine: "wafi"} + (if $p == "gateway" then $s + {cpu_cores: ($s.cpu_pct / 100 * $cpus)} else {} end)' \
-      | tee -a "$OUT/llm.jsonl" | jq -c '{path, streams, completions, failed, ttft_p50_ms, ttft_p99_ms, gap_p99_ms, cpu_pct, rss_peak_kib}'
+    echo "$m" | jq -c --arg p "$path" --arg kind "$KIND" --argjson s "$stats" --argjson cpus "$CPUS" \
+      '. + {kind: $kind, path: $p, engine: "wafi"} + (if $p == "gateway" then $s + {cpu_cores: ($s.cpu_pct / 100 * $cpus)} else {} end)' \
+      | tee -a "$OUT/$KIND.jsonl" | jq -c '{path, streams, completions, failed, ttft_p50_ms, ttft_p99_ms, gap_p99_ms, cpu_pct, rss_peak_kib}'
   done
 done
 ssh -n "$BACKEND" 'sudo systemctl stop bench-mock-llm'

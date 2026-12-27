@@ -1161,7 +1161,7 @@ output = { pii = "redact", secrets = "redact" }
 [llm.injection_model]                   # local prompt-injection classifier
 model_dir = "/var/lib/wafi/models/prompt-injection"
 action = "block"                        # log | block
-threads = 2                             # CPU threads per batch
+threads = 2                             # CPU threads, shared by the batches
 max_concurrency = 2                     # batches at once; other texts queue
 max_batch = 8                           # queued texts scored together
 precision = "f16"                       # f16 | f32 | bf16 | int8 (bf16, int8: opt-in)

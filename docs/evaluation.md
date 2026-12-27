@@ -172,7 +172,56 @@ python3 scripts/bench/eval/report.py "$OUT"       # the scorecard again
 | R5 backend trouble | — | to do |
 | O1 reload under load, O3 start-up | `ops.sh` | done (Envoy and Caddy: no reload path in the bench setup) |
 | O2 rule update, O4 soak | — | to do |
-| L1/L2 LLM gateway | — | to do |
+| L1 LLM streaming | `llm.sh`, `llm.py` (`UNIQUE=1`: a different prompt each time) | done |
+| L2 prompt classifier | `classifier.sh` (wafi-guard's `latency` example, then `llm.sh` with the classifier on) | done |
+
+### LLM gateway results (2026-12-27, rig 5: Xeon 8370C, 4 vCPU)
+
+L1, streamed completions (mock backend: 50 ms to the first token, then 200
+tokens a second, 64 tokens; each completion on a new TLS connection), with
+the stream read in the client's connection (`994dfa3`):
+
+| Streams | CPU | Tokens/s | First token p50 / p99 (direct: 52 / 53–70 ms) | Gap p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 500 | 2.14 cores (29 µs a token) | 72k | 52 / 61 ms | 8.5 ms |
+| 1,000 | 3.83 | 137k | 58 / 80 ms | 13.2 ms |
+| 2,000 | 3.97 (saturated) | 225k | 126 / 208 ms | 71 ms |
+
+Before that change: 33 µs a token at 500 streams, and 182k tokens/s with
+246 / 367 ms to the first token at 2,000. What a token still costs is mostly
+the kernel: one read from the backend and one TLS write to the client (system
+calls are 42% of the CPU).
+
+L2, the prompt-injection classifier (protectai/deberta-v3-base-prompt-injection-v2,
+wafi-guard, 4 threads, nothing else running):
+
+| Prompt tokens | f16 p50 / p99 | int8 p50 / p99 |
+| ---: | ---: | ---: |
+| 32 | 30 / 72 ms | 21 / 44 ms |
+| 128 | 106 / 109 ms | 72 / 75 ms |
+| 512 | 540 / 724 ms | 422 / 431 ms |
+| 1,024 | 1.09 / 1.10 s | 0.82 / 0.84 s |
+| 2,048 | 2.43 / 2.87 s | 1.71 / 2.05 s |
+| 64-token prompts a second, one core | 10.2 | 14.9 |
+
+bf16 is f16 on this CPU, which has no bf16 instructions. In the gateway (the
+defaults: 2 threads, 2 batches of up to 8, 3 s timeout, fail open; every
+prompt different, so the cache never answers), streams with the classifier
+on:
+
+| Streams | Off: completions/s, first token p50 | On (f16) | On (int8) |
+| ---: | ---: | ---: | ---: |
+| 10 | 23/s, 52 ms | 20/s, 98 ms (p99 363) | 21/s, 80 ms (p99 178) |
+| 50 | 115/s, 52 ms | 39/s, 913 ms | 56/s, 511 ms |
+| 200 | 450/s, 52 ms | 65/s, 3.05 s (verdicts time out and pass) | |
+
+Scoring runs on its own threads and is awaited: the token gaps of streams
+already running stay as without it (p99 about 8 ms). Its capacity, about 40
+short prompts a second with the defaults, bounds the rate of new completions.
+Raising the classifier's thread pool to use all four cores (90% CPU instead of
+55%) gave 41 instead of 39 a second: a short prompt costs about 25 ms of a
+core, and more threads on one small batch do not shorten it. int8 is the
+lever, where its verdict changes are acceptable (docs/gateway.md).
 
 Notes:
 - **Engine switching.** `bench-proxy` stops every engine and waits for :443
