@@ -122,15 +122,19 @@ struct Flattener<'a> {
 /// prefix; a nested hash or an array pushes its key, and an array's values
 /// reuse the array's key, so `{"a":{"b":1},"r":["x"],}` gives `a.b` and
 /// `r.r`; a top-level array is labelled `array`.
+///
+/// Keys are stored as `Rc<str>` so deeply nested arrays/objects beneath a
+/// large key push `O(1)` refcounted pointers instead of duplicating the key
+/// string on every nesting level.
 #[derive(Default)]
 pub(crate) struct V2Names {
     /// Keys of the open containers (the top-level hash is not one).
-    stack: Vec<String>,
-    pub(crate) current: Option<String>,
+    stack: Vec<std::rc::Rc<str>>,
+    pub(crate) current: Option<std::rc::Rc<str>>,
 }
 
 impl V2Names {
-    pub(crate) fn stack(&self) -> &[String] {
+    pub(crate) fn stack(&self) -> &[std::rc::Rc<str>] {
         &self.stack
     }
 
@@ -139,7 +143,14 @@ impl V2Names {
         if self.stack.is_empty() {
             key.to_string()
         } else {
-            format!("{}.{key}", self.stack.join("."))
+            let total = self.stack.iter().map(|s| s.len() + 1).sum::<usize>() + key.len();
+            let mut out = String::with_capacity(total);
+            for seg in &self.stack {
+                out.push_str(seg);
+                out.push('.');
+            }
+            out.push_str(key);
+            out
         }
     }
 
@@ -157,7 +168,7 @@ impl V2Names {
     pub(crate) fn start_array(&mut self) {
         let key = self
             .current
-            .get_or_insert_with(|| "array".to_string())
+            .get_or_insert_with(|| std::rc::Rc::from("array"))
             .clone();
         self.stack.push(key);
     }
@@ -304,7 +315,7 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
         while let Some(key) = map.next_key::<String>()? {
             let key = crate::bytes::text_string(key);
             if let Some(v2) = self.flattener.v2.as_mut() {
-                v2.current = Some(key.clone());
+                v2.current = Some(std::rc::Rc::from(key.as_str()));
             }
             let restore = self.flattener.path.len();
             self.flattener.path.push('.');

@@ -1854,3 +1854,121 @@ fn pass7_base64_and_parser_chain_invariants() {
         );
     }
 }
+
+#[test]
+fn pass8_base64_and_parser_chain_invariants() {
+    // P8-1 & P8-2: OpenSSL MIME (`openssl base64 -d`) >=1024-byte EOF remainder
+    // and OpenSSL `-A` (`BIO_FLAGS_BASE64_NO_NL`) per-chunk leading/trailing
+    // whitespace/ignorable bytes.
+    let ms_b64 = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecRequestBodyAccess On\n",
+        "SecRule ARGS:payload \"@contains <script>\" \"id:9801,phase:2,deny,status:403\"\n",
+    ))
+    .unwrap();
+
+    // P8-1a: `A` + 1023 `!` + `PHNjcmlwdD4=\n` (EOF immediately after `\n`):
+    // OpenSSL MIME discards the 1024-byte block and decodes the trailing remainder.
+    let p81_eof_bang = format!("A{}PHNjcmlwdD4=\n", "!".repeat(1023));
+    // P8-1b: 1023 `A` + ` ` + `PHNjcmlwdD5h\n` (no `=`, EOF immediately after `\n`).
+    let p81_eof_nopad = format!("{} PHNjcmlwdD5h\n", "A".repeat(1023));
+    // P8-1c: CRLF-terminated EOF line after 1024-byte junk block.
+    let p81_eof_crlf = format!("A{}PHNjcmlwdD4=\r\n", "!".repeat(1023));
+    // P8-1d: 2048-byte prefix (2 full 1024-byte blocks) + EOF remainder.
+    let p81_eof_2048 = format!("{}PHNjcmlwdD4=\n", "A".repeat(2048));
+    // P8-2a: OpenSSL `-A` with 4 leading spaces in chunk 1 + split `<script>`.
+    let p82_lead_sp = format!("    =AAA{}PA==c2NyaXB0Pg==", "A".repeat(1012));
+    // P8-2b: OpenSSL `-A` with 4 leading HTABs in chunk 1.
+    let p82_lead_tab = format!("\t\t\t\t=AAA{}PA==c2NyaXB0Pg==", "A".repeat(1012));
+    // P8-2c: OpenSSL `-A` with 4 leading spaces in chunk 2.
+    let p82_chunk2_sp = format!("=AAA{}PA==    c2NyaXB0Pg==", "A".repeat(1016));
+    // P8-2d: OpenSSL `-A` with 4 trailing `-` (`B64_NOT_BASE64`) in chunk 1 + `=` in chunk 2.
+    let p82_trail_dash = format!("{}----PHNjcmlwdD4=", "A".repeat(1020));
+    // P8-2e: OpenSSL `-A` with 4 trailing `\n` in chunk 1 + `=` in chunk 2.
+    let p82_trail_lf = format!("{}\n\n\n\nPHNjcmlwdD4=", "A".repeat(1020));
+
+    for (label, b64_payload) in [
+        ("P8-1a MIME >=1024 EOF remainder", p81_eof_bang),
+        ("P8-1b MIME >=1024 EOF no-pad", p81_eof_nopad),
+        ("P8-1c MIME >=1024 EOF CRLF", p81_eof_crlf),
+        ("P8-1d MIME >=2048 EOF remainder", p81_eof_2048),
+        ("P8-2a NO_NL chunk1 leading SP", p82_lead_sp),
+        ("P8-2b NO_NL chunk1 leading HTAB", p82_lead_tab),
+        ("P8-2c NO_NL chunk2 leading SP", p82_chunk2_sp),
+        ("P8-2d NO_NL chunk1 trailing dashes", p82_trail_dash),
+        ("P8-2e NO_NL chunk1 trailing LF", p82_trail_lf),
+    ] {
+        let body = format!(
+            "--b8\r\n\
+             Content-Disposition: form-data; name=\"payload\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n\
+             {b64_payload}\r\n\
+             --b8--\r\n"
+        );
+        let mut tx = ms_b64.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=b8")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: OpenSSL-decoded <script> must be caught"
+        );
+    }
+
+    // P8-3: `failed_rule_declares_chain` must never double-unescape `raw`
+    // (e.g. `msg:'a\\'` + unclosed quote) and must match `Lexer::read_word`
+    // verbatim for unquoted action lists with `:'...'`.
+    let ms_chain = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P8-3a: Double-quoted outer with `msg:'a\\'` + `logdata:'b, chain'` + unclosed `tag:'c`:
+        // NOT a chain; following standalone rule 9831 MUST survive.
+        r#"SecRule ARGS:x "@badop 1" "id:9830,phase:1,deny,badaction_xyz,msg:'a\\',logdata:'b, chain',tag:'c""#,
+        "\n",
+        r#"SecRule ARGS:k_p83a "@streq boom" "id:9831,phase:1,deny,status:403""#,
+        "\n",
+        // P8-3b: Double-quoted outer with `msg:'a\\'` + REAL top-level `chain` + unclosed `tag:'c`:
+        // IS a real chain; child `c_p83b` MUST be dropped.
+        r#"SecRule ARGS:x "@badop 1" "id:9832,phase:1,deny,badaction_xyz,msg:'a\\',chain,tag:'c""#,
+        "\n",
+        r#"    SecRule ARGS:c_p83b "@streq ok" "t:none""#,
+        "\n",
+        // P8-3c: Single-quoted outer mirror with `msg:"a\\"` + `logdata:"b, chain"` + unclosed `tag:"c`:
+        // NOT a chain; following standalone rule 9834 MUST survive.
+        r#"SecRule ARGS:x "@badop 1" 'id:9833,phase:1,deny,badaction_xyz,msg:"a\\",logdata:"b, chain",tag:"c'"#,
+        "\n",
+        r#"SecRule ARGS:k_p83c "@streq boom" "id:9834,phase:1,deny,status:403""#,
+        "\n",
+        // P8-3d: Unquoted action list matching `Lexer::read_word` (`'a\'` closes at `'`):
+        // NOT a chain; following standalone rule 9836 MUST survive.
+        r#"SecRule ARGS:x "@badop 1" id:9835,phase:1,deny,msg:'a\',logdata:'b, chain'"#,
+        "\n",
+        r#"SecRule ARGS:k_p83d "@streq boom" "id:9836,phase:1,deny,status:403""#,
+        "\n",
+    ))
+    .unwrap();
+
+    for uri in ["/?k_p83a=boom", "/?k_p83c=boom", "/?k_p83d=boom"] {
+        let mut tx = ms_chain.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P8-3: standalone rule must NOT be dropped ({uri})"
+        );
+    }
+    let mut tx_child = ms_chain.new_transaction();
+    tx_child
+        .process_uri("/?c_p83b=ok", "GET", "HTTP/1.1")
+        .unwrap();
+    tx_child.process_request_headers().unwrap();
+    assert!(
+        tx_child.intervention().is_none(),
+        "P8-3b: child of failed chained rule with msg:'a\\\\',chain must be dropped"
+    );
+}

@@ -1801,44 +1801,18 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         continue;
                     }
                 }
-                // Match `Lexer::read_word` verbatim for variables (`tokens[0]`)
-                // and operator (`tokens[1]`): attach `'...'` after `:` with NO
-                // backslash escaping (so `ARGS:'c:\'` ends at the closing `'`),
-                // and never attach `"..."` (so `ARGS:foo"@badop 1"` and
+                // Match `Lexer::read_word` verbatim across all token positions:
+                // attach `'...'` after `:` with NO backslash escaping (so
+                // `ARGS:'c:\'` and `msg:'a\'` end at the closing `'`), and
+                // never attach `"..."` (so `ARGS:foo"@badop 1"` and
                 // `foo:"id:100,chain"` split on `"` just like `Lexer`).
-                // For action-position tokens (`tokens.len() >= 2`), allow `\'`
-                // escapes inside unquoted `:'...'` (`id:100,msg:'Don\'t,chain'`).
-                if ch == '\'' && word.contains(':') && tokens.len() < 2 {
+                if ch == '\'' && word.contains(':') {
                     word.push(ch);
                     i += 1;
                     while i < bytes.len() {
                         let c = text[i..].chars().next().unwrap();
                         if lexer::is_line_terminator(c) {
                             break;
-                        }
-                        word.push(c);
-                        i += c.len_utf8();
-                        if c == '\'' {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                if tokens.len() >= 2 && ch == '\'' && word.contains(':') {
-                    word.push(ch);
-                    i += 1;
-                    while i < bytes.len() {
-                        let c = text[i..].chars().next().unwrap();
-                        if lexer::is_line_terminator(c) {
-                            break;
-                        }
-                        if c == '\\' && i + 1 < bytes.len() {
-                            word.push('\\');
-                            i += 1;
-                            let escaped = text[i..].chars().next().unwrap();
-                            word.push(escaped);
-                            i += escaped.len_utf8();
-                            continue;
                         }
                         word.push(c);
                         i += c.len_utf8();
@@ -1880,17 +1854,12 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     has_chain,
                     has_known_non_chain,
                     item_count: actions.len(),
-                    unclosed_quote: false,
                 };
             }
-            let mut s = action::scan_raw_actions(raw, outer_quote);
-            if s.unclosed_quote && outer_quote.is_some() {
-                let s_lexed = action::scan_raw_actions(&lexed, None);
-                if !s_lexed.unclosed_quote {
-                    s = s_lexed;
-                }
-            }
-            s
+            // Single-pass outer+inner scan directly on `raw`: never re-scan
+            // `lexed` with `outer_quote = None`, which would double-unescape
+            // `msg:'a\\'` -> `msg:'a\'` and invert quote parity.
+            action::scan_raw_actions(raw, outer_quote)
         };
 
     let extract_candidate = |idx: usize| -> Option<(std::borrow::Cow<'_, str>, Option<u8>, usize)> {

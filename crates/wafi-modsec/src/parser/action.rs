@@ -328,8 +328,6 @@ pub(crate) struct RawActionsSummary {
     pub(crate) has_known_non_chain: bool,
     /// Number of non-empty top-level comma-separated items observed.
     pub(crate) item_count: usize,
-    /// Whether a quoted action value remained unclosed at the end of `raw`.
-    pub(crate) unclosed_quote: bool,
 }
 
 /// Whether `name` (ASCII case-insensitive) is a recognized ModSecurity action
@@ -498,7 +496,6 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
         feed(c, false);
     }
 
-    summary.unclosed_quote = in_quotes;
     if !in_quotes {
         record_item(&current);
     }

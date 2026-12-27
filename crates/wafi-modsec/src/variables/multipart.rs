@@ -1310,27 +1310,54 @@ fn base64_concatenated(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Exact OpenSSL `BIO_FLAGS_BASE64_NO_NL` (`openssl base64 -d -A`) view:
-/// processes raw 1024-byte (`B64_BLOCK_SIZE2`) chunks, decodes only complete
-/// 4-byte quanta with `=` mapped to sextet `0`, and strips trailing `=`
-/// padding from the last complete quantum of *each* chunk.
+/// Exact OpenSSL `BIO_FLAGS_BASE64_NO_NL` (`openssl base64 -d -A` /
+/// `EVP_DecodeBlock`) view: processes raw 1024-byte (`B64_BLOCK_SIZE2`)
+/// chunks, records trailing `=` trim from the raw 4-byte-aligned chunk
+/// (matching `b64_read`), strips leading `SP`/`HTAB` (`B64_WS`) and trailing
+/// `SP`/`HTAB`/`CR`/`LF`/`'-'` (`B64_NOT_BASE64`, while `len > 3`), verifies
+/// the stripped length is a non-empty multiple of 4, decodes every `=` as
+/// sextet `0`, and applies the recorded trailing `=` trim per chunk.
 fn base64_pad_as_zero_chunked(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
     const B64_BLOCK_SIZE2: usize = 1024;
+    let is_leading_ws = |b: u8| matches!(b, b' ' | b'\t');
+    let is_trailing_ignorable = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'-');
     let mut out = Vec::with_capacity(value.len() * 3 / 4);
     for chunk in value.chunks(B64_BLOCK_SIZE2) {
         let usable = chunk.len() & !3;
         if usable == 0 {
             continue;
         }
-        let mut last_pad = [false; 4];
-        let (quads, _) = chunk[..usable].as_chunks::<4>();
+        let raw_usable = &chunk[..usable];
+        let pad_trim = if raw_usable[usable - 1] == b'=' {
+            if usable >= 2 && raw_usable[usable - 2] == b'=' {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        let mut slice = raw_usable;
+        while let Some(&first) = slice.first() {
+            if is_leading_ws(first) {
+                slice = &slice[1..];
+            } else {
+                break;
+            }
+        }
+        while slice.len() > 3 && is_trailing_ignorable(slice[slice.len() - 1]) {
+            slice = &slice[..slice.len() - 1];
+        }
+        if slice.is_empty() || !slice.len().is_multiple_of(4) {
+            return (!out.is_empty()).then_some(out);
+        }
+        let start_len = out.len();
+        let (quads, _) = slice.as_chunks::<4>();
         for quad in quads {
             let mut q = [0u8; 4];
-            let mut q_pad = [false; 4];
             for (idx, &b) in quad.iter().enumerate() {
                 if b == b'=' {
                     q[idx] = 0;
-                    q_pad[idx] = true;
                 } else if let Some(v) = b64_val(b, url_safe) {
                     q[idx] = v;
                 } else {
@@ -1340,14 +1367,9 @@ fn base64_pad_as_zero_chunked(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
             out.push((q[0] << 2) | (q[1] >> 4));
             out.push((q[1] << 4) | (q[2] >> 2));
             out.push((q[2] << 6) | q[3]);
-            last_pad = q_pad;
         }
-        if last_pad[3] {
-            out.pop();
-            if last_pad[2] {
-                out.pop();
-            }
-        }
+        let emitted = out.len() - start_len;
+        out.truncate(out.len() - pad_trim.min(emitted));
     }
     (!out.is_empty()).then_some(out)
 }
@@ -1409,6 +1431,10 @@ fn base64_pad_as_zero(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
 ///   ignorable whitespace anywhere inside a line.
 /// - Skips invalid lines (non-Base64 bytes, malformed `=`, or leading lines
 ///   whose raw length before `\n` is `>= 1024` bytes, including `\r`).
+/// - On the final newline-terminated leading line directly before EOF
+///   (`is_eof_line`) whose length is `>= 1024`, mirrors `b64_read`'s refill
+///   loop by discarding full 1024-byte blocks and decoding the trailing
+///   `< 1024`-byte remainder.
 /// - Counts only non-`B64_WS` Base64/`=` bytes toward quantum alignment.
 fn base64_valid_lines(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
     const B64_BLOCK_SIZE2: usize = 1024;
@@ -1418,10 +1444,24 @@ fn base64_valid_lines(value: &[u8], url_safe: bool) -> Option<Vec<u8>> {
     let mut skipped_any = false;
     let mut started = false;
     let mut accumulated = 0usize;
-    for raw_line in value.split(|&b| b == b'\n') {
+    let mut pos = 0usize;
+    while pos < value.len() {
+        let (mut raw_line, is_eof_line, next_pos) = match memchr::memchr(b'\n', &value[pos..]) {
+            Some(rel) => {
+                let nl = pos + rel;
+                (&value[pos..nl], nl + 1 == value.len(), nl + 1)
+            }
+            None => (&value[pos..], false, value.len()),
+        };
+        pos = next_pos;
         if !started && raw_line.len() >= B64_BLOCK_SIZE2 {
             skipped_any = true;
-            continue;
+            if is_eof_line {
+                let rem_start = (raw_line.len() / B64_BLOCK_SIZE2) * B64_BLOCK_SIZE2;
+                raw_line = &raw_line[rem_start..];
+            } else {
+                continue;
+            }
         }
         line_buf.clear();
         let mut valid = true;

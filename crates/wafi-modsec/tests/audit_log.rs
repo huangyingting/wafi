@@ -2092,3 +2092,324 @@ fn pass7_audit_redaction_and_dos_invariants() {
         }
     }
 }
+
+#[test]
+fn pass8_audit_redaction_and_dos_invariants() {
+    let dir = scratch("pass8");
+
+    // P8-4: XML qualified attribute suffixes must never be starved by long
+    // ancestor element names (`<PaymentAuthorizationRequest><card cvv="..."/>`).
+    {
+        let log = dir.join("p84-xml-attr.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /p84\" \"id:98400,phase:2,pass,auditlog,\
+               sanitiseArg:card.@cvv,\
+               sanitiseArg:ns:card.@ns:cvv,\
+               sanitiseArg:xml_paymentauthorizationrequest_card_@pin\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let body = concat!(
+            "<PaymentAuthorizationRequest>",
+            "<card cvv=\"P84_CVV_1\" pin=\"P84_PIN_3\"/>",
+            "<VeryLongNamespaceEnvelopeElement>",
+            "<ns:card ns:cvv=\"P84_CVV_2\"/>",
+            "</VeryLongNamespaceEnvelopeElement>",
+            "</PaymentAuthorizationRequest>"
+        );
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p84", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for leaked in ["P84_CVV_1", "P84_CVV_2", "P84_PIN_3"] {
+            assert!(
+                !text.contains(leaked),
+                "P8-4 XML qualified attribute suffix leaked {leaked}:\n{text}"
+            );
+        }
+    }
+
+    // P8-5: XML `<!DOCTYPE` with quoted `"<!--"` + `<!` / `<!DOCTYPE` / W3C
+    // internal-subset comments & PIs, plus unclosed `<!--` / `<?`, must never
+    // swallow `<secret>` in `mask_xml_args` (`sanitiseArg`) OR in
+    // `decode_xml_with_spans` (`sanitiseMatched` on `XML://secret/text()`).
+    {
+        let log_arg = dir.join("p85-xml-arg.log");
+        let rules_arg = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /p85\" \"id:98501,phase:2,pass,auditlog,sanitiseArg:secret\"",
+            log_arg.display()
+        );
+        let waf_arg = ModSecurity::from_string(&rules_arg).unwrap();
+        let cases = [
+            (
+                "P85_DOC_BANG",
+                "<!DOCTYPE req SYSTEM \"<!--\" <!><req><secret>P85_DOC_BANG</secret></req>",
+            ),
+            (
+                "P85_DOC_NESTED",
+                "<!DOCTYPE req SYSTEM \"<!--\" <!DOCTYPE><req><secret>P85_DOC_NESTED</secret></req><!-- tail -->",
+            ),
+            (
+                "P85_DOC_CMT",
+                "<!DOCTYPE req [<!-- [ \" ' -->]><req><secret>P85_DOC_CMT</secret></req>",
+            ),
+            (
+                "P85_DOC_PI",
+                "<!DOCTYPE req [<?pi [ \" ' ?>]><req><secret>P85_DOC_PI</secret></req>",
+            ),
+            (
+                "P85_UNCLOSED_CMT",
+                "<!-- unclosed <req><secret>P85_UNCLOSED_CMT</secret></req>",
+            ),
+            (
+                "P85_UNCLOSED_PI",
+                "<?pi unclosed <req><secret>P85_UNCLOSED_PI</secret></req>",
+            ),
+        ];
+        for (_, body) in cases {
+            let mut tx = waf_arg.new_transaction();
+            tx.process_uri("/p85", "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", "application/xml")
+                .unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body.as_bytes()).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+        }
+        let text = read(&log_arg);
+        for (secret, _) in cases {
+            assert!(
+                !text.contains(secret),
+                "P8-5 mask_xml_args DOCTYPE/comment bypass leaked {secret}:\n{text}"
+            );
+        }
+
+        // Independently verify `decode_xml_with_spans` via `sanitiseMatched`
+        // (NO `sanitiseArg`) with XML entity-encoded secret values.
+        let log_matched = dir.join("p85-xml-matched.log");
+        let rules_matched = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_HEADERS:Content-Type \"@contains xml\" \"id:98510,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\"\n\
+             SecRule XML:/* \"@rx P85M_\" \"id:98511,phase:2,pass,auditlog,sanitiseMatched\"\n\
+             SecRule ARGS_GET:probe \"@rx P85M_\" \"id:98512,phase:2,pass,auditlog,sanitiseMatched\"",
+            log_matched.display()
+        );
+        let waf_matched = ModSecurity::from_string(&rules_matched).unwrap();
+        let matched_cases = [
+            (
+                "P85M_BANG",
+                "/p85m",
+                "<!DOCTYPE req SYSTEM \"<!--\" <!><req><secret>&#80;85M_BANG</secret></req>",
+            ),
+            (
+                "P85M_NESTED",
+                "/p85m",
+                "<!DOCTYPE req SYSTEM \"<!--\" <!DOCTYPE><req><secret>&#80;85M_NESTED</secret></req><!-- tail -->",
+            ),
+            (
+                "P85M_CMT",
+                "/p85m?probe=P85M_CMT",
+                "<!DOCTYPE req [<!-- [ \" ' -->]><req><secret>&#80;85M_CMT</secret></req>",
+            ),
+            (
+                "P85M_PI",
+                "/p85m?probe=P85M_PI",
+                "<!DOCTYPE req [<?pi [ \" ' ?>]><req><secret>&#80;85M_PI</secret></req>",
+            ),
+        ];
+        for (_, uri, body) in matched_cases {
+            let mut tx = waf_matched.new_transaction();
+            tx.process_uri(uri, "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", "application/xml")
+                .unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body.as_bytes()).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+        }
+        let text_m = read(&log_matched);
+        for (secret, _, _) in matched_cases {
+            assert!(
+                !text_m.contains(secret) && !text_m.contains("&#80;"),
+                "P8-5 decode_xml_with_spans DOCTYPE bypass leaked {secret}:\n{text_m}"
+            );
+        }
+    }
+
+    // P8-6: Multipart RFC 2045 CFWS comments (`(a;b) boundary=...`,
+    // `boundary(a=1)=...`, `name(a=1)=...`, and balanced comments containing
+    // `;boundary=f1..f8` that must never evict the real boundary).
+    {
+        let log = dir.join("p86-mp-cfws.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /p86\" \"id:98600,phase:2,pass,auditlog,sanitiseArg:password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let cases = [
+            (
+                "multipart/form-data; (a;b) boundary=P86_B1",
+                "--P86_B1\r\nContent-Disposition: form-data; (a;b) name=\"password\"\r\n\r\nP86_SEC_1\r\n--P86_B1--\r\n",
+                "P86_SEC_1",
+            ),
+            (
+                "multipart/form-data; boundary(a=1)=P86_B2",
+                "--P86_B2\r\nContent-Disposition: form-data; name(a=1)=\"password\"\r\n\r\nP86_SEC_2\r\n--P86_B2--\r\n",
+                "P86_SEC_2",
+            ),
+            (
+                "multipart/form-data; (a;boundary=f1;boundary=f2;boundary=f3;boundary=f4;boundary=f5;boundary=f6;boundary=f7;boundary=f8) boundary=P86_REAL; (b;boundary=t1;boundary=t2;boundary=t3;boundary=t4;boundary=t5;boundary=t6;boundary=t7;boundary=t8) x=1",
+                "--P86_REAL\r\nContent-Disposition: form-data; name*(a=1)=UTF-8''%70assword\r\n\r\nP86_SEC_3\r\n--P86_REAL--\r\n",
+                "P86_SEC_3",
+            ),
+        ];
+        for (ct, body, _) in cases {
+            let mut tx = waf.new_transaction();
+            tx.process_uri("/p86", "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", ct).unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body.as_bytes()).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+        }
+        let text = read(&log);
+        for (_, _, secret) in cases {
+            assert!(
+                !text.contains(secret),
+                "P8-6 multipart RFC 2045 CFWS bypass leaked {secret}:\n{text}"
+            );
+        }
+    }
+
+    // P8-7: `redact_audit_text` must keep `out.len() == raw.len()` across
+    // `mask_variable_value_in_place` + `targeted_secret_values()` before
+    // inserting empty `*` placeholders so a partial `sanitiseMatched` hit next
+    // to an empty targeted param (`a=`) never breaks full secret redaction.
+    {
+        let log = dir.join("p87-redact-text.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule ARGS_GET:probe \"@streq P87_PART\" \"id:98700,phase:1,pass,nolog,sanitiseMatched\"\n\
+             SecRule ARGS_GET:probe_ck \"@streq P87_CK\" \"id:98701,phase:1,pass,nolog,sanitiseMatched\"\n\
+             SecRule REQUEST_COOKIES:a \"@streq \" \"id:98702,phase:1,pass,nolog,sanitiseMatched\"\n\
+             SecRule REQUEST_HEADERS:Cookie \"@contains note=\" \"id:98703,phase:1,pass,auditlog,\
+               sanitiseArg:secret_ck,logdata:%{{MATCHED_VAR}}\"\n\
+             SecRule REQUEST_BODY \"@contains note=\" \"id:98704,phase:2,pass,auditlog,\
+               sanitiseArg:a,sanitiseArg:secret,logdata:%{{MATCHED_VAR}}\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+        let mut tx = waf.new_transaction();
+        tx.process_uri(
+            "/p87?probe=P87_PART&probe_ck=P87_CK&secret=P87_PART_TAIL&secret_ck=P87_CK_TAIL",
+            "POST",
+            "HTTP/1.1",
+        )
+        .unwrap();
+        tx.add_request_header("Content-Type", "application/x-www-form-urlencoded")
+            .unwrap();
+        tx.add_request_header("Cookie", "a=; note=P87_CK_TAIL")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(b"a=&note=P87_PART_TAIL").unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        let sec_h = text.split("---H--\n").nth(1).unwrap_or("");
+        assert!(
+            !sec_h.contains("P87_PART_TAIL")
+                && !sec_h.contains("P87_CK_TAIL")
+                && !sec_h.contains("_TAIL"),
+            "P8-7 redact_audit_text eager `*` expansion broke secret needle redaction in Section H:\n{sec_h}"
+        );
+        assert!(
+            sec_h.contains("a=*&note=*************") && sec_h.contains("a=*; note=***********"),
+            "P8-7 must insert empty `a=*` placeholders AND redact full secrets in Section H:\n{sec_h}"
+        );
+    }
+
+    // P8-8 & P8-9 (+ P8-5 XML DoS): Sub-second, low-memory O(N) redaction on:
+    // (1) 200 KB JSON `{"<100KB>":[[[[...100k` (previously ~10 GB OOM via V2Names),
+    // (2) 200 KB `Content-Type` with `boundary=a()()...` (100k empty CFWS comments),
+    // (3) 140 KB XML with 10k `<!DOCTYPE [` + `]` + quoted `">"`.
+    {
+        let log = dir.join("p88-p89-dos.log");
+        let rules = format!(
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+             SecRule REQUEST_URI \"@streq /dos8\" \"id:98800,phase:2,pass,auditlog,\
+               sanitiseArg:password,sanitiseArg:a.b.password\"",
+            log.display()
+        );
+        let waf = ModSecurity::from_string(&rules).unwrap();
+
+        let json_oom = format!(
+            "{{\"{}\":{} \"password\":\"P88_JSON_OOM_SECRET\"}}",
+            "a".repeat(100_000),
+            "[".repeat(100_000)
+        );
+        let cfws_dos_ct = format!(
+            "multipart/form-data; boundary=P89_B{}",
+            "()".repeat(100_000)
+        );
+        let cfws_dos_body = "--P89_B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n\
+             P89_CFWS_SECRET\r\n--P89_B--\r\n";
+        let xml_quoted_gt_dos = format!(
+            "{}{}\">\"<req><password>P85_XML_DOS_SECRET</password></req>",
+            "<!DOCTYPE [".repeat(5_000),
+            "]".repeat(4_999)
+        );
+        let xml_unbalanced_quoted_gt_dos = format!(
+            "{}\">\"<password>P85_XML_DOS_SECRET_2</password>",
+            "<!DOCTYPE [".repeat(10_000),
+        );
+
+        let start = std::time::Instant::now();
+        for (ct, body) in [
+            ("application/json", json_oom.as_bytes()),
+            (cfws_dos_ct.as_str(), cfws_dos_body.as_bytes()),
+            ("application/xml", xml_quoted_gt_dos.as_bytes()),
+            ("application/xml", xml_unbalanced_quoted_gt_dos.as_bytes()),
+        ] {
+            let mut tx = waf.new_transaction();
+            tx.process_uri("/dos8", "POST", "HTTP/1.1").unwrap();
+            tx.add_request_header("Content-Type", ct).unwrap();
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body).unwrap();
+            tx.process_request_body().unwrap();
+            tx.process_logging().unwrap();
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "P8-8/P8-9/P8-5 adversarial DoS/OOM suite took {elapsed:?} (expected O(N) < 2s)"
+        );
+        let text = read(&log);
+        for leaked in [
+            "P88_JSON_OOM_SECRET",
+            "P89_CFWS_SECRET",
+            "P85_XML_DOS_SECRET",
+            "P85_XML_DOS_SECRET_2",
+        ] {
+            assert!(
+                !text.contains(leaked),
+                "P8-8/P8-9/P8-5 adversarial DoS payload leaked {leaked}"
+            );
+        }
+    }
+}

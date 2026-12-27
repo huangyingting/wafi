@@ -399,9 +399,29 @@ impl<'a> Reader<'a> {
             if !named {
                 return Err(self.error(start, "a DOCTYPE without a name"));
             }
-            // To the `>` outside quotes and the internal subset's brackets.
+            // To the `>` outside quotes and the internal subset's brackets,
+            // skipping W3C XML 1.0 internal-subset comments (`<!--...-->`) and
+            // processing instructions (`<?...?>`) when `depth > 0`.
             let (mut quote, mut depth) = (None, 0usize);
-            for (i, &b) in input[body..].iter().enumerate() {
+            let mut i = body;
+            while i < input.len() {
+                if depth > 0 && quote.is_none() {
+                    if input[i..].starts_with(b"<!--") {
+                        let end = self
+                            .find(i + 4, b"-->")
+                            .ok_or(self.error(start, "a comment in DOCTYPE never closed"))?;
+                        i = end + 3;
+                        continue;
+                    }
+                    if input[i..].starts_with(b"<?") {
+                        let end = self.find(i + 2, b"?>").ok_or(
+                            self.error(start, "a processing instruction in DOCTYPE never closed"),
+                        )?;
+                        i = end + 2;
+                        continue;
+                    }
+                }
+                let b = input[i];
                 match (quote, b) {
                     (Some(q), _) if b == q => quote = None,
                     (Some(_), _) => {}
@@ -409,11 +429,12 @@ impl<'a> Reader<'a> {
                     (None, b'[') => depth += 1,
                     (None, b']') => depth = depth.saturating_sub(1),
                     (None, b'>') if depth == 0 => {
-                        self.pos = body + i + 1;
-                        return Ok(Event::DocType(&input[body..body + i]));
+                        self.pos = i + 1;
+                        return Ok(Event::DocType(&input[body..i]));
                     }
                     _ => {}
                 }
+                i += 1;
             }
             return Err(self.error(start, "a DOCTYPE never closed"));
         }

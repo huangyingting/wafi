@@ -84,7 +84,12 @@ pub(crate) struct AuditSanitise {
 }
 
 impl AuditSanitise {
-    fn mask_header_value(&self, request: bool, name: &str, raw: &[u8]) -> Vec<u8> {
+    fn mask_header_value_in_place(
+        &self,
+        request: bool,
+        name: &str,
+        raw: &[u8],
+    ) -> (Vec<u8>, Vec<usize>) {
         let lower = name.to_ascii_lowercase();
         let targeted = if request {
             self.request_headers.contains(&lower)
@@ -92,7 +97,7 @@ impl AuditSanitise {
             self.response_headers.contains(&lower)
         };
         if targeted {
-            return vec![b'*'; raw.len().max(1)];
+            return (vec![b'*'; raw.len().max(1)], Vec::new());
         }
         let mut out = raw.to_vec();
         let empty_positions = if request && lower == "cookie" && !self.cookies.is_empty() {
@@ -101,6 +106,11 @@ impl AuditSanitise {
             Vec::new()
         };
         self.mask_matched_slices_in_place(raw, &mut out);
+        (out, empty_positions)
+    }
+
+    fn mask_header_value(&self, request: bool, name: &str, raw: &[u8]) -> Vec<u8> {
+        let (out, empty_positions) = self.mask_header_value_in_place(request, name, raw);
         insert_empty_placeholders(out, &empty_positions)
     }
 
@@ -124,20 +134,14 @@ impl AuditSanitise {
         empty_positions
     }
 
-    fn mask_uri(&self, raw: &[u8], separator: u8) -> Vec<u8> {
-        let mut out = raw.to_vec();
-        let empty_positions = self.mask_uri_in_place(raw, &mut out, separator);
-        insert_empty_placeholders(out, &empty_positions)
-    }
-
-    fn mask_request_body(
+    fn mask_request_body_in_place(
         &self,
         raw: &[u8],
         body_processor: &str,
         content_types: &[String],
         multipart_spans: &[(String, std::ops::Range<usize>)],
         separator: u8,
-    ) -> Vec<u8> {
+    ) -> (Vec<u8>, Vec<usize>) {
         let mut masked = raw.to_vec();
         let mut empty_positions = Vec::new();
         if !self.args.is_empty() {
@@ -209,6 +213,24 @@ impl AuditSanitise {
             }
         }
         self.mask_matched_slices_in_place(raw, &mut masked);
+        (masked, empty_positions)
+    }
+
+    fn mask_request_body(
+        &self,
+        raw: &[u8],
+        body_processor: &str,
+        content_types: &[String],
+        multipart_spans: &[(String, std::ops::Range<usize>)],
+        separator: u8,
+    ) -> Vec<u8> {
+        let (masked, empty_positions) = self.mask_request_body_in_place(
+            raw,
+            body_processor,
+            content_types,
+            multipart_spans,
+            separator,
+        );
         insert_empty_placeholders(masked, &empty_positions)
     }
 
@@ -246,7 +268,7 @@ impl AuditSanitise {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mask_variable_value(
+    fn mask_variable_value_in_place(
         &self,
         var_name: &str,
         raw: &[u8],
@@ -256,41 +278,45 @@ impl AuditSanitise {
         separator: u8,
         response_processor: &str,
         response_content_types: &[String],
-    ) -> Vec<u8> {
+    ) -> (Vec<u8>, Vec<usize>) {
         let (prefix, key) = match var_name.split_once(':') {
             Some((p, k)) => (p.to_ascii_uppercase(), Some(k)),
             None => (var_name.to_ascii_uppercase(), None),
         };
         if let Some(k) = key {
             match prefix.as_str() {
-                "REQUEST_HEADERS" => return self.mask_header_value(true, k, raw),
-                "RESPONSE_HEADERS" => return self.mask_header_value(false, k, raw),
+                "REQUEST_HEADERS" => return self.mask_header_value_in_place(true, k, raw),
+                "RESPONSE_HEADERS" => return self.mask_header_value_in_place(false, k, raw),
                 "ARGS" | "ARGS_GET" | "ARGS_POST" | "ARGS_PATH"
                     if arg_matches_sanitise(k, &self.args) =>
                 {
-                    return vec![b'*'; raw.len().max(1)];
+                    return (vec![b'*'; raw.len().max(1)], Vec::new());
                 }
                 "XML" | "REQUEST_XML"
                     if arg_matches_sanitise(&xml_xpath_to_arg_key(k), &self.args) =>
                 {
-                    return vec![b'*'; raw.len().max(1)];
+                    return (vec![b'*'; raw.len().max(1)], Vec::new());
                 }
                 "RESPONSE_ARGS" if arg_matches_sanitise(k, &self.response_args) => {
-                    return vec![b'*'; raw.len().max(1)];
+                    return (vec![b'*'; raw.len().max(1)], Vec::new());
                 }
                 "RESPONSE_XML"
                     if arg_matches_sanitise(&xml_xpath_to_arg_key(k), &self.response_args) =>
                 {
-                    return vec![b'*'; raw.len().max(1)];
+                    return (vec![b'*'; raw.len().max(1)], Vec::new());
                 }
                 "REQUEST_COOKIES" if cookie_matches_sanitise(k, &self.cookies) => {
-                    return vec![b'*'; raw.len().max(1)];
+                    return (vec![b'*'; raw.len().max(1)], Vec::new());
                 }
                 _ => {}
             }
         } else {
             match prefix.as_str() {
-                "REQUEST_URI" | "REQUEST_URI_RAW" => return self.mask_uri(raw, separator),
+                "REQUEST_URI" | "REQUEST_URI_RAW" => {
+                    let mut out = raw.to_vec();
+                    let empty_positions = self.mask_uri_in_place(raw, &mut out, separator);
+                    return (out, empty_positions);
+                }
                 "QUERY_STRING" => {
                     let mut out = raw.to_vec();
                     let mut empty_positions = Vec::new();
@@ -306,10 +332,10 @@ impl AuditSanitise {
                         );
                     }
                     self.mask_matched_slices_in_place(raw, &mut out);
-                    return insert_empty_placeholders(out, &empty_positions);
+                    return (out, empty_positions);
                 }
                 "REQUEST_BODY" => {
-                    return self.mask_request_body(
+                    return self.mask_request_body_in_place(
                         raw,
                         body_processor,
                         content_types,
@@ -318,16 +344,15 @@ impl AuditSanitise {
                     );
                 }
                 "RESPONSE_BODY" => {
-                    return self.mask_response_body(
-                        raw,
-                        response_processor,
-                        response_content_types,
+                    return (
+                        self.mask_response_body(raw, response_processor, response_content_types),
+                        Vec::new(),
                     );
                 }
                 _ => {}
             }
         }
-        self.mask_matched_slices(raw)
+        (self.mask_matched_slices(raw), Vec::new())
     }
 
     fn mask_matched_slices(&self, raw: &[u8]) -> Vec<u8> {
@@ -512,34 +537,51 @@ fn starts_with_xml_doctype(slice: &[u8]) -> bool {
 }
 
 /// Precomputed last positions of XML declaration closing delimiters so
-/// unclosed quotes, brackets, or `>` bail out in `O(1)` without ever capping
-/// valid declaration scans or triggering `O(N^2)` rescans.
+/// unclosed quotes, brackets, comments, PIs, or `>` bail out in `O(1)` without
+/// ever capping valid declaration scans or triggering `O(N^2)` rescans.
 struct XmlLastDelims {
     last_gt: Option<usize>,
     last_rbracket: Option<usize>,
+    rbrackets_before_last_gt: usize,
     last_dquote: Option<usize>,
     last_squote: Option<usize>,
+    last_comment_end: Option<usize>,
+    last_pi_end: Option<usize>,
+    last_cdata_end: Option<usize>,
 }
 
 impl XmlLastDelims {
     fn scan(raw: &[u8]) -> Self {
+        let last_gt = memchr::memrchr(b'>', raw);
+        let rbrackets_before_last_gt =
+            last_gt.map_or(0, |gt| memchr::memchr_iter(b']', &raw[..gt]).count());
         Self {
-            last_gt: memchr::memrchr(b'>', raw),
+            last_gt,
             last_rbracket: memchr::memrchr(b']', raw),
+            rbrackets_before_last_gt,
             last_dquote: memchr::memrchr(b'"', raw),
             last_squote: memchr::memrchr(b'\'', raw),
+            last_comment_end: memchr::memmem::rfind(raw, b"-->"),
+            last_pi_end: memchr::memmem::rfind(raw, b"?>"),
+            last_cdata_end: memchr::memmem::rfind(raw, b"]]>"),
         }
     }
 }
 
 /// Skip a quote- and bracket-aware XML `<!...>` declaration matching
-/// `xml.rs::Reader::markup` (`<!DOCTYPE ...>`) verbatim: tracks only `(quote,
-/// depth)` (never `<!--` or `<?` inside declarations), bails in `O(1)` when
-/// required closing delimiters do not exist later in `raw`, and bails on nested
-/// unquoted `<!DOCTYPE` (or any unquoted `<!` inside non-DOCTYPE declarations)
-/// so repeated malformed declarations remain strictly `O(N)` total.
-fn skip_xml_declaration_bounded(raw: &[u8], start: usize, delims: &XmlLastDelims) -> Option<usize> {
-    if delims.last_gt.is_none_or(|p| p < start + 2) {
+/// `xml.rs::Reader::markup` (`<!DOCTYPE ...>`) plus W3C XML 1.0 internal-subset
+/// comments (`<!--...-->`) and processing instructions (`<?...?>`) when
+/// `depth > 0`: never bails on arbitrary `<!` inside `<!DOCTYPE`, bails in
+/// `O(1)` when required closing delimiters do not exist later in `raw`, and
+/// caps cumulative declaration scanning via `budget` so repeated malformed
+/// declarations remain strictly `O(N)` total.
+fn skip_xml_declaration_bounded(
+    raw: &[u8],
+    start: usize,
+    delims: &XmlLastDelims,
+    budget: &mut usize,
+) -> Option<usize> {
+    if *budget == 0 || delims.last_gt.is_none_or(|p| p < start + 2) {
         return None;
     }
     let is_doctype = starts_with_xml_doctype(&raw[start..]);
@@ -547,12 +589,34 @@ fn skip_xml_declaration_bounded(raw: &[u8], start: usize, delims: &XmlLastDelims
     let mut depth = 0usize;
     let mut k = start + 2;
     while k < raw.len() {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
         let b = raw[k];
-        if quote.is_none()
-            && b == b'<'
-            && raw.get(k + 1) == Some(&b'!')
-            && (!is_doctype || depth == 0 || starts_with_xml_doctype(&raw[k..]))
-        {
+        if is_doctype && depth > 0 && quote.is_none() {
+            if raw[k..].starts_with(b"<!--") {
+                if delims.last_comment_end.is_none_or(|p| p < k + 4) {
+                    return None;
+                }
+                let rel = memchr::memmem::find(&raw[k + 4..], b"-->")?;
+                let step = 4 + rel + 3;
+                *budget = budget.saturating_sub(step);
+                k += step;
+                continue;
+            }
+            if raw[k..].starts_with(b"<?") {
+                if delims.last_pi_end.is_none_or(|p| p < k + 2) {
+                    return None;
+                }
+                let rel = memchr::memmem::find(&raw[k + 2..], b"?>")?;
+                let step = 2 + rel + 2;
+                *budget = budget.saturating_sub(step);
+                k += step;
+                continue;
+            }
+        }
+        if !is_doctype && quote.is_none() && b == b'<' && raw.get(k + 1) == Some(&b'!') {
             return None;
         }
         match (quote, b) {
@@ -571,7 +635,9 @@ fn skip_xml_declaration_bounded(raw: &[u8], start: usize, delims: &XmlLastDelims
                 quote = Some(b'\'');
             }
             (None, b'[') if is_doctype => {
-                if delims.last_rbracket.is_none_or(|p| p <= k) {
+                if delims.last_rbracket.is_none_or(|p| p <= k)
+                    || depth >= delims.rbrackets_before_last_gt
+                {
                     return None;
                 }
                 depth += 1;
@@ -595,11 +661,15 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
     let mut decoded = Vec::with_capacity(raw.len());
     let mut spans = Vec::with_capacity(raw.len());
     let delims = XmlLastDelims::scan(raw);
+    let mut decl_budget = raw.len().saturating_mul(4).max(4096);
     let mut i = 0;
     while i < raw.len() {
         if raw[i..].starts_with(b"<![CDATA[") {
             let mut j = i + 9;
-            let cdata_end = memchr::memmem::find(&raw[j..], b"]]>").map(|rel| j + rel);
+            let cdata_end = delims
+                .last_cdata_end
+                .filter(|&p| p >= j)
+                .and_then(|_| memchr::memmem::find(&raw[j..], b"]]>").map(|rel| j + rel));
             let content_end = cdata_end.unwrap_or(raw.len());
             while j < content_end {
                 if raw[j] == b'\r' && ws_mode != XmlWsMode::Preserve {
@@ -631,18 +701,31 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
             continue;
         }
         if raw[i..].starts_with(b"<!--") {
-            i = memchr::memmem::find(&raw[i + 4..], b"-->")
-                .map_or(raw.len(), |end| i + 4 + end + 3);
+            // Never jump to EOF on an unclosed `<!--` so subsequent `<secret>`
+            // elements remain decoded and redactable.
+            if delims.last_comment_end.is_some_and(|p| p >= i + 4) {
+                if let Some(rel) = memchr::memmem::find(&raw[i + 4..], b"-->") {
+                    i = i + 4 + rel + 3;
+                    continue;
+                }
+            }
+            i += 4;
             continue;
         }
         if raw[i..].starts_with(b"<!") && starts_with_xml_decl_keyword(&raw[i..]) {
-            if let Some(end) = skip_xml_declaration_bounded(raw, i, &delims) {
+            if let Some(end) = skip_xml_declaration_bounded(raw, i, &delims, &mut decl_budget) {
                 i = end;
                 continue;
             }
         }
         if raw[i..].starts_with(b"<?") {
-            i = memchr::memmem::find(&raw[i + 2..], b"?>").map_or(raw.len(), |end| i + 2 + end + 2);
+            if delims.last_pi_end.is_some_and(|p| p >= i + 2) {
+                if let Some(rel) = memchr::memmem::find(&raw[i + 2..], b"?>") {
+                    i = i + 2 + rel + 2;
+                    continue;
+                }
+            }
+            i += 2;
             continue;
         }
         if raw[i] == b'&' {
@@ -1301,7 +1384,8 @@ fn find_all_multipart_content_types<'a>(content_types: &'a [String]) -> Vec<&'a 
 }
 
 /// Strip leading and trailing balanced RFC 2045 CFWS comments `(...)` (with
-/// nested parentheses and `\` escapes) plus surrounding ASCII whitespace.
+/// nested parentheses and `\` escapes) plus surrounding ASCII whitespace in
+/// strict `O(N)` time.
 fn strip_rfc2045_cfws(mut s: &str) -> &str {
     loop {
         s = s.trim();
@@ -1334,55 +1418,101 @@ fn strip_rfc2045_cfws(mut s: &str) -> &str {
         }
         break;
     }
-    loop {
-        s = s.trim();
-        let b = s.as_bytes();
-        if b.last() == Some(&b')') {
-            // Find the balanced opening `(` for the trailing `)` via a forward
-            // pass so `\` escapes and quoted strings are parsed accurately.
-            let mut open_stack: Vec<usize> = Vec::new();
-            let mut in_quote = false;
-            let mut escaped = false;
-            let mut matching_open = None;
-            for (i, &ch) in b.iter().enumerate() {
-                if escaped {
-                    escaped = false;
-                    continue;
+    s = s.trim();
+    let b = s.as_bytes();
+    if b.last() == Some(&b')') {
+        // Single O(N) forward pass: track balanced comments and quoted strings
+        // and record the end of the last byte outside trailing balanced CFWS.
+        let mut comment_depth = 0usize;
+        let mut in_quote = false;
+        let mut escaped = false;
+        let mut last_token_end = 0usize;
+        for (i, &ch) in b.iter().enumerate() {
+            if escaped {
+                escaped = false;
+                if comment_depth == 0 {
+                    last_token_end = i + 1;
                 }
-                if ch == b'\\' {
-                    escaped = true;
-                } else if in_quote {
-                    if ch == b'"' {
-                        in_quote = false;
-                    }
-                } else if ch == b'"' && open_stack.is_empty() {
-                    in_quote = true;
-                } else if ch == b'(' {
-                    open_stack.push(i);
-                } else if ch == b')' {
-                    if let Some(start) = open_stack.pop() {
-                        if i + 1 == b.len() {
-                            matching_open = Some(start);
-                        }
-                    }
-                }
-            }
-            if let Some(start) = matching_open {
-                s = &s[..start];
                 continue;
             }
+            if in_quote {
+                last_token_end = i + 1;
+                if ch == b'\\' {
+                    escaped = true;
+                } else if ch == b'"' {
+                    in_quote = false;
+                }
+            } else if comment_depth > 0 {
+                if ch == b'\\' {
+                    escaped = true;
+                } else if ch == b'(' {
+                    comment_depth += 1;
+                } else if ch == b')' {
+                    comment_depth -= 1;
+                }
+            } else if ch == b'"' {
+                in_quote = true;
+                last_token_end = i + 1;
+            } else if ch == b'(' {
+                comment_depth = 1;
+            } else if ch == b'\\' {
+                escaped = true;
+                last_token_end = i + 1;
+            } else if !ch.is_ascii_whitespace() {
+                last_token_end = i + 1;
+            }
         }
-        break;
+        if comment_depth == 0 && !in_quote {
+            s = &s[..last_token_end];
+        }
     }
     s.trim()
 }
 
+/// Split a header parameter `k=v` at the first `=` outside quotes and balanced
+/// RFC 2045 CFWS comments (e.g. `boundary(a=1)=REAL` -> `("boundary(a=1)", "REAL")`).
+fn split_param_key_val_cfws(param: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<u8> = None;
+    let mut comment_depth = 0usize;
+    let mut escaped = false;
+    for (i, &ch) in param.as_bytes().iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == b'\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if comment_depth > 0 {
+            if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'(' {
+                comment_depth += 1;
+            } else if ch == b')' {
+                comment_depth -= 1;
+            }
+        } else if ch == b'"' {
+            quote = Some(ch);
+        } else if ch == b'(' {
+            comment_depth = 1;
+        } else if ch == b'=' {
+            return Some((&param[..i], &param[i + 1..]));
+        }
+    }
+    None
+}
+
 /// Split a header value on `;` while respecting `"..."` (and optionally
-/// `'...'`) parameter values with `\` escapes and leading RFC 2045 CFWS
-/// comments between `=` and the opening quote. Only enters quote mode
+/// `'...'`) parameter values with `\` escapes and balanced RFC 2045 CFWS
+/// comments `(...)` anywhere outside quotes. Only enters quote mode
 /// immediately after `=` (+ SP/HTAB/CFWS) so unquoted apostrophes (`Bob's.txt`)
-/// never swallow subsequent parameters.
-fn split_header_params(value: &str, allow_single_quotes: bool) -> Vec<&str> {
+/// never swallow subsequent parameters. Returns `(parts, had_anomaly)` where
+/// `had_anomaly` is `true` if a quote/comment remained unclosed or a stray
+/// quote appeared outside quote mode (e.g. `filename="unclosed; name="password"`).
+fn split_header_params(value: &str, allow_single_quotes: bool) -> (Vec<&str>, bool) {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut quote: Option<u8> = None;
@@ -1390,6 +1520,7 @@ fn split_header_params(value: &str, allow_single_quotes: bool) -> Vec<&str> {
     let mut escaped = false;
     let mut after_eq = false;
     let mut expect_quote = false;
+    let mut saw_stray_quote = false;
     let b = value.as_bytes();
     for (i, &ch) in b.iter().enumerate() {
         if escaped {
@@ -1410,6 +1541,8 @@ fn split_header_params(value: &str, allow_single_quotes: bool) -> Vec<&str> {
             } else if ch == b')' {
                 comment_depth -= 1;
             }
+        } else if ch == b'(' {
+            comment_depth = 1;
         } else if ch == b';' {
             parts.push(&value[start..i]);
             start = i + 1;
@@ -1422,18 +1555,19 @@ fn split_header_params(value: &str, allow_single_quotes: bool) -> Vec<&str> {
             if ch == b' ' || ch == b'\t' {
                 continue;
             }
-            if ch == b'(' {
-                comment_depth = 1;
-                continue;
-            }
             expect_quote = false;
             if ch == b'"' || (allow_single_quotes && ch == b'\'') {
                 quote = Some(ch);
             }
+        } else if ch == b'"' || (allow_single_quotes && ch == b'\'') {
+            saw_stray_quote = true;
         }
     }
     parts.push(&value[start..]);
-    parts
+    (
+        parts,
+        quote.is_some() || comment_depth > 0 || saw_stray_quote,
+    )
 }
 
 /// Split a string on unquoted ASCII whitespace (respecting `"..."`, `'...'`,
@@ -1498,7 +1632,7 @@ fn push_ws_param_candidates<'a>(seg: &'a str, push: &mut impl FnMut(&'a str)) {
     while idx < spans.len() {
         let (s, e) = spans[idx];
         let tok = &seg[s..e];
-        if tok.contains('=') {
+        if split_param_key_val_cfws(tok).is_some() {
             if tok.ends_with('=') && idx + 1 < spans.len() {
                 push(&seg[s..spans[idx + 1].1]);
                 idx += 2;
@@ -1521,40 +1655,51 @@ fn push_ws_param_candidates<'a>(seg: &'a str, push: &mut impl FnMut(&'a str)) {
     }
 }
 
-/// Collect all candidate header-parameter segments across RFC 9110 (`"`-only),
-/// ModSecurity-v3 (`"` + `'`), and plain `;` splitting in `O(P)` time,
-/// inspecting space-separated parameters in both segment 0 and subsequent
-/// segments (handling omitted `;` and whitespace around `=`).
-fn collect_header_param_candidates<'a>(value: &'a str) -> Vec<&'a str> {
+/// Collect candidate header-parameter segments as `(primary, fallback)` in
+/// `O(P)` time:
+/// - `primary` holds RFC 9110 (`"`-only with CFWS) and ModSecurity-v3 (`"` and
+///   `'` with CFWS) parameters, inspecting space-separated parameters in both
+///   segment 0 and subsequent segments (handling omitted `;` and whitespace around `=`).
+/// - `fallback` holds plain `;`-split segments ONLY when an unclosed quote or
+///   comment was encountered, so fake `;boundary=...` inside balanced RFC 2045
+///   comments can never evict valid boundaries while malformed unclosed-quote
+///   headers (`filename="unclosed; name="password"`) still recover parameters.
+fn collect_header_param_candidates<'a>(value: &'a str) -> (Vec<&'a str>, Vec<&'a str>) {
     let mut seen: HashSet<&'a str> = HashSet::new();
-    let mut params = Vec::new();
-    let mut push_param = |p: &'a str| {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed) {
-            params.push(trimmed);
-        }
-    };
-    let mut add_segments = |segments: Vec<&'a str>| {
-        if let Some((first, rest)) = segments.split_first() {
-            let first_trimmed = first.trim();
-            if let Some(ws) = first_trimmed.find([' ', '\t']) {
-                let tail = first_trimmed[ws + 1..].trim();
-                if tail.contains('=') {
-                    push_param(tail);
-                    push_ws_param_candidates(tail, &mut push_param);
+    let collect_into =
+        |segments: Vec<&'a str>, seen: &mut HashSet<&'a str>, out: &mut Vec<&'a str>| {
+            let mut push_param = |p: &'a str| {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed) {
+                    out.push(trimmed);
+                }
+            };
+            if let Some((first, rest)) = segments.split_first() {
+                let first_trimmed = first.trim();
+                if let Some(ws) = first_trimmed.find([' ', '\t']) {
+                    let tail = first_trimmed[ws + 1..].trim();
+                    if tail.contains('=') {
+                        push_param(tail);
+                        push_ws_param_candidates(tail, &mut push_param);
+                    }
+                }
+                for seg in rest {
+                    let seg_trimmed = seg.trim();
+                    push_param(seg_trimmed);
+                    push_ws_param_candidates(seg_trimmed, &mut push_param);
                 }
             }
-            for seg in rest {
-                let seg_trimmed = seg.trim();
-                push_param(seg_trimmed);
-                push_ws_param_candidates(seg_trimmed, &mut push_param);
-            }
-        }
-    };
-    add_segments(split_header_params(value, false));
-    add_segments(split_header_params(value, true));
-    add_segments(value.split(';').collect());
-    params
+        };
+    let mut primary = Vec::new();
+    let (rfc_segs, unclosed_rfc) = split_header_params(value, false);
+    collect_into(rfc_segs, &mut seen, &mut primary);
+    let (v3_segs, unclosed_v3) = split_header_params(value, true);
+    collect_into(v3_segs, &mut seen, &mut primary);
+    let mut fallback = Vec::new();
+    if unclosed_rfc || unclosed_v3 {
+        collect_into(value.split(';').collect(), &mut seen, &mut fallback);
+    }
+    (primary, fallback)
 }
 
 /// Unquote a header parameter value (`"..."`, `'...'`, or unquoted), handling
@@ -1628,33 +1773,47 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
 /// `Content-Type: multipart/form-data; boundary=b0; boundary=b1; ...`).
 const MAX_MULTIPART_BOUNDARIES: usize = 16;
 
-/// Extract all candidate multipart boundary tokens from a `Content-Type`
-/// header value in `O(P)` time: both `variables/multipart.rs`'s exact boundary
-/// extractor AND every `boundary=` parameter across RFC 9110, single-quote,
-/// plain `;`, missing-semicolon, and leading/trailing CFWS comment forms.
-fn extract_all_multipart_boundaries(content_type: &str) -> Vec<String> {
+/// Extract candidate multipart boundary tokens from a `Content-Type` header
+/// value as `(primary, fallback)` in `O(P)` time: `primary` contains
+/// `variables/multipart.rs`'s exact boundary extractor plus RFC 9110 /
+/// ModSecurity-v3 CFWS-aware `boundary=` parameters; `fallback` contains plain
+/// `;`-split recoveries only when an unclosed quote/comment was present.
+fn extract_all_multipart_boundaries(content_type: &str) -> (Vec<String>, Vec<String>) {
     let mut seen: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-    let mut push_unique = |cand: String| {
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
+    let push_unique = |cand: String, seen: &mut HashSet<String>, out: &mut Vec<String>| {
         if !cand.is_empty() && seen.insert(cand.clone()) {
             out.push(cand);
         }
     };
     if let Some(b) = crate::variables::extract_multipart_boundary(content_type) {
-        push_unique(b);
+        push_unique(b, &mut seen, &mut primary);
     }
-    for param in collect_header_param_candidates(content_type) {
-        let Some((k, v)) = param.split_once('=') else {
+    let (primary_params, fallback_params) = collect_header_param_candidates(content_type);
+    for param in primary_params {
+        let Some((k, v)) = split_param_key_val_cfws(param) else {
             continue;
         };
         if !strip_rfc2045_cfws(k).eq_ignore_ascii_case("boundary") {
             continue;
         }
         for boundary in unquote_param_values(v) {
-            push_unique(boundary);
+            push_unique(boundary, &mut seen, &mut primary);
         }
     }
-    out
+    for param in fallback_params {
+        let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('=')) else {
+            continue;
+        };
+        if !strip_rfc2045_cfws(k).eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        for boundary in unquote_param_values(v) {
+            push_unique(boundary, &mut seen, &mut fallback);
+        }
+    }
+    (primary, fallback)
 }
 
 /// Unfold continuation lines (any C `isspace`: SP, HTAB, VT, FF, matching
@@ -1693,8 +1852,10 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
         if !hdr_name.trim().eq_ignore_ascii_case("content-disposition") {
             continue;
         }
-        for param in collect_header_param_candidates(hdr_val) {
-            let Some((k, v)) = param.split_once('=') else {
+        let (primary_params, fallback_params) = collect_header_param_candidates(hdr_val);
+        for param in primary_params.into_iter().chain(fallback_params) {
+            let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('='))
+            else {
                 continue;
             };
             let key = strip_rfc2045_cfws(k);
@@ -1752,9 +1913,9 @@ fn find_multipart_header_body_split(part: &[u8]) -> Option<(usize, usize)> {
 /// Multipart body redactor across all candidate `Content-Type` headers,
 /// reading structure from immutable `raw` and writing `*` masks into `out`:
 /// applies `variables/multipart.rs` spans first, then scans up to
-/// `MAX_MULTIPART_BOUNDARIES` deduplicated candidate boundaries (preserving
-/// both first and last boundaries so first-wins and last-wins backends remain
-/// protected under flooded `boundary=` parameters).
+/// `MAX_MULTIPART_BOUNDARIES` deduplicated primary boundaries (head + tail)
+/// plus a bounded unclosed-quote fallback pool so balanced RFC 2045 comments
+/// can never evict valid boundaries while malformed headers still redact.
 fn mask_multipart_bodies_into(
     raw: &[u8],
     out: &mut [u8],
@@ -1783,10 +1944,18 @@ fn mask_multipart_bodies_into(
         }
     }
     let mut seen: HashSet<String> = HashSet::new();
-    let mut selected: Vec<String> = Vec::with_capacity(MAX_MULTIPART_BOUNDARIES);
-    // Collect up to `head_cap` unique boundaries from the front (first-wins).
+    let mut selected: Vec<String> = Vec::with_capacity(MAX_MULTIPART_BOUNDARIES + 4);
+    let mut fallback_head: Vec<String> = Vec::new();
+    let mut fallback_tail: Vec<String> = Vec::new();
+    // Collect up to `head_cap` unique primary boundaries from the front.
     'head: for &ct in content_types {
-        for b in extract_all_multipart_boundaries(ct) {
+        let (prim, fb) = extract_all_multipart_boundaries(ct);
+        for b in fb {
+            if fallback_head.len() < 2 {
+                fallback_head.push(b);
+            }
+        }
+        for b in prim {
             if seen.insert(b.clone()) {
                 selected.push(b);
                 if selected.len() >= head_cap {
@@ -1795,17 +1964,28 @@ fn mask_multipart_bodies_into(
             }
         }
     }
-    // Collect up to `tail_cap` additional unique boundaries from the back
-    // (last-wins), skipping flooded middle headers/parameters in O(1).
-    let max_total = selected.len() + tail_cap;
+    // Collect up to `tail_cap` additional unique primary boundaries from the
+    // back (last-wins), skipping flooded middle headers/parameters in O(1).
+    let max_primary = selected.len() + tail_cap;
     'tail: for &ct in content_types.iter().rev() {
-        for b in extract_all_multipart_boundaries(ct).into_iter().rev() {
+        let (prim, fb) = extract_all_multipart_boundaries(ct);
+        for b in fb.into_iter().rev() {
+            if fallback_tail.len() < 2 {
+                fallback_tail.push(b);
+            }
+        }
+        for b in prim.into_iter().rev() {
             if seen.insert(b.clone()) {
                 selected.push(b);
-                if selected.len() >= max_total {
+                if selected.len() >= max_primary {
                     break 'tail;
                 }
             }
+        }
+    }
+    for b in fallback_head.into_iter().chain(fallback_tail) {
+        if seen.insert(b.clone()) {
+            selected.push(b);
         }
     }
     for boundary in &selected {
@@ -1887,47 +2067,62 @@ fn mask_multipart_for_boundary(
 }
 
 /// Build a bounded trailing XML path suffix (`<= max_dots + 1` segments,
-/// `<= max_raw_suffix_bytes`) from `stack` + `leaf` in `O(max_dots)` time.
-/// Returns an empty string when `leaf` alone exceeds `max_raw_suffix_bytes` so
-/// oversized element names never trigger repeated `O(L)` formatting across
-/// thousands of attributes.
+/// `<= max_raw_suffix_bytes`) from `stack` + `leaves` (leaf-first, so
+/// attribute suffixes such as `[local_tag, "@cvv"]` always retain their leaf
+/// even when long ancestor element names exceed the byte budget) in
+/// `O(max_dots)` time.
 fn build_xml_suffix(
     stack: &[(String, String, bool)],
     use_full: bool,
-    leaf: &str,
+    leaves: &[&str],
     matcher: &SanitiseArgMatcher,
 ) -> String {
     let max_bytes = matcher.max_raw_suffix_bytes();
-    if leaf.len() > max_bytes {
-        return String::new();
-    }
-    if stack.is_empty() || matcher.max_dots == 0 {
-        if matcher.has_xml_alias && stack.is_empty() && 4 + leaf.len() <= max_bytes {
-            return format!("xml.{leaf}");
-        }
-        return leaf.to_string();
-    }
     let max_segs = matcher.max_dots + 1;
     let mut rev_segs: Vec<&str> = Vec::with_capacity(max_segs);
-    rev_segs.push(leaf);
-    let mut total = leaf.len();
+    let mut total = 0usize;
     let mut reached_root = true;
-    for entry in stack.iter().rev() {
+    for &leaf in leaves.iter().rev() {
         if rev_segs.len() >= max_segs {
             reached_root = false;
             break;
         }
-        let seg = if use_full {
-            entry.0.as_str()
+        let added = if rev_segs.is_empty() {
+            leaf.len()
         } else {
-            entry.1.as_str()
+            1 + leaf.len()
         };
-        if total + 1 + seg.len() > max_bytes {
+        if total + added > max_bytes {
+            if rev_segs.is_empty() {
+                return String::new();
+            }
             reached_root = false;
             break;
         }
-        rev_segs.push(seg);
-        total += 1 + seg.len();
+        rev_segs.push(leaf);
+        total += added;
+    }
+    if rev_segs.is_empty() {
+        return String::new();
+    }
+    if reached_root {
+        for entry in stack.iter().rev() {
+            if rev_segs.len() >= max_segs {
+                reached_root = false;
+                break;
+            }
+            let seg = if use_full {
+                entry.0.as_str()
+            } else {
+                entry.1.as_str()
+            };
+            if total + 1 + seg.len() > max_bytes {
+                reached_root = false;
+                break;
+            }
+            rev_segs.push(seg);
+            total += 1 + seg.len();
+        }
     }
     if matcher.has_xml_alias && reached_root && rev_segs.len() < max_segs && total + 4 <= max_bytes
     {
@@ -1952,6 +2147,7 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
     }
     let mut out = raw.to_vec();
     let delims = XmlLastDelims::scan(&out);
+    let mut decl_budget = out.len().saturating_mul(4).max(4096);
     // Stack of `(full_name_lower, local_name_lower, masked_subtree)`.
     let mut stack: Vec<(String, String, bool)> = Vec::new();
     // Open-tag counts by `local_name_lower` so mismatched closing tags skip
@@ -1962,17 +2158,25 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
     while i < out.len() {
         if out[i] == b'<' {
             if out[i..].starts_with(b"<!--") {
-                i = memchr::memmem::find(&out[i + 4..], b"-->")
-                    .map_or(out.len(), |end| i + 4 + end + 3);
+                if delims.last_comment_end.is_some_and(|p| p >= i + 4) {
+                    if let Some(rel) = memchr::memmem::find(&out[i + 4..], b"-->") {
+                        i = i + 4 + rel + 3;
+                        continue;
+                    }
+                }
+                i += 4;
                 continue;
             }
             if out[i..].starts_with(b"<![CDATA[") {
                 let content_start = i + 9;
-                let (content_end, next_i) =
-                    match memchr::memmem::find(&out[content_start..], b"]]>") {
-                        Some(rel) => (content_start + rel, content_start + rel + 3),
-                        None => (out.len(), out.len()),
-                    };
+                let (content_end, next_i) = match delims
+                    .last_cdata_end
+                    .filter(|&p| p >= content_start)
+                    .and_then(|_| memchr::memmem::find(&out[content_start..], b"]]>"))
+                {
+                    Some(rel) => (content_start + rel, content_start + rel + 3),
+                    None => (out.len(), out.len()),
+                };
                 if stack.last().is_some_and(|(_, _, masked)| *masked) {
                     for b in &mut out[content_start..content_end] {
                         *b = b'*';
@@ -1982,14 +2186,20 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
                 continue;
             }
             if out[i..].starts_with(b"<?") {
-                i = memchr::memmem::find(&out[i + 2..], b"?>")
-                    .map_or(out.len(), |end| i + 2 + end + 2);
+                if delims.last_pi_end.is_some_and(|p| p >= i + 2) {
+                    if let Some(rel) = memchr::memmem::find(&out[i + 2..], b"?>") {
+                        i = i + 2 + rel + 2;
+                        continue;
+                    }
+                }
+                i += 2;
                 continue;
             }
             if out[i..].starts_with(b"<!") {
                 // Never jump to EOF on an unclosed/malformed `<!...` so
                 // subsequent `<secret>` elements still get redacted.
-                i = skip_xml_declaration_bounded(&out, i, &delims).unwrap_or(i + 2);
+                i = skip_xml_declaration_bounded(&out, i, &delims, &mut decl_budget)
+                    .unwrap_or(i + 2);
                 continue;
             }
             let is_close = out.get(i + 1) == Some(&b'/');
@@ -2011,12 +2221,12 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
             let elem_path = if is_close || parent_masked {
                 String::new()
             } else {
-                build_xml_suffix(&stack, false, &local_tag, matcher)
+                build_xml_suffix(&stack, false, &[&local_tag], matcher)
             };
             let full_elem_path = if is_close || parent_masked {
                 String::new()
             } else {
-                build_xml_suffix(&stack, true, &full_tag, matcher)
+                build_xml_suffix(&stack, true, &[&full_tag], matcher)
             };
             let elem_masked = !is_close
                 && (parent_masked
@@ -2068,26 +2278,50 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
                                         && matcher.matches(&format!("@{attr_name}")));
                             }
                             if !attr_matched && matcher.max_dots > 0 {
-                                if !elem_path.is_empty()
-                                    && elem_path.len() + 1 + attr_local.len() <= max_bytes
-                                {
-                                    attr_matched = matcher
-                                        .matches(&format!("{elem_path}.{attr_local}"))
-                                        || (elem_path.len() + 2 + attr_local.len() <= max_bytes
-                                            && matcher
-                                                .matches(&format!("{elem_path}.@{attr_local}")));
+                                if local_tag.len() + 1 + attr_local.len() <= max_bytes {
+                                    let p1 = build_xml_suffix(
+                                        &stack,
+                                        false,
+                                        &[&local_tag, attr_local],
+                                        matcher,
+                                    );
+                                    attr_matched = !p1.is_empty() && matcher.matches(&p1);
+                                    if !attr_matched
+                                        && local_tag.len() + 2 + attr_local.len() <= max_bytes
+                                    {
+                                        let at_attr = format!("@{attr_local}");
+                                        let p2 = build_xml_suffix(
+                                            &stack,
+                                            false,
+                                            &[&local_tag, &at_attr],
+                                            matcher,
+                                        );
+                                        attr_matched = !p2.is_empty() && matcher.matches(&p2);
+                                    }
                                 }
                                 if !attr_matched
-                                    && !full_elem_path.is_empty()
-                                    && full_elem_path.len() + 1 + attr_name.len() <= max_bytes
+                                    && (full_tag != local_tag || attr_name != attr_local)
+                                    && full_tag.len() + 1 + attr_name.len() <= max_bytes
                                 {
-                                    attr_matched = matcher
-                                        .matches(&format!("{full_elem_path}.{attr_name}"))
-                                        || (full_elem_path.len() + 2 + attr_name.len()
-                                            <= max_bytes
-                                            && matcher.matches(&format!(
-                                                "{full_elem_path}.@{attr_name}"
-                                            )));
+                                    let p1 = build_xml_suffix(
+                                        &stack,
+                                        true,
+                                        &[&full_tag, &attr_name],
+                                        matcher,
+                                    );
+                                    attr_matched = !p1.is_empty() && matcher.matches(&p1);
+                                    if !attr_matched
+                                        && full_tag.len() + 2 + attr_name.len() <= max_bytes
+                                    {
+                                        let at_attr = format!("@{attr_name}");
+                                        let p2 = build_xml_suffix(
+                                            &stack,
+                                            true,
+                                            &[&full_tag, &at_attr],
+                                            matcher,
+                                        );
+                                        attr_matched = !p2.is_empty() && matcher.matches(&p2);
+                                    }
                                 }
                             }
                             if attr_matched {
@@ -2176,8 +2410,11 @@ fn mask_json_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
 }
 
 enum JsonFlatFrameKind {
-    Object(Option<String>),
-    Array { key: Option<String>, index: usize },
+    Object(Option<std::rc::Rc<str>>),
+    Array {
+        key: Option<std::rc::Rc<str>>,
+        index: usize,
+    },
 }
 
 struct JsonFlatFrame {
@@ -2232,7 +2469,7 @@ fn matches_flat_v1_suffix(
                     reached_root = false;
                     break;
                 }
-                rev_segs.push(std::borrow::Cow::Borrowed(k.as_str()));
+                rev_segs.push(std::borrow::Cow::Borrowed(k.as_ref()));
                 total += added;
             }
             JsonFlatFrameKind::Object(None) => {}
@@ -2251,7 +2488,7 @@ fn matches_flat_v1_suffix(
                 total += added;
                 if let Some(k) = key {
                     if rev_segs.len() < max_segs && total + 1 + k.len() <= max_bytes {
-                        rev_segs.push(std::borrow::Cow::Borrowed(k.as_str()));
+                        rev_segs.push(std::borrow::Cow::Borrowed(k.as_ref()));
                         total += 1 + k.len();
                     } else {
                         reached_root = false;
@@ -2289,7 +2526,7 @@ fn matches_flat_v2_suffix(
     // Allow one extra segment when top-level V2 `array.array.<rest>` could
     // match an `array.<rest>` target.
     let extra_for_array = if !matcher.single_array_targets.is_empty()
-        && stack.first().map(String::as_str) == Some("array")
+        && stack.first().map(std::rc::Rc::as_ref) == Some("array")
     {
         1
     } else {
@@ -2326,7 +2563,7 @@ fn matches_flat_v2_suffix(
         if total + added > max_bytes {
             break;
         }
-        rev_segs.push(seg.as_str());
+        rev_segs.push(seg.as_ref());
         total += added;
     }
     if rev_segs.is_empty() {
@@ -2351,7 +2588,7 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
     let mut last_named: Option<usize> = None;
     let mut v2 = crate::variables::V2Names::default();
     let mut v2_pushed: Vec<bool> = Vec::new();
-    let mut pending_key: Option<String> = None;
+    let mut pending_key: Option<std::rc::Rc<str>> = None;
     let mut scratch = String::new();
     while i < out.len() {
         let in_array = matches!(
@@ -2489,9 +2726,10 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                 };
                 let after_key = skip_json_ws(out, key_end + 1);
                 if out.get(after_key) == Some(&b':') {
-                    let key_raw = unescape_json_string(&out[i + 1..key_end]);
+                    let key_raw: std::rc::Rc<str> =
+                        std::rc::Rc::from(unescape_json_string(&out[i + 1..key_end]));
                     let leaf_matched = matcher.matches(&key_raw);
-                    v2.current = Some(key_raw.clone());
+                    v2.current = Some(std::rc::Rc::clone(&key_raw));
                     let val_start = skip_json_ws(out, after_key + 1);
                     if (leaf_matched
                         || matches_flat_v1_suffix(
@@ -2748,7 +2986,7 @@ fn mask_json_value(
                             bounded_dotted_suffix(&path[..saved_len + 1 + nul_pos], matcher);
                         !suffix.is_empty() && matcher.matches(suffix)
                     });
-                v2.current = Some(leaf_folded);
+                v2.current = Some(std::rc::Rc::from(leaf_folded));
                 let matched = map_mask_all
                     || leaf_matched
                     || nul_suffix_matched
@@ -3295,14 +3533,17 @@ impl Transaction {
         secrets
     }
 
-    /// Mask an audit-log message string (`msg`, `data`, or matched value).
+    /// Mask an audit-log message string (`msg`, `data`, or matched value),
+    /// keeping `out.len() == raw.len()` across all variable redactors and
+    /// `targeted_secret_values()` passes before inserting empty `*`
+    /// placeholders once at the end.
     fn redact_audit_text(&self, text: &str, exact_var: Option<&str>) -> Vec<u8> {
         let raw = bytes(text);
         let Some(s) = &self.sanitise else {
             return raw.into_owned();
         };
-        let mut out = if let Some(var) = exact_var {
-            s.mask_variable_value(
+        let (mut out, empty_positions) = if let Some(var) = exact_var {
+            s.mask_variable_value_in_place(
                 var,
                 &raw,
                 &self.request.body_processor,
@@ -3313,19 +3554,19 @@ impl Transaction {
                 self.audit_response_content_types(),
             )
         } else {
-            s.mask_matched_slices(&raw)
+            (s.mask_matched_slices(&raw), Vec::new())
         };
-        let snapshot = (out.len() != raw.len()).then(|| out.clone());
-        let source = snapshot.as_deref().unwrap_or(&raw);
-        for secret in self.targeted_secret_values() {
-            if raw.eq_ignore_ascii_case(&secret) || out.eq_ignore_ascii_case(&secret) {
-                return vec![b'*'; out.len().max(1)];
-            }
-            if secret.len() >= 3 {
-                mask_needle_in_bytes(source, &mut out, &secret, 0, 0);
+        if out.len() == raw.len() {
+            for secret in self.targeted_secret_values() {
+                if raw.eq_ignore_ascii_case(&secret) || out.eq_ignore_ascii_case(&secret) {
+                    return vec![b'*'; out.len().max(1)];
+                }
+                if secret.len() >= 3 {
+                    mask_needle_in_bytes(&raw, &mut out, &secret, 0, 0);
+                }
             }
         }
-        out
+        insert_empty_placeholders(out, &empty_positions)
     }
 
     /// Keep a header as sent (`name` in its case), when the rule set has an
