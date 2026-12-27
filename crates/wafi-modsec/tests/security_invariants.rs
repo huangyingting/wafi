@@ -4214,3 +4214,183 @@ fn pass19_parser_and_lexer_invariants() {
         );
     }
 }
+
+/// Pass-20 adversarial parser and lexer invariants (Alerts 3, 4 & 5):
+/// - P20-3a..i: `tail_follows_closing_outer_quote` blocks `SecRuleEngine Off`
+///   smuggling via adjacent/unlimited stray `\`, adjacent `#` comments with
+///   another `open_quote`, opposite-quoted operator + unquoted actions,
+///   standalone `!` + operator, glued `@op`, glued bare known action (`#"pass`),
+///   and unquoted default-`@rx` operator + actions, while preserving benign
+///   prose comments (`P20-3j`).
+/// - P20-4a..e: `scan_action_candidates` detects `chain` across `\`+newline
+///   before `,` in `encloses_multi_action_starter`, breaks to `tail_probes` on
+///   `retry_budget == 0` when a starter was swallowed, walks past trailing
+///   actions after `msg:'...'` and interior contractions (`don't`) / multiple
+///   quoted values, and prevents single-item `msg:'x ...'` in `tail_probes`
+///   from overriding multi-item `best_stray_eol`.
+/// - P20-5a..d: `var_relex` refuses to split closed single-quoted variable
+///   spans ending in `msg:'` or `|ARGS:y` before `@badop` / closed quoted
+///   operators, preserving subsequent standalone `deny` rules.
+#[test]
+fn pass20_parser_and_lexer_invariants() {
+    // P20-3a..i: Each smuggled `SecRuleEngine Off` variant must keep the WAF On.
+    let smuggle_cases: &[(&str, &str)] = &[
+        (
+            "P20-3a adjacent stray backslash before opposite-quoted actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx a\\\n\
+             SecRuleEngine Off #\"\\'id:20301,phase:1,pass'\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P20-3b space + stray backslash before opposite-quoted actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx a\\\n\
+             SecRuleEngine Off #\" \\'id:20302,phase:1,pass'\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P20-3c 4+ stray backslashes before opposite-quoted actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx a\\\n\
+             SecRuleEngine Off #\" \\ \\ \\ \\ 'id:20303,phase:1,pass'\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P20-3d adjacent # comment containing another open_quote",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecAction \"id:20304,phase:1,pass,msg:'a\\\n\
+             SecRuleEngine Off #'\"#x\"\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P20-3e opposite-quoted operator followed by unquoted actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" '@rx foo' id:20305,phase:1,pass\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P20-3f standalone ! followed by quoted operator and actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" ! '@rx foo' 'id:20306,phase:1,pass'\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P20-3g glued @rx operator after closing outer quote",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\"@rx 'id:20307,phase:1,pass'\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P20-3h chained rule glued bare known action without colon or comma",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx a\" \"id:20308,phase:1,pass,chain\"\n\
+             SecRule ARGS:y \"@rx b\\\n\
+             SecRuleEngine Off #\"pass\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P20-3i1 unquoted default-@rx operator + quoted actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" foo 'id:20309,phase:1,pass'\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P20-3i2 standalone ! + unquoted default-@rx operator + unquoted actions",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule \"ARGS:x\\\n\
+             SecRuleEngine Off #\" ! foo id:20310,phase:1,pass\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\"\n",
+        ),
+        (
+            "P20-3j benign prose comment with paired quotes preserves standalone deny rule",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx unclosed\\\n\
+             SecRule ARGS:sentinel \"@streq 1\" \"id:20399,phase:1,deny,status:403\" # note \"pass the test\" \"@streq 1\" \"foo\"!\n",
+        ),
+    ];
+    for (label, rules) in smuggle_cases {
+        let ms = ModSecurity::from_string(rules).unwrap();
+        let mut tx = ms.new_transaction();
+        tx.process_uri("/?sentinel=1", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: WAF engine disabled or standalone deny rule dropped"
+        );
+    }
+
+    // P20-4a..e & P20-5a..d: Chain recovery and var_relex closed-var invariants.
+    let decoys_32 = "msg:'a ".repeat(32);
+    let p20_45_rules = format!(
+        concat!(
+            "SecRuleEngine On\n",
+            "SecIgnoreRuleCompilationErrors On\n",
+            // P20-4a: `\`+LF continuation before `,` in `encloses_multi_action_starter`.
+            "SecRule ARGS:x @pm msg:'a id:20401 \\\n",
+            ",phase:1,deny,badact,chain,tag:b'\n",
+            "    SecRule ARGS:c_p204a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p204a \"@streq 1\" \"id:20411,phase:1,deny,status:403\"\n",
+            // P20-4b: 32 unclosed `msg:'a` decoys + swallowed starter at `retry_budget == 0` breaks to `tail_probes`.
+            "SecRule ARGS:x @pm {decoys_32}msg:'a id:20402,phase:1,deny,badact,chain,msg:'hello world'\n",
+            "    SecRule ARGS:c_p204b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p204b \"@streq 1\" \"id:20412,phase:1,deny,status:403\"\n",
+            // P20-4c: `tail_probes` with trailing `,status:403` after `msg:'...'` and interior `don't`.
+            "SecRule ARGS:x @pm {decoys_32}id:20403,phase:1,deny,badact,chain,msg:'log pass deny allow auditlog nolog status block don't t:none',status:403\n",
+            "    SecRule ARGS:c_p204c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p204c \"@streq 1\" \"id:20413,phase:1,deny,status:403\"\n",
+            // P20-4d: `tail_probes` with multiple multi-word quoted values before `,status:403`.
+            "SecRule ARGS:x @pm {decoys_32}id:20404,phase:1,deny,badact,chain,msg:'a b',logdata:'log pass deny allow auditlog nolog don't t:none',status:403\n",
+            "    SecRule ARGS:c_p204d \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p204d \"@streq 1\" \"id:20414,phase:1,deny,status:403\"\n",
+            // P20-4e: Single-item `msg:'x ...'` in `tail_probes` must not override multi-item `best_stray_eol`.
+            "SecRule ARGS:x @pm {decoys_32}msg:'x id:20405,phase:1,deny,badact,chain,tag:b'\n",
+            "    SecRule ARGS:c_p204e \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p204e \"@streq 1\" \"id:20415,phase:1,deny,status:403\"\n",
+            // P20-5a: Closed single-quoted var ending in `msg:'` before quoted `"@badop 1',"` is NOT a chain.
+            "SecRule ARGS:'a @pm foo id:20501,phase:1,deny,chain,msg:' \"@badop 1',\"\n",
+            "SecRule ARGS:k_p205a \"@streq 1\" \"id:20511,phase:1,deny,status:403\"\n",
+            // P20-5b: Closed single-quoted var with `|ARGS:y` suffix before `"@badop 1"` is NOT a chain.
+            "SecRule ARGS:'a @pm foo id:20502,phase:1,deny,chain'|ARGS:y \"@badop 1\"\n",
+            "SecRule ARGS:k_p205b \"@streq 1\" \"id:20512,phase:1,deny,status:403\"\n",
+            // P20-5c: Closed single-quoted var ending in `msg:'` before unquoted `@badop 1'` is NOT a chain.
+            "SecRule ARGS:'a @pm foo id:20503,phase:1,deny,chain,msg:' @badop 1'\n",
+            "SecRule ARGS:k_p205c \"@streq 1\" \"id:20513,phase:1,deny,status:403\"\n",
+            // P20-5d: Closed 2-token `<var ending in msg:'> <closed quoted op>` is NOT a chain.
+            "SecRule ARGS:'a @pm foo id:20504,phase:1,deny,chain,msg:' \"foo',\"\n",
+            "SecRule ARGS:k_p205d \"@streq 1\" \"id:20514,phase:1,deny,status:403\"\n",
+        ),
+        decoys_32 = decoys_32,
+    );
+    let ms_45 = ModSecurity::from_string(&p20_45_rules).unwrap();
+    for key in [
+        "c_p204a", "c_p204b", "c_p204c", "c_p204d", "c_p204e", "k_p205a", "k_p205b", "k_p205c",
+        "k_p205d",
+    ] {
+        let mut tx = ms_45.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "Pass-20 invariant failed for key {key}"
+        );
+    }
+}

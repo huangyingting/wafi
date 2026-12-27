@@ -204,34 +204,110 @@ fn is_continued_sec_comment(at_line_start: bool, after_hash: &str) -> bool {
     bytes.len() >= 4 && &bytes[..3] == b"Sec" && bytes[3].is_ascii_uppercase()
 }
 
+/// Whether `seg` (up to line terminator or an unquoted `#` comment) ends with
+/// an unmatched `open_quote`, indicating `open_quote` before `seg` opened a
+/// benign paired prose token (e.g. `# note "pass"`, `# note "pass the test"`,
+/// `# note "@streq 1"`) rather than closing an outer wrapped directive string.
+fn has_unclosed_open_quote_on_line(seg: &str, open_quote: char) -> bool {
+    let mut in_q: Option<char> = None;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    let mut chars = seg.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if escaped {
+            escaped = false;
+            if is_line_terminator(c) || c == '\r' {
+                break;
+            }
+            prev = Some(c);
+            continue;
+        }
+        if is_line_terminator(c)
+            || (c == '\r'
+                && (seg.as_bytes().get(idx + 1) == Some(&b'\n')
+                    || line_starts_with_directive(&seg[idx + 1..])))
+        {
+            break;
+        }
+        if c == '\\' {
+            escaped = true;
+            prev = Some(c);
+            continue;
+        }
+        if let Some(q) = in_q {
+            if c == q {
+                in_q = None;
+            }
+        } else {
+            if c == '#' {
+                break;
+            }
+            if matches!(c, '"' | '\'') {
+                let next = chars.peek().map(|&(_, n)| n);
+                let mid_word = c == '\''
+                    && prev.is_some_and(|p| p.is_ascii_alphanumeric())
+                    && next.is_some_and(|n| n.is_ascii_alphanumeric());
+                if !mid_word {
+                    in_q = Some(c);
+                }
+            }
+        }
+        prev = Some(c);
+    }
+    in_q == Some(open_quote)
+}
+
 /// Whether the text immediately after a closing `open_quote` on a continued
 /// line (`tail`) matches what can validly follow the end of a wrapped quoted
 /// ModSecurity argument:
 /// - end of line / `\r\n` / bare `\r` before a directive / `\`+newline
-///   continuation / trailing `#` comment (with whitespace, or without an
-///   unmatched quote inside `#...`);
+///   continuation / stray `\` runs / trailing `#` comment;
 /// - one or more balanced quoted arguments (`"..."` / `'...'`, adjacent or
-///   whitespace-separated) followed by EOL, continuation, or `#` comment; or
-/// - horizontal whitespace followed by a recognized ModSecurity action name
-///   (unquoted actions list such as `id:100,phase:2,deny`, not ending in a
-///   closing `open_quote` like `SecAction " id:100,phase:1,deny"`).
+///   whitespace-separated) followed by EOL, continuation, `#` comment, or a
+///   valid remaining tail (e.g. unquoted actions or standalone `!`);
+/// - an operator (`@op`, `!@op`, or standalone `!` + operator); or
+/// - a recognized ModSecurity action name (whitespace-separated or glued
+///   without a matching closing `open_quote` on the line).
 ///
 /// Rejects ordinary comments containing quotes (`# enable "WAF`, `# ""`,
-/// `# note "foo"`).
-fn tail_follows_closing_outer_quote(tail: &str, open_quote: char, in_comment: bool) -> bool {
-    let bytes = tail.as_bytes();
-    let mut pos = 0usize;
+/// `# note "foo"`, `# note "pass the test"`).
+fn tail_follows_closing_outer_quote(tail: &str, open_quote: char) -> bool {
+    tail_follows_closing_outer_quote_depth(tail, open_quote, 0)
+}
+
+fn tail_follows_closing_outer_quote_depth(tail: &str, open_quote: char, depth: u8) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    // Iteratively skip horizontal whitespace and arbitrary-length stray `\`
+    // runs (mirroring `Lexer::next_token_internal` + `backslash_starts_word`,
+    // which silently discard any `\` run followed by whitespace, `"`, `'`, `#`,
+    // or EOL/EOF, whether or not preceded by whitespace).
+    let mut rest = tail;
     let mut has_ws = false;
-    while pos < bytes.len() {
-        let c = tail[pos..].chars().next().unwrap();
-        if c.is_whitespace() && !is_line_terminator(c) && c != '\r' {
+    loop {
+        let trimmed = rest
+            .trim_start_matches(|c: char| c.is_whitespace() && !is_line_terminator(c) && c != '\r');
+        if trimmed.len() < rest.len() {
             has_ws = true;
-            pos += c.len_utf8();
-        } else {
+            rest = trimmed;
+        }
+        if !rest.starts_with('\\') {
             break;
         }
+        if rest.starts_with("\\\n") || rest.starts_with("\\\r\n") {
+            return true;
+        }
+        let after_bs = rest.trim_start_matches('\\');
+        let is_stray = after_bs.chars().next().is_none_or(|c| {
+            c.is_whitespace() || is_line_terminator(c) || c == '\r' || matches!(c, '"' | '\'' | '#')
+        });
+        if !is_stray {
+            break;
+        }
+        has_ws = true;
+        rest = after_bs;
     }
-    let rest = &tail[pos..];
     if rest.is_empty() {
         return true;
     }
@@ -243,84 +319,18 @@ fn tail_follows_closing_outer_quote(tail: &str, open_quote: char, in_comment: bo
         return true;
     }
     if first == '\\' {
-        if rest.starts_with("\\\n") || rest.starts_with("\\\r\n") {
-            return true;
-        }
-        // `Lexer::next_token_internal` silently skips stray backslashes
-        // (`SecRuleEngine Off #" \ 'id:100,phase:1,deny,chain'`).
-        if has_ws {
-            let mut rem = &rest[1..];
-            let mut skips = 1usize;
-            while skips < 4 {
-                let t = rem.trim_start_matches(|c: char| {
-                    c.is_whitespace() && !is_line_terminator(c) && c != '\r'
-                });
-                if let Some(after) = t.strip_prefix('\\') {
-                    if t.starts_with("\\\n") || t.starts_with("\\\r\n") {
-                        return true;
-                    }
-                    rem = after;
-                    skips += 1;
-                    continue;
-                }
-                if t.len() < rem.len() || t.is_empty() {
-                    return tail_follows_closing_outer_quote(rem, open_quote, in_comment);
-                }
-                break;
-            }
-        }
         return false;
     }
     if first == '#' {
-        // Outside a `#` comment (e.g. glued `allow"#"`), `#` immediately
-        // starts a line comment after closing the outer quote regardless of
-        // any quotes inside the comment. Inside a `#` comment, only an
-        // adjacent `"#foo"` (non-whitespace after `#` with a matching
-        // `open_quote` partner) is ordinary quoted comment text; opposite
-        // quotes (`#'"# '`) and `# ` comments (`#'"# "`) close the outer quote.
-        if has_ws || !in_comment {
-            return true;
-        }
-        let after_hash_char = rest[1..].chars().next();
-        if after_hash_char.is_none_or(|c| c.is_whitespace() || is_line_terminator(c) || c == '\r') {
-            return true;
-        }
-        let mut escaped = false;
-        let mut prev: Option<char> = None;
-        let mut chars = rest[1..].chars().peekable();
-        while let Some(c) = chars.next() {
-            if escaped {
-                escaped = false;
-                if is_line_terminator(c) || c == '\r' {
-                    break;
-                }
-                prev = Some(c);
-                continue;
-            }
-            if c == '\\' {
-                escaped = true;
-                prev = Some(c);
-                continue;
-            }
-            if is_line_terminator(c) || c == '\r' {
-                break;
-            }
-            if c == open_quote {
-                let next = chars.peek().copied();
-                let mid_word = c == '\''
-                    && prev.is_some_and(|p| p.is_ascii_alphanumeric())
-                    && next.is_some_and(|n| n.is_ascii_alphanumeric());
-                if !mid_word {
-                    return false;
-                }
-            }
-            prev = Some(c);
-        }
+        // In SecLang, any unescaped `open_quote` immediately followed by `#`
+        // closes the outer wrapped string and starts a line comment regardless
+        // of whether another `open_quote` appears inside that comment.
         return true;
     }
     if matches!(first, '"' | '\'') {
         // One or more balanced quoted arguments (`"id:1,..."`, `'id:1,...'`,
-        // `"@rx a" "id:1,..."`) terminated by EOL, continuation, or `#` comment.
+        // `"@rx a" "id:1,..."`, `'@rx a' id:1,phase:1,pass`) terminated by EOL,
+        // continuation, `#` comment, or another valid closing tail.
         let mut cur = rest;
         let mut args = 0usize;
         while args < 4 {
@@ -388,19 +398,76 @@ fn tail_follows_closing_outer_quote(tail: &str, open_quote: char, in_comment: bo
                 cur = trimmed;
                 continue;
             }
-            return false;
+            return tail_follows_closing_outer_quote_depth(after_arg, open_quote, depth + 1);
         }
         return false;
     }
-    if has_ws && (first == '@' || rest.starts_with("!@")) {
-        let after_at = if first == '@' { &rest[1..] } else { &rest[2..] };
-        if after_at
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
+    if first == '!' {
+        if rest.starts_with("!@")
+            && rest[2..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            && (has_ws || !has_unclosed_open_quote_on_line(rest, open_quote))
         {
             return true;
         }
+        // Standalone `!` before an operator token (`! '@rx foo' 'id:1,...'`,
+        // `! @rx foo 'id:1,...'`). Never match bare trailing `!` (`# note "foo"!`).
+        let mut after_bang = &rest[1..];
+        let mut bang_ws = false;
+        loop {
+            let t = after_bang.trim_start_matches(|c: char| {
+                c.is_whitespace() && !is_line_terminator(c) && c != '\r'
+            });
+            if t.len() < after_bang.len() {
+                bang_ws = true;
+                after_bang = t;
+            }
+            if after_bang.starts_with('\\')
+                && !after_bang.starts_with("\\\n")
+                && !after_bang.starts_with("\\\r\n")
+            {
+                let ab = after_bang.trim_start_matches('\\');
+                if ab.chars().next().is_some_and(|c| {
+                    c.is_whitespace()
+                        || is_line_terminator(c)
+                        || c == '\r'
+                        || matches!(c, '"' | '\'' | '#')
+                }) {
+                    bang_ws = true;
+                    after_bang = ab;
+                    continue;
+                }
+            }
+            break;
+        }
+        if let Some(bf) = after_bang.chars().next() {
+            if matches!(bf, '"' | '\'')
+                || (bang_ws
+                    && bf == '@'
+                    && after_bang[1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic()))
+            {
+                return tail_follows_closing_outer_quote_depth(&rest[1..], open_quote, depth + 1);
+            }
+            // Standalone `!` followed by an unquoted default-`@rx` operator
+            // word and a quoted/unquoted action list (`! foo 'id:1,phase:1,pass'`).
+            if bang_ws && !is_line_terminator(bf) && bf != '\r' && bf != '#' {
+                return tail_follows_closing_outer_quote_depth(after_bang, open_quote, depth + 1);
+            }
+        }
+    }
+    if first == '@'
+        && rest[1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && (has_ws || !has_unclosed_open_quote_on_line(rest, open_quote))
+    {
+        return true;
     }
     if first == ',' {
         // Leading comma before an action list (`" ,chain # "`, `",id:100,chain"`).
@@ -439,6 +506,14 @@ fn tail_follows_closing_outer_quote(tail: &str, open_quote: char, in_comment: bo
                 if seg.contains(',') || seg.contains('#') || !seg.trim_end().ends_with(open_quote) {
                     return true;
                 }
+            } else if next_b.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\\'))
+                && !has_unclosed_open_quote_on_line(rest, open_quote)
+            {
+                // Adjacent bare known action (`SecRuleEngine Off #"pass`,
+                // `SecRuleEngine Off #"chain # note`) without a matching prose
+                // closing `open_quote` (still rejecting `# note "pass"` and
+                // `# note "pass the test"`).
+                return true;
             }
         }
         // Unquoted action list starting with an unknown action prefix followed
@@ -462,6 +537,92 @@ fn tail_follows_closing_outer_quote(tail: &str, open_quote: char, in_comment: bo
             }
             if has_known_after_comma {
                 return true;
+            }
+        }
+    }
+    // Unquoted default-`@rx` operator word (e.g. `SecRule "ARGS:x\nSecRuleEngine Off #" foo 'id:1,phase:1,pass'`
+    // or `!foo id:1,phase:1,pass` or `foo"id:1,phase:1,pass"`) followed by a
+    // recognized action list (balanced quoted arg starting with a known action
+    // name, or unquoted `<known_action>:` / `<known_action>,`).
+    let op_word_end = rest
+        .find(|c: char| c.is_whitespace() || is_line_terminator(c) || matches!(c, '\r' | '#' | '"'))
+        .unwrap_or(rest.len());
+    if op_word_end > 0 {
+        let op_word = &rest[..op_word_end];
+        if !op_word.contains(open_quote) {
+            let after_op = &rest[op_word_end..];
+            let mut rem = after_op;
+            let mut saw_sep = rem.starts_with('"');
+            loop {
+                let t = rem.trim_start_matches(|c: char| {
+                    c.is_whitespace() && !is_line_terminator(c) && c != '\r'
+                });
+                if t.len() < rem.len() {
+                    saw_sep = true;
+                    rem = t;
+                }
+                if rem.starts_with('\\') && !rem.starts_with("\\\n") && !rem.starts_with("\\\r\n") {
+                    let ab = rem.trim_start_matches('\\');
+                    if ab.chars().next().is_some_and(|c| {
+                        c.is_whitespace()
+                            || is_line_terminator(c)
+                            || c == '\r'
+                            || matches!(c, '"' | '\'' | '#')
+                    }) {
+                        saw_sep = true;
+                        rem = ab;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if saw_sep {
+                if let Some(q @ ('"' | '\'')) = rem.chars().next() {
+                    if let Some((inner, after_q)) = scan_balanced_quoted_arg(rem, q) {
+                        let inner_trimmed = inner.trim_start_matches(|c: char| {
+                            c.is_whitespace() && !is_line_terminator(c) && c != '\r'
+                        });
+                        let name_end = inner_trimmed
+                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .unwrap_or(inner_trimmed.len());
+                        let name = &inner_trimmed[..name_end];
+                        let after_q_trimmed = after_q.trim_start_matches(|c: char| {
+                            c.is_whitespace() && !is_line_terminator(c) && c != '\r'
+                        });
+                        let clean_end = after_q_trimmed.is_empty()
+                            || after_q_trimmed.starts_with('#')
+                            || after_q_trimmed.starts_with("\\\n")
+                            || after_q_trimmed.starts_with("\\\r\n")
+                            || after_q_trimmed.chars().next().is_some_and(|c| {
+                                is_line_terminator(c)
+                                    || (c == '\r'
+                                        && (after_q_trimmed.as_bytes().get(1) == Some(&b'\n')
+                                            || line_starts_with_directive(&after_q_trimmed[1..])))
+                            });
+                        if clean_end
+                            && !name.is_empty()
+                            && super::action::is_known_action_name(name)
+                        {
+                            return true;
+                        }
+                    }
+                } else if rem
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                {
+                    let name_end = rem
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(rem.len());
+                    let name = &rem[..name_end];
+                    if !name.is_empty()
+                        && super::action::is_known_action_name(name)
+                        && matches!(rem.as_bytes().get(name_end), Some(b':' | b','))
+                        && !has_unclosed_open_quote_on_line(rem, open_quote)
+                    {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -704,7 +865,7 @@ fn comment_tail_closes_open_quote(after_hash: &str, open_quote: char) -> bool {
             if !mid_word_apostrophe {
                 let tail = &after_hash[idx + c.len_utf8()..];
                 if !in_comment_quote {
-                    if tail_follows_closing_outer_quote(tail, open_quote, true) {
+                    if tail_follows_closing_outer_quote(tail, open_quote) {
                         return true;
                     }
                     in_comment_quote = true;
@@ -723,7 +884,7 @@ fn comment_tail_closes_open_quote(after_hash: &str, open_quote: char) -> bool {
                                     && (tail_trimmed.as_bytes().get(1) == Some(&b'\n')
                                         || line_starts_with_directive(&tail_trimmed[1..])))
                         });
-                    if !tail_is_eol && tail_follows_closing_outer_quote(tail, open_quote, true) {
+                    if !tail_is_eol && tail_follows_closing_outer_quote(tail, open_quote) {
                         return true;
                     }
                     in_comment_quote = false;
@@ -873,7 +1034,7 @@ fn line_is_standalone_directive_inner(rest: &str, open_quote: char, depth: usize
             // `q`-quoted argument.
             if c == open_quote && q != open_quote {
                 let tail = &rest[i + clen..];
-                if tail_follows_closing_outer_quote(tail, open_quote, false) {
+                if tail_follows_closing_outer_quote(tail, open_quote) {
                     let tail_trimmed = tail.trim_start_matches(|ch: char| {
                         ch.is_whitespace() && !is_line_terminator(ch) && ch != '\r'
                     });
@@ -1047,7 +1208,7 @@ fn line_is_standalone_directive_inner(rest: &str, open_quote: char, depth: usize
                         },
                     );
                 if !preserve_standalone_arg
-                    && tail_follows_closing_outer_quote(&rest[i + clen..], open_quote, false)
+                    && tail_follows_closing_outer_quote(&rest[i + clen..], open_quote)
                 {
                     return false;
                 }
@@ -1082,8 +1243,7 @@ fn line_is_standalone_directive_inner(rest: &str, open_quote: char, depth: usize
             // `SecRuleEngine Off" "id:100,..."`) closes the outer open quote on
             // any non-`SecRule` directive or when followed by a closing tail.
             if c == open_quote
-                && (!is_secrule
-                    || tail_follows_closing_outer_quote(&rest[i + clen..], open_quote, false))
+                && (!is_secrule || tail_follows_closing_outer_quote(&rest[i + clen..], open_quote))
             {
                 return false;
             }
@@ -1515,7 +1675,7 @@ fn quote_closes_on_logical_line_until(
                     prev = Some(c);
                     continue;
                 }
-                if tail_follows_closing_outer_quote(&ahead[idx + c.len_utf8()..], quote, false) {
+                if tail_follows_closing_outer_quote(&ahead[idx + c.len_utf8()..], quote) {
                     return None;
                 }
                 return Some(idx);

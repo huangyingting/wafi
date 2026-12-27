@@ -2628,26 +2628,6 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 if alt_truncated_by_var_hash {
                     continue;
                 }
-                // Reject re-lexes that rip open a closed single-quoted variable
-                // key before a real operator token (`ARGS:'a @pm foo id:1,chain' "@badop 1"`),
-                // leaving the original closing `'` stranded as a stray trailing
-                // quote (not a `msg:'` opener spanning to a later closing `'`)
-                // before the untouched operator token.
-                let alt_leaves_stray_var_close_quote = res_has_real_op
-                    && text.as_bytes().get(var_end.saturating_sub(1)) == Some(&b'\'')
-                    && alt.tokens.last().is_some_and(|last| last.2 >= var_end)
-                    && alt.tokens.iter().any(|t| {
-                        t.1.is_none()
-                            && t.3 == var_end
-                            && t.0.ends_with('\'')
-                            && !t.0.ends_with(":'")
-                    });
-                if alt_leaves_stray_var_close_quote {
-                    continue;
-                }
-                let alt_good_shape = alt.tokens.len() >= 3
-                    && looks_like_operator_tok(&alt.tokens)
-                    && !has_broken_exact_tail(&alt.tokens);
                 let res_op_idx =
                     if res.tokens.len() >= 4 && res.tokens[1].1.is_none() && res.tokens[1].0 == "!"
                     {
@@ -2666,6 +2646,91 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     } else {
                         1
                     };
+                // Find the matching closing `'` of `pos` inside `res.tokens[0]`
+                // using `Lexer::read_word_with_mode` rules so we never rip open
+                // a validly closed single-quoted variable span before a real
+                // operator (`ARGS:'a @pm foo id:1,chain,msg:' "@badop 1',"` or
+                // `ARGS:'a @pm foo id:1,chain'|ARGS:y "@badop 1"`).
+                let var_close_pos = if pos < var_end {
+                    let mut i = pos + 1;
+                    let tb = text.as_bytes();
+                    let mut found = None;
+                    while i < var_end {
+                        let c = text[i..var_end].chars().next().unwrap();
+                        if lexer::is_line_terminator(c)
+                            || (c == '\r'
+                                && tb.get(i + 1) != Some(&b'\n')
+                                && lexer::line_starts_with_directive(&text[i + 1..]))
+                        {
+                            break;
+                        }
+                        if c == '\\'
+                            && (text[i..].starts_with("\\\n") || text[i..].starts_with("\\\r\n"))
+                        {
+                            break;
+                        }
+                        if c == '\'' {
+                            found = Some(i);
+                            break;
+                        }
+                        i += c.len_utf8();
+                    }
+                    found
+                } else {
+                    None
+                };
+                if res_has_real_op {
+                    if let Some(close_pos) = var_close_pos {
+                        // A validly closed single-quoted variable followed by an
+                        // explicit `@op`/`!@op` (with no unterminated quote) or
+                        // a 2-token `<closed var> <closed quoted op>` rule must
+                        // never be split by `var_relex`.
+                        if !res.has_unterminated_quote && (res_has_at_op || res.tokens.len() == 2) {
+                            continue;
+                        }
+                        // A broken `ARGS:'bad` stealing `msg:'` always closes
+                        // on a `:`-preceded opener (`msg:'`); a closing `'` not
+                        // preceded by `:` (e.g. `chain'` or `chain'|ARGS:y`)
+                        // is a genuine closed variable span.
+                        if alt.tokens.last().is_some_and(|last| last.2 >= var_end)
+                            && !text[pos + 1..close_pos].trim_end().ends_with(':')
+                        {
+                            continue;
+                        }
+                        // Even when `close_pos` follows `:` (e.g. `msg:'`),
+                        // reject re-lexes whose unquoted actions token tries to
+                        // close `msg:'` on a `'` inside a closed quoted token
+                        // of `res.tokens[1..]` or leaves broken/stray quotes.
+                        if let Some(alt_act) = alt.tokens.get(alt_op_idx + 1) {
+                            if alt_act.1.is_none()
+                                && alt_act.2 <= close_pos
+                                && close_pos < alt_act.3
+                            {
+                                let act_scan =
+                                    scan_raw_unquoted_actions(&text[alt_act.2..], true, alt_act.2);
+                                let closes_inside_res_quoted = act_scan
+                                    .quoted_spans
+                                    .iter()
+                                    .find(|&&(qs, _)| alt_act.2 + qs == close_pos)
+                                    .is_some_and(|&(_, qe)| {
+                                        let abs_end = alt_act.2 + qe;
+                                        res.tokens[1..].iter().any(|rt| {
+                                            rt.1.is_some() && abs_end > rt.2 && abs_end <= rt.3
+                                        })
+                                    });
+                                if closes_inside_res_quoted
+                                    || !act_scan.reached_eol
+                                    || act_scan.bad_quote_close
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                let alt_good_shape = alt.tokens.len() >= 3
+                    && looks_like_operator_tok(&alt.tokens)
+                    && !has_broken_exact_tail(&alt.tokens);
                 let alt_exposes_at_op_and_actions = !res_has_at_op
                     && alt.tokens.len() > alt_op_idx + 1
                     && {
@@ -2847,6 +2912,41 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         let mut best_clean_single: Option<bool> = None;
         let mut best_stray_eol: Option<StrayEolCandidate> = None;
         let mut j = start;
+        let encloses_multi_action_starter = |start_off: usize,
+                                             quoted_spans: &[(usize, usize)],
+                                             item_count: usize,
+                                             after_tokens: &[RawTok]|
+         -> bool {
+            item_count == 1
+                && !quoted_spans.is_empty()
+                && after_tokens.iter().any(|t| {
+                    t.1.is_none()
+                        && (first_item_is_known_action(&t.0)
+                            || (in_chain
+                                && t.0
+                                    .split(',')
+                                    .next()
+                                    .is_some_and(|n| n.trim().eq_ignore_ascii_case("chain"))))
+                        && quoted_spans.iter().any(|&(qs, qe)| {
+                            let rel = t.2.saturating_sub(start_off);
+                            let span_end = (start_off + qe).min(text.len());
+                            let mut after_tok = &text[t.3.min(span_end)..span_end];
+                            loop {
+                                after_tok = after_tok.trim_start();
+                                let skipped = lexer::skip_line_continuations(after_tok);
+                                if skipped.len() == after_tok.len() {
+                                    break;
+                                }
+                                after_tok = skipped;
+                            }
+                            rel > qs
+                                && rel < qe
+                                && (t.0.contains(',')
+                                    || ((t.0.ends_with(':') || after_tok.starts_with([':', ',']))
+                                        && text[t.2..span_end].contains(',')))
+                        })
+                })
+        };
         while j < tokens.len() {
             if tokens[j].1.is_some() {
                 j += 1;
@@ -2874,12 +2974,18 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     }
                     next_j += 1;
                 }
-                if swallowed_starter && retry_budget > 0 {
-                    retry_budget -= 1;
-                    j += 1;
-                } else {
-                    j = next_j;
+                if swallowed_starter {
+                    if retry_budget > 0 {
+                        retry_budget -= 1;
+                        j += 1;
+                        continue;
+                    }
+                    // Budget exhausted after swallowing a real action starter:
+                    // keep `j < tokens.len()` so `tail_probes` scans the real
+                    // EOL action list instead of jumping past it.
+                    break;
                 }
+                j = next_j;
                 continue;
             }
             if scan.closed_quotes && !scan.bad_quote_close && scan.reached_eol {
@@ -2899,30 +3005,12 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                             // clean multi-item action list (`phase:1,deny,msg:'...'`)
                             // is already a complete action list and must not be
                             // overridden by text inside its own `msg:'...'`.
-                            let encloses_multi_action_starter = retry_budget > 0
-                                && s.item_count == 1
-                                && !scan.quoted_spans.is_empty()
-                                && tokens[(j + 1)..].iter().any(|t| {
-                                    t.1.is_none()
-                                        && (first_item_is_known_action(&t.0)
-                                            || (in_chain
-                                                && t.0.split(',').next().is_some_and(|n| {
-                                                    n.trim().eq_ignore_ascii_case("chain")
-                                                })))
-                                        && scan.quoted_spans.iter().any(|&(qs, qe)| {
-                                            let rel = t.2.saturating_sub(start_off);
-                                            let span_end = (start_off + qe).min(text.len());
-                                            rel > qs
-                                                && rel < qe
-                                                && (t.0.contains(',')
-                                                    || ((t.0.ends_with(':')
-                                                        || text[t.3.min(span_end)..span_end]
-                                                            .trim_start()
-                                                            .starts_with([':', ',']))
-                                                        && text[t.2..span_end].contains(',')))
-                                        })
-                                });
-                            if !encloses_multi_action_starter {
+                            if !encloses_multi_action_starter(
+                                start_off,
+                                &scan.quoted_spans,
+                                s.item_count,
+                                &tokens[(j + 1)..],
+                            ) {
                                 return s.has_chain;
                             }
                             if best_clean_single.is_none() {
@@ -2962,46 +3050,127 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         // If pathological unclosed decoys exhausted `retry_budget`, walk left
         // across `,`/`:`-connected continuations and quoted action values in
         // O(N) so spaced tail suffixes (`...,chain, status:403`) or multi-word
-        // `msg:'log pass ...'` values cannot mask the real EOL action list.
+        // `msg:'log pass ... t:none',status:403` values (including interior
+        // contractions like `don't`) cannot mask the real EOL action list.
         if j < tokens.len() && !last_is_standalone_quoted {
+            // Whether `tok` closes an earlier token's open `q` quote on a clean
+            // delimiter before any `action:q` opener inside `tok` (e.g.
+            // `world'`, `t:none',status:403`, `b',logdata:'c`, `',status:403`).
+            let token_closes_earlier_quote = |tok: &str, q: char| -> bool {
+                let mut prev: Option<char> = None;
+                let mut chars = tok.char_indices().peekable();
+                while let Some((idx, ch)) = chars.next() {
+                    if ch == q {
+                        let next = chars.peek().map(|&(_, n)| n);
+                        let is_clean_delim = next.is_none_or(|n| {
+                            lexer::is_line_terminator(n)
+                                || n.is_whitespace()
+                                || matches!(n, ',' | '#')
+                        });
+                        let is_action_opener = prev == Some(':')
+                            && tok[..idx].rsplit(',').next().is_some_and(|prefix| {
+                                let name = prefix.trim_end_matches(':').trim();
+                                !name.is_empty()
+                                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            });
+                        if is_action_opener {
+                            return false;
+                        }
+                        if is_clean_delim {
+                            return true;
+                        }
+                    }
+                    prev = Some(ch);
+                }
+                false
+            };
+            // Whether `tok` leaves a `q`-quoted action value open at its end
+            // (skipping interior `don't` / `don\'t` contractions inside `'...'`
+            // just like `scan_raw_unquoted_actions`).
+            let token_leaves_quote_open = |tok: &str, q: char| -> bool {
+                let mut in_q = false;
+                let mut prev: Option<char> = None;
+                let mut chars = tok.char_indices().peekable();
+                while let Some((idx, ch)) = chars.next() {
+                    if ch == q {
+                        let next = chars.peek().map(|&(_, n)| n);
+                        let is_clean_delim = next.is_none_or(|n| {
+                            lexer::is_line_terminator(n)
+                                || n.is_whitespace()
+                                || matches!(n, ',' | '#')
+                        });
+                        let is_mid_word = q == '\''
+                            && prev.is_some_and(|p| p.is_ascii_alphanumeric())
+                            && next.is_some_and(|n| n.is_ascii_alphanumeric());
+                        if !in_q {
+                            let is_action_opener = idx == 0
+                                || (prev == Some(':')
+                                    && tok[..idx].rsplit(',').next().is_some_and(|prefix| {
+                                        let name = prefix.trim_end_matches(':').trim();
+                                        !name.is_empty()
+                                            && name
+                                                .bytes()
+                                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                    }));
+                            if is_action_opener && !is_mid_word {
+                                in_q = true;
+                            }
+                        } else {
+                            let keep_open =
+                                q == '\'' && !is_clean_delim && (prev == Some('\\') || is_mid_word);
+                            if !keep_open {
+                                in_q = false;
+                            }
+                        }
+                    }
+                    prev = Some(ch);
+                }
+                in_q
+            };
             let mut tail_probes = 8usize;
             let mut best_tail_clean: Option<bool> = None;
             let mut k = tokens.len();
             while k > j && tail_probes > 0 {
                 k -= 1;
-                // Jump backwards over a multi-word quoted action value
-                // (`msg:'log pass ... t:none'`) to the token containing its
-                // opening quote so interior action words do not burn probes.
-                if tokens[k].1.is_none() && tokens[k].0.ends_with(['\'', '"']) {
-                    let q = tokens[k].0.chars().last().unwrap();
-                    let q_count = tokens[k].0.chars().filter(|&ch| ch == q).count();
-                    if q_count % 2 == 1 {
-                        let mut m = k;
-                        let mut found_open = None;
-                        while m > j {
-                            m -= 1;
-                            if tokens[m].1.is_some() {
-                                continue;
+                // Repeatedly bridge `,`/`:` continuations and jump backwards
+                // across multi-word quoted values (`msg:'log ... don't t:none',status:403`)
+                // until reaching the start of the enclosing action list.
+                loop {
+                    let prev_k = k;
+                    while k > j
+                        && tokens[k - 1].1.is_none()
+                        && (tokens[k - 1].0.ends_with(',')
+                            || tokens[k - 1].0.ends_with(':')
+                            || tokens[k].0.starts_with(',')
+                            || tokens[k].0.starts_with(':'))
+                    {
+                        k -= 1;
+                    }
+                    if tokens[k].1.is_none() {
+                        let closing_q = ['\'', '"']
+                            .into_iter()
+                            .find(|&q| token_closes_earlier_quote(&tokens[k].0, q));
+                        if let Some(q) = closing_q {
+                            let mut m = k;
+                            let mut found_open = None;
+                            while m > j {
+                                m -= 1;
+                                if tokens[m].1.is_some() {
+                                    continue;
+                                }
+                                if token_leaves_quote_open(&tokens[m].0, q) {
+                                    found_open = Some(m);
+                                    break;
+                                }
                             }
-                            if tokens[m].0.contains(q) {
-                                found_open = Some(m);
-                                break;
+                            if let Some(open_k) = found_open {
+                                k = open_k;
                             }
-                        }
-                        if let Some(open_k) = found_open {
-                            k = open_k;
                         }
                     }
-                }
-                // Walk left across `,` / `:` bridged tokens (`id:100,chain, status:403`).
-                while k > j
-                    && tokens[k - 1].1.is_none()
-                    && (tokens[k - 1].0.ends_with(',')
-                        || tokens[k - 1].0.ends_with(':')
-                        || tokens[k].0.starts_with(',')
-                        || tokens[k].0.starts_with(':'))
-                {
-                    k -= 1;
+                    if k == prev_k {
+                        break;
+                    }
                 }
                 if tokens[k].1.is_some() {
                     continue;
@@ -3021,6 +3190,17 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     let s = summarize_action_slice(&scan.raw, None);
                     if s.has_known_non_chain || (in_chain && s.has_chain && s.item_count == 1) {
                         if scan.stray_quotes == 0 {
+                            if encloses_multi_action_starter(
+                                start_off,
+                                &scan.quoted_spans,
+                                s.item_count,
+                                &tokens[(k + 1)..],
+                            ) {
+                                if best_clean_single.is_none() {
+                                    best_clean_single = Some(s.has_chain);
+                                }
+                                continue;
+                            }
                             best_tail_clean = Some(s.has_chain);
                             if s.has_chain || s.has_id {
                                 return s.has_chain;

@@ -4679,3 +4679,121 @@ fn pass19_audit_multipart_cd_span_invariants() {
         }
     }
 }
+
+/// Pass-20 adversarial multipart `Content-Disposition` span invariants (Alerts 1 & 2):
+/// - E20-1a: Preamble `Content-Disposition: x\r\n` + `preamble--B\r\n` +
+///   leading-WS ` Content-Disposition:` containing embedded bare LF + colon
+///   (`filename="a\nX: y"; name="password"`) must be redacted via `preamble_crlf`.
+/// - E20-1b: Same with bare-LF preamble boundary (`preamble--B\n`) and
+///   non-WS `Content-Disposition: ... filename="a\nX: y"; name="password"`.
+/// - E20-1c: Bare-LF preamble boundary (`preamble--B\n`) with a non-CD first
+///   header (`X-Other: 1\r\n`) followed by `Content-Disposition:` with embedded
+///   bare LF + colon.
+/// - E20-1d: All-LF preamble boundary (`preamble--B\n`) opening a leading-WS
+///   ` Content-Disposition:` header containing embedded bare `\r\rX: y`.
+/// - E20-1e: Leading-WS preamble-part ` Content-Disposition:` whose `filename`
+///   ends with a second candidate preamble suffix (`preamble--B2\r\n`) before a
+///   folded ` "; name="password"` continuation.
+/// - E20-2a: Colon-less `\x0bContent-Disposition` inside an RFC 2231 folded
+///   `name*0="pass"` / `; name*1="word"` continuation must not sever the open
+///   primary CD span.
+/// - E20-2b: Prior non-CD part + colon-less `\x0bContent-Disposition` inside a
+///   folded `filename="a\r\n\x0bContent-Disposition\r\n "; name="password"` header.
+/// - E20-2c: Standalone Tomcat `\x0bContent-Disposition: form-data; name="password"`
+///   following an earlier unclosed `filename="unclosed` header is redacted via `ctrl_*`.
+/// - E20-2d: Standalone `\x0cContent-Disposition:` with its own colon-less
+///   `\x0cContent-Disposition` folded RFC 2231 continuation after an unclosed CD.
+#[test]
+fn pass20_audit_multipart_cd_span_invariants() {
+    let dir = scratch("pass20");
+    let log = dir.join("p20-audit.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p20\" \"id:200000,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    type CdSpanCase<'a> = (&'a str, Vec<String>, Vec<u8>, Vec<&'a str>);
+    let cases: Vec<CdSpanCase<'_>> = vec![
+        (
+            "E20-1a CRLF preamble boundary + leading-WS CD with embedded bare LF colon",
+            vec!["multipart/form-data; boundary=P20E1A".to_string()],
+            b"Content-Disposition: x\r\npreamble--P20E1A\r\n Content-Disposition: form-data; filename=\"a\nX: y\"; name=\"password\"\r\n\r\nP20E1A_SECRET\r\n--P20E1A--\r\n".to_vec(),
+            vec!["P20E1A_SECRET"],
+        ),
+        (
+            "E20-1b bare-LF preamble boundary + CD with embedded bare LF colon",
+            vec!["multipart/form-data; boundary=P20E1B".to_string()],
+            b"Content-Disposition: x\r\npreamble--P20E1B\nContent-Disposition: form-data; filename=\"a\nX: y\"; name=\"password\"\r\n\r\nP20E1B_SECRET\r\n--P20E1B--\r\n".to_vec(),
+            vec!["P20E1B_SECRET"],
+        ),
+        (
+            "E20-1c bare-LF preamble boundary + X-Other header + CD with embedded bare LF colon",
+            vec!["multipart/form-data; boundary=P20E1C".to_string()],
+            b"Content-Disposition: x\r\npreamble--P20E1C\nX-Other: 1\r\nContent-Disposition: form-data; filename=\"a\nY: 2\"; name=\"password\"\r\n\r\nP20E1C_SECRET\r\n--P20E1C--\r\n".to_vec(),
+            vec!["P20E1C_SECRET"],
+        ),
+        (
+            "E20-1d all-LF preamble boundary + leading-WS CD with embedded bare CR-CR colon",
+            vec!["multipart/form-data; boundary=P20E1D".to_string()],
+            b"Content-Disposition: x\npreamble--P20E1D\n Content-Disposition: form-data; filename=\"a\r\rX: y\"; name=\"password\"\n\nP20E1D_SECRET\n--P20E1D--\n".to_vec(),
+            vec!["P20E1D_SECRET"],
+        ),
+        (
+            "E20-1e leading-WS preamble CD containing second decoy preamble suffix before folded name",
+            vec![
+                "multipart/form-data; boundary=P20E1E_REAL".to_string(),
+                "multipart/form-data; boundary=P20E1E_DEC".to_string(),
+            ],
+            b"Content-Disposition: x\r\npreamble--P20E1E_REAL\r\n Content-Disposition: form-data; filename=\"preamble--P20E1E_DEC\r\n \"; name=\"password\"\r\n\r\nP20E1E_SECRET\r\n--P20E1E_REAL--\r\n".to_vec(),
+            vec!["P20E1E_SECRET"],
+        ),
+        (
+            "E20-2a colon-less VT Content-Disposition inside folded RFC 2231 name",
+            vec!["multipart/form-data; boundary=P20E2A".to_string()],
+            b"--P20E2A\r\nContent-Disposition: form-data; name*0=\"pass\"\r\n\x0bContent-Disposition\r\n ; name*1=\"word\"\r\n\r\nP20E2A_SECRET\r\n--P20E2A--\r\n".to_vec(),
+            vec!["P20E2A_SECRET"],
+        ),
+        (
+            "E20-2b prior no-CD part + colon-less VT Content-Disposition inside folded filename",
+            vec!["multipart/form-data; boundary=P20E2B".to_string()],
+            b"--P20E2B\r\nX-No-CD: 1\r\n\r\nignored\r\n--P20E2B\r\nContent-Disposition: form-data; filename=\"a\r\n\x0bContent-Disposition\r\n \"; name=\"password\"\r\n\r\nP20E2B_SECRET\r\n--P20E2B--\r\n".to_vec(),
+            vec!["P20E2B_SECRET"],
+        ),
+        (
+            "E20-2c standalone Tomcat VT Content-Disposition after unclosed filename",
+            vec!["multipart/form-data; boundary=P20E2C".to_string()],
+            b"--P20E2C\r\nContent-Disposition: form-data; filename=\"unclosed\r\n\x0bContent-Disposition: form-data; name=\"password\"\r\n\r\nP20E2C_SECRET\r\n--P20E2C--\r\n".to_vec(),
+            vec!["P20E2C_SECRET"],
+        ),
+        (
+            "E20-2d standalone FF Content-Disposition with folded colon-less FF continuation",
+            vec!["multipart/form-data; boundary=P20E2D".to_string()],
+            b"--P20E2D\r\nContent-Disposition: form-data; filename=\"unclosed\r\n\x0cContent-Disposition: form-data; name*0=\"pass\"\r\n\x0cContent-Disposition\r\n ; name*1=\"word\"\r\n\r\nP20E2D_SECRET\r\n--P20E2D--\r\n".to_vec(),
+            vec!["P20E2D_SECRET"],
+        ),
+    ];
+
+    for (label, cts, body, secrets) in cases {
+        let _ = std::fs::remove_file(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p20", "POST", "HTTP/1.1").unwrap();
+        for ct in &cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-20 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+}
