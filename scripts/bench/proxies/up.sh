@@ -9,6 +9,9 @@
 #
 #   RIG=n up.sh        create them (and the resource group)
 #   RIG=n up.sh down   delete the resource group
+#   RIG=n up.sh stop   deallocate its VMs (no compute charges; disks and
+#                      setup kept)
+#   RIG=n up.sh start  start them again
 set -euo pipefail
 RIG=${RIG:-2}
 RG=wafi-bench-sea; [ "$RIG" != 2 ] && RG=wafi-bench-sea$RIG
@@ -18,6 +21,13 @@ SUFFIX=; [ "$RIG" != 2 ] && SUFFIX=$RIG
 SUBNET=$(az network vnet subnet show -g "${VNET_RG:-agentos}" --vnet-name "${VNET:-AgentOS-vnet}" -n "${SUBNET_NAME:-default}" --query id -o tsv)
 if [ "${1:-}" = down ]; then
   az group delete -n "$RG" --yes --no-wait
+  exit
+fi
+if [ "${1:-}" = stop ] || [ "${1:-}" = start ]; then
+  verb=deallocate; [ "$1" = start ] && verb=start
+  ids=$(az vm list -g "$RG" --query "[].id" -o tsv)
+  [ -n "$ids" ] && az vm $verb --ids $ids -o none
+  az vm list -g "$RG" -d --query "[].{vm:name, state:powerState}" -o tsv
   exit
 fi
 az group create -n "$RG" -l $LOC -o none
