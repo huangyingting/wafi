@@ -152,7 +152,7 @@ Each is in the `.known` ratchets with its reason.
 | A `ctl:ruleEngine=On` after `Off` turns the engine back on | Coraza keeps it off for the transaction | the rules after it still run |
 | A body with no Content-Type has no REQBODY_PROCESSOR | Coraza names it URLENCODED | as v3 |
 | `@geoLookup` without a database, or for an address it lacks, does not match | Coraza's always matches and fills nothing | as v3 |
-| A key or regex selector on ARGS, ARGS_GET, ARGS_POST (a form, not JSON or XML), REQUEST_COOKIES or the FILES collections also finds what was sent under a name PHP files under it (`user.id`, ` user id`, `user[id` are `user_id`); the `*_NAMES` lists hold both names | v3 knows the name as sent | a PHP backend reads `$_GET['user_id']` (as Coraza, which does not do it for cookies) |
+| A key or regex selector on ARGS, ARGS_GET, ARGS_POST (a form, not JSON or XML), REQUEST_COOKIES or the FILES collections also finds what was sent under a name PHP files under it (`user.id`, ` user id`, `user[id` are `user_id`); the `*_NAMES` lists hold both names, each entry named by its own (so CRS 921180 counts one parameter once) | v3 knows the name as sent | a PHP backend reads `$_GET['user_id']` (as Coraza, which does not do it for cookies) |
 | A cookie pair without `=` is also a value (under an empty name), besides a name with an empty value | v3 keeps the name only | some backends read `{{payload}}` in `a=1; {{payload}}` as a value (as Coraza) |
 | `@pm` also looks for a phrase that is not ASCII in lower case (`Админ`, `админ`) | v3 folds ASCII case only | as Coraza |
 | `removeWhitespace` also drops the Unicode spaces of three bytes (U+2000 to U+200A, U+3000 and others) | v3 drops `isspace`, 0xA0 and 0xC2 bytes | as Coraza; both v3's bytes and these go |

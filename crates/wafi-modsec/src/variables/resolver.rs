@@ -1225,6 +1225,10 @@ fn visit_php_names<'s>(
     if !collection.has_php_keys() {
         return;
     }
+    // An alias entry is named by the alias. Named by the name as sent, a
+    // name with an alias was listed twice under one MATCHED_VAR_NAME, and
+    // CRS's per-name parameter counter (921170) counted a single parameter
+    // twice, so 921180 (parameter pollution) took it for two.
     for (key, _) in collection.iter() {
         let Some(alias) = php_name(key) else {
             continue;
@@ -1232,15 +1236,21 @@ fn visit_php_names<'s>(
         match selection {
             Some(Selection::Key(sel)) => {
                 if !same_key(key, sel) && same_key(&alias, sel) {
-                    visit(ResolvedName::member(prefix, key), Cow::Borrowed(key));
+                    visit(ResolvedName::member(prefix, alias), Cow::Borrowed(key));
                 }
             }
             Some(Selection::Regex(pattern)) => {
                 if !pattern.is_match(key) && pattern.is_match(&alias) {
-                    visit(ResolvedName::member(prefix, key), Cow::Owned(alias));
+                    visit(
+                        ResolvedName::member(prefix, alias.clone()),
+                        Cow::Owned(alias),
+                    );
                 }
             }
-            None => visit(ResolvedName::member(prefix, key), Cow::Owned(alias)),
+            None => visit(
+                ResolvedName::member(prefix, alias.clone()),
+                Cow::Owned(alias),
+            ),
         }
     }
 }
