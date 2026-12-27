@@ -32,7 +32,8 @@ pub static GUARD_BATCH: std::sync::LazyLock<Histogram> = std::sync::LazyLock::ne
 });
 
 /// Prompt-injection model outcomes: injection, safe, cached, skipped,
-/// timeout, error.
+/// timeout, overloaded (no verdict at once: the queue would outlast the
+/// timeout), error.
 pub static GUARD_RESULTS: std::sync::LazyLock<IntCounterVec> = std::sync::LazyLock::new(|| {
     IntCounterVec::new(
         Opts::new(

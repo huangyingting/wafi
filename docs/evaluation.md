@@ -224,6 +224,24 @@ Raising the classifier's thread pool to use all four cores (90% CPU instead of
 core, and more threads on one small batch do not shorten it. int8 is the
 lever, where its verdict changes are acceptable (docs/gateway.md).
 
+Since then (same rig, both builds measured in one session, block mode, every
+prompt different), completions a second and first token p50 / p99:
+
+| Streams | f16 before | f16 after | int8 before | int8 after |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 19/s, 103 / 1,204 ms | 20/s, 94 / 310 ms | 21/s, 79 / 218 ms | 21/s, 76 / 182 ms |
+| 50 | 41/s, 805 / 1,316 ms | 41/s, 808 / 1,305 ms | 55/s, 513 / 968 ms | 67/s, 343 / 702 ms |
+| 200 | 65/s, 3,053 / 3,058 ms | 177/s, 52.5 / 3,055 ms | 67/s, 3,049 / 3,056 ms | 76/s, 2,575 / 3,053 ms |
+
+- int8 activations are now quantized in vector registers (about 10% faster
+  int8 scoring).
+- A text that could not be scored within the timeout gets no verdict at
+  once, instead of after 3 s, so at 200 f16 streams the requests the model
+  cannot reach pass straight away (fail open, as before) rather than each
+  waiting out the timeout. The model still scores about 40 prompts a second.
+- Batching across requests is compute-bound on this CPU (1.1–1.2×), and
+  stronger on AMX (1.3–1.45×): docs/gateway.md, "Capacity".
+
 Notes:
 - **Engine switching.** `bench-proxy` stops every engine and waits for :443
   to be free before starting the next; a leftover engine sharing the port

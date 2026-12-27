@@ -1169,7 +1169,7 @@ threads = 2                             # CPU threads, shared by the batches
 max_concurrency = 2                     # batches at once; other texts queue
 max_batch = 8                           # queued texts scored together
 precision = "f16"                       # f16 | f32 | bf16 | int8 (bf16, int8: opt-in)
-timeout_ms = 3000                       # no verdict in time: pass (fail_open = true) or 503
+timeout_ms = 3000                       # no verdict in time (or none possible in time): pass (fail_open = true) or 503
 
 [llm.content_safety]                    # Azure AI Content Safety
 endpoint = "https://my-safety.cognitiveservices.azure.com"
@@ -1296,10 +1296,45 @@ rate unchanged.
 
 **Batching.** Texts waiting for the model are scored together, up to
 `max_batch` (default 8). A lone request is scored at once. Under load, the
-queued texts share one pass through the weights, which raises throughput
-1.3–1.7× for short prompts. Each of the `max_concurrency` scoring threads
-takes one batch at a time. A request whose timeout has passed is dropped
-from the queue unscored.
+queued texts share one pass through the weights. The model is compute-bound,
+so this raises throughput only 1.1–1.2× on a Xeon 8370C (AVX-512) and
+1.3–1.45× on AMX, for 64-token prompts. Each of the `max_concurrency`
+scoring threads takes one batch at a time. Requests for a text already in
+the queue share its verdict, so a burst of one prompt is scored once.
+
+**Under overload.** A request whose timeout has passed is dropped from the
+queue unscored. A text that would wait longer than `timeout_ms` (the queue's
+length times the recent seconds per text, over `max_concurrency`) gets no
+verdict at once (metric result `overloaded`). The request then passes
+(`fail_open = true`, the default, logged as `injection_model_unavailable`)
+or is refused with 503, without first waiting out the timeout. Either way
+an overloaded classifier checks fewer prompts, so size it for the prompt
+rate: an attacker who floods it with distinct prompts pushes others into
+`fail_open`. With 200 concurrent streams of distinct prompts on a Xeon
+8370C (4 vCPUs, f16), the median time to the first token was 3,053 ms
+before this (every request waited out the timeout) and is 52.5 ms now,
+while the model kept scoring about 40 prompts a second.
+
+**Capacity.** 64-token prompts, milliseconds of scoring per prompt in
+batches of 8 (`batch_bench`), 1 and 4 threads:
+
+| CPU | `f16` | `int8` | `bf16` |
+| --- | --- | --- | --- |
+| Xeon 8370C, Ice Lake (D4s_v5) | 84 / 45 | 53 / 29 | as `f16` |
+| Xeon 8573C, Emerald Rapids, AMX (D4s_v6) | 38 / 24 | 23 / 14 | 18 / 12 |
+
+On 4 vCPUs (2 cores) that is about 20–35 prompts a second on Ice Lake and
+70–85 with AMX at `int8` or `bf16`. A short prompt costs about one core
+for 45–85 ms at `f16` on Ice Lake.
+
+**Loading** takes 0.9–1.2 s on a Xeon 8370C with 4 threads (the file
+cached or not), for `f16` and `int8`. Allocated memory peaks at the steady
+amount (275–281 MiB for `f16`, 234–239 MiB for `int8`). The mapped model
+file adds up to about 330 MiB of resident file pages while loading, which
+the kernel can reclaim and which are released when the load ends. A policy
+reload that keeps the model's settings reuses the loaded model; one that
+changes them (`threads`, `precision`, the files) loads another while the
+old one serves.
 
 On public benchmarks the classifier scores F1 0.91 with 0.1% false
 positives on xTRam1/safe-guard-prompt-injection, and F1 0.92 on
