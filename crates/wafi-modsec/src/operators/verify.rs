@@ -65,6 +65,10 @@ impl Stepping {
 }
 
 impl Operator for VerifyCcOperator {
+    fn may_report_regex_error(&self) -> bool {
+        self.regex.backtracks()
+    }
+
     fn execute(&self, value: &str) -> OperatorResult {
         // The request's bytes: a byte that was not UTF-8 as itself
         let haystack = crate::bytes::request_bytes(value);
@@ -119,6 +123,10 @@ impl VerifySsnOperator {
 }
 
 impl Operator for VerifySsnOperator {
+    fn may_report_regex_error(&self) -> bool {
+        self.candidates.backtracks()
+    }
+
     fn execute(&self, value: &str) -> OperatorResult {
         self.candidates.first_passing(value, ssn_verify)
     }
@@ -144,6 +152,10 @@ impl VerifyCpfOperator {
 }
 
 impl Operator for VerifyCpfOperator {
+    fn may_report_regex_error(&self) -> bool {
+        self.candidates.backtracks()
+    }
+
     fn execute(&self, value: &str) -> OperatorResult {
         self.candidates.first_passing(value, cpf_verify)
     }
@@ -170,6 +182,10 @@ impl VerifySvnrOperator {
 }
 
 impl Operator for VerifySvnrOperator {
+    fn may_report_regex_error(&self) -> bool {
+        self.candidates.backtracks()
+    }
+
     fn execute(&self, value: &str) -> OperatorResult {
         self.candidates.first_passing(value, svnr_verify)
     }
@@ -243,6 +259,10 @@ struct Candidates {
 }
 
 impl Candidates {
+    fn backtracks(&self) -> bool {
+        self.regex.as_ref().is_some_and(LineRegex::backtracks)
+    }
+
     fn new(pattern: &str) -> Result<Self> {
         Ok(Self {
             regex: (!pattern.is_empty())
@@ -432,6 +452,10 @@ impl ValidateNidOperator {
 }
 
 impl Operator for ValidateNidOperator {
+    fn may_report_regex_error(&self) -> bool {
+        self.regex.backtracks()
+    }
+
     fn execute(&self, value: &str) -> OperatorResult {
         let haystack = crate::bytes::request_bytes(value);
         let haystack = &*haystack;

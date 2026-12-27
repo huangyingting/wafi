@@ -548,6 +548,12 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
 }
 
 impl Operator for RxOperator {
+    fn may_report_regex_error(&self) -> bool {
+        self.compiled
+            .get()
+            .is_some_and(|regex| regex.as_ref().is_some_and(LineRegex::backtracks))
+    }
+
     fn minimum_match_widths(&self) -> Option<(usize, usize, usize)> {
         Some(self.requirements.widths())
     }
@@ -748,6 +754,10 @@ impl RxGlobalOperator {
 }
 
 impl Operator for RxGlobalOperator {
+    fn may_report_regex_error(&self) -> bool {
+        self.rx.may_report_regex_error()
+    }
+
     fn minimum_match_widths(&self) -> Option<(usize, usize, usize)> {
         self.rx.minimum_match_widths()
     }

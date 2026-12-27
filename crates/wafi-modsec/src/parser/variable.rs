@@ -56,6 +56,11 @@ enum ExcludedMember {
 }
 
 impl TargetExclusion {
+    /// Whether its key regex runs on the backtracking matcher.
+    pub(crate) fn backtracks(&self) -> bool {
+        matches!(&self.member, Some(ExcludedMember::Regex(re)) if re.backtracks())
+    }
+
     /// Read an exclusion's text (without its `!`), one
     /// [`try_parse`](Self::try_parse) accepted.
     pub fn parse(text: &str) -> Self {

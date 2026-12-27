@@ -1331,24 +1331,25 @@ impl Transaction {
 
         // The leading rules of phase 1 that read only TX leave the same state
         // behind in every transaction that starts them with nothing in it, so
-        // that state was prepared when the ruleset loaded. A caller that wants
-        // the `setvar` effects gets them from the rules themselves.
-        let start = match ruleset.initial_state() {
-            Some(initial)
-                if phase == Phase::RequestHeaders && untouched && !self.record_setvar_effects =>
-            {
-                initial.restore(self, open_record)
-            }
-            _ => 0,
-        };
+        // that state was prepared when the ruleset loaded, and is taken over
+        // where those rules stand. A caller that wants the `setvar` effects
+        // gets them from the rules themselves.
+        let initial = ruleset
+            .initial_state()
+            .filter(|_| phase == Phase::RequestHeaders && untouched && !self.record_setvar_effects);
         let mut values = ValueCache::take();
-        let result = self.run_rules_from(rules, plans, start, phase, open_record, &mut values);
+        let result = self.run_rules_from(rules, plans, 0, phase, open_record, &mut values, initial);
         values.give_back();
         result
     }
 
     /// Run `rules`, the rules of `phase`, from the one at `start`. `plans`
     /// holds their plans by position; a rule past its end runs without one.
+    ///
+    /// `initial`, the state prepared for phase 1, stands for the prepared
+    /// rules: each run of them is taken over where it begins, instead of
+    /// being evaluated.
+    #[allow(clippy::too_many_arguments)]
     fn run_rules_from(
         &mut self,
         rules: &[CompiledRule],
@@ -1357,7 +1358,10 @@ impl Transaction {
         phase: Phase,
         open_record: &mut Option<OpenRecord>,
         values: &mut ValueCache,
+        initial: Option<&InitialState>,
     ) -> Result<()> {
+        // The first run of prepared rules not yet taken over.
+        let mut segment = 0;
         let mut chain_state = ChainState::new();
         // A chain is one logical rule: the starter's actions fire only when
         // every link matches, so matched link indices are held here until the
@@ -1419,6 +1423,16 @@ impl Transaction {
             // it stands, rather than only taking effect from the next phase.
             if self.engine_mode() == RuleEngineMode::Off {
                 return Ok(());
+            }
+
+            // A run of prepared rules: what it leaves behind is taken over,
+            // and the rules after it go on from there.
+            if let Some(run) = initial.and_then(|initial| initial.segment_at(segment, idx)) {
+                idx = initial
+                    .expect("segment of the initial state")
+                    .splice(run, self, open_record);
+                segment += 1;
+                continue;
             }
 
             let rule = &rules[idx];

@@ -361,6 +361,12 @@ pub(crate) enum LineRegex {
 }
 
 impl LineRegex {
+    /// Whether this runs on the backtracking matcher, whose searches may end
+    /// without an answer (crate::pcre's match limit).
+    pub(crate) fn backtracks(&self) -> bool {
+        matches!(self, Self::Backtrack { .. })
+    }
+
     /// `pattern` parsed and compiled with `syntax`; with the backtracking
     /// matcher when the linear-time engine refuses it and PCRE2 would take
     /// it (the linear-time engine's error then).

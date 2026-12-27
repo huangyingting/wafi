@@ -124,11 +124,18 @@ impl<R: Record> Records<R> {
         self.pending
     }
 
-    /// Start over from `pending`.
-    pub(super) fn restore(&mut self, pending: &[R]) {
-        self.pending.clear();
-        self.pending.extend_from_slice(pending);
-        self.published = OnceLock::new();
+    /// Add copies of `records`, of rules of `ruleset`, after the others.
+    pub(super) fn extend(&mut self, records: &[R], ruleset: &CompiledRuleset) {
+        match self.published.get_mut() {
+            Some(published) => published.extend(records.iter().filter_map(|r| r.publish(ruleset))),
+            None => self.pending.extend_from_slice(records),
+        }
+    }
+
+    /// How many records there are, of a transaction nobody has read from.
+    pub(super) fn pending_len(&self) -> usize {
+        debug_assert!(self.published.get().is_none());
+        self.pending.len()
     }
 }
 
@@ -207,6 +214,18 @@ impl MatchDataLog {
             }
             None => self.suffix.get_mut().unwrap().owned.append(records),
         }
+    }
+
+    /// Whether the transaction recorded anything yet, of its own or shared.
+    pub(super) fn is_empty(&mut self) -> bool {
+        self.prefix_len == 0
+            && match self.published.get_mut() {
+                Some(records) => records.is_empty(),
+                None => {
+                    let suffix = self.suffix.get_mut().unwrap();
+                    suffix.owned.is_empty() && suffix.prepared.is_empty()
+                }
+            }
     }
 
     /// How many records the transaction holds of its own.

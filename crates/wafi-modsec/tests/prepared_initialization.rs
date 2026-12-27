@@ -16,6 +16,33 @@ use wafi_modsec::ModSecurity;
 const REQUEST_READER: &str =
     "SecRule REMOTE_ADDR \"@streq no-such-address\" \"id:999999,phase:1,pass,nolog\"\n";
 
+/// A rule of the request that matches and logs, which the prepared rules are
+/// prepared around: it reads neither `TX` nor what they matched.
+const MATCHING_READER: &str = "SecRule REQUEST_METHOD \"@rx ^(?:GET|POST)$\" \"id:999998,phase:1,pass,log,msg:'a request',tag:'reader',severity:'NOTICE',ctl:requestBodyProcessor=URLENCODED\"\n";
+
+/// `rules` with [`MATCHING_READER`] after their first rule that is not part
+/// of a chain.
+fn interleaved(rules: &str) -> String {
+    let lines: Vec<&str> = rules.lines().collect();
+    let mut out = String::new();
+    let mut placed = false;
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        out.push('\n');
+        let rule = line.starts_with("SecAction") || line.starts_with("SecRule ");
+        let continues = line.trim_end().ends_with('\\')
+            || line.contains("chain")
+            || lines
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with(char::is_whitespace));
+        if !placed && rule && !continues {
+            out.push_str(MATCHING_READER);
+            placed = true;
+        }
+    }
+    out
+}
+
 /// How a transaction is started.
 #[derive(Clone, Copy, Debug)]
 enum Start {
@@ -98,6 +125,17 @@ fn run(rules: &str) -> Seen {
     for start in [Start::TxTouched, Start::BehindRequestReader] {
         let other = seen(&finish(request(&engine(rules, start), start)));
         assert_eq!(plain, other, "{start:?} differs for:\n{rules}");
+    }
+    // A rule of the request that matches, in front of the rules or among
+    // them: prepared, they show what they show evaluated in full.
+    for variant in [format!("{MATCHING_READER}{rules}"), interleaved(rules)] {
+        let engine = engine(&variant, Start::Plain);
+        let prepared = seen(&finish(request(&engine, Start::Plain)));
+        let evaluated = seen(&finish(request(&engine, Start::TxTouched)));
+        assert_eq!(
+            prepared, evaluated,
+            "prepared and evaluated differ for:\n{variant}"
+        );
     }
     plain
 }

@@ -69,6 +69,12 @@ impl KeyRegex {
         Self { source, compiled }
     }
 
+    /// Whether it runs on the backtracking matcher, whose searches may end
+    /// without an answer.
+    pub(crate) fn backtracks(&self) -> bool {
+        self.compiled.as_ref().is_ok_and(|regex| regex.backtracks())
+    }
+
     /// The expression as the rule wrote it, without its slashes.
     pub fn as_str(&self) -> &str {
         &self.source

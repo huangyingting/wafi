@@ -71,6 +71,13 @@ pub trait Operator: Send + Sync {
         false
     }
 
+    /// Whether a search may end without an answer (crate::pcre's match
+    /// limit), which the transaction records in `TX` (MSC_PCRE_ERROR): only
+    /// a pattern that runs on the backtracking matcher.
+    fn may_report_regex_error(&self) -> bool {
+        false
+    }
+
     /// Whether the operator cannot match a value with these bytes, as it
     /// holds none of its [`required_literals`](Self::required_literals).
     /// `false` promises nothing.
