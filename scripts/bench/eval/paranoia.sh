@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# E4 (docs/evaluation.md): detection against false positives at each paranoia
+# level. For PL1 to PL4 (anomaly threshold 5), each WAF engine gets a
+# variant of its benchmark configuration (made here on the proxy machine:
+# waf-pl<N>.conf and the engine configs that load it), and GoTestWAF runs
+# against it. One line per engine and level in $OUT/paranoia.jsonl: the
+# attacks blocked (true positives) and the benign texts passed (true
+# negatives): the points of each engine's ROC-style curve.
+#
+#   [RIG=7] [OUT=dir] paranoia.sh [engine...]   (default: wafi-waf nginx-waf caddy-waf)
+#
+# Envoy's WASM filter carries its own rules and is left out (its directives
+# could set the level too; not done here).
+set -uo pipefail
+source "$(dirname "$0")/env.sh"
+ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi-waf nginx-waf caddy-waf)
+LEVELS=${LEVELS:-1 2 3 4}
+rig_up
+ssh -n "$PROXY" "for n in $LEVELS; do
+  awk -v n=\$n '/^Include .*crs-setup/ { print \"SecAction \\\"id:900000,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=\" n \"\\\"\" } { print }' \
+    /etc/bench/waf.conf | sudo tee /etc/bench/waf-pl\$n.conf > /dev/null
+  sudo sed \"s|/etc/bench/waf.conf|/etc/bench/waf-pl\$n.conf|\" /etc/bench/wafi-waf.toml | sudo tee /etc/bench/wafi-pl\$n.toml > /dev/null
+  sudo sed \"s|/etc/bench/waf.conf|/etc/bench/waf-pl\$n.conf|\" /etc/bench/nginx-waf.conf | sudo tee /etc/bench/nginx-pl\$n.conf > /dev/null
+  sudo sed \"s|/etc/bench/waf.conf|/etc/bench/waf-pl\$n.conf|\" /etc/bench/Caddyfile-waf | sudo tee /etc/bench/Caddyfile-pl\$n > /dev/null
+done"
+for engine in "${ENGINES[@]}"; do
+  e=${engine%-waf}
+  for n in $LEVELS; do
+    rm -f "$OUT/gotestwaf/$e-pl$n.json"
+    OUT=$OUT "$EVAL/gotestwaf.sh" "$e-pl$n" > /dev/null 2>&1
+    [ -f "$OUT/gotestwaf/$e-pl$n.json" ] || { echo "no report for $e-pl$n" >&2; continue; }
+    jq -c --arg e "$engine" --argjson n "$n" '{kind: "paranoia", engine: $e, level: $n, score,
+        tp_score: .summary.true_positive_tests.score, tn_score: .summary.true_negative_tests.score}' \
+      "$OUT/gotestwaf/$e-pl$n.json" | tee -a "$OUT/paranoia.jsonl"
+  done
+done

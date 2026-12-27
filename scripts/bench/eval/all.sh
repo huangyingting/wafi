@@ -5,12 +5,12 @@
 #   [RIG=7] [OUT=dir] [STOP=1] all.sh [scenario...]
 #
 # Scenarios, in order (the default: all): slo hol verdicts gotestwaf
-# evasion h2spec smuggle exhaust. PLAIN and WAF override the engine lists
+# paranoia evasion h2spec smuggle exhaust ops. PLAIN and WAF override the engine lists
 # ("wafi nginx" ...). STOP=1 deallocates the rig at the end (up.sh stop).
 # A full run takes about two hours.
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
-SCENARIOS=("$@"); [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo hol verdicts gotestwaf evasion h2spec smuggle exhaust)
+SCENARIOS=("$@"); [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo hol verdicts gotestwaf paranoia evasion h2spec smuggle exhaust ops)
 read -r -a PLAIN <<< "${PLAIN:-${PLAIN_ENGINES[*]}}"
 read -r -a WAF <<< "${WAF:-${WAF_ENGINES[*]}}"
 export OUT RIG
@@ -23,6 +23,8 @@ for s in "${SCENARIOS[@]}"; do
     hol) "$EVAL/hol.sh" "${WAF[@]}" ;;
     verdicts) "$EVAL/verdicts.sh" "${WAF[@]}" ;;
     gotestwaf) "$EVAL/gotestwaf.sh" "${WAF[@]}" ;;
+    paranoia) "$EVAL/paranoia.sh" $(printf '%s\n' "${WAF[@]}" | grep -v envoy) ;;
+    ops) "$EVAL/ops.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
     evasion) "$EVAL/evasion.sh" "${WAF[@]}" ;;
     h2spec) "$EVAL/h2spec.sh" "${PLAIN[@]}" ;;
     smuggle) "$EVAL/smuggle.sh" "${PLAIN[@]}" ;;

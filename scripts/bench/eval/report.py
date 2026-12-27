@@ -111,13 +111,21 @@ def main():
                    [("alone", hol.get("alone", {})), ("beside large bodies", hol.get("loaded", {}))], "ms", False, "hol.jsonl")
 
     # 2. WAF efficacy
-    gtw = {base(r["engine"]): r for r in load(run, "gotestwaf.jsonl")}
+    # (Only the benchmark variants: paranoia.sh adds its levels' runs here too.)
+    gtw = {base(r["engine"]): r for r in load(run, "gotestwaf.jsonl") if r["engine"].endswith("-waf")}
     if gtw:
         card.table("2. WAF efficacy", "E2 GoTestWAF", [
             ("score", {e: r["score"] for e, r in gtw.items()}),
             ("attacks blocked (true positives) %", {e: r["tp_score"] for e, r in gtw.items()}),
             ("benign passed (true negatives) %", {e: r["tn_score"] for e, r in gtw.items()}),
         ], "%", True, "gotestwaf.jsonl")
+    pl = collections.defaultdict(dict)
+    for r in load(run, "paranoia.jsonl"):
+        pl[f"PL{r['level']} attacks blocked %"][base(r["engine"])] = r["tp_score"]
+        pl[f"PL{r['level']} benign passed %"][base(r["engine"])] = r["tn_score"]
+    if pl:
+        card.table("2. WAF efficacy", "E4 paranoia levels (GoTestWAF): detection against false positives",
+                   sorted(pl.items()), "%", True, "paranoia.jsonl")
     ver = {base(r["engine"]): r for r in load(run, "verdicts.jsonl")}
     if ver:
         card.table("2. WAF efficacy", "E3 production mix through the WAF", [
@@ -159,6 +167,24 @@ def main():
         card.table("3. Protocol correctness", "C2/C3 probes refused", [
             ("rejected", {e: c["rejected"] for e, c in sm.items()}),
         ], f"of {sum(next(iter(sm.values())).values())} probes", True, "smuggle.jsonl")
+
+    # 5. Operations
+    ops = load(run, "ops.jsonl")
+    if ops:
+        st = {base(r["engine"]) + ("+WAF" if r["engine"].endswith("-waf") else ""): r for r in ops if r["measure"] == "startup"}
+        card.table("5. Operations", "O3 start-up", [
+            ("seconds to serve, plain", {e: st[e]["seconds"] for e in ORDER if e in st}),
+            ("seconds to serve, with the WAF (full CRS)", {e: st[e + "+WAF"]["seconds"] for e in ORDER if e + "+WAF" in st}),
+        ], "s", False, "ops.jsonl")
+        card.table("5. Operations", "O3 idle memory", [
+            ("plain", {e: round(st[e]["rss_idle_kib"] / 1024) for e in ORDER if e in st}),
+            ("with the WAF (full CRS)", {e: round(st[e + "+WAF"]["rss_idle_kib"] / 1024) for e in ORDER if e + "+WAF" in st}),
+        ], "MiB", False, "ops.jsonl")
+        rl = {base(r["engine"]) + ("+WAF" if r["engine"].endswith("-waf") else ""): r for r in ops if r["measure"] == "reload"}
+        card.table("5. Operations", "O1 configuration reload under load (two reloads in 30 s)", [
+            ("failed requests, plain", {e: rl[e].get("failed", rl[e].get("result")) for e in ORDER if e in rl}),
+            ("failed requests, with the WAF", {e: rl[e + "+WAF"].get("failed", rl[e + "+WAF"].get("result")) for e in ORDER if e + "+WAF" in rl}),
+        ], "requests", False, "ops.jsonl")
 
     # 4. Resilience
     ex = collections.defaultdict(dict)
