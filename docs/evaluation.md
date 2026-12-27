@@ -1,0 +1,138 @@
+# Gateway + WAF evaluation: design
+
+What a gateway with a WAF must get right at the same time, and how to show
+it. Benchmarks usually measure one thing on one easy request: the most
+requests per second on a fixed GET, or a WAF's detection rate on a payload
+list. Real deployments fail where the axes meet:
+- the WAF that blocks everything also blocks customers;
+- the proxy that is fast on 1 KiB stalls behind one large upload;
+- a rate that looks fine at the median is useless at p99;
+- a parser that disagrees with the backend lets attacks through without
+  looking at them.
+
+This suite measures every engine (WaFi, nginx, HAProxy, Envoy, Caddy; with
+their WAFs: ModSecurity v3, Coraza native and in WASM) on the same rigs. A
+scorecard compares them on each axis and never folds them into one number.
+
+The existing kit (docs/proxy-benchmark.md, scripts/bench/proxies) provides
+the rigs, the per-engine configurations, saturation throughput, CRS corpus
+accuracy and the attack runs. This suite adds the scenarios below in
+`scripts/bench/eval/`.
+
+## Principles
+
+1. **SLO capacity, not saturation.** The headline throughput is the highest
+   rate an engine sustains with p99 under a target (for instance 10 ms
+   plain, 50 ms with the WAF), found by a rate sweep with wrk2, which
+   corrects coordinated omission. The full latency-against-load curve is
+   kept.
+2. **Realistic traffic.** Requests come from a model of production:
+   - browser page loads, API calls, form posts and uploads;
+   - Pareto-distributed body sizes;
+   - real header sets with cookies;
+   - multilingual text;
+   - a few percent attacks;
+   - HTTP/1.1 and HTTP/2, keep-alive and new connections.
+   Every engine receives the same seeded sequence.
+3. **Security and speed measured together.** Every throughput figure for a
+   WAF comes with its detection and false-positive figures at the same
+   configuration.
+4. **Hostile conditions are first-class.** Each attack is measured by what it
+   does to legitimate users' SLO, and by its amplification: the defender's
+   CPU seconds per attacker request or byte.
+5. **Repeatable and honest.**
+   - Pinned tool versions.
+   - Calibrated rigs, and one rig for close results.
+   - Distribution builds stated (OpenSSL versions and so on).
+   - Every number traceable to raw output.
+   - The scorecard also lists where WaFi does not lead.
+
+## Axes and scenarios
+
+### 1. Performance under realistic load
+
+| ID | Scenario | Metric |
+| --- | --- | --- |
+| P1 | SLO capacity, plain proxy: production mix (1), rate sweep | max requests/s at p99 ≤ 10 ms; latency curve |
+| P2 | SLO capacity, WAF at PL1 and PL2, same mix | max requests/s at p99 ≤ 50 ms; CPU µs per request |
+| P3 | Head-of-line isolation: small requests at a fixed rate while 5% of the traffic is 64 KiB to 1 MiB bodies | p99 of the small requests, against P2 with no large bodies |
+| P4 | Connection churn: new TLS connections a second, and session resumption | handshakes/s, resumption share |
+| P5 | Many connections: 10k, 50k, 100k idle and active | memory per connection, accept latency |
+| P6 | Scale-up: 1, 2, 4, 8, 16 cores (taskset, or VM sizes) | throughput per core, scaling efficiency |
+| P7 | Efficiency and cost | requests per CPU-second, per GiB, US$ per billion requests at Azure Spot and list prices |
+| P8 | Large objects: 1 MiB to 1 GiB, both directions, through the WAF too | CPU per GB, time to first byte, memory |
+
+(1) The production mix: 60% browser GET with query and cookies, 20% JSON API
+(about 0.5–8 KiB), 8% form POST, 5% multipart upload (Pareto, 64 KiB to
+8 MiB), 5% static assets, 2% attacks from the attack corpus. Written once
+as a seeded request file. Replayed with wrk2 for HTTP/1.1 and h2load for
+HTTP/2, so engines see identical sequences.
+
+### 2. WAF efficacy
+
+| ID | Scenario | Metric |
+| --- | --- | --- |
+| E1 | CRS regression corpus, strict (PL4, threshold 1) and default (PL1, threshold 5) | attacks reaching the backend; benign blocked |
+| E2 | GoTestWAF (Wallarm): its attack sets with encodings and placements, its true-negative set, and API styles (REST, GraphQL, gRPC, SOAP, XML-RPC) | GoTestWAF score; true-positive and true-negative rates per class |
+| E3 | Real benign traffic: the production mix's legitimate requests plus a multilingual and technical corpus (code snippets, SQL in prose, Markdown, JSON with HTML, CJK and emoji) | false-positive rate per million requests |
+| E4 | Detection against false-positive curve: PL1 to PL4, thresholds 5 to 20 | ROC-style points: where each engine can be tuned |
+| E5 | Evasion and parser discrepancy (the WAFFLED class): the same payloads through multipart variants (boundaries, charsets, duplicate fields, quoted-printable), JSON variants (unicode escapes, duplicate keys, deep nesting, numbers as strings), encodings (double URL, overlong UTF-8, mixed case), parameter pollution, gzip request bodies, chunked bodies | detection rate per technique |
+| E6 | Body-size coverage: attacks placed at 1 KiB, 64 KiB, 1 MiB and 8 MiB into a body | detected or not; what each engine's limits do (inspect, skip, reject) |
+
+### 3. Protocol correctness and smuggling
+
+| ID | Scenario | Metric |
+| --- | --- | --- |
+| C1 | h2spec (HTTP/2, RFC 9113 and HPACK) | conformance cases passed |
+| C2 | Request smuggling: CL.TE, TE.CL, TE.TE with obfuscated Transfer-Encoding, H2.CL and H2.TE downgrades, CRLF injection (smuggler and custom probes against an echo backend that records raw requests) | probes the proxy forwards ambiguously (should be 0) |
+| C3 | HTTP/1.1 edge cases: obs-fold, NUL and bare CR in headers, oversized header lines and counts, duplicate Host and Content-Length, absolute-form targets | rejected, normalised, or passed; differences from RFC 9112 |
+| C4 | TLS (testssl.sh) | protocol and cipher grade, known vulnerabilities |
+
+### 4. Resilience (attack.sh, extended)
+
+The probe is legitimate traffic at a fixed rate, judged against the SLO.
+
+| ID | Attack | Metric |
+| --- | --- | --- |
+| R1 | HTTP flood and TLS handshake flood (existing) | legitimate SLO kept; amplification |
+| R2 | Slowloris, slow POST, **slow read** (a client that reads responses one byte at a time) | connections held; memory; legitimate SLO |
+| R3 | HTTP/2: Rapid Reset, MadeYouReset, CONTINUATION, HPACK, PING and SETTINGS floods, **zero-window** stalls | same |
+| R4 | WAF CPU exhaustion: many-argument bodies, deep JSON, 10,000-part multipart, gzip bombs in request bodies, ReDoS candidates | CPU per attacker request; legitimate SLO |
+| R5 | Backend trouble: slow, flapping, 5xx-ing and black-holing upstreams | error rate and latency seen by clients; recovery time |
+
+### 5. Operations
+
+| ID | Scenario | Metric |
+| --- | --- | --- |
+| O1 | Configuration reload under load | dropped or failed requests; latency spike |
+| O2 | Rule update under load (a new CRS release) | the same, and time to take effect |
+| O3 | Start-up: time to serve, and memory, with and without full CRS | seconds, MiB; rule compile time |
+| O4 | Soak: 1 hour at 70% of SLO capacity | drift in p99, memory, open files |
+
+### 6. LLM gateway (WaFi only; others have no counterpart)
+
+| ID | Scenario | Metric |
+| --- | --- | --- |
+| L1 | Streaming completions through the gateway (mock upstream) | added time to first token, inter-token jitter, streams per core |
+| L2 | Prompt-injection classifier | p50 and p99 latency per prompt length, prompts/s per core, verdict agreement |
+
+## Scorecard
+
+`eval/report.py` writes one page:
+- each axis's table, with the winner of each row marked;
+- a per-axis summary: wins, ties within the rig spread, losses;
+- the raw-output path for every number.
+
+Nothing is averaged across axes: a WAF that is fast because it inspects less
+shows up in section 2 beside its speed.
+
+## Order of implementation
+
+1. P1, P2, P3 (the production mix and SLO capacity), E2 (GoTestWAF), C1
+   (h2spec): the largest gaps in what is measured today.
+2. E5 and E6 (evasion and body coverage), C2 and C3 (smuggling), R2 slow
+   read and R4 (WAF exhaustion).
+3. P4 to P8, E3 and E4, O1 to O4, R5, L1 and L2.
+
+Each scenario is a script with a fixed seed and pinned tools. `eval/all.sh`
+runs every scenario on the rigs scripts/bench/proxies creates.
