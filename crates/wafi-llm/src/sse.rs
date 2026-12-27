@@ -222,6 +222,41 @@ impl SseProcessor {
         }
     }
 
+    /// [`push`](Self::push) for an owned chunk, with the same result: with no
+    /// output filter and nothing buffered, the chunk's whole events that are
+    /// all forwarded (the usual token chunk) go out as a slice of it, without
+    /// a copy; a partial event at its end is buffered as `push` would.
+    pub fn push_bytes(&mut self, chunk: Bytes) -> Option<Bytes> {
+        if self.filter.is_some() || !self.bom_checked || !self.buffer.is_empty() {
+            return self.push(&chunk);
+        }
+        // Set once an event is hidden: from then on the kept ones are copied.
+        let mut copied: Option<BytesMut> = None;
+        let mut start = 0;
+        while let Some((at, len)) = find_event_end(&chunk[start..]) {
+            let end = start + at + len;
+            let kept = self.keep(&chunk[start..start + at]);
+            match (&mut copied, kept) {
+                (None, true) => {}
+                (None, false) => {
+                    let mut out = BytesMut::with_capacity(chunk.len());
+                    out.extend_from_slice(&chunk[..start]);
+                    copied = Some(out);
+                }
+                (Some(out), true) => out.extend_from_slice(&chunk[start..end]),
+                (Some(_), false) => {}
+            }
+            start = end;
+        }
+        if start < chunk.len() {
+            self.buffer.extend_from_slice(&chunk[start..]);
+        }
+        match copied {
+            Some(out) => (!out.is_empty()).then(|| out.freeze()),
+            None => (start > 0).then(|| chunk.slice(..start)),
+        }
+    }
+
     /// Feed upstream bytes; returns complete events to forward (may be empty).
     pub fn push(&mut self, chunk: &[u8]) -> Option<Bytes> {
         self.buffer.extend_from_slice(chunk);
@@ -263,8 +298,9 @@ impl SseProcessor {
             // closed even if the trailing event is a hidden `usage` chunk.
             return true;
         }
-        // Cheap pre-filter: only events mentioning usage need parsing.
-        if memchr_contains(event, b"\"usage\"") {
+        // Cheap pre-filter: only events with a usage value need parsing
+        // (each token chunk of a stream that reports usage has `"usage":null`).
+        if memchr_contains(event, b"\"usage\"") && !usage_keys_all_null(event) {
             let parsed = parse_sse_event(event);
             if !parsed.data_lines.is_empty() {
                 let data = parsed.join_data();
@@ -471,17 +507,15 @@ fn write_sse_event(other_lines: &[&[u8]], data: &[u8], out: &mut BytesMut) {
 fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0;
     while i < buf.len() {
+        // Jump to the next line ending.
+        i += wafi_common::find::byte2(b'\n', b'\r', &buf[i..])?;
         let first_len = match buf[i] {
             b'\n' => 1,
-            b'\r' => {
+            _ => {
                 if i + 1 >= buf.len() {
                     return None;
                 }
                 if buf[i + 1] == b'\n' { 2 } else { 1 }
-            }
-            _ => {
-                i += 1;
-                continue;
             }
         };
         let next = i + first_len;
@@ -507,7 +541,29 @@ fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
 }
 
 fn memchr_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
+    wafi_common::find::sub(haystack, needle).is_some()
+}
+
+/// Whether every `"usage"` key in `event` has the value `null`, as in each
+/// token chunk of a stream that reports usage at its end: such an event
+/// carries no usage and needs no parse. (A raw `"usage"` followed by `:` is
+/// a key: quotes inside JSON strings are escaped.)
+fn usage_keys_all_null(event: &[u8]) -> bool {
+    for at in wafi_common::find::sub_iter(event, b"\"usage\"") {
+        let rest = event[at + 7..].trim_ascii_start();
+        let Some(rest) = rest.strip_prefix(b":") else {
+            continue;
+        };
+        let rest = rest.trim_ascii_start();
+        let null = rest.starts_with(b"null")
+            && rest
+                .get(4)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        if !null {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -517,6 +573,51 @@ mod tests {
     const CHUNK: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n";
     const USAGE: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":5,\"total_tokens\":8}}\n\n";
     const DONE: &str = "data: [DONE]\n\n";
+
+    /// `push_bytes` gives what `push` gives, the same usage and token count,
+    /// for every split of a stream into two chunks: token chunks with
+    /// `"usage":null`, the usage chunk (hidden or forwarded), CRLF events, a
+    /// comment, `[DONE]`, and a leading BOM.
+    #[test]
+    fn push_bytes_matches_push_at_every_split() {
+        let stream = format!(
+            "\u{feff}{CHUNK}data: {{\"choices\":[{{\"delta\":{{\"content\":\"x\"}}}}],\"usage\" : null}}\r\n\r\n: ping\n\n{USAGE}{DONE}"
+        );
+        let bytes = stream.as_bytes();
+        for forward in [false, true] {
+            for split in 0..=bytes.len() {
+                let run = |owned: bool| {
+                    let mut p = SseProcessor::new(forward);
+                    let mut out = Vec::new();
+                    for part in [&bytes[..split], &bytes[split..]] {
+                        let got = if owned {
+                            p.push_bytes(Bytes::copy_from_slice(part))
+                        } else {
+                            p.push(part)
+                        };
+                        out.extend_from_slice(got.as_deref().unwrap_or_default());
+                    }
+                    out.extend_from_slice(p.finish().as_deref().unwrap_or_default());
+                    (out, p.usage, p.estimated_completion_tokens())
+                };
+                assert_eq!(run(true), run(false), "forward {forward}, split {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn usage_keys_all_null_reads_only_null_usage_keys() {
+        assert!(usage_keys_all_null(br#"data: {"usage":null}"#));
+        assert!(usage_keys_all_null(br#"data: {"usage" :  null, "x": 1}"#));
+        assert!(usage_keys_all_null(br#"data: {"note":"usage"}"#));
+        assert!(!usage_keys_all_null(
+            br#"data: {"usage":{"prompt_tokens":1}}"#
+        ));
+        assert!(!usage_keys_all_null(br#"data: {"usage":nullish}"#));
+        assert!(!usage_keys_all_null(
+            br#"data: {"a":{"usage":null},"usage":{"x":1}}"#
+        ));
+    }
 
     #[test]
     fn hides_injected_usage_chunk() {

@@ -1053,10 +1053,62 @@ async fn attempt(
     // Until the stream finishes cleanly, assume the client went away.
     fin.record.outcome = "client_disconnected".into();
 
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let idle = timeouts.idle();
     let deadline = tokio::time::Instant::from_std(fin.started + timeouts.total());
     let filter = guard.and_then(|g| g.stream_filter(matches!(endpoint, Endpoint::Chat)));
+    let body = if filter.as_ref().is_some_and(|f| f.checks_harm()) {
+        // Content Safety waits on a service mid-stream: a task of its own.
+        stream_in_task(
+            llm,
+            fin,
+            upstream,
+            chunks,
+            first,
+            filter,
+            client_wants_usage,
+            idle,
+            deadline,
+        )
+    } else {
+        Body::new(LlmStream::new(
+            llm.clone(),
+            fin,
+            upstream,
+            chunks,
+            first,
+            filter,
+            client_wants_usage,
+            idle,
+            deadline,
+        ))
+    };
+
+    let mut out = Response::builder()
+        .status(200)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no");
+    if let Some(id) = request_id {
+        out = out.header("x-request-id", id);
+    }
+    Ok(out.body(body).unwrap())
+}
+
+/// The stream copied by a task of its own, through a channel: for Content
+/// Safety, whose checks of the output wait on a service ([`deliver`]).
+#[allow(clippy::too_many_arguments)]
+fn stream_in_task(
+    llm: &Arc<Llm>,
+    fin: Finalizer,
+    upstream: Upstream,
+    mut chunks: wafi_http::client::BytesStream,
+    first: Bytes,
+    filter: Option<crate::guard::StreamFilter>,
+    client_wants_usage: bool,
+    idle: std::time::Duration,
+    deadline: tokio::time::Instant,
+) -> Body {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let task_llm = llm.clone();
     tokio::spawn(async move {
         // Holds the node's in-flight slot until the stream ends.
@@ -1141,17 +1193,230 @@ async fn attempt(
         // Dropping `chunks` here closes the backend connection, which makes
         // vLLM abort the generation when the client disconnected.
     });
+    Body::from_channel(rx)
+}
 
-    let mut out = Response::builder()
-        .status(200)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("x-accel-buffering", "no");
-    if let Some(id) = request_id {
-        out = out.header("x-request-id", id);
+/// Most output gathered for one write to the client.
+const STREAM_WRITE_MAX: usize = 64 * 1024;
+
+/// A streamed completion's body, read from the backend as the client takes
+/// it, in the connection's own task: no task and channel between them, and
+/// every event that has arrived by then goes out in one write (none is held
+/// back for more). The output filter (without Content Safety) runs on the
+/// way. When the stream ends, fails, times out, or the client goes away (the
+/// body is dropped), the request is finalized as the copying task did.
+struct LlmStream {
+    chunks: wafi_http::client::BytesStream,
+    sse: SseProcessor,
+    fin: Option<Finalizer>,
+    llm: Arc<Llm>,
+    /// Holds the node's in-flight slot until the stream ends; dropped then,
+    /// with `chunks`, which closes the backend connection.
+    upstream: Option<Upstream>,
+    idle: std::time::Duration,
+    /// When the backend last sent something; the idle timer is set from it
+    /// only when it fires, not reset for every token.
+    last_data: tokio::time::Instant,
+    idle_timer: std::pin::Pin<Box<tokio::time::Sleep>>,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    /// Output not yet handed to the client.
+    out: bytes::BytesMut,
+    /// Output to hand over before `out`: a chunk forwarded without a copy.
+    whole: Option<Bytes>,
+    done: bool,
+}
+
+impl LlmStream {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        llm: Arc<Llm>,
+        fin: Finalizer,
+        upstream: Upstream,
+        chunks: wafi_http::client::BytesStream,
+        first: Bytes,
+        filter: Option<crate::guard::StreamFilter>,
+        client_wants_usage: bool,
+        idle: std::time::Duration,
+        deadline: tokio::time::Instant,
+    ) -> Self {
+        let mut sse = SseProcessor::new(client_wants_usage);
+        sse.filter = filter;
+        let now = tokio::time::Instant::now();
+        let mut stream = Self {
+            chunks,
+            sse,
+            fin: Some(fin),
+            llm,
+            upstream: Some(upstream),
+            idle,
+            last_data: now,
+            idle_timer: Box::pin(tokio::time::sleep_until(now + idle)),
+            deadline: Box::pin(tokio::time::sleep_until(deadline)),
+            out: bytes::BytesMut::new(),
+            whole: None,
+            done: false,
+        };
+        stream.take(first);
+        stream
     }
-    let body = Body::from_channel(rx);
-    Ok(out.body(body).unwrap())
+
+    /// Run a chunk from the backend through the processor.
+    fn take(&mut self, chunk: Bytes) {
+        self.last_data = tokio::time::Instant::now();
+        if let Some(out) = self.sse.push_bytes(chunk) {
+            if self.whole.is_none() && self.out.is_empty() {
+                self.whole = Some(out);
+            } else {
+                if let Some(whole) = self.whole.take() {
+                    self.out.extend_from_slice(&whole);
+                }
+                self.out.extend_from_slice(&out);
+            }
+        }
+        if self.sse.stopped() {
+            // Output protection withheld the rest; end the stream (and the
+            // generation, by closing the backend connection).
+            self.out.extend_from_slice(b"data: [DONE]\n\n");
+            self.end("content_filter");
+        }
+    }
+
+    fn pending(&self) -> usize {
+        self.whole.as_ref().map_or(0, Bytes::len) + self.out.len()
+    }
+
+    /// The stream is over: its outcome, the client told why if the backend
+    /// failed, and the request finalized.
+    fn end(&mut self, outcome: &str) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if let Some(fin) = self.fin.as_mut() {
+            fin.record.outcome = outcome.into();
+        }
+        if matches!(outcome, "timeout" | "upstream_error") {
+            let event = format!(
+                "data: {}\n\n",
+                json!({"error": {"message": "the model backend stopped responding", "type": "server_error", "code": outcome}})
+            );
+            if let Some(whole) = self.whole.take() {
+                self.out.extend_from_slice(&whole);
+            }
+            self.out.extend_from_slice(event.as_bytes());
+        }
+        self.finalize();
+        // Closes the backend connection and frees the node's slot.
+        self.upstream = None;
+    }
+
+    /// What the copying task did once the stream was over: the output
+    /// report audited, the usage settled, the request recorded.
+    fn finalize(&mut self) {
+        let Some(mut fin) = self.fin.take() else {
+            return;
+        };
+        if let Some(report) = self
+            .sse
+            .filter
+            .as_ref()
+            .map(|f| &f.report)
+            .filter(|r| !r.is_empty())
+        {
+            let action = if self.sse.stopped() {
+                "block"
+            } else {
+                report.action()
+            };
+            audit_llm(
+                &self.llm.app,
+                &fin.record,
+                "llm_output",
+                action,
+                &report.summary(),
+            );
+            note_security(&mut fin.record, format!("output:{}", report.summary()));
+        }
+        fin.usage = self.sse.usage.or_else(|| {
+            Some(Usage {
+                prompt_tokens: fin.est_prompt_tokens,
+                completion_tokens: self.sse.estimated_completion_tokens(),
+            })
+        });
+    }
+}
+
+impl Drop for LlmStream {
+    fn drop(&mut self) {
+        // The client went away (its outcome is already
+        // "client_disconnected"), or the stream ended.
+        self.finalize();
+    }
+}
+
+impl http_body::Body for LlmStream {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, std::io::Error>>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        if !this.done && this.deadline.as_mut().poll(cx).is_ready() {
+            this.end("timeout");
+        }
+        // Everything the backend has sent by now, up to one write's worth.
+        while !this.done && this.pending() < STREAM_WRITE_MAX {
+            match wafi_common::future::Stream::poll_next(std::pin::Pin::new(&mut this.chunks), cx) {
+                Poll::Ready(Some(Ok(chunk))) => this.take(chunk),
+                Poll::Ready(Some(Err(_))) => this.end("upstream_error"),
+                Poll::Ready(None) => {
+                    if let Some(rest) = this.sse.finish() {
+                        if let Some(whole) = this.whole.take() {
+                            this.out.extend_from_slice(&whole);
+                        }
+                        this.out.extend_from_slice(&rest);
+                    }
+                    if this.sse.stopped() {
+                        this.out.extend_from_slice(b"data: [DONE]\n\n");
+                        this.end("content_filter");
+                    } else {
+                        this.end("completed");
+                    }
+                }
+                Poll::Pending => {
+                    if this.pending() == 0 {
+                        // Idle: has the backend been silent too long?
+                        while this.idle_timer.as_mut().poll(cx).is_ready() {
+                            let due = this.last_data + this.idle;
+                            if tokio::time::Instant::now() >= due {
+                                this.end("timeout");
+                                break;
+                            }
+                            this.idle_timer.as_mut().reset(due);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(whole) = this.whole.take() {
+            return Poll::Ready(Some(Ok(http_body::Frame::data(whole))));
+        }
+        if !this.out.is_empty() {
+            return Poll::Ready(Some(Ok(http_body::Frame::data(this.out.split().freeze()))));
+        }
+        if this.done {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done && self.pending() == 0
+    }
 }
 
 /// Pass filtered stream output to the client: at once, or, when Content

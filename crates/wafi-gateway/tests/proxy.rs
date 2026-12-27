@@ -522,3 +522,57 @@ async fn models_endpoint_lists_routable_models() {
         .unwrap();
     assert_eq!(body["data"][0]["id"], "m");
 }
+
+/// A backend that answers a streamed completion with one event, then either
+/// goes silent (`stall`) or breaks its chunked framing.
+async fn spawn_faulty_stream(stall: bool) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = socket.read(&mut buf).await;
+                let event =
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n",
+                    event.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                if stall {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                } else {
+                    let _ = socket.write_all(b"zz\r\nnot a chunk\r\n").await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A stream the backend stops feeding (silent past the idle timeout) or
+/// breaks ends with an error event naming why, and frees the node's slot.
+#[tokio::test]
+async fn a_stream_the_backend_stops_feeding_ends_with_an_error_event() {
+    for (stall, code) in [(true, "timeout"), (false, "upstream_error")] {
+        let addr = spawn_faulty_stream(stall).await;
+        let gw = spawn_gateway(20).await;
+        gw.put_nodes(1, vec![node("a", addr, "m", RouteState::Ready)])
+            .await;
+        let resp = gw
+            .chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = collect_stream(resp).await;
+        assert!(body.contains("\"content\":\"hi\""), "{code}: {body}");
+        assert!(
+            body.contains(&format!("\"code\":\"{code}\"")),
+            "{code}: {body}"
+        );
+        assert_eq!(gw.llm.nodes.nodes()[0].inflight(), 0, "{code}");
+    }
+}
