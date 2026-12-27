@@ -31,6 +31,8 @@ wafi-modsec = { path = "../wafi-modsec" }
 aws-lc-rs = "1"
 # Descriptor passing to a successor process (handoff.rs).
 libc = "0.2"
+# Per-core listening sockets (SO_REUSEPORT, handoff.rs).
+socket2 = { version = "0.6", features = ["all"] }
 # HTTP/3 (QUIC).
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 h3 = "0.0.9"

@@ -516,7 +516,15 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
 
     // Listening sockets: taken over from a predecessor when there is one.
     // Copies of their descriptors stay here for a successor.
-    let public = handoff::listener("public", config.listen)?;
+    // The public listener: one socket a core with per-core runtimes
+    // (SO_REUSEPORT; edge::accept_loops).
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let loops = if config.edge.per_core_runtime {
+        cores
+    } else {
+        1
+    };
+    let public = handoff::listener_group("public", config.listen, loops)?;
     let admin = handoff::listener("admin", config.admin_listen)?;
     let redirect = config
         .http_redirect_listen
@@ -536,18 +544,22 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     for (tcp, name) in config.tcp.iter().zip(&tcp_names) {
         tcp_listeners.push((tcp.clone(), handoff::listener(name, tcp.listen)?));
     }
-    let mut sockets: Vec<(&str, std::os::fd::OwnedFd)> = vec![
-        ("public", public.try_clone()?.into()),
-        ("admin", admin.try_clone()?.into()),
-    ];
+    let mut sockets: Vec<(String, std::os::fd::OwnedFd)> = Vec::new();
+    for (i, member) in public.iter().enumerate() {
+        sockets.push((
+            handoff::group_member("public", i),
+            member.try_clone()?.into(),
+        ));
+    }
+    sockets.push(("admin".into(), admin.try_clone()?.into()));
     if let Some(r) = &redirect {
-        sockets.push(("redirect", r.try_clone()?.into()));
+        sockets.push(("redirect".into(), r.try_clone()?.into()));
     }
     if let Some(u) = &http3 {
-        sockets.push(("http3", u.try_clone()?.into()));
+        sockets.push(("http3".into(), u.try_clone()?.into()));
     }
     for ((_, listener), name) in tcp_listeners.iter().zip(&tcp_names) {
-        sockets.push((name, listener.try_clone()?.into()));
+        sockets.push((name.to_string(), listener.try_clone()?.into()));
     }
 
     // Stopping: SIGTERM, or a successor having taken over.
@@ -697,7 +709,8 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         }));
     }
     handoff::announce_ready();
-    crate::edge::serve_public(app, crate::public_service(gw), public, tls, public_stop).await?;
+    crate::edge::serve_public_group(app, crate::public_service(gw), public, tls, public_stop)
+        .await?;
     admin_task.await??;
     for task in tcp_tasks {
         let _ = task.await;

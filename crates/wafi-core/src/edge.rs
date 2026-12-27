@@ -1327,6 +1327,20 @@ pub async fn serve_public(
     tls: Option<TlsSetup>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    serve_public_group(app, service, vec![listener], tls, stop).await
+}
+
+/// [`serve_public`] on a group of sockets bound to the same address
+/// ([`crate::handoff::listener_group`]): with per-core runtimes each core
+/// accepts from a socket of its own.
+pub async fn serve_public_group(
+    app: Arc<App>,
+    service: impl Into<crate::PublicService>,
+    listeners: Vec<std::net::TcpListener>,
+    tls: Option<TlsSetup>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!listeners.is_empty(), "no listening socket");
     let service = service.into();
     let edge = app.config.edge.clone();
     let limiter = ConnectionLimiter::new(
@@ -1381,7 +1395,7 @@ pub async fn serve_public(
     };
     let h2 = h2_server_config(&edge);
     let h1 = h1_server_config(&edge);
-    let listen = listener.local_addr()?;
+    let listen = listeners[0].local_addr()?;
     let flooded = app
         .metrics
         .connections_closed
@@ -1409,7 +1423,7 @@ pub async fn serve_public(
             accept_loops(
                 app,
                 service.clone(),
-                listener,
+                listeners,
                 acceptor,
                 h1,
                 h2,
@@ -1443,7 +1457,7 @@ pub async fn serve_public(
             accept_loops(
                 app,
                 service.clone(),
-                listener,
+                listeners,
                 acceptor,
                 h1,
                 h2,
@@ -1458,13 +1472,15 @@ pub async fn serve_public(
 
 /// The accept loop on this runtime, or (`edge.per_core_runtime`) one per
 /// core, each on a single-threaded runtime of its own thread, taking
-/// connections from the same socket: a connection and the tasks it spawns
-/// (its upstream connections) stay on one core, as with nginx's workers.
+/// connections from a socket of its own when `listeners` is a SO_REUSEPORT
+/// group, else all from the one socket: a connection and the tasks it
+/// spawns (its upstream connections) stay on one core, as with nginx's
+/// workers.
 #[allow(clippy::too_many_arguments)]
 async fn accept_loops<A>(
     app: Arc<App>,
     service: crate::PublicService,
-    listener: std::net::TcpListener,
+    listeners: Vec<std::net::TcpListener>,
     acceptor: EdgeAcceptor<A>,
     h1: wafi_http::h1::server::ServerConfig,
     h2: wafi_http::h2::server::H2ServerConfig,
@@ -1485,8 +1501,13 @@ where
         .iter()
         .any(|s| s.client_certs.is_some() || s.forward_client_cert);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut listeners = listeners.into_iter();
+    let first = listeners.next().expect("serve_public_group checks");
+    let mut own: Vec<std::net::TcpListener> = listeners.collect();
     if !app.config.edge.per_core_runtime || cores <= 1 {
-        let listener = tokio::net::TcpListener::from_std(listener)?;
+        // (The others, if any, close: one loop takes every connection.)
+        drop(own);
+        let listener = tokio::net::TcpListener::from_std(first)?;
         return accept_loop(
             service,
             tls_details,
@@ -1500,10 +1521,18 @@ where
         )
         .await;
     }
-    tracing::info!(threads = cores, "serving on one runtime per core");
+    // A socket a core where there is a group (SO_REUSEPORT: the kernel
+    // spreads connections over the cores' accept queues); otherwise every
+    // core takes from the one socket.
+    own.insert(0, first);
+    tracing::info!(
+        threads = cores,
+        sockets = own.len(),
+        "serving on one runtime per core"
+    );
     let mut finished = Vec::with_capacity(cores);
     for i in 0..cores {
-        let listener = listener.try_clone()?;
+        let listener = own[i % own.len()].try_clone()?;
         let (service, acceptor, flooded, stop) = (
             service.clone(),
             acceptor.clone(),
