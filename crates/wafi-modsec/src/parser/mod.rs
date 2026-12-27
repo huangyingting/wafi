@@ -965,11 +965,22 @@ impl Parser {
         let own = if self.peek_quoted(lexer) {
             let actions_str = self.expect_quoted_argument(lexer, "SecRule actions")?;
             action::parse_actions(&actions_str)?
+        } else if self.peek_more_arguments(lexer) {
+            // v3 reads one action left unquoted (`... "@rx x" chain`, as CRS
+            // 3.0's Drupal exclusions write), but not a list of them.
+            let action = self.expect_argument(lexer, "SecRule actions")?;
+            if action.contains(',') {
+                return Err(Error::parse(
+                    "SecRule's actions are a list here: quote them",
+                    self.location.to_string(),
+                ));
+            }
+            action::parse_actions(&action)?
         } else {
             Vec::new()
         };
-        // Anything after the actions on the line (actions left unquoted, an
-        // operator left unquoted) is not a rule v3 reads either.
+        // Anything after the actions on the line (an operator left unquoted)
+        // is not a rule v3 reads either.
         if self.peek_more_arguments(lexer) {
             return Err(Error::parse(
                 "SecRule takes variables, an operator and actions, each quoted where it \

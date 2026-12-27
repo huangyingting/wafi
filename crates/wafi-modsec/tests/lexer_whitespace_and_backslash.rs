@@ -125,3 +125,61 @@ fn stray_backslashes_are_ignored() {
         assert_eq!(matched_rules(&rules), ["701", "702"], "{rules:?}");
     }
 }
+
+/// What libmodsecurity v3.0.12 loads, case by case (checked with nginx and
+/// its ModSecurity module): a comment whose text starts with `Sec` (after
+/// the `#` and any blanks) and ends with a backslash goes on over the lines
+/// the backslashes continue; other comments end at their line. CRS 2's setup
+/// file comments out whole multi-line directives so.
+#[test]
+fn a_commented_out_directive_continues_as_v3_reads_it() {
+    let cases = [
+        ("#SecAction \\\n  \"id:703,phase:1,pass\"", vec!["702"]),
+        (
+            "#SecAction \\\n  \"id:703,\\\n  phase:1\" \\\n  SecAction \"id:704,phase:1,pass\"",
+            vec!["702"],
+        ),
+        (
+            "# SecRule ARGS \\\nSecAction \"id:703,phase:1,pass\"",
+            vec!["702"],
+        ),
+        (
+            "  #SecActionX \\\nSecAction \"id:703,phase:1,pass\"",
+            vec!["702"],
+        ),
+        (
+            "# a note \\\nSecAction \"id:703,phase:1,pass\"",
+            vec!["703", "702"],
+        ),
+        (
+            "#secaction \\\nSecAction \"id:703,phase:1,pass\"",
+            vec!["703", "702"],
+        ),
+        (
+            "##SecAction \\\nSecAction \"id:703,phase:1,pass\"",
+            vec!["703", "702"],
+        ),
+        (
+            "#SecAction\nSecAction \"id:703,phase:1,pass\"",
+            vec!["703", "702"],
+        ),
+    ];
+    for (comment, want) in cases {
+        let rules = format!("{comment}\n{LAST}");
+        assert_eq!(matched_rules(&rules), want, "{comment:?}");
+    }
+}
+
+/// v3 reads one action left unquoted (CRS 3.0's Drupal exclusions end a
+/// chained rule with `\` and `chain` on the next line), not a list of them.
+#[test]
+fn one_unquoted_action_is_read_as_v3_reads_it() {
+    let rules = "SecRule REQUEST_METHOD \"@streq GET\" \"id:705,phase:1,pass,chain\"\n\
+                 SecRule REQUEST_URI \"@rx ^/$\" \\\n    chain\n\
+                 SecRule REQUEST_PROTOCOL \"@streq HTTP/1.1\" \\\n    ctl:ruleRemoveById=702\n";
+    assert_eq!(matched_rules(&format!("{rules}{LAST}")), ["705"]);
+    for list in ["id:706,phase:1,pass", "id:706, phase:1"] {
+        let rules = format!("SecRule REQUEST_URI \"@rx x\" {list}");
+        assert!(ModSecurity::from_string(&rules).is_err(), "{list}");
+    }
+}

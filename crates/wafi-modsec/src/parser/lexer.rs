@@ -1064,10 +1064,22 @@ impl<'a> Lexer<'a> {
                     });
                 }
                 '#' => {
-                    // Comment - skip to end of line
+                    // Comment - skip to end of line. As v3's scanner, a
+                    // commented-out directive (`#SecAction \`, `# SecRule
+                    // ARGS \`: `Sec` after the `#` and any blanks) goes on
+                    // over the lines its trailing backslashes continue, as
+                    // CRS 2's setup file comments out whole directives.
+                    let directive = self.source[self.offset + 1..]
+                        .trim_start_matches([' ', '\t'])
+                        .starts_with("Sec");
+                    let mut last = '#';
                     while let Some(c) = self.peek() {
                         if is_line_terminator(c) {
                             self.advance_separator();
+                            if directive && last == '\\' {
+                                last = c;
+                                continue;
+                            }
                             break;
                         }
                         if c == '\r'
@@ -1079,6 +1091,7 @@ impl<'a> Lexer<'a> {
                             self.at_logical_line_start = true;
                             break;
                         }
+                        last = c;
                         self.advance();
                     }
                     return Some(Token {
