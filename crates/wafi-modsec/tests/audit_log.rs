@@ -5115,3 +5115,124 @@ fn pass22_audit_multipart_cd_span_invariants() {
         }
     }
 }
+
+/// Pass-23 adversarial multipart audit-redaction invariants (Alerts 7 & 8):
+/// - E23-1: `long_preamble_fallback` (>256-byte boundary) sets `found_strict`
+///   and `found_lf` for non-closing boundaries preceded by bare `\n` or bare
+///   `\r` (matching the main loop's first line-start boundary rules) while still
+///   requiring proper preceding line endings on closing `--boundary--`.
+/// - E23-2: Repeated `\x0b`/`\x0c`-prefixed `Content-Disposition` lines where
+///   the second is colon-less + folded ` : ...` are tracked as both a fresh
+///   standalone span (`ctrl_reset_*`) and a folded continuation (`ctrl_*`).
+#[test]
+fn pass23_audit_multipart_cd_span_invariants() {
+    let dir = scratch("pass23");
+    let log = dir.join("p23-multipart.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p23\" \"id:232300,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let long_b = format!("P23LONG{}", "B".repeat(265));
+    let long_ct = format!("multipart/form-data; boundary={long_b}");
+
+    type AuditCase<'a> = (&'a str, Vec<String>, Vec<u8>, Vec<&'a str>);
+    let cases: Vec<AuditCase<'_>> = vec![
+        // E23-1a: >256-byte boundary after bare `\n` following an unclosed CD filename.
+        (
+            "E23-1a >256B boundary after bare LF in strict CRLF part",
+            vec![long_ct.clone()],
+            format!(
+                "Content-Disposition: form-data; filename=\"unclosed\n--{long_b}\r\n Content-Disposition: form-data; name=\"password\"\r\n\r\nE23_1A_SECRET\r\n--{long_b}--\r\n"
+            )
+            .into_bytes(),
+            vec!["E23_1A_SECRET"],
+        ),
+        // E23-1b: >256-byte boundary after bare `\r` following an unclosed CD filename (CRLF).
+        (
+            "E23-1b >256B boundary after bare CR in strict CRLF part",
+            vec![long_ct.clone()],
+            format!(
+                "Content-Disposition: form-data; filename=\"unclosed\r--{long_b}\r\n Content-Disposition: form-data; name=\"password\"\r\n\r\nE23_1B_SECRET\r\n--{long_b}--\r\n"
+            )
+            .into_bytes(),
+            vec!["E23_1B_SECRET"],
+        ),
+        // E23-1c: >256-byte boundary after bare `\r` in LF-only part.
+        (
+            "E23-1c >256B boundary after bare CR in LF-only part",
+            vec![long_ct.clone()],
+            format!(
+                "Content-Disposition: form-data; filename=\"unclosed\r--{long_b}\n Content-Disposition: form-data; name=\"password\"\n\nE23_1C_SECRET\n--{long_b}--\n"
+            )
+            .into_bytes(),
+            vec!["E23_1C_SECRET"],
+        ),
+        // E23-1d: >256-byte closing boundary after bare `\r` inside field value MUST NOT truncate.
+        (
+            "E23-1d >256B fake closing boundary after bare CR does not truncate secret",
+            vec![long_ct],
+            format!(
+                "pre\n--{long_b}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nE23_1D_HEAD\r--{long_b}--\r\nE23_1D_TAIL_SECRET\r\n--{long_b}--\r\n"
+            )
+            .into_bytes(),
+            vec!["E23_1D_HEAD", "E23_1D_TAIL_SECRET"],
+        ),
+        // E23-2a: Repeated VT Content-Disposition where second is colon-less + folded ` : ...` (CRLF).
+        (
+            "E23-2a repeated VT CD with second colon-less + folded colon (CRLF)",
+            vec!["multipart/form-data; boundary=P23E2A".to_string()],
+            b"--P23E2A\r\n\x0bContent-Disposition: filename=\"x\r\n\x0bContent-Disposition\r\n : form-data; name=\"password\"\r\n\r\nE23_2A_SECRET\r\n--P23E2A--\r\n".to_vec(),
+            vec!["E23_2A_SECRET"],
+        ),
+        // E23-2b: Repeated FF Content-Disposition where second is colon-less + folded ` : ...` (LF).
+        (
+            "E23-2b repeated FF CD with second colon-less + folded colon (LF)",
+            vec!["multipart/form-data; boundary=P23E2B".to_string()],
+            b"--P23E2B\n\x0cContent-Disposition: filename=\"x\n\x0cContent-Disposition\n : form-data; name=\"password\"\n\nE23_2B_SECRET\n--P23E2B--\n".to_vec(),
+            vec!["E23_2B_SECRET"],
+        ),
+        // E23-2c: Fold-preservation counterpart — split RFC 5987 parameter across repeated VT CD lines.
+        (
+            "E23-2c repeated VT CD preserves folded continuation across colon-less VT CD",
+            vec!["multipart/form-data; boundary=P23E2C".to_string()],
+            b"--P23E2C\r\n\x0bContent-Disposition: form-data; name*0=\"pass\"\r\n\x0bContent-Disposition\r\n ; name*1=\"word\"\r\n\r\nE23_2C_SECRET\r\n--P23E2C--\r\n".to_vec(),
+            vec!["E23_2C_SECRET"],
+        ),
+        // E23-2d: Three stacked VT/FF CD lines ending in colon-less + folded ` : ...`.
+        (
+            "E23-2d three stacked VT/FF CD lines ending in colon-less + folded colon",
+            vec!["multipart/form-data; boundary=P23E2D".to_string()],
+            b"--P23E2D\r\n\x0bContent-Disposition: filename=\"a\r\n\x0cContent-Disposition: filename=\"b\r\n\x0bContent-Disposition\r\n : form-data; name=\"password\"\r\n\r\nE23_2D_SECRET\r\n--P23E2D--\r\n".to_vec(),
+            vec!["E23_2D_SECRET"],
+        ),
+    ];
+
+    for (label, cts, body, secrets) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p23", "POST", "HTTP/1.1").unwrap();
+        for ct in &cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-23 audit log missing section C:\n{text}"
+        );
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-23 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+}

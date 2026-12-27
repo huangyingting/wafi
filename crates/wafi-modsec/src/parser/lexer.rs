@@ -407,20 +407,26 @@ fn is_clean_tail_end(s: &str) -> bool {
 ///
 /// Rejects ordinary comments containing quotes (`# enable "WAF`, `# ""`,
 /// `# note "foo"`, `# note "pass the test"`).
+const MAX_DIRECTIVE_CHAIN_DEPTH: usize = 12;
+const MAX_DIRECTIVE_CHAIN_BUDGET: usize = 64;
+
 fn tail_follows_closing_outer_quote(tail: &str, open_quote: char) -> bool {
-    tail_follows_closing_outer_quote_depth(tail, open_quote, 0, false, false)
+    let mut budget = MAX_DIRECTIVE_CHAIN_BUDGET;
+    tail_follows_closing_outer_quote_depth(tail, open_quote, 0, &mut budget, false, false)
 }
 
 fn tail_follows_closing_outer_quote_depth(
     tail: &str,
     open_quote: char,
-    depth: u8,
+    depth: usize,
+    budget: &mut usize,
     allow_bare_word_op: bool,
     allow_adjacent_bare_op: bool,
 ) -> bool {
-    if depth >= 8 {
-        return false;
+    if depth >= MAX_DIRECTIVE_CHAIN_DEPTH || *budget == 0 {
+        return true;
     }
+    *budget -= 1;
     // Iteratively skip horizontal whitespace and arbitrary-length stray `\`
     // runs (mirroring `Lexer::next_token_internal` + `backslash_starts_word`,
     // which silently discard any `\` run followed by whitespace, `"`, `'`, `#`,
@@ -470,6 +476,8 @@ fn tail_follows_closing_outer_quote_depth(
         // One or more balanced quoted arguments (`"id:1,..."`, `'id:1,...'`,
         // `"@rx a" "id:1,..."`, `'@rx a' id:1,phase:1,pass`) terminated by EOL,
         // continuation, `#` comment, or another valid closing tail.
+        const MAX_ARG_SCAN_BYTES: usize = 64 * 1024;
+        const MAX_ARG_CONTINUATIONS: usize = 128;
         let mut cur = rest;
         let mut args = 0usize;
         while args < 4 {
@@ -478,16 +486,26 @@ fn tail_follows_closing_outer_quote_depth(
             };
             args += 1;
             let b = cur.as_bytes();
+            let limit = b.len().min(MAX_ARG_SCAN_BYTES);
             let mut i = 1usize;
+            let mut continuations = 0usize;
             let mut closed = false;
-            while i < b.len() {
+            while i < limit {
                 let c = cur[i..].chars().next().unwrap();
                 if c == '\\' {
                     if b.get(i + 1) == Some(&b'\n') {
+                        continuations += 1;
+                        if continuations > MAX_ARG_CONTINUATIONS {
+                            return true;
+                        }
                         i += 2;
                         continue;
                     }
                     if b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n') {
+                        continuations += 1;
+                        if continuations > MAX_ARG_CONTINUATIONS {
+                            return true;
+                        }
                         i += 3;
                         continue;
                     }
@@ -541,6 +559,7 @@ fn tail_follows_closing_outer_quote_depth(
                 after_arg,
                 open_quote,
                 depth + 1,
+                budget,
                 false,
                 false,
             );
@@ -574,6 +593,7 @@ fn tail_follows_closing_outer_quote_depth(
                     after_bang,
                     open_quote,
                     depth + 1,
+                    budget,
                     false,
                     false,
                 );
@@ -587,6 +607,7 @@ fn tail_follows_closing_outer_quote_depth(
                     after_bang,
                     open_quote,
                     depth + 1,
+                    budget,
                     allow_op,
                     allow_op,
                 );
@@ -625,10 +646,11 @@ fn tail_follows_closing_outer_quote_depth(
             let next_b = rest.as_bytes().get(name_end).copied();
             if has_ws {
                 if (next_b == Some(b':')
-                    && (!rest
-                        .as_bytes()
-                        .get(name_end + 1)
-                        .is_some_and(u8::is_ascii_whitespace)
+                    && (allow_adjacent_bare_op
+                        || !rest
+                            .as_bytes()
+                            .get(name_end + 1)
+                            .is_some_and(u8::is_ascii_whitespace)
                         || skip_ws_stray_bs_and_conts(&rest[name_end + 1..])
                             .0
                             .starts_with(['"', '\'', ','])))
@@ -737,48 +759,50 @@ fn tail_follows_closing_outer_quote_depth(
         let saw_sep = skipped_sep || rem.starts_with('"');
         if saw_sep {
             if let Some(q @ ('"' | '\'')) = rem.chars().next() {
-                if (!op_has_open_quote || open_quote == '\'')
-                    && scan_balanced_quoted_arg(rem, q, depth as usize).is_some_and(
-                        |(inner, after_q)| {
-                            if !is_clean_tail_end(after_q) {
-                                return false;
-                            }
-                            if allow_adjacent_bare_op {
-                                return true;
-                            }
-                            let inner_trimmed = inner.trim_start_matches(|c: char| {
-                                c == ','
-                                    || (c.is_whitespace() && !is_line_terminator(c) && c != '\r')
-                            });
-                            if inner_trimmed.is_empty() {
-                                return true;
-                            }
-                            let name_end = inner_trimmed
-                                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                                .unwrap_or(inner_trimmed.len());
-                            let name = &inner_trimmed[..name_end];
-                            if !name.is_empty() && super::action::is_known_action_name(name) {
-                                return true;
-                            }
-                            inner_trimmed.split(',').skip(1).any(|item| {
-                                let item_name = item
-                                    .split(':')
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-                                !item_name.is_empty()
-                                    && super::action::is_known_action_name(item_name)
-                            })
-                        },
-                    )
-                {
+                let balanced = if !op_has_open_quote || open_quote == '\'' {
+                    scan_balanced_quoted_arg(rem, q, depth + 1, budget)
+                } else {
+                    None
+                };
+                if *budget == 0 {
                     return true;
                 }
-            } else if rem
-                .chars()
-                .next()
-                .is_some_and(|c| c == ',' || c.is_ascii_alphabetic() || c == '_')
-                && !has_unclosed_open_quote_on_line(rem, open_quote)
+                if balanced.is_some_and(|(inner, after_q)| {
+                    if !is_clean_tail_end(after_q) {
+                        return false;
+                    }
+                    if allow_adjacent_bare_op {
+                        return true;
+                    }
+                    let inner_trimmed = inner.trim_start_matches(|c: char| {
+                        c == ',' || (c.is_whitespace() && !is_line_terminator(c) && c != '\r')
+                    });
+                    if inner_trimmed.is_empty() {
+                        return true;
+                    }
+                    let name_end = inner_trimmed
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(inner_trimmed.len());
+                    let name = &inner_trimmed[..name_end];
+                    if !name.is_empty() && super::action::is_known_action_name(name) {
+                        return true;
+                    }
+                    inner_trimmed.split(',').skip(1).any(|item| {
+                        let item_name = item
+                            .split(':')
+                            .next()
+                            .unwrap_or("")
+                            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                        !item_name.is_empty() && super::action::is_known_action_name(item_name)
+                    })
+                }) {
+                    return true;
+                }
+            } else if rem.chars().next().is_some_and(|c| {
+                !c.is_whitespace()
+                    && !is_line_terminator(c)
+                    && !matches!(c, '\r' | '#' | '"' | '\'')
+            }) && !has_unclosed_open_quote_on_line(rem, open_quote)
             {
                 let rem_after_commas = rem.trim_start_matches(|c: char| {
                     c == ',' || (c.is_whitespace() && !is_line_terminator(c) && c != '\r')
@@ -831,7 +855,9 @@ fn tail_follows_closing_outer_quote_depth(
         }
         if allow_bare_word_op
             && (has_ws || allow_adjacent_bare_op)
-            && !op_has_open_quote
+            && (!op_has_open_quote
+                || (open_quote == '\''
+                    && (allow_adjacent_bare_op || (has_ws && !op_word.ends_with('\'')))))
             && is_clean_tail_end(after_op)
         {
             return true;
@@ -843,13 +869,19 @@ fn tail_follows_closing_outer_quote_depth(
 /// Scans a balanced quoted argument beginning with `q` at byte 0 using
 /// `read_quoted_string` rules (`\` escapes and `\`+LF / `\`+CRLF continuations,
 /// ignoring `#` inside quotes). Returns `(inner, after_close)` on success.
-fn scan_balanced_quoted_arg(s: &str, q: char, depth: usize) -> Option<(&str, &str)> {
+fn scan_balanced_quoted_arg<'a>(
+    s: &'a str,
+    q: char,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<(&'a str, &'a str)> {
     const MAX_ARG_SCAN_BYTES: usize = 64 * 1024;
     const MAX_ARG_CONTINUATIONS: usize = 128;
-    let b = s.as_bytes();
-    if !s.starts_with(q) {
+    if depth >= MAX_DIRECTIVE_CHAIN_DEPTH || *budget == 0 || !s.starts_with(q) {
         return None;
     }
+    *budget -= 1;
+    let b = s.as_bytes();
     let limit = b.len().min(MAX_ARG_SCAN_BYTES);
     let mut i = q.len_utf8();
     let mut continuations = 0usize;
@@ -857,7 +889,7 @@ fn scan_balanced_quoted_arg(s: &str, q: char, depth: usize) -> Option<(&str, &st
         let c = s[i..].chars().next().unwrap();
         if c == '\\' {
             if b.get(i + 1) == Some(&b'\n') {
-                if line_is_standalone_directive_inner(&s[i + 2..], q, false, depth + 1) {
+                if line_is_standalone_directive_inner(&s[i + 2..], q, depth + 1, budget) {
                     return None;
                 }
                 continuations += 1;
@@ -868,7 +900,7 @@ fn scan_balanced_quoted_arg(s: &str, q: char, depth: usize) -> Option<(&str, &st
                 continue;
             }
             if b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n') {
-                if line_is_standalone_directive_inner(&s[i + 3..], q, false, depth + 1) {
+                if line_is_standalone_directive_inner(&s[i + 3..], q, depth + 1, budget) {
                     return None;
                 }
                 continuations += 1;
@@ -913,8 +945,13 @@ fn remaining_quote_count_on_line(
     is_attached: bool,
     can_have_next_arg: bool,
     depth: usize,
+    budget: &mut usize,
 ) -> usize {
     const MAX_SCAN: usize = 16 * 1024;
+    if depth >= MAX_DIRECTIVE_CHAIN_DEPTH || *budget == 0 {
+        return 0;
+    }
+    *budget -= 1;
     let b = s.as_bytes();
     let limit = b.len().min(MAX_SCAN);
     let mut i = 0usize;
@@ -983,7 +1020,7 @@ fn remaining_quote_count_on_line(
                                 ch.is_whitespace() && !is_line_terminator(ch) && ch != '\r'
                             });
                         if after_q.starts_with(other)
-                            && scan_balanced_quoted_arg(after_q, other, depth).is_some()
+                            && scan_balanced_quoted_arg(after_q, other, depth + 1, budget).is_some()
                         {
                             return 1;
                         }
@@ -1020,19 +1057,67 @@ fn remaining_quote_count_on_line(
     count
 }
 
+/// Whether a directive prefix before `#` is provably non-weakening so an
+/// ambiguous prose quote inside `# ...` (e.g. `# enable "WAF`) may still be
+/// recovered as a standalone directive. Any enforcement-weakening directive
+/// (`SecRuleEngine Off`, `DetectionOnly`, `SecRuleRemoveBy*`,
+/// `SecRuleUpdate*`, `SecRequestBodyAccess Off`, `SecAuditEngine Off`,
+/// `SecAction`, `SecRule ... allow/ctl/skip/skipAfter`, etc.) fails closed on
+/// any unescaped `open_quote` inside `# ...`, matching ModSecurity v3.
+fn directive_prefix_allows_benign_comment_quote(prefix: &str) -> bool {
+    let mut parts = prefix.split_whitespace().filter(|&tok| tok != "\\");
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("SecRuleEngine")
+        || name.eq_ignore_ascii_case("SecRequestBodyAccess")
+        || name.eq_ignore_ascii_case("SecResponseBodyAccess")
+    {
+        return matches!(
+            (parts.next(), parts.next()),
+            (Some(v), None) if v.eq_ignore_ascii_case("On")
+        );
+    }
+    if name.eq_ignore_ascii_case("SecAuditEngine") {
+        return matches!(
+            (parts.next(), parts.next()),
+            (Some(v), None)
+                if v.eq_ignore_ascii_case("On") || v.eq_ignore_ascii_case("RelevantOnly")
+        );
+    }
+    if name.eq_ignore_ascii_case("SecRule") {
+        return !prefix
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|tok| {
+                tok.eq_ignore_ascii_case("allow")
+                    || tok.eq_ignore_ascii_case("ctl")
+                    || tok.eq_ignore_ascii_case("skip")
+                    || tok.eq_ignore_ascii_case("skipafter")
+            });
+    }
+    false
+}
+
 /// Whether the text after `#` on a directive continuation line contains an
 /// unescaped `open_quote` that closes the outer wrapped string (including across
 /// `\`+newline continuations and even when additional quotes appear later on the
 /// line, e.g. `SecRuleEngine Off #" "id:100,phase:1,deny" # "` or
 /// `SecRuleEngine Off #" 'id:100,msg:a"b'`), while ignoring paired prose quotes
-/// (`# note "foo"`, `# ""`) and stray prose quotes (`# enable "WAF`).
+/// (`# note "foo"`, `# ""`) and stray prose quotes (`# enable "WAF`) on
+/// non-weakening directives.
 fn comment_tail_closes_open_quote(
     after_hash: &str,
     open_quote: char,
-    in_secrule_first_arg: bool,
+    allow_benign_prose_quote: bool,
+    depth: usize,
+    budget: &mut usize,
 ) -> bool {
     const MAX_SCAN_BYTES: usize = 64 * 1024;
     const MAX_CONTINUATIONS: usize = 128;
+    if depth >= MAX_DIRECTIVE_CHAIN_DEPTH || *budget == 0 {
+        return true;
+    }
+    *budget -= 1;
     let mut chars = after_hash.char_indices().peekable();
     let mut prev: Option<char> = None;
     let mut in_comment_quote = false;
@@ -1085,13 +1170,17 @@ fn comment_tail_closes_open_quote(
                 && prev.is_some_and(|p| p.is_ascii_alphanumeric())
                 && next.is_some_and(|n| n.is_ascii_alphanumeric());
             if !mid_word_apostrophe {
+                if !allow_benign_prose_quote {
+                    return true;
+                }
                 let tail = &after_hash[idx + c.len_utf8()..];
                 if !in_comment_quote {
-                    let allow_adjacent = in_secrule_first_arg || idx == 0;
+                    let allow_adjacent = prev.is_none_or(|p| !p.is_whitespace());
                     if tail_follows_closing_outer_quote_depth(
                         tail,
                         open_quote,
-                        0,
+                        depth + 1,
+                        budget,
                         true,
                         allow_adjacent,
                     ) {
@@ -1113,7 +1202,16 @@ fn comment_tail_closes_open_quote(
                                     && (tail_trimmed.as_bytes().get(1) == Some(&b'\n')
                                         || line_starts_with_directive(&tail_trimmed[1..])))
                         });
-                    if !tail_is_eol && tail_follows_closing_outer_quote(tail, open_quote) {
+                    if !tail_is_eol
+                        && tail_follows_closing_outer_quote_depth(
+                            tail,
+                            open_quote,
+                            depth + 1,
+                            budget,
+                            false,
+                            false,
+                        )
+                    {
                         return true;
                     }
                     in_comment_quote = false;
@@ -1139,30 +1237,32 @@ fn comment_tail_closes_open_quote(
 /// unmatched quotes (`SecRuleEngine On # enable "WAF`) are all recognized as
 /// standalone directives.
 pub(super) fn line_is_standalone_directive(rest: &str, open_quote: char) -> bool {
-    line_is_standalone_directive_inner(rest, open_quote, false, 0)
+    let mut budget = MAX_DIRECTIVE_CHAIN_BUDGET;
+    line_is_standalone_directive_inner(rest, open_quote, 0, &mut budget)
 }
 
 pub(super) fn line_is_standalone_directive_with_ctx(
     rest: &str,
     open_quote: char,
-    in_secrule_first_arg: bool,
+    _in_secrule_first_arg: bool,
 ) -> bool {
-    line_is_standalone_directive_inner(rest, open_quote, in_secrule_first_arg, 0)
+    let mut budget = MAX_DIRECTIVE_CHAIN_BUDGET;
+    line_is_standalone_directive_inner(rest, open_quote, 0, &mut budget)
 }
 
 fn line_is_standalone_directive_inner(
     rest: &str,
     open_quote: char,
-    in_secrule_first_arg: bool,
     depth: usize,
+    budget: &mut usize,
 ) -> bool {
     const MAX_SCAN_BYTES: usize = 64 * 1024;
     const MAX_CONTINUATIONS: usize = 128;
-    const MAX_DIRECTIVE_CHAIN_DEPTH: usize = 16;
 
-    if depth >= MAX_DIRECTIVE_CHAIN_DEPTH || !line_starts_with_directive(rest) {
+    if depth >= MAX_DIRECTIVE_CHAIN_DEPTH || *budget == 0 || !line_starts_with_directive(rest) {
         return false;
     }
+    *budget -= 1;
     let (is_secrule, action_arg_pos) = {
         let trimmed = rest
             .trim_start_matches(|c: char| c.is_whitespace() && !is_line_terminator(c) && c != '\r');
@@ -1222,8 +1322,8 @@ fn line_is_standalone_directive_inner(
                         return line_is_standalone_directive_inner(
                             next_line,
                             open_quote,
-                            in_secrule_first_arg,
                             depth + 1,
+                            budget,
                         );
                     }
                     i += 2;
@@ -1240,8 +1340,8 @@ fn line_is_standalone_directive_inner(
                         return line_is_standalone_directive_inner(
                             next_line,
                             open_quote,
-                            in_secrule_first_arg,
                             depth + 1,
+                            budget,
                         );
                     }
                     i += 3;
@@ -1278,7 +1378,14 @@ fn line_is_standalone_directive_inner(
             // `q`-quoted argument.
             if c == open_quote && q != open_quote {
                 let tail = &rest[i + clen..];
-                if tail_follows_closing_outer_quote(tail, open_quote) {
+                if tail_follows_closing_outer_quote_depth(
+                    tail,
+                    open_quote,
+                    depth + 1,
+                    budget,
+                    false,
+                    false,
+                ) {
                     let tail_trimmed = tail.trim_start_matches(|ch: char| {
                         ch.is_whitespace() && !is_line_terminator(ch) && ch != '\r'
                     });
@@ -1292,6 +1399,7 @@ fn line_is_standalone_directive_inner(
                             is_attached,
                             can_have_next_arg,
                             depth + 1,
+                            budget,
                         )
                         .is_multiple_of(2)
                     {
@@ -1322,12 +1430,8 @@ fn line_is_standalone_directive_inner(
                 }
                 let next_line = &rest[i + 2..];
                 if line_starts_with_directive(next_line) {
-                    if !line_is_standalone_directive_inner(
-                        next_line,
-                        open_quote,
-                        in_secrule_first_arg,
-                        depth + 1,
-                    ) {
+                    if !line_is_standalone_directive_inner(next_line, open_quote, depth + 1, budget)
+                    {
                         return false;
                     }
                     break;
@@ -1351,12 +1455,8 @@ fn line_is_standalone_directive_inner(
                 }
                 let next_line = &rest[i + 3..];
                 if line_starts_with_directive(next_line) {
-                    if !line_is_standalone_directive_inner(
-                        next_line,
-                        open_quote,
-                        in_secrule_first_arg,
-                        depth + 1,
-                    ) {
+                    if !line_is_standalone_directive_inner(next_line, open_quote, depth + 1, budget)
+                    {
                         return false;
                     }
                     break;
@@ -1392,7 +1492,14 @@ fn line_is_standalone_directive_inner(
             break;
         }
         if c == '#' {
-            if comment_tail_closes_open_quote(&rest[i + 1..], open_quote, in_secrule_first_arg) {
+            let allow_benign_prose_quote = directive_prefix_allows_benign_comment_quote(&rest[..i]);
+            if comment_tail_closes_open_quote(
+                &rest[i + 1..],
+                open_quote,
+                allow_benign_prose_quote,
+                depth + 1,
+                budget,
+            ) {
                 return false;
             }
             break;
@@ -1427,8 +1534,8 @@ fn line_is_standalone_directive_inner(
                     action_arg_pos.map(|p| p + usize::from(is_secrule && saw_standalone_bang));
                 let preserve_standalone_arg = at_token_start
                     && expected_action_pos.is_some()
-                    && scan_balanced_quoted_arg(&rest[i..], open_quote, depth + 1).is_some_and(
-                        |(inner, after_close)| {
+                    && scan_balanced_quoted_arg(&rest[i..], open_quote, depth + 1, budget)
+                        .is_some_and(|(inner, after_close)| {
                             let after_trimmed = skip_line_continuations(after_close)
                                 .trim_start_matches(|ch: char| {
                                     ch.is_whitespace() && !is_line_terminator(ch) && ch != '\r'
@@ -1460,10 +1567,16 @@ fn line_is_standalone_directive_inner(
                                 .unwrap_or(inner_trimmed.len());
                             let name = &inner_trimmed[..name_end];
                             !name.is_empty() && super::action::is_known_action_name(name)
-                        },
-                    );
+                        });
                 if !preserve_standalone_arg
-                    && tail_follows_closing_outer_quote(&rest[i + clen..], open_quote)
+                    && tail_follows_closing_outer_quote_depth(
+                        &rest[i + clen..],
+                        open_quote,
+                        depth + 1,
+                        budget,
+                        false,
+                        false,
+                    )
                 {
                     return false;
                 }
@@ -1498,7 +1611,15 @@ fn line_is_standalone_directive_inner(
             // `SecRuleEngine Off" "id:100,..."`) closes the outer open quote on
             // any non-`SecRule` directive or when followed by a closing tail.
             if c == open_quote
-                && (!is_secrule || tail_follows_closing_outer_quote(&rest[i + clen..], open_quote))
+                && (!is_secrule
+                    || tail_follows_closing_outer_quote_depth(
+                        &rest[i + clen..],
+                        open_quote,
+                        depth + 1,
+                        budget,
+                        false,
+                        false,
+                    ))
             {
                 return false;
             }

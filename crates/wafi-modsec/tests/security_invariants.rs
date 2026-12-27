@@ -4668,8 +4668,8 @@ fn pass21_parser_and_lexer_invariants() {
             // P21-5c: Closed single-quoted var ending in `"'` before unquoted `foo` is NOT a chain.
             "SecRule ARGS:'a @pm foo \"id:21507,phase:2,deny,chain\"' foo\n",
             "SecRule ARGS:k_p215c \"@streq 1\" \"id:21527,phase:2,deny,status:403\"\n",
-            // P21-5d: Closed single-quoted var ending in `msg:'` before 3-token `"foo" bar'` is NOT a chain.
-            "SecRule ARGS:'a @pm foo id:21508,phase:2,deny,chain,msg:' \"foo\" bar'\n",
+            // P21-5d: Closed single-quoted var ending in `msg:'` before unclosed `"foo" bar` (no closing `'`) is NOT a chain.
+            "SecRule ARGS:'a @pm foo id:21508,phase:2,deny,chain,msg:' \"foo\" bar\n",
             "SecRule ARGS:k_p215d \"@streq 1\" \"id:21528,phase:2,deny,status:403\"\n",
             // P21-5e: Closed single-quoted var ending in `msg:'` before unclosed `"@badop 1',` is NOT a chain.
             "SecRule ARGS:'a @pm foo id:21509,phase:2,deny,chain,msg:' \"@badop 1',\n",
@@ -4986,6 +4986,317 @@ fn pass22_parser_and_lexer_invariants() {
             tx.intervention().map(|i| i.status),
             Some(403),
             "Pass-22 invariant failed for key {key}"
+        );
+    }
+}
+
+/// Pass-23 adversarial lexer & parser security invariants (Alerts 1–6):
+/// - P23-1: Mutual recursion between `line_is_standalone_directive_inner`,
+///   `comment_tail_closes_open_quote`, `tail_follows_closing_outer_quote_depth`,
+///   and `scan_balanced_quoted_arg` is depth- and budget-bounded (no stack
+///   overflow or exponential CPU DoS on nested continuation chains).
+/// - P23-2: Unescaped quotes inside `# ...` comments cannot bypass
+///   `comment_tail_closes_open_quote` via numeric/punctuation args, adjacent
+///   `#" status: 403`, adjacent apostrophe `#' a'b`, `# x"badact`, or
+///   WAF-weakening directives (`SecRuleEngine Off`, `DetectionOnly`,
+///   `SecRuleRemoveById`, `SecRule ... allow/ctl:...`) with benign-looking
+///   comment prose.
+/// - P23-3: Benign inline comments on fail-closed allowlisted directives
+///   (`SecRuleEngine On # enable "WAF`, `# enable "block attacks`,
+///   `SecRule ... deny # block "attacks`) are NOT swallowed.
+/// - P23-4: Comma- or continuation-prefixed closing fragments
+///   (`',status:403,tag:users'`, `'\\\n,status:403,tag:users'`) after an earlier
+///   comma-joined unquoted action list do not mask `chain`.
+/// - P23-5: Broken single-quoted variable `ARGS:'bad` stealing `'` from
+///   `msg:' "foo" x'` or `tag:users',badact,...` recovers `chain` while still
+///   rejecting `,ARGS:b "@badop 1,status:403"` variable unions.
+/// - P23-6: `tail_probes` backward opener lookup and Phase-2
+///   `is_closing_fragment_tok` run in strictly O(N) time on 10,000-token lines.
+#[test]
+fn pass23_parser_and_lexer_invariants() {
+    // P23-1: Exponential / stack-overflow DoS in mutually recursive lexer lookahead.
+    let mut a1_chain = String::from("SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n");
+    a1_chain.push_str("SecRule ARGS:a \"unclosed\\\n");
+    for i in 0..80 {
+        a1_chain.push_str(&format!(
+            "SecRule ARGS:a \"x{i}\" \"id:{},phase:2,pass\" # \"\\\n",
+            23100 + i
+        ));
+    }
+    a1_chain.push_str("SecRule ARGS:hit \"@streq 1\" \"id:23199,phase:2,deny,status:403\"\n");
+
+    let mut a1_long_arg = String::from("SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n");
+    a1_long_arg.push_str("SecRule ARGS:a \"unclosed\\\n");
+    a1_long_arg.push_str("SecRule ARGS:a \"");
+    for _ in 0..64 {
+        a1_long_arg.push_str(&"x".repeat(256));
+        a1_long_arg.push_str("\\\n");
+    }
+    a1_long_arg.push_str("\" \"id:23190,phase:2,pass\" # \"foo\n");
+    a1_long_arg.push_str("SecRule ARGS:hit \"@streq 1\" \"id:23198,phase:2,deny,status:403\"\n");
+
+    let t0 = std::time::Instant::now();
+    let _ = ModSecurity::from_string(&a1_chain).unwrap();
+    let _ = ModSecurity::from_string(&a1_long_arg).unwrap();
+    let elapsed_a1 = t0.elapsed();
+    assert!(
+        elapsed_a1 < std::time::Duration::from_secs(2),
+        "P23-1 lexer lookahead DoS took {elapsed_a1:?} (expected bounded < 2s)"
+    );
+
+    // P23-2: Comment-quote bypasses & WAF-weakening directives MUST fail closed
+    // (swallowed by the preceding unclosed string so the blocking rule stays active).
+    let p23_2_cases = [
+        (
+            "P23-2a numeric arg after comment quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine Off #\"foo 123\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23201,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P23-2b numeric comma arg after spaced comment quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine Off #\" foo 1,id:1,phase:2,pass\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23202,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P23-2c adjacent comment quote before colon action-like word",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine Off #\" status: 403\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23203,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P23-2d adjacent single-quote comment before apostrophe word",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a 'unclosed\\\n\
+             SecRuleEngine Off #' a'b\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23204,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P23-2e non-space char before comment quote + single word",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine Off # x\"badact\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23205,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P23-2f WAF-weakening SecRule allow with benign comment quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23206,phase:2,allow\" # note \" benign prose\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23296,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P23-2g WAF-weakening ctl:ruleEngine=Off with benign comment quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23207,phase:2,pass,ctl:ruleEngine=Off\" # note \" benign prose\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23297,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P23-2h WAF-weakening SecRuleRemoveById with benign comment quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23298,phase:2,deny,status:403\"\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleRemoveById 23298 # note \" benign prose\n",
+        ),
+        (
+            "P23-2i WAF-weakening DetectionOnly with benign comment quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine DetectionOnly # note \" benign prose\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23299,phase:2,deny,status:403\"\n",
+        ),
+    ];
+    for (label, rules) in p23_2_cases {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri("/?hit=1", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: WAF-weakening directive escaped unclosed quote via comment"
+        );
+    }
+
+    // P23-3: Benign inline comments on fail-closed allowlisted directives MUST NOT be swallowed.
+    let p23_3_cases = [
+        (
+            "P23-3a SecRuleEngine On # enable \"WAF",
+            "SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine On # enable \"WAF\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23301,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P23-3b SecRuleEngine On # enable \"block attacks",
+            "SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine On # enable \"block attacks\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23302,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P23-3c SecRule deny # block \"attacks",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23303,phase:2,deny,status:403\" # block \"attacks\n",
+        ),
+        (
+            "P23-3d SecRuleEngine On # enable 'WAF",
+            "SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a 'unclosed\\\n\
+             SecRuleEngine On # enable 'WAF\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23304,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P23-3e SecRuleEngine On # note \" status: OK",
+            "SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine On # note \" status: OK\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:23305,phase:2,deny,status:403\"\n",
+        ),
+    ];
+    for (label, rules) in p23_3_cases {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri("/?hit=1", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: benign comment quote falsely swallowed directive"
+        );
+    }
+
+    // P23-4 & P23-5: Comma-prefixed closing fragments & broken single-quoted var recovery.
+    let decoys_32 = "msg:'a ".repeat(32);
+    let p23_45_rules = format!(
+        concat!(
+            "SecRuleEngine On\n",
+            "SecIgnoreRuleCompilationErrors On\n",
+            // P23-4a: Comma-prefixed closing fragment `',status:403,tag:users'` after `chain,msg:'a `.
+            "SecRule ARGS:x @pm foo id:23401,phase:2,deny,chain,msg:'a ',status:403,tag:users'\n",
+            "    SecRule ARGS:c_p234a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p234a \"@streq 1\" \"id:23421,phase:2,deny,status:403\"\n",
+            // P23-4b: Continuation-prefixed closing fragment `'\\\n,status:403,tag:users'`.
+            "SecRule ARGS:x @pm foo id:23402,phase:2,deny,chain,msg:'a '\\\n,status:403,tag:users'\n",
+            "    SecRule ARGS:c_p234b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p234b \"@streq 1\" \"id:23422,phase:2,deny,status:403\"\n",
+            // P23-4c: Space after comma before `msg:'a ',status:403,tag:users'`.
+            "SecRule ARGS:x @pm foo id:23403,phase:2,deny,chain, msg:'a ',status:403,tag:users'\n",
+            "    SecRule ARGS:c_p234c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p234c \"@streq 1\" \"id:23423,phase:2,deny,status:403\"\n",
+            // P23-4d: Trailing bare action + stray `'` (`',status:403,pass'`).
+            "SecRule ARGS:x @pm foo id:23404,phase:2,deny,chain,msg:'a ',status:403,pass'\n",
+            "    SecRule ARGS:c_p234d \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p234d \"@streq 1\" \"id:23424,phase:2,deny,status:403\"\n",
+            // P23-4e: Double-quote sibling (`msg:"a ",status:403,tag:users"`).
+            "SecRule ARGS:x @pm foo id:23405,phase:2,deny,chain,msg:\"a \",status:403,tag:users\"\n",
+            "    SecRule ARGS:c_p234e \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p234e \"@streq 1\" \"id:23425,phase:2,deny,status:403\"\n",
+            // P23-4f: 32 decoys + `tail_probes` with `',status:403,tag:users'`.
+            "SecRule ARGS:x @pm {decoys_32}id:23406,phase:2,deny,chain,msg:'a ',status:403,tag:users'\n",
+            "    SecRule ARGS:c_p234f \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p234f \"@streq 1\" \"id:23426,phase:2,deny,status:403\"\n",
+            // P23-4g: Non-chain decoy `id:...,msg:'a` before chained `',id:...,chain'`.
+            "SecRule ARGS:x @pm id:23407,msg:'a ',id:23408,phase:2,deny,badact,chain'\n",
+            "    SecRule ARGS:c_p234g \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p234g \"@streq 1\" \"id:23427,phase:2,deny,status:403\"\n",
+            // P23-5a: Broken `ARGS:'bad` + `chain,msg:' "foo" x'` at EOL.
+            "SecRule ARGS:'bad @rx a id:23501,phase:2,deny,chain,msg:' \"foo\" x'\n",
+            "    SecRule ARGS:c_p235a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p235a \"@streq 1\" \"id:23521,phase:2,deny,status:403\"\n",
+            // P23-5b: Broken `ARGS:'bad` + `chain,msg:' "foo" x' # comment`.
+            "SecRule ARGS:'bad @rx a id:23502,phase:2,deny,chain,msg:' \"foo\" x' # trailing\n",
+            "    SecRule ARGS:c_p235b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p235b \"@streq 1\" \"id:23522,phase:2,deny,status:403\"\n",
+            // P23-5c: Broken `ARGS:'bad` + `chain,msg:' "foo" x',badact`.
+            "SecRule ARGS:'bad @rx a id:23503,phase:2,deny,chain,msg:' \"foo\" x',badact\n",
+            "    SecRule ARGS:c_p235c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p235c \"@streq 1\" \"id:23523,phase:2,deny,status:403\"\n",
+            // P23-5d: Broken `ARGS:'bad` + `tag:users',badact,status:403,chain`.
+            "SecRule ARGS:'bad @rx a id:23504,phase:2,deny,tag:users',badact,status:403,chain\n",
+            "    SecRule ARGS:c_p235d \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p235d \"@streq 1\" \"id:23524,phase:2,deny,status:403\"\n",
+            // P23-5e: Broken `ARGS:'bad` + `chain,tag:users',badact`.
+            "SecRule ARGS:'bad @rx a id:23505,phase:2,deny,chain,tag:users',badact\n",
+            "    SecRule ARGS:c_p235e \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p235e \"@streq 1\" \"id:23525,phase:2,deny,status:403\"\n",
+            // P23-5f: Broken `ARGS:'bad` + `chain,tag:users'\\\n,badact`.
+            "SecRule ARGS:'bad @rx a id:23506,phase:2,deny,chain,tag:users'\\\n,badact\n",
+            "    SecRule ARGS:c_p235f \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p235f \"@streq 1\" \"id:23526,phase:2,deny,status:403\"\n",
+            // P23-5g: Negative control — `,ARGS:b "@badop 1,status:403"` is a var union, NOT a chain.
+            "SecRule ARGS:'a @pm foo id:23507,phase:2,deny,chain,tag:users',ARGS:b \"@badop 1,status:403\"\n",
+            "SecRule ARGS:k_p235g \"@streq 1\" \"id:23527,phase:2,deny,status:403\"\n",
+        ),
+        decoys_32 = decoys_32,
+    );
+    let ms_45 = ModSecurity::from_string(&p23_45_rules).unwrap();
+    for key in [
+        "c_p234a", "c_p234b", "c_p234c", "c_p234d", "c_p234e", "c_p234f", "c_p234g", "c_p235a",
+        "c_p235b", "c_p235c", "c_p235d", "c_p235e", "c_p235f", "k_p235g",
+    ] {
+        let mut tx = ms_45.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "Pass-23 invariant failed for key {key}"
+        );
+    }
+
+    // P23-6: O(N) performance on 10,000-token lines in both `tail_probes` and Phase-2.
+    let tail_flood = "x' ".repeat(10_000);
+    let p23_6a = format!(
+        "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:x @pm {decoys_32}{tail_flood}id:23601,phase:2,deny,badact,chain\n\
+             SecRule ARGS:c_p236a \"@streq 1\" \"allow\"\n\
+         SecRule ARGS:c_p236a \"@streq 1\" \"id:23621,phase:2,deny,status:403\"\n"
+    );
+    let frag_flood = "',x' ".repeat(10_000);
+    let p23_6b = format!(
+        "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:x @pm msg:'a {frag_flood}\n\
+         SecRule ARGS:k_p236b \"@streq 1\" \"id:23622,phase:2,deny,status:403\"\n"
+    );
+    let t6 = std::time::Instant::now();
+    let ms_6a = ModSecurity::from_string(&p23_6a).unwrap();
+    let ms_6b = ModSecurity::from_string(&p23_6b).unwrap();
+    let elapsed_a6 = t6.elapsed();
+    assert!(
+        elapsed_a6 < std::time::Duration::from_secs(2),
+        "P23-6 10k-token failed-rule chain scan took {elapsed_a6:?} (expected O(N) < 2s)"
+    );
+    for (ms, key) in [(&ms_6a, "c_p236a"), (&ms_6b, "k_p236b")] {
+        let mut tx = ms.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P23-6 failed for key {key}"
         );
     }
 }

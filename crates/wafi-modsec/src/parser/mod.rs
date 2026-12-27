@@ -2826,35 +2826,91 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                                 act_scan.closed_quotes && act_scan.stray_quotes == 0;
                         }
                     }
+                    fn strip_cont_ws(mut s: &str) -> &str {
+                        loop {
+                            s = s.trim_start_matches([' ', '\t']);
+                            let skipped = lexer::skip_line_continuations(s);
+                            if skipped.len() == s.len() {
+                                return s;
+                            }
+                            s = skipped;
+                        }
+                    }
+                    let after_comma_continues_actions = |after_comma: &str| -> bool {
+                        let s = strip_cont_ws(after_comma);
+                        let ne = s
+                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .unwrap_or(s.len());
+                        let name = &s[..ne];
+                        if name.is_empty() {
+                            return false;
+                        }
+                        if action::is_known_action_name(name)
+                            || (in_chain && name.eq_ignore_ascii_case("chain"))
+                        {
+                            return true;
+                        }
+                        // An unknown action token (`badact`, `badact:1`, `badact,status:403`)
+                        // is itself why the rule failed compilation; accept it unless it
+                        // looks like a `,COLLECTION:key` variable union (`ARGS:b`) without
+                        // any subsequent comma-joined known action before whitespace/quotes.
+                        let unquoted_prefix_end = s
+                            .find(|c: char| {
+                                c == '"'
+                                    || c == '\''
+                                    || c == '#'
+                                    || c == '\r'
+                                    || lexer::is_line_terminator(c)
+                            })
+                            .unwrap_or(s.len());
+                        let prefix_slice = &s[..unquoted_prefix_end];
+                        let has_later_known = prefix_slice
+                            .split(',')
+                            .skip(1)
+                            .take_while(|item| {
+                                let t = item.trim_start_matches([' ', '\t']);
+                                !t.is_empty()
+                            })
+                            .any(|item| {
+                                let item = item.trim_start_matches([' ', '\t']);
+                                let ie = item
+                                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                    .unwrap_or(item.len());
+                                let iname = &item[..ie];
+                                !iname.is_empty()
+                                    && (action::is_known_action_name(iname)
+                                        || (in_chain && iname.eq_ignore_ascii_case("chain")))
+                            });
+                        if has_later_known {
+                            return true;
+                        }
+                        let looks_like_var_union = s[ne..].starts_with(':')
+                            && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
+                        !looks_like_var_union
+                    };
                     let res_closes_as_sq_token = act_close_quote_pos.is_some_and(|cqp| {
                         res.tokens[(res_op_idx + 1)..].iter().any(|rt| {
                             (rt.1 == Some(b'\'') && rt.2 == cqp)
-                                || (rt.1.is_none()
-                                    && rt.2 < cqp
-                                    && cqp < rt.3
-                                    && text[cqp + 1..]
-                                        .trim_start_matches([' ', '\t'])
-                                        .strip_prefix(',')
-                                        .is_some_and(|after_comma| {
-                                            let s = after_comma.trim_start_matches([' ', '\t']);
-                                            let ne = s
-                                                .find(|c: char| {
-                                                    !(c.is_ascii_alphanumeric() || c == '_')
-                                                })
-                                                .unwrap_or(s.len());
-                                            let name = &s[..ne];
-                                            !name.is_empty()
-                                                && (action::is_known_action_name(name)
-                                                    || (in_chain
-                                                        && name.eq_ignore_ascii_case("chain")))
-                                        }))
+                                || (rt.1.is_none() && rt.2 < cqp && cqp < rt.3 && {
+                                    let after = strip_cont_ws(&text[cqp + 1..]);
+                                    after.is_empty()
+                                        || after.starts_with('#')
+                                        || after.starts_with('\r')
+                                        || after
+                                            .chars()
+                                            .next()
+                                            .is_some_and(lexer::is_line_terminator)
+                                        || after
+                                            .strip_prefix(',')
+                                            .is_some_and(after_comma_continues_actions)
+                                })
                         })
                     });
                     // When `res` already has a quoted operator (`"@badop 1',"`,
-                    // `"@badop 1',`, `"foo',"`, or `"foo" bar'`), never rip open
+                    // `"@badop 1',`, `"foo',"`, or `"foo" bar`), never rip open
                     // a closed single-quoted variable unless `res` itself has the
                     // matching closing `'` right after the quoted token
-                    // (`msg:' "@rx foo"',chain` / `msg:' "foo"',chain`) or `alt`
+                    // (`msg:' "@rx foo"',chain` / `msg:' "@rx foo" x'`) or `alt`
                     // upgrades a non-`@` 3+-token rule into a genuine quoted `@op`.
                     if res_op_is_quoted
                         && !res_closes_as_sq_token
@@ -2865,25 +2921,17 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     // A broken `ARGS:'bad` stealing `'` from an action value
                     // closes on a `:`-preceded opener (`msg:'`), a literal
                     // trailing apostrophe inside a known unquoted action value
-                    // (`tag:users',status:403,chain`), or directly on a quoted
-                    // `@op` opener (`ARGS:'bad '@rx x'`); any other closing `'`
-                    // before trailing tokens (`chain'`, `chain'|ARGS:y`,
-                    // `... "id:...,chain"' foo`) is a genuine closed variable span.
+                    // (`tag:users',status:403,chain` or `tag:users',badact,...`),
+                    // or directly on a quoted `@op` opener (`ARGS:'bad '@rx x'`);
+                    // any other closing `'` before trailing tokens (`chain'`,
+                    // `chain'|ARGS:y`, `... "id:...,chain"' foo`) is a genuine
+                    // closed variable span.
                     let alt_opens_quoted_op_at_close =
                         alt_op_is_quoted_at && alt.tokens[alt_op_idx].2 == close_pos;
-                    let is_action_val_literal_sq = text[close_pos + 1..]
-                        .trim_start_matches([' ', '\t'])
+                    let is_action_val_literal_sq = strip_cont_ws(&text[close_pos + 1..])
                         .strip_prefix(',')
                         .is_some_and(|after_comma| {
-                            let s = after_comma.trim_start_matches([' ', '\t']);
-                            let ne = s
-                                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                                .unwrap_or(s.len());
-                            let next_name = &s[..ne];
-                            let next_is_action = !next_name.is_empty()
-                                && (action::is_known_action_name(next_name)
-                                    || (in_chain && next_name.eq_ignore_ascii_case("chain")));
-                            next_is_action
+                            after_comma_continues_actions(after_comma)
                                 && text[pos + 1..close_pos]
                                     .rsplit(|c: char| c == ',' || c.is_whitespace())
                                     .next()
@@ -3119,24 +3167,94 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
     };
 
     let scan_action_candidates = |start: usize| -> bool {
+        // Precompute earliest unquoted opener indices in O(N) so
+        // `is_closing_fragment_tok` runs in O(1) per token across Phase 2.
+        // `first_action_open_*` specifically tracks openers belonging to a
+        // comma-joined unquoted action list (e.g. `id:1,...,chain,msg:'a` or
+        // `chain, msg:'a`), distinguishing real action continuations like
+        // `',status:403,tag:users'` from standalone quoted action lists after a
+        // 1-word `@pm` decoy (`msg:'a ',id:22701,...,chain'`).
+        let mut first_open_sq: Option<usize> = None;
+        let mut first_open_dq: Option<usize> = None;
+        let mut first_action_open_sq: Option<usize> = None;
+        let mut first_action_open_dq: Option<usize> = None;
+        let mut prev_action_ended_comma = false;
+        for (i, t) in tokens.iter().enumerate().skip(start) {
+            if t.1.is_some() {
+                prev_action_ended_comma = false;
+                continue;
+            }
+            let s = summarize_action_slice(&t.0, None);
+            let is_known_act_tok = first_item_is_known_action(&t.0)
+                || s.has_known_non_chain
+                || (in_chain && s.has_chain);
+            let in_comma_action_list =
+                (is_known_act_tok && t.0.contains(',')) || prev_action_ended_comma;
+            if token_leaves_quote_open(&t.0, '\'') {
+                first_open_sq.get_or_insert(i);
+                if in_comma_action_list && t.0.contains(':') {
+                    first_action_open_sq.get_or_insert(i);
+                }
+            }
+            if token_leaves_quote_open(&t.0, '"') {
+                first_open_dq.get_or_insert(i);
+                if in_comma_action_list && t.0.contains(':') {
+                    first_action_open_dq.get_or_insert(i);
+                }
+            }
+            prev_action_ended_comma = (is_known_act_tok || prev_action_ended_comma)
+                && t.0.ends_with(',')
+                && !token_leaves_quote_open(&t.0, '\'')
+                && !token_leaves_quote_open(&t.0, '"');
+        }
         let is_closing_fragment_tok = |idx: usize| -> bool {
             let (raw, oq, _, _, closed) = &tokens[idx];
             let Some(q) = *oq else {
                 return false;
             };
+            let has_earlier_open = match q {
+                b'\'' => first_open_sq.is_some_and(|open_idx| open_idx < idx),
+                b'"' => first_open_dq.is_some_and(|open_idx| open_idx < idx),
+                _ => false,
+            };
+            if !has_earlier_open {
+                return false;
+            }
             let trimmed = raw.trim_start();
-            let looks_like_fragment = !*closed
-                || trimmed.is_empty()
-                || trimmed.starts_with('#')
-                || (trimmed.starts_with([',', '\\'])
-                    && (raw.trim_end().ends_with(':') || {
-                        let s = summarize_action_slice(raw, Some(q));
-                        !(s.has_known_non_chain || (in_chain && s.has_chain && s.item_count == 1))
-                    }));
-            looks_like_fragment
-                && tokens[start..idx]
-                    .iter()
-                    .any(|t| t.1.is_none() && token_leaves_quote_open(&t.0, q as char))
+            if !*closed || trimmed.is_empty() || trimmed.starts_with('#') {
+                return true;
+            }
+            if trimmed.starts_with([',', '\\']) {
+                if raw.trim_end().ends_with(':') {
+                    return true;
+                }
+                let s = summarize_action_slice(raw, Some(q));
+                if !(s.has_known_non_chain || (in_chain && s.has_chain && s.item_count == 1)) {
+                    return true;
+                }
+                let has_earlier_action_open = match q {
+                    b'\'' => first_action_open_sq.is_some_and(|open_idx| open_idx < idx),
+                    b'"' => first_action_open_dq.is_some_and(|open_idx| open_idx < idx),
+                    _ => false,
+                };
+                if has_earlier_action_open {
+                    let ends_with_action_val_sq = q == b'\''
+                        && raw
+                            .rsplit(',')
+                            .next()
+                            .and_then(|seg| seg.trim().split_once(':'))
+                            .is_some_and(|(name, val)| {
+                                let name = name.trim();
+                                !name.is_empty()
+                                    && action::is_known_action_name(name)
+                                    && !val.trim().is_empty()
+                            });
+                    if !s.has_id || ends_with_action_val_sq {
+                        return true;
+                    }
+                }
+            }
+            false
         };
         let last_is_standalone_quoted = tokens.len() > start
             && tokens[tokens.len() - 1].1.is_some()
@@ -3333,6 +3451,23 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 }
                 false
             };
+            let tail_len = tokens.len().saturating_sub(j);
+            let mut prev_open_sq = vec![None; tail_len];
+            let mut prev_open_dq = vec![None; tail_len];
+            let mut last_sq: Option<usize> = None;
+            let mut last_dq: Option<usize> = None;
+            for idx in j..tokens.len() {
+                prev_open_sq[idx - j] = last_sq;
+                prev_open_dq[idx - j] = last_dq;
+                if tokens[idx].1.is_none() {
+                    if token_leaves_quote_open(&tokens[idx].0, '\'') {
+                        last_sq = Some(idx);
+                    }
+                    if token_leaves_quote_open(&tokens[idx].0, '"') {
+                        last_dq = Some(idx);
+                    }
+                }
+            }
             let mut tail_probes = 8usize;
             let mut best_tail_clean: Option<bool> = None;
             let mut k = tokens.len();
@@ -3370,26 +3505,17 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                             token_closes_earlier_quote(&tokens[k].0, '"').then_some('"'),
                         ]
                     };
-                    if closing_qs.iter().any(Option::is_some) {
-                        let mut m = k;
-                        let mut found_open = None;
-                        while m > j {
-                            m -= 1;
-                            if tokens[m].1.is_some() {
-                                continue;
-                            }
-                            if closing_qs
-                                .into_iter()
-                                .flatten()
-                                .any(|q| token_leaves_quote_open(&tokens[m].0, q))
-                            {
-                                found_open = Some(m);
-                                break;
-                            }
-                        }
-                        if let Some(open_k) = found_open {
-                            k = open_k;
-                        }
+                    if let Some(open_k) = closing_qs
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|q| match q {
+                            '\'' => prev_open_sq[k - j],
+                            '"' => prev_open_dq[k - j],
+                            _ => None,
+                        })
+                        .max()
+                    {
+                        k = open_k;
                     }
                     if k == prev_k {
                         break;

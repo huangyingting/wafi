@@ -5604,6 +5604,9 @@ fn mask_multipart_boundaries_single_pass(
     let mut ctrl_crlf = AuxCdTrack::new(TrackMode::StrictCrlf);
     let mut ctrl_lf = AuxCdTrack::new(TrackMode::LfOrCrlf);
     let mut ctrl_lenient = AuxCdTrack::new(TrackMode::Lenient);
+    let mut ctrl_reset_crlf = AuxCdTrack::new(TrackMode::StrictCrlf);
+    let mut ctrl_reset_lf = AuxCdTrack::new(TrackMode::LfOrCrlf);
+    let mut ctrl_reset_lenient = AuxCdTrack::new(TrackMode::Lenient);
     let mut long_preamble_part_starts_crlf: Vec<usize> = Vec::new();
     let mut long_preamble_part_starts_lf: Vec<usize> = Vec::new();
     let mut long_preamble_part_starts_lenient: Vec<usize> = Vec::new();
@@ -5648,15 +5651,20 @@ fn mask_multipart_boundaries_single_pass(
                 found_lenient = true;
                 let prev_is_cr = start > 0 && raw[start - 1] == b'\r';
                 let prev_is_crlf = start == 0 || (start >= 2 && &raw[start - 2..start] == b"\r\n");
-                if !prev_is_cr
-                    && (eol_break != BreakKind::Cr || (is_closing && cursor == raw.len()))
-                {
-                    found_lf = true;
-                }
-                if prev_is_crlf
-                    && (eol_break == BreakKind::Crlf || (is_closing && cursor == raw.len()))
-                {
-                    found_strict = true;
+                if is_closing {
+                    if !prev_is_cr && (eol_break != BreakKind::Cr || cursor == raw.len()) {
+                        found_lf = true;
+                    }
+                    if prev_is_crlf && (eol_break == BreakKind::Crlf || cursor == raw.len()) {
+                        found_strict = true;
+                    }
+                } else {
+                    if eol_break != BreakKind::Cr {
+                        found_lf = true;
+                    }
+                    if eol_break == BreakKind::Crlf {
+                        found_strict = true;
+                    }
                 }
                 continue;
             }
@@ -5915,10 +5923,19 @@ fn mask_multipart_boundaries_single_pass(
         }
 
         // Mode-matched auxiliary tracks for standalone `\x0b`/`\x0c`-prefixed
-        // `Content-Disposition:` headers (Tomcat), so an earlier unclosed
-        // `Content-Disposition:` header cannot swallow a standalone `\x0b`/`\x0c`
-        // header while primary tracks stay intact across colon-less `\x0b` folds.
-        for track in [&mut ctrl_crlf, &mut ctrl_lf, &mut ctrl_lenient] {
+        // `Content-Disposition:` headers (Tomcat/Werkzeug): `ctrl_*` keeps
+        // colon-less `\x0b`/`\x0c` lines folded into an already-open ctrl span,
+        // while `ctrl_reset_*` opens a fresh standalone span on every
+        // `\x0b`/`\x0c`-prefixed `Content-Disposition` (including colon-less
+        // headers followed by folded ` : ...` continuations).
+        for (track, reset_on_ctrl_cd) in [
+            (&mut ctrl_crlf, false),
+            (&mut ctrl_lf, false),
+            (&mut ctrl_lenient, false),
+            (&mut ctrl_reset_crlf, true),
+            (&mut ctrl_reset_lf, true),
+            (&mut ctrl_reset_lenient, true),
+        ] {
             let part_resets = match track.mode {
                 TrackMode::StrictCrlf => is_strict_crlf_line_start,
                 TrackMode::LfOrCrlf => is_lf_line_start,
@@ -5957,7 +5974,7 @@ fn mask_multipart_boundaries_single_pass(
                     // Bare `\r`/`\n` never ends or splits an open span in this mode.
                 } else if line_starts_ctrl_ws
                     && line_cd.is_some()
-                    && (line_has_colon || track.open.is_none())
+                    && (reset_on_ctrl_cd || line_has_colon || track.open.is_none())
                 {
                     track.open_at(line_start, raw.len(), false);
                 } else if track.open.is_some() {
@@ -6124,7 +6141,14 @@ fn mask_multipart_boundaries_single_pass(
                     true,
                 );
             }
-            for track in [&mut ctrl_crlf, &mut ctrl_lf, &mut ctrl_lenient] {
+            for track in [
+                &mut ctrl_crlf,
+                &mut ctrl_lf,
+                &mut ctrl_lenient,
+                &mut ctrl_reset_crlf,
+                &mut ctrl_reset_lf,
+                &mut ctrl_reset_lenient,
+            ] {
                 track.close_on_boundary(
                     line_start,
                     content_end,
@@ -6160,13 +6184,16 @@ fn mask_multipart_boundaries_single_pass(
         &ctrl_crlf.spans,
         &ctrl_lf.spans,
         &ctrl_lenient.spans,
+        &ctrl_reset_crlf.spans,
+        &ctrl_reset_lf.spans,
+        &ctrl_reset_lenient.spans,
     ];
     if all_span_lists.iter().all(|s| s.is_empty()) {
         return;
     }
 
     type CdSpanSlice<'a> = &'a [(usize, usize, bool)];
-    let mut caches: [CdSpanCache; 12] = all_span_lists.map(|s| CdSpanCache::new(s.len()));
+    let mut caches: [CdSpanCache; 15] = all_span_lists.map(|s| CdSpanCache::new(s.len()));
     let preamble_pairs: [(CdSpanSlice<'_>, CdSpanSlice<'_>); 3] = [
         (&preamble_fold_crlf.spans, &preamble_reset_crlf.spans),
         (&preamble_fold_lf.spans, &preamble_reset_lf.spans),
