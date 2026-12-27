@@ -617,6 +617,8 @@ impl Transaction {
         // REQUEST_BODY for unknown content types.
         request.body_processor_empty_present = !ruleset.body_config().request_body_variable_always;
         request.limits = ruleset.body_config().limits;
+        request.limits.no_files_partial = ruleset.body_config().request_limit_action
+            == Some(super::body::BodyLimitAction::ProcessPartial);
         let uploads = &ruleset.body_config().uploads;
         if uploads.writes_files() {
             request.uploads = Some(Box::new(crate::variables::uploads::Uploads::new(
@@ -902,6 +904,7 @@ impl Transaction {
             }
             self.decide_body_variable();
             self.run_phase(Phase::RequestBody)?;
+            self.reject_uninspected_body();
             return Ok(());
         }
 
@@ -964,7 +967,37 @@ impl Transaction {
 
         self.decide_body_variable();
         self.run_phase(Phase::RequestBody)?;
+        self.reject_uninspected_body();
         Ok(())
+    }
+
+    /// A urlencoded, JSON or XML body over SecRequestBodyNoFilesLimit is not
+    /// parsed (v3), so no rule saw its arguments; v3 leaves the decision to a
+    /// rule on REQBODY_ERROR (200002 in modsecurity.conf-recommended), and
+    /// without one the body passed unexamined. Once the body's rules have
+    /// run and none decided, this engine applies SecRequestBodyLimitAction
+    /// to it as to SecRequestBodyLimit (as ModSecurity v2 and Coraza do):
+    /// Reject, also when unset, refuses it; ProcessPartial had the first
+    /// bytes parsed (`RequestData::over_no_files_limit`). A rule that
+    /// decided keeps its own status.
+    fn reject_uninspected_body(&mut self) {
+        use super::body::BodyLimitAction;
+        if self.request.no_files_skipped
+            && self
+                .ruleset
+                .body_config()
+                .request_limit_action
+                .unwrap_or(BodyLimitAction::Reject)
+                == BodyLimitAction::Reject
+            && self.engine_mode() == RuleEngineMode::On
+            && self.intervention.is_none()
+        {
+            let mut intervention = Intervention::new(403, Phase::RequestBody);
+            intervention.log = Some(
+                "Request body no files data length is larger than the configured limit".into(),
+            );
+            self.intervention = Some(intervention);
+        }
     }
 
     /// Under `SecRequestBodyVariable Processor`, expose `REQUEST_BODY` as

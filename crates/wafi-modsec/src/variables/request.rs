@@ -114,6 +114,10 @@ pub struct RequestData {
     pub urlencoded_error: bool,
     /// Whether acquisition exceeded the configured body limit.
     pub inbound_data_error: bool,
+    /// A urlencoded, JSON or XML body over SecRequestBodyNoFilesLimit was
+    /// left unparsed, so no rule saw its arguments. The transaction applies
+    /// SecRequestBodyLimitAction to it once the body's rules have run.
+    pub no_files_skipped: bool,
     /// Client IP address.
     pub client_ip: String,
     /// Client port.
@@ -140,6 +144,10 @@ pub struct BodyLimits {
     /// Most request body bytes other than the files of a multipart body;
     /// over it the body is a request body error.
     pub no_files: Option<usize>,
+    /// SecRequestBodyLimitAction ProcessPartial: a urlencoded, JSON or XML
+    /// body over `no_files` has its first `no_files` bytes inspected rather
+    /// than none (ModSecurity v2's and Coraza's reading of the action).
+    pub no_files_partial: bool,
     /// `SecRequestBodyJsonDepthLimit`: most nested JSON arrays and objects.
     pub json_depth: Option<usize>,
     /// `SecResponseBodyJsonDepthLimit` (Coraza): the same for a JSON
@@ -478,18 +486,27 @@ impl RequestData {
     }
 
     /// SecRequestBodyNoFilesLimit for a body all of which counts (urlencoded,
-    /// JSON, XML): over it, the body is an error and is not parsed, as in v3.
+    /// JSON, XML): over it, the body is an error and is not parsed, as in v3,
+    /// and `no_files_skipped` tells the transaction, which then applies
+    /// SecRequestBodyLimitAction (a body nothing inspected must not pass
+    /// for want of rule 200002). With ProcessPartial, the first `no_files`
+    /// bytes are parsed instead.
     fn over_no_files_limit(&mut self) -> bool {
-        if self
+        let Some(limit) = self
             .limits
             .no_files
-            .is_some_and(|limit| self.body.len() > limit)
-        {
-            self.inbound_data_error = true;
-            self.body_error = Some(NO_FILES_LIMIT_EXCEEDED.into());
-            return true;
+            .filter(|&limit| self.body.len() > limit)
+        else {
+            return false;
+        };
+        self.inbound_data_error = true;
+        if self.limits.no_files_partial {
+            self.body.truncate(limit);
+            return false;
         }
-        false
+        self.body_error = Some(NO_FILES_LIMIT_EXCEEDED.into());
+        self.no_files_skipped = true;
+        true
     }
 
     /// Parse a `multipart/form-data` body with libmodsecurity v3's processor
