@@ -461,6 +461,58 @@ async fn enforces_body_limit_and_site_waf() {
 }
 
 #[tokio::test]
+async fn waf_sees_the_connection_header_the_client_sent() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // `close` is a connection option, not a header the client nominates:
+    // the gateway once took it for one and dropped `Connection` before the
+    // WAF read it, so CRS 920210 (conflicting `keep-alive, close`) never
+    // matched through the gateway.
+    let up = upstream("app").await;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-connection");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("connection.conf");
+    std::fs::write(
+        &rules,
+        "SecRuleEngine On\n\
+         SecRule REQUEST_HEADERS:Connection \"@rx \\b(?:keep-alive|close),\\s?(?:keep-alive|close)\\b\" \
+         \"id:920210,phase:1,deny,status:403\"\n",
+    )
+    .unwrap();
+    let gw = gateway(Config {
+        waf: Some(WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules],
+        }),
+        sites: vec![proxy_site(
+            "block.test",
+            vec![format!("http://{up}")],
+            vec![],
+            Some(WafMode::Block),
+        )],
+        ..Config::default()
+    })
+    .await;
+    for (connection, want) in [
+        ("keep-alive, close", "403"),
+        ("close, close", "403"),
+        ("close", "200"),
+        ("keep-alive", "200"),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(gw).await.unwrap();
+        s.write_all(
+            format!("GET / HTTP/1.1\r\nHost: block.test\r\nConnection: {connection}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await.unwrap();
+        let status = String::from_utf8_lossy(&head[9..12]).into_owned();
+        assert_eq!(status, want, "Connection: {connection}");
+    }
+}
+
+#[tokio::test]
 async fn compressed_bodies_are_inspected_decoded() {
     use std::io::Write;
     let up = upstream("app").await;

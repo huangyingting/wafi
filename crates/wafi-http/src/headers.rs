@@ -375,12 +375,15 @@ impl ParsedHeaders {
     /// §7.6.1 hop-by-hop headers and any header nominated by `Connection` in a
     /// single pass (no post-insert `strip_hop_by_hop` hash probes).
     pub fn to_header_map_stripped(&self, buf: &[u8]) -> Result<http::HeaderMap, http::Error> {
-        // Check O(1) whether `Connection` nominated any non-hop-by-hop headers.
+        // Check O(1) whether `Connection` nominated any non-hop-by-hop headers
+        // (`close` is a connection option, RFC 9112 §9.6, not a header name).
         let has_connection_extras = self.first[KnownHeader::Connection as usize] != u16::MAX
             && self.iter_known(KnownHeader::Connection).any(|conn| {
                 conn.value(buf).split(|&b| b == b',').any(|tok| {
                     let tok = trim_ows(tok);
-                    !tok.is_empty() && !KnownHeader::from_bytes(tok).is_hop_by_hop()
+                    !tok.is_empty()
+                        && !tok.eq_ignore_ascii_case(b"close")
+                        && !KnownHeader::from_bytes(tok).is_hop_by_hop()
                 })
             });
 

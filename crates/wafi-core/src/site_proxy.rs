@@ -210,7 +210,11 @@ fn has_connection_extras(headers: &HeaderMap) -> bool {
             .flat_map(|v| v.split(','))
             .any(|t| {
                 let t = t.trim();
-                !t.is_empty() && !HOP_BY_HOP.iter().any(|h| t.eq_ignore_ascii_case(h))
+                // `close` is a connection option (RFC 9112 §9.6), not a
+                // header it nominates.
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case("close")
+                    && !HOP_BY_HOP.iter().any(|h| t.eq_ignore_ascii_case(h))
             })
 }
 
