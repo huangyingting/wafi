@@ -5376,7 +5376,7 @@ fn mask_multipart_boundaries_single_pass(
             let mut delim = Vec::with_capacity(active[bid].len() + 2);
             delim.extend_from_slice(b"--");
             delim.extend_from_slice(active[bid]);
-            wafi_common::find::sub_iter(raw, &delim).any(|start| {
+            overlapping_sub_iter(raw, &delim).any(|start| {
                 if start == 0 || matches!(raw[start - 1], b'\n' | b'\r') {
                     return false;
                 }
@@ -5619,7 +5619,7 @@ fn mask_multipart_boundaries_single_pass(
         let mut found_lenient = false;
         let mut found_lf = false;
         let mut found_strict = !has_crlf_in_raw;
-        for start in wafi_common::find::sub_iter(raw, &delim) {
+        for start in overlapping_sub_iter(raw, &delim) {
             if found_lenient && found_lf && found_strict {
                 break;
             }
@@ -5974,7 +5974,7 @@ fn mask_multipart_boundaries_single_pass(
                     // Bare `\r`/`\n` never ends or splits an open span in this mode.
                 } else if line_starts_ctrl_ws
                     && line_cd.is_some()
-                    && (reset_on_ctrl_cd || line_has_colon || track.open.is_none())
+                    && (reset_on_ctrl_cd || track.open.is_none())
                 {
                     track.open_at(line_start, raw.len(), false);
                 } else if track.open.is_some() {
@@ -6194,10 +6194,19 @@ fn mask_multipart_boundaries_single_pass(
 
     type CdSpanSlice<'a> = &'a [(usize, usize, bool)];
     let mut caches: [CdSpanCache; 15] = all_span_lists.map(|s| CdSpanCache::new(s.len()));
-    let preamble_pairs: [(CdSpanSlice<'_>, CdSpanSlice<'_>); 3] = [
+    let preamble_pairs: [(CdSpanSlice<'_>, CdSpanSlice<'_>); 12] = [
         (&preamble_fold_crlf.spans, &preamble_reset_crlf.spans),
         (&preamble_fold_lf.spans, &preamble_reset_lf.spans),
         (&preamble_fold_lenient.spans, &preamble_reset_lenient.spans),
+        (&ctrl_crlf.spans, &ctrl_reset_crlf.spans),
+        (&ctrl_lf.spans, &ctrl_reset_lf.spans),
+        (&ctrl_lenient.spans, &ctrl_reset_lenient.spans),
+        (&preamble_fold_crlf.spans, &ctrl_reset_crlf.spans),
+        (&preamble_fold_lf.spans, &ctrl_reset_lf.spans),
+        (&preamble_fold_lenient.spans, &ctrl_reset_lenient.spans),
+        (&ctrl_crlf.spans, &preamble_reset_crlf.spans),
+        (&ctrl_lf.spans, &preamble_reset_lf.spans),
+        (&ctrl_lenient.spans, &preamble_reset_lenient.spans),
     ];
     let mut nested_preamble_cache: HashMap<(usize, usize), bool> = HashMap::new();
     let mut nested_preamble_budget: usize = raw.len().saturating_mul(8);
@@ -6376,6 +6385,69 @@ fn mask_multipart_boundaries_single_pass(
     out[cur_lo..cur_hi].fill(b'*');
 }
 
+/// Linear-time O(|haystack| + |needle|) overlapping substring iterator using
+/// the Knuth-Morris-Pratt prefix table, so self-overlapping multipart
+/// delimiters (`---...` preceded by `-`, or `--...--` preceded by `--...`)
+/// never skip over the real boundary and never degrade to O(N*M) on dash floods.
+struct OverlappingSubIter<'a> {
+    haystack: &'a [u8],
+    needle: &'a [u8],
+    lps: Vec<usize>,
+    i: usize,
+    j: usize,
+}
+
+fn overlapping_sub_iter<'a>(haystack: &'a [u8], needle: &'a [u8]) -> OverlappingSubIter<'a> {
+    let mut lps = vec![0usize; needle.len()];
+    let mut len = 0usize;
+    let mut idx = 1usize;
+    while idx < needle.len() {
+        if needle[idx] == needle[len] {
+            len += 1;
+            lps[idx] = len;
+            idx += 1;
+        } else if len > 0 {
+            len = lps[len - 1];
+        } else {
+            lps[idx] = 0;
+            idx += 1;
+        }
+    }
+    OverlappingSubIter {
+        haystack,
+        needle,
+        lps,
+        i: 0,
+        j: 0,
+    }
+}
+
+impl Iterator for OverlappingSubIter<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.needle.is_empty() || self.needle.len() > self.haystack.len() {
+            return None;
+        }
+        while self.i < self.haystack.len() {
+            if self.haystack[self.i] == self.needle[self.j] {
+                self.i += 1;
+                self.j += 1;
+                if self.j == self.needle.len() {
+                    let start = self.i - self.j;
+                    self.j = self.lps[self.j - 1];
+                    return Some(start);
+                }
+            } else if self.j > 0 {
+                self.j = self.lps[self.j - 1];
+            } else {
+                self.i += 1;
+            }
+        }
+        None
+    }
+}
+
 fn mask_multipart_for_boundary_pass(
     raw: &[u8],
     out: &mut [u8],
@@ -6384,7 +6456,7 @@ fn mask_multipart_for_boundary_pass(
     strict_crlf: bool,
 ) {
     let mut boundaries: Vec<(usize, bool, usize)> = Vec::new();
-    for start in wafi_common::find::sub_iter(raw, delim) {
+    for start in overlapping_sub_iter(raw, delim) {
         let mut cursor = start + delim.len();
         let is_closing = if raw.get(cursor..cursor + 2) == Some(b"--") {
             cursor += 2;

@@ -532,7 +532,7 @@ fn tail_follows_closing_outer_quote_depth(
                 }
             }
             if !closed {
-                return false;
+                return i >= MAX_ARG_SCAN_BYTES;
             }
             let after_arg = &cur[i..];
             let trimmed = after_arg.trim_start_matches(|c: char| {
@@ -877,7 +877,11 @@ fn scan_balanced_quoted_arg<'a>(
 ) -> Option<(&'a str, &'a str)> {
     const MAX_ARG_SCAN_BYTES: usize = 64 * 1024;
     const MAX_ARG_CONTINUATIONS: usize = 128;
-    if depth >= MAX_DIRECTIVE_CHAIN_DEPTH || *budget == 0 || !s.starts_with(q) {
+    if !s.starts_with(q) {
+        return None;
+    }
+    if depth >= MAX_DIRECTIVE_CHAIN_DEPTH || *budget == 0 {
+        *budget = 0;
         return None;
     }
     *budget -= 1;
@@ -894,6 +898,7 @@ fn scan_balanced_quoted_arg<'a>(
                 }
                 continuations += 1;
                 if continuations > MAX_ARG_CONTINUATIONS {
+                    *budget = 0;
                     return None;
                 }
                 i += 2;
@@ -905,6 +910,7 @@ fn scan_balanced_quoted_arg<'a>(
                 }
                 continuations += 1;
                 if continuations > MAX_ARG_CONTINUATIONS {
+                    *budget = 0;
                     return None;
                 }
                 i += 3;
@@ -929,6 +935,9 @@ fn scan_balanced_quoted_arg<'a>(
             return Some((&s[q.len_utf8()..i], &s[i + q.len_utf8()..]));
         }
         i += c.len_utf8();
+    }
+    if i >= MAX_ARG_SCAN_BYTES {
+        *budget = 0;
     }
     None
 }
@@ -1024,6 +1033,9 @@ fn remaining_quote_count_on_line(
                         {
                             return 1;
                         }
+                        if *budget == 0 {
+                            return 0;
+                        }
                     }
                 }
                 break;
@@ -1054,18 +1066,118 @@ fn remaining_quote_count_on_line(
         i += clen;
         prev = Some(c);
     }
+    if i >= MAX_SCAN {
+        return 0;
+    }
     count
+}
+
+/// Collapses `\`+LF / `\`+CRLF / `\`+CR line continuations (plus following
+/// non-`\n` whitespace, matching `read_quoted_string` and
+/// `action::normalize_line_continuations`).
+fn collapse_directive_continuations(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                while chars
+                    .peek()
+                    .is_some_and(|&w| w.is_whitespace() && w != '\n')
+                {
+                    chars.next();
+                }
+                continue;
+            }
+            if chars.peek() == Some(&'\r') {
+                chars.next();
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                while chars
+                    .peek()
+                    .is_some_and(|&w| w.is_whitespace() && w != '\n')
+                {
+                    chars.next();
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Decodes `read_quoted_string` backslash escapes (`\\`, `\n`, `\r`, `\t`,
+/// `\"`, `\'`) and collapses any resulting `\`+newline continuations (e.g.
+/// `al\\\nlow` written as `al\\` + `\n` + `low` inside a quoted action string
+/// and collapsed by `parse_actions`).
+fn decode_quoted_continuations(input: &str) -> String {
+    let mut unescaped = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => unescaped.push('\n'),
+                Some('r') => unescaped.push('\r'),
+                Some('t') => unescaped.push('\t'),
+                Some('\\') => unescaped.push('\\'),
+                Some('"') => unescaped.push('"'),
+                Some('\'') => unescaped.push('\''),
+                Some(other) => {
+                    unescaped.push('\\');
+                    unescaped.push(other);
+                }
+                None => unescaped.push('\\'),
+            }
+        } else {
+            unescaped.push(c);
+        }
+    }
+    collapse_directive_continuations(&unescaped)
+}
+
+fn contains_weakening_secrule_action(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| {
+            matches!(
+                tok.to_ascii_lowercase().as_str(),
+                "allow"
+                    | "ctl"
+                    | "skip"
+                    | "skipafter"
+                    | "chain"
+                    | "setvar"
+                    | "expirevar"
+                    | "deprecatevar"
+                    | "initcol"
+                    | "setsid"
+                    | "setuid"
+                    | "setrsc"
+                    | "setenv"
+                    | "exec"
+                    | "proxy"
+                    | "redirect"
+                    | "pause"
+                    | "append"
+                    | "prepend"
+                    | "noauditlog"
+                    | "nolog"
+            )
+        })
 }
 
 /// Whether a directive prefix before `#` is provably non-weakening so an
 /// ambiguous prose quote inside `# ...` (e.g. `# enable "WAF`) may still be
-/// recovered as a standalone directive. Any enforcement-weakening directive
-/// (`SecRuleEngine Off`, `DetectionOnly`, `SecRuleRemoveBy*`,
-/// `SecRuleUpdate*`, `SecRequestBodyAccess Off`, `SecAuditEngine Off`,
-/// `SecAction`, `SecRule ... allow/ctl/skip/skipAfter`, etc.) fails closed on
-/// any unescaped `open_quote` inside `# ...`, matching ModSecurity v3.
+/// recovered as a standalone directive. Any enforcement-weakening, control-flow,
+/// or state-mutating directive (`SecRuleEngine Off`, `DetectionOnly`,
+/// `SecRuleRemoveBy*`, `SecRuleUpdate*`, `SecRequestBodyAccess Off`,
+/// `SecAuditEngine Off`, `SecAction`, `SecRule ... allow/ctl/skip/chain/setvar/...`)
+/// fails closed on any unescaped `open_quote`, matching ModSecurity v3.
 fn directive_prefix_allows_benign_comment_quote(prefix: &str) -> bool {
-    let mut parts = prefix.split_whitespace().filter(|&tok| tok != "\\");
+    let norm = collapse_directive_continuations(prefix);
+    let mut parts = norm.split_whitespace().filter(|&tok| tok != "\\");
     let Some(name) = parts.next() else {
         return false;
     };
@@ -1086,14 +1198,11 @@ fn directive_prefix_allows_benign_comment_quote(prefix: &str) -> bool {
         );
     }
     if name.eq_ignore_ascii_case("SecRule") {
-        return !prefix
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|tok| {
-                tok.eq_ignore_ascii_case("allow")
-                    || tok.eq_ignore_ascii_case("ctl")
-                    || tok.eq_ignore_ascii_case("skip")
-                    || tok.eq_ignore_ascii_case("skipafter")
-            });
+        if contains_weakening_secrule_action(&norm) {
+            return false;
+        }
+        let decoded = decode_quoted_continuations(&norm);
+        return !contains_weakening_secrule_action(&decoded);
     }
     false
 }
@@ -1124,7 +1233,7 @@ fn comment_tail_closes_open_quote(
     let mut continuations = 0usize;
     while let Some((idx, c)) = chars.next() {
         if idx >= MAX_SCAN_BYTES {
-            break;
+            return true;
         }
         if c == '\\' {
             match chars.next() {
@@ -1165,14 +1274,14 @@ fn comment_tail_closes_open_quote(
             break;
         }
         if c == open_quote {
+            if !allow_benign_prose_quote {
+                return true;
+            }
             let next = chars.peek().map(|&(_, n)| n);
             let mid_word_apostrophe = open_quote == '\''
                 && prev.is_some_and(|p| p.is_ascii_alphanumeric())
                 && next.is_some_and(|n| n.is_ascii_alphanumeric());
             if !mid_word_apostrophe {
-                if !allow_benign_prose_quote {
-                    return true;
-                }
                 let tail = &after_hash[idx + c.len_utf8()..];
                 if !in_comment_quote {
                     let allow_adjacent = prev.is_none_or(|p| !p.is_whitespace());
@@ -1513,7 +1622,8 @@ fn line_is_standalone_directive_inner(
             let mid_word_apostrophe = c == '\''
                 && !opens_xml_quote
                 && prev.is_some_and(|p| p.is_ascii_alphanumeric())
-                && next.is_some_and(|n| n.is_ascii_alphanumeric());
+                && next.is_some_and(|n| n.is_ascii_alphanumeric())
+                && (c != open_quote || directive_prefix_allows_benign_comment_quote(&rest[..i]));
             if mid_word_apostrophe {
                 i += clen;
                 at_token_start = false;
@@ -1522,6 +1632,20 @@ fn line_is_standalone_directive_inner(
                 cur_word.push(c);
                 prev = Some(c);
                 continue;
+            }
+            // A stray mid-token `open_quote` (not opening any valid quoted
+            // argument, e.g. `SecRuleEngine Off a'pass` or
+            // `SecRule ... id:1,allow,tag:user's`) on a non-allowlisted /
+            // WAF-weakening directive line fails closed so it cannot smuggle
+            // past an outer wrapped `open_quote`.
+            if c == open_quote
+                && !at_token_start
+                && !after_closed_quote
+                && !prev_was_colon
+                && !opens_xml_quote
+                && !directive_prefix_allows_benign_comment_quote(&rest[..i])
+            {
+                return false;
             }
             // Before opening a new quoted argument on this continuation line,
             // check if this first unescaped `open_quote` actually closes the
@@ -1727,6 +1851,9 @@ fn line_is_standalone_directive_inner(
         prev = Some(c);
     }
 
+    if i >= MAX_SCAN_BYTES {
+        return false;
+    }
     active_quote.is_none()
 }
 

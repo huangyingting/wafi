@@ -911,7 +911,10 @@ impl Transformation for CmdLine {
                 }
                 _ => {
                     pending_space = false;
-                    result.extend(c.to_lowercase());
+                    // ASCII-only lowercasing matches ModSecurity v3 `cmd_line.cc`
+                    // and `Lowercase`, preserving `max_len(input_len) == Some(input_len)`
+                    // against Unicode case-folding expansion (`İ`, `Ⱥ`, `Ⱦ`).
+                    result.push(c.to_ascii_lowercase());
                 }
             }
         }

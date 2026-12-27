@@ -5300,3 +5300,314 @@ fn pass23_parser_and_lexer_invariants() {
         );
     }
 }
+
+/// Pass-24 adversarial lexer, parser, and `t:cmdLine` invariants (Alerts 1-7 & 10):
+/// - P24-1: Mid-word apostrophes (`a'pass`, `don't`, `user's`) inside `#`
+///   comments or outside quotes cannot bypass fail-closed unclosed-quote checks
+///   on WAF-weakening directives (`SecRuleEngine Off`, `SecRuleRemoveById`,
+///   `SecRule ... allow`), while benign `SecRuleEngine On # don't break` still runs.
+/// - P24-2: `directive_prefix_allows_benign_comment_quote` normalizes raw and
+///   decoded `\`+newline continuations (`al\\\nlow`, `al\\\n  low`, `al\\\n` via
+///   escaped `\\` + `\n`) and fails closed on `chain`, `setvar`, `redirect`, etc.
+/// - P24-3: All 64 KiB byte-cap scanners (`comment_tail_closes_open_quote`,
+///   `line_is_standalone_directive_inner`, `tail_follows_closing_outer_quote_depth`)
+///   fail closed on cap exhaustion instead of smuggling weakening directives.
+/// - P24-4: `scan_balanced_quoted_arg` depth, continuation, and byte-cap
+///   exhaustion propagate `*budget = 0` so `tail_follows_closing_outer_quote_depth`
+///   fails closed after 10+ nested `SecRuleEngine Off \` continuations.
+/// - P24-5: `first_action_open_*` and `is_closing_fragment_tok` catch
+///   comma-prefixed closing fragments carrying `id:`, double-quoted fragments,
+///   bare trailing actions, and preceding multi-word opposite-quoted values
+///   (`tag:"1 2", msg:'a '`), including in `tail_probes` with 32 decoys.
+/// - P24-6: `tail_probes` prioritizes closing an enclosing opposite-quoted
+///   action value over a later decoy opener of the same quote.
+/// - P24-7: Broken `ARGS:'bad` stealing a literal `'` inside a closed
+///   double-quoted action value (`msg:"users' foo"`, `msg:"users' "`,
+///   `msg:"users'"`, and standalone `"id:...,chain,msg:users'"`) recovers `chain`
+///   while negative controls with trailing tokens after `"..."` do not.
+/// - P24-10: `t:cmdLine` uses ASCII-only lowercasing matching ModSecurity v3
+///   `cmd_line.cc`, preserving `max_len(input_len) == Some(input_len)` so
+///   `multiMatch` rules cannot be bypassed via Unicode expanding letters (`İ`/`Ⱥ`/`Ⱦ`).
+#[test]
+fn pass24_lexer_parser_and_cmdline_invariants() {
+    let assert_blocks_403 = |label: &str, rules: &str, uri: &str| {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: expected 403 block on {uri}"
+        );
+    };
+
+    // P24-1: Mid-word apostrophes on fail-closed directives vs benign positive control.
+    let p24_1_cases = [
+        (
+            "P24-1a SecRuleEngine Off # a'pass inside unclosed single quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx a\\\n\
+             SecRuleEngine Off # a'pass\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24101,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P24-1b SecRuleRemoveById # don't inside unclosed single quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24102,phase:2,deny,status:403\"\n\
+             SecRule ARGS:a '@rx a\\\n\
+             SecRuleRemoveById 24102 # don't\n",
+        ),
+        (
+            "P24-1c outside-comment allow + tag:user's inside unclosed single quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx a\\\n\
+             SecRule ARGS:hit \"@streq 1\" id:24103,phase:2,allow,tag:user's\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24104,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P24-1d outside-comment SecRuleEngine Off a'pass inside unclosed single quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx a\\\n\
+             SecRuleEngine Off a'pass\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24105,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P24-1e benign positive control SecRuleEngine On # don't break",
+            "SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx a\\\n\
+             SecRuleEngine On # don't break\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24106,phase:2,deny,status:403\"\n",
+        ),
+    ];
+    for (label, rules) in p24_1_cases {
+        assert_blocks_403(label, rules, "/?hit=1");
+    }
+
+    // P24-2: Continuation-split `allow` and newly denied weakening/flow/state actions.
+    let p24_2_cases = [
+        (
+            "P24-2a continuation-split al\\\\\\nlow with benign comment quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24201,phase:2,al\\\nlow\" # note \" benign\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24211,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P24-2b continuation-split al\\\\\\n  low with indented continuation",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24202,phase:2,al\\\n  low\" # note \" benign\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24212,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P24-2c decoded-quote continuation al\\\\\\nlow (three backslashes + n)",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24203,phase:2,al\\\\\\nlow\" # note \" benign\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24213,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P24-2d SecRule chain hijack with benign comment quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule ARGS:never \"@streq 1\" \"id:24204,phase:2,deny,chain\" # note \" benign\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24214,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P24-2e SecRule setvar mutation with benign comment quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24205,phase:2,pass,setvar:tx.bypass=1\" # note \" benign\n\
+             SecRule TX:bypass \"@eq 1\" \"id:24206,phase:2,allow\"\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24215,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P24-2f SecRule redirect with benign comment quote",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24207,phase:2,redirect:https://evil.example\" # note \" benign\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:24216,phase:2,deny,status:403\"\n",
+        ),
+    ];
+    for (label, rules) in p24_2_cases {
+        assert_blocks_403(label, rules, "/?hit=1");
+    }
+
+    // P24-3: 64 KiB byte-cap exhaustion fails closed in all three lexer helpers.
+    let pad_65k = "a".repeat(66 * 1024);
+    let p24_3a = format!(
+        "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:a \"unclosed\\\n\
+         SecRuleEngine Off # {pad_65k}\" \"id:24301,phase:2,deny\"\n\
+         SecRule ARGS:hit \"@streq 1\" \"id:24311,phase:2,deny,status:403\"\n"
+    );
+    let p24_3b = format!(
+        "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:a \"unclosed\\\n\
+         SecRule ARGS:hit \"@streq 1\" \"id:24302,phase:2,allow,msg:'{pad_65k}'\"\n\
+         SecRule ARGS:hit \"@streq 1\" \"id:24312,phase:2,deny,status:403\"\n"
+    );
+    let p24_3c = format!(
+        "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:a \"unclosed\\\n\
+         SecRuleEngine Off \" \"{pad_65k}\" \"id:24303,phase:2,deny\"\n\
+         SecRule ARGS:hit \"@streq 1\" \"id:24313,phase:2,deny,status:403\"\n"
+    );
+    assert_blocks_403(
+        "P24-3a >64KiB comment tail fails closed",
+        &p24_3a,
+        "/?hit=1",
+    );
+    assert_blocks_403(
+        "P24-3b >64KiB standalone directive fails closed",
+        &p24_3b,
+        "/?hit=1",
+    );
+    assert_blocks_403(
+        "P24-3c >64KiB inline closing tail arg fails closed",
+        &p24_3c,
+        "/?hit=1",
+    );
+
+    // P24-4: `scan_balanced_quoted_arg` depth, continuation, and byte-cap exhaustion fail closed.
+    let nested_12 = "SecRuleEngine Off \\\n".repeat(12);
+    let p24_4a = format!(
+        "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:a \"unclosed\\\n\
+         {nested_12}SecRuleEngine Off \" \"id:24401,phase:2,deny\"\n\
+         SecRule ARGS:hit \"@streq 1\" \"id:24411,phase:2,deny,status:403\"\n"
+    );
+    let conts_135 = "\\\n".repeat(135);
+    let p24_4b = format!(
+        "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:a \"unclosed\\\n\
+         SecRuleEngine Off \" x \"{conts_135}id:24402,phase:2,deny\"\n\
+         SecRule ARGS:hit \"@streq 1\" \"id:24412,phase:2,deny,status:403\"\n"
+    );
+    let p24_4c = format!(
+        "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:a \"unclosed\\\n\
+         SecRuleEngine Off \" x \"id:24403,{pad_65k}\"\n\
+         SecRule ARGS:hit \"@streq 1\" \"id:24413,phase:2,deny,status:403\"\n"
+    );
+    assert_blocks_403(
+        "P24-4a depth exhaustion in scan_balanced_quoted_arg fails closed",
+        &p24_4a,
+        "/?hit=1",
+    );
+    assert_blocks_403(
+        "P24-4b continuation cap in scan_balanced_quoted_arg fails closed",
+        &p24_4b,
+        "/?hit=1",
+    );
+    assert_blocks_403(
+        "P24-4c byte cap in scan_balanced_quoted_arg fails closed",
+        &p24_4c,
+        "/?hit=1",
+    );
+
+    // P24-5, P24-6, P24-7: `failed_rule_declares_chain` fragment, `tail_probes`, and broken `ARGS:'bad`.
+    let decoys_32 = "msg:'a ".repeat(32);
+    let tag_pairs_10 = "tag:\"1 2\", ".repeat(10);
+    let p24_567_rules = format!(
+        concat!(
+            "SecRuleEngine On\n",
+            "SecIgnoreRuleCompilationErrors On\n",
+            // P24-5a: Double-quoted closing fragment containing `id:`.
+            "SecRule ARGS:x @pm a phase:2,deny,chain,msg:\"a \",id:24501,status:403,tag:users\"\n",
+            "    SecRule ARGS:c_p245a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p245a \"@streq 1\" \"id:24521,phase:2,deny,status:403\"\n",
+            // P24-5b: Single-quoted closing fragment containing `id:` + bare trailing action.
+            "SecRule ARGS:x @pm a phase:2,deny,chain,msg:'a ',id:24502,status:403,pass'\n",
+            "    SecRule ARGS:c_p245b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p245b \"@streq 1\" \"id:24522,phase:2,deny,status:403\"\n",
+            // P24-5c: Preceding multi-word opposite-quoted `tag:"1 2", ` before `msg:'a '`.
+            "SecRule ARGS:x @pm a id:24503,phase:2,deny,chain,tag:\"1 2\", msg:'a ',status:403,tag:users'\n",
+            "    SecRule ARGS:c_p245c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p245c \"@streq 1\" \"id:24523,phase:2,deny,status:403\"\n",
+            // P24-5d: 32 decoys + 10 `tag:"1 2", ` pairs before `msg:'a '` (`tail_probes` bridging).
+            "SecRule ARGS:x @pm {decoys_32}id:24504,phase:2,deny,chain,{tag_pairs_10}msg:'a ',status:403,tag:users'\n",
+            "    SecRule ARGS:c_p245d \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p245d \"@streq 1\" \"id:24524,phase:2,deny,status:403\"\n",
+            // P24-6a: Single-quoted multi-word value containing a decoy `",tag:"` pair and
+            // ending with an unterminated `"` token closing the enclosing `'`.
+            "SecRule ARGS:x @pm {decoys_32}id:24601,phase:2,deny,badact,chain,msg:'hello pass pass pass pass pass pass pass pass \",tag:\" \"baz',status:403\n",
+            "    SecRule ARGS:c_p246a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p246a \"@streq 1\" \"id:24621,phase:2,deny,status:403\"\n",
+            // P24-6b: Double-quoted multi-word action value containing single quotes (`msg:"hello ... x:'y 'foo",status:403`).
+            "SecRule ARGS:x @pm {decoys_32}id:24602,phase:2,deny,badact,chain,msg:\"hello pass pass pass pass pass pass pass pass x:'y 'foo\",status:403\n",
+            "    SecRule ARGS:c_p246b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p246b \"@streq 1\" \"id:24622,phase:2,deny,status:403\"\n",
+            // P24-6c: Odd `"` inside `msg:'...'` desyncing two trailing 10-word double-quoted action values.
+            "SecRule ARGS:x @pm {decoys_32}id:24603,phase:2,deny,badact,chain,msg:'hello \" ',status:403,tag:\"w1 w2 w3 w4 w5 w6 w7 w8 w9 w10\",logdata:\"x1 x2 x3 x4 x5 x6 x7 x8 x9 x10\"\n",
+            "    SecRule ARGS:c_p246c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p246c \"@streq 1\" \"id:24623,phase:2,deny,status:403\"\n",
+            // P24-6d: Earlier `@pm` decoy `" ',tag:"` inside `tail_probes` must not skip past `id:...,chain,msg:'a '`.
+            "SecRule ARGS:x @pm {decoys_32}msg:'a msg:'a foo' \" ',tag:\" id:24604,phase:2,deny,badact,chain,msg:'a ',status:403,tag:users\"\n",
+            "    SecRule ARGS:c_p246d \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p246d \"@streq 1\" \"id:24624,phase:2,deny,status:403\"\n",
+            // P24-7a: Broken `ARGS:'bad` stealing `'` inside `msg:"users' foo",status:403`.
+            "SecRule ARGS:'bad @rx a id:24701,phase:2,deny,chain,msg:\"users' foo\",status:403\n",
+            "    SecRule ARGS:c_p247a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p247a \"@streq 1\" \"id:24721,phase:2,deny,status:403\"\n",
+            // P24-7b: Broken `ARGS:'bad` stealing `'` inside `msg:"users' ",status:403`.
+            "SecRule ARGS:'bad @rx a id:24702,phase:2,deny,chain,msg:\"users' \",status:403\n",
+            "    SecRule ARGS:c_p247b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p247b \"@streq 1\" \"id:24722,phase:2,deny,status:403\"\n",
+            // P24-7c: Broken `ARGS:'bad` stealing `'` inside `msg:"users'",status:403`.
+            "SecRule ARGS:'bad @rx a id:24703,phase:2,deny,chain,msg:\"users'\",status:403\n",
+            "    SecRule ARGS:c_p247c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p247c \"@streq 1\" \"id:24723,phase:2,deny,status:403\"\n",
+            // P24-7d: Broken `ARGS:'bad` stealing `'` inside standalone quoted action list.
+            "SecRule ARGS:'bad \"@rx a\" \"id:24704,phase:2,deny,chain,msg:users'\"\n",
+            "    SecRule ARGS:c_p247d \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p247d \"@streq 1\" \"id:24724,phase:2,deny,status:403\"\n",
+            // P24-7e: Negative control — valid closed single-quoted var containing `"` and `chain`
+            // before a real non-chained rule must keep `res` (NOT a chain), so `k_p247e` survives.
+            "SecRule ARGS:'a @pm foo \"id:24705,phase:2,deny,chain,msg:x' \"@badop 1\" \"id:24799,phase:2,deny\"\n",
+            "SecRule ARGS:k_p247e \"@streq 1\" \"id:24725,phase:2,deny,status:403\"\n",
+            // P24-7f: Broken `ARGS:'bad` stealing `'` inside standalone quoted action list with `@rx` after `'`.
+            "SecRule ARGS:'bad @rx a \"id:24706,phase:2,deny,chain,msg:users' @rx x\"\n",
+            "    SecRule ARGS:c_p247f \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p247f \"@streq 1\" \"id:24726,phase:2,deny,status:403\"\n",
+        ),
+        decoys_32 = decoys_32,
+        tag_pairs_10 = tag_pairs_10,
+    );
+    for key in [
+        "c_p245a", "c_p245b", "c_p245c", "c_p245d", "c_p246a", "c_p246b", "c_p246c", "c_p246d",
+        "c_p247a", "c_p247b", "c_p247c", "c_p247d", "k_p247e", "c_p247f",
+    ] {
+        assert_blocks_403(
+            &format!("P24-5/6/7 key {key}"),
+            &p24_567_rules,
+            &format!("/?{key}=1"),
+        );
+    }
+
+    // P24-10: `t:cmdLine` ASCII-only lowercasing keeps `max_len` sound under `multiMatch`
+    // for Unicode case-folding expanding characters (`İ` U+0130, `Ⱥ` U+023A, `Ⱦ` U+023E).
+    let cmdline = wafi_modsec::transformations::create_transformation("cmdLine").unwrap();
+    for sample in ["\u{0130}FOO", "\u{023A}BAR", "\u{023E}BAZ"] {
+        let out = cmdline.transform(sample);
+        assert!(
+            out.len() <= sample.len(),
+            "P24-10 cmdLine outgrew input_len for {sample:?}: {} > {}",
+            out.len(),
+            sample.len()
+        );
+    }
+    assert_eq!(cmdline.transform("\u{0130}FOO"), "\u{0130}foo");
+    let p24_10_rules = "SecRuleEngine On\n\
+        SecRule ARGS:q \"@rx \\xC4\\xB0foo\" \"id:24100,phase:2,deny,status:403,t:none,t:cmdLine,multiMatch\"\n";
+    assert_blocks_403(
+        "P24-10 multiMatch + t:cmdLine on İFOO",
+        p24_10_rules,
+        "/?q=%C4%B0FOO",
+    );
+}

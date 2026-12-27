@@ -5236,3 +5236,151 @@ fn pass23_audit_multipart_cd_span_invariants() {
         }
     }
 }
+
+/// Pass-24 adversarial multipart audit-redaction invariants (Alerts 8 & 9):
+/// - E24-1: Self-overlapping `>256`-byte boundaries (260 dashes preceded by `-`,
+///   `x*258 + "--"` preceded by `"--" + x*258`, and long-preamble overlapping
+///   boundaries) are all found via linear-time KMP overlapping search without
+///   skipping the real boundary or degrading to O(N*M) on dash floods.
+/// - E24-2: 3-level `\x0b`/`\x0c` Content-Disposition chains (colon-less Part C,
+///   colon-bearing Part C, LF-only `\x0c`, and mixed regular + `\x0b` chains)
+///   are all redacted via `preamble_pairs`.
+#[test]
+fn pass24_audit_overlapping_boundary_and_ctrl_chain_invariants() {
+    let dir = scratch("pass24");
+    let log = dir.join("p24-multipart.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p24\" \"id:242400,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let dash_260 = "-".repeat(260);
+    let dash_ct = format!("multipart/form-data; boundary={dash_260}");
+    let ps_b = format!("{}--", "x".repeat(258));
+    let ps_ct = format!("multipart/form-data; boundary={ps_b}");
+
+    type AuditCase<'a> = (&'a str, Vec<String>, Vec<u8>, Vec<&'a str>);
+    let cases: Vec<AuditCase<'_>> = vec![
+        // E24-1a: 260-dash boundary preceded by one extra `-` (263 dashes total).
+        (
+            "E24-1a 260-dash boundary preceded by extra dash",
+            vec![dash_ct.clone()],
+            format!(
+                "---{dash_260}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nE24_1A_SECRET\r\n--{dash_260}--\r\n"
+            )
+            .into_bytes(),
+            vec!["E24_1A_SECRET"],
+        ),
+        // E24-1b: Prefix==suffix overlapping `--` boundary (`--` + x*258 + `--` + x*258 + `--`).
+        (
+            "E24-1b prefix-suffix overlapping 260B boundary ending in --",
+            vec![ps_ct],
+            format!(
+                "--{}--{ps_b}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nE24_1B_SECRET\r\n--{ps_b}--\r\n",
+                "x".repeat(258)
+            )
+            .into_bytes(),
+            vec!["E24_1B_SECRET"],
+        ),
+        // E24-1c: Long-preamble overlapping dash boundary mid-line.
+        (
+            "E24-1c long-preamble overlapping dash boundary",
+            vec![dash_ct],
+            format!(
+                "preamble---{dash_260}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nE24_1C_SECRET\r\n--{dash_260}--\r\n"
+            )
+            .into_bytes(),
+            vec!["E24_1C_SECRET"],
+        ),
+        // E24-2a: 3-level `\x0b` colon-less Content-Disposition chain (CRLF).
+        (
+            "E24-2a 3-level VT colon-less Content-Disposition chain",
+            vec!["multipart/form-data; boundary=P24E2A".to_string()],
+            b"--P24E2A\r\n\x0bContent-Disposition: form-data; filename=\"a\r\n\x0bContent-Disposition\r\n : form-data\r\n\x0bContent-Disposition\r\n ; name=password; x=1\"\r\n\r\nE24_2A_SECRET\r\n--P24E2A--\r\n".to_vec(),
+            vec!["E24_2A_SECRET"],
+        ),
+        // E24-2b: 3-level `\x0c` colon-less Content-Disposition chain (LF).
+        (
+            "E24-2b 3-level FF colon-less Content-Disposition chain (LF)",
+            vec!["multipart/form-data; boundary=P24E2B".to_string()],
+            b"--P24E2B\n\x0cContent-Disposition: form-data; filename=\"a\n\x0cContent-Disposition\n : form-data\n\x0cContent-Disposition\n ; name=password; x=1\"\n\nE24_2B_SECRET\n--P24E2B--\n".to_vec(),
+            vec!["E24_2B_SECRET"],
+        ),
+        // E24-2c: 3-level `\x0b` chain where Part C is colon-bearing (`\x0bContent-Disposition: x`).
+        (
+            "E24-2c 3-level VT chain with colon-bearing Part C",
+            vec!["multipart/form-data; boundary=P24E2C".to_string()],
+            b"--P24E2C\r\n\x0bContent-Disposition: form-data; filename=\"a\r\n\x0bContent-Disposition\r\n : form-data\r\n\x0bContent-Disposition: x\r\n ; name=password; x=1\"\r\n\r\nE24_2C_SECRET\r\n--P24E2C--\r\n".to_vec(),
+            vec!["E24_2C_SECRET"],
+        ),
+        // E24-2d: Mixed 3-level chain (regular CD -> `\x0b` colon-less CD -> `\x0b` CD).
+        (
+            "E24-2d mixed 3-level regular + VT Content-Disposition chain",
+            vec![
+                "multipart/form-data; boundary=P24E2D_A".to_string(),
+                "multipart/form-data; boundary=P24E2D_B".to_string(),
+            ],
+            b"pre--P24E2D_A\r\n Content-Disposition: form-data; filename=\"a--P24E2D_B\r\n\x0bContent-Disposition\r\n : form-data\r\n\x0bContent-Disposition\r\n ; name=password; x=1\"\r\n\r\nE24_2D_SECRET\r\n--P24E2D_B--\r\n".to_vec(),
+            vec!["E24_2D_SECRET"],
+        ),
+    ];
+
+    for (label, cts, body, secrets) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p24", "POST", "HTTP/1.1").unwrap();
+        for ct in &cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-24 audit log missing section C:\n{text}"
+        );
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-24 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+
+    // E24-1d: Linear-time DoS check on a 256 KiB dash flood with a 300-dash boundary.
+    truncate_log(&log);
+    let dash_300 = "-".repeat(300);
+    let flood_body = format!(
+        "{}--{dash_300}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nE24_DOS_SECRET\r\n--{dash_300}--\r\n",
+        "-".repeat(256 * 1024)
+    );
+    let t0 = std::time::Instant::now();
+    let mut tx = waf.new_transaction();
+    tx.process_uri("/p24", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header(
+        "Content-Type",
+        &format!("multipart/form-data; boundary={dash_300}"),
+    )
+    .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(flood_body.as_bytes()).unwrap();
+    tx.process_request_body().unwrap();
+    tx.process_logging().unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "E24-1d 256KiB dash-flood KMP audit redaction took {elapsed:?} (expected O(N) < 2s)"
+    );
+    let text = read(&log);
+    assert!(text.contains("-C--\n"));
+    assert!(
+        !text.contains("E24_DOS_SECRET"),
+        "E24-1d dash-flood audit redaction leaked E24_DOS_SECRET"
+    );
+}

@@ -428,6 +428,12 @@ mod tests {
             b"-->",
             b"=",
             b"==",
+            // Multi-byte UTF-8 letters whose Unicode case-folding expands in
+            // UTF-8 byte length (e.g. `İ` U+0130, `Ⱥ` U+023A, `Ⱦ` U+023E, `ŉ` U+0149).
+            "\u{0130}".as_bytes(),
+            "\u{023A}".as_bytes(),
+            "\u{023E}".as_bytes(),
+            "\u{0149}".as_bytes(),
             b"QUJD",
             b"YQ==",
             b"0x41",
