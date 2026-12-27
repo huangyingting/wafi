@@ -1257,9 +1257,9 @@ fn pass5_audit_redaction_invariants() {
         tx.append_request_body(
             b"<req>\
               <a>CARD_&#00000000000057;111_4242</a>\
-              <b>CARD_222<!--split-->333_4242</b>\
-              <c>CARD_444<?pi split?>555_4242</c>\
-              <d tok=\"ATTR_666\t777\n888_4242\"/>\
+              <b>CARD_222Q<!--split-->333_4242</b>\
+              <c>CARD_444Q<?pi split?>555_4242</c>\
+              <d tok=\"ATTR_666Q\t777Q\n888_4242\"/>\
               </req>",
         )
         .unwrap();
@@ -1269,12 +1269,12 @@ fn pass5_audit_redaction_invariants() {
         for leaked in [
             "&#00000000000057;",
             "111_",
-            "222",
+            "222Q",
             "333_",
-            "444",
+            "444Q",
             "555_",
-            "666",
-            "777",
+            "666Q",
+            "777Q",
             "888_",
         ] {
             assert!(
@@ -3224,4 +3224,259 @@ fn pass12_audit_redaction_invariants() {
         !text_sp.contains("P1213E_SPACE_SECRET"),
         "P12-13e multi-unclosed-quote spaced name leaked secret:\n{text_sp}"
     );
+}
+
+/// Pass-13 adversarial multipart audit redaction invariants (Alerts 1–5):
+/// - P13-A1: Linear `O(L)` complexity in `push_quote_agnostic_ws_params` on
+///   `"=( ".repeat(4_000)` (no quadratic `O(L^2)` DoS via unclosed `(` comments).
+/// - P13-A2: `closed_eq_anomalous` separates cleanly closed `a="...; z="` decoys
+///   from genuine quote-parity flips (`a="x"; b="y; name="password"`).
+/// - P13-A3: RFC 2231 charset transcoding (ISO-8859-1, Windows-1252, UTF-16BE/LE/BOM),
+///   Python `email` assembly (missing section 0, gaps, duplicate-index concat,
+///   mixed extended/plain stripping), `QuoteBackslashOnly` vs `Full` unescape,
+///   and per-tier RFC 2231 decoding before `all_params` (decoy flood immunity).
+/// - P13-A4: Exact RFC 9110 `tchar` boundary classification, `>70`-byte valid
+///   strict boundaries, 4-way edge-space/leading-WS/relaxed pool isolation, and
+///   exact byte-span `(ptr, len)` secondary diffing preventing cap-2 starvation
+///   and duplicate-value poisoning.
+#[test]
+fn pass13_audit_redaction_invariants() {
+    let dir = scratch("pass13");
+    let log = dir.join("p13.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p13\" \"id:131000,phase:2,pass,auditlog,\
+         sanitiseArg:password,sanitiseArg:passwörd,sanitiseArg:pass€,sanitiseArg:pass\\\\word\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    // P13-A1: `O(L)` timing check on `"=( ".repeat(4_000)` (previously `O(L^2)` CPU DoS).
+    let dos_cd = format!(
+        "Content-Disposition: form-data; {}name=\"password\"",
+        "=( ".repeat(4_000)
+    );
+    let dos_body = format!("--P13A1\r\n{dos_cd}\r\n\r\nP13A1_DOS_SECRET\r\n--P13A1--\r\n");
+    let start = std::time::Instant::now();
+    {
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p13", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=P13A1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(dos_body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "P13-A1 4000-unclosed-comment redaction took {:?} (expected O(L) < 1s)",
+        start.elapsed()
+    );
+    let dos_text = read(&log);
+    assert!(
+        !dos_text.contains("P13A1_DOS_SECRET"),
+        "P13-A1 unclosed-comment flood leaked secret:\n{dos_text}"
+    );
+
+    // P13-A2..A4: All redaction bypass regressions.
+    let closed_decoys = (0..12)
+        .map(|i| format!("d{i}=\"x; z=\""))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let rfc2231_decoys = (0..150)
+        .map(|i| format!("x{i}*0=v"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let cfws_decoys = (0..12)
+        .map(|i| format!("boundary(c)=dec{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let nontchar_decoys = (0..12)
+        .map(|i| format!("boundary=dec{i}@bad"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let long_boundary = format!("P13_LONG_{}", "B".repeat(80));
+    let span_decoys = (0..6)
+        .map(|i| format!("boundary=top{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let cases: Vec<(&str, String, String, &str)> = vec![
+        // P13-A2a: 12 cleanly closed `a="x; z="` decoys before genuine parity-flip `name="password"`.
+        (
+            "P13-A2a closed_eq decoy flood before parity-flip CD",
+            "multipart/form-data; boundary=P13A2A".to_string(),
+            format!(
+                "--P13A2A\r\nContent-Disposition: form-data; {closed_decoys}; a=\"x\"; b=\"y; name=\"password\"\r\n\r\nP13A2A_SECRET\r\n--P13A2A--\r\n"
+            ),
+            "P13A2A_SECRET",
+        ),
+        // P13-A2b: 12 cleanly closed `a="x; z="` decoys before genuine parity-flip `boundary=`.
+        (
+            "P13-A2b closed_eq decoy flood before parity-flip CT boundary",
+            format!(
+                "multipart/form-data; {closed_decoys}; a=\"x\"; b=\"y; boundary=\"P13A2B\""
+            ),
+            "--P13A2B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP13A2B_SECRET\r\n--P13A2B--\r\n"
+                .to_string(),
+            "P13A2B_SECRET",
+        ),
+        // P13-A3a: RFC 2231 ISO-8859-1 (`passw%F6rd` -> `passwörd`).
+        (
+            "P13-A3a RFC 2231 ISO-8859-1 charset",
+            "multipart/form-data; boundary=P13A3A".to_string(),
+            "--P13A3A\r\nContent-Disposition: form-data; name*=iso-8859-1''passw%F6rd\r\n\r\nP13A3A_SECRET\r\n--P13A3A--\r\n"
+                .to_string(),
+            "P13A3A_SECRET",
+        ),
+        // P13-A3b: RFC 2231 Windows-1252 (`pass%80` -> `pass€`).
+        (
+            "P13-A3b RFC 2231 Windows-1252 charset",
+            "multipart/form-data; boundary=P13A3B".to_string(),
+            "--P13A3B\r\nContent-Disposition: form-data; name*=windows-1252''pass%80\r\n\r\nP13A3B_SECRET\r\n--P13A3B--\r\n"
+                .to_string(),
+            "P13A3B_SECRET",
+        ),
+        // P13-A3c: RFC 2231 UTF-16BE (`password`).
+        (
+            "P13-A3c RFC 2231 UTF-16BE charset",
+            "multipart/form-data; boundary=P13A3C".to_string(),
+            "--P13A3C\r\nContent-Disposition: form-data; name*=utf-16be''%00p%00a%00s%00s%00w%00o%00r%00d\r\n\r\nP13A3C_SECRET\r\n--P13A3C--\r\n"
+                .to_string(),
+            "P13A3C_SECRET",
+        ),
+        // P13-A3d: RFC 2231 UTF-16LE (`password`).
+        (
+            "P13-A3d RFC 2231 UTF-16LE charset",
+            "multipart/form-data; boundary=P13A3D".to_string(),
+            "--P13A3D\r\nContent-Disposition: form-data; name*=utf-16le''p%00a%00s%00s%00w%00o%00r%00d%00\r\n\r\nP13A3D_SECRET\r\n--P13A3D--\r\n"
+                .to_string(),
+            "P13A3D_SECRET",
+        ),
+        // P13-A3e: RFC 2231 UTF-16 with BOM (`password`).
+        (
+            "P13-A3e RFC 2231 UTF-16 BOM charset",
+            "multipart/form-data; boundary=P13A3E".to_string(),
+            "--P13A3E\r\nContent-Disposition: form-data; name*=utf-16''%FE%FF%00p%00a%00s%00s%00w%00o%00r%00d\r\n\r\nP13A3E_SECRET\r\n--P13A3E--\r\n"
+                .to_string(),
+            "P13A3E_SECRET",
+        ),
+        // P13-A3f: Python `email` RFC 2231 missing section 0 (`name*1`, `name*2`).
+        (
+            "P13-A3f RFC 2231 missing section 0",
+            "multipart/form-data; boundary=P13A3F".to_string(),
+            "--P13A3F\r\nContent-Disposition: form-data; name*1=pass; name*2=word\r\n\r\nP13A3F_SECRET\r\n--P13A3F--\r\n"
+                .to_string(),
+            "P13A3F_SECRET",
+        ),
+        // P13-A3g: Python `email` RFC 2231 gaps (`name*0`, `name*2`, `name*5`).
+        (
+            "P13-A3g RFC 2231 section gaps",
+            "multipart/form-data; boundary=P13A3G".to_string(),
+            "--P13A3G\r\nContent-Disposition: form-data; name*0=pa; name*2=ss; name*5=word\r\n\r\nP13A3G_SECRET\r\n--P13A3G--\r\n"
+                .to_string(),
+            "P13A3G_SECRET",
+        ),
+        // P13-A3h: Python `email` RFC 2231 duplicate-index concatenation (`name*0` twice).
+        (
+            "P13-A3h RFC 2231 duplicate-index concat",
+            "multipart/form-data; boundary=P13A3H".to_string(),
+            "--P13A3H\r\nContent-Disposition: form-data; name*0=pass; name*0=word\r\n\r\nP13A3H_SECRET\r\n--P13A3H--\r\n"
+                .to_string(),
+            "P13A3H_SECRET",
+        ),
+        // P13-A3i: Mixed extended section (`name*0="utf-8''pa"; name*1*=ssword`).
+        (
+            "P13-A3i RFC 2231 mixed extended stripping",
+            "multipart/form-data; boundary=P13A3I".to_string(),
+            "--P13A3I\r\nContent-Disposition: form-data; name*0=\"utf-8''pa\"; name*1*=ssword\r\n\r\nP13A3I_SECRET\r\n--P13A3I--\r\n"
+                .to_string(),
+            "P13A3I_SECRET",
+        ),
+        // P13-A3j: 150 RFC 2231 decoys before real `name*0=pass; name*1=word` (tier isolation).
+        (
+            "P13-A3j RFC 2231 150-decoy flood immunity",
+            "multipart/form-data; boundary=P13A3J".to_string(),
+            format!(
+                "--P13A3J\r\nContent-Disposition: form-data; {rfc2231_decoys}; name*0=pass; name*1=word\r\n\r\nP13A3J_SECRET\r\n--P13A3J--\r\n"
+            ),
+            "P13A3J_SECRET",
+        ),
+        // P13-A3k: Quoted-string RFC 2231 `QuoteBackslashOnly` keeps `\w` (`pass\word`).
+        (
+            "P13-A3k RFC 2231 QuoteBackslashOnly keeps literal backslash",
+            "multipart/form-data; boundary=P13A3K".to_string(),
+            "--P13A3K\r\nContent-Disposition: form-data; name*0=\"pass\\w\"; name*1=\"ord\"\r\n\r\nP13A3K_SECRET\r\n--P13A3K--\r\n"
+                .to_string(),
+            "P13A3K_SECRET",
+        ),
+        // P13-A4a: `>70`-byte valid RFC 9110 `tchar` boundary behind 12 non-tchar `@` decoys.
+        (
+            "P13-A4a >70-byte strict boundary behind non-tchar decoys",
+            format!("multipart/form-data; {nontchar_decoys}; boundary={long_boundary}"),
+            format!(
+                "--{long_boundary}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP13A4A_SECRET\r\n--{long_boundary}--\r\n"
+            ),
+            "P13A4A_SECRET",
+        ),
+        // P13-A4b: Quoted edge-space `boundary="P13A4B "` behind CFWS & non-tchar decoys.
+        (
+            "P13-A4b quoted edge-space boundary isolated from CFWS/nontchar decoys",
+            format!(
+                "multipart/form-data; {cfws_decoys}; {nontchar_decoys}; boundary=\"P13A4B \""
+            ),
+            "--P13A4B \r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP13A4B_SECRET\r\n--P13A4B --\r\n"
+                .to_string(),
+            "P13A4B_SECRET",
+        ),
+        // P13-A4c: Leading-WS `boundary= P13A4C` behind CFWS & non-tchar decoys.
+        (
+            "P13-A4c leading-WS boundary isolated from CFWS/nontchar decoys",
+            format!(
+                "multipart/form-data; {cfws_decoys}; {nontchar_decoys}; boundary= P13A4C"
+            ),
+            "--P13A4C\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP13A4C_SECRET\r\n--P13A4C--\r\n"
+                .to_string(),
+            "P13A4C_SECRET",
+        ),
+        // P13-A4d: Span-based secondary diffing prevents top-level `rfc_cfws` params
+        // from starving `noesc_cfws` cap-2 pool (`a="x\"; boundary=P13A4D; b="`).
+        (
+            "P13-A4d span-based secondary diffing prevents noesc_cfws cap-2 starvation",
+            format!(
+                "multipart/form-data; {span_decoys}; a=\"x\\\"; boundary=P13A4D; b=\""
+            ),
+            "--P13A4D\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP13A4D_SECRET\r\n--P13A4D--\r\n"
+                .to_string(),
+            "P13A4D_SECRET",
+        ),
+        // P13-A4e: `v3_cfws_primary` keeps real boundary inside `a='; ...; b='; boundary=P13A4E`.
+        (
+            "P13-A4e v3_cfws_primary keeps boundary despite surrounding single-quote flood",
+            "multipart/form-data; a='; boundary=f1; boundary=f2; boundary=f3; boundary=f4; boundary=f5; b='; boundary=P13A4E; c='; boundary=t1; boundary=t2; boundary=t3; boundary=t4; boundary=t5; d='"
+                .to_string(),
+            "--P13A4E\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP13A4E_SECRET\r\n--P13A4E--\r\n"
+                .to_string(),
+            "P13A4E_SECRET",
+        ),
+    ];
+
+    for (label, ct, body, secret) in cases {
+        let _ = std::fs::remove_file(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p13", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", &ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            !text.contains(secret),
+            "{label}: Pass-13 multipart audit redaction leaked {secret}:\n{text}"
+        );
+    }
 }

@@ -22,8 +22,14 @@
 use std::sync::OnceLock;
 
 /// The vector code this CPU runs.
+///
+/// Only constructible via [`Path::chosen`] or [`Path::all`], which verify CPU
+/// feature support before minting a SIMD path token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Path {
+pub struct Path(PathKind);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathKind {
     Portable,
     /// Made only where AVX2 is detected (and allowed).
     #[cfg(target_arch = "x86_64")]
@@ -51,68 +57,69 @@ impl Path {
         {
             use crate::simd::{Level, allows};
             if allows(Level::X86V3) && is_x86_feature_detected!("avx2") {
-                paths.push(Path::Avx2);
+                paths.push(Path(PathKind::Avx2));
             }
             if allows(Level::X86V2) {
-                paths.push(Path::Sse2);
+                paths.push(Path(PathKind::Sse2));
             }
         }
         #[cfg(target_arch = "aarch64")]
         if crate::simd::allows(crate::simd::Level::Neon) {
-            paths.push(Path::Neon);
+            paths.push(Path(PathKind::Neon));
         }
-        paths.push(Path::Portable);
+        paths.push(Path(PathKind::Portable));
         paths
     }
 
     /// The first position of any of `needles` in `hay`.
     #[inline]
     pub fn forward<const N: usize>(self, needles: [u8; N], hay: &[u8]) -> Option<usize> {
-        match self {
-            // SAFETY: `Avx2` is made only where AVX2 is detected.
+        match self.0 {
+            // SAFETY: `PathKind::Avx2` is private and constructed only in
+            // `Path::all()` after `is_x86_feature_detected!("avx2")`.
             #[cfg(target_arch = "x86_64")]
-            Path::Avx2 => unsafe { x86::forward_avx2(needles, hay) },
+            PathKind::Avx2 => unsafe { x86::forward_avx2(needles, hay) },
             // SAFETY: SSE2 is in every x86-64 CPU.
             #[cfg(target_arch = "x86_64")]
-            Path::Sse2 => unsafe { x86::forward_sse2(needles, hay) },
+            PathKind::Sse2 => unsafe { x86::forward_sse2(needles, hay) },
             // SAFETY: NEON is in every 64-bit Arm CPU.
             #[cfg(target_arch = "aarch64")]
-            Path::Neon => unsafe { arm::forward_neon(needles, hay) },
-            Path::Portable => portable::forward(needles, hay),
+            PathKind::Neon => unsafe { arm::forward_neon(needles, hay) },
+            PathKind::Portable => portable::forward(needles, hay),
         }
     }
 
     /// The last position of any of `needles` in `hay`.
     #[inline]
     pub fn reverse<const N: usize>(self, needles: [u8; N], hay: &[u8]) -> Option<usize> {
-        match self {
+        match self.0 {
             // SAFETY: as in `forward`.
             #[cfg(target_arch = "x86_64")]
-            Path::Avx2 => unsafe { x86::reverse_avx2(needles, hay) },
+            PathKind::Avx2 => unsafe { x86::reverse_avx2(needles, hay) },
             // SAFETY: as in `forward`.
             #[cfg(target_arch = "x86_64")]
-            Path::Sse2 => unsafe { x86::reverse_sse2(needles, hay) },
+            PathKind::Sse2 => unsafe { x86::reverse_sse2(needles, hay) },
             // SAFETY: as in `forward`.
             #[cfg(target_arch = "aarch64")]
-            Path::Neon => unsafe { arm::reverse_neon(needles, hay) },
-            Path::Portable => portable::reverse(needles, hay),
+            PathKind::Neon => unsafe { arm::reverse_neon(needles, hay) },
+            PathKind::Portable => portable::reverse(needles, hay),
         }
     }
 
     /// How many bytes of `hay` are any of `needles`.
     #[inline]
     pub fn count<const N: usize>(self, needles: [u8; N], hay: &[u8]) -> usize {
-        match self {
+        match self.0 {
             // SAFETY: as in `forward`.
             #[cfg(target_arch = "x86_64")]
-            Path::Avx2 => unsafe { x86::count_avx2(needles, hay) },
+            PathKind::Avx2 => unsafe { x86::count_avx2(needles, hay) },
             // SAFETY: as in `forward`.
             #[cfg(target_arch = "x86_64")]
-            Path::Sse2 => unsafe { x86::count_sse2(needles, hay) },
+            PathKind::Sse2 => unsafe { x86::count_sse2(needles, hay) },
             // SAFETY: as in `forward`.
             #[cfg(target_arch = "aarch64")]
-            Path::Neon => unsafe { arm::count_neon(needles, hay) },
-            Path::Portable => portable::count(needles, hay),
+            PathKind::Neon => unsafe { arm::count_neon(needles, hay) },
+            PathKind::Portable => portable::count(needles, hay),
         }
     }
 
@@ -121,17 +128,17 @@ impl Path {
     /// match; `None` when none is left before `hay.len() - len`.
     #[inline]
     fn pair(self, pair: Pair, len: usize, hay: &[u8], start: usize) -> Option<usize> {
-        match self {
+        match self.0 {
             // SAFETY: as in `forward`.
             #[cfg(target_arch = "x86_64")]
-            Path::Avx2 => unsafe { x86::pair_avx2(pair, len, hay, start) },
+            PathKind::Avx2 => unsafe { x86::pair_avx2(pair, len, hay, start) },
             // SAFETY: as in `forward`.
             #[cfg(target_arch = "x86_64")]
-            Path::Sse2 => unsafe { x86::pair_sse2(pair, len, hay, start) },
+            PathKind::Sse2 => unsafe { x86::pair_sse2(pair, len, hay, start) },
             // SAFETY: as in `forward`.
             #[cfg(target_arch = "aarch64")]
-            Path::Neon => unsafe { arm::pair_neon(pair, len, hay, start) },
-            Path::Portable => portable::pair(pair, len, hay, start),
+            PathKind::Neon => unsafe { arm::pair_neon(pair, len, hay, start) },
+            PathKind::Portable => portable::pair(pair, len, hay, start),
         }
     }
 }

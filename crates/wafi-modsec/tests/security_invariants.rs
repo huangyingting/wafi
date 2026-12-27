@@ -2719,3 +2719,156 @@ fn pass12_parser_invariants() {
         );
     }
 }
+
+/// Pass-13 adversarial parser & recovery invariants (Alerts 1–5):
+/// - P13-P1: `\`+LF / `\`+CRLF line continuations immediately before or inside
+///   a ModSecurity target following `XML:` (`XML:/a|\\\nARGS:'a b'`,
+///   `XML:/a|AR\\\nGS:'e f'`) must still exit XPath mode and preserve targets.
+/// - P13-P2: `skip_to_end_of_line` & `quote_closes_on_logical_line` reset
+///   `seen_colon_in_item` on `,`/`|`, never treat `\'` as escape or cross
+///   `\`+LF inside attached `:'`, never swallow `# don't \` comments, and
+///   never follow a broken line into a standalone `Sec*` directive.
+/// - P13-P3: `failed_rule_declares_chain` handles whitespace-free broken
+///   `ARGS:'bad '@rx x'`, stray `\` continuations, strict XPath 1.0 post-string
+///   allowlists, and speculative operator recovery without false positives.
+/// - P13-P4: Unified right-to-left `scan_action_candidates` with selective `:'`
+///   re-lexing handles both unquoted non-chain actions after `@pm ... tag:'a b',chain`
+///   and real unquoted chained actions with spaces after `@pm`.
+/// - P13-P5: `next_token_with_mode` gates directive-name downgrade strictly on
+///   `at_logical_line_start` (continued `SecRuleUpdateActionById` /
+///   `SecRuleUpdateTargetById` / `SecRule`), and `WordQuoteMode::Variable`
+///   tracks `/regex/` spans so `,` and `:'` inside regex keys stay literal.
+#[test]
+fn pass13_parser_invariants() {
+    // P13-P1 & P13-P5 (strict compilation, no SecIgnoreRuleCompilationErrors):
+    let strict = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecRequestBodyAccess On\n",
+        // P13-P1a: `\`+LF immediately before `ARGS:'a b'` after `XML:/a|`.
+        "SecRule XML:/a|\\\n",
+        "ARGS:'p13 1a' \"@streq boom\" \"id:13100,phase:1,deny,status:403\"\n",
+        // P13-P1b: `\`+CRLF immediately before `ARGS:'p13 1b'` after `XML:/a|`.
+        "SecRule XML:/a|\\\r\n",
+        "ARGS:'p13 1b' \"@streq boom\" \"id:13101,phase:1,deny,status:403\"\n",
+        // P13-P1c: `\`+LF splitting the variable identifier `AR\\\nGS:'p13 1c'`.
+        "SecRule XML:/a|AR\\\n",
+        "GS:'p13 1c' \"@streq boom\" \"id:13102,phase:1,deny,status:403\"\n",
+        // P13-P5a: Regex key containing `,` and `:'` before `|ARGS:'p13 5a'` (both quoted and unquoted).
+        "SecRule \"ARGS:/a{1,2}b:'/ |ARGS:'p13 5a'\" \"@streq boom\" \"id:13500,phase:1,deny,status:403\"\n",
+        "SecRule ARGS:/a{1,2}b:'/|ARGS:'p13 5b' \"@streq boom\" \"id:13501,phase:1,deny,status:403\"\n",
+        // P13-P5b: Continued `SecRuleUpdateActionById` across `\`+LF preserves quoted actions.
+        "SecRule ARGS:p13_5c \"@streq boom\" \"id:13502,phase:1,pass\"\n",
+        "SecRuleUpdateActionById 13502 \\\n",
+        "    \"msg:'updated rule',deny,status:403\"\n",
+        // P13-P5c: Continued `SecRuleUpdateTargetById` across `\`+LF preserves `ARGS:'p13 5d'`.
+        "SecRule ARGS:p13_5d_dummy \"@streq boom\" \"id:13503,phase:1,deny,status:403\"\n",
+        "SecRuleUpdateTargetById 13503 \\\n",
+        "    \"ARGS:'p13 5d'\"\n",
+    ))
+    .expect("P13 strict compilation rules (P1, P5) must parse cleanly");
+
+    for key in [
+        "p13%201a", "p13%201b", "p13%201c", "p13%205a", "p13%205b", "p13_5c", "p13%205d",
+    ] {
+        let mut tx = strict.new_transaction();
+        tx.process_uri(&format!("/?{key}=boom"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P13 strict target `{key}` must compile and deny"
+        );
+    }
+
+    // P13-P1..P5 failed-rule recovery under `SecIgnoreRuleCompilationErrors On`:
+    let recovery = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P13-P1d: Failed chained rule with `XML:/a|\\\nARGS:'a b'` must drop chained `allow`.
+        "SecRule XML:/a|\\\n",
+        "ARGS:'a b' \"@badop 1\" \"id:13103,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p13_1d \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p13_1d \"@streq 1\" \"id:13104,phase:1,deny,status:403\"\n",
+        // P13-P2a: Multiple attached `:'...'` items before `# note \` must NOT swallow 13201.
+        "SecRule BAD_VAR \"@rx a\" id:13200,phase:1,tag:'a',msg:'b' # note \\\n",
+        "SecRule ARGS:p13_2a \"@streq 1\" \"id:13201,phase:1,deny,status:403\"\n",
+        // P13-P2b: Attached `msg:'a\'` (literal `\`) before `,logdata:'b' # note \` must NOT swallow 13203.
+        "SecRule BAD_VAR \"@rx a\" id:13202,phase:1,msg:'a\\',logdata:'b' # note \\\n",
+        "SecRule ARGS:p13_2b \"@streq 1\" \"id:13203,phase:1,deny,status:403\"\n",
+        // P13-P2c: Apostrophe inside `# don't \` comment after attached `tag:'a'` must NOT swallow 13205.
+        "SecRule BAD_VAR \"@rx a\" id:13204,phase:1,tag:'a' # don't \\\n",
+        "SecRule ARGS:p13_2c \"@streq 1\" \"id:13205,phase:1,deny,status:403\"\n",
+        // P13-P2d: Unclosed attached `tag:'a` + `\`+LF before standalone `SecRule` must NOT swallow 13207.
+        "SecRule BAD_VAR \"@rx a\" id:13206,phase:1,tag:'a\\\n",
+        "SecRule ARGS:p13_2d \"@streq 1\" \"id:13207,phase:1,deny,status:403\"\n",
+        // P13-P2f: Same when variable & operator are valid (reaches `read_word_with_mode(ActionList)`).
+        "SecRule ARGS:x \"@rx a\" id:13210,phase:1,badaction_xyz,tag:'a\\\n",
+        "SecRule ARGS:p13_2f \"@streq 1\" \"id:13211,phase:1,deny,status:403\"\n",
+        // P13-P2e: Positive control — valid `#` inside attached `msg:'a#b'` + `\`+LF continuation with `chain`
+        // MUST consume the continuation and drop the chained `allow` child.
+        "SecRule BAD_VAR \"@rx a\" id:13208,phase:1,msg:'a#b',\\\n",
+        "    deny,chain\n",
+        "    SecRule ARGS:p13_2e \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p13_2e \"@streq 1\" \"id:13209,phase:1,deny,status:403\"\n",
+        // P13-P3a: Whitespace-free broken `ARGS:'bad '@rx x'` (`dquotes == 0`, no ws in inner span)
+        // MUST re-lex and drop chained `allow`.
+        "SecRule ARGS:'bad '@rx x' \"id:13301,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p13_3a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p13_3a \"@streq 1\" \"id:13302,phase:1,deny,status:403\"\n",
+        // P13-P3b: Stray `\`+LF continuation inside broken `ARGS:'bad` MUST drop chained `allow`.
+        "SecRule ARGS:'bad \\\n",
+        "    \"@rx x\" \"id:13303,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p13_3b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p13_3b \"@streq 1\" \"id:13304,phase:1,deny,status:403\"\n",
+        // P13-P3c: Non-XPath-1.0 post-string token after `XML:/a[@b='bad 'foo'` MUST drop chained `allow`.
+        "SecRule XML:/a[@b='bad 'foo' \"id:13305,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p13_3c \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p13_3c \"@streq 1\" \"id:13306,phase:1,deny,status:403\"\n",
+        // P13-P3d: Non-chain whitespace-free `ARGS:'bad '@rx a'` must NOT drop standalone rule 13308.
+        "SecRule ARGS:'bad '@rx a' \"id:13307,phase:1,deny\"\n",
+        "SecRule ARGS:p13_3d \"@streq 1\" \"id:13308,phase:1,deny,status:403\"\n",
+        // P13-P3e: Positive control — valid XPath `and` after `'a#b'` preserves `#` and drops chained `allow`.
+        "SecRule XML://*[contains(.,'a#b') and @x='1'] \"@badop 1\" \"id:13309,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p13_3e \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p13_3e \"@streq 1\" \"id:13310,phase:1,deny,status:403\"\n",
+        // P13-P4a: Unquoted non-chain actions AFTER unquoted `@pm` operand `tag:'a b',chain`
+        // must NOT falsely flag chain and drop standalone rule 13402.
+        "SecRule ARGS @pm union tag:'a b',chain id:13401,phase:1,deny\n",
+        "SecRule ARGS:p13_4a \"@streq 1\" \"id:13402,phase:1,deny,status:403\"\n",
+        // P13-P4b: Real unquoted chained actions with `msg:'hi there'` AFTER unquoted `@pm`
+        // MUST selectively re-lex `:'` and drop chained `allow`.
+        "SecRule ARGS @pm union foo:'a b' id:13403,phase:1,deny,msg:'hi there',chain\n",
+        "    SecRule ARGS:p13_4b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p13_4b \"@streq 1\" \"id:13404,phase:1,deny,status:403\"\n",
+        // P13-P4c: Unquoted chained actions AFTER quoted operand `"x"` MUST drop chained `allow`.
+        "SecRule ARGS @pm union \"x\" id:13405,phase:1,deny,chain\n",
+        "    SecRule ARGS:p13_4c \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p13_4c \"@streq 1\" \"id:13406,phase:1,deny,status:403\"\n",
+        // P13-P4d: Unquoted non-chained actions AFTER quoted `"id:1,chain"` operand must NOT drop 13408.
+        "SecRule ARGS @pm union \"id:1,chain\" id:13407,phase:1,deny\n",
+        "SecRule ARGS:p13_4d \"@streq 1\" \"id:13408,phase:1,deny,status:403\"\n",
+        // P13-P5d: Failed continued `SecRule \\\n ARGS:'g h'` preserves `WordQuoteMode::Variable`
+        // and drops chained `allow`.
+        "SecRule \\\n",
+        "    ARGS:'g h' \"@badop 1\" \"id:13504,phase:1,deny,chain\"\n",
+        "    SecRule ARGS:p13_5e \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p13_5e \"@streq 1\" \"id:13505,phase:1,deny,status:403\"\n",
+    ))
+    .unwrap();
+
+    for key in [
+        "p13_1d", "p13_2a", "p13_2b", "p13_2c", "p13_2d", "p13_2e", "p13_2f", "p13_3a", "p13_3b",
+        "p13_3c", "p13_3d", "p13_3e", "p13_4a", "p13_4b", "p13_4c", "p13_4d", "p13_5e",
+    ] {
+        let mut tx = recovery.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P13 parser recovery invariant: standalone deny rule for `{key}` must fire"
+        );
+    }
+}

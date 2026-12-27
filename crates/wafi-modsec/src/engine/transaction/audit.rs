@@ -1628,17 +1628,29 @@ fn split_param_key_val_cfws(param: &str) -> Option<(&str, &str)> {
 /// also skips balanced inline `(...)` (with no `;`) before `=` (`a(c=1)="..."`),
 /// after `=` (`a=(c)"..."`), and after a closing quote (`a="..." (c)`).
 ///
-/// Returns `(parts, anomalous_parts, parity_parts, tail_interior_parts)`:
+/// Returns `(parts, anomalous_parts, parity_parts, closed_eq_parts, tail_interior_parts)`:
 /// - `anomalous_parts` collects genuinely unclosed quotes, mid-token stray
 ///   quotes, unclosed comments, and ONLY the post-quote trailing suffix of a
 ///   closed quote (`"foo" boundary=REAL`) so closed quoted bodies can never
 ///   flood `anomaly_clean`.
 /// - `parity_parts` collects ONLY full segments whose closed-quote interior
-///   ends with `=` (after stripping CFWS), i.e. genuine `key="` quote-parity
-///   flips (`c="unclosed; boundary=REAL; d="x`, `d=" ;`, `d=(c)"x"`,
-///   `a="x boundary=REAL y="z`), so trailing-garbage decoys
-///   (`a="x; boundary=f1..f4" g`) can never enter or evict `parity_clean`.
-/// - `tail_interior_parts` collects non-`=`-ending trailing-garbage segments
+///   ends with `=` (after stripping CFWS) AND had trailing non-whitespace text
+///   after the closing quote (`tail_anom == true`, e.g.
+///   `c="unclosed; boundary=REAL; d="x`, `d=" ;`, `d=(c)"x"`), so cleanly
+///   closed `=`-ending decoys (`a="x; boundary=f1..f4; z="`) can never evict
+///   `parity_clean`.
+/// - `closed_eq_parts` collects cleanly closed `=`-ending segments
+///   (`tail_anom == false`, e.g. EOF parity flip `c="unclosed; boundary=REAL; d="`)
+///   in their own isolated tier.
+struct SplitHeaderParams<'a> {
+    parts: Vec<&'a str>,
+    anomalous: Vec<&'a str>,
+    parity_anomalous: Vec<&'a str>,
+    closed_eq_anomalous: Vec<&'a str>,
+    tail_interior: Vec<&'a str>,
+}
+
+/// - `tail_interior` collects non-`=`-ending trailing-garbage segments
 ///   (`a="unclosed; name=password; filename=Bob"s.txt`) in their own isolated
 ///   tier.
 fn split_header_params<'a>(
@@ -1646,10 +1658,11 @@ fn split_header_params<'a>(
     allow_single_quotes: bool,
     allow_cfws: bool,
     allow_backslash_escape: bool,
-) -> (Vec<&'a str>, Vec<&'a str>, Vec<&'a str>, Vec<&'a str>) {
+) -> SplitHeaderParams<'a> {
     let mut parts = Vec::new();
     let mut anomalous = Vec::new();
     let mut parity_anomalous = Vec::new();
+    let mut closed_eq_anomalous = Vec::new();
     let mut tail_interior = Vec::new();
     let mut start = 0;
     let mut quote: Option<u8> = None;
@@ -1665,6 +1678,7 @@ fn split_header_params<'a>(
     let mut seg_tail_anomalous = false;
     let classify_closed_segment = |anomalous: &mut Vec<&'a str>,
                                    parity_anomalous: &mut Vec<&'a str>,
+                                   closed_eq_anomalous: &mut Vec<&'a str>,
                                    tail_interior: &mut Vec<&'a str>,
                                    seg_start: usize,
                                    seg_end: usize,
@@ -1691,7 +1705,7 @@ fn split_header_params<'a>(
         } else if let (Some(qo), Some(qe)) = (q_open, q_end) {
             let interior = &value[qo + 1..qe];
             if strip_rfc2045_cfws(interior).ends_with('=') {
-                parity_anomalous.push(&value[seg_start..seg_end]);
+                closed_eq_anomalous.push(&value[seg_start..seg_end]);
             }
         }
     };
@@ -1728,6 +1742,7 @@ fn split_header_params<'a>(
                 classify_closed_segment(
                     &mut anomalous,
                     &mut parity_anomalous,
+                    &mut closed_eq_anomalous,
                     &mut tail_interior,
                     start,
                     i,
@@ -1800,6 +1815,7 @@ fn split_header_params<'a>(
         classify_closed_segment(
             &mut anomalous,
             &mut parity_anomalous,
+            &mut closed_eq_anomalous,
             &mut tail_interior,
             start,
             value.len(),
@@ -1808,7 +1824,13 @@ fn split_header_params<'a>(
             seg_tail_anomalous || inline_comment_depth > 0,
         );
     }
-    (parts, anomalous, parity_anomalous, tail_interior)
+    SplitHeaderParams {
+        parts,
+        anomalous,
+        parity_anomalous,
+        closed_eq_anomalous,
+        tail_interior,
+    }
 }
 
 /// Split a string on unquoted ASCII whitespace (respecting `"..."`, optionally
@@ -1959,13 +1981,15 @@ fn push_ws_param_candidates<'a>(
 /// Strictly `O(L)` quote-agnostic ASCII-whitespace parameter recovery for
 /// anomalous / quote-parity-flipped segments containing multiple unclosed
 /// quotes (`a="x b="y name = "password"`, `a="x b="y name="my pass"`,
-/// `a="x b="y boundary = "REAL"`). Each quote index is scanned forward at most
-/// until the next matching quote, so total scan work is bounded by `<= 2 * L`.
+/// `a="x b="y boundary = "REAL"`). Precomputes balanced `(...)` jump targets
+/// and next unescaped `"`/`'` indices in linear passes so every `finish_val_end`
+/// lookup is `O(1)` (immune to `"=( ".repeat(N)` quadratic DoS).
 fn push_quote_agnostic_ws_params<'a>(seg: &'a str, push: &mut impl FnMut(&'a str)) {
     if !seg.contains('=') {
         return;
     }
     let bytes = seg.as_bytes();
+    let n = bytes.len();
     let mut raw_spans: Vec<(usize, usize)> = Vec::new();
     let mut start: Option<usize> = None;
     for (i, &ch) in bytes.iter().enumerate() {
@@ -1978,35 +2002,73 @@ fn push_quote_agnostic_ws_params<'a>(seg: &'a str, push: &mut impl FnMut(&'a str
         }
     }
     if let Some(s) = start {
-        raw_spans.push((s, bytes.len()));
+        raw_spans.push((s, n));
     }
-    let finish_val_end = |val_start: usize, default_end: usize| -> usize {
-        let mut p = val_start;
-        // Skip optional leading inline CFWS `(c)` right before a quote.
-        while p < bytes.len() && bytes[p] == b'(' {
-            let mut depth = 1usize;
-            p += 1;
-            while p < bytes.len() && depth > 0 {
-                if bytes[p] == b'(' {
-                    depth += 1;
-                } else if bytes[p] == b')' {
-                    depth -= 1;
-                }
-                p += 1;
+
+    // Precompute `comment_end[i]` = byte index immediately after all
+    // consecutive balanced `(...)` blocks starting at `i` (or `n` if unclosed).
+    let mut comment_end = vec![usize::MAX; n];
+    let mut paren_stack: Vec<usize> = Vec::new();
+    for (i, &ch) in bytes.iter().enumerate() {
+        if ch == b'(' {
+            paren_stack.push(i);
+        } else if ch == b')' {
+            if let Some(open) = paren_stack.pop() {
+                comment_end[open] = i + 1;
             }
         }
-        if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
-            let q = bytes[p];
-            let mut j = p + 1;
-            while j < bytes.len() {
-                if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                    j += 2;
-                    continue;
+    }
+    for i in (0..n).rev() {
+        if bytes[i] == b'(' {
+            let end = comment_end[i];
+            if end == usize::MAX {
+                comment_end[i] = n;
+            } else if end < n && bytes[end] == b'(' {
+                comment_end[i] = comment_end[end];
+            }
+        }
+    }
+
+    // Precompute next unescaped `"` / `'` at or after index `i`. Because a
+    // quote byte `bytes[p]` is never `\`, the parity of consecutive `\` bytes
+    // immediately preceding any later index `j > p` is independent of `p`.
+    let mut bs_odd = false;
+    let mut unescaped_dq = vec![false; n];
+    let mut unescaped_sq = vec![false; n];
+    for (i, &ch) in bytes.iter().enumerate() {
+        if ch == b'\\' {
+            bs_odd = !bs_odd;
+        } else {
+            if !bs_odd {
+                if ch == b'"' {
+                    unescaped_dq[i] = true;
+                } else if ch == b'\'' {
+                    unescaped_sq[i] = true;
                 }
-                if bytes[j] == q {
-                    return j + 1;
-                }
-                j += 1;
+            }
+            bs_odd = false;
+        }
+    }
+    let mut next_dq = vec![usize::MAX; n + 1];
+    let mut next_sq = vec![usize::MAX; n + 1];
+    for i in (0..n).rev() {
+        next_dq[i] = if unescaped_dq[i] { i } else { next_dq[i + 1] };
+        next_sq[i] = if unescaped_sq[i] { i } else { next_sq[i + 1] };
+    }
+
+    let finish_val_end = |val_start: usize, default_end: usize| -> usize {
+        let mut p = val_start;
+        if p < n && bytes[p] == b'(' {
+            p = comment_end[p];
+        }
+        if p < n && (bytes[p] == b'"' || bytes[p] == b'\'') {
+            let close = if bytes[p] == b'"' {
+                next_dq[p + 1]
+            } else {
+                next_sq[p + 1]
+            };
+            if close != usize::MAX {
+                return close + 1;
             }
         }
         default_end
@@ -2046,40 +2108,52 @@ fn push_quote_agnostic_ws_params<'a>(seg: &'a str, push: &mut impl FnMut(&'a str
     }
 }
 
-/// Seven isolated header parameter candidate tiers, each with its OWN
-/// deduplication set so a lower-priority or different-mode pass can never
-/// steal a parameter away from a higher-priority pass:
-/// 1. `cfws_primary`: RFC 9110 / ModSecurity-v3 quote- and CFWS-aware params.
-/// 2. `noesc_cfws_primary`: CFWS-aware, no-backslash-escape params.
-/// 3. `noesc_quoted_primary`: comment-agnostic, no-backslash-escape params.
-/// 4. `quoted_primary`: comment-agnostic, backslash-escape-aware params.
-/// 5. `ws_fallback`: whitespace-separated pseudo-parameters.
-/// 6. `anomaly_fallback`: raw `;`/ws recovery over unclosed/mid-token quotes.
-/// 7. `parity_fallback`: raw `;`/ws recovery over quote-parity-flipped segments.
+/// Isolated header parameter candidate tiers, each with its OWN deduplication
+/// set so a lower-priority or different-mode pass can never steal or poison a
+/// parameter in another pass:
+/// 1. `rfc_cfws_primary`: RFC 9110 double-quote + CFWS-aware params.
+/// 2. `v3_cfws_primary`: ModSecurity-v3 single-quote + CFWS-aware params.
+/// 3. `noesc_cfws_primary`: CFWS-aware, no-backslash-escape params.
+/// 4. `noesc_quoted_primary`: comment-agnostic, no-backslash-escape params.
+/// 5. `rfc_quoted_primary`: comment-agnostic, double-quote + backslash params.
+/// 6. `v3_quoted_primary`: comment-agnostic, single-quote + backslash params.
+/// 7. `ws_fallback`: whitespace-separated pseudo-parameters.
+/// 8. `anomaly_fallback`: raw `;`/ws recovery over unclosed/mid-token quotes.
+/// 9. `parity_fallback`: raw `;`/ws recovery over genuine `tail_anom` parity flips.
+/// 10. `closed_eq_fallback`: raw `;`/ws recovery over cleanly closed `=`-ending quotes.
+/// 11. `tail_fallback`: raw `;`/ws recovery over non-`=` trailing-garbage quotes.
 struct HeaderParamTiers<'a> {
-    cfws_primary: Vec<&'a str>,
+    rfc_cfws_primary: Vec<&'a str>,
+    v3_cfws_primary: Vec<&'a str>,
     noesc_cfws_primary: Vec<&'a str>,
     noesc_quoted_primary: Vec<&'a str>,
-    quoted_primary: Vec<&'a str>,
+    rfc_quoted_primary: Vec<&'a str>,
+    v3_quoted_primary: Vec<&'a str>,
     ws_fallback: Vec<&'a str>,
     anomaly_fallback: Vec<&'a str>,
     parity_fallback: Vec<&'a str>,
+    closed_eq_fallback: Vec<&'a str>,
     tail_fallback: Vec<&'a str>,
 }
 
 fn collect_header_param_candidates<'a>(value: &'a str) -> HeaderParamTiers<'a> {
-    let mut seen_cfws: HashSet<&'a str> = HashSet::new();
+    let mut seen_rfc_cfws: HashSet<&'a str> = HashSet::new();
+    let mut seen_v3_cfws: HashSet<&'a str> = HashSet::new();
     let mut seen_noesc_cfws: HashSet<&'a str> = HashSet::new();
     let mut seen_noesc_quoted: HashSet<&'a str> = HashSet::new();
-    let mut seen_quoted: HashSet<&'a str> = HashSet::new();
+    let mut seen_rfc_quoted: HashSet<&'a str> = HashSet::new();
+    let mut seen_v3_quoted: HashSet<&'a str> = HashSet::new();
     let mut seen_ws: HashSet<&'a str> = HashSet::new();
-    let mut cfws_primary = Vec::new();
+    let mut rfc_cfws_primary = Vec::new();
+    let mut v3_cfws_primary = Vec::new();
     let mut noesc_cfws_primary = Vec::new();
     let mut noesc_quoted_primary = Vec::new();
-    let mut quoted_primary = Vec::new();
+    let mut rfc_quoted_primary = Vec::new();
+    let mut v3_quoted_primary = Vec::new();
     let mut ws_fallback = Vec::new();
     let mut anomaly_slices: Vec<&'a str> = Vec::new();
     let mut parity_slices: Vec<&'a str> = Vec::new();
+    let mut closed_eq_slices: Vec<&'a str> = Vec::new();
     let mut tail_slices: Vec<&'a str> = Vec::new();
 
     let collect_into = |segments: Vec<&'a str>,
@@ -2135,95 +2209,63 @@ fn collect_header_param_candidates<'a>(value: &'a str) -> HeaderParamTiers<'a> {
         }
     };
 
-    let (rfc_cfws, anom_1, par_1, tail_1) = split_header_params(value, false, true, true);
-    collect_into(
-        rfc_cfws,
-        false,
-        true,
-        true,
-        &mut seen_cfws,
-        &mut cfws_primary,
-        &mut seen_ws,
-        &mut ws_fallback,
-    );
-    anomaly_slices.extend(anom_1);
-    parity_slices.extend(par_1);
-    tail_slices.extend(tail_1);
+    let mut run_pass = |allow_single_quotes: bool,
+                        allow_cfws: bool,
+                        allow_backslash_escape: bool,
+                        primary_seen: &mut HashSet<&'a str>,
+                        primary_out: &mut Vec<&'a str>| {
+        let split = split_header_params(
+            value,
+            allow_single_quotes,
+            allow_cfws,
+            allow_backslash_escape,
+        );
+        collect_into(
+            split.parts,
+            allow_single_quotes,
+            allow_cfws,
+            allow_backslash_escape,
+            primary_seen,
+            primary_out,
+            &mut seen_ws,
+            &mut ws_fallback,
+        );
+        anomaly_slices.extend(split.anomalous);
+        parity_slices.extend(split.parity_anomalous);
+        closed_eq_slices.extend(split.closed_eq_anomalous);
+        tail_slices.extend(split.tail_interior);
+    };
 
-    let (v3_cfws, anom_2, par_2, tail_2) = split_header_params(value, true, true, true);
-    collect_into(
-        v3_cfws,
-        true,
-        true,
-        true,
-        &mut seen_cfws,
-        &mut cfws_primary,
-        &mut seen_ws,
-        &mut ws_fallback,
-    );
-    anomaly_slices.extend(anom_2);
-    parity_slices.extend(par_2);
-    tail_slices.extend(tail_2);
-
-    let (noesc_cfws, anom_3, par_3, tail_3) = split_header_params(value, false, true, false);
-    collect_into(
-        noesc_cfws,
+    run_pass(false, true, true, &mut seen_rfc_cfws, &mut rfc_cfws_primary);
+    run_pass(true, true, true, &mut seen_v3_cfws, &mut v3_cfws_primary);
+    run_pass(
         false,
         true,
         false,
         &mut seen_noesc_cfws,
         &mut noesc_cfws_primary,
-        &mut seen_ws,
-        &mut ws_fallback,
     );
-    anomaly_slices.extend(anom_3);
-    parity_slices.extend(par_3);
-    tail_slices.extend(tail_3);
-
-    let (noesc_quoted, anom_4, par_4, tail_4) = split_header_params(value, false, false, false);
-    collect_into(
-        noesc_quoted,
+    run_pass(
         false,
         false,
         false,
         &mut seen_noesc_quoted,
         &mut noesc_quoted_primary,
-        &mut seen_ws,
-        &mut ws_fallback,
     );
-    anomaly_slices.extend(anom_4);
-    parity_slices.extend(par_4);
-    tail_slices.extend(tail_4);
-
-    let (rfc_quoted, anom_5, par_5, tail_5) = split_header_params(value, false, false, true);
-    collect_into(
-        rfc_quoted,
+    run_pass(
         false,
         false,
         true,
-        &mut seen_quoted,
-        &mut quoted_primary,
-        &mut seen_ws,
-        &mut ws_fallback,
+        &mut seen_rfc_quoted,
+        &mut rfc_quoted_primary,
     );
-    anomaly_slices.extend(anom_5);
-    parity_slices.extend(par_5);
-    tail_slices.extend(tail_5);
-
-    let (v3_quoted, anom_6, par_6, tail_6) = split_header_params(value, true, false, true);
-    collect_into(
-        v3_quoted,
+    run_pass(
         true,
         false,
         true,
-        &mut seen_quoted,
-        &mut quoted_primary,
-        &mut seen_ws,
-        &mut ws_fallback,
+        &mut seen_v3_quoted,
+        &mut v3_quoted_primary,
     );
-    anomaly_slices.extend(anom_6);
-    parity_slices.extend(par_6);
-    tail_slices.extend(tail_6);
 
     let collect_fallback = |slices: Vec<&'a str>| -> Vec<&'a str> {
         let mut out = Vec::new();
@@ -2251,16 +2293,20 @@ fn collect_header_param_candidates<'a>(value: &'a str) -> HeaderParamTiers<'a> {
 
     let anomaly_fallback = collect_fallback(anomaly_slices);
     let parity_fallback = collect_fallback(parity_slices);
+    let closed_eq_fallback = collect_fallback(closed_eq_slices);
     let tail_fallback = collect_fallback(tail_slices);
 
     HeaderParamTiers {
-        cfws_primary,
+        rfc_cfws_primary,
+        v3_cfws_primary,
         noesc_cfws_primary,
         noesc_quoted_primary,
-        quoted_primary,
+        rfc_quoted_primary,
+        v3_quoted_primary,
         ws_fallback,
         anomaly_fallback,
         parity_fallback,
+        closed_eq_fallback,
         tail_fallback,
     }
 }
@@ -2345,11 +2391,18 @@ fn is_strict_rfc9110_param_name(raw_key: &str, expected: &str) -> bool {
     raw_key.trim_start().eq_ignore_ascii_case(expected)
 }
 
-/// Unquote an unencoded RFC 2231 section value per RFC 2045 (`"..."`
-/// double-quoted strings with `\` escapes, preserving leading `'` as a literal
-/// token byte so `boundary*0='R; boundary*1=EAL` yields `"'REAL"` as in Go
-/// `mime.ParseMediaType` and Python `email` `compat32`).
-fn unquote_rfc2045_section_value(raw: &str) -> String {
+#[derive(Clone, Copy)]
+enum Rfc2231UnescapeMode {
+    /// RFC 2045 / Go `mime.ParseMediaType`: unescape any `\c` -> `c`.
+    Full,
+    /// Python `email` `_unquotevalue`: unescape only `\\` -> `\` and `\"` -> `"`.
+    QuoteBackslashOnly,
+}
+
+/// Unquote an RFC 2231 parameter value (extended or plain) per RFC 2045 / Go
+/// (`Full`) or Python `email` (`QuoteBackslashOnly`), optionally preserving
+/// leading `'` as a literal RFC 2045 token byte.
+fn unquote_rfc2231_value(raw: &str, mode: Rfc2231UnescapeMode, strip_squote: bool) -> String {
     let v = strip_rfc2045_cfws(raw);
     if let Some(rest) = v.strip_prefix('"') {
         let mut out = String::with_capacity(rest.len());
@@ -2357,7 +2410,19 @@ fn unquote_rfc2045_section_value(raw: &str) -> String {
         while let Some(c) = chars.next() {
             if c == '\\' {
                 if let Some(n) = chars.next() {
-                    out.push(n);
+                    match mode {
+                        Rfc2231UnescapeMode::Full => out.push(n),
+                        Rfc2231UnescapeMode::QuoteBackslashOnly => {
+                            if n == '\\' || n == '"' {
+                                out.push(n);
+                            } else {
+                                out.push('\\');
+                                out.push(n);
+                            }
+                        }
+                    }
+                } else {
+                    out.push('\\');
                 }
             } else if c == '"' {
                 break;
@@ -2366,44 +2431,194 @@ fn unquote_rfc2045_section_value(raw: &str) -> String {
             }
         }
         out
+    } else if strip_squote {
+        v.strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(v)
+            .to_string()
     } else {
         v.to_string()
     }
 }
 
+/// Decode raw percent-decoded RFC 2231 bytes under the declared charset
+/// (UTF-8/US-ASCII, ISO-8859-1/Latin-1, Windows-1252/CP1252, UTF-16BE/LE/BOM).
+fn decode_rfc2231_charset_bytes(charset: &str, bytes: &[u8]) -> Vec<String> {
+    const CP1252_80_9F: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    let decode_utf16 = |data: &[u8], big_endian: bool| -> String {
+        let units = data.as_chunks::<2>().0.iter().map(|&pair| {
+            if big_endian {
+                u16::from_be_bytes(pair)
+            } else {
+                u16::from_le_bytes(pair)
+            }
+        });
+        let s: String = char::decode_utf16(units)
+            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_string()
+    };
+
+    let lower = charset.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "utf-8" | "utf8" | "us-ascii" | "ascii" => {
+            vec![String::from_utf8_lossy(bytes).into_owned()]
+        }
+        "iso-8859-1" | "iso_8859-1" | "iso8859-1" | "latin-1" | "latin1" | "l1" => {
+            vec![bytes.iter().map(|&b| b as char).collect()]
+        }
+        "windows-1252" | "cp1252" | "x-cp1252" => {
+            let s: String = bytes
+                .iter()
+                .map(|&b| {
+                    if (0x80..=0x9F).contains(&b) {
+                        CP1252_80_9F[(b - 0x80) as usize]
+                    } else {
+                        b as char
+                    }
+                })
+                .collect();
+            vec![s]
+        }
+        "utf-16be" | "utf16be" => vec![decode_utf16(bytes, true)],
+        "utf-16le" | "utf16le" => vec![decode_utf16(bytes, false)],
+        "utf-16" | "utf16" => {
+            if bytes.starts_with(&[0xFE, 0xFF]) {
+                vec![decode_utf16(&bytes[2..], true)]
+            } else if bytes.starts_with(&[0xFF, 0xFE]) {
+                vec![decode_utf16(&bytes[2..], false)]
+            } else {
+                vec![decode_utf16(bytes, true), decode_utf16(bytes, false)]
+            }
+        }
+        _ => vec![String::from_utf8_lossy(bytes).into_owned()],
+    }
+}
+
+/// Strip ALL RFC 2045 comments `(...)` and ASCII whitespace from a raw
+/// parameter key and classify it as an RFC 2231 `base*=`, `base*N=`, or
+/// `base*N*=` key. Returns `(kind, is_strict_clean_key)` where
+/// `is_strict_clean_key` is true iff `raw_key` has no whitespace or CFWS
+/// comments anywhere (`boundary*=`, `boundary*0=`, never `boundary*(c)=` or
+/// `boundary *0=`).
+enum Rfc2231KeyKind {
+    SingleExt,
+    Section {
+        sec_idx: usize,
+        is_encoded: bool,
+        has_leading_zero: bool,
+    },
+}
+
+fn parse_rfc2231_param_key(raw_key: &str, base_name: &str) -> Option<(Rfc2231KeyKind, bool)> {
+    if !raw_key.contains('*') {
+        return None;
+    }
+    let mut clean = String::with_capacity(raw_key.len());
+    let mut depth = 0usize;
+    let mut escaped = false;
+    let mut has_ws_or_cfws = false;
+    for b in raw_key.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if depth > 0 {
+            has_ws_or_cfws = true;
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+            }
+        } else if b == b'(' {
+            has_ws_or_cfws = true;
+            depth = 1;
+        } else if b.is_ascii_whitespace() {
+            has_ws_or_cfws = true;
+        } else {
+            clean.push(b as char);
+        }
+    }
+    let base_len = base_name.len();
+    if clean.len() <= base_len
+        || !clean.is_char_boundary(base_len)
+        || !clean[..base_len].eq_ignore_ascii_case(base_name)
+    {
+        return None;
+    }
+    let after_star = clean[base_len..].strip_prefix('*')?;
+    // Allow leading whitespace only for the strict-key check (matching
+    // `is_strict_rfc9110_param_name`), rejecting trailing/internal WS or CFWS.
+    let is_strict_clean_key = !has_ws_or_cfws
+        || (raw_key.trim_start().len() == clean.len()
+            && !raw_key
+                .trim_start()
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')')));
+    if after_star.is_empty() {
+        return Some((Rfc2231KeyKind::SingleExt, is_strict_clean_key));
+    }
+    let (digits, is_encoded) = match after_star.strip_suffix('*') {
+        Some(d) => (d, true),
+        None => (after_star, false),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let sec_idx = digits.parse::<usize>().ok()?;
+    let has_leading_zero = digits.len() > 1 && digits.starts_with('0');
+    Some((
+        Rfc2231KeyKind::Section {
+            sec_idx,
+            is_encoded,
+            has_leading_zero,
+        },
+        is_strict_clean_key,
+    ))
+}
+
 /// Decode a single RFC 2231/5987 extended value (`charset'lang'percent-val`)
-/// into raw decoded bytes. When `go_strict_charset` is true (matching Go
-/// `mime.ParseMediaType` `decode2231Enc`), rejects missing delimiters,
-/// empty/unsupported charsets (anything other than `utf-8` / `us-ascii`), or
-/// malformed `%` escapes by returning `None` (so section 0 appends nothing
-/// while section 1+ still concatenate).
+/// into `(Option<charset>, decoded_bytes)` after unquoting with `unescape_mode`.
+/// When `go_strict_charset` is true (matching Go `mime.ParseMediaType`
+/// `decode2231Enc`), rejects missing delimiters, empty/unsupported charsets
+/// (anything other than `utf-8` / `us-ascii`), or malformed `%` escapes by
+/// returning `None` (so section 0 appends nothing while section 1+ still
+/// concatenate).
 fn decode_rfc2231_ext_bytes_mode(
     raw_val: &str,
     strip_charset_lang: bool,
     go_strict_charset: bool,
-) -> Option<Vec<u8>> {
-    let cfws_val = strip_rfc2045_cfws(raw_val);
-    let inner = cfws_val
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(cfws_val);
-    let encoded = if strip_charset_lang {
+    unescape_mode: Rfc2231UnescapeMode,
+    strip_squote: bool,
+) -> Option<(Option<String>, Vec<u8>)> {
+    let inner = unquote_rfc2231_value(raw_val, unescape_mode, strip_squote);
+    let (charset, encoded) = if strip_charset_lang {
         if go_strict_charset {
-            let (charset, rest) = inner.split_once('\'')?;
+            let (cs, rest) = inner.split_once('\'')?;
             let (_lang, val) = rest.split_once('\'')?;
-            if !(charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("us-ascii"))
-            {
+            if !(cs.eq_ignore_ascii_case("utf-8") || cs.eq_ignore_ascii_case("us-ascii")) {
                 return None;
             }
-            val
+            (Some(cs.to_string()), val)
+        } else if let Some((cs, rest)) = inner.split_once('\'') {
+            if let Some((_lang, val)) = rest.split_once('\'') {
+                (Some(cs.to_string()), val)
+            } else {
+                (None, inner.as_str())
+            }
         } else {
-            inner
-                .split_once('\'')
-                .and_then(|(_, rest)| rest.split_once('\''))
-                .map_or(inner, |(_, val)| val)
+            (None, inner.as_str())
         }
     } else {
-        inner
+        (None, inner.as_str())
     };
     if go_strict_charset {
         let eb = encoded.as_bytes();
@@ -2422,178 +2637,249 @@ fn decode_rfc2231_ext_bytes_mode(
             }
         }
     }
-    Some(decode_urlencoded_with_spans(encoded.as_bytes(), false).0)
+    Some((
+        charset,
+        decode_urlencoded_with_spans(encoded.as_bytes(), false).0,
+    ))
+}
+
+/// Split an optional ASCII `charset'lang'` prefix from raw combined RFC 2231
+/// bytes (works even when the trailing payload contains NUL bytes from UTF-16).
+fn split_rfc2231_charset_prefix_bytes(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    let q1 = wafi_common::find::byte(b'\'', bytes)?;
+    let cs_bytes = &bytes[..q1];
+    if !cs_bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    let rest = &bytes[q1 + 1..];
+    let q2 = wafi_common::find::byte(b'\'', rest)?;
+    let lang_bytes = &rest[..q2];
+    if !lang_bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let charset = std::str::from_utf8(cs_bytes).ok()?;
+    Some((charset, &rest[q2 + 1..]))
+}
+
+/// RFC 2231 decoded variant groups split into isolated strict continuation,
+/// strict single-extended, and relaxed (CFWS-decorated key) pools so decoys
+/// like `boundary*(c1)=` or `boundary*=` cannot evict `boundary*0`+`boundary*1`.
+#[derive(Default)]
+struct Rfc2231DecodedGroups {
+    cont_strict: Vec<Vec<String>>,
+    ext_strict: Vec<Vec<String>>,
+    relaxed: Vec<Vec<String>>,
 }
 
 /// Decode RFC 2231 extended parameters (`base*=`) and unbounded numeric
 /// continuations (`base*0=`..`base*N=`, `base*0*=`..`base*N*=`) from a slice
 /// of header parameters into per-logical-parameter variant groups, matching
-/// both Go `mime.ParseMediaType` (canonical non-leading-zero section indices,
-/// `base*N` preferred over `base*N*`, strict `utf-8`/`us-ascii` charset check
-/// on section 0, literal `'` token bytes) and Python `email` (`policy.default`
-/// and `compat32`).
-fn decode_rfc2231_param_groups<'a>(params: &[&'a str], base_name: &str) -> Vec<Vec<String>> {
-    let mut groups: Vec<Vec<String>> = Vec::new();
-    let mut global_seen: HashSet<String> = HashSet::new();
-    let mut push_group = |cands: Vec<String>| {
+/// both Go `mime.ParseMediaType` and Python `email` (`policy.default` and
+/// `compat32`), including quoted-pair unescaping, non-UTF-8 charsets, missing
+/// section 0, gaps, duplicate-index concatenation, mixed plain+extended
+/// `charset'lang'` stripping, and internal CFWS in keys.
+fn decode_rfc2231_param_groups(params: &[&str], base_name: &str) -> Rfc2231DecodedGroups {
+    let mut out = Rfc2231DecodedGroups::default();
+    let mut seen_cont: HashSet<String> = HashSet::new();
+    let mut seen_ext: HashSet<String> = HashSet::new();
+    let mut seen_relaxed: HashSet<String> = HashSet::new();
+
+    fn push_into(dst: &mut Vec<Vec<String>>, seen: &mut HashSet<String>, cands: Vec<String>) {
         let mut group = Vec::new();
         for c in cands {
-            if !c.is_empty() && global_seen.insert(c.clone()) {
+            if !c.is_empty() && seen.insert(c.clone()) {
                 group.push(c);
             }
         }
         if !group.is_empty() {
-            groups.push(group);
+            dst.push(group);
         }
-    };
-
-    type FirstLast<'b> = (&'b str, &'b str);
-    let mut plain_canon: std::collections::BTreeMap<usize, FirstLast<'a>> =
-        std::collections::BTreeMap::new();
-    let mut ext_canon: std::collections::BTreeMap<usize, FirstLast<'a>> =
-        std::collections::BTreeMap::new();
-    let mut plain_lz: std::collections::BTreeMap<usize, FirstLast<'a>> =
-        std::collections::BTreeMap::new();
-    let mut ext_lz: std::collections::BTreeMap<usize, FirstLast<'a>> =
-        std::collections::BTreeMap::new();
-    let mut saw_leading_zero = false;
-    let base_len = base_name.len();
-
-    fn insert_fl<'b>(
-        map: &mut std::collections::BTreeMap<usize, FirstLast<'b>>,
-        sec_idx: usize,
-        v: &'b str,
-    ) {
-        map.entry(sec_idx)
-            .and_modify(|(_, last)| *last = v)
-            .or_insert((v, v));
     }
 
-    for &param in params {
+    type FirstLast<'b> = (&'b str, &'b str);
+    #[derive(Default)]
+    struct SectionMaps<'b> {
+        plain_canon: std::collections::BTreeMap<usize, FirstLast<'b>>,
+        ext_canon: std::collections::BTreeMap<usize, FirstLast<'b>>,
+        plain_lz: std::collections::BTreeMap<usize, FirstLast<'b>>,
+        ext_lz: std::collections::BTreeMap<usize, FirstLast<'b>>,
+        all_sections: Vec<(usize, usize, bool, &'b str)>,
+        saw_leading_zero: bool,
+    }
+
+    impl<'b> SectionMaps<'b> {
+        fn insert(
+            &mut self,
+            sec_idx: usize,
+            order: usize,
+            is_encoded: bool,
+            has_lz: bool,
+            v: &'b str,
+        ) {
+            fn ins<'c>(
+                map: &mut std::collections::BTreeMap<usize, FirstLast<'c>>,
+                idx: usize,
+                val: &'c str,
+            ) {
+                map.entry(idx)
+                    .and_modify(|(_, last)| *last = val)
+                    .or_insert((val, val));
+            }
+            self.all_sections.push((sec_idx, order, is_encoded, v));
+            if has_lz {
+                self.saw_leading_zero = true;
+                ins(
+                    if is_encoded {
+                        &mut self.ext_lz
+                    } else {
+                        &mut self.plain_lz
+                    },
+                    sec_idx,
+                    v,
+                );
+            } else {
+                ins(
+                    if is_encoded {
+                        &mut self.ext_canon
+                    } else {
+                        &mut self.plain_canon
+                    },
+                    sec_idx,
+                    v,
+                );
+                ins(
+                    if is_encoded {
+                        &mut self.ext_lz
+                    } else {
+                        &mut self.plain_lz
+                    },
+                    sec_idx,
+                    v,
+                );
+            }
+        }
+    }
+
+    let mut strict_secs = SectionMaps::default();
+    let mut all_secs = SectionMaps::default();
+    let mut saw_relaxed_section = false;
+
+    for (order, &param) in params.iter().enumerate() {
         let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('=')) else {
             continue;
         };
-        let key = strip_rfc2045_cfws(k);
-        if key.len() <= base_len
-            || !key.is_char_boundary(base_len)
-            || !key[..base_len].eq_ignore_ascii_case(base_name)
-        {
-            continue;
-        }
-        let suffix = &key[base_len..];
-        let Some(after_star) = suffix.strip_prefix('*') else {
+        let Some((kind, is_strict_key)) = parse_rfc2231_param_key(k, base_name) else {
             continue;
         };
-        if after_star.is_empty() {
-            // Single extended parameter: `boundary*=` / `name*=`
-            let mut cands = Vec::new();
-            if let Some(bytes) = decode_rfc2231_ext_bytes_mode(v, true, false) {
-                cands.push(String::from_utf8_lossy(&bytes).into_owned());
+        match kind {
+            Rfc2231KeyKind::SingleExt => {
+                let mut cands = Vec::new();
+                for mode in [
+                    Rfc2231UnescapeMode::Full,
+                    Rfc2231UnescapeMode::QuoteBackslashOnly,
+                ] {
+                    for strip_squote in [false, true] {
+                        if let Some((cs, bytes)) =
+                            decode_rfc2231_ext_bytes_mode(v, true, false, mode, strip_squote)
+                        {
+                            cands.extend(decode_rfc2231_charset_bytes(
+                                cs.as_deref().unwrap_or(""),
+                                &bytes,
+                            ));
+                        }
+                    }
+                }
+                for unquoted in unquote_param_values(v) {
+                    let (cs, encoded) = unquoted
+                        .split_once('\'')
+                        .and_then(|(c, rest)| rest.split_once('\'').map(|(_, val)| (c, val)))
+                        .unwrap_or(("", unquoted.as_str()));
+                    let (decoded, _) = decode_urlencoded_with_spans(encoded.as_bytes(), false);
+                    cands.extend(decode_rfc2231_charset_bytes(cs, &decoded));
+                }
+                if is_strict_key {
+                    push_into(&mut out.ext_strict, &mut seen_ext, cands);
+                } else {
+                    push_into(&mut out.relaxed, &mut seen_relaxed, cands);
+                }
             }
-            for unquoted in unquote_param_values(v) {
-                let encoded = unquoted
-                    .split_once('\'')
-                    .and_then(|(_, rest)| rest.split_once('\''))
-                    .map_or(unquoted.as_str(), |(_, val)| val);
-                let (decoded, _) = decode_urlencoded_with_spans(encoded.as_bytes(), false);
-                cands.push(String::from_utf8_lossy(&decoded).into_owned());
+            Rfc2231KeyKind::Section {
+                sec_idx,
+                is_encoded,
+                has_leading_zero,
+            } => {
+                all_secs.insert(sec_idx, order, is_encoded, has_leading_zero, v);
+                if is_strict_key {
+                    strict_secs.insert(sec_idx, order, is_encoded, has_leading_zero, v);
+                } else {
+                    saw_relaxed_section = true;
+                }
             }
-            push_group(cands);
-            continue;
-        }
-        let (digits, is_encoded) = match after_star.strip_suffix('*') {
-            Some(d) => (d, true),
-            None => (after_star, false),
-        };
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(sec_idx) = digits.parse::<usize>() else {
-            continue;
-        };
-        let has_leading_zero = digits.len() > 1 && digits.starts_with('0');
-        if has_leading_zero {
-            saw_leading_zero = true;
-            insert_fl(
-                if is_encoded {
-                    &mut ext_lz
-                } else {
-                    &mut plain_lz
-                },
-                sec_idx,
-                v,
-            );
-        } else {
-            insert_fl(
-                if is_encoded {
-                    &mut ext_canon
-                } else {
-                    &mut plain_canon
-                },
-                sec_idx,
-                v,
-            );
-            insert_fl(
-                if is_encoded {
-                    &mut ext_lz
-                } else {
-                    &mut plain_lz
-                },
-                sec_idx,
-                v,
-            );
         }
     }
 
-    let assemble_map = |plain: &std::collections::BTreeMap<usize, FirstLast<'_>>,
-                        ext: &std::collections::BTreeMap<usize, FirstLast<'_>>|
+    let assemble_go_map = |plain: &std::collections::BTreeMap<usize, FirstLast<'_>>,
+                           ext: &std::collections::BTreeMap<usize, FirstLast<'_>>|
      -> Vec<String> {
         if !plain.contains_key(&0) && !ext.contains_key(&0) {
             return Vec::new();
         }
         let mut cands = Vec::new();
-        // Assemble Go-compatible (`prefer_plain = true`) first, then `ext`-
-        // preferred, across `first`/`last`, Go strict charset skip vs
-        // permissive decode, and RFC 2045 literal `'` vs stripped `'`.
         for prefer_plain in [true, false] {
             for pick_last in [false, true] {
                 for go_strict_charset in [true, false] {
-                    for strip_squote in [false, true] {
-                        let mut combined: Vec<u8> = Vec::new();
-                        for sec in 0.. {
-                            let chosen = if prefer_plain {
-                                plain
-                                    .get(&sec)
-                                    .map(|fl| (false, fl))
-                                    .or_else(|| ext.get(&sec).map(|fl| (true, fl)))
-                            } else {
-                                ext.get(&sec)
-                                    .map(|fl| (true, fl))
-                                    .or_else(|| plain.get(&sec).map(|fl| (false, fl)))
-                            };
-                            let Some((is_encoded, &(first, last))) = chosen else {
-                                break;
-                            };
-                            let raw_v = if pick_last { last } else { first };
-                            if is_encoded {
-                                if let Some(bytes) = decode_rfc2231_ext_bytes_mode(
-                                    raw_v,
-                                    sec == 0,
-                                    go_strict_charset,
-                                ) {
-                                    combined.extend_from_slice(&bytes);
-                                }
-                            } else if strip_squote {
-                                if let Some(val) = unquote_param_values(raw_v).into_iter().next() {
+                    for mode in [
+                        Rfc2231UnescapeMode::Full,
+                        Rfc2231UnescapeMode::QuoteBackslashOnly,
+                    ] {
+                        for strip_squote in [false, true] {
+                            let mut combined: Vec<u8> = Vec::new();
+                            let mut declared_charset: Option<String> = None;
+                            for sec in 0.. {
+                                let chosen = if prefer_plain {
+                                    plain
+                                        .get(&sec)
+                                        .map(|fl| (false, fl))
+                                        .or_else(|| ext.get(&sec).map(|fl| (true, fl)))
+                                } else {
+                                    ext.get(&sec)
+                                        .map(|fl| (true, fl))
+                                        .or_else(|| plain.get(&sec).map(|fl| (false, fl)))
+                                };
+                                let Some((is_encoded, &(first, last))) = chosen else {
+                                    break;
+                                };
+                                let raw_v = if pick_last { last } else { first };
+                                if is_encoded {
+                                    if let Some((cs, bytes)) = decode_rfc2231_ext_bytes_mode(
+                                        raw_v,
+                                        sec == 0,
+                                        go_strict_charset,
+                                        mode,
+                                        strip_squote,
+                                    ) {
+                                        if sec == 0 && declared_charset.is_none() {
+                                            declared_charset = cs;
+                                        }
+                                        combined.extend_from_slice(&bytes);
+                                    }
+                                } else {
+                                    let val = unquote_rfc2231_value(raw_v, mode, strip_squote);
                                     combined.extend_from_slice(val.as_bytes());
                                 }
-                            } else {
-                                let val = unquote_rfc2045_section_value(raw_v);
-                                combined.extend_from_slice(val.as_bytes());
                             }
-                        }
-                        if !combined.is_empty() {
-                            cands.push(String::from_utf8_lossy(&combined).into_owned());
+                            if !combined.is_empty() {
+                                cands.extend(decode_rfc2231_charset_bytes(
+                                    declared_charset.as_deref().unwrap_or(""),
+                                    &combined,
+                                ));
+                            }
                         }
                     }
                 }
@@ -2602,33 +2888,206 @@ fn decode_rfc2231_param_groups<'a>(params: &[&'a str], base_name: &str) -> Vec<V
         cands
     };
 
-    // Canonical non-leading-zero continuations first (Go `mime.ParseMediaType`),
-    // immune to `base*00` / `base*000` poisoning.
-    push_group(assemble_map(&plain_canon, &ext_canon));
-    if saw_leading_zero {
-        push_group(assemble_map(&plain_lz, &ext_lz));
+    // Python `email` compatible continuation assembly: supports missing
+    // section 0 (`*1` + `*2`), non-contiguous gaps (`*0` + `*2`), duplicate-
+    // index concatenation (`*0` + `*0` + `*1`), mixed plain+extended sections
+    // where `charset'lang'` is stripped from the combined buffer whenever ANY
+    // section is extended (`*0="utf-8''pa"; *1*=%73sword`), and non-UTF-8
+    // charsets (`utf-16be`/`le`, `iso-8859-1`, `windows-1252`).
+    let assemble_python = |secs: &[(usize, usize, bool, &str)]| -> Vec<String> {
+        if secs.is_empty() {
+            return Vec::new();
+        }
+        let mut sorted = secs.to_vec();
+        sorted.sort_by_key(|&(sec_idx, order, _, _)| (sec_idx, order));
+
+        let mut seqs: Vec<Vec<(usize, bool, &str)>> = Vec::new();
+        // 1. All occurrences in `(sec_idx, order)` order (Python concatenation).
+        seqs.push(sorted.iter().map(|&(s, _, e, v)| (s, e, v)).collect());
+        // 2. First-per-section and last-per-section if duplicates exist.
+        let has_dups = sorted.windows(2).any(|w| w[0].0 == w[1].0);
+        if has_dups {
+            let mut first_only = Vec::new();
+            let mut last_only = Vec::new();
+            let mut i = 0;
+            while i < sorted.len() {
+                let sec = sorted[i].0;
+                first_only.push((sec, sorted[i].2, sorted[i].3));
+                let mut j = i + 1;
+                while j < sorted.len() && sorted[j].0 == sec {
+                    j += 1;
+                }
+                last_only.push((sec, sorted[j - 1].2, sorted[j - 1].3));
+                i = j;
+            }
+            seqs.push(first_only);
+            seqs.push(last_only);
+        }
+
+        let mut cands = Vec::new();
+        for seq in &seqs {
+            let any_encoded = seq.iter().any(|&(_, enc, _)| enc);
+            for mode in [
+                Rfc2231UnescapeMode::QuoteBackslashOnly,
+                Rfc2231UnescapeMode::Full,
+            ] {
+                for strip_squote in [false, true] {
+                    if !any_encoded {
+                        let mut combined: Vec<u8> = Vec::new();
+                        for &(_, _, raw_v) in seq {
+                            let val = unquote_rfc2231_value(raw_v, mode, strip_squote);
+                            combined.extend_from_slice(val.as_bytes());
+                        }
+                        if !combined.is_empty() {
+                            cands.push(String::from_utf8_lossy(&combined).into_owned());
+                        }
+                        continue;
+                    }
+                    // Decode each extended section's `%XX` bytes (preserving
+                    // `charset'lang'` prefix from the first section whether
+                    // plain or extended), then strip `charset'lang'` from the
+                    // combined byte buffer and apply charset decoding.
+                    let mut combined_bytes: Vec<u8> = Vec::new();
+                    for (pos, &(_, is_enc, raw_v)) in seq.iter().enumerate() {
+                        let unq = unquote_rfc2231_value(raw_v, mode, strip_squote);
+                        if is_enc {
+                            if pos == 0 {
+                                if let Some((cs, rest)) = unq.split_once('\'') {
+                                    if let Some((lang, val)) = rest.split_once('\'') {
+                                        combined_bytes.extend_from_slice(cs.as_bytes());
+                                        combined_bytes.push(b'\'');
+                                        combined_bytes.extend_from_slice(lang.as_bytes());
+                                        combined_bytes.push(b'\'');
+                                        let (dec, _) =
+                                            decode_urlencoded_with_spans(val.as_bytes(), false);
+                                        combined_bytes.extend_from_slice(&dec);
+                                        continue;
+                                    }
+                                }
+                            }
+                            let (dec, _) = decode_urlencoded_with_spans(unq.as_bytes(), false);
+                            combined_bytes.extend_from_slice(&dec);
+                        } else {
+                            combined_bytes.extend_from_slice(unq.as_bytes());
+                        }
+                    }
+                    if let Some((cs, payload)) = split_rfc2231_charset_prefix_bytes(&combined_bytes)
+                    {
+                        if !payload.is_empty() {
+                            cands.extend(decode_rfc2231_charset_bytes(cs, payload));
+                        }
+                    } else if !combined_bytes.is_empty() {
+                        cands.push(String::from_utf8_lossy(&combined_bytes).into_owned());
+                    }
+                }
+            }
+        }
+        cands
+    };
+
+    // Strict clean-key continuations (`cont_strict`), immune to CFWS-decorated
+    // key decoys like `boundary*(c1)=` or `boundary *0=BAD`.
+    push_into(
+        &mut out.cont_strict,
+        &mut seen_cont,
+        assemble_go_map(&strict_secs.plain_canon, &strict_secs.ext_canon),
+    );
+    if strict_secs.saw_leading_zero {
+        push_into(
+            &mut out.cont_strict,
+            &mut seen_cont,
+            assemble_go_map(&strict_secs.plain_lz, &strict_secs.ext_lz),
+        );
+    }
+    push_into(
+        &mut out.cont_strict,
+        &mut seen_cont,
+        assemble_python(&strict_secs.all_sections),
+    );
+
+    if saw_relaxed_section {
+        push_into(
+            &mut out.relaxed,
+            &mut seen_relaxed,
+            assemble_go_map(&all_secs.plain_canon, &all_secs.ext_canon),
+        );
+        if all_secs.saw_leading_zero {
+            push_into(
+                &mut out.relaxed,
+                &mut seen_relaxed,
+                assemble_go_map(&all_secs.plain_lz, &all_secs.ext_lz),
+            );
+        }
+        push_into(
+            &mut out.relaxed,
+            &mut seen_relaxed,
+            assemble_python(&all_secs.all_sections),
+        );
     }
 
-    groups
+    out
 }
 
-/// Strict RFC 9110 §5.6.6 + RFC 2046 §5.1.1 boundary parameter value: no
-/// leading whitespace after `=`, no RFC 2045 CFWS `(...)` around the value,
-/// non-empty, not ending with space, <= 70 bytes, and either a cleanly closed
-/// `"..."` quoted-string or a clean token with no quotes, parentheses, or
-/// internal whitespace.
-fn is_strict_rfc9110_boundary_value(raw: &str) -> bool {
-    if raw.is_empty() || raw.as_bytes()[0].is_ascii_whitespace() {
-        return false;
+/// RFC 9110 §5.6.2 `tchar` token byte.
+#[inline]
+fn is_rfc9110_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Four-way classification of a `boundary=` parameter value so strict RFC 9110
+/// tokens/quoted-strings (including `>70`-byte valid tokens), valid quoted
+/// values with edge spaces (`boundary="REAL "`), clean leading-whitespace
+/// values (`boundary= REAL`), and malformed/CFWS/tspecial values (`boundary=f1@`,
+/// `boundary=(c)f1`, `boundary=" "`) never evict one another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundaryValueClass {
+    Strict,
+    QuotedWithEdgeSpace,
+    LeadingWsClean,
+    Relaxed,
+}
+
+fn classify_rfc9110_boundary_value(raw: &str) -> BoundaryValueClass {
+    if raw.is_empty() {
+        return BoundaryValueClass::Relaxed;
     }
-    let trimmed_end = raw.trim_end_matches([' ', '\t']);
-    if let Some(rest) = trimmed_end.strip_prefix('"') {
+    let has_leading_ws = raw.as_bytes()[0].is_ascii_whitespace();
+    let trimmed = raw.trim_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return BoundaryValueClass::Relaxed;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
         let mut escaped = false;
         let mut unescaped_len = 0usize;
+        let mut has_non_ws = false;
+        let mut first_byte = 0u8;
         let mut last_byte = 0u8;
         for (idx, b) in rest.bytes().enumerate() {
             if escaped {
                 escaped = false;
+                if unescaped_len == 0 {
+                    first_byte = b;
+                }
+                if !b.is_ascii_whitespace() {
+                    has_non_ws = true;
+                }
                 unescaped_len += 1;
                 last_byte = b;
                 continue;
@@ -2636,23 +3095,43 @@ fn is_strict_rfc9110_boundary_value(raw: &str) -> bool {
             if b == b'\\' {
                 escaped = true;
             } else if b == b'"' {
-                return unescaped_len > 0
-                    && unescaped_len <= 70
-                    && last_byte != b' '
-                    && rest[idx + 1..].is_empty();
+                if !rest[idx + 1..].is_empty() || unescaped_len == 0 || !has_non_ws {
+                    return BoundaryValueClass::Relaxed;
+                }
+                if has_leading_ws {
+                    return BoundaryValueClass::LeadingWsClean;
+                }
+                if first_byte == b' ' || last_byte == b' ' {
+                    return BoundaryValueClass::QuotedWithEdgeSpace;
+                }
+                return BoundaryValueClass::Strict;
+            } else if (b < 0x20 && b != b'\t') || b == 0x7f {
+                return BoundaryValueClass::Relaxed;
             } else {
+                if unescaped_len == 0 {
+                    first_byte = b;
+                }
+                if !b.is_ascii_whitespace() {
+                    has_non_ws = true;
+                }
                 unescaped_len += 1;
                 last_byte = b;
             }
         }
-        false
+        BoundaryValueClass::Relaxed
+    } else if trimmed.bytes().all(is_rfc9110_tchar) {
+        if has_leading_ws {
+            BoundaryValueClass::LeadingWsClean
+        } else {
+            BoundaryValueClass::Strict
+        }
     } else {
-        !trimmed_end.is_empty()
-            && trimmed_end.len() <= 70
-            && !trimmed_end
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'(' | b')'))
+        BoundaryValueClass::Relaxed
     }
+}
+
+fn is_strict_rfc9110_boundary_value(raw: &str) -> bool {
+    classify_rfc9110_boundary_value(raw) == BoundaryValueClass::Strict
 }
 
 /// Per-tier deduplicated boundary group collector so no lower-priority or
@@ -2701,20 +3180,30 @@ const MAX_MULTIPART_BOUNDARIES: usize = 16;
 /// continuations can evict a genuine boundary.
 struct MultipartBoundaryTiers {
     strict_primary: Vec<Vec<String>>,
+    quoted_ws_primary: Vec<Vec<String>>,
+    leading_ws_primary: Vec<Vec<String>>,
     cfws_relaxed_primary: Vec<Vec<String>>,
+    v3_cfws_strict: Vec<Vec<String>>,
+    v3_cfws_relaxed: Vec<Vec<String>>,
     noesc_cfws_strict: Vec<Vec<String>>,
     noesc_cfws_relaxed: Vec<Vec<String>>,
     noesc_quoted_strict: Vec<Vec<String>>,
     noesc_quoted_relaxed: Vec<Vec<String>>,
     quoted_strict: Vec<Vec<String>>,
     quoted_relaxed: Vec<Vec<String>>,
-    rfc2231_boundaries: Vec<Vec<String>>,
+    v3_quoted_strict: Vec<Vec<String>>,
+    v3_quoted_relaxed: Vec<Vec<String>>,
+    rfc2231_cont_strict: Vec<Vec<String>>,
+    rfc2231_ext_strict: Vec<Vec<String>>,
+    rfc2231_relaxed: Vec<Vec<String>>,
     ws_strict: Vec<Vec<String>>,
     ws_relaxed: Vec<Vec<String>>,
     anomaly_clean: Vec<Vec<String>>,
     anomaly_dirty: Vec<Vec<String>>,
     parity_clean: Vec<Vec<String>>,
     parity_dirty: Vec<Vec<String>>,
+    closed_eq_clean: Vec<Vec<String>>,
+    closed_eq_dirty: Vec<Vec<String>>,
     tail_clean: Vec<Vec<String>>,
     tail_dirty: Vec<Vec<String>>,
 }
@@ -2723,28 +3212,44 @@ struct MultipartBoundaryTiers {
 /// value into isolated per-parameter tiers in `O(P)` time.
 fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTiers {
     let mut strict_primary = BoundaryTierPool::default();
+    let mut quoted_ws_primary = BoundaryTierPool::default();
+    let mut leading_ws_primary = BoundaryTierPool::default();
     let mut cfws_relaxed_primary = BoundaryTierPool::default();
+    let mut v3_cfws_strict = BoundaryTierPool::default();
+    let mut v3_cfws_relaxed = BoundaryTierPool::default();
     let mut noesc_cfws_strict = BoundaryTierPool::default();
     let mut noesc_cfws_relaxed = BoundaryTierPool::default();
     let mut noesc_quoted_strict = BoundaryTierPool::default();
     let mut noesc_quoted_relaxed = BoundaryTierPool::default();
     let mut quoted_strict = BoundaryTierPool::default();
     let mut quoted_relaxed = BoundaryTierPool::default();
-    let mut rfc2231_boundaries = BoundaryTierPool::default();
+    let mut v3_quoted_strict = BoundaryTierPool::default();
+    let mut v3_quoted_relaxed = BoundaryTierPool::default();
+    let mut rfc2231_cont_strict = BoundaryTierPool::default();
+    let mut rfc2231_ext_strict = BoundaryTierPool::default();
+    let mut rfc2231_relaxed = BoundaryTierPool::default();
     let mut ws_strict = BoundaryTierPool::default();
     let mut ws_relaxed = BoundaryTierPool::default();
     let mut anomaly_clean = BoundaryTierPool::default();
     let mut anomaly_dirty = BoundaryTierPool::default();
     let mut parity_clean = BoundaryTierPool::default();
     let mut parity_dirty = BoundaryTierPool::default();
+    let mut closed_eq_clean = BoundaryTierPool::default();
+    let mut closed_eq_dirty = BoundaryTierPool::default();
     let mut tail_clean = BoundaryTierPool::default();
     let mut tail_dirty = BoundaryTierPool::default();
 
     let push_split_params = |params: &[&str],
                              cfws_only_split: bool,
+                             skip_spans: Option<&HashSet<(usize, usize)>>,
                              strict_pool: &mut BoundaryTierPool,
                              relaxed_pool: &mut BoundaryTierPool| {
         for &param in params {
+            if let Some(skip) = skip_spans {
+                if skip.contains(&(param.as_ptr() as usize, param.len())) {
+                    continue;
+                }
+            }
             let split = if cfws_only_split {
                 split_param_key_val_cfws(param)
             } else {
@@ -2768,94 +3273,198 @@ fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTier
         strict_primary.push_group(vec![b]);
     }
     let tiers = collect_header_param_candidates(content_type);
+
+    // Track exact byte spans emitted by `rfc_cfws_primary` so secondary modes
+    // (`noesc_*`, `rfc_quoted`) only consume their bounded slots on parameters
+    // newly uncovered beyond `rfc_cfws_primary` (preventing ordinary top-level
+    // `boundary=f1..` parameters from starving secondary cap-2 pools, without
+    // ever allowing value-based poisoning).
+    let rfc_cfws_spans: HashSet<(usize, usize)> = tiers
+        .rfc_cfws_primary
+        .iter()
+        .map(|s| (s.as_ptr() as usize, s.len()))
+        .collect();
+
+    for &param in &tiers.rfc_cfws_primary {
+        let Some((k, v)) = split_param_key_val_cfws(param) else {
+            continue;
+        };
+        if !strip_rfc2045_cfws(k).eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        if !is_strict_rfc9110_param_name(k, "boundary") {
+            cfws_relaxed_primary.push_value(v);
+            continue;
+        }
+        match classify_rfc9110_boundary_value(v) {
+            BoundaryValueClass::Strict => strict_primary.push_value(v),
+            BoundaryValueClass::QuotedWithEdgeSpace => quoted_ws_primary.push_value(v),
+            BoundaryValueClass::LeadingWsClean => leading_ws_primary.push_value(v),
+            BoundaryValueClass::Relaxed => cfws_relaxed_primary.push_value(v),
+        }
+    }
+
     push_split_params(
-        &tiers.cfws_primary,
+        &tiers.v3_cfws_primary,
         true,
-        &mut strict_primary,
-        &mut cfws_relaxed_primary,
+        None,
+        &mut v3_cfws_strict,
+        &mut v3_cfws_relaxed,
     );
     push_split_params(
         &tiers.noesc_cfws_primary,
         false,
+        Some(&rfc_cfws_spans),
         &mut noesc_cfws_strict,
         &mut noesc_cfws_relaxed,
     );
     push_split_params(
         &tiers.noesc_quoted_primary,
         false,
+        Some(&rfc_cfws_spans),
         &mut noesc_quoted_strict,
         &mut noesc_quoted_relaxed,
     );
     push_split_params(
-        &tiers.quoted_primary,
+        &tiers.rfc_quoted_primary,
         false,
+        Some(&rfc_cfws_spans),
         &mut quoted_strict,
         &mut quoted_relaxed,
     );
-    push_split_params(&tiers.ws_fallback, false, &mut ws_strict, &mut ws_relaxed);
+    push_split_params(
+        &tiers.v3_quoted_primary,
+        false,
+        Some(&rfc_cfws_spans),
+        &mut v3_quoted_strict,
+        &mut v3_quoted_relaxed,
+    );
+    push_split_params(
+        &tiers.ws_fallback,
+        false,
+        None,
+        &mut ws_strict,
+        &mut ws_relaxed,
+    );
     push_split_params(
         &tiers.anomaly_fallback,
         false,
+        None,
         &mut anomaly_clean,
         &mut anomaly_dirty,
     );
     push_split_params(
         &tiers.parity_fallback,
         false,
+        None,
         &mut parity_clean,
         &mut parity_dirty,
     );
     push_split_params(
+        &tiers.closed_eq_fallback,
+        false,
+        None,
+        &mut closed_eq_clean,
+        &mut closed_eq_dirty,
+    );
+    push_split_params(
         &tiers.tail_fallback,
         false,
+        None,
         &mut tail_clean,
         &mut tail_dirty,
     );
 
     // Decode RFC 2231 `boundary*=` and `boundary*0`..`boundary*N` continuations
-    // across primary modes first, then across all tiers combined.
+    // per isolated tier first (so no cross-tier section poisoning occurs), into
+    // isolated strict-continuation, strict-extended, and relaxed pools.
     for slice in [
-        tiers.cfws_primary.as_slice(),
-        tiers.quoted_primary.as_slice(),
+        tiers.rfc_cfws_primary.as_slice(),
+        tiers.v3_cfws_primary.as_slice(),
+        tiers.rfc_quoted_primary.as_slice(),
+        tiers.v3_quoted_primary.as_slice(),
         tiers.noesc_cfws_primary.as_slice(),
         tiers.noesc_quoted_primary.as_slice(),
     ] {
-        for group in decode_rfc2231_param_groups(slice, "boundary") {
-            rfc2231_boundaries.push_group(group);
+        let decoded = decode_rfc2231_param_groups(slice, "boundary");
+        for group in decoded.cont_strict {
+            rfc2231_cont_strict.push_group(group);
+        }
+        for group in decoded.ext_strict {
+            rfc2231_ext_strict.push_group(group);
+        }
+        for group in decoded.relaxed {
+            rfc2231_relaxed.push_group(group);
+        }
+    }
+    for slice in [
+        tiers.ws_fallback.as_slice(),
+        tiers.anomaly_fallback.as_slice(),
+        tiers.parity_fallback.as_slice(),
+        tiers.closed_eq_fallback.as_slice(),
+        tiers.tail_fallback.as_slice(),
+    ] {
+        let decoded = decode_rfc2231_param_groups(slice, "boundary");
+        for group in decoded
+            .cont_strict
+            .into_iter()
+            .chain(decoded.ext_strict)
+            .chain(decoded.relaxed)
+        {
+            rfc2231_relaxed.push_group(group);
         }
     }
     let all_params: Vec<&str> = tiers
-        .cfws_primary
+        .rfc_cfws_primary
         .iter()
+        .chain(tiers.v3_cfws_primary.iter())
         .chain(tiers.noesc_cfws_primary.iter())
         .chain(tiers.noesc_quoted_primary.iter())
-        .chain(tiers.quoted_primary.iter())
+        .chain(tiers.rfc_quoted_primary.iter())
+        .chain(tiers.v3_quoted_primary.iter())
         .chain(tiers.ws_fallback.iter())
         .chain(tiers.anomaly_fallback.iter())
         .chain(tiers.parity_fallback.iter())
+        .chain(tiers.closed_eq_fallback.iter())
         .chain(tiers.tail_fallback.iter())
         .copied()
         .collect();
-    for group in decode_rfc2231_param_groups(&all_params, "boundary") {
-        rfc2231_boundaries.push_group(group);
+    let decoded_all = decode_rfc2231_param_groups(&all_params, "boundary");
+    for group in decoded_all
+        .cont_strict
+        .into_iter()
+        .chain(decoded_all.ext_strict)
+        .chain(decoded_all.relaxed)
+    {
+        rfc2231_relaxed.push_group(group);
     }
 
     MultipartBoundaryTiers {
         strict_primary: strict_primary.groups,
+        quoted_ws_primary: quoted_ws_primary.groups,
+        leading_ws_primary: leading_ws_primary.groups,
         cfws_relaxed_primary: cfws_relaxed_primary.groups,
+        v3_cfws_strict: v3_cfws_strict.groups,
+        v3_cfws_relaxed: v3_cfws_relaxed.groups,
         noesc_cfws_strict: noesc_cfws_strict.groups,
         noesc_cfws_relaxed: noesc_cfws_relaxed.groups,
         noesc_quoted_strict: noesc_quoted_strict.groups,
         noesc_quoted_relaxed: noesc_quoted_relaxed.groups,
         quoted_strict: quoted_strict.groups,
         quoted_relaxed: quoted_relaxed.groups,
-        rfc2231_boundaries: rfc2231_boundaries.groups,
+        v3_quoted_strict: v3_quoted_strict.groups,
+        v3_quoted_relaxed: v3_quoted_relaxed.groups,
+        rfc2231_cont_strict: rfc2231_cont_strict.groups,
+        rfc2231_ext_strict: rfc2231_ext_strict.groups,
+        rfc2231_relaxed: rfc2231_relaxed.groups,
         ws_strict: ws_strict.groups,
         ws_relaxed: ws_relaxed.groups,
         anomaly_clean: anomaly_clean.groups,
         anomaly_dirty: anomaly_dirty.groups,
         parity_clean: parity_clean.groups,
         parity_dirty: parity_dirty.groups,
+        closed_eq_clean: closed_eq_clean.groups,
+        closed_eq_dirty: closed_eq_dirty.groups,
         tail_clean: tail_clean.groups,
         tail_dirty: tail_dirty.groups,
     }
@@ -2898,17 +3507,36 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
             continue;
         }
         let tiers = collect_header_param_candidates(hdr_val);
-        let all_params: Vec<&str> = tiers
-            .cfws_primary
-            .into_iter()
-            .chain(tiers.noesc_cfws_primary)
-            .chain(tiers.noesc_quoted_primary)
-            .chain(tiers.quoted_primary)
-            .chain(tiers.ws_fallback)
-            .chain(tiers.anomaly_fallback)
-            .chain(tiers.parity_fallback)
-            .chain(tiers.tail_fallback)
-            .collect();
+        let tier_slices: [&[&str]; 11] = [
+            tiers.rfc_cfws_primary.as_slice(),
+            tiers.v3_cfws_primary.as_slice(),
+            tiers.noesc_cfws_primary.as_slice(),
+            tiers.noesc_quoted_primary.as_slice(),
+            tiers.rfc_quoted_primary.as_slice(),
+            tiers.v3_quoted_primary.as_slice(),
+            tiers.ws_fallback.as_slice(),
+            tiers.anomaly_fallback.as_slice(),
+            tiers.parity_fallback.as_slice(),
+            tiers.closed_eq_fallback.as_slice(),
+            tiers.tail_fallback.as_slice(),
+        ];
+        // Decode RFC 2231 `name*` / `name*0..N` per isolated tier FIRST so
+        // divergent modes (e.g. `noesc_cfws` seeing `filename="x\"; name*0=BAD; y=\""`)
+        // can never poison `rfc_cfws`'s `name*0=pass; name*1=word` assembly.
+        for slice in tier_slices {
+            let decoded = decode_rfc2231_param_groups(slice, "name");
+            for group in decoded
+                .cont_strict
+                .into_iter()
+                .chain(decoded.ext_strict)
+                .chain(decoded.relaxed)
+            {
+                for name in group {
+                    push_unique(name);
+                }
+            }
+        }
+        let all_params: Vec<&str> = tier_slices.iter().flat_map(|s| s.iter().copied()).collect();
         for &param in &all_params {
             let Some((k, v)) = split_param_key_val_cfws(param).or_else(|| param.split_once('='))
             else {
@@ -2921,7 +3549,13 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
                 }
             }
         }
-        for group in decode_rfc2231_param_groups(&all_params, "name") {
+        let decoded_all = decode_rfc2231_param_groups(&all_params, "name");
+        for group in decoded_all
+            .cont_strict
+            .into_iter()
+            .chain(decoded_all.ext_strict)
+            .chain(decoded_all.relaxed)
+        {
             for name in group {
                 push_unique(name);
             }
@@ -3006,8 +3640,16 @@ fn mask_multipart_bodies_into(
         };
     let mut strict_head: Vec<Vec<String>> = Vec::new();
     let mut strict_tail: Vec<Vec<String>> = Vec::new();
+    let mut quoted_ws_head: Vec<Vec<String>> = Vec::new();
+    let mut quoted_ws_tail: Vec<Vec<String>> = Vec::new();
+    let mut leading_ws_head: Vec<Vec<String>> = Vec::new();
+    let mut leading_ws_tail: Vec<Vec<String>> = Vec::new();
     let mut relaxed_head: Vec<Vec<String>> = Vec::new();
     let mut relaxed_tail: Vec<Vec<String>> = Vec::new();
+    let mut v3_cfws_strict_head: Vec<Vec<String>> = Vec::new();
+    let mut v3_cfws_strict_tail: Vec<Vec<String>> = Vec::new();
+    let mut v3_cfws_relaxed_head: Vec<Vec<String>> = Vec::new();
+    let mut v3_cfws_relaxed_tail: Vec<Vec<String>> = Vec::new();
     let mut noesc_cfws_strict_head: Vec<Vec<String>> = Vec::new();
     let mut noesc_cfws_strict_tail: Vec<Vec<String>> = Vec::new();
     let mut noesc_cfws_relaxed_head: Vec<Vec<String>> = Vec::new();
@@ -3020,8 +3662,16 @@ fn mask_multipart_bodies_into(
     let mut quoted_strict_tail: Vec<Vec<String>> = Vec::new();
     let mut quoted_relaxed_head: Vec<Vec<String>> = Vec::new();
     let mut quoted_relaxed_tail: Vec<Vec<String>> = Vec::new();
-    let mut rfc2231_head: Vec<Vec<String>> = Vec::new();
-    let mut rfc2231_tail: Vec<Vec<String>> = Vec::new();
+    let mut v3_quoted_strict_head: Vec<Vec<String>> = Vec::new();
+    let mut v3_quoted_strict_tail: Vec<Vec<String>> = Vec::new();
+    let mut v3_quoted_relaxed_head: Vec<Vec<String>> = Vec::new();
+    let mut v3_quoted_relaxed_tail: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_cont_head: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_cont_tail: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_ext_head: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_ext_tail: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_relaxed_head: Vec<Vec<String>> = Vec::new();
+    let mut rfc2231_relaxed_tail: Vec<Vec<String>> = Vec::new();
     let mut ws_strict_head: Vec<Vec<String>> = Vec::new();
     let mut ws_strict_tail: Vec<Vec<String>> = Vec::new();
     let mut ws_relaxed_head: Vec<Vec<String>> = Vec::new();
@@ -3034,6 +3684,10 @@ fn mask_multipart_bodies_into(
     let mut parity_clean_tail: Vec<Vec<String>> = Vec::new();
     let mut parity_dirty_head: Vec<Vec<String>> = Vec::new();
     let mut parity_dirty_tail: Vec<Vec<String>> = Vec::new();
+    let mut closed_eq_clean_head: Vec<Vec<String>> = Vec::new();
+    let mut closed_eq_clean_tail: Vec<Vec<String>> = Vec::new();
+    let mut closed_eq_dirty_head: Vec<Vec<String>> = Vec::new();
+    let mut closed_eq_dirty_tail: Vec<Vec<String>> = Vec::new();
     let mut tail_clean_head: Vec<Vec<String>> = Vec::new();
     let mut tail_clean_tail: Vec<Vec<String>> = Vec::new();
     let mut tail_dirty_head: Vec<Vec<String>> = Vec::new();
@@ -3042,7 +3696,11 @@ fn mask_multipart_bodies_into(
     for &ct in content_types {
         let tiers = extract_all_multipart_boundaries(ct);
         push_groups(tiers.strict_primary, &mut strict_head, head_cap, false);
+        push_groups(tiers.quoted_ws_primary, &mut quoted_ws_head, 2, false);
+        push_groups(tiers.leading_ws_primary, &mut leading_ws_head, 2, false);
         push_groups(tiers.cfws_relaxed_primary, &mut relaxed_head, 2, false);
+        push_groups(tiers.v3_cfws_strict, &mut v3_cfws_strict_head, 2, false);
+        push_groups(tiers.v3_cfws_relaxed, &mut v3_cfws_relaxed_head, 2, false);
         push_groups(
             tiers.noesc_cfws_strict,
             &mut noesc_cfws_strict_head,
@@ -3069,20 +3727,35 @@ fn mask_multipart_bodies_into(
         );
         push_groups(tiers.quoted_strict, &mut quoted_strict_head, 2, false);
         push_groups(tiers.quoted_relaxed, &mut quoted_relaxed_head, 2, false);
-        push_groups(tiers.rfc2231_boundaries, &mut rfc2231_head, 4, false);
+        push_groups(tiers.v3_quoted_strict, &mut v3_quoted_strict_head, 2, false);
+        push_groups(
+            tiers.v3_quoted_relaxed,
+            &mut v3_quoted_relaxed_head,
+            2,
+            false,
+        );
+        push_groups(tiers.rfc2231_cont_strict, &mut rfc2231_cont_head, 4, false);
+        push_groups(tiers.rfc2231_ext_strict, &mut rfc2231_ext_head, 4, false);
+        push_groups(tiers.rfc2231_relaxed, &mut rfc2231_relaxed_head, 4, false);
         push_groups(tiers.ws_strict, &mut ws_strict_head, 2, false);
         push_groups(tiers.ws_relaxed, &mut ws_relaxed_head, 2, false);
         push_groups(tiers.anomaly_clean, &mut clean_fb_head, 4, false);
         push_groups(tiers.anomaly_dirty, &mut dirty_fb_head, 2, false);
         push_groups(tiers.parity_clean, &mut parity_clean_head, 4, false);
         push_groups(tiers.parity_dirty, &mut parity_dirty_head, 2, false);
+        push_groups(tiers.closed_eq_clean, &mut closed_eq_clean_head, 4, false);
+        push_groups(tiers.closed_eq_dirty, &mut closed_eq_dirty_head, 2, false);
         push_groups(tiers.tail_clean, &mut tail_clean_head, 2, false);
         push_groups(tiers.tail_dirty, &mut tail_dirty_head, 2, false);
     }
     for &ct in content_types.iter().rev() {
         let tiers = extract_all_multipart_boundaries(ct);
         push_groups(tiers.strict_primary, &mut strict_tail, tail_cap, true);
+        push_groups(tiers.quoted_ws_primary, &mut quoted_ws_tail, 2, true);
+        push_groups(tiers.leading_ws_primary, &mut leading_ws_tail, 2, true);
         push_groups(tiers.cfws_relaxed_primary, &mut relaxed_tail, 2, true);
+        push_groups(tiers.v3_cfws_strict, &mut v3_cfws_strict_tail, 2, true);
+        push_groups(tiers.v3_cfws_relaxed, &mut v3_cfws_relaxed_tail, 2, true);
         push_groups(
             tiers.noesc_cfws_strict,
             &mut noesc_cfws_strict_tail,
@@ -3109,23 +3782,42 @@ fn mask_multipart_bodies_into(
         );
         push_groups(tiers.quoted_strict, &mut quoted_strict_tail, 2, true);
         push_groups(tiers.quoted_relaxed, &mut quoted_relaxed_tail, 2, true);
-        push_groups(tiers.rfc2231_boundaries, &mut rfc2231_tail, 4, true);
+        push_groups(tiers.v3_quoted_strict, &mut v3_quoted_strict_tail, 2, true);
+        push_groups(
+            tiers.v3_quoted_relaxed,
+            &mut v3_quoted_relaxed_tail,
+            2,
+            true,
+        );
+        push_groups(tiers.rfc2231_cont_strict, &mut rfc2231_cont_tail, 4, true);
+        push_groups(tiers.rfc2231_ext_strict, &mut rfc2231_ext_tail, 4, true);
+        push_groups(tiers.rfc2231_relaxed, &mut rfc2231_relaxed_tail, 4, true);
         push_groups(tiers.ws_strict, &mut ws_strict_tail, 2, true);
         push_groups(tiers.ws_relaxed, &mut ws_relaxed_tail, 2, true);
         push_groups(tiers.anomaly_clean, &mut clean_fb_tail, 4, true);
         push_groups(tiers.anomaly_dirty, &mut dirty_fb_tail, 2, true);
         push_groups(tiers.parity_clean, &mut parity_clean_tail, 4, true);
         push_groups(tiers.parity_dirty, &mut parity_dirty_tail, 2, true);
+        push_groups(tiers.closed_eq_clean, &mut closed_eq_clean_tail, 4, true);
+        push_groups(tiers.closed_eq_dirty, &mut closed_eq_dirty_tail, 2, true);
         push_groups(tiers.tail_clean, &mut tail_clean_tail, 2, true);
         push_groups(tiers.tail_dirty, &mut tail_dirty_tail, 2, true);
     }
     let mut seen: HashSet<String> = HashSet::new();
-    let mut selected: Vec<String> = Vec::with_capacity(MAX_MULTIPART_BOUNDARIES + 64);
+    let mut selected: Vec<String> = Vec::with_capacity(MAX_MULTIPART_BOUNDARIES + 96);
     for group in strict_head
         .into_iter()
         .chain(strict_tail)
+        .chain(quoted_ws_head)
+        .chain(quoted_ws_tail)
+        .chain(leading_ws_head)
+        .chain(leading_ws_tail)
         .chain(relaxed_head)
         .chain(relaxed_tail)
+        .chain(v3_cfws_strict_head)
+        .chain(v3_cfws_strict_tail)
+        .chain(v3_cfws_relaxed_head)
+        .chain(v3_cfws_relaxed_tail)
         .chain(noesc_cfws_strict_head)
         .chain(noesc_cfws_strict_tail)
         .chain(noesc_cfws_relaxed_head)
@@ -3138,8 +3830,16 @@ fn mask_multipart_bodies_into(
         .chain(quoted_strict_tail)
         .chain(quoted_relaxed_head)
         .chain(quoted_relaxed_tail)
-        .chain(rfc2231_head)
-        .chain(rfc2231_tail)
+        .chain(v3_quoted_strict_head)
+        .chain(v3_quoted_strict_tail)
+        .chain(v3_quoted_relaxed_head)
+        .chain(v3_quoted_relaxed_tail)
+        .chain(rfc2231_cont_head)
+        .chain(rfc2231_cont_tail)
+        .chain(rfc2231_ext_head)
+        .chain(rfc2231_ext_tail)
+        .chain(rfc2231_relaxed_head)
+        .chain(rfc2231_relaxed_tail)
         .chain(ws_strict_head)
         .chain(ws_strict_tail)
         .chain(ws_relaxed_head)
@@ -3152,6 +3852,10 @@ fn mask_multipart_bodies_into(
         .chain(parity_clean_tail)
         .chain(parity_dirty_head)
         .chain(parity_dirty_tail)
+        .chain(closed_eq_clean_head)
+        .chain(closed_eq_clean_tail)
+        .chain(closed_eq_dirty_head)
+        .chain(closed_eq_dirty_tail)
         .chain(tail_clean_head)
         .chain(tail_clean_tail)
         .chain(tail_dirty_head)
