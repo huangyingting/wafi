@@ -857,21 +857,71 @@ impl Low<u16> {
     }
 }
 
+/// A row of activations as unsigned bytes, asymmetric: each value's
+/// `round((v - min) / scale)` with `scale = (max - min) / 255`, into `out`
+/// (as long as `row` at least); returns `(scale, min)`.
+///
+/// Written for the compiler to vectorize (this ran at 11% of an int8
+/// classification as a scalar fold and a `roundf` call per value): the
+/// minimum and maximum over 16 lanes, and the rounding as `roundf` computes
+/// it for the values here, which are never negative (`v - min`): the
+/// truncation, plus one where the remainder is a half or more. The bytes
+/// are those of `((v - min) * inv).round().clamp(0.0, 255.0) as u8`, value
+/// for value (`quantize_row_u8_matches_the_scalar_rounding`).
+#[inline]
+pub(crate) fn quantize_row_u8(row: &[f32], out: &mut [u8]) -> (f32, f32) {
+    const L: usize = 16;
+    let (mut lo, mut hi) = ([f32::INFINITY; L], [f32::NEG_INFINITY; L]);
+    let (chunks, rest) = row.as_chunks::<L>();
+    for chunk in chunks {
+        for i in 0..L {
+            // Comparisons, not f32::min/max: those keep NaN rules that stop
+            // the reduction from vectorizing (activations are never NaN).
+            if chunk[i] < lo[i] {
+                lo[i] = chunk[i];
+            }
+            if chunk[i] > hi[i] {
+                hi[i] = chunk[i];
+            }
+        }
+    }
+    for (i, &v) in rest.iter().enumerate() {
+        if v < lo[i] {
+            lo[i] = v;
+        }
+        if v > hi[i] {
+            hi[i] = v;
+        }
+    }
+    let lo = lo
+        .iter()
+        .fold(f32::INFINITY, |a, &b| if b < a { b } else { a });
+    let hi = hi
+        .iter()
+        .fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a });
+    let scale = if hi > lo { (hi - lo) / 255.0 } else { 1.0 };
+    let inv = 1.0 / scale;
+    for (o, &v) in out.iter_mut().zip(row) {
+        let q = (v - lo) * inv;
+        // q >= 0 and below 2^31: the truncation is exact, and so is q - t.
+        let t = (q as i32) as f32;
+        let r = if q - t >= 0.5 { t + 1.0 } else { t };
+        *o = r.clamp(0.0, 255.0) as u8;
+    }
+    (scale, lo)
+}
+
 impl Low<u8> {
     fn int8(dot: Dot, x: &[f32], x_rs: usize, m: usize, k: usize, parallel: bool) -> Self {
         Self::new(dot, Precision::Int8, m, k, parallel, |r, out| {
             let row = &x[r * x_rs..][..k];
-            let (lo, hi) = row
-                .iter()
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
-                    (lo.min(*v), hi.max(*v))
-                });
-            let scale = if hi > lo { (hi - lo) / 255.0 } else { 1.0 };
-            let inv = 1.0 / scale;
-            for (o, v) in out.iter_mut().zip(row) {
-                *o = ((v - lo) * inv).round().clamp(0.0, 255.0) as u8;
+            #[cfg(target_arch = "x86_64")]
+            if matches!(dot, Dot::Avx512 | Dot::Amx) {
+                // SAFETY: VNNI and AMX CPUs have AVX-512 F (the dot was
+                // chosen from the CPU's features); `out` holds k_pad >= k.
+                return unsafe { x86::quantize_row_u8(row, out) };
             }
-            (scale, lo)
+            quantize_row_u8(row, out)
         })
     }
 
@@ -1210,6 +1260,70 @@ mod x86 {
         }
         for (h, v) in h_rest.iter_mut().zip(v_rest) {
             *h = super::f16_bits(*v);
+        }
+    }
+
+    /// [`super::quantize_row_u8`] in 512-bit registers, with the same
+    /// operations in the same order (no fused multiply-add), so the same
+    /// bytes, scale and minimum.
+    ///
+    /// # Safety
+    /// The CPU has AVX-512 F; `out` is at least as long as `row`.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn quantize_row_u8(row: &[f32], out: &mut [u8]) -> (f32, f32) {
+        assert!(out.len() >= row.len());
+        let n = row.len();
+        let p = row.as_ptr();
+        let o = out.as_mut_ptr();
+        // SAFETY: every load and store stays within `row` and `out` (full
+        // vectors below n - n % 16, the rest masked).
+        unsafe {
+            let (mut lo, mut hi) = (
+                _mm512_set1_ps(f32::INFINITY),
+                _mm512_set1_ps(f32::NEG_INFINITY),
+            );
+            let full = n - n % 16;
+            let mut i = 0;
+            while i < full {
+                let v = _mm512_loadu_ps(p.add(i));
+                lo = _mm512_min_ps(lo, v);
+                hi = _mm512_max_ps(hi, v);
+                i += 16;
+            }
+            let tail: __mmask16 = (1u32 << (n - full)).wrapping_sub(1) as __mmask16;
+            if tail != 0 {
+                let v = _mm512_maskz_loadu_ps(tail, p.add(full));
+                lo = _mm512_mask_min_ps(lo, tail, lo, v);
+                hi = _mm512_mask_max_ps(hi, tail, hi, v);
+            }
+            let (lo, hi) = (_mm512_reduce_min_ps(lo), _mm512_reduce_max_ps(hi));
+            let scale = if hi > lo { (hi - lo) / 255.0 } else { 1.0 };
+            let inv = 1.0 / scale;
+            let (vlo, vinv) = (_mm512_set1_ps(lo), _mm512_set1_ps(inv));
+            let (half, one, zero, top) = (
+                _mm512_set1_ps(0.5),
+                _mm512_set1_ps(1.0),
+                _mm512_setzero_ps(),
+                _mm512_set1_ps(255.0),
+            );
+            let quantize = |v: __m512| {
+                let q = _mm512_mul_ps(_mm512_sub_ps(v, vlo), vinv);
+                let t = _mm512_roundscale_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(q);
+                let up = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(_mm512_sub_ps(q, t), half);
+                let r = _mm512_mask_add_ps(t, up, t, one);
+                _mm512_cvttps_epi32(_mm512_min_ps(_mm512_max_ps(r, zero), top))
+            };
+            let mut i = 0;
+            while i < full {
+                let q = quantize(_mm512_loadu_ps(p.add(i)));
+                _mm_storeu_si128(o.add(i).cast(), _mm512_cvtepi32_epi8(q));
+                i += 16;
+            }
+            if tail != 0 {
+                let q = quantize(_mm512_maskz_loadu_ps(tail, p.add(full)));
+                _mm512_mask_cvtepi32_storeu_epi8(o.add(full).cast(), tail, q);
+            }
+            (scale, lo)
         }
     }
 
@@ -2458,6 +2572,70 @@ mod neon {
 
 #[cfg(test)]
 mod tests {
+
+    /// The vectorized quantizer gives the bytes, scale and minimum of the
+    /// scalar formula it replaced, for every value.
+    #[test]
+    fn quantize_row_u8_matches_the_scalar_rounding() {
+        fn scalar(row: &[f32]) -> (Vec<u8>, f32, f32) {
+            let (lo, hi) = row
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+                    (lo.min(*v), hi.max(*v))
+                });
+            let scale = if hi > lo { (hi - lo) / 255.0 } else { 1.0 };
+            let inv = 1.0 / scale;
+            let q = row
+                .iter()
+                .map(|v| ((v - lo) * inv).round().clamp(0.0, 255.0) as u8)
+                .collect();
+            (q, scale, lo)
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut rows: Vec<Vec<f32>> = vec![
+            vec![0.0; 7],
+            vec![-0.0, 0.0, -0.0, 0.0],
+            vec![1.5; 33],
+            // Exact halves after scaling: 0..=255 in steps of a half
+            (0..511).map(|i| i as f32 * 0.5).collect(),
+            // Just under and over halves
+            (0..300)
+                .map(|i| f32::from_bits((i as f32 + 0.5).to_bits().wrapping_sub(1 + (i & 1))))
+                .collect(),
+        ];
+        for len in [1usize, 15, 16, 17, 31, 64, 767, 768, 3072] {
+            for spread in [1e-3f32, 1.0, 37.0, 1e4] {
+                rows.push(
+                    (0..len)
+                        .map(|_| ((next() % 2_000_001) as f32 / 1e6 - 1.0) * spread)
+                        .collect(),
+                );
+            }
+        }
+        for row in &rows {
+            let (want, want_scale, want_lo) = scalar(row);
+            let mut got = vec![0u8; row.len()];
+            let (scale, lo) = quantize_row_u8(row, &mut got);
+            assert_eq!(got, want, "row of {}", row.len());
+            assert_eq!(scale.to_bits(), want_scale.to_bits());
+            assert_eq!(lo, want_lo);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut got = vec![0u8; row.len()];
+                // SAFETY: the CPU has AVX-512 F; `got` is as long as `row`.
+                let (scale, lo) = unsafe { x86::quantize_row_u8(row, &mut got) };
+                assert_eq!(got, want, "AVX-512, row of {}", row.len());
+                assert_eq!(scale.to_bits(), want_scale.to_bits());
+                assert_eq!(lo, want_lo);
+            }
+        }
+    }
     use super::*;
 
     fn naive(w: &[f32], x: &[f32], x_rs: usize, m: usize, n: usize, k: usize) -> Vec<f32> {
