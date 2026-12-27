@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""The evaluation scorecard (docs/evaluation.md): every axis's results from a
+run directory, one table per measure with a column per engine, the best of
+each row marked, then per axis how often WaFi led, tied (within TIE, 5%) or
+trailed, and a list of every row where it did not lead. Nothing is averaged
+across axes.
+
+  report.py <run dir> [--tie 0.05]      (markdown on stdout)
+"""
+
+import collections
+import json
+import pathlib
+import sys
+
+ORDER = ["wafi", "nginx", "haproxy", "envoy", "caddy"]
+TIE = float(sys.argv[sys.argv.index("--tie") + 1]) if "--tie" in sys.argv else 0.05
+
+
+def base(engine):
+    return engine.split("-")[0]
+
+
+def load(run, name):
+    p = run / name
+    return [json.loads(l) for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
+
+
+class Card:
+    def __init__(self):
+        self.axes = collections.OrderedDict()
+
+    def table(self, axis, title, rows, unit, higher_better, source, note=""):
+        """rows: [(row label, {engine: value or None})]"""
+        self.axes.setdefault(axis, []).append((title, rows, unit, higher_better, source, note))
+
+    def verdict(self, values, higher_better):
+        got = {e: v for e, v in values.items() if isinstance(v, (int, float))}
+        if "wafi" not in got or len(got) < 2:
+            return None, None
+        best = max(got.values()) if higher_better else min(got.values())
+        w = got["wafi"]
+        others = [v for e, v in got.items() if e != "wafi"]
+        best_other = max(others) if higher_better else min(others)
+        scale = max(abs(best), abs(best_other), 1e-9)
+        if abs(w - best_other) <= TIE * scale:
+            return "tie", best
+        better = w > best_other if higher_better else w < best_other
+        return ("lead" if better else "trail"), best
+
+    def render(self):
+        out = ["# Gateway + WAF evaluation scorecard", "",
+               f"Each row's best is in **bold**; WaFi ties when within {TIE:.0%} of the best other engine. "
+               "Raw results are under the run directory (file named per table).", ""]
+        summary, not_leading = [], []
+        for axis, tables in self.axes.items():
+            counts = collections.Counter()
+            out += [f"## {axis}", ""]
+            for title, rows, unit, hb, source, note in tables:
+                engines = [e for e in ORDER if any(e in vals for _, vals in rows)]
+                out += [f"### {title}", "", f"_{unit}; {'higher' if hb else 'lower'} is better; from `{source}`_"
+                        + (f". {note}" if note else ""), ""]
+                out.append("| | " + " | ".join(engines) + " |")
+                out.append("| --- |" + " ---: |" * len(engines))
+                for label, vals in rows:
+                    v, best = self.verdict(vals, hb)
+                    if v:
+                        counts[v] += 1
+                        if v == "trail":
+                            not_leading.append(f"{axis} / {title} / {label}")
+                    cells = []
+                    for e in engines:
+                        x = vals.get(e)
+                        s = "–" if x is None else (f"{x:,.0f}" if isinstance(x, (int, float)) and abs(x) >= 100
+                                                   else f"{x:g}" if isinstance(x, (int, float)) else str(x))
+                        if isinstance(x, (int, float)) and best is not None and x == best:
+                            s = f"**{s}**"
+                        cells.append(s)
+                    out.append(f"| {label} | " + " | ".join(cells) + " |")
+                out.append("")
+            summary.append((axis, counts))
+        head = ["## Summary", "", "| axis | WaFi leads | ties | trails |", "| --- | ---: | ---: | ---: |"]
+        for axis, c in summary:
+            head.append(f"| {axis} | {c['lead']} | {c['tie']} | {c['trail']} |")
+        head += ["", "### Where WaFi does not lead", ""]
+        head += [f"- {r}" for r in not_leading] or ["- (none in this run)"]
+        return "\n".join(out[:4] + head + [""] + out[4:])
+
+
+def main():
+    run = pathlib.Path(sys.argv[1])
+    card = Card()
+
+    # 1. Performance
+    cap = {base(r["engine"]) + ("+WAF" if r["engine"].endswith(("-waf", "-acc")) else ""): r["capacity_rps"]
+           for r in load(run, "slo.jsonl") if r.get("kind") == "capacity"}
+    plain = {e: cap.get(e) for e in ORDER if e in cap}
+    waf = {e: cap.get(e + "+WAF") for e in ORDER if e + "+WAF" in cap}
+    rows = []
+    if plain:
+        rows.append(("plain proxy (p99 ≤ 10 ms)", plain))
+    if waf:
+        rows.append(("with WAF, CRS PL1 (p99 ≤ 50 ms)", waf))
+    if rows:
+        card.table("1. Performance", "P1/P2 SLO capacity on the production mix", rows, "requests/s", True, "slo.jsonl")
+    hol = collections.defaultdict(dict)
+    for r in load(run, "hol.jsonl"):
+        hol[r["case"]][base(r["engine"])] = r["p99_us"] / 1000
+    if hol:
+        card.table("1. Performance", "P3 head-of-line isolation: small requests' p99 through the WAF",
+                   [("alone", hol.get("alone", {})), ("beside large bodies", hol.get("loaded", {}))], "ms", False, "hol.jsonl")
+
+    # 2. WAF efficacy
+    gtw = {base(r["engine"]): r for r in load(run, "gotestwaf.jsonl")}
+    if gtw:
+        card.table("2. WAF efficacy", "E2 GoTestWAF", [
+            ("score", {e: r["score"] for e, r in gtw.items()}),
+            ("attacks blocked (true positives) %", {e: r["tp_score"] for e, r in gtw.items()}),
+            ("benign passed (true negatives) %", {e: r["tn_score"] for e, r in gtw.items()}),
+        ], "%", True, "gotestwaf.jsonl")
+    ver = {base(r["engine"]): r for r in load(run, "verdicts.jsonl")}
+    if ver:
+        card.table("2. WAF efficacy", "E3 production mix through the WAF", [
+            ("legitimate requests refused (method policy apart)", {e: r["legit_refused_excl_method_policy"] for e, r in ver.items()}),
+        ], "requests of the mix", False, "verdicts.jsonl")
+        card.table("2. WAF efficacy", "E3 attacks in the mix", [
+            ("attacks blocked", {e: r["attacks_blocked"] for e, r in ver.items()}),
+        ], "requests", True, "verdicts.jsonl")
+    ev = collections.defaultdict(lambda: collections.Counter())
+    for r in load(run, "evasion-summary.jsonl"):
+        c = ev[base(r["engine"])]
+        c["detected"] += r["detected"]
+        c["bypassed"] += r["bypassed"]
+        c["carrier"] += r["benign"] == 403
+    if ev:
+        card.table("2. WAF efficacy", "E5/E6 evasion and body coverage", [
+            ("attacks that reached the backend", {e: c["bypassed"] for e, c in ev.items()}),
+        ], "of 165 attacks in 33 carriers", False, "evasion-summary.jsonl")
+        card.table("2. WAF efficacy", "E5/E6 attacks detected", [
+            ("detected (403)", {e: c["detected"] for e, c in ev.items()}),
+        ], "of 165", True, "evasion-summary.jsonl",
+            "Carriers refused outright (benign 403) are detections only in name: " +
+            ", ".join(f"{e} {c['carrier']}" for e, c in ev.items()))
+
+    # 3. Protocol correctness
+    h2 = {base(r["engine"]): r for r in load(run, "h2spec.jsonl")}
+    if h2:
+        card.table("3. Protocol correctness", "C1 h2spec (strict)", [
+            ("cases failed", {e: r["failed"] for e, r in h2.items()}),
+        ], f"of {next(iter(h2.values()))['total']}", False, "h2spec.jsonl")
+    sm = collections.defaultdict(collections.Counter)
+    for r in load(run, "smuggle.jsonl"):
+        sm[base(r["engine"])][r["verdict"]] += 1
+    if sm:
+        card.table("3. Protocol correctness", "C2/C3 smuggling and edge-case probes", [
+            ("desync (smuggling)", {e: c["desync"] for e, c in sm.items()}),
+            ("forwarded raw or ambiguous", {e: c["forwarded-raw"] + c["forwarded-ambiguous"] for e, c in sm.items()}),
+        ], "probes", False, "smuggle.jsonl")
+        card.table("3. Protocol correctness", "C2/C3 probes refused", [
+            ("rejected", {e: c["rejected"] for e, c in sm.items()}),
+        ], f"of {sum(next(iter(sm.values())).values())} probes", True, "smuggle.jsonl")
+
+    # 4. Resilience
+    ex = collections.defaultdict(dict)
+    exp99 = collections.defaultdict(dict)
+    for r in load(run, "exhaust.jsonl"):
+        ex[r["attack"]][base(r["engine"])] = r["legit_rps"]
+        exp99[r["attack"]][base(r["engine"])] = round(r["legit_p99_us"] / 1000, 1) if r["legit_p99_us"] else None
+    if ex:
+        card.table("4. Resilience", "R2/R4 legitimate requests served during the attack",
+                   sorted(ex.items()), "of 100/s wanted", True, "exhaust.jsonl")
+        card.table("4. Resilience", "R2/R4 legitimate p99 during the attack",
+                   sorted(exp99.items()), "ms", False, "exhaust.jsonl")
+    att = collections.defaultdict(dict)
+    for r in load(run, "attack.jsonl"):
+        att[r["attack"]][base(r["proxy"])] = r["legit"].get("rps")
+    if att:
+        card.table("4. Resilience", "R1/R3 legitimate requests served during floods and HTTP/2 abuse",
+                   sorted(att.items()), "of 1,000/s wanted", True, "attack.jsonl")
+    print(card.render())
+
+
+main()

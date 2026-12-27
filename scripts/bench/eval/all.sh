@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# The whole evaluation (docs/evaluation.md) on one rig, every engine, into
+# one run directory, then the scorecard ($OUT/scorecard.md).
+#
+#   [RIG=7] [OUT=dir] [STOP=1] all.sh [scenario...]
+#
+# Scenarios, in order (the default: all): slo hol verdicts gotestwaf
+# evasion h2spec smuggle exhaust. PLAIN and WAF override the engine lists
+# ("wafi nginx" ...). STOP=1 deallocates the rig at the end (up.sh stop).
+# A full run takes about two hours.
+set -uo pipefail
+source "$(dirname "$0")/env.sh"
+SCENARIOS=("$@"); [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo hol verdicts gotestwaf evasion h2spec smuggle exhaust)
+read -r -a PLAIN <<< "${PLAIN:-${PLAIN_ENGINES[*]}}"
+read -r -a WAF <<< "${WAF:-${WAF_ENGINES[*]}}"
+export OUT RIG
+rig_up
+ssh -n "$PROXY" 'wafi-gateway version | head -1' > "$OUT/wafi-version.txt"
+for s in "${SCENARIOS[@]}"; do
+  echo "== $s $(date -u +%T)"
+  case $s in
+    slo) "$EVAL/slo.sh" "${PLAIN[@]}" "${WAF[@]}" ;;
+    hol) "$EVAL/hol.sh" "${WAF[@]}" ;;
+    verdicts) "$EVAL/verdicts.sh" "${WAF[@]}" ;;
+    gotestwaf) "$EVAL/gotestwaf.sh" "${WAF[@]}" ;;
+    evasion) "$EVAL/evasion.sh" "${WAF[@]}" ;;
+    h2spec) "$EVAL/h2spec.sh" "${PLAIN[@]}" ;;
+    smuggle) "$EVAL/smuggle.sh" "${PLAIN[@]}" ;;
+    exhaust) "$EVAL/exhaust.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
+    *) echo "unknown scenario $s" >&2 ;;
+  esac > "$OUT/$s.log" 2>&1
+done
+python3 -I "$EVAL/report.py" "$OUT" > "$OUT/scorecard.md"
+echo "scorecard: $OUT/scorecard.md"
+[ "${STOP:-}" = 1 ] && RIG=$RIG "$PROXIES_DIR/up.sh" stop > /dev/null
