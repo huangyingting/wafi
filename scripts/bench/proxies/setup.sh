@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Installs rig n (RIG, 2 by default; up.sh made it): the backend, the
+# client, and every proxy on the proxy machine with the given wafi-gateway
+# binary.
+#   RIG=n setup.sh <wafi-gateway binary>
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../../.." && pwd)
+RIG=${RIG:-2} BIN=$1
+P=10.0.0.${RIG}0 C=10.0.0.${RIG}1 B=10.0.0.${RIG}2
+for h in $P $C $B; do ssh -o StrictHostKeyChecking=accept-new -n azureuser@$h 'mkdir -p bench'; done
+scp -q "$HERE"/{common.sh,backend.sh,slow.go} azureuser@$B:bench/
+scp -q "$HERE"/{common.sh,client.sh} azureuser@$C:bench/
+scp -q -r "$HERE"/{common.sh,proxy.sh} "$HERE/../waf-compare/waf.conf.in" "$REPO/third_party/coreruleset" "$BIN" \
+  azureuser@$P:bench/
+ssh -n azureuser@$B 'sudo bash bench/backend.sh < /dev/null > bench/setup.log 2>&1; tail -2 bench/setup.log' &
+ssh -n azureuser@$C 'sudo bash bench/client.sh < /dev/null > bench/setup.log 2>&1; tail -1 bench/setup.log' &
+ssh -n azureuser@$P "cd bench && [ \"\$(basename $BIN)\" = wafi-gateway ] || mv \"$(basename "$BIN")\" wafi-gateway; \
+  sudo BACKEND=$B bash ./proxy.sh < /dev/null > setup.log 2>&1; tail -7 setup.log" &
+wait
