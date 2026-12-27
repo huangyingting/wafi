@@ -1450,8 +1450,10 @@ fn has_content_type_matching(content_types: &[String], predicate: impl Fn(&str) 
 
 /// Find all multipart `Content-Type` declarations across all `Content-Type`
 /// header values in chronological order: splits folded `multipart/...` headers
-/// on unquoted commas, while also preserving spans that extend across
-/// non-multipart comma segments (such as `boundary=a,b/c`).
+/// on unquoted commas, while also preserving both contiguous non-multipart
+/// spans (`boundary=a,b/c`) and the full unsplit header whenever it starts
+/// with `multipart/` (so `boundary=a,multipart/form-data` stays intact for
+/// parsers that do not split `Content-Type` on `,`).
 fn find_all_multipart_content_types<'a>(content_types: &'a [String]) -> Vec<&'a str> {
     let mut seen: HashSet<&'a str> = HashSet::new();
     let mut found: Vec<&'a str> = Vec::new();
@@ -1461,6 +1463,10 @@ fn find_all_multipart_content_types<'a>(content_types: &'a [String]) -> Vec<&'a 
         }
     };
     for ct in content_types {
+        let ct_trimmed = ct.trim();
+        if super::is_multipart_content_type(ct_trimmed) {
+            push_unique(ct_trimmed);
+        }
         let (parts, _) = super::split_unquoted_commas(ct);
         let base_ptr = ct.as_ptr() as usize;
         let mut idx = 0;
@@ -1499,7 +1505,7 @@ fn find_all_multipart_content_types<'a>(content_types: &'a [String]) -> Vec<&'a 
 /// strict `O(N)` time.
 fn strip_rfc2045_cfws(mut s: &str) -> &str {
     loop {
-        s = s.trim();
+        s = s.trim_ascii();
         let b = s.as_bytes();
         if b.first() == Some(&b'(') {
             let mut depth = 0usize;
@@ -1529,7 +1535,7 @@ fn strip_rfc2045_cfws(mut s: &str) -> &str {
         }
         break;
     }
-    s = s.trim();
+    s = s.trim_ascii();
     let b = s.as_bytes();
     if b.last() == Some(&b')') {
         // Single O(N) forward pass: track balanced comments and quoted strings
@@ -1577,7 +1583,7 @@ fn strip_rfc2045_cfws(mut s: &str) -> &str {
             s = &s[..last_token_end];
         }
     }
-    s.trim()
+    s.trim_ascii()
 }
 
 /// Split a header parameter `k=v` at the first `=` outside quotes and balanced
@@ -2172,10 +2178,70 @@ fn push_quote_agnostic_ws_params<'a>(seg: &'a str, push: &mut impl FnMut(&'a str
     }
 }
 
-/// Split header parameters on unquoted `;` AND `,` (matching Apache Tomcat /
-/// Commons FileUpload `ParameterParser.parse(header, new char[]{';', ','})`).
-fn split_header_params_comma(value: &str) -> Vec<&str> {
+/// Split header parameters on unquoted `;` AND `,`, PLUS Apache Tomcat /
+/// Commons FileUpload's exact `ParameterParser.parse(str, new char[]{';', ','})`
+/// earliest-separator-only mode (which chooses whichever of `;` or `,` appears
+/// first and splits ONLY on that separator, so `multipart/form-data, boundary=a;b`
+/// preserves `boundary=a;b` intact).
+fn split_header_params_comma<'a>(value: &'a str) -> Vec<&'a str> {
     let mut parts = Vec::new();
+    let mut seen_spans: HashSet<(usize, usize)> = HashSet::new();
+    let mut push_part = |seg: &'a str| {
+        if !seg.is_empty() && seen_spans.insert((seg.as_ptr() as usize, seg.len())) {
+            parts.push(seg);
+        }
+    };
+
+    // Pass 1: Tomcat earliest-separator-only split (`ParameterParser.parse`).
+    let mut earliest_sep: Option<char> = None;
+    {
+        let mut quote = false;
+        let mut escaped = false;
+        for ch in value.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if quote {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = false;
+                }
+            } else if ch == '"' {
+                quote = true;
+            } else if ch == ';' || ch == ',' {
+                earliest_sep = Some(ch);
+                break;
+            }
+        }
+    }
+    if let Some(sep) = earliest_sep {
+        let mut quote = false;
+        let mut escaped = false;
+        let mut start = 0usize;
+        for (i, ch) in value.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if quote {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = false;
+                }
+            } else if ch == '"' {
+                quote = true;
+            } else if ch == sep {
+                push_part(value[start..i].trim());
+                start = i + 1;
+            }
+        }
+        push_part(value[start..].trim());
+    }
+
+    // Pass 2: combined `;` + `,` split (covers `; x=1, boundary=REAL`).
     let mut quote = false;
     let mut escaped = false;
     let mut start = 0usize;
@@ -2193,24 +2259,19 @@ fn split_header_params_comma(value: &str) -> Vec<&str> {
         } else if ch == '"' {
             quote = true;
         } else if ch == ';' || ch == ',' {
-            let seg = value[start..i].trim();
-            if !seg.is_empty() {
-                parts.push(seg);
-            }
+            push_part(value[start..i].trim());
             start = i + 1;
         }
     }
-    let tail = value[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
+    push_part(value[start..].trim());
     parts
 }
 
 /// Extract multipart boundary candidates using PHP's `main/rfc1867.c:743-778`
 /// raw `strstr("boundary")` -> `strstr("BOUNDARY")` (plus case-insensitive
-/// fallback), which ignores surrounding quotes and terminates at `,`, `;`, or
-/// closing `"`.
+/// fallback). Tests `raw_after_eq.starts_with('"')` BEFORE trimming leading
+/// whitespace so `boundary= "REAL"` follows PHP's unquoted branch and keeps
+/// literal ` "REAL"`, while also emitting the trimmed/quoted forms.
 fn extract_php_rfc1867_boundaries(ct: &str) -> Vec<String> {
     let extract_from = |start_after_kw: usize| -> Vec<String> {
         let rest = &ct[start_after_kw..];
@@ -2225,7 +2286,7 @@ fn extract_php_rfc1867_boundaries(ct: &str) -> Vec<String> {
                 out.push(s.to_string());
             }
         };
-        if let Some(quoted) = after_eq.strip_prefix('"') {
+        if let Some(quoted) = raw_after_eq.strip_prefix('"') {
             if let Some(end) = quoted.find('"') {
                 push_cand(&quoted[..end]);
             }
@@ -2236,18 +2297,24 @@ fn extract_php_rfc1867_boundaries(ct: &str) -> Vec<String> {
                 .trim_end_matches([' ', '\t']);
             push_cand(up_to_delim);
         } else {
+            // PHP `boundary[0] != '"'` branch: preserves leading whitespace
+            // and quotes verbatim up to `,` or `;` (e.g. `boundary= "REAL"` ->
+            // ` "REAL"`), plus trimmed/unquoted fallbacks.
             let raw_delim = raw_after_eq.split([';', ',']).next().unwrap_or("");
             let up_to_delim = after_eq
                 .split([';', ','])
                 .next()
                 .unwrap_or("")
                 .trim_end_matches([' ', '\t']);
+            push_cand(raw_delim);
             push_cand(up_to_delim);
             if let Some(stripped) = up_to_delim.strip_suffix('"') {
                 push_cand(stripped);
             }
-            if raw_delim != up_to_delim {
-                push_cand(raw_delim);
+            if let Some(quoted) = after_eq.strip_prefix('"') {
+                if let Some(end) = quoted.find('"') {
+                    push_cand(&quoted[..end]);
+                }
             }
             if let Some(first_ws) = up_to_delim.split_whitespace().next() {
                 push_cand(first_ws);
@@ -2521,101 +2588,224 @@ fn decode_rfc2047_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decode RFC 2047 encoded-words (`=?charset?[BQ]?encoded-text?=`) used by
-/// Apache Tomcat / Spring Boot (`MimeUtility.decodeText`) in multipart
-/// `boundary=` and `name=` parameters.
+fn decode_rfc2047_payload(charset: &str, enc: char, payload: &str) -> Option<String> {
+    let bytes = match enc {
+        'B' | 'b' => decode_rfc2047_base64(payload)?,
+        'Q' | 'q' => {
+            let mut b = Vec::with_capacity(payload.len());
+            let pb = payload.as_bytes();
+            let mut i = 0;
+            while i < pb.len() {
+                if pb[i] == b'_' {
+                    b.push(b' ');
+                    i += 1;
+                } else if pb[i] == b'=' && i + 2 < pb.len() {
+                    if let (Some(h), Some(l)) = (
+                        (pb[i + 1] as char).to_digit(16),
+                        (pb[i + 2] as char).to_digit(16),
+                    ) {
+                        b.push(((h << 4) | l) as u8);
+                        i += 3;
+                        continue;
+                    }
+                    b.push(pb[i]);
+                    i += 1;
+                } else {
+                    b.push(pb[i]);
+                    i += 1;
+                }
+            }
+            b
+        }
+        _ => return None,
+    };
+    decode_rfc2231_charset_bytes(charset, &bytes)
+        .into_iter()
+        .next()
+}
+
+/// Decode RFC 2047 encoded-words (`=?charset?[BQ]?encoded-text?=`) in strict
+/// amortized `O(N)` time using monotonic `?=` and whitespace cursors so
+/// adversarial strings with repeated `=?` and no valid `?=` cannot trigger
+/// `O(N^2)` rescanning.
 fn decode_rfc2047_words(s: &str) -> Option<String> {
-    if !s.contains("=?") {
+    const MAX_CHARSET_LEN: usize = 64;
+    if !s.contains("=?") || !s.contains("?=") {
         return None;
     }
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
+    let mut cur = 0usize;
     let mut decoded_any = false;
     let mut prev_was_ew = false;
-    while let Some(pos) = rest.find("=?") {
-        let prefix = &rest[..pos];
-        let after_open = &rest[pos + 2..];
-        let parsed = (|| -> Option<(&str, char, &str, usize)> {
-            let q1 = after_open.find('?')?;
-            let charset_raw = &after_open[..q1];
-            if charset_raw.is_empty() || charset_raw.chars().any(char::is_whitespace) {
-                return None;
-            }
-            let charset = charset_raw.split('*').next().unwrap_or(charset_raw);
-            let after_q1 = &after_open[q1 + 1..];
-            let q2 = after_q1.find('?')?;
-            if q2 != 1 {
-                return None;
-            }
-            let enc = after_q1.as_bytes()[0] as char;
-            if !matches!(enc, 'B' | 'b' | 'Q' | 'q') {
-                return None;
-            }
-            let after_q2 = &after_q1[2..];
-            let close = after_q2.find("?=")?;
-            let payload = &after_q2[..close];
-            if payload.chars().any(char::is_whitespace) {
-                return None;
-            }
-            let consumed = pos + 2 + q1 + 1 + 2 + close + 2;
-            Some((charset, enc, payload, consumed))
-        })();
-        if let Some((charset, enc, payload, consumed)) = parsed {
-            let bytes_opt = match enc {
-                'B' | 'b' => decode_rfc2047_base64(payload),
-                'Q' | 'q' => {
-                    let mut b = Vec::with_capacity(payload.len());
-                    let pb = payload.as_bytes();
-                    let mut i = 0;
-                    while i < pb.len() {
-                        if pb[i] == b'_' {
-                            b.push(b' ');
-                            i += 1;
-                        } else if pb[i] == b'=' && i + 2 < pb.len() {
-                            if let (Some(h), Some(l)) = (
-                                (pb[i + 1] as char).to_digit(16),
-                                (pb[i + 2] as char).to_digit(16),
-                            ) {
-                                b.push(((h << 4) | l) as u8);
-                                i += 3;
-                                continue;
-                            }
-                            b.push(pb[i]);
-                            i += 1;
-                        } else {
-                            b.push(pb[i]);
-                            i += 1;
-                        }
-                    }
-                    Some(b)
+    let mut next_close_pos: Option<usize> = s.find("?=");
+    let mut next_ws_pos: usize = s.find(char::is_whitespace).unwrap_or(s.len());
+
+    while cur < s.len() {
+        let Some(rel_open) = s[cur..].find("=?") else {
+            break;
+        };
+        let pos = cur + rel_open;
+        let after_open = pos + 2;
+
+        // Advance monotonic `next_ws_pos` and `next_close_pos` past `after_open`.
+        if next_ws_pos < after_open {
+            next_ws_pos = s[after_open..]
+                .find(char::is_whitespace)
+                .map_or(s.len(), |r| after_open + r);
+        }
+        let close_abs = loop {
+            match next_close_pos {
+                Some(c) if c >= after_open => break Some(c),
+                Some(_) => {
+                    next_close_pos = s[after_open..].find("?=").map(|r| after_open + r);
                 }
-                _ => None,
-            };
-            if let Some(bytes) = bytes_opt {
-                if let Some(decoded) = decode_rfc2231_charset_bytes(charset, &bytes)
-                    .into_iter()
-                    .next()
-                {
-                    if !(prev_was_ew && prefix.chars().all(char::is_whitespace)) {
-                        out.push_str(prefix);
-                    }
-                    out.push_str(&decoded);
-                    decoded_any = true;
-                    prev_was_ew = true;
-                    rest = &rest[consumed..];
-                    continue;
+                None => break None,
+            }
+        };
+        let Some(mut close_pos) = close_abs else {
+            // No more `?=` anywhere in the remainder of `s`.
+            break;
+        };
+
+        let charset_end_limit = after_open
+            .saturating_add(MAX_CHARSET_LEN)
+            .min(next_ws_pos)
+            .min(s.len());
+        let parsed = if after_open < charset_end_limit {
+            s[after_open..charset_end_limit].find('?').and_then(|q1| {
+                let charset_raw = &s[after_open..after_open + q1];
+                if charset_raw.is_empty() {
+                    return None;
                 }
+                let q1_abs = after_open + q1;
+                if bytes.get(q1_abs + 2) != Some(&b'?') {
+                    return None;
+                }
+                let enc = bytes[q1_abs + 1] as char;
+                if !matches!(enc, 'B' | 'b' | 'Q' | 'q') {
+                    return None;
+                }
+                let after_q2 = q1_abs + 3;
+                while close_pos < after_q2 {
+                    next_close_pos = s[after_q2..].find("?=").map(|r| after_q2 + r);
+                    close_pos = next_close_pos?;
+                }
+                if next_ws_pos < after_q2 {
+                    next_ws_pos = s[after_q2..]
+                        .find(char::is_whitespace)
+                        .map_or(s.len(), |r| after_q2 + r);
+                }
+                if close_pos >= next_ws_pos {
+                    return None;
+                }
+                let charset = charset_raw.split('*').next().unwrap_or(charset_raw);
+                let payload = &s[after_q2..close_pos];
+                Some((charset, enc, payload, close_pos + 2))
+            })
+        } else {
+            None
+        };
+
+        if let Some((charset, enc, payload, consumed_end)) = parsed {
+            if let Some(decoded) = decode_rfc2047_payload(charset, enc, payload) {
+                let prefix = &s[cur..pos];
+                if !(prev_was_ew && prefix.chars().all(char::is_whitespace)) {
+                    out.push_str(prefix);
+                }
+                out.push_str(&decoded);
+                decoded_any = true;
+                prev_was_ew = true;
+                cur = consumed_end;
+                continue;
             }
         }
-        out.push_str(&rest[..pos + 2]);
+        out.push_str(&s[cur..after_open]);
         prev_was_ew = false;
-        rest = after_open;
+        cur = after_open;
     }
     if !decoded_any {
         return None;
     }
-    out.push_str(rest);
+    out.push_str(&s[cur..]);
     Some(out)
+}
+
+/// Apache Tomcat / Commons FileUpload `MimeUtility.decodeText` / `decodeWord`
+/// variant in strict `O(N)` time: splits on linear whitespace and for each
+/// token starting with `=?`, decodes the first `=?charset?[BQ]?payload?=` and
+/// discards any trailing non-whitespace suffix after `?=` (e.g.
+/// `=?UTF-8?B?cGFzc3dvcmQ=?=x` -> `password`). Returns `Some` only when at
+/// least one trailing suffix was discarded.
+fn decode_rfc2047_words_tomcat(s: &str) -> Option<String> {
+    if !s.contains("=?") || !s.contains("?=") {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut prev_was_ew = false;
+    let mut discarded_any = false;
+    let mut pending_ws_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        if matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            if pending_ws_start.is_none() {
+                pending_ws_start = Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        let tok_start = i;
+        while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        let tok = &s[tok_start..i];
+        let mut decoded_tok = None;
+        if let Some(after_open) = tok.strip_prefix("=?") {
+            if let Some(q1) = after_open.find('?') {
+                let charset_raw = &after_open[..q1];
+                let after_q1 = &after_open[q1 + 1..];
+                if !charset_raw.is_empty() && after_q1.as_bytes().get(1) == Some(&b'?') {
+                    let enc = after_q1.as_bytes()[0] as char;
+                    if matches!(enc, 'B' | 'b' | 'Q' | 'q') {
+                        let after_q2 = &after_q1[2..];
+                        if let Some(close) = after_q2.find("?=") {
+                            let charset = charset_raw.split('*').next().unwrap_or(charset_raw);
+                            let payload = &after_q2[..close];
+                            if let Some(decoded) = decode_rfc2047_payload(charset, enc, payload) {
+                                if close + 2 < after_q2.len() {
+                                    discarded_any = true;
+                                }
+                                decoded_tok = Some(decoded);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(decoded) = decoded_tok {
+            if !prev_was_ew {
+                if let Some(ws_start) = pending_ws_start.take() {
+                    out.push_str(&s[ws_start..tok_start]);
+                }
+            } else {
+                pending_ws_start = None;
+            }
+            out.push_str(&decoded);
+            prev_was_ew = true;
+        } else {
+            if let Some(ws_start) = pending_ws_start.take() {
+                out.push_str(&s[ws_start..tok_start]);
+            }
+            out.push_str(tok);
+            prev_was_ew = false;
+        }
+    }
+    if let Some(ws_start) = pending_ws_start {
+        out.push_str(&s[ws_start..]);
+    }
+    discarded_any.then_some(out)
 }
 
 /// Replace `%22` (case-insensitive) with `"` (Werkzeug `unquote_header_value`).
@@ -2704,6 +2894,36 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
             push_unique(go_ts);
             if let Some(end) = tomcat_end {
                 push_unique(rest[..end].to_string());
+                // Apache Tomcat / FastAPI `python-multipart` full-value outer
+                // quote handling when extra bytes follow the first closing `"`
+                // (e.g. `boundary="a"b` -> `"a"b`; `boundary="a""b"` -> `a""b`).
+                if end + 1 < rest.len() {
+                    if v.len() >= 2 && v.ends_with('"') {
+                        let outer_inner = &v[1..v.len() - 1];
+                        push_unique(outer_inner.to_string());
+                        let mut outer_qbs = String::with_capacity(outer_inner.len());
+                        let mut ochars = outer_inner.chars();
+                        while let Some(oc) = ochars.next() {
+                            if oc == '\\' {
+                                if let Some(on) = ochars.next() {
+                                    if on == '\\' || on == '"' {
+                                        outer_qbs.push(on);
+                                    } else {
+                                        outer_qbs.push('\\');
+                                        outer_qbs.push(on);
+                                    }
+                                } else {
+                                    outer_qbs.push('\\');
+                                }
+                            } else {
+                                outer_qbs.push(oc);
+                            }
+                        }
+                        push_unique(outer_qbs);
+                    } else {
+                        push_unique(v.to_string());
+                    }
+                }
             } else if !rest.is_empty() {
                 push_unique(rest.to_string());
             }
@@ -2775,6 +2995,9 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
         if let Some(decoded) = decode_rfc2047_words(cand) {
             extra.push(decoded);
         }
+        if let Some(decoded) = decode_rfc2047_words_tomcat(cand) {
+            extra.push(decoded);
+        }
     }
     for decoded in extra {
         if !decoded.is_empty() && seen.insert(decoded.clone()) {
@@ -2786,11 +3009,13 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
 
 /// Whether `raw_key` (immediately preceding `=`) is a strict RFC 9110 /
 /// WHATWG parameter name matching `expected` with no trailing whitespace
-/// before `=` and no RFC 2045 CFWS comments (`boundary=`, never `boundary =`
-/// or `boundary(c)=`).
+/// before `=`, no non-ASCII Unicode whitespace, and no RFC 2045 CFWS comments
+/// (`boundary=`, never `boundary =`, `\u{00A0}boundary=`, or `boundary(c)=`).
 #[inline]
 fn is_strict_rfc9110_param_name(raw_key: &str, expected: &str) -> bool {
-    raw_key.trim_start().eq_ignore_ascii_case(expected)
+    raw_key
+        .trim_start_matches([' ', '\t'])
+        .eq_ignore_ascii_case(expected)
 }
 
 #[derive(Clone, Copy)]
@@ -4127,23 +4352,67 @@ fn extract_all_multipart_boundaries(content_type: &str) -> MultipartBoundaryTier
 /// `variables/multipart.rs`, plus colon-less continuation lines matching PHP
 /// `main/rfc1867.c:427-441`) and extract ALL candidate field names (`name=`,
 /// RFC 5987 `name*=`, RFC 2231 `name*0`/`name*0*` continuations, RFC 2047
+/// Split a header block on `\r\n`, `\n`, and standalone `\r` (Werkzeug).
+fn split_header_lines_any(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    while start <= bytes.len() {
+        let Some(rel) = wafi_common::find::byte2(b'\r', b'\n', &bytes[start..]) else {
+            lines.push(&text[start..]);
+            break;
+        };
+        let end = start + rel;
+        lines.push(&text[start..end]);
+        if bytes[end] == b'\r' && bytes.get(end + 1) == Some(&b'\n') {
+            start = end + 2;
+        } else {
+            start = end + 1;
+        }
+        if start == bytes.len() {
+            break;
+        }
+    }
+    lines
+}
+
+/// Trim leading and trailing bytes `<= 0x20` (matching Java `String.trim()`
+/// used by Apache Tomcat `FileUploadBase.parseHeaders`).
+#[inline]
+fn trim_java_ctrl_and_space_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first() {
+        if first <= 0x20 {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = b.last() {
+        if last <= 0x20 {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
 /// `=?...?=`, Tomcat comma-delimited params, and trimmed names) across ALL
 /// `Content-Disposition` headers in a part in `O(P)` time.
 fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(headers);
     let mut logical_lines: Vec<String> = Vec::new();
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for line in split_header_lines_any(&text) {
         if !line.is_empty()
             && (line
                 .bytes()
                 .next()
-                .is_some_and(|b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c))
+                .is_some_and(|b| matches!(b, b' ' | b'\t'))
                 || !line.contains(':'))
         {
             if let Some(last) = logical_lines.last_mut() {
                 last.push(' ');
-                last.push_str(line.trim_start_matches([' ', '\t', '\x0b', '\x0c']));
+                last.push_str(line.trim_start_matches([' ', '\t']));
                 continue;
             }
         }
@@ -4156,8 +4425,8 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
             names.push(cand.clone());
         }
         // Apache Tomcat / Commons FileUpload (`FileUploadBase.java:192`) trims
-        // leading and trailing whitespace from extracted `name` values.
-        let trimmed = cand.trim();
+        // leading and trailing `<= 0x20` characters from extracted `name` values.
+        let trimmed = cand.trim_matches(|c: char| c <= ' ' || c.is_whitespace());
         if !trimmed.is_empty() && trimmed.len() < cand.len() && seen.insert(trimmed.to_string()) {
             names.push(trimmed.to_string());
         }
@@ -4166,7 +4435,10 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
         let Some((hdr_name, hdr_val)) = line.split_once(':') else {
             continue;
         };
-        if !hdr_name.trim().eq_ignore_ascii_case("content-disposition") {
+        if !hdr_name
+            .trim_matches(|c: char| c <= ' ' || c.is_whitespace())
+            .eq_ignore_ascii_case("content-disposition")
+        {
             continue;
         }
         let tiers = collect_header_param_candidates(hdr_val);
@@ -4234,18 +4506,21 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
 }
 
 /// Find the header/body split inside a multipart part by scanning line-by-line
-/// for the first blank line (`\r\n` or `\n`, handling mixed `\n\r\n` endings
-/// identically to `variables/multipart.rs`).
+/// for the first blank line (`\r\n`, `\n`, or bare `\r` as accepted by
+/// Werkzeug).
 fn find_multipart_header_body_split(part: &[u8]) -> Option<(usize, usize)> {
     let mut pos = 0;
-    while let Some(rel) = wafi_common::find::byte(b'\n', &part[pos..]) {
+    while let Some(rel) = wafi_common::find::byte2(b'\r', b'\n', &part[pos..]) {
         let line_end = pos + rel;
-        let line = &part[pos..line_end];
-        let content = line.strip_suffix(b"\r").unwrap_or(line);
-        if content.is_empty() {
-            return Some((pos, line_end + 1));
+        let next = if part[line_end] == b'\r' && part.get(line_end + 1) == Some(&b'\n') {
+            line_end + 2
+        } else {
+            line_end + 1
+        };
+        if line_end == pos {
+            return Some((pos, next));
         }
-        pos = line_end + 1;
+        pos = next;
     }
     None
 }
@@ -4295,10 +4570,11 @@ fn mask_multipart_bodies_into(
             }
         }
     }
-    // Cap variants per merged group (`O(1)` lookup and zero unbounded growth
-    // under comma-flooded `boundary='a'!1..N` headers); all pools are then
-    // scanned together in a single `O(|raw|)` pass over the body.
-    const MAX_VARIANTS_PER_GROUP: usize = 8;
+    // Cap variants per merged group at 64 so Tomcat RFC 2047, Werkzeug `%22`
+    // with `trim_end` twins, and RFC 2231 Go/Python fanouts (up to 48) are
+    // never truncated while staying strictly `O(1)` per group in the single
+    // `O(|raw|)` body pass.
+    const MAX_VARIANTS_PER_GROUP: usize = 64;
     let push_groups =
         |groups: Vec<Vec<String>>, pool: &mut Vec<Vec<String>>, cap: usize, rev: bool| {
             let mut add = |g: Vec<String>| {
@@ -4727,23 +5003,26 @@ impl ReversedBoundaryTrie {
 }
 
 fn line_starts_content_disposition(line: &[u8]) -> Option<bool> {
-    let colon = wafi_common::find::byte(b':', line)?;
-    let name = &line[..colon];
+    let name = match wafi_common::find::byte(b':', line) {
+        Some(colon) => &line[..colon],
+        // Also recognize colon-folded `Content-Disposition\r\n : form-data; ...`
+        // accepted by Apache Tomcat and Werkzeug.
+        None => line,
+    };
     if name.len() < 19 {
         return None;
     }
     let is_cd = if name.is_ascii() {
-        name.trim_ascii()
-            .eq_ignore_ascii_case(b"content-disposition")
+        trim_java_ctrl_and_space_bytes(name).eq_ignore_ascii_case(b"content-disposition")
     } else {
         String::from_utf8_lossy(name)
-            .trim()
+            .trim_matches(|c: char| c <= ' ' || c.is_whitespace())
             .eq_ignore_ascii_case("content-disposition")
     };
     if is_cd {
-        let has_leading_ws = line
-            .first()
-            .is_some_and(|&b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c));
+        // Only SP (`0x20`) and HTAB (`0x09`) fold RFC 822 / Tomcat headers;
+        // control bytes like `\x0b` / `\x0c` start standalone header names.
+        let has_leading_ws = line.first().is_some_and(|&b| matches!(b, b' ' | b'\t'));
         Some(has_leading_ws)
     } else {
         None
@@ -4751,9 +5030,11 @@ fn line_starts_content_disposition(line: &[u8]) -> Option<bool> {
 }
 
 /// Mask sensitive multipart fields across ALL candidate `boundaries` in a
-/// single `O(|raw|)` body pass (with a reversed trie for Tomcat non-LF
-/// `skipPreamble` first boundaries, `O(log |raw|)` blank-line lookup,
-/// memoized `Content-Disposition` header parsing, and interval-merged masking).
+/// single `O(|raw|)` body pass (handling `\r\n`, `\n`, and bare `\r` line
+/// endings, trailing-whitespace / all-whitespace boundaries, head+tail bounded
+/// multiline & >256-byte fallbacks, a reversed trie for non-LF preamble first
+/// boundaries, `O(log |raw|)` blank-line lookup, and disjoint per-header
+/// memoization bounding total `extract_multipart_field_names` work to `<= 2*|raw|`).
 fn mask_multipart_boundaries_single_pass(
     raw: &[u8],
     out: &mut [u8],
@@ -4766,11 +5047,13 @@ fn mask_multipart_boundaries_single_pass(
     // RFC 2046 max boundary is 70 bytes; bound trie entries at 256 bytes so
     // trie construction stays small even on adversarial multi-KB headers.
     const MAX_PREAMBLE_TRIE_BOUNDARY_LEN: usize = 256;
+    const FALLBACK_HEAD_OR_TAIL_CAP: usize = 4;
     let mut active: Vec<&[u8]> = Vec::new();
     let mut candidate_map: HashMap<&[u8], usize> = HashMap::new();
     let mut preamble_trie = ReversedBoundaryTrie::new();
-    let mut long_preamble_fallback: Vec<usize> = Vec::new();
-    let mut multiline_fallback: Vec<&str> = Vec::new();
+    let mut all_long_preamble: Vec<usize> = Vec::new();
+    let mut all_multiline: Vec<&str> = Vec::new();
+    let mut max_trailing_ws = 0usize;
 
     for b in boundaries {
         let bytes = b.as_bytes();
@@ -4778,17 +5061,51 @@ fn mask_multipart_boundaries_single_pass(
             continue;
         }
         if bytes.iter().any(|&c| c == b'\r' || c == b'\n') {
-            if multiline_fallback.len() < 4 {
-                multiline_fallback.push(b.as_str());
-            }
+            all_multiline.push(b.as_str());
             continue;
+        }
+        let trailing_ws = bytes
+            .iter()
+            .rev()
+            .take_while(|&&c| matches!(c, b' ' | b'\t'))
+            .count();
+        if trailing_ws > max_trailing_ws {
+            max_trailing_ws = trailing_ws;
         }
         let bid = active.len();
         active.push(bytes);
         candidate_map.insert(bytes, bid);
         if bytes.len() <= MAX_PREAMBLE_TRIE_BOUNDARY_LEN {
             preamble_trie.insert(bytes, bid);
-        } else if long_preamble_fallback.len() < 4 {
+        } else {
+            all_long_preamble.push(bid);
+        }
+    }
+
+    // Keep BOTH first 4 AND last 4 (deduplicated) multiline and >256-byte
+    // boundaries so head-pool decoys can never evict tail-pool Tomcat winners.
+    let mut multiline_fallback: Vec<&str> = Vec::with_capacity(FALLBACK_HEAD_OR_TAIL_CAP * 2);
+    for &b in all_multiline
+        .iter()
+        .take(FALLBACK_HEAD_OR_TAIL_CAP)
+        .chain(all_multiline.iter().rev().take(FALLBACK_HEAD_OR_TAIL_CAP))
+    {
+        if !multiline_fallback.contains(&b) {
+            multiline_fallback.push(b);
+        }
+    }
+    let mut long_preamble_fallback: Vec<usize> = Vec::with_capacity(FALLBACK_HEAD_OR_TAIL_CAP * 2);
+    for &bid in all_long_preamble
+        .iter()
+        .take(FALLBACK_HEAD_OR_TAIL_CAP)
+        .chain(
+            all_long_preamble
+                .iter()
+                .rev()
+                .take(FALLBACK_HEAD_OR_TAIL_CAP),
+        )
+    {
+        if !long_preamble_fallback.contains(&bid) {
             long_preamble_fallback.push(bid);
         }
     }
@@ -4809,9 +5126,13 @@ fn mask_multipart_boundaries_single_pass(
     };
     let mut lenient_blanks: Vec<(usize, usize)> = Vec::new();
     let mut strict_crlf_blanks: Vec<(usize, usize)> = Vec::new();
-    let mut cd_line_starts: Vec<(usize, bool)> = Vec::new();
+    // Pairwise-disjoint logical `Content-Disposition` spans: `(start, end, has_leading_ws)`.
+    // Each span ends at the next strict `\r\n\r\n` blank line, next non-WS header
+    // containing `:`, next `Content-Disposition` line, or EOF, so `sum(end - start) <= |raw|`.
+    let mut cd_spans: Vec<(usize, usize, bool)> = Vec::new();
+    let mut open_cd_idx: Option<usize> = None;
 
-    // Pre-scan Tomcat non-LF first boundary for rare >256-byte boundaries.
+    // Pre-scan non-LF first boundary for rare >256-byte boundaries (`\r\n`, `\n`, or bare `\r`).
     for &bid in &long_preamble_fallback {
         let mut delim = Vec::with_capacity(active[bid].len() + 2);
         delim.extend_from_slice(b"--");
@@ -4827,19 +5148,25 @@ fn mask_multipart_boundaries_single_pass(
             while matches!(raw.get(cursor), Some(b' ' | b'\t')) {
                 cursor += 1;
             }
-            let valid_eol = raw.get(cursor..cursor + 2) == Some(b"\r\n")
-                || raw.get(cursor) == Some(&b'\n')
-                || (is_closing && cursor == raw.len());
-            if !valid_eol {
+            let eol_next = if raw.get(cursor..cursor + 2) == Some(b"\r\n") {
+                Some(cursor + 2)
+            } else if matches!(raw.get(cursor), Some(b'\n' | b'\r')) {
+                Some(cursor + 1)
+            } else if is_closing && cursor == raw.len() {
+                Some(cursor)
+            } else {
+                None
+            };
+            let Some(next_after) = eol_next else {
                 continue;
-            }
-            if start == 0 || raw[start - 1] == b'\n' {
+            };
+            if start == 0 || matches!(raw[start - 1], b'\n' | b'\r') {
                 break;
             }
-            if !is_closing && raw.get(cursor..cursor + 2) == Some(b"\r\n") {
-                lenient_occ[bid].push((start, false, cursor + 2));
+            if !is_closing {
+                lenient_occ[bid].push((start, false, next_after));
                 if has_crlf_in_raw {
-                    strict_occ[bid].push((start, false, cursor + 2));
+                    strict_occ[bid].push((start, false, next_after));
                 }
                 break;
             }
@@ -4848,101 +5175,176 @@ fn mask_multipart_boundaries_single_pass(
 
     let mut line_start = 0usize;
     while line_start < raw.len() {
-        let (line_end, has_lf) = match wafi_common::find::byte(b'\n', &raw[line_start..]) {
-            Some(rel) => (line_start + rel, true),
-            None => (raw.len(), false),
-        };
-        let next_line_start = if has_lf { line_end + 1 } else { raw.len() };
-        let has_crlf = has_lf && line_end > line_start && raw[line_end - 1] == b'\r';
-        let content_end = if has_crlf { line_end - 1 } else { line_end };
+        let (content_end, next_line_start, has_line_break, has_crlf) =
+            match wafi_common::find::byte2(b'\r', b'\n', &raw[line_start..]) {
+                Some(rel) => {
+                    let pos = line_start + rel;
+                    if raw[pos] == b'\r' && raw.get(pos + 1) == Some(&b'\n') {
+                        (pos, pos + 2, true, true)
+                    } else {
+                        (pos, pos + 1, true, false)
+                    }
+                }
+                None => (raw.len(), raw.len(), false, false),
+            };
         let prev_is_crlf = line_start == 0
             || (line_start >= 2 && raw[line_start - 2] == b'\r' && raw[line_start - 1] == b'\n');
+        let line_slice = &raw[line_start..content_end];
 
-        if has_lf && content_end == line_start {
+        if has_line_break && content_end == line_start {
             lenient_blanks.push((line_start, next_line_start));
-            if has_crlf
-                && line_start >= 2
-                && raw[line_start - 2] == b'\r'
-                && raw[line_start - 1] == b'\n'
-            {
+            if has_crlf && line_start >= 2 && prev_is_crlf {
                 strict_crlf_blanks.push((line_start - 2, next_line_start));
+                if let Some(open) = open_cd_idx.take() {
+                    cd_spans[open].1 = line_start - 2;
+                }
             }
-        } else if let Some(has_leading_ws) =
-            line_starts_content_disposition(&raw[line_start..content_end])
+        } else if let Some(has_leading_ws) = line_starts_content_disposition(line_slice) {
+            if let Some(open) = open_cd_idx.take() {
+                cd_spans[open].1 = line_start;
+            }
+            open_cd_idx = Some(cd_spans.len());
+            cd_spans.push((line_start, raw.len(), has_leading_ws));
+        } else if open_cd_idx.is_some()
+            && !line_slice
+                .first()
+                .is_some_and(|&b| matches!(b, b' ' | b'\t'))
+            && wafi_common::find::byte(b':', line_slice).is_some()
         {
-            cd_line_starts.push((line_start, has_leading_ws));
+            // A non-folded subsequent header closes the current `Content-Disposition` span.
+            if let Some(open) = open_cd_idx.take() {
+                cd_spans[open].1 = line_start;
+            }
         }
 
         let mut trimmed_end = content_end;
         while trimmed_end > line_start && matches!(raw[trimmed_end - 1], b' ' | b'\t') {
             trimmed_end -= 1;
         }
-        if trimmed_end >= line_start + 2 && &raw[line_start..line_start + 2] == b"--" {
-            let token = &raw[line_start + 2..trimmed_end];
-            if has_lf {
-                if let Some(&bid) = candidate_map.get(token) {
-                    lenient_occ[bid].push((line_start, false, next_line_start));
-                    if has_crlf_in_raw && has_crlf && (prev_is_crlf || strict_occ[bid].is_empty()) {
-                        strict_occ[bid].push((line_start, false, next_line_start));
+        let ws_extra = (content_end - trimmed_end).min(max_trailing_ws);
+
+        if content_end >= line_start + 2 && &raw[line_start..line_start + 2] == b"--" {
+            if has_line_break {
+                for end in trimmed_end..=(trimmed_end + ws_extra) {
+                    if end <= line_start + 2 {
+                        continue;
+                    }
+                    let token = &raw[line_start + 2..end];
+                    if let Some(&bid) = candidate_map.get(token) {
+                        lenient_occ[bid].push((line_start, false, next_line_start));
+                        if has_crlf_in_raw && (prev_is_crlf || strict_occ[bid].is_empty()) {
+                            strict_occ[bid].push((line_start, false, next_line_start));
+                        }
                     }
                 }
             }
-            if token.len() >= 2 && &token[token.len() - 2..] == b"--" {
-                let closing_key = &token[..token.len() - 2];
-                if let Some(&bid) = candidate_map.get(closing_key) {
-                    lenient_occ[bid].push((line_start, true, next_line_start));
-                    if has_crlf_in_raw && (has_crlf || !has_lf) && prev_is_crlf {
-                        strict_occ[bid].push((line_start, true, next_line_start));
+            if trimmed_end >= line_start + 4 {
+                let token = &raw[line_start + 2..trimmed_end];
+                if &token[token.len() - 2..] == b"--" {
+                    let closing_key = &token[..token.len() - 2];
+                    if let Some(&bid) = candidate_map.get(closing_key) {
+                        lenient_occ[bid].push((line_start, true, next_line_start));
+                        if has_crlf_in_raw && prev_is_crlf {
+                            strict_occ[bid].push((line_start, true, next_line_start));
+                        }
                     }
                 }
             }
         }
 
-        if has_crlf && trimmed_end > line_start + 2 {
-            preamble_trie.match_suffixes(&raw[line_start..trimmed_end], |start_rel, bid| {
-                if start_rel == 0 {
-                    return;
+        if has_line_break && trimmed_end + ws_extra > line_start + 2 {
+            for end in trimmed_end..=(trimmed_end + ws_extra) {
+                if end <= line_start + 2 {
+                    continue;
                 }
-                let abs_start = line_start + start_rel;
-                if lenient_occ[bid].is_empty() {
-                    lenient_occ[bid].push((abs_start, false, next_line_start));
-                }
-                if has_crlf_in_raw && strict_occ[bid].is_empty() {
-                    strict_occ[bid].push((abs_start, false, next_line_start));
-                }
-            });
+                preamble_trie.match_suffixes(&raw[line_start..end], |start_rel, bid| {
+                    if start_rel == 0 {
+                        return;
+                    }
+                    let abs_start = line_start + start_rel;
+                    if lenient_occ[bid].is_empty() {
+                        lenient_occ[bid].push((abs_start, false, next_line_start));
+                    }
+                    if has_crlf_in_raw && strict_occ[bid].is_empty() {
+                        strict_occ[bid].push((abs_start, false, next_line_start));
+                    }
+                });
+            }
         }
 
         line_start = next_line_start;
     }
 
-    if cd_line_starts.is_empty() {
+    if cd_spans.is_empty() {
         return;
     }
 
-    let mut hdr_match_cache: HashMap<(usize, usize), bool> = HashMap::new();
+    // Disjoint per-CD-span memoization + path-compressed skip pointers for
+    // permanently false spans, bounding total header parsing to `<= 2*|raw|`
+    // and total span traversal to `O(K + |cd_spans|)` even when `K` candidate
+    // boundaries all precede a single multi-MB continuation block.
+    let mut cd_match_full: Vec<Option<bool>> = vec![None; cd_spans.len()];
+    let mut cd_match_clipped: HashMap<(usize, usize), bool> = HashMap::new();
+    let mut skip_false: Vec<usize> = (0..cd_spans.len()).map(|i| i + 1).collect();
     let mut mask_intervals: Vec<(usize, usize)> = Vec::new();
+
     let mut check_header = |part_start: usize, hdr_end: usize| -> bool {
-        let mut idx = cd_line_starts.partition_point(|&(pos, _)| pos < part_start);
-        let first_cd = loop {
-            let Some(&(pos, has_leading_ws)) = cd_line_starts.get(idx) else {
-                return false;
-            };
-            if pos >= hdr_end {
-                return false;
+        let mut idx = cd_spans.partition_point(|&(start, _, _)| start < part_start);
+        let mut visited_false: Vec<usize> = Vec::new();
+        let mut matched = false;
+        while idx < cd_spans.len() {
+            let (cd_start, cd_end, has_leading_ws) = cd_spans[idx];
+            if cd_start >= hdr_end {
+                break;
             }
-            if !has_leading_ws || pos == part_start {
-                break pos;
+            if has_leading_ws && cd_start != part_start {
+                idx += 1;
+                continue;
+            }
+            let is_match = if cd_end <= hdr_end {
+                if let Some(cached) = cd_match_full[idx] {
+                    cached
+                } else {
+                    let m = extract_multipart_field_names(&raw[cd_start..cd_end])
+                        .iter()
+                        .any(|name| matcher.matches(name));
+                    cd_match_full[idx] = Some(m);
+                    m
+                }
+            } else {
+                *cd_match_clipped.entry((idx, hdr_end)).or_insert_with(|| {
+                    extract_multipart_field_names(&raw[cd_start..hdr_end])
+                        .iter()
+                        .any(|name| matcher.matches(name))
+                })
+            };
+            if is_match {
+                matched = true;
+                break;
+            }
+            if cd_end <= hdr_end && !has_leading_ws {
+                // Only path-compress spans that contain no internal lenient
+                // blank line (so their full evaluation is invariant across all
+                // lenient and strict queries).
+                let lb_idx = lenient_blanks.partition_point(|&(bs, _)| bs <= cd_start);
+                let has_internal_blank = lenient_blanks
+                    .get(lb_idx)
+                    .is_some_and(|&(bs, _)| bs < cd_end);
+                if !has_internal_blank {
+                    visited_false.push(idx);
+                    idx = skip_false[idx];
+                    continue;
+                }
             }
             idx += 1;
-        };
-        *hdr_match_cache
-            .entry((first_cd, hdr_end))
-            .or_insert_with(|| {
-                extract_multipart_field_names(&raw[first_cd..hdr_end])
-                    .iter()
-                    .any(|name| matcher.matches(name))
-            })
+        }
+        if !visited_false.is_empty() {
+            let target = idx;
+            for v in visited_false {
+                skip_false[v] = target;
+            }
+        }
+        matched
     };
 
     let mut collect_pass = |occ: &[(usize, bool, usize)], strict_crlf: bool| {
@@ -4958,7 +5360,9 @@ fn mask_multipart_boundaries_single_pass(
                 && &raw[next_boundary - 2..next_boundary] == b"\r\n"
             {
                 next_boundary - 2
-            } else if !strict_crlf && next_boundary > part_start && raw[next_boundary - 1] == b'\n'
+            } else if !strict_crlf
+                && next_boundary > part_start
+                && matches!(raw[next_boundary - 1], b'\n' | b'\r')
             {
                 next_boundary - 1
             } else {
@@ -5051,23 +5455,23 @@ fn mask_multipart_for_boundary_pass(
         }
         let next_after = if raw.get(cursor..cursor + 2) == Some(b"\r\n") {
             Some((cursor + 2, true))
-        } else if !strict_crlf && raw.get(cursor) == Some(&b'\n') {
+        } else if matches!(raw.get(cursor), Some(b'\n' | b'\r')) {
             Some((cursor + 1, false))
         } else if is_closing && cursor == raw.len() {
             Some((cursor, true))
         } else {
             None
         };
-        let Some((part_start, has_crlf_or_eof)) = next_after else {
+        let Some((part_start, _has_crlf_or_eof)) = next_after else {
             continue;
         };
         let valid_prefix = if start == 0 {
             true
         } else if strict_crlf {
             (start >= 2 && raw[start - 2] == b'\r' && raw[start - 1] == b'\n')
-                || (boundaries.is_empty() && !is_closing && has_crlf_or_eof)
+                || (boundaries.is_empty() && !is_closing)
         } else {
-            raw[start - 1] == b'\n' || (boundaries.is_empty() && !is_closing && has_crlf_or_eof)
+            matches!(raw[start - 1], b'\n' | b'\r') || (boundaries.is_empty() && !is_closing)
         };
         if !valid_prefix {
             continue;
@@ -5090,7 +5494,10 @@ fn mask_multipart_for_boundary_pass(
             && &raw[next_boundary - 2..next_boundary] == b"\r\n"
         {
             next_boundary - 2
-        } else if !strict_crlf && next_boundary > part_start && raw[next_boundary - 1] == b'\n' {
+        } else if !strict_crlf
+            && next_boundary > part_start
+            && matches!(raw[next_boundary - 1], b'\n' | b'\r')
+        {
             next_boundary - 1
         } else {
             next_boundary

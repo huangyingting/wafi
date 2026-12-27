@@ -256,7 +256,6 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     let mut current = String::new();
     let mut in_quotes = false;
     let mut quote_char = '"';
-    let mut paren_depth: u32 = 0;
 
     for c in chars {
         match c {
@@ -279,15 +278,7 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
                 in_quotes = false;
                 current.push(c);
             }
-            '(' if !in_quotes => {
-                paren_depth += 1;
-                current.push(c);
-            }
-            ')' if !in_quotes => {
-                paren_depth = paren_depth.saturating_sub(1);
-                current.push(c);
-            }
-            ',' if !in_quotes && paren_depth == 0 => {
+            ',' if !in_quotes => {
                 if !current.trim().is_empty() {
                     actions.extend(parse_single_action(current.trim())?);
                 }
@@ -402,7 +393,6 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
     let mut in_quotes = false;
     let mut quote_char = '"';
     let mut opened_escaped = false;
-    let mut paren_depth: u32 = 0;
     let mut summary = RawActionsSummary::default();
 
     let mut record_item = |item: &str| {
@@ -439,15 +429,7 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
                 }
                 current.push(c);
             }
-            '(' => {
-                paren_depth += 1;
-                current.push(c);
-            }
-            ')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                current.push(c);
-            }
-            ',' if paren_depth == 0 => {
+            ',' => {
                 record_item(&current);
                 current.clear();
             }

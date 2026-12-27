@@ -857,6 +857,7 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
     let mut bracket_depth = 0u32;
     let mut start = 0;
     let mut parts = Vec::new();
+    let mut regex_cursor = super::lexer::RegexCloseCursor::new(input, false);
     for (i, ch) in input.char_indices() {
         let item = &input[start..i];
         let is_xml = super::lexer::is_xml_xpath_item(item);
@@ -901,7 +902,7 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
                 && !is_xml
                 && item.len() > 1
                 && item.find(':') == Some(item.len() - 1)
-                && super::lexer::regex_key_closes_cleanly(&input[i + 1..], false) =>
+                && regex_cursor.closes_cleanly(i + 1) =>
             {
                 regex = true;
                 regex_escaped = false;

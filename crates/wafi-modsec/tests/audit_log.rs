@@ -3826,3 +3826,280 @@ fn pass14_audit_redaction_invariants() {
         );
     }
 }
+
+/// Pass-15 adversarial multipart audit-redaction & DoS invariants (`A1`–`A12`):
+/// - A1: Whitespace-only (`" "`, `"\t"`) and trailing-space (`"REAL "`) boundaries.
+/// - A2: Java Tomcat `<= 0x20` control-char trim, colon-less folded `Content-Disposition`,
+///   and strict SP/HTAB header folding (preventing `\x0B` continuation spoofing).
+/// - A3: Raised `MAX_VARIANTS_PER_GROUP` (64) survives >8 duplicate boundary decoys.
+/// - A4: Bare-LF and bare-CR multipart bodies, non-LF preambles, and bare-CR splits.
+/// - A5: First-4 + last-4 retention in `multiline_fallback` and `long_preamble_fallback`.
+/// - A6: PHP `boundary= "REAL"` literal space+quote boundary extraction.
+/// - A7: Outer-quote handling for `boundary="a"b` and `boundary="a""b"`.
+/// - A8: Tomcat earliest-separator comma/semicolon split + full unsplit Content-Type.
+/// - A9: Tomcat RFC 2047 trailing non-WS suffix discard (`=?UTF-8?B?...?=x`).
+/// - A10: Strict RFC 9110 param name SP/HTAB trim & ASCII-only RFC 2045 CFWS trim.
+/// - A11/A12: Strict `O(N)` RFC 2047 decoding and `<= 2*|raw|` disjoint CD-span caching.
+#[test]
+fn pass15_audit_redaction_invariants() {
+    let dir = scratch("pass15");
+    let log = dir.join("p15-audit.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p15\" \"id:99500,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    // A3: 20 decoy `boundary=` parameters before the real boundary.
+    let a3_decoys: String = (1..=20)
+        .map(|i| format!("boundary=D{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    // A5b: 10 duplicate `boundary=` values where the 10th has a >4 KiB preamble.
+    let a5b_ct = (1..=9)
+        .map(|i| format!("boundary=P15A5B_D{i}"))
+        .chain(std::iter::once("boundary=P15A5B_LAST".to_string()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let a5b_preamble = "X".repeat(5_000);
+
+    let cases: Vec<(&str, Vec<String>, String, Vec<&str>)> = vec![
+        // A1a: Space-only quoted boundary `" "`.
+        (
+            "A1a space-only quoted boundary",
+            vec!["multipart/form-data; boundary=\" \"".to_string()],
+            "-- \r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A1A_SECRET\r\n-- --\r\n"
+                .to_string(),
+            vec!["P15A1A_SECRET"],
+        ),
+        // A1b: Tab-only quoted boundary `"\t"`.
+        (
+            "A1b tab-only quoted boundary",
+            vec!["multipart/form-data; boundary=\"\t\"".to_string()],
+            "--\t\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A1B_SECRET\r\n--\t--\r\n"
+                .to_string(),
+            vec!["P15A1B_SECRET"],
+        ),
+        // A1c: Trailing-space boundary `"P15A1C "` with embedded `--P15A1C\r\n` decoy inside value.
+        (
+            "A1c trailing-space boundary defeats shorter-prefix truncation",
+            vec!["multipart/form-data; boundary=\"P15A1C \"".to_string()],
+            "--P15A1C \r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A1C_HEAD\r\n--P15A1C\r\nP15A1C_TAIL_SECRET\r\n--P15A1C --\r\n"
+                .to_string(),
+            vec!["P15A1C_HEAD", "P15A1C_TAIL_SECRET"],
+        ),
+        // A2a: Java Tomcat `<= 0x20` control chars (`\x01`, `\x0B`) around `Content-Disposition`.
+        (
+            "A2a Java Tomcat control-char trim around Content-Disposition",
+            vec!["multipart/form-data; boundary=P15A2A".to_string()],
+            "--P15A2A\r\n\x01Content-Disposition\x01: form-data; name=\"password\"\r\n\r\nP15A2A_SECRET\r\n--P15A2A--\r\n"
+                .to_string(),
+            vec!["P15A2A_SECRET"],
+        ),
+        // A2b: Folded colon on continuation line (`Content-Disposition\r\n : form-data; ...`).
+        (
+            "A2b folded colon on continuation line",
+            vec!["multipart/form-data; boundary=P15A2B".to_string()],
+            "--P15A2B\r\nContent-Disposition\r\n : form-data; name=\"password\"\r\n\r\nP15A2B_SECRET\r\n--P15A2B--\r\n"
+                .to_string(),
+            vec!["P15A2B_SECRET"],
+        ),
+        // A2c: Vertical tab `\x0B` after previous header must NOT spoof folding of `Content-Disposition`.
+        (
+            "A2c VT control char does not spoof header folding",
+            vec!["multipart/form-data; boundary=P15A2C".to_string()],
+            "--P15A2C\r\nX-Other: 1\r\n\x0BContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A2C_SECRET\r\n--P15A2C--\r\n"
+                .to_string(),
+            vec!["P15A2C_SECRET"],
+        ),
+        // A3: >8 duplicate boundary decoys before real boundary.
+        (
+            "A3 20 duplicate boundary decoys before real boundary",
+            vec![format!("multipart/form-data; {a3_decoys}; boundary=P15A3_REAL")],
+            "--P15A3_REAL\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A3_SECRET\r\n--P15A3_REAL--\r\n"
+                .to_string(),
+            vec!["P15A3_SECRET"],
+        ),
+        // A4a: Bare-LF-only body with non-LF preamble junk before first `--boundary\n`.
+        (
+            "A4a bare-LF body with non-LF preamble junk",
+            vec!["multipart/form-data; boundary=P15A4A".to_string()],
+            "junk_preamble--P15A4A\nContent-Disposition: form-data; name=\"password\"\n\nP15A4A_SECRET\n--P15A4A--\n"
+                .to_string(),
+            vec!["P15A4A_SECRET"],
+        ),
+        // A4b: Bare-CR (`\r`-only) multipart body.
+        (
+            "A4b bare-CR multipart body",
+            vec!["multipart/form-data; boundary=P15A4B".to_string()],
+            "--P15A4B\rContent-Disposition: form-data; name=\"password\"\r\rP15A4B_SECRET\r--P15A4B--\r"
+                .to_string(),
+            vec!["P15A4B_SECRET"],
+        ),
+        // A5a: `multiline_fallback` retains last-wins boundary among 10 multiline boundaries.
+        (
+            "A5a multiline_fallback retains last boundary among 10",
+            (1..=9)
+                .map(|i| format!("multipart/form-data; boundary=P15A5A_{i}"))
+                .chain(std::iter::once(
+                    "multipart/form-data; boundary=P15A5A_LAST".to_string(),
+                ))
+                .collect(),
+            "--P15A5A_LAST\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A5A_SECRET\r\n--P15A5A_LAST--\r\n"
+                .to_string(),
+            vec!["P15A5A_SECRET"],
+        ),
+        // A5b: `long_preamble_fallback` retains last boundary among 10 with >4 KiB preamble.
+        (
+            "A5b long_preamble_fallback retains last boundary with >4KiB preamble",
+            vec![format!("multipart/form-data; {a5b_ct}")],
+            format!(
+                "{a5b_preamble}--P15A5B_LAST\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A5B_SECRET\r\n--P15A5B_LAST--\r\n"
+            ),
+            vec!["P15A5B_SECRET"],
+        ),
+        // A6: PHP `boundary= "P15A6"` (space before quote -> literal ` "P15A6"`).
+        (
+            "A6 PHP space-before-quote literal boundary",
+            vec!["multipart/form-data; boundary= \"P15A6\"".to_string()],
+            "-- \"P15A6\"\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A6_SECRET\r\n-- \"P15A6\"--\r\n"
+                .to_string(),
+            vec!["P15A6_SECRET"],
+        ),
+        // A7a: Partial outer quotes `boundary="P15A7"x` (literal `"P15A7"x`).
+        (
+            "A7a partial outer quotes literal boundary",
+            vec!["multipart/form-data; boundary=\"P15A7\"x".to_string()],
+            "--\"P15A7\"x\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A7A_SECRET\r\n--\"P15A7\"x--\r\n"
+                .to_string(),
+            vec!["P15A7A_SECRET"],
+        ),
+        // A7b: Inner double quotes `boundary="P15""A7B"` (strips only outer quotes).
+        (
+            "A7b inner double quotes outer-strip boundary",
+            vec!["multipart/form-data; boundary=\"P15\"\"A7B\"".to_string()],
+            "--P15\"\"A7B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A7B_SECRET\r\n--P15\"\"A7B--\r\n"
+                .to_string(),
+            vec!["P15A7B_SECRET"],
+        ),
+        // A8a: Tomcat earliest-separator `,` before `;`.
+        (
+            "A8a Tomcat earliest-separator comma before semicolon",
+            vec!["multipart/form-data, x=1; boundary=P15A8A".to_string()],
+            "--P15A8A\r\nContent-Disposition: form-data, x=1; name=\"password\"\r\n\r\nP15A8A_SECRET\r\n--P15A8A--\r\n"
+                .to_string(),
+            vec!["P15A8A_SECRET"],
+        ),
+        // A8b: Comma inside quoted parameter in Content-Type (`x="a,b"; boundary=P15A8B`).
+        (
+            "A8b comma inside quoted Content-Type parameter",
+            vec!["multipart/form-data; x=\"a,b\"; boundary=P15A8B".to_string()],
+            "--P15A8B\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15A8B_SECRET\r\n--P15A8B--\r\n"
+                .to_string(),
+            vec!["P15A8B_SECRET"],
+        ),
+        // A9: Tomcat RFC 2047 trailing non-WS suffix discard (`=?UTF-8?B?cGFzc3dvcmQ=?=x`).
+        (
+            "A9a Tomcat RFC 2047 trailing suffix discard",
+            vec!["multipart/form-data; boundary=P15A9A".to_string()],
+            "--P15A9A\r\nContent-Disposition: form-data; name=\"=?UTF-8?B?cGFzc3dvcmQ=?=junk\"\r\n\r\nP15A9A_SECRET\r\n--P15A9A--\r\n"
+                .to_string(),
+            vec!["P15A9A_SECRET"],
+        ),
+        (
+            "A9b Tomcat RFC 2047 multi-word trailing suffix discard",
+            vec!["multipart/form-data; boundary=P15A9B".to_string()],
+            "--P15A9B\r\nContent-Disposition: form-data; name=\"=?UTF-8?Q?pass?=x =?UTF-8?Q?word?=y\"\r\n\r\nP15A9B_SECRET\r\n--P15A9B--\r\n"
+                .to_string(),
+            vec!["P15A9B_SECRET"],
+        ),
+        // A10: Strict RFC 9110 rejects `\x0Bname=other` decoy so real `name="password"` wins;
+        // RFC 2045 CFWS with non-ASCII NBSP around comment does not lose `password`.
+        (
+            "A10 RFC 9110 control-char decoy + NBSP CFWS comment",
+            vec!["multipart/form-data; boundary=P15A10".to_string()],
+            "--P15A10\r\nContent-Disposition: form-data; \x0Bname=\"other\"; name=\"password\" (c)\u{00A0}\r\n\r\nP15A10_SECRET\r\n--P15A10--\r\n"
+                .to_string(),
+            vec!["P15A10_SECRET"],
+        ),
+    ];
+
+    for (label, cts, body, secrets) in cases {
+        let _ = std::fs::remove_file(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p15", "POST", "HTTP/1.1").unwrap();
+        for ct in &cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-15 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+
+    // A11 DoS: 128 KiB `=?` flood in RFC 2047 decoder must complete strictly in O(N) (< 2s)
+    // and still redact the real `password` part.
+    let _ = std::fs::remove_file(&log);
+    let rfc2047_flood = "=?UTF-8?B?a".repeat(8_000);
+    let a11_body = format!(
+        "--P15DOS11\r\nContent-Disposition: form-data; name=\"{rfc2047_flood}\"; name=\"password\"\r\n\r\nP15DOS11_SECRET\r\n--P15DOS11--\r\n"
+    );
+
+    // A12 DoS: 16 unique `boundary=` values interleaved with long `Content-Disposition` lines
+    // across a ~96 KiB body must complete strictly in `<= 2*|raw|` (< 2s) and still redact!
+    let a12_ct = format!(
+        "multipart/form-data; {}",
+        (1..=16)
+            .map(|i| format!("boundary=P15B{i}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    let mut a12_body = String::with_capacity(128 * 1024);
+    let long_param = "p".repeat(256);
+    for round in 0..16 {
+        for b in 1..=16 {
+            a12_body.push_str(&format!(
+                "--P15B{b}\r\nContent-Disposition: form-data; name=\"f{round}_{b}\"; x=\"{long_param}\"\r\n\r\nv\r\n"
+            ));
+        }
+    }
+    a12_body.push_str(
+        "--P15B16\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP15DOS12_SECRET\r\n--P15B16--\r\n",
+    );
+
+    let start = std::time::Instant::now();
+    for (ct, body) in [
+        ("multipart/form-data; boundary=P15DOS11", &a11_body),
+        (a12_ct.as_str(), &a12_body),
+    ] {
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p15", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body.as_bytes()).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "Pass-15 A11/A12 adversarial DoS suite took {elapsed:?} (expected O(N) < 2s)"
+    );
+    let text = read(&log);
+    for leaked in ["P15DOS11_SECRET", "P15DOS12_SECRET"] {
+        assert!(
+            !text.contains(leaked),
+            "Pass-15 A11/A12 DoS payload leaked {leaked}"
+        );
+    }
+}

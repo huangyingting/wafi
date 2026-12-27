@@ -3011,10 +3011,11 @@ fn pass14_parser_invariants() {
         "SecRule ARGS @pm foo id:14503,phase:1,msg:'start x,deny,chain,x',deny\n",
         "SecRule ARGS:p14_5b \"@streq 1\" \"id:14504,phase:1,deny,status:403\"\n",
         // P5c: Unquoted `id: 14505` (space after `:`) + attached `msg:"a b"` + `customact:'a b'`
-        // in failed chained rule MUST drop chained `allow`.
-        "SecRule ARGS @pm foo id: 14505,phase:1,msg:\"a b\",customact:'c d',deny,chain\n",
+        // in failed chained rule MUST drop chained `allow` (verified in Phase 2 so a leaked
+        // phase-less child `allow` cannot hide behind a Phase-1 deny rule).
+        "SecRule ARGS @pm foo id: 14505,phase:2,msg:\"a b\",customact:'c d',deny,chain\n",
         "    SecRule ARGS:p14_5c \"@streq 1\" \"allow\"\n",
-        "SecRule ARGS:p14_5c \"@streq 1\" \"id:14506,phase:1,deny,status:403\"\n",
+        "SecRule ARGS:p14_5c \"@streq 1\" \"id:14506,phase:2,deny,status:403\"\n",
         // P6a: Broken `ARGS:'bad` + quoted operator `"@rx a"` + stray `x'` tail triggers
         // `has_broken_exact_tail` recovery and drops chained `allow`.
         "SecRule ARGS:'bad \"@rx a\" x' \"id:14601,phase:1,deny,chain\"\n",
@@ -3051,6 +3052,9 @@ fn pass14_parser_invariants() {
         tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
             .unwrap();
         tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
         assert_eq!(
             tx.intervention().map(|i| i.status),
             Some(403),
@@ -3083,4 +3087,247 @@ fn pass14_parser_invariants() {
         Some(403),
         "P14-P9: chained allow child must be dropped after flooded @pm rule"
     );
+}
+
+/// Pass-15 adversarial parser, lexer, action, variable & chain-recovery invariants (`P1`–`P10`):
+/// Every chained-child orphan-promotion test uses Phase-2 blocking rules AND executes
+/// both Phase 1 (`process_request_headers`) and Phase 2 (`process_request_body`) so a
+/// leaked phase-less child `allow` can never be masked by a Phase-1 rule.
+#[test]
+fn pass15_parser_invariants() {
+    // Strict compilation checks:
+    // - P5b: unclosed `(` inside action value does NOT swallow `,deny,status:403`.
+    // - P8a: even-backslash regex variable key (`ARGS:/a\\/`) closes at `/` and matches `?a\=x`.
+    let strict = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        r#"SecRule ARGS:p15_paren "@streq 1" "id:15001,phase:2,tag:a(b,deny,status:403""#,
+        "\n",
+        r#"SecRule ARGS:/a\\/ "@streq x" "id:15002,phase:2,deny,status:403""#,
+        "\n",
+    ))
+    .expect("P15 strict rules with unclosed `(` in tag and even-backslash regex key must compile");
+    for uri in ["/?p15_paren=1", "/?a%5C=x"] {
+        let mut tx = strict.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P15 strict rule must block {uri}"
+        );
+    }
+
+    // Comprehensive recovery suite under `SecIgnoreRuleCompilationErrors On`.
+    let recovery = ModSecurity::from_string(concat!(
+        "SecRuleEngine On\n",
+        "SecIgnoreRuleCompilationErrors On\n",
+        // P1a: Single-quoted unclosed string + `\`+LF before standalone `SecRule` must NOT swallow.
+        "SecRule BAD_VAR '@rx unclosed\\\n",
+        "SecRule ARGS:p15_1a \"@streq 1\" \"id:15101,phase:2,deny,status:403\"\n",
+        // P1b: Multi-line standalone CRS-style `SecRule` after `\`+LF must survive intact.
+        "SecRule BAD_VAR \"@rx unclosed\\\n",
+        "SecRule ARGS:p15_1b \\\n",
+        "    \"@streq 1\" \\\n",
+        "    \"id:15102,phase:2,deny,status:403\"\n",
+        // P1c: Standalone directive with `# comment "quote` after `\`+LF must NOT be swallowed.
+        "SecRule BAD_VAR \"@rx unclosed\\\n",
+        "SecRuleEngine On # enable \"WAF\n",
+        "SecRule ARGS:p15_1c \"@streq 1\" \"id:15103,phase:2,deny,status:403\"\n",
+        // P1d: Positive control — `SecRuleEngine Off #" "id:...,chain"` still closes the outer `"`
+        // and drops the chained `allow`.
+        "SecRule BAD_VAR \"@rx a\\\n",
+        "SecRuleEngine Off #\" \"id:15104,phase:2,deny,chain\"\n",
+        "    SecRule ARGS:p15_1d \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_1d \"@streq 1\" \"id:15105,phase:2,deny,status:403\"\n",
+        // P1e: Colon-less closing quote `SecRuleEngine Off" "id:...,chain"` still closes the outer
+        // `"` and drops the chained `allow`.
+        "SecRule BAD_VAR \"@rx a\\\n",
+        "SecRuleEngine Off\" \"id:15106,phase:2,deny,chain\"\n",
+        "    SecRule ARGS:p15_1e \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_1e \"@streq 1\" \"id:15107,phase:2,deny,status:403\"\n",
+        // P2a/P2b: Backslash before Unicode line terminators (U+2028, U+2029, U+0085) must NOT
+        // escape the line break or swallow the following rule.
+        "SecRule ARGS:x \"@rx unclosed\\\u{2028}",
+        "SecRule ARGS:p15_2a \"@streq 1\" \"id:15201,phase:2,deny,status:403\"\n",
+        "SecRule ARGS:x \"@rx unclosed\\\u{2029}",
+        "SecRule ARGS:p15_2b \"@streq 1\" \"id:15202,phase:2,deny,status:403\"\n",
+        "SecRule ARGS:x \"@rx unclosed\\\u{0085}",
+        "SecRule ARGS:p15_2c \"@streq 1\" \"id:15203,phase:2,deny,status:403\"\n",
+        // P2c: Bare `\r` (with or without preceding `\`) before `SecRule` must NOT swallow it.
+        "SecRule ARGS:x \"@rx unclosed\r",
+        "SecRule ARGS:p15_2d \"@streq 1\" \"id:15204,phase:2,deny,status:403\"\n",
+        "SecRule ARGS:x \"@rx unclosed\\\r",
+        "SecRule ARGS:p15_2e \"@streq 1\" \"id:15205,phase:2,deny,status:403\"\n",
+        // P3a: Directive containing ASCII digits (`SecAuditLog2`) after `\`+LF is recognized.
+        "SecRule BAD_VAR \"@rx a\" \\\n",
+        "SecAuditLog2 /tmp/wafi-p15-unused.log\n",
+        "SecRule ARGS:p15_3a \"@streq 1\" \"id:15301,phase:2,deny,status:403\"\n",
+        // P3b: Empty-token `SecRule \\\nSecRule ...`, attached word `SecRule BAD_VAR\\\nSecRule ...`,
+        // and `SecRuleUpdateActionById ...\\\nSecRule ...` must all preserve the next `SecRule`.
+        "SecRule \\\n",
+        "SecRule ARGS:p15_3b \"@streq 1\" \"id:15302,phase:2,deny,status:403\"\n",
+        "SecRule BAD_VAR\\\n",
+        "SecRule ARGS:p15_3c \"@streq 1\" \"id:15303,phase:2,deny,status:403\"\n",
+        "SecRule ARGS:base15 \"@streq 1\" \"id:15304,phase:2,deny,status:403\"\n",
+        "SecRuleUpdateActionById 15304 status:404\\\n",
+        "SecRule ARGS:p15_3d \"@streq 1\" \"id:15305,phase:2,deny,status:403\"\n",
+        // P4a..P4g: Unquoted `@pm` action lists with spaces, `"..."`, `#`, literal `\'`,
+        // contractions (`don't`), and decoy earlier operands.
+        "SecRule ARGS @pm foo id: 15401,phase:2,msg:\"a b\",customact:'c d',deny,chain\n",
+        "    SecRule ARGS:p15_4a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_4a \"@streq 1\" \"id:15402,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo id:15403,phase:2,msg:\"a,chain b\",deny\n",
+        "SecRule ARGS:p15_4b \"@streq 1\" \"id:15404,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo id:15405,phase:2,msg:'a \" b',deny,tag:\"x\",chain\n",
+        "    SecRule ARGS:p15_4c \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_4c \"@streq 1\" \"id:15406,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo id:15407,phase:2,msg:'a#b',deny,chain\n",
+        "    SecRule ARGS:p15_4d \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_4d \"@streq 1\" \"id:15408,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo id:15409,phase:2,msg:\"a#b\",deny,chain\n",
+        "    SecRule ARGS:p15_4e \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_4e \"@streq 1\" \"id:15410,phase:2,deny,status:403\"\n",
+        r#"SecRule ARGS @pm foo id:15411,phase:2,msg:'a\',deny,chain"#,
+        "\n",
+        "    SecRule ARGS:p15_4f \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_4f \"@streq 1\" \"id:15412,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm tag:a,chain foo id:15413,phase:2,deny\n",
+        "SecRule ARGS:p15_4g \"@streq 1\" \"id:15414,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo tag:don't,msg:'hello id:2,deny,chain',deny\n",
+        "SecRule ARGS:p15_4h \"@streq 1\" \"id:15415,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo msg:'bad id:15416,tag:don't,deny,chain\n",
+        "    SecRule ARGS:p15_4i \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_4i \"@streq 1\" \"id:15417,phase:2,deny,status:403\"\n",
+        // P5a/P5c: Unclosed `(` in action value (quoted & unquoted) and colon-attached quoted
+        // action value (`msg:"id:1,deny"`).
+        "SecRule BAD_VAR \"@rx a\" \"id:15501,phase:2,tag:a(b,msg:'x#y',deny,chain\"\n",
+        "    SecRule ARGS:p15_5a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_5a \"@streq 1\" \"id:15502,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo id:15503,phase:2,tag:a(b,msg:'x#y',deny,chain\n",
+        "    SecRule ARGS:p15_5b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_5b \"@streq 1\" \"id:15504,phase:2,deny,status:403\"\n",
+        "SecRule ARGS @pm foo id:15505,phase:2,msg:\"id:1,deny\",deny,chain\n",
+        "    SecRule ARGS:p15_5c \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_5c \"@streq 1\" \"id:15506,phase:2,deny,status:403\"\n",
+        // P6a/P6b: Unclosed `ARGS:'bad` stealing `'` from `msg:'` (leaving a non-`@` quoted
+        // token `"foo"` followed by a bogus `id:1,...` tail) must trigger `has_broken_exact_tail`
+        // recovery and drop chained `allow`.
+        "SecRule ARGS:'bad \"@rx a\" id:15601,phase:2,deny,chain,msg:' \"foo\" id:1,tag:x bar'\n",
+        "    SecRule ARGS:p15_6a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_6a \"@streq 1\" \"id:15603,phase:2,deny,status:403\"\n",
+        "SecRule ARGS:'bad \"@rx a\" id:15604,phase:2,deny,chain,msg:' \"foo\" id:1,msg:\"@rx a\",tag:x'\n",
+        "    SecRule ARGS:p15_6b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_6b \"@streq 1\" \"id:15606,phase:2,deny,status:403\"\n",
+        // P7a/P7b: Attached `:"..."` and `:'...'` spanning `\`+LF in unquoted action lists
+        // (including literal `\'` before closing `'`).
+        "SecRule BAD_VAR \"@rx a\" id:15701,phase:2,msg:\"a \\\n",
+        "b\",deny,chain\n",
+        "    SecRule ARGS:p15_7a \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_7a \"@streq 1\" \"id:15702,phase:2,deny,status:403\"\n",
+        "SecRule BAD_VAR \"@rx a\" id:15703,phase:2,msg:'a \\\n",
+        r#"b\',deny,chain"#,
+        "\n",
+        "    SecRule ARGS:p15_7b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_7b \"@streq 1\" \"id:15704,phase:2,deny,status:403\"\n",
+        // P8b: Even-backslash regex variable key (`ARGS:/a\\/`) in a failed chained rule drops
+        // the chained `allow` child.
+        r#"SecRule ARGS:/a\\/ "@badop x" "id:15801,phase:2,deny,chain""#,
+        "\n",
+        "    SecRule ARGS:p15_8b \"@streq 1\" \"allow\"\n",
+        "SecRule ARGS:p15_8b \"@streq 1\" \"id:15802,phase:2,deny,status:403\"\n",
+    ))
+    .unwrap();
+
+    for key in [
+        "p15_1a", "p15_1b", "p15_1c", "p15_1d", "p15_1e", "p15_2a", "p15_2b", "p15_2c", "p15_2d",
+        "p15_2e", "p15_3a", "p15_3b", "p15_3c", "p15_3d", "p15_4a", "p15_4b", "p15_4c", "p15_4d",
+        "p15_4e", "p15_4f", "p15_4g", "p15_4h", "p15_4i", "p15_5a", "p15_5b", "p15_5c", "p15_6a",
+        "p15_6b", "p15_7a", "p15_7b", "p15_8b",
+    ] {
+        let mut tx = recovery.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "P15 parser invariant: standalone Phase-2 deny rule for `{key}` must fire"
+        );
+    }
+
+    // P9a: `RegexCloseCursor` amortized O(N) bound on 4,000 unclosed `ARGS:/` items.
+    let rx_flood = "ARGS:/|".repeat(4_000);
+    let p9a_rules = format!(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule {rx_flood}ARGS:x \"@badop 1\" \"id:15901,phase:2,deny,chain\"\n\
+         \tSecRule ARGS:p15_9a \"@streq 1\" \"allow\"\n\
+         SecRule ARGS:p15_9a \"@streq 1\" \"id:15902,phase:2,deny,status:403\"\n"
+    );
+    let start = std::time::Instant::now();
+    let p9a_waf = ModSecurity::from_string(&p9a_rules).unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "P15-P9a RegexCloseCursor DoS took {:?} (expected < 2s)",
+        start.elapsed()
+    );
+    let mut tx = p9a_waf.new_transaction();
+    tx.process_uri("/?p15_9a=1", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    if tx.intervention().is_none() {
+        tx.process_request_body().unwrap();
+    }
+    assert_eq!(tx.intervention().map(|i| i.status), Some(403));
+
+    // P9b: `var_relex_budget` O(N) bound on 200 candidate variable quotes.
+    let var_flood = "ARGS:'a b'|".repeat(200);
+    let p9b_rules = format!(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule {var_flood}ARGS:'unclosed \"@rx a\" \"id:15903,phase:2,deny,chain\"\n\
+         \tSecRule ARGS:p15_9b \"@streq 1\" \"allow\"\n\
+         SecRule ARGS:p15_9b \"@streq 1\" \"id:15904,phase:2,deny,status:403\"\n"
+    );
+    let start = std::time::Instant::now();
+    let p9b_waf = ModSecurity::from_string(&p9b_rules).unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "P15-P9b var_relex_budget DoS took {:?} (expected < 2s)",
+        start.elapsed()
+    );
+    let mut tx = p9b_waf.new_transaction();
+    tx.process_uri("/?p15_9b=1", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    if tx.intervention().is_none() {
+        tx.process_request_body().unwrap();
+    }
+    assert_eq!(tx.intervention().map(|i| i.status), Some(403));
+
+    // P10: Iterative stray-backslash loop must NOT stack-overflow on 100,000 stray `\ ` tokens.
+    let bs_flood = "\\ ".repeat(100_000);
+    let p10_rules = format!(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule {bs_flood}ARGS:p15_10 \"@streq 1\" \"id:15910,phase:2,deny,status:403\"\n"
+    );
+    let start = std::time::Instant::now();
+    let p10_waf = ModSecurity::from_string(&p10_rules).unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "P15-P10 stray backslash loop took {:?} (expected < 2s)",
+        start.elapsed()
+    );
+    let mut tx = p10_waf.new_transaction();
+    tx.process_uri("/?p15_10=1", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    if tx.intervention().is_none() {
+        tx.process_request_body().unwrap();
+    }
+    assert_eq!(tx.intervention().map(|i| i.status), Some(403));
 }
