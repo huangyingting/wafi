@@ -4,6 +4,13 @@ pub mod audit;
 pub mod body;
 pub mod chain;
 pub mod control;
+mod cross;
+/// Forget the verdicts this thread kept across requests (`super::cross`):
+/// for tests that compare a transaction evaluated with and without them.
+#[doc(hidden)]
+pub fn clear_verdict_cache() {
+    cross::clear_thread();
+}
 pub mod dns;
 pub mod intervention;
 mod literals;

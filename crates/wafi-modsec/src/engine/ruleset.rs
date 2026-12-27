@@ -331,6 +331,50 @@ pub struct CompiledRuleset {
     httpbl_key: Option<String>,
     /// What answers `@rbl`, set by the host (`ModSecurity::with_dns_resolver`).
     pub(crate) dns: std::sync::OnceLock<Arc<dyn super::dns::DnsResolver>>,
+    /// This ruleset's identity for the cache of verdicts across requests
+    /// (super::cross): unique in the process, so that a reload starts anew.
+    cross_generation: u64,
+    /// How many rules have a slot in that cache.
+    cross_slots: u32,
+}
+
+/// Whether `rule`'s verdict on a value depends on nothing but the value's
+/// bytes, so that the verdict of an earlier request holds (super::cross):
+/// an operand without macros, an operator that reads no state and writes
+/// none (no `@restpath`, `@geoLookup`, `@rbl`, files or datasets read at
+/// match time), and no search that can end without an answer (which sets
+/// MSC_PCRE_ERROR).
+fn cacheable_verdict(rule: &CompiledRule) -> bool {
+    use crate::parser::OperatorName::*;
+    !rule.variables.is_empty()
+        && !rule.operand_has_macro
+        && !rule.operand_unresolvable
+        && !rule.operator.may_report_regex_error()
+        && matches!(
+            rule.operator_spec.name,
+            Rx | RxGlobal
+                | Pm
+                | PmFromFile
+                | Pmf
+                | StreQ
+                | Contains
+                | ContainsWord
+                | BeginsWith
+                | EndsWith
+                | Within
+                | StrMatch
+                | Eq
+                | Ne
+                | Gt
+                | Ge
+                | Lt
+                | Le
+                | DetectSqli
+                | DetectXss
+                | ValidateUrlEncoding
+                | ValidateUtf8Encoding
+                | ValidateByteRange
+        )
 }
 
 /// Rule engine operating mode.
@@ -365,6 +409,8 @@ impl CompiledRuleset {
             geo_db: None,
             httpbl_key: None,
             dns: std::sync::OnceLock::new(),
+            cross_generation: 0,
+            cross_slots: 0,
             collection_timeout: None,
             pcre_match_limit: None,
             audit_log: None,
@@ -831,6 +877,20 @@ impl CompiledRuleset {
                 (*phase, plans)
             })
             .collect();
+        // A slot in the cache of verdicts across requests for each rule
+        // whose verdict depends on nothing but the value.
+        let mut slots = 0u32;
+        for (phase, plans) in ruleset.plans.iter_mut() {
+            for (rule, plan) in ruleset.rules.for_phase(*phase).iter().zip(plans.iter_mut()) {
+                if cacheable_verdict(rule) {
+                    plan.cross_slot = Some(slots);
+                    slots += 1;
+                }
+            }
+        }
+        ruleset.cross_slots = slots;
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        ruleset.cross_generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let rules = &ruleset.rules;
         ruleset.chain_literals = super::literals::prepare(
             ruleset
@@ -850,6 +910,13 @@ impl CompiledRuleset {
     /// The plans of a phase's rules, by position.
     pub(super) fn plans_for_phase(&self, phase: Phase) -> &[RulePlan] {
         self.plans.get(&phase).map_or(&[], Vec::as_slice)
+    }
+
+    /// The ruleset's identity and slot count for the cache of verdicts
+    /// across requests, if any rule has a slot.
+    #[inline]
+    pub(super) fn cross_cache(&self) -> Option<(u64, u32)> {
+        (self.cross_slots > 0).then_some((self.cross_generation, self.cross_slots))
     }
 
     /// The strings the operators of the rules of group `group` need.

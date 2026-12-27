@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use super::cross::CrossCache;
 use super::literals::ChainLiterals;
 use crate::bytes::Profile;
 use crate::parser::VariableName;
@@ -109,7 +110,16 @@ pub(crate) struct ValueCache {
     unions: Vec<Union>,
     /// Where the summary of a variable and chain is in `unions`.
     union_index: HashMap<(VariableName, u32), u32, BuildHasherDefault<KeyHasher>>,
+    /// What rules concluded of values in earlier requests (super::cross),
+    /// while a phase runs.
+    cross: Option<CrossCache>,
+    /// Each value's entry in `cross` ([`NO_CROSS`]: none), by where the value
+    /// is.
+    cross_entries: HashMap<Key, u32, BuildHasherDefault<KeyHasher>>,
 }
+
+/// A value with no entry in the cache across requests.
+const NO_CROSS: u32 = u32::MAX;
 
 /// The summary of the values of a variable transformed by a chain.
 struct Union {
@@ -166,11 +176,51 @@ impl ValueCache {
         self.marks.clear();
         self.unions.clear();
         self.union_index.clear();
+        self.cross_entries.clear();
+    }
+
+    /// Use, for this phase, the thread's verdicts across requests for the
+    /// ruleset of `generation`, whose rules have `slots` slots.
+    pub(crate) fn start_cross(&mut self, generation: u64, slots: u32) {
+        self.cross = Some(CrossCache::take(generation, slots));
+    }
+
+    /// The entry of `value` in the cache across requests, if it has one.
+    fn cross_entry(&mut self, value: &str) -> Option<u32> {
+        let cross = self.cross.as_mut()?;
+        let entry = *self
+            .cross_entries
+            .entry(key(value, 0))
+            .or_insert_with(|| cross.entry(value).unwrap_or(NO_CROSS));
+        (entry != NO_CROSS).then_some(entry)
+    }
+
+    /// Whether the rule in cross-request slot `slot` is known, from an
+    /// earlier request, not to match `value`, a value the request holds.
+    #[inline]
+    pub(crate) fn known_miss(&mut self, value: &str, slot: u32) -> bool {
+        match self.cross_entry(value) {
+            Some(entry) => self.cross.as_ref().is_some_and(|c| c.misses(entry, slot)),
+            None => false,
+        }
+    }
+
+    /// Note that the rule in slot `slot` did not match `value`.
+    #[inline]
+    pub(crate) fn note_miss(&mut self, value: &str, slot: u32) {
+        if let Some(entry) = self.cross_entry(value) {
+            if let Some(cross) = self.cross.as_mut() {
+                cross.note_miss(entry, slot);
+            }
+        }
     }
 
     /// Empty this cache and keep it as this thread's spare, unless it grew
     /// large.
     pub(crate) fn give_back(mut self) {
+        if let Some(cross) = self.cross.take() {
+            cross.give_back();
+        }
         if self.entries.capacity() > RETAIN_ENTRIES
             || self.text.capacity() > RETAIN_TEXT
             || self.marks.capacity() > RETAIN_ENTRIES

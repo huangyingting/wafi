@@ -106,6 +106,9 @@ pub(super) struct RulePlan {
     /// chain whose operators need a string, and its slot in the group
     /// (super::literals).
     pub(super) literal_slot: Option<(u32, u32)>,
+    /// The rule's slot in the cache of verdicts across requests
+    /// (super::cross), if its verdict depends on nothing but the value.
+    pub(super) cross_slot: Option<u32>,
 }
 
 /// What a rule's operator needs of a value made only of token bytes (letters,
@@ -260,6 +263,7 @@ impl RulePlan {
             sources,
             too_short: TooShort::of(rule),
             literal_slot: None,
+            cross_slot: None,
             targets: rule
                 .variables
                 .iter()

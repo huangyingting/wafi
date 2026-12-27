@@ -1338,6 +1338,9 @@ impl Transaction {
             .initial_state()
             .filter(|_| phase == Phase::RequestHeaders && untouched && !self.record_setvar_effects);
         let mut values = ValueCache::take();
+        if let Some((generation, slots)) = ruleset.cross_cache() {
+            values.start_cross(generation, slots);
+        }
         let result = self.run_rules_from(rules, plans, 0, phase, open_record, &mut values, initial);
         values.give_back();
         result
@@ -1964,6 +1967,9 @@ impl Transaction {
         let literal_slot = plan
             .and_then(|plan| plan.literal_slot)
             .and_then(|(group, slot)| Some((self.ruleset.chain_literals(group)?, slot)));
+        // The rule's slot in the verdicts kept across requests, for a rule
+        // whose verdict depends on nothing but the value (super::cross).
+        let cross_slot = plan.and_then(|plan| plan.cross_slot);
         // The last value (by where the request holds it) the rule did not
         // match.
         let mut last_miss: Option<(usize, usize)> = None;
@@ -2134,6 +2140,18 @@ impl Transaction {
             if held.is_some() && held == last_miss {
                 return;
             }
+            // A value an earlier request held, which this rule did not match
+            // then: the same bytes, the same verdict (super::cross).
+            let cross = match (&value, cross_slot) {
+                (Cow::Borrowed(value), Some(slot)) if cacheable => Some((*value, slot)),
+                _ => None,
+            };
+            if let Some((value, slot)) = cross {
+                if values.known_miss(value, slot) {
+                    last_miss = held;
+                    return;
+                }
+            }
 
             // multiMatch: see `match_stages`.
             if let (Cow::Borrowed(value), true) = (&value, cacheable && rule.multi_match) {
@@ -2144,6 +2162,9 @@ impl Transaction {
                     }
                     Ok(None) => {
                         last_miss = held;
+                        if let Some((value, slot)) = cross {
+                            values.note_miss(value, slot);
+                        }
                         return;
                     }
                     // The cache is full: every stage again, uncached.
@@ -2164,6 +2185,9 @@ impl Transaction {
                             };
                             if ruled_out {
                                 last_miss = held;
+                                if let Some((value, slot)) = cross {
+                                    values.note_miss(value, slot);
+                                }
                                 return;
                             }
                         }
@@ -2174,6 +2198,9 @@ impl Transaction {
                                     operator.execute_for_rule(&transformed, rule.operator_negated);
                                 if !record(&transformed, result) {
                                     last_miss = held;
+                                    if let Some((value, slot)) = cross {
+                                        values.note_miss(value, slot);
+                                    }
                                 }
                                 return;
                             }
@@ -2199,6 +2226,9 @@ impl Transaction {
                 );
                 if !hit {
                     last_miss = held;
+                    if let Some((value, slot)) = cross {
+                        values.note_miss(value, slot);
+                    }
                 }
                 return;
             }
@@ -2265,6 +2295,22 @@ impl Transaction {
                     spec,
                 );
             let cacheable = chain != 0 && super::values::holds_request_data(spec.name);
+            // A target all of whose values earlier requests showed this rule
+            // does not match is passed over before its values are
+            // transformed (super::cross). The first value not known ends the
+            // look.
+            if let Some(slot) = cross_slot.filter(|_| {
+                cacheable && spec.selection.is_none() && !spec.count_mode && !expands_operand
+            }) {
+                let mut all_known = true;
+                resolver.visit_all(spec.name, |_, value| {
+                    all_known = all_known
+                        && matches!(&value, Cow::Borrowed(value) if values.known_miss(value, slot));
+                });
+                if all_known {
+                    continue;
+                }
+            }
             // A rule that no value of the target can match, by what the
             // values hold together, passes over the whole target: its
             // operator's checks of the values' profiles, and the strings its
