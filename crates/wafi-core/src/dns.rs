@@ -1322,9 +1322,18 @@ mod tests {
     /// truncated one, so the question goes again over TCP.
     #[tokio::test]
     async fn asks_over_udp_then_tcp() {
-        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
+        // One port number for both: the TCP one may be taken by another
+        // test running alongside, so a pair is tried until both bind.
+        let mut pair = None;
+        for _ in 0..50 {
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            if let Ok(tcp) = tokio::net::TcpListener::bind(addr).await {
+                pair = Some((udp, addr, tcp));
+                break;
+            }
+        }
+        let (udp, addr, tcp) = pair.expect("a port free for UDP and TCP");
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             let (n, from) = udp.recv_from(&mut buf).await.unwrap();
