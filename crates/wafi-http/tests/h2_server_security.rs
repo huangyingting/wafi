@@ -678,6 +678,7 @@ async fn h2c_prefix_handoff_partial_full_and_with_settings() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"http"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/from-partial-prefix"),
                 ],
                 true,
@@ -722,6 +723,7 @@ async fn h2c_prefix_handoff_partial_full_and_with_settings() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"http"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/from-full-prefix"),
                 ],
                 true,
@@ -789,6 +791,7 @@ async fn head_204_304_connect_and_options_star() {
             &[
                 (b":method", b"HEAD"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/head"),
             ],
             true,
@@ -822,6 +825,7 @@ async fn head_204_304_connect_and_options_star() {
             &[
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/204"),
             ],
             true,
@@ -856,6 +860,7 @@ async fn head_204_304_connect_and_options_star() {
             &[
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/304"),
             ],
             true,
@@ -921,6 +926,7 @@ async fn head_204_304_connect_and_options_star() {
             &[
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"*"),
             ],
             true,
@@ -1368,6 +1374,7 @@ async fn request_response_trailers_and_grpc_trailers_only() {
             &[
                 (b":method", b"POST"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/bad-tr"),
             ],
             false,
@@ -1383,6 +1390,7 @@ async fn request_response_trailers_and_grpc_trailers_only() {
             &[
                 (b":method", b"POST"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/bad-tr-pseudo"),
             ],
             false,
@@ -1428,6 +1436,7 @@ async fn rapid_reset_cve_2023_44487_triggers_goaway_enhance_your_calm() {
         let block = client.encode_headers_block(&[
             (b":method", b"GET"),
             (b":scheme", b"https"),
+            (b":authority", b"h2.test"),
             (b":path", b"/rapid"),
         ]);
         frame::write_headers_frame(&mut batch, sid, &block, true, true);
@@ -1477,6 +1486,7 @@ async fn made_you_reset_cve_2025_8671_triggers_goaway_enhance_your_calm() {
             let block = client.encode_headers_block(&[
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/myr"),
             ]);
             frame::write_headers_frame(&mut batch, sid, &block, true, true);
@@ -1630,7 +1640,8 @@ async fn continuation_flood_interleaving_and_timeout() {
         let mut wire = Vec::new();
         frame::write_headers_frame(&mut wire, 1, &[0x82], true, false); // :method GET
         frame::write_continuation_frame(&mut wire, 1, &[0x87], false); // :scheme https
-        frame::write_continuation_frame(&mut wire, 1, &[0x84], true); // :path /
+        // :path /, then :authority h2.test (literal, indexed name 1)
+        frame::write_continuation_frame(&mut wire, 1, b"\x84\x01\x07h2.test", true);
         client.send_raw(&wire).await;
 
         let (hdrs, body, _) = client.read_complete_response(1).await;
@@ -1716,6 +1727,7 @@ async fn control_frame_floods_all_vectors() {
                 &[
                     (b":method", b"POST"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/empty-data-flood"),
                 ],
                 false,
@@ -1749,6 +1761,7 @@ async fn control_frame_floods_all_vectors() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/still-alive"),
                 ],
                 true,
@@ -1841,6 +1854,7 @@ async fn control_frame_floods_all_vectors() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/close-me"),
                 ],
                 true,
@@ -1962,7 +1976,11 @@ async fn pseudo_header_smuggling_rejected() {
         ),
         (
             "missing :scheme",
-            vec![(b":method", b"GET"), (b":path", b"/")],
+            vec![
+                (b":method", b"GET"),
+                (b":authority", b"h2.test"),
+                (b":path", b"/"),
+            ],
         ),
         (
             "missing :path",
@@ -1974,6 +1992,7 @@ async fn pseudo_header_smuggling_rejected() {
                 (b":method", b"GET"),
                 (b":method", b"POST"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/"),
             ],
         ),
@@ -1982,6 +2001,7 @@ async fn pseudo_header_smuggling_rejected() {
             vec![
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/a"),
                 (b":path", b"/b"),
             ],
@@ -1992,6 +2012,7 @@ async fn pseudo_header_smuggling_rejected() {
                 (b":method", b"GET"),
                 (b"x-a", b"1"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/"),
             ],
         ),
@@ -2000,6 +2021,7 @@ async fn pseudo_header_smuggling_rejected() {
             vec![
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/"),
                 (b":status", b"200"),
             ],
@@ -2009,6 +2031,7 @@ async fn pseudo_header_smuggling_rejected() {
             vec![
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/"),
                 (b":evil", b"1"),
             ],
@@ -2018,6 +2041,7 @@ async fn pseudo_header_smuggling_rejected() {
             vec![
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b""),
             ],
         ),
@@ -2026,6 +2050,7 @@ async fn pseudo_header_smuggling_rejected() {
             vec![
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"relative"),
             ],
         ),
@@ -2034,6 +2059,7 @@ async fn pseudo_header_smuggling_rejected() {
             vec![
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/a b"),
             ],
         ),
@@ -2042,6 +2068,7 @@ async fn pseudo_header_smuggling_rejected() {
             vec![
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/a\r\nX-Inj: 1"),
             ],
         ),
@@ -2161,6 +2188,7 @@ async fn forbidden_headers_and_invalid_names_values_rejected() {
         let block = encode_raw_literal_fields(&[
             (b":method", b"GET"),
             (b":scheme", b"https"),
+            (b":authority", b"h2.test"),
             (b":path", b"/"),
             (name, val),
         ]);
@@ -2222,6 +2250,7 @@ async fn content_length_validation_and_mismatch() {
             &[
                 (b":method", b"POST"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/cl-empty-under"),
                 (b"content-length", b"5"),
             ],
@@ -2237,6 +2266,7 @@ async fn content_length_validation_and_mismatch() {
             &[
                 (b":method", b"POST"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/cl-under"),
                 (b"content-length", b"10"),
             ],
@@ -2253,6 +2283,7 @@ async fn content_length_validation_and_mismatch() {
             &[
                 (b":method", b"POST"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/cl-over"),
                 (b"content-length", b"5"),
             ],
@@ -2266,6 +2297,7 @@ async fn content_length_validation_and_mismatch() {
     let dup_block = encode_raw_literal_fields(&[
         (b":method", b"POST"),
         (b":scheme", b"https"),
+        (b":authority", b"h2.test"),
         (b":path", b"/cl-dup"),
         (b"content-length", b"5"),
         (b"content-length", b"10"),
@@ -2282,6 +2314,7 @@ async fn content_length_validation_and_mismatch() {
             &[
                 (b":method", b"POST"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/cl-bad"),
                 (b"content-length", b"+5"),
             ],
@@ -2297,6 +2330,7 @@ async fn content_length_validation_and_mismatch() {
             &[
                 (b":method", b"POST"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/cl-trailer-under"),
                 (b"content-length", b"10"),
             ],
@@ -2333,6 +2367,7 @@ async fn stream_state_violations() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/"),
                 ],
                 true,
@@ -2359,6 +2394,7 @@ async fn stream_state_violations() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/"),
                 ],
                 true,
@@ -2371,6 +2407,7 @@ async fn stream_state_violations() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/"),
                 ],
                 true,
@@ -2460,6 +2497,7 @@ async fn stream_state_violations() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/half-closed"),
                 ],
                 true,
@@ -2515,6 +2553,7 @@ async fn stream_state_violations() {
                     &[
                         (b":method", b"GET"),
                         (b":scheme", b"https"),
+                        (b":authority", b"h2.test"),
                         (b":path", b"/hold"),
                     ],
                     true,
@@ -2528,6 +2567,7 @@ async fn stream_state_violations() {
                 &[
                     (b":method", b"POST"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/refused"),
                 ],
                 false,
@@ -2560,6 +2600,7 @@ async fn stream_state_violations() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/after-release"),
                 ],
                 true,
@@ -2608,6 +2649,7 @@ async fn flow_control_attacks_and_overflows() {
                 &[
                     (b":method", b"POST"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/fc"),
                 ],
                 false,
@@ -2649,6 +2691,7 @@ async fn flow_control_attacks_and_overflows() {
                     &[
                         (b":method", b"POST"),
                         (b":scheme", b"https"),
+                        (b":authority", b"h2.test"),
                         (b":path", b"/conn-fc"),
                     ],
                     false,
@@ -2664,6 +2707,7 @@ async fn flow_control_attacks_and_overflows() {
                 &[
                     (b":method", b"POST"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/conn-fc-padded"),
                 ],
                 false,
@@ -2753,6 +2797,7 @@ async fn flow_control_attacks_and_overflows() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/wu-ovf"),
                 ],
                 true,
@@ -2790,6 +2835,7 @@ async fn flow_control_attacks_and_overflows() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/settings-win-ovf"),
                 ],
                 true,
@@ -2862,6 +2908,7 @@ async fn akamai_h2_fingerprint_with_and_without_window_update() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/fp"),
                 ],
                 true,
@@ -2913,6 +2960,7 @@ async fn akamai_h2_fingerprint_with_and_without_window_update() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/fp-no-wu"),
                 ],
                 true,
@@ -2926,6 +2974,7 @@ async fn akamai_h2_fingerprint_with_and_without_window_update() {
                 &[
                     (b":method", b"GET"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/fp-second"),
                 ],
                 true,
@@ -2978,6 +3027,7 @@ async fn two_phase_graceful_goaway_drain() {
             &[
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/inflight-1"),
             ],
             true,
@@ -3018,6 +3068,7 @@ async fn two_phase_graceful_goaway_drain() {
             &[
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/inflight-3"),
             ],
             true,
@@ -3045,6 +3096,7 @@ async fn two_phase_graceful_goaway_drain() {
             &[
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/rejected-5"),
             ],
             true,
@@ -3123,6 +3175,7 @@ async fn keepalive_ping_alive_and_timeout() {
             &[
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
+                (b":authority", b"h2.test"),
                 (b":path", b"/after-keepalive"),
             ],
             true,
@@ -3343,6 +3396,7 @@ async fn server_rejects_rfc9110_forbidden_request_trailers() {
                 &[
                     (b":method", b"POST"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/trailers"),
                 ],
                 false,
@@ -3381,6 +3435,7 @@ async fn pass6_h2_tiny_data_flood_and_oversized_settings_rejected() {
                 &[
                     (b":method", b"POST"),
                     (b":scheme", b"https"),
+                    (b":authority", b"h2.test"),
                     (b":path", b"/tiny"),
                 ],
                 false,
