@@ -20,6 +20,7 @@ wafi-common = { path = "../crates/wafi-common" }
 wafi-core = { path = "../crates/wafi-core", features = ["test-hooks"] }
 wafi-guard = { path = "../crates/wafi-guard" }
 wafi-modsec = { path = "../crates/wafi-modsec" }
+wafi-semantic = { path = "../crates/wafi-semantic" }
 wafi-http = { path = "../crates/wafi-http" }
 wafi-http-types = { path = "../crates/wafi-http-types" }
 wafi-inspect = { path = "../crates/wafi-inspect" }
@@ -296,6 +297,13 @@ bench = false
 [[bin]]
 name = "zstd"
 path = "fuzz_targets/zstd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_detect"
+path = "fuzz_targets/sql_detect.rs"
 test = false
 doc = false
 bench = false

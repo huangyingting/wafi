@@ -3156,6 +3156,7 @@ dependencies = [
  "wafi-http-types",
  "wafi-inspect",
  "wafi-modsec",
+ "wafi-semantic",
 ]
 
 [[package]]
@@ -3219,6 +3220,7 @@ dependencies = [
  "tracing",
  "wafi-common",
  "wafi-inspect",
+ "wafi-semantic",
 ]
 
 [[package]]
@@ -3228,6 +3230,10 @@ dependencies = [
  "tokio",
  "wafi-common",
 ]
+
+[[package]]
+name = "wafi-semantic"
+version = "0.1.0"
 
 [[package]]
 name = "want"

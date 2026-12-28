@@ -12,6 +12,59 @@ application might hand it to, and only then: fewer false positives than CRS
 regexes (BlazeHTTP PL1 15%), and obfuscated payloads that regexes miss
 caught. Deterministic, in-process, linear time, no online learning.
 
+## Status: SQL (phase 1, first part)
+
+`crates/wafi-semantic` has the SQL analyser, and `wafi-modsec` the operator
+`@detectSQLi2 [low|medium|high]` (the lowest tier that matches, `medium` when
+omitted; `%{TX.0}` captures the construct, such as `sql.union_select`).
+`@detectSQLi` is unchanged.
+
+The analyser tries the value bare and inside `'…'`, `"…"` and `` `…` ``
+(with and without backslash escapes when the value has a `\`), and judges
+what follows the breakout with a non-recursive grammar, at most 4096 tokens a
+context; past that it reports `sql.over_budget`. It reads the value as given:
+decoding is left to the rule's transformations until step 1 exists. It does
+not yet start from libinjection's tokenizer.
+
+Run it in shadow mode beside CRS with log-only rules, ahead of the CRS
+includes (otherwise 949110 ends phase 2 before them):
+
+```
+SecRule REQUEST_COOKIES|REQUEST_COOKIES_NAMES|ARGS_NAMES|ARGS|XML:/*|XML://@* \
+    "@detectSQLi2" \
+    "id:10021,phase:2,pass,log,capture,logdata:'%{TX.0}',\
+    t:none,t:utf8toUnicode,t:urlDecodeUni,t:removeNulls,multiMatch"
+```
+
+### First baseline
+
+Log-only rules as above (also on User-Agent and Referer), tier `medium`,
+beside CRS 4.32 PL1, one request at a time through the engine
+(`wafi-modsec`'s `replay_raw` example). The sets are those of
+[evaluation.md](evaluation.md) (E7, E9, E16); a request counts when any rule
+matches.
+
+| Set | CRS PL1 | `@detectSQLi2` | Either |
+| --- | ---: | ---: | ---: |
+| BlazeHTTP benign refused (33,219) | 5,015 (15.10%) | 17 (0.05%) | 5,019 (15.11%) |
+| BlazeHTTP attacks, all classes (658) | 78.72% | 17.17% | 79.03% |
+| HttpParams SQLi (10,852) | 99.87% | 97.83% | 99.94% |
+| HttpParams benign (19,304) | 0 | 0 | 0 |
+| E9 SQLi (1,198) | 60.18% | 38.56% | 60.60% |
+| CSIC 2010 benign (3,000) | 4.83% | 0 | 4.83% |
+
+Many remaining E9 misses are fuzzing suffixes (` ORDER BY 17-- `,
+` AND 1=1`) that are a syntax error on their own, so they do not count
+against the analyser. The HttpParams misses left are mostly malformed
+statements. SQL alone adds little detection over CRS; its case for
+confirmation mode is the low false-positive rate. That mode's cost in CRS
+detections is still unmeasured.
+
+Cost: replaying BlazeHTTP's benign requests single-threaded (shared 40-core
+dev box, three runs), the rule above added about 14 µs of CPU a request
+(1.29 s against 0.81 s with no rules, over 33,219); CRS PL1 took about
+830 µs a request (27.7 s). The analyser's fuzz target is `sql_detect`.
+
 ## Pipeline, per inspected value
 
 ```
