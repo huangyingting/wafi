@@ -98,6 +98,8 @@ timings lie.
    | --- | --- | --- |
    | ICU4X (NFC, IDNA) | code-point tries and quick-check tables | #87 |
    | RustCrypto SHA-1, portable | a fully unrolled round, rolling schedule | #91 |
+   | RustCrypto MD5, instructions only | `lea` adds a + M + K in one instruction; ours spends one more a step to keep K off the round function's path: 10–14% more instructions, 22–30% less time | digest.rs |
+   | RustCrypto MD5/SHA-1 on 16 bytes | nothing in the hash: our digest's text (a stand-in search, `Utf8Chunks`, a regrown string) cost more than the hash | digest.rs `text` |
    | HF tokenizers | nothing of theirs: our hash-map trie, hashed per byte | #86 |
    | gemm, AVX-512 | k unrolled by 4; our panels only 4-byte aligned | #85 |
    | jsonschema, validate-only | specialised validators, no error bookkeeping | #88 |

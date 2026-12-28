@@ -35,7 +35,7 @@ const BASE: u32 = 0xF700;
 
 /// The stand-in for `byte` (0x80 or above).
 #[inline]
-fn stand_in(byte: u8) -> char {
+pub(crate) fn stand_in(byte: u8) -> char {
     char::from_u32(BASE + u32::from(byte)).unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
@@ -136,8 +136,13 @@ fn push_text(out: &mut String, s: &str) {
 fn may_hold_stand_in(s: &str) -> bool {
     let bytes = s.as_bytes();
     // Most values are short and ASCII: a few word-wide tests settle those
-    // for less than setting up the search
-    if bytes.len() < 64 && bytes.is_ascii() {
+    // for less than setting up the search. On the portable path the search
+    // goes a word at a time, while the ASCII test is the standard
+    // library's, which the compiler vectorizes for any CPU of the
+    // architecture: about a sixth of the instructions over a long value
+    // (226 against 1,400 for 1 KiB).
+    let portable = || wafi_common::simd::level() == wafi_common::simd::Level::Portable;
+    if (bytes.len() < 64 || portable()) && bytes.is_ascii() {
         return false;
     }
     wafi_common::find::byte_iter(0xEF, bytes).any(|i| matches!(bytes.get(i + 1), Some(0x9E | 0x9F)))

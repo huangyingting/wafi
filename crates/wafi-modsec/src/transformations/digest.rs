@@ -52,9 +52,11 @@ fn md5_block(h: &mut [u32; 4], block: &[u8; 64]) {
     // critical path (f, add, rotate, add) carries one more add; written as
     // `(a + K + M) + f` it moves it back. Through `black_box` the table is
     // memory the compiler knows nothing of, so `a + K + M` is summed while
-    // f waits for b: about 13% faster than md-5 at 64 KiB, against level
-    // with plain constants (the `K-const` row of the portable bench in
-    // ~/wafi-work/perf-io shows the difference). With the LLVM backend
+    // f waits for b: 22% less time than md-5 at 64 KiB on Ice Lake and
+    // Zen 4, against level with plain constants. It costs one instruction
+    // a step (a load, where a constant folds into md-5's `lea` with a and
+    // M): md-5 runs about 12% fewer instructions, so callgrind shows ours
+    // behind while the clock shows it ahead. With the LLVM backend
     // `black_box` is an empty inline-asm barrier, which LLVM cannot see
     // through; its documented "best effort" covers other backends, where
     // the worst case is this speed-up lost, never a wrong digest. A
@@ -113,37 +115,79 @@ fn md5_step(r: usize, a: u32, b: u32, c: u32, d: u32, k: u32, m: u32, s: u32) ->
 
 /// The 20-byte SHA-1 digest.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    sha1_with(sha1_kernel(), data)
+    sha1_with(sha1_kernel(), data).0
 }
 
-fn sha1_with(kernel: Sha1Kernel, data: &[u8]) -> [u8; 20] {
+/// The SHA-1 digest of the bytes a value stands for
+/// (`crate::bytes::request_bytes`), as `t:sha1` takes it. They differ from
+/// its UTF-8 only where it holds a stand-in, whose UTF-8 starts with the
+/// byte 0xEF. The CPU's SHA-1 instructions look for that byte in the
+/// blocks they hash, in the time the rounds leave over, so the value is
+/// hashed as it is and read again only if the byte is there (the search
+/// before hashing cost about 2% of a long value's time). The portable
+/// rounds have no such spare time: there the search comes first.
+pub(crate) fn sha1_of_text(value: &str) -> [u8; 20] {
+    sha1_of_text_with(sha1_kernel(), value)
+}
+
+fn sha1_of_text_with(kernel: Sha1Kernel, value: &str) -> [u8; 20] {
+    if !kernel.finds_ef {
+        return sha1_with(kernel, &crate::bytes::request_bytes(value)).0;
+    }
+    match sha1_with(kernel, value.as_bytes()) {
+        (digest, false) => digest,
+        (digest, true) => match crate::bytes::request_bytes(value) {
+            std::borrow::Cow::Borrowed(_) => digest,
+            std::borrow::Cow::Owned(bytes) => sha1_with(kernel, &bytes).0,
+        },
+    }
+}
+
+/// The digest, and whether the data may hold the byte 0xEF (always true
+/// for a kernel that does not look).
+fn sha1_with(kernel: Sha1Kernel, data: &[u8]) -> ([u8; 20], bool) {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let (blocks, rest) = data.as_chunks::<64>();
     let (tail, n) = last_blocks(rest, data.len(), true);
-    kernel(&mut h, blocks, &tail.as_chunks::<64>().0[..n]);
+    let in_blocks = (kernel.compress)(&mut h, blocks, &tail.as_chunks::<64>().0[..n]);
     let mut out = [0u8; 20];
     for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
         *chunk = word.to_be_bytes();
     }
-    out
+    (out, in_blocks || rest.contains(&0xEF))
 }
 
 /// A SHA-1 compression function: the state through whole blocks, those of
 /// the message and then those of its padded end (one call, so the state
-/// is loaded and stored once).
-type Sha1Kernel = fn(&mut [u32; 5], &[[u8; 64]], &[[u8; 64]]);
+/// is loaded and stored once). It returns whether the message blocks may
+/// hold the byte 0xEF: whether they do where `finds_ef`, else true.
+#[derive(Clone, Copy)]
+struct Sha1Kernel {
+    compress: Sha1Compress,
+    finds_ef: bool,
+}
+
+/// The state, the message's whole blocks, its padded end; whether the
+/// blocks may hold 0xEF.
+type Sha1Compress = fn(&mut [u32; 5], &[[u8; 64]], &[[u8; 64]]) -> bool;
 
 /// The CPU's SHA-1 instructions where it has them and `WAFI_SIMD` allows
 /// (chosen once), else the portable rounds.
 fn sha1_kernel() -> Sha1Kernel {
     static KERNEL: std::sync::OnceLock<Sha1Kernel> = std::sync::OnceLock::new();
-    *KERNEL.get_or_init(|| hw::sha1().unwrap_or(sha1_portable))
+    *KERNEL.get_or_init(|| hw::sha1().unwrap_or(SHA1_PORTABLE))
 }
 
-fn sha1_portable(h: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) {
+const SHA1_PORTABLE: Sha1Kernel = Sha1Kernel {
+    compress: sha1_portable,
+    finds_ef: false,
+};
+
+fn sha1_portable(h: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) -> bool {
     for block in blocks.iter().chain(tail) {
         sha1_block(h, block);
     }
+    true
 }
 
 fn sha1_block(h: &mut [u32; 5], block: &[u8; 64]) {
@@ -217,13 +261,17 @@ mod hw {
 
     #[cfg(target_arch = "x86_64")]
     pub(super) fn sha1() -> Option<Sha1Kernel> {
-        (simd::allows(Level::X86V2) && std::arch::is_x86_feature_detected!("sha"))
-            .then_some(sha1_x86)
+        (simd::allows(Level::X86V2) && std::arch::is_x86_feature_detected!("sha")).then_some(
+            Sha1Kernel {
+                compress: sha1_x86,
+                finds_ef: true,
+            },
+        )
     }
 
     #[cfg(target_arch = "x86_64")]
     #[allow(unsafe_code)]
-    fn sha1_x86(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) {
+    fn sha1_x86(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) -> bool {
         // SAFETY: `sha1` hands this out only where detection found SHA,
         // SSSE3 and SSE4.1 (x86-64-v2), all the kernel enables.
         unsafe { sha1_x86_kernel(state, blocks, tail) }
@@ -231,8 +279,12 @@ mod hw {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
-    fn sha1_x86_kernel(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) {
+    fn sha1_x86_kernel(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) -> bool {
         use std::arch::x86_64::*;
+        // The message blocks' bytes equal to 0xEF, gathered (byte order
+        // does not matter to it).
+        let ef = _mm_set1_epi8(0xEFu8 as i8);
+        let mut seen = _mm_setzero_si128();
         let i = |w: u32| w as i32;
         // Four big-endian words, the first in the top lane: the bytes in
         // reverse order (which compiles to one load and one shuffle).
@@ -248,12 +300,20 @@ mod hw {
         // One block (a macro, not a closure: the state stays in registers).
         // Each schedule word is made right before the rounds that use it.
         macro_rules! compress {
-            ($block:expr) => {{
+            ($block:expr, $look:expr) => {{
                 let block: &[u8; 64] = $block;
                 let [m0, m1, m2, m3] = block.as_chunks::<16>().0 else {
                     unreachable!("a block is four 16-byte parts")
                 };
                 let mut w = [load(m0), load(m1), load(m2), load(m3), _mm_setzero_si128()];
+                if $look {
+                    let eq = |v| _mm_cmpeq_epi8(v, ef);
+                    let any = _mm_or_si128(
+                        _mm_or_si128(eq(w[0]), eq(w[1])),
+                        _mm_or_si128(eq(w[2]), eq(w[3])),
+                    );
+                    seen = _mm_or_si128(seen, any);
+                }
                 let mut h0 = abcd;
                 let mut h1 = _mm_add_epi32(e0, w[0]);
                 h1 = _mm_sha1rnds4_epu32::<0>(h0, h1);
@@ -313,10 +373,10 @@ mod hw {
             }};
         }
         for block in blocks {
-            compress!(block);
+            compress!(block, true);
         }
         for block in tail {
-            compress!(block);
+            compress!(block, false);
         }
         *state = [
             _mm_extract_epi32::<3>(abcd) as u32,
@@ -325,17 +385,22 @@ mod hw {
             _mm_extract_epi32::<0>(abcd) as u32,
             _mm_extract_epi32::<3>(e0) as u32,
         ];
+        _mm_movemask_epi8(seen) != 0
     }
 
     #[cfg(target_arch = "aarch64")]
     pub(super) fn sha1() -> Option<Sha1Kernel> {
-        (simd::allows(Level::Neon) && std::arch::is_aarch64_feature_detected!("sha2"))
-            .then_some(sha1_arm)
+        (simd::allows(Level::Neon) && std::arch::is_aarch64_feature_detected!("sha2")).then_some(
+            Sha1Kernel {
+                compress: sha1_arm,
+                finds_ef: true,
+            },
+        )
     }
 
     #[cfg(target_arch = "aarch64")]
     #[allow(unsafe_code)]
-    fn sha1_arm(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) {
+    fn sha1_arm(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) -> bool {
         // SAFETY: `sha1` hands this out only where detection found NEON
         // and the SHA instructions (`sha2`), all the kernel enables.
         unsafe { sha1_arm_kernel(state, blocks, tail) }
@@ -343,8 +408,12 @@ mod hw {
 
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon,sha2")]
-    fn sha1_arm_kernel(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) {
+    fn sha1_arm_kernel(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) -> bool {
         use std::arch::aarch64::*;
+        // The message blocks' bytes equal to 0xEF, gathered (byte order
+        // does not matter to it).
+        let ef = vdupq_n_u8(0xEF);
+        let mut seen = vdupq_n_u8(0);
         const K: [u32; 4] = [0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC, 0xCA62C1D6];
         // Four words, the first in lane 0.
         let words = |w: [u32; 4]| {
@@ -361,13 +430,18 @@ mod hw {
         let mut e0 = state[4];
         // One block (a macro, not a closure: the state stays in registers).
         macro_rules! compress {
-            ($block:expr) => {{
+            ($block:expr, $look:expr) => {{
                 let block: &[u8; 64] = $block;
                 let (abcd_before, e_before) = (abcd, e0);
                 let [m0, m1, m2, m3] = block.as_chunks::<16>().0 else {
                     unreachable!("a block is four 16-byte parts")
                 };
                 let (mut m0, mut m1, mut m2, mut m3) = (load(m0), load(m1), load(m2), load(m3));
+                if $look {
+                    let eq = |v| vceqq_u8(vreinterpretq_u8_u32(v), ef);
+                    let any = vorrq_u8(vorrq_u8(eq(m0), eq(m1)), vorrq_u8(eq(m2), eq(m3)));
+                    seen = vorrq_u8(seen, any);
+                }
                 let mut t0 = vaddq_u32(m0, vdupq_n_u32(K[0]));
                 let mut t1 = vaddq_u32(m1, vdupq_n_u32(K[0]));
                 let mut e1;
@@ -466,10 +540,10 @@ mod hw {
             }};
         }
         for block in blocks {
-            compress!(block);
+            compress!(block, true);
         }
         for block in tail {
-            compress!(block);
+            compress!(block, false);
         }
         *state = [
             vgetq_lane_u32::<0>(abcd),
@@ -478,12 +552,83 @@ mod hw {
             vgetq_lane_u32::<3>(abcd),
             e0,
         ];
+        vmaxvq_u8(seen) != 0
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(super) fn sha1() -> Option<Sha1Kernel> {
         None
     }
+}
+
+/// A digest as text: `crate::bytes::text` of it, made for a few bytes. A
+/// digest's bytes are mostly not UTF-8, so the general function's search
+/// for a stand-in, its walk by `Utf8Chunks` and the growth of its string
+/// (a stand-in takes three bytes for one) cost more than the hash of a
+/// short value; here each byte is judged in place, the string sized once.
+pub(crate) fn text(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 3);
+    let cont = |i: usize, range: std::ops::RangeInclusive<u8>| {
+        digest.get(i).is_some_and(|b| range.contains(b))
+    };
+    let mut i = 0;
+    while let Some(&b) = digest.get(i) {
+        // The length of a well-formed sequence led by b at i (RFC 3629's
+        // table), or 0.
+        let width = match b {
+            0x00..=0x7F => 1,
+            0xC2..=0xDF if cont(i + 1, 0x80..=0xBF) => 2,
+            0xE0 if cont(i + 1, 0xA0..=0xBF) && cont(i + 2, 0x80..=0xBF) => 3,
+            0xE1..=0xEC | 0xEE..=0xEF if cont(i + 1, 0x80..=0xBF) && cont(i + 2, 0x80..=0xBF) => 3,
+            0xED if cont(i + 1, 0x80..=0x9F) && cont(i + 2, 0x80..=0xBF) => 3,
+            0xF0 if cont(i + 1, 0x90..=0xBF)
+                && cont(i + 2, 0x80..=0xBF)
+                && cont(i + 3, 0x80..=0xBF) =>
+            {
+                4
+            }
+            0xF1..=0xF3
+                if cont(i + 1, 0x80..=0xBF)
+                    && cont(i + 2, 0x80..=0xBF)
+                    && cont(i + 3, 0x80..=0xBF) =>
+            {
+                4
+            }
+            0xF4 if cont(i + 1, 0x80..=0x8F)
+                && cont(i + 2, 0x80..=0xBF)
+                && cont(i + 3, 0x80..=0xBF) =>
+            {
+                4
+            }
+            _ => 0,
+        };
+        match width {
+            0 => {
+                // A byte of an invalid sequence: its stand-in.
+                out.push(crate::bytes::stand_in(b));
+                i += 1;
+            }
+            // A character of the stand-ins' range (EF 9E xx, EF 9F xx):
+            // the stand-ins of its three bytes.
+            3 if b == 0xEF && matches!(digest[i + 1], 0x9E | 0x9F) => {
+                out.extend(digest[i..i + 3].iter().map(|&b| crate::bytes::stand_in(b)));
+                i += 3;
+            }
+            1 => {
+                out.push(char::from(b));
+                i += 1;
+            }
+            _ => {
+                let tail = digest[i + 1..i + width]
+                    .iter()
+                    .fold(0, |c, &t| c << 6 | u32::from(t & 0x3F));
+                let lead = u32::from(b & (0x7F >> width)) << (6 * (width - 1));
+                out.push(char::from_u32(lead | tail).expect("well-formed"));
+                i += width;
+            }
+        }
+    }
+    out
 }
 
 /// The last bytes (`rest`, under a block) padded to one or two whole
@@ -509,6 +654,77 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn sha1_of_text_reads_stand_ins_back_as_bytes() {
+        // Values with stand-ins (from bytes that are not UTF-8), with 0xEF
+        // in characters that are not stand-ins (U+FF21), and with neither,
+        // at lengths around the blocks' edges and with the byte in a whole
+        // block or only in the rest.
+        let stand_ins = crate::bytes::text(b"\xff\xc0\xaf");
+        let pieces = ["a", "\u{FF21}", stand_ins.as_str(), "\u{e9}"];
+        let kernels = [Some(SHA1_PORTABLE), hw::sha1()];
+        for kernel in kernels.into_iter().flatten() {
+            for len in [0, 1, 55, 56, 63, 64, 65, 127, 128, 129, 300] {
+                for (i, piece) in pieces.iter().enumerate() {
+                    for at in [0, len / 2, len] {
+                        let mut value: String = "x".repeat(len);
+                        value.insert_str(at.min(value.len()), piece);
+                        if i == 3 {
+                            value = "y".repeat(len);
+                        }
+                        assert_eq!(
+                            sha1_of_text_with(kernel, &value),
+                            sha1_with(kernel, &crate::bytes::request_bytes(&value)).0,
+                            "{len} {i} {at}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn digest_text_is_the_general_text() {
+        // Every one and two bytes, then random digests of both lengths and
+        // three- and four-byte sequences in them (an xorshift stream).
+        for a in 0..=255u8 {
+            assert_eq!(text(&[a]), crate::bytes::text(&[a]));
+            for b in 0..=255u8 {
+                assert_eq!(text(&[a, b]), crate::bytes::text(&[a, b]));
+            }
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let leads = [0xE0, 0xED, 0xEF, 0xF0, 0xF4, 0xF1, 0xC2];
+        for round in 0..200_000 {
+            let mut d = [0u8; 20];
+            for b in d.iter_mut() {
+                *b = next() as u8;
+            }
+            // Plant a lead byte and continuations in their ranges' edges.
+            let at = (next() % 18) as usize;
+            d[at] = leads[round % leads.len()];
+            for k in 1..4 {
+                if at + k < d.len() && next() % 4 != 0 {
+                    d[at + k] = [0x80, 0x8F, 0x90, 0x9E, 0x9F, 0xA0, 0xBF][(next() % 7) as usize];
+                }
+            }
+            for len in [16, 20] {
+                assert_eq!(
+                    text(&d[..len]),
+                    crate::bytes::text(&d[..len]),
+                    "{:02x?}",
+                    &d[..len]
+                );
+            }
+        }
     }
 
     #[test]
@@ -568,15 +784,27 @@ mod tests {
         let Some(kernel) = hw::sha1() else {
             return;
         };
-        let data: Vec<u8> = (0..64 * 9u32).map(|i| (i * 131 + i / 7) as u8).collect();
+        // 0xEF first in the fifth block, so some runs hold it and some not.
+        let data: Vec<u8> = (0..64 * 9u32)
+            .map(|i| {
+                if i < 64 * 4 {
+                    (i % 0xEF) as u8
+                } else {
+                    (i * 131 + i / 7) as u8
+                }
+            })
+            .collect();
+        assert!(data[..64 * 4].iter().all(|&b| b != 0xEF) && data.contains(&0xEF));
         let blocks = data.as_chunks::<64>().0;
         for n in 0..=blocks.len() {
             let mut fast = [1, 0xffff_ffff, 0x8000_0000, 12345, 0xdead_beef];
             let mut portable = fast;
             let (body, tail) = blocks[..n].split_at(n / 2);
-            kernel(&mut fast, body, tail);
+            let seen = (kernel.compress)(&mut fast, body, tail);
             sha1_portable(&mut portable, body, tail);
             assert_eq!(fast, portable, "{n} blocks");
+            // Whether the message blocks (not the padded end) hold 0xEF.
+            assert_eq!(seen, body.as_flattened().contains(&0xEF), "{n} blocks");
         }
     }
 
@@ -602,9 +830,9 @@ mod tests {
             chain(&md5, &long, &many),
             "39cfdfa955f51e53c7caa52af0d787ac"
         );
-        let kernels = [Some(sha1_portable as Sha1Kernel), hw::sha1()];
+        let kernels = [Some(SHA1_PORTABLE), hw::sha1()];
         for kernel in kernels.into_iter().flatten() {
-            let sha1 = |d: &[u8]| sha1_with(kernel, d).to_vec();
+            let sha1 = |d: &[u8]| sha1_with(kernel, d).0.to_vec();
             assert_eq!(
                 chain(&sha1, &short, &all),
                 "43debf5006166594c976375f1c06253e43d53ddf"

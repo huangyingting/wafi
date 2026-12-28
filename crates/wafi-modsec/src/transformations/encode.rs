@@ -90,7 +90,7 @@ pub struct Md5;
 impl Transformation for Md5 {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let digest = super::digest::md5(&crate::bytes::request_bytes(input));
-        Cow::Owned(crate::bytes::text(&digest))
+        Cow::Owned(super::digest::text(&digest))
     }
 
     fn name(&self) -> &'static str {
@@ -104,8 +104,8 @@ pub struct Sha1;
 
 impl Transformation for Sha1 {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let digest = super::digest::sha1(&crate::bytes::request_bytes(input));
-        Cow::Owned(crate::bytes::text(&digest))
+        let digest = super::digest::sha1_of_text(input);
+        Cow::Owned(super::digest::text(&digest))
     }
 
     fn name(&self) -> &'static str {
