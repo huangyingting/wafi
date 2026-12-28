@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# E11 (docs/evaluation.md): CRS as shipped against CRS as a typical API
+# deployment tunes it, for wafi and nginx + ModSecurity: false positives and
+# detection on BlazeHTTP (E7) and GoTestWAF (E2).
+#
+# The tuned profile is fixed in advance from CRS's documented settings, not
+# from the test sets' false positives (that would fit the test): REST
+# methods (PUT, PATCH, DELETE) allowed, and the content types APIs commonly
+# send besides CRS's defaults (which already take every application/*+json):
+# text/plain, application/x-ndjson, application/graphql. Not
+# application/octet-stream: its bodies are not parsed, so allowing it would
+# weaken inspection. The -tuned variants are made on the proxy machine
+# here (idempotent), next to the -waf ones. Only the -tuned variants run
+# (the -waf ones are the blazehttp and gotestwaf scenarios'); LEVELS="waf
+# tuned" runs both, for a run without those scenarios.
+#
+#   [RIG=7] [OUT=dir] [LEVELS=tuned] tuned.sh [engine...]   (default: wafi nginx)
+set -uo pipefail
+source "$(dirname "$0")/env.sh"
+ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi nginx)
+for engine in "${ENGINES[@]}"; do
+  case $engine in wafi|nginx) ;; *) echo "tuned.sh: wafi or nginx, not $engine" >&2; exit 2 ;; esac
+done
+rig_up
+TUNED="SecAction \"id:900007,phase:1,nolog,pass,setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT| |PATCH| |DELETE|',setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json| |text/plain| |application/x-ndjson| |application/graphql|'\""
+printf -v make 'sudo sh -c %q' "awk -v t=$(printf %q "$TUNED") '/^Include .*crs-setup/ { print t } { print }' /etc/bench/waf.conf > /etc/bench/waf-tuned.conf
+sed 's|/etc/bench/waf.conf|/etc/bench/waf-tuned.conf|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-tuned.toml
+sed 's|/etc/bench/waf.conf|/etc/bench/waf-tuned.conf|' /etc/bench/nginx-waf.conf > /etc/bench/nginx-tuned.conf
+wafi-gateway check --config /etc/bench/wafi-tuned.toml > /dev/null && nginx -t -c /etc/bench/nginx-tuned.conf 2> /dev/null"
+ssh -n "$PROXY" "$make" || { echo "could not make the tuned variants" >&2; exit 1; }
+LEVELS=${LEVELS:-tuned}
+VARIANTS=()
+for engine in "${ENGINES[@]}"; do
+  for level in $LEVELS; do VARIANTS+=("$engine-$level"); done
+done
+LEVELS=$LEVELS "$EVAL/blazehttp.sh" "${ENGINES[@]}"
+"$EVAL/gotestwaf.sh" "${VARIANTS[@]}"

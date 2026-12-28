@@ -31,6 +31,8 @@ TRAFFIC = {
     "O4": "realistic mix", "R1/R3": "repeated identical request (legitimate probe)",
     "R2/R4": "repeated identical request (legitimate probe)", "R5": "repeated identical request",
     "L1": "mock streamed completions",
+    "E9": "public attack payloads and the CSIC 2010 dataset", "E10": "public CVE proof-of-concept requests",
+    "E11": "as E2 and E7",
 }
 # The rules behind each WAF measure (AGENTS.md, Generality: note the rule set).
 RULES = {
@@ -41,6 +43,9 @@ RULES = {
     "E7": "OWASP CRS 4.32, PL1 and PL4 at threshold 5 (Envoy: CRS 4.14)",
     "O2": "OWASP CRS 4.32, PL1, plus one added rule", "O3": "with the WAF: OWASP CRS 4.32",
     "R2/R4": "with the WAF: OWASP CRS 4.32, PL1",
+    "E9": "OWASP CRS 4.32, PL1 and PL4 at threshold 5 (Envoy: CRS 4.14)",
+    "E10": "OWASP CRS 4.32, PL1 (Envoy: CRS 4.14)",
+    "E11": "OWASP CRS 4.32, PL1, as shipped and tuned for APIs",
 }
 
 
@@ -288,6 +293,77 @@ def main():
                 fp.append((f"{level} false positives a 10,000 benign requests", {e: r["fp_per_10k"] for e, r in got.items()}))
                 fp.append((f"{level} average ms a request", {e: r["avg_ms"] for e, r in got.items()}))
         card.table("2. WAF efficacy", "E7 BlazeHTTP false positives and time", fp, "as labelled", False, "blazehttp.jsonl")
+
+    # E11: the same rules as a typical API deployment tunes them (tuned.sh).
+    if any(r["engine"].endswith("-tuned") for r in bz):
+        det, fps = [], []
+        for level, tag in (("default", "-waf"), ("tuned", "-tuned")):
+            got = {base(r["engine"]): r for r in bz if r["engine"].endswith(tag) and base(r["engine"]) in ("wafi", "nginx")}
+            det.append((f"{level}: attacks blocked", {e: r["detection_pct"] for e, r in got.items()}))
+            fps.append((f"{level}", {e: r["fp_per_10k"] for e, r in got.items()}))
+        note = "tuned: PUT, PATCH, DELETE and three API content types allowed (tuned.sh)"
+        card.table("2. WAF efficacy", "E11 BlazeHTTP attacks blocked, CRS as shipped against tuned for APIs", det, "%",
+                   True, "blazehttp.jsonl", note)
+        card.table("2. WAF efficacy", "E11 BlazeHTTP false positives, as shipped against tuned", fps,
+                   "a 10,000 benign requests", False, "blazehttp.jsonl", note)
+    gt = [r for r in load(run, "gotestwaf.jsonl") if r["engine"].endswith(("-waf", "-tuned"))]
+    if any(r["engine"].endswith("-tuned") for r in gt):
+        rows = []
+        for level, tag in (("default", "-waf"), ("tuned", "-tuned")):
+            got = {base(r["engine"]): r for r in gt if r["engine"].endswith(tag) and base(r["engine"]) in ("wafi", "nginx")}
+            rows += [(f"{level}: true-positive score", {e: r["tp_score"] for e, r in got.items()}),
+                     (f"{level}: true-negative score", {e: r["tn_score"] for e, r in got.items()})]
+        card.table("2. WAF efficacy", "E11 GoTestWAF, CRS as shipped against tuned for APIs", rows, "%", True,
+                   "gotestwaf.jsonl")
+
+    # E9 and E10: third-party attack data and CVE PoCs (datasets.sh). An
+    # attack is stopped when blocked (403) or refused; a benign request
+    # either way is a false positive.
+    ds = [r for r in load(run, "datasets.jsonl") if r.get("kind") == "dataset"]
+    def pct(rs, label):
+        n = sum(r["n"] for r in rs if r["label"] == label)
+        return round(100 * sum(r["blocked"] + r["refused"] for r in rs if r["label"] == label) / n, 1) if n else None
+    for level, tag in (("PL1", "-waf"), ("PL4", "-pl4")):
+        pay = [r for r in ds if r["set"] == "payloads" and r["engine"].endswith(tag)]
+        if pay:
+            engines = sorted({r["engine"] for r in pay}, key=lambda e: ORDER.index(base(e)) if base(e) in ORDER else 99)
+            classes = sorted({r["class"] for r in pay})
+            positions = sorted({r["position"] for r in pay})
+            rows = [(c, {base(e): pct([r for r in pay if r["engine"] == e and r["class"] == c], "attack") for e in engines})
+                    for c in classes]
+            rows += [(f"in the {p}", {base(e): pct([r for r in pay if r["engine"] == e and r["position"] == p], "attack")
+                                      for e in engines}) for p in positions]
+            rows.append(("all", {base(e): pct([r for r in pay if r["engine"] == e], "attack") for e in engines}))
+            card.table("2. WAF efficacy", f"E9 PayloadsAllTheThings/SecLists payloads stopped, {level}", rows, "%", True,
+                       "datasets.jsonl", "by class over every position, then by position over every class")
+    csic = {}
+    for level, tag in (("PL1", "-waf"), ("PL4", "-pl4")):
+        for r in ds:
+            if r["set"] == "csic" and r["engine"].endswith(tag):
+                csic.setdefault(level, collections.defaultdict(list))[base(r["engine"])].append(r)
+    if csic:
+        card.table("2. WAF efficacy", "E9 CSIC 2010 anomalous requests stopped (seeded sample)", [
+            (level, {e: pct(rs, "attack") for e, rs in got.items()}) for level, got in csic.items()], "%", True,
+            "datasets.jsonl")
+        card.table("2. WAF efficacy", "E9 CSIC 2010 normal requests blocked (false positives)", [
+            (level, {e: pct(rs, "benign") for e, rs in got.items()}) for level, got in csic.items()], "%", False,
+            "datasets.jsonl")
+    cve = [r for r in ds if r["set"] == "cve" and r["engine"].endswith("-waf")]
+    if cve:
+        got = collections.defaultdict(list)
+        for r in cve:
+            got[base(r["engine"])].append(r)
+        first = next(iter(got.values()))
+        card.table("2. WAF efficacy", "E10 CVE proof-of-concept requests stopped", [
+            ("PoCs stopped", {e: sum(r["blocked"] + r["refused"] for r in rs if r["label"] == "attack")
+                              for e, rs in got.items()})],
+            f"of {sum(r['n'] for r in first if r['label'] == 'attack')}", True, "datasets.jsonl",
+            "Passed: " + "; ".join(f"{e} " + (", ".join(m for r in rs for m in r["missed"]) or "none")
+                                   for e, rs in got.items()))
+        card.table("2. WAF efficacy", "E10 benign look-alikes blocked", [
+            ("look-alikes blocked", {e: sum(r["blocked"] + r["refused"] for r in rs if r["label"] == "benign")
+                                     for e, rs in got.items()})],
+            f"of {sum(r['n'] for r in first if r['label'] == 'benign')}", False, "datasets.jsonl")
 
     # 3. Protocol correctness
     h2 = {base(r["engine"]): r for r in load(run, "h2spec.jsonl")}

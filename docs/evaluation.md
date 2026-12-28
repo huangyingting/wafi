@@ -79,6 +79,9 @@ HTTP/2, so engines see identical sequences.
 | E5 | Evasion and parser discrepancy (the WAFFLED class): the same payloads through multipart variants (boundaries, charsets, duplicate fields, quoted-printable), JSON variants (unicode escapes, duplicate keys, deep nesting, numbers as strings), encodings (double URL, overlong UTF-8, mixed case), parameter pollution, gzip request bodies, chunked bodies | detection rate per technique |
 | E6 | Body-size coverage: attacks placed at 1 KiB, 64 KiB, 1 MiB and 8 MiB into a body | detected or not; what each engine's limits do (inspect, skip, reject) |
 | E7 | BlazeHTTP (Chaitin): 658 recorded attacks and 33,219 recorded benign requests from real traffic, replayed raw; also the large benign corpus for E3 | detection %, false positives (a 10,000 benign requests), accuracy, and the rules behind false positives |
+| E9 | Third-party attack data: PayloadsAllTheThings and SecLists payloads (SQL, XSS, path traversal, command, template, XXE, NoSQL and LDAP injection) in a query argument, a form field, a JSON member and a header; the CSIC 2010 HTTP dataset's normal and anomalous requests | attacks stopped per class and position; normal requests blocked |
+| E10 | Request-level proof-of-concept requests of public, high-impact web CVEs (Log4Shell and its obfuscations, Spring4Shell, Spring Cloud Function and Gateway, Text4Shell, Confluence OGNL, Struts, ...) and benign look-alikes, each mapped to the Azure WAF DRS rule that covers it | PoCs stopped; look-alikes blocked |
+| E11 | CRS as shipped against CRS as a typical API deployment tunes it (REST methods and API content types allowed), on E2 and E7 | detection and false positives, default against tuned |
 
 ### 3. Protocol correctness and smuggling
 
@@ -194,6 +197,8 @@ rigs at the end.
 | E4 paranoia-level curves | `paranoia.sh` | done |
 | E5/E6 evasion and body coverage | `evasion.py`, `evasion.sh` | done |
 | E7 BlazeHTTP | `blazehttp.sh`, `blazehttp-eval.patch` | done |
+| E9/E10 attack datasets, CVE PoCs | `datasets.sh`, `attackset.py` (the files are fetched at run time, pinned by commit and SHA-256, into `~/wafi-work/testdata/evalx`; never committed) | done |
+| E11 default against tuned CRS | `tuned.sh` (makes the `-tuned` variants; `LEVELS` in `blazehttp.sh`) | done |
 | C1 h2spec | `h2spec.sh` | done |
 | C2/C3 smuggling and edge cases | `recorder.py`, `smuggle.py`, `smuggle.sh` | done |
 | C4 TLS | `tls.sh` (testssl.sh) | done |
@@ -274,6 +279,56 @@ of 33,669 requests: 575 attacks, 33,094 benign); not measured here:
 | false positives | 0.07% | 17.58% | 52.46% | 0.07% | 0.22% |
 | accuracy | 98.40% | 82.20% | 48.34% | 99.45% | 99.38% |
 | average time | 288.96 ms | 31.15 ms | 28.89 ms | 70.05 ms | 64.34 ms |
+
+### E9 and E10 results (2026-12-28, rig 7: Xeon 8370C, 4 vCPU)
+
+`datasets.sh` fetches the data at run time into `~/wafi-work/testdata/evalx`
+(nothing is committed), checks each file's SHA-256, builds seeded request
+sets with `attackset.py` and replays them raw over TLS (`Host: bench.test`),
+judging by status: 403 blocked; 400, 405, 411, 413, 414, 431, 501 and 505
+refused; both count as stopped, and as a false positive for a benign request.
+
+| Source | Pinned | Licence | Used |
+| --- | --- | --- | --- |
+| [PayloadsAllTheThings](https://github.com/swisskyrepo/PayloadsAllTheThings) | commit `22a2a5f0` | MIT | SQL, XSS, path traversal, command, template, XXE, NoSQL and LDAP injection lists |
+| [SecLists](https://github.com/danielmiessler/SecLists) | commit `9d4bac77` | MIT | the Fuzzing lists of the same classes |
+| CSIC 2010 HTTP dataset (Spanish National Research Council), from the [msudol mirror](https://github.com/msudol/Web-Application-Attack-Datasets) | commit `424c6e1c`, test files by SHA-256 | the dataset's own terms (mirror GPL-3.0) | normal and anomalous test requests |
+| CVE PoCs | written in `attackset.py` from the public advisories | | 35 request-level PoCs of 23 CVEs, 6 benign look-alikes |
+
+E9 payloads: up to 300 unique payloads a class (seed 7), each placed in a
+query argument, a form field, a JSON member and, where printable, a
+`Referer` query; XXE goes in an XML body: 5,548 requests. CSIC: 3,000 normal
+and 3,000 anomalous requests (seed 7). Engines: each one's benchmark WAF
+(CRS 4.32 at PL1; Envoy's WASM filter carries CRS 4.14) and the `-pl4`
+variants of WaFi and nginx.
+
+| Attacks stopped, PL1 | WaFi | nginx + ModSecurity 3.0.12 | Caddy + Coraza 3.8 | Envoy + Coraza (WASM) |
+| --- | ---: | ---: | ---: | ---: |
+| payloads, all | 58.3% | 57.9% | 58.3% | 53.4% |
+| in a query, form or JSON value | 70.8–70.9% | 70.4% | 70.8–70.9% | 68.8–68.9% |
+| in a header | 24.2% | 24.0% | 24.2% | 6.0% |
+| XXE in an XML body | 9.8% | 9.8% | 9.8% | 61.8% |
+| CSIC anomalous | 35.5% | 35.5% | 35.5% | 28.8% |
+| CSIC normal blocked (false positives) | 4.8% | 4.8% | 4.8% | 0% |
+| CVE PoCs (of 35) | 32 | 32 | 32 | 28 |
+| benign look-alikes blocked (of 6) | 1 | 1 | 1 | 1 |
+
+At PL4, WaFi and nginx stop 87.4% and 87.3% of the payloads and every
+anomalous CSIC request, but they also block every normal one: CRS at PL4
+does not fit that application untuned.
+
+- Request by request, WaFi stops everything ModSecurity stops. The 20
+  payloads only WaFi stops are path traversal and XSS that nginx's
+  libmodsecurity 3.0.12 (Ubuntu's) passes. CSIC and the CVE PoCs get
+  identical verdicts.
+- Envoy's lead on XXE comes from refusals: its WASM filter answers 400 to 54
+  of the 102 XML bodies (and 403 to 9); the other engines parse them, and
+  the rules at PL1 block 10. Headers are where CRS at PL1 looks least (24%), and
+  Envoy's older CRS less still.
+- The three PoCs every CRS engine passes at PL1 are Drupalgeddon2
+  (CVE-2018-7600), ProxyShell (CVE-2021-34473) and F5 iControl
+  (CVE-2022-1388). Azure's DRS covers them with dedicated rules; no CRS rule
+  matched them at PL1.
 
 ### P4, P5, HTTP/2 capacity, R5 and O2 results (2026-12-28, rig 7, WaFi and nginx)
 

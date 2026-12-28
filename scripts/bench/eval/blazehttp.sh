@@ -23,7 +23,9 @@
 #              lines; nginx: ModSecurity's [id "..."] in its error log).
 # JSON lines in $OUT/blazehttp.jsonl.
 #
-#   [RIG=7] [OUT=dir] blazehttp.sh <engine>...      e.g. wafi nginx caddy envoy
+#   [RIG=7] [OUT=dir] [LEVELS="waf pl4"] blazehttp.sh <engine>...
+#   e.g. blazehttp.sh wafi nginx caddy envoy; LEVELS="waf tuned" for E11
+#   (tuned.sh makes the -tuned variants)
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 CONC=${CONC:-32}
@@ -97,7 +99,7 @@ print(json.dumps(dict(c.most_common(20))))'
 log_size() { ssh -n "$PROXY" "sudo stat -c %s $(printf %q "$1") 2>/dev/null || echo 0"; }
 
 for engine in "$@"; do
-  for level in waf pl4; do
+  for level in ${LEVELS:-waf pl4}; do
     variant=$engine-$level
     use_proxy "$variant"
     case $engine in
