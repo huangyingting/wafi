@@ -49,6 +49,25 @@ RULES = {
 }
 
 
+
+# E11's levels: label, variant suffix. "-tunedv3" is WaFi's alone (tuned.sh);
+# nginx's row there is its "-tuned" run, libmodsecurity being v3.
+E11_LEVELS = (("default", "-waf"), ("tuned", "-tuned"), ("tuned, v3 bodies", "-tunedv3"))
+
+
+def e11_rows(rows, tag):
+    """wafi's and nginx's rows of one E11 level, by engine."""
+    got = {}
+    for r in rows:
+        engine = r["engine"]
+        name, _, variant = engine.partition("-")
+        if name not in ("wafi", "nginx"):
+            continue
+        want = "-tuned" if (tag == "-tunedv3" and name == "nginx") else tag
+        if "-" + variant == want:
+            got[name] = r
+    return got if "wafi" in got else {}
+
 def prices(run, size="Standard_D4s_v5", region="southeastasia"):
     """US$ an hour for the proxy's VM size, Spot and pay-as-you-go (Azure's
     public retail price API; cached in the run directory)."""
@@ -297,20 +316,25 @@ def main():
     # E11: the same rules as a typical API deployment tunes them (tuned.sh).
     if any(r["engine"].endswith("-tuned") for r in bz):
         det, fps = [], []
-        for level, tag in (("default", "-waf"), ("tuned", "-tuned")):
-            got = {base(r["engine"]): r for r in bz if r["engine"].endswith(tag) and base(r["engine"]) in ("wafi", "nginx")}
+        for level, tag in E11_LEVELS:
+            got = e11_rows(bz, tag)
+            if not got:
+                continue
             det.append((f"{level}: attacks blocked", {e: r["detection_pct"] for e, r in got.items()}))
             fps.append((f"{level}", {e: r["fp_per_10k"] for e, r in got.items()}))
-        note = "tuned: PUT, PATCH, DELETE and three API content types allowed (tuned.sh)"
+        note = ("tuned: PUT, PATCH, DELETE and three API content types allowed (tuned.sh); tuned, v3 bodies: "
+                "WaFi with SecRequestBodyUnknownArgs Off (nginx's column repeats its tuned run, which is v3)")
         card.table("2. WAF efficacy", "E11 BlazeHTTP attacks blocked, CRS as shipped against tuned for APIs", det, "%",
                    True, "blazehttp.jsonl", note)
         card.table("2. WAF efficacy", "E11 BlazeHTTP false positives, as shipped against tuned", fps,
                    "a 10,000 benign requests", False, "blazehttp.jsonl", note)
-    gt = [r for r in load(run, "gotestwaf.jsonl") if r["engine"].endswith(("-waf", "-tuned"))]
+    gt = [r for r in load(run, "gotestwaf.jsonl") if r["engine"].endswith(("-waf", "-tuned", "-tunedv3"))]
     if any(r["engine"].endswith("-tuned") for r in gt):
         rows = []
-        for level, tag in (("default", "-waf"), ("tuned", "-tuned")):
-            got = {base(r["engine"]): r for r in gt if r["engine"].endswith(tag) and base(r["engine"]) in ("wafi", "nginx")}
+        for level, tag in E11_LEVELS:
+            got = e11_rows(gt, tag)
+            if not got:
+                continue
             rows += [(f"{level}: true-positive score", {e: r["tp_score"] for e, r in got.items()}),
                      (f"{level}: true-negative score", {e: r["tn_score"] for e, r in got.items()})]
         card.table("2. WAF efficacy", "E11 GoTestWAF, CRS as shipped against tuned for APIs", rows, "%", True,

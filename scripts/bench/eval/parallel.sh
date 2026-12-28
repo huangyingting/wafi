@@ -142,7 +142,9 @@ for r in "${UP[@]}"; do
   for f in "$d"/*; do
     n=$(basename "$f")
     case $n in
-      status.jsonl) cat "$f" >> "$OUT/status.jsonl" ;;
+      # Scenarios on different rigs may write one file (tuned's rows go to
+      # blazehttp.jsonl and gotestwaf.jsonl too): rows are appended.
+      *.jsonl) cat "$f" >> "$OUT/$n" ;;
       scorecard.md|prices.json) ;;
       wafi-version.txt) cp "$f" "$OUT/wafi-version-rig$r.txt" ;;
       *) cp -r "$f" "$OUT/" ;;
