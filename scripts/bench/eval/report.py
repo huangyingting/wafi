@@ -18,6 +18,31 @@ import urllib.request
 ORDER = ["wafi", "nginx", "haproxy", "envoy", "caddy"]
 TIE = float(sys.argv[sys.argv.index("--tie") + 1]) if "--tie" in sys.argv else 0.05
 
+# What traffic each measure sends (AGENTS.md, Generality): the realistic
+# production mix, or one request repeated (which favours caches, such as the
+# WAF's cross-request verdict cache). By the scenario code a title starts with.
+TRAFFIC = {
+    "P1/P2": "realistic mix", "P3": "repeated small requests beside repeated large bodies",
+    "P4": "repeated identical request", "P5": "repeated identical request",
+    "P6": "repeated identical request", "P7": "realistic mix",
+    "E2": "GoTestWAF's attack and benign sets", "E3": "realistic mix", "E4": "GoTestWAF's sets",
+    "E5/E6": "generated attacks in varied carriers", "E7": "recorded real traffic (BlazeHTTP)",
+    "O1": "repeated identical request", "O2": "repeated identical request", "O3": "one request",
+    "O4": "realistic mix", "R1/R3": "repeated identical request (legitimate probe)",
+    "R2/R4": "repeated identical request (legitimate probe)", "R5": "repeated identical request",
+    "L1": "mock streamed completions",
+}
+# The rules behind each WAF measure (AGENTS.md, Generality: note the rule set).
+RULES = {
+    "P1/P2": "with WAF: OWASP CRS 4.32, PL1", "P3": "OWASP CRS 4.32, PL1",
+    "E2": "OWASP CRS 4.32, PL1 (Envoy's WASM filter: its own CRS 4.14)",
+    "E3": "OWASP CRS 4.32, PL1 (Envoy: CRS 4.14)", "E4": "OWASP CRS 4.32, PL1-PL4",
+    "E5/E6": "OWASP CRS 4.32, PL1 (Envoy: CRS 4.14)",
+    "E7": "OWASP CRS 4.32, PL1 and PL4 at threshold 5 (Envoy: CRS 4.14)",
+    "O2": "OWASP CRS 4.32, PL1, plus one added rule", "O3": "with the WAF: OWASP CRS 4.32",
+    "R2/R4": "with the WAF: OWASP CRS 4.32, PL1",
+}
+
 
 def prices(run, size="Standard_D4s_v5", region="southeastasia"):
     """US$ an hour for the proxy's VM size, Spot and pay-as-you-go (Azure's
@@ -54,6 +79,12 @@ class Card:
 
     def table(self, axis, title, rows, unit, higher_better, source, note=""):
         """rows: [(row label, {engine: value or None})]"""
+        code = title.split(" ")[0]
+        labels = [f"traffic: {TRAFFIC[code]}"] if code in TRAFFIC else []
+        if code in RULES:
+            labels.append(f"rules: {RULES[code]}")
+        if labels:
+            note = "; ".join(labels) + (f". {note}" if note else "")
         self.axes.setdefault(axis, []).append((title, rows, unit, higher_better, source, note))
 
     def verdict(self, values, higher_better):
@@ -300,6 +331,12 @@ def main():
             ("failed requests, plain", {e: rl[e].get("failed", rl[e].get("result")) for e in ORDER if e in rl}),
             ("failed requests, with the WAF", {e: rl[e + "+WAF"].get("failed", rl[e + "+WAF"].get("result")) for e in ORDER if e + "+WAF" in rl}),
         ], "requests", False, "ops.jsonl")
+        rt = [(label, vals) for label, vals in (
+            ("seconds a reload takes, plain", {e: rl[e].get("reload_command_s") for e in ORDER if e in rl}),
+            ("seconds a reload takes, with the WAF", {e: rl[e + "+WAF"].get("reload_command_s") for e in ORDER if e + "+WAF" in rl}),
+        ) if any(isinstance(v, (int, float)) for v in vals.values())]
+        if rt:
+            card.table("5. Operations", "O1 reload command time (the longest of the two)", rt, "s", False, "ops.jsonl")
 
     ru = {base(r["engine"]): r for r in load(run, "ruleupdate.jsonl") if r.get("seconds_to_effect") is not None or r.get("failed") is not None}
     if ru:
@@ -363,7 +400,22 @@ def main():
                      (f"{n} streams: proxy CPU cores busy", {"wafi": round(g.get("cpu_cores", 0), 2)})]
         card.table("6. LLM gateway", "L1 streamed completions (mock upstream)", rows, "as labelled", False, "llm.jsonl",
                    "Through the gateway (TLS, API key) against straight to the mock")
-    print(card.render())
+    out = card.render()
+    # Several rigs (parallel.sh): their calibration and which ran what.
+    calib = load(run, "calib.jsonl")
+    groups = json.loads((run / "groups.json").read_text()) if (run / "groups.json").exists() else {}
+    if calib or groups:
+        rigs = ["", "## Rigs", "",
+                "Each scenario ran every engine on one rig. The calibration is the same nginx run "
+                "(HTTP/1.1, 1 KiB) on each, for the rigs' spread.", "",
+                "| rig | CPU | calibration requests/s | scenarios |", "| --- | --- | ---: | --- |"]
+        best = max((c["rps"] for c in calib), default=0)
+        for c in sorted(calib, key=lambda c: c["rig"]):
+            ran = ", ".join(sorted(s for s, r in groups.items() if r == c["rig"]))
+            rel = f" ({c['rps'] / best:.0%})" if best else ""
+            rigs.append(f"| {c['rig']} | {c['cpu']} | {c['rps']:,}{rel} | {ran} |")
+        out += "\n" + "\n".join(rigs) + "\n"
+    print(out)
 
 
 main()

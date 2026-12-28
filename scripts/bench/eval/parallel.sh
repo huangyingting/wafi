@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# The evaluation on several rigs at once (docs/evaluation.md): the scenarios
+# in groups, one group a rig, every group at the same time, then one
+# scorecard over all of them.
+#
+#   [RIGS="7 2 3 4 5 6"] [OUT=dir] parallel.sh <wafi-gateway binary> [scenario...]
+#
+# Fairness: a scenario runs every engine on ONE rig (rigs on the same VM
+# size differ by up to about 20%), so its rows compare like with like; only
+# whole scenarios are spread over rigs. Each rig first gets one calibration
+# run (nginx, HTTP/1.1, 1 KiB, the same everywhere), recorded so the
+# scorecard can show the rigs' spread.
+#
+# Steps:
+#   1. Every rig of RIGS is started (up.sh start) and made ready: setup.sh
+#      installs the binary and the current scripts (proxy, backend, client),
+#      then the backend's slow upstream, a free :443 and the binary's hash
+#      are checked. A rig that cannot be made ready is left out.
+#   2. The scenarios (all of all.sh's but the soak, by default) are dealt
+#      out longest first, each to the rig with the least work so far, from
+#      the durations seen in earlier runs (DURATIONS below, minutes).
+#   3. Each rig runs its group with all.sh into $OUT/rig<n>; then every
+#      group's files are merged into $OUT (each scenario's from its own rig),
+#      with groups.json (scenario -> rig), calib.jsonl and status.jsonl, and
+#      report.py writes $OUT/scorecard.md.
+# STOP=1 deallocates every rig at the end. PLAIN and WAF are passed to all.sh.
+set -uo pipefail
+EVAL=$(cd "$(dirname "$0")" && pwd)
+PROXIES_DIR=$(cd "$EVAL/../proxies" && pwd)
+BIN=${1:?usage: parallel.sh <wafi-gateway binary> [scenario...]}; shift
+[ -x "$BIN" ] || { echo "not an executable: $BIN" >&2; exit 2; }
+read -r -a RIGS <<< "${RIGS:-7 2 3 4 5 6}"
+SCENARIOS=("$@")
+[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo h2mix scale hol conns resume verdicts blazehttp gotestwaf paranoia
+  evasion h2spec tls smuggle exhaust backend ops ruleupdate llm)
+OUT=${OUT:-$HOME/wafi-work/reports/eval/parallel-$(date -u +%Y%m%d-%H%M)}
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+for r in "${RIGS[@]}"; do [[ "$r" =~ ^[0-9]+$ ]] || { echo "invalid rig: $r" >&2; exit 2; }; done
+
+# Minutes each scenario took on one rig, every engine (runs of 2026-12-27/28).
+declare -A DURATIONS=([slo]=32 [h2mix]=40 [scale]=10 [hol]=6 [conns]=22 [resume]=8 [verdicts]=6
+  [blazehttp]=45 [gotestwaf]=15 [paranoia]=12 [evasion]=12 [h2spec]=3 [tls]=5 [smuggle]=3
+  [exhaust]=27 [backend]=13 [ops]=10 [ruleupdate]=3 [llm]=4)
+
+# 1. Rigs ready.
+SHA=$(sha256sum "$BIN" | cut -c1-64)
+ready_rig() { # rig -> 0 when ready (log in $OUT/ready-rig<n>.log)
+  local r=$1 p=azureuser@10.0.0.${1}0 b=azureuser@10.0.0.${1}2
+  RIG=$r "$PROXIES_DIR/up.sh" start || return 1
+  for h in "$p" "azureuser@10.0.0.${r}1" "$b"; do
+    local ok=
+    for _ in $(seq 30); do ssh -n -o ConnectTimeout=5 -o BatchMode=yes "$h" true 2>/dev/null && { ok=1; break; }; sleep 5; done
+    [ -n "$ok" ] || { echo "rig $r: $h unreachable"; return 1; }
+  done
+  RIG=$r "$PROXIES_DIR/setup.sh" "$BIN" || return 1
+  [ "$(ssh -n "$b" 'curl -s "http://127.0.0.1:8080/slow?ms=1"')" = ok ] || { echo "rig $r: slow upstream down"; return 1; }
+  ssh -n "$p" 'sudo bench-proxy stop < /dev/null > /dev/null'
+  [ -z "$(ssh -n "$p" "sudo ss -Hltn 'sport = :443'")" ] || { echo "rig $r: :443 still taken"; return 1; }
+  [ "$(ssh -n "$p" 'sha256sum /usr/local/bin/wafi-gateway' | cut -c1-64)" = "$SHA" ] || { echo "rig $r: wrong binary"; return 1; }
+}
+echo "== readying rigs ${RIGS[*]} $(date -u +%T)"
+for r in "${RIGS[@]}"; do ( ready_rig "$r" > "$OUT/ready-rig$r.log" 2>&1; echo $? > "$OUT/.ready-$r" ) & done
+wait
+UP=()
+for r in "${RIGS[@]}"; do
+  if [ "$(cat "$OUT/.ready-$r" 2>/dev/null)" = 0 ]; then UP+=("$r"); else echo "rig $r left out: $(tail -1 "$OUT/ready-rig$r.log")"; fi
+  rm -f "$OUT/.ready-$r"
+done
+[ ${#UP[@]} -gt 0 ] || { echo "no rig ready" >&2; exit 1; }
+echo "ready: ${UP[*]}"
+
+# Calibration: the same nginx run on every rig.
+for r in "${UP[@]}"; do
+  (
+    p=azureuser@10.0.0.${r}0 c=azureuser@10.0.0.${r}1
+    scp -q "$PROXIES_DIR/load.sh" "${c}:bench/"
+    ssh -n "$p" 'sudo bench-proxy nginx < /dev/null > /dev/null'
+    ssh -n "$c" "TARGET=10.0.0.${r}0 SECS=20 bench/load.sh calib h1 /1k 256" \
+      | jq -c --argjson rig "$r" --arg cpu "$(ssh -n "$p" "lscpu | sed -n 's/^Model name: *//p'")" \
+        '{kind: "calib", rig: $rig, cpu: $cpu, rps, p99_us}'
+    ssh -n "$p" 'sudo bench-proxy stop < /dev/null > /dev/null'
+  ) > "$OUT/.calib-$r" &
+done
+wait
+cat "$OUT"/.calib-* > "$OUT/calib.jsonl"; rm -f "$OUT"/.calib-*
+cat "$OUT/calib.jsonl"
+
+# 2. Groups: longest scenario first, to the least loaded rig.
+declare -A LOAD GROUP
+for r in "${UP[@]}"; do LOAD[$r]=0 GROUP[$r]=; done
+while read -r _ s; do
+  best=
+  for r in "${UP[@]}"; do
+    if [ -z "$best" ] || [ "${LOAD[$r]}" -lt "${LOAD[$best]}" ]; then best=$r; fi
+  done
+  LOAD[$best]=$(( ${LOAD[$best]} + ${DURATIONS[$s]:-10} ))
+  GROUP[$best]="${GROUP[$best]} $s"
+done < <(for s in "${SCENARIOS[@]}"; do echo "${DURATIONS[$s]:-10} $s"; done | sort -rn)
+for r in "${UP[@]}"; do echo "rig $r (about ${LOAD[$r]} min):${GROUP[$r]}"; done
+
+# 3. Every group at once, then the merge and one scorecard.
+echo "== running $(date -u +%T)"
+for r in "${UP[@]}"; do
+  [ -n "${GROUP[$r]}" ] || continue
+  # shellcheck disable=SC2086
+  ( RIG=$r OUT="$OUT/rig$r" "$EVAL/all.sh" ${GROUP[$r]} > "$OUT/rig$r.log" 2>&1; echo "rig $r done (exit $?) $(date -u +%T)" ) &
+done
+wait
+for r in "${UP[@]}"; do
+  d=$OUT/rig$r
+  [ -d "$d" ] || continue
+  for f in "$d"/*; do
+    n=$(basename "$f")
+    case $n in
+      status.jsonl) cat "$f" >> "$OUT/status.jsonl" ;;
+      scorecard.md|prices.json) ;;
+      wafi-version.txt) cp "$f" "$OUT/wafi-version-rig$r.txt" ;;
+      *) cp -r "$f" "$OUT/" ;;
+    esac
+  done
+done
+named=()
+for r in "${UP[@]}"; do for s in ${GROUP[$r]}; do named+=(--argjson "$s" "$r"); done; done
+jq -n '$ARGS.named' "${named[@]}" > "$OUT/groups.json"
+python3 -I "$EVAL/report.py" "$OUT" > "$OUT/scorecard.md"
+echo "scorecard: $OUT/scorecard.md"
+if [ "${STOP:-}" = 1 ]; then
+  for r in "${UP[@]}"; do RIG=$r "$PROXIES_DIR/up.sh" stop > /dev/null & done
+  wait
+  echo "rigs ${UP[*]} deallocated"
+fi
+! grep -q '"status":"failed"' "$OUT/status.jsonl" 2>/dev/null

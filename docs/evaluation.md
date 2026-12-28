@@ -122,7 +122,12 @@ The probe is legitimate traffic at a fixed rate, judged against the SLO.
 `eval/report.py` writes one page:
 - each axis's table, with the winner of each row marked;
 - a per-axis summary: wins, ties within the rig spread, losses;
-- the raw-output path for every number.
+- the raw-output path for every number;
+- under each table, the traffic it measured and, for WAF tables, the rule
+  set: "realistic mix" (the seeded production mix, `mix.py`) or "repeated
+  identical request" (wrk repeating one request, which favours caches such
+  as the WAF's verdict cache). Read a repeated-request number only next to
+  the realistic-mix one.
 
 Nothing is averaged across axes: a WAF that is fast because it inspects less
 shows up in section 2 beside its speed.
@@ -152,7 +157,21 @@ scripts/bench/eval/all.sh soak                    # the one-hour soak, wafi and 
 scripts/bench/eval/all.sh gotestwaf evasion       # some scenarios
 PLAIN="wafi nginx" WAF="wafi-waf nginx-waf" scripts/bench/eval/all.sh slo
 python3 scripts/bench/eval/report.py "$OUT"       # the scorecard again
+scripts/bench/eval/parallel.sh target/release/wafi-gateway   # everything but the soak on rigs 7 2 3 4 5 6 at once (about 1 hour)
+RIGS="4 5" scripts/bench/eval/parallel.sh <bin> h2spec tls   # some scenarios on some rigs
 ```
+
+`parallel.sh` makes every rig of `RIGS` ready (starts it, installs the
+binary and the scripts, checks the slow upstream, a free :443 and the
+binary's hash; a rig that fails is left out), runs one calibration on each
+(nginx, HTTP/1.1, GET /1k, 256 connections; `calib.jsonl`), deals the
+scenarios out longest first to the least-loaded rig, runs each group with
+`all.sh` into `$OUT/rig<n>`, merges them into `$OUT` and writes one
+scorecard. A scenario runs all its engines on one rig, so each table
+compares like with like; the scorecard's "Rigs" section lists each rig's
+CPU, calibration and scenarios (`groups.json`), so numbers from different
+tables can be weighed against the rigs' spread. `STOP=1` deallocates the
+rigs at the end.
 
 | Scenario | Script | Status |
 | --- | --- | --- |
@@ -177,7 +196,7 @@ python3 scripts/bench/eval/report.py "$OUT"       # the scorecard again
 | R1/R3 floods, HTTP/2 abuse | `scripts/bench/proxies/attack.sh` | covered by the proxy kit |
 | R2 slow read, R4 WAF exhaustion | `exhaust.py`, `exhaust.sh` | done |
 | R5 backend trouble | `backend.sh`, `probe.py` (per-second timeline); `/flaky` and `/count` in `proxies/slow.go` | done |
-| O1 reload under load, O3 start-up | `ops.sh` | done (Envoy and Caddy: no reload path in the bench setup) |
+| O1 reload under load, O3 start-up | `ops.sh`, `startpoll.py` | done (Envoy and Caddy: no reload path in the bench setup). Start-up is timed from the moment `bench-proxy` starts the engine (`/run/bench-proxy.started`) to the first answered `GET /1k` over TLS, polled every 5 ms on the proxy; reload records the reload command's own time beside the error count. |
 | O2 rule update under load | `ruleupdate.sh` (wafi and nginx; a rule added and the engine reloaded) | done |
 | O4 one-hour soak | `soak.sh` (asked for by name: `all.sh soak`; wafi and nginx) | done |
 | L1 LLM streaming | `llm.sh`, `llm.py` (`UNIQUE=1`: a different prompt each time) | done |

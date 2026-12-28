@@ -307,6 +307,8 @@ if [ -n "$CPUSET" ]; then
   PIN=(taskset -c "$CPUSET"); AFFINITY=(-p "CPUAffinity=${CPUSET//,/ }")
   THREADS=$(taskset -c "$CPUSET" nproc)
 fi
+# The moment the engine is started, for start-up timing (eval/ops.sh).
+date +%s.%N > /run/bench-proxy.started
 case "$1" in
   wafi|wafi-*) setsid nohup "${PIN[@]}" wafi-gateway serve --config "/etc/bench/$1.toml" < /dev/null > "/var/log/bench-$1.log" 2>&1 & ;;
   nginx|nginx-*) "${PIN[@]}" nginx -c "/etc/bench/$1.conf" < /dev/null > /dev/null 2>&1 ;;
