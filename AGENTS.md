@@ -212,6 +212,11 @@ Scripts (each documents its usage at the top):
 | `scripts/bench/rig.sh up|gateway|down` | three-VM rig (gateway D4s_v5, client D8s_v5 with wrk/h2load, nginx backend) for end-to-end runs against nginx; `scripts/package-gateway.sh` builds the tarball |
 | `scripts/bench/run.py`, `xdp.py` | drive the rig |
 | `fuzz/vm.sh start|status|fetch|delete` | long fuzz campaigns on a big Spot VM (e.g. D48s_v5) |
+| `scripts/ci/vm.sh <label> <worktree> <step>...` | the gates (`test suites crs clippy fmt compare:… bench:…`, `scripts/ci/gates.sh`) of a worktree on the build VM (`build-sea`, 10.0.0.5, Spot D48ds_v5, started on demand by `vm-ensure.sh`); report in `~/wafi-work/verify/build-sea/<label>/` |
+| `scripts/ci/vm-cargo.sh <worktree> [--fetch p] -- <args>` | any cargo command on the build VM; `--fetch` copies artifacts back |
+| `scripts/ci/build-bin.sh`, `scripts/ci/cg.sh` | a release `wafi-gateway` of a worktree; callgrind instructions of `tools/compare` benches, on the build VM |
+| `scripts/ci/rig-lease.sh acquire|renew|release|list` | lease a proxy rig from the shared pool (`scripts/bench/proxies/up.sh`) while measuring |
+| `scripts/ci/vm-idle.sh`, `scripts/ci/rig-idle.sh` (cron) | deallocate the build VM after 20 idle minutes and unleased quiet rigs; `scripts/ci/build-vm-up.sh` recreates the build VM. All: docs/build-and-rigs.md |
 
 CPU families and which VM series to use for each: docs/azure-vm-sizes.md
 (Intel Ice Lake Dv5, Emerald Rapids Dsv6 with AMX, Granite Rapids Dsv7;

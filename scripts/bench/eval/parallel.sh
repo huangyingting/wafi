@@ -12,7 +12,7 @@
 # scorecard can show the rigs' spread.
 #
 # Rigs are a shared pool: NRIGS of them (6) are leased with LEASE
-# (~/wafi-work/ci/rig-lease.sh; owner LEASE_OWNER), renewed while the run
+# (scripts/ci/rig-lease.sh; owner LEASE_OWNER), renewed while the run
 # lasts and released at the end, however it ends. RIGS="n ..." uses those
 # rigs as they are instead (the caller holds them).
 #
@@ -41,7 +41,7 @@ SCENARIOS=("$@")
 OUT=${OUT:-$HOME/wafi-work/reports/eval/parallel-$(date -u +%Y%m%d-%H%M)}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-LEASE=${LEASE:-$HOME/wafi-work/ci/rig-lease.sh} LEASE_OWNER=${LEASE_OWNER:-eval-parallel-$$}
+LEASE=${LEASE:-$(cd "$EVAL/../../ci" && pwd)/rig-lease.sh} LEASE_OWNER=${LEASE_OWNER:-eval-parallel-$$}
 LEASED=() JOBS=()
 # Waits for this step's jobs only (a bare wait would wait for the renewer).
 wait_jobs() { [ ${#JOBS[@]} -eq 0 ] || wait "${JOBS[@]}"; JOBS=(); }
