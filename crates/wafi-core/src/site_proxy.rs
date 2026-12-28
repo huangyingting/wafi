@@ -3477,11 +3477,14 @@ mod tests {
         let words = "alpha order delivery customer note please call before the weekend ";
         let message = Message::Text(format!(r#"{{"q":"{}"}}"#, words.repeat(60_000)));
         let ticks = Arc::new(AtomicUsize::new(0));
+        // A tick each time the runtime gets to it, not each millisecond: how
+        // long the inspection takes depends on the machine (under 5 ms on a
+        // fast one), whether the core is free while it runs does not.
         let ticker = {
             let ticks = Arc::clone(&ticks);
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    tokio::task::yield_now().await;
                     ticks.fetch_add(1, Ordering::Relaxed);
                 }
             })
@@ -3496,10 +3499,6 @@ mod tests {
         let inline_time = started.elapsed();
         let inline_ticks = ticks.load(Ordering::Relaxed) - before;
         assert_eq!(inline_ticks, 0, "inline took {inline_time:?}");
-        assert!(
-            inline_time >= Duration::from_millis(5),
-            "inspection too quick to tell: {inline_time:?}"
-        );
         // On the WAF's threads it runs meanwhile.
         let started = std::time::Instant::now();
         let before = ticks.load(Ordering::Relaxed);
