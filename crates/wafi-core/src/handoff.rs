@@ -348,7 +348,9 @@ pub fn request_reload(pid: i32) -> anyhow::Result<String> {
     }
     let deadline = std::time::Instant::now() + READY_TIMEOUT + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(200));
+        // A stat every 10 ms: a handoff takes a few hundred ms, and a 200 ms
+        // poll added up to 200 ms (100 on average) to every reload command.
+        std::thread::sleep(Duration::from_millis(10));
         let modified = std::fs::metadata(&status).and_then(|m| m.modified()).ok();
         if modified.is_some() && modified != before {
             let outcome = std::fs::read_to_string(&status)?.trim().to_string();

@@ -667,3 +667,60 @@ servers, tokio-rustls and the upstream pool. Moving to completion-based
 I/O, with owned buffers, means rewriting all of them. Not worth it now;
 revisit if softirq and syscalls, not user space, become what limits the
 gateway.
+
+## 23. Start-up, reloads and idle connections (issue #120, 2026-12-28)
+
+Measured on rig 4 of `scripts/bench/proxies` (D4s_v5 proxy) with
+`scripts/bench/eval/{ops,conns,backend}.sh`, before (`5047ae5`) and after:
+
+| | before | after | nginx, same rig |
+| --- | ---: | ---: | ---: |
+| O3 start-up to the first answer | 60–63 ms | 19–25 ms | 169 ms (one run; 37 ms in the clean run) |
+| O1 reload command (over ssh) | 1.01–1.02 s | 0.80–0.84 s | 0.83 s |
+| O1 requests failed across reloads | 0 | 0 | 334 (one run) |
+| P5 memory an idle TLS connection, 10k / 50k | 17.2 / 16.9 KiB | 16.8 / 16.3 KiB | 16 / 15 KiB |
+| R5 flapping upstream, failed during the trouble | 100% | 2.6% | (99% in the clean run) |
+| R5 blackholed upstream, failed during the trouble | 3.4% | 0.0% | (0.0%) |
+
+**Start-up was aws-lc's entropy, not ours.** A profile of the start-up
+(`perf record` from `exec` to the first answer) showed the main thread
+busy for 11 ms of 46, and a second thread hashing for 41 ms: aws-lc seeds
+its random generator from CPU jitter entropy, and the TLS set-up (the
+session ticket keys) waited for it. Seeding it early on its own thread had
+not helped, because start-up itself needs random bytes. aws-lc can seed
+from the kernel instead (`getrandom`, with RDRAND/RNDR mixed in: what
+BoringSSL and OpenSSL do, and what aws-lc itself does in VMs that support
+it); `.cargo/config.toml` sets `AWS_LC_SYS_NO_JITTER_ENTROPY=1` for every
+build of the workspace. Locally, start-up fell from 52–57 ms to 17–21 ms.
+
+**The reload command** checked the configuration before signalling the
+gateway (a second load, the WAF rules included, in series with the new
+process's own) and polled the outcome every 200 ms. The new process loads
+and checks the configuration itself, and a failure leaves the old one
+serving, so the command now signals first and runs the check only to
+explain a failure; it polls every 10 ms. Locally a reload takes 16–26 ms
+instead of 209. On the rig most of the 0.8 s is ssh and sudo, for nginx as
+well.
+
+**An upstream that restarts** (connection refused, reset or timed out:
+nothing was sent) is now waited for, with backoff, up to
+`upstream_pool.connect_patience_ms` (5 s by default; docs/gateway.md),
+unless the request can fail over to another upstream, which it does at
+once. The requests sent while the upstream was down waited instead of
+failing: R5's flap case went from 100% failed to 2.6% (HAProxy, which
+queues and retries, 1.9%), with the waits HAProxy shows too (10.6 s for
+the longest, the requests queued behind the 64 probe connections).
+Instructions per request (`alloc_per_request`, callgrind): plain 48,762 →
+48,768, waf-get 537,120 → 539,307 (+0.4%).
+
+**Idle connections.** Each connection's task kept room for the
+ALPN-less sniffing path (the stream and its buffer) whatever the protocol;
+that path is boxed now, which saved about 1.4 KB a connection. What is left
+is mostly rustls: `ServerConnection` is 1,168 bytes, and its receive buffer
+(`DeframerVecBuffer`, 4 KiB once a record has arrived) is never released,
+even when the connection is idle and the buffer empty. nginx frees
+OpenSSL's buffers on idle connections (`SSL_MODE_RELEASE_BUFFERS`). Closing
+the gap needs rustls to release an empty buffer (an upstream change), its
+unbuffered API (`UnbufferedServerConnection`, our own buffers, released
+when idle), or our own record layer after the handshake, as the kTLS
+hand-over does with the extracted secrets.
