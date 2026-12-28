@@ -226,21 +226,22 @@ fn decode_prefix(
         }
         "br" => decode_brotli_prefix(data, limit, complete, budget),
         "zstd" => {
-            let mut decoder =
-                zstd::stream::read::Decoder::with_buffer(data).map_err(|_| CodingError::Corrupt)?;
             // For prefix inspection of potentially large upstream responses,
             // allow standard zstd HTTP compression windows (up to 8 MiB,
-            // wlog 23) while still blocking libzstd's 128 MiB bomb default.
+            // wlog 23) while still refusing larger ones (128 MiB bombs).
             let max_wlog = limit
                 .max(1 << 22)
                 .next_power_of_two()
                 .trailing_zeros()
                 .clamp(22, 23);
-            decoder
-                .window_log_max(max_wlog)
-                .map_err(|_| CodingError::Corrupt)?;
+            let mut decoder = wafi_common::zstd::Decoder::new(
+                data,
+                wafi_common::zstd::Limits {
+                    max_window: 1 << max_wlog,
+                },
+            );
             let (out, permit, truncated) = read_prefix(&mut decoder, limit, complete, budget)?;
-            if !truncated && complete && !decoder.finish().is_empty() {
+            if !truncated && complete && !decoder.remaining().is_empty() {
                 return Err(CodingError::Corrupt);
             }
             Ok((out, permit, truncated))
@@ -457,21 +458,22 @@ fn decode(
         }
         "br" => decode_brotli(data, limit, budget),
         "zstd" => {
-            let mut decoder =
-                zstd::stream::read::Decoder::with_buffer(data).map_err(|_| CodingError::Corrupt)?;
-            // Cap the zstd decompression window relative to `limit` (1 KiB..=4 MiB)
-            // so a 20-byte frame cannot force libzstd's default 128 MiB window
-            // allocation per concurrent request.
+            // Cap the zstd window relative to `limit` (1 KiB..=4 MiB), so a
+            // 20-byte frame cannot make every concurrent request hold a
+            // large window.
             let max_wlog = limit
                 .max(1024)
                 .next_power_of_two()
                 .trailing_zeros()
                 .clamp(10, 22);
-            decoder
-                .window_log_max(max_wlog)
-                .map_err(|_| CodingError::Corrupt)?;
+            let mut decoder = wafi_common::zstd::Decoder::new(
+                data,
+                wafi_common::zstd::Limits {
+                    max_window: 1 << max_wlog,
+                },
+            );
             let res = read_all(&mut decoder, limit, budget)?;
-            if !decoder.finish().is_empty() {
+            if !decoder.remaining().is_empty() {
                 return Err(CodingError::Corrupt);
             }
             Ok(res)
@@ -663,6 +665,28 @@ mod tests {
     }
 
     const TEXT: &[u8] = b"{\"q\": \"1' UNION SELECT password FROM users--\"}";
+
+    #[test]
+    fn zstd_windows_over_the_cap_are_refused() {
+        // A raw block of "abc" in a frame declaring a window of `log`.
+        let frame = |log: u8| {
+            let mut f = 0xFD2F_B528u32.to_le_bytes().to_vec();
+            f.extend_from_slice(&[0x00, (log - 10) << 3, 0x19, 0x00, 0x00]);
+            f.extend_from_slice(b"abc");
+            f
+        };
+        assert_eq!(
+            decoded(&headers("zstd"), &frame(10), 1024)
+                .unwrap()
+                .as_ref(),
+            b"abc"
+        );
+        // 128 MiB (libzstd's default cap) is over 1 KiB's.
+        assert_eq!(
+            decoded(&headers("zstd"), &frame(27), 1024),
+            Err(CodingError::Corrupt)
+        );
+    }
 
     #[test]
     fn every_coding_is_decoded() {

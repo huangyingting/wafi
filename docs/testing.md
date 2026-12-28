@@ -54,6 +54,7 @@ directory.
 | date and glob cases | HTTP dates, globs | `wafi-common/tests/ext_tools.rs` |
 | MaxMind-DB test-data and bad-data | MMDB reader | `wafi-core/tests/ext_maxmind.rs` |
 | safetensors header cases | safetensors reader | `wafi-guard/tests/ext_safetensors.rs` |
+| zstd v1.5.7 golden files, 300 decodecorpus frames | zstd decoder (against libzstd and the originals) | `tools/compare/tests/zstd.rs` |
 
 ```bash
 scripts/testdata/fetch.sh                      # every suite into ~/wafi-work/testdata
@@ -290,6 +291,7 @@ What the external suites cover (pinned in `scripts/testdata/fetch.sh`):
 | MaxMind-DB test and bad data | 10,974 + 102 hostile files | no panic, no hang |
 | yaml-test-suite | 402 | 253 + 43 correctly refused; YAML 1.2 differences documented |
 | CPython fnmatch, Go `net/http` dates, safetensors, hiredis reader, DNS RFCs | 647 / 18 / 31 / 32 / 15 | all but documented deviations |
+| zstd golden files and decodecorpus frames (2026-12-28) | 7 + 300 | all agree with libzstd 1.5.7; the 300 decode to their originals |
 
 Deliberate differences from the replaced crates and the suites, each with
 its reason: tools/compare/README.md and the `.known` files. Not covered yet:

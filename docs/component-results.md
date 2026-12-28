@@ -192,6 +192,51 @@ compare that chooses the path (66 → 69 instructions). The SIMD paths are
 unchanged; against memchr they still trail on 16–64 B absent searches and
 on `byte_iter` counting spaces (pre-existing).
 
+## zstd decoding (`wafi_common::zstd`, #137)
+
+Replaces libzstd 1.5.7 (the `zstd` crate 0.14.4, C through `zstd-sys`) for
+`Content-Encoding: zstd` request bodies; the crate still encodes responses.
+Conformance: tools/compare/tests/zstd.rs (equal output or the same refusal
+on generated, edited, cut and random frames, the zstd project's golden
+files and 300 decodecorpus frames) and the `zstd` fuzz target; the
+deliberate, fail-closed differences are listed in
+crates/wafi-common/src/zstd/mod.rs.
+
+**Speed: not yet faster.** The gateway's path (a `Read` drained 8 KiB at a
+time, 8 MiB window cap), build VM (Xeon 8370C), 2026-12-28, time ours /
+libzstd's (above 1 is slower):
+
+| Body | 1 KiB | 16 KiB | 128 KiB | 1 MiB | 4 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JSON, level 3 / 19 | 1.19 / 1.07 | 1.66 / 1.65 | 1.90 / 1.98 | 2.03 / 1.93 | 2.10 / 1.91 |
+| logs, level 3 / 19 | 1.17 / 1.12 | 1.61 / 1.71 | 1.95 / 2.02 | 1.93 / 2.00 | 2.12 / 1.99 |
+| noise (Huffman literals), level 3 / 19 | **0.84 / 0.84** | 1.31 / 1.41 | 1.41 / 1.50 | 1.43 / 1.53 | 1.61 / 1.50 |
+
+Neither side uses CPU-specific code of its own choosing at run time here
+except libzstd's BMI2 assembly Huffman loop (`huf_decompress_amd64.S`), so
+`WAFI_SIMD=portable` changes nothing on our side. Why libzstd is faster, and
+the next steps:
+- Literals: it picks per table between one symbol a lookup (as ours) and
+  two (`HUF_decompress4X2`, a double-symbol table), and runs the
+  four-stream loop in assembly with five symbols a reload. Ours does one
+  symbol a lookup, four a reload (a sentinel-bit loop like its C one).
+- Sequences: it decodes and executes each sequence in one pass (and
+  prefetches matches in its long-offset variant); ours decodes a block's
+  sequences into a list, then executes them. Its copies are 16/32-byte
+  wildcopies into uninitialised output; ours zero the block's output first
+  (one `resize`, about 3% of the time) and copy 16-byte chunks with bounds
+  checks.
+- Per block: ours rebuilds the predefined tables and clones repeated ones.
+
+Measured after the first round (a container-based bit reader, the
+four-stream interleaved Huffman loop, code values baked into the sequence
+tables, unchecked reads far from the stream start, chunked copies): from
+up to 5× slower (Huffman literals) and 2.3× (sequences) to 1.1–2.1×.
+Request bodies are small (the 1 KiB case is within 20%, and faster for
+Huffman literals), and inspection is bounded by the body limit, so the
+replacement is kept on safety grounds (no C on the untrusted path,
+AGENTS.md §2) while the rest of the gap is worked on.
+
 ## JSON Schema (`json_schema`)
 
 Against jsonschema 0.67 with serde_json: faster in all 126 measured cases,

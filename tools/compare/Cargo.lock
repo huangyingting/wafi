@@ -3168,9 +3168,11 @@ dependencies = [
  "wafi-guard",
  "wafi-http",
  "wafi-http-types",
+ "wafi-inspect",
  "wafi-modsec",
  "wafi-runtime",
  "x509-parser",
+ "zstd",
 ]
 
 [[package]]
@@ -3202,7 +3204,9 @@ dependencies = [
  "wafi-http-body",
  "wafi-http-body-util",
  "wafi-http-types",
+ "wafi-inspect",
  "wafi-modsec",
+ "wafi-runtime",
  "zstd",
 ]
 
@@ -3265,6 +3269,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wafi-inspect"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "serde",
+ "wafi-common",
+]
+
+[[package]]
 name = "wafi-modsec"
 version = "0.20.0"
 dependencies = [
@@ -3276,6 +3290,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wafi-common",
+ "wafi-inspect",
 ]
 
 [[package]]

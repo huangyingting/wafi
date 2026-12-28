@@ -43,8 +43,11 @@ regex = "1"
 # The response cache (cache.rs): size-bounded, per-entry expiry.
 
 flate2 = "1"
-# Request bodies sent compressed are inspected decoded (coding.rs).
+# Request bodies sent compressed are inspected decoded (coding.rs; zstd
+# with wafi_common::zstd).
 brotli-decompressor = "6"
+# Encodes zstd responses only (compress.rs): request bodies are decoded by
+# wafi_common::zstd. zstd-sys (libzstd) is still linked for this.
 zstd = "0.14"
 brotli = "9"
 

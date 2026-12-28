@@ -2909,6 +2909,7 @@ dependencies = [
  "regex",
  "serde",
  "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]

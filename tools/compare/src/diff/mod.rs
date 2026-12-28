@@ -12,3 +12,4 @@ pub mod json;
 pub mod json_value;
 pub mod unicode;
 pub mod yaml;
+pub mod zstd;
