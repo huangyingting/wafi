@@ -1,7 +1,8 @@
 //! The orchestrator: runs stages in a cascade and combines their findings
 //! into one verdict (docs/performance-architecture.md §4).
 //!
-//! - Stages run cheapest first (their declared [`Cost`] on this request).
+//! - Stages run by [`Precedence`](crate::stage::Precedence), then cheapest
+//!   first (their declared [`Cost`] on this request) within one precedence.
 //! - A stage runs only while it can still change the outcome: once the
 //!   verdict is decided (blocked), or already holds a finding at or above
 //!   the stage's [`Stage::max_tier`], the rest is skipped.
@@ -137,16 +138,16 @@ impl Cascade {
 
     /// Run the cascade on `ir`.
     pub fn run(&self, ir: &Ir<'_>) -> Verdict {
-        let mut order: Vec<(Cost, usize)> = self
+        let mut order: Vec<(crate::stage::Precedence, Cost, usize)> = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| e.enabled)
-            .map(|(i, e)| (e.stage.cost(ir), i))
+            .map(|(i, e)| (e.stage.precedence(), e.stage.cost(ir), i))
             .collect();
         order.sort();
         let mut verdict = Verdict::empty();
-        for (_, i) in order {
+        for (_, _, i) in order {
             let stage = &self.entries[i].stage;
             if verdict.outcome == Outcome::Block
                 || verdict.highest.is_some_and(|t| t >= stage.max_tier())

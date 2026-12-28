@@ -103,6 +103,10 @@ and the modules.
   with bounded state: SSE events of an LLM response, multipart parts,
   NDJSON lines. Stages that cannot are given a buffered body within the
   limits, as now.
+- **Precedence, and checks that decide.** Stages carry a precedence;
+  cost orders stages only within one, so which stage's decision wins never
+  depends on costs. Besides scoring stages there are deciding checks that
+  may await and answer with the caller's own response (§10).
 - **One verdict.** Findings from every stage combine into one decision
   (score and tiers, as #114), one audit record and one metric family.
 
@@ -434,63 +438,105 @@ wafi-inspect stays free of the gateway:
   receive the value bytes, because the runtime cache keys by the whole
   value: a hash collision can never answer for another value.
 
-### The request-body checks as one pipeline
+### The request-body checks as a pipeline (final state)
 
-`site_proxy.rs` ran four request-body checks as two hand-written
-sequences, one for a read body and one for none. They are now one
-`BodyChecks` pipeline:
+`site_proxy.rs`'s four request-body checks run as a
+[`wafi_inspect::Pipeline`](../crates/wafi-inspect/src/pipeline.rs): each is
+a `Check` (`BodyCheck`) that says whether it is configured for the request,
+its precedence, and decides with a typed answer.
 
-| Order | Check | Runs when | Refusal |
+| Precedence | Check | Configured when | Decides |
 | --- | --- | --- | --- |
-| 1 | WAF body phase | the site's WAF is on (with no body read: only if the edge guard left the body phase pending) | the WAF's denial, `rejected:waf` |
-| 2 | JSON Schema (`[sites.schemas]`) | a schema matches the operation | 400, `rejected:schema` |
-| 3 | antivirus (`scan_uploads`) | a body was read and is scannable | 403 `rejected:malware`, or 503 when unavailable and not failing open |
-| 4 | API description | the operation has a body description | after the rest: 4xx `rejected:api` in block mode, recorded in detect mode |
+| 0 | WAF body phase | the site's WAF is on (with no body read: only if the edge guard left the body phase pending) | `Refuse`: the WAF's denial, `rejected:waf` |
+| 1 | JSON Schema (`[sites.schemas]`) | a schema matches the operation | `Refuse`: 400, `rejected:schema` |
+| 2 | antivirus (`scan_uploads`) | a body was read and is scannable | `Refuse`: 403 `rejected:malware`, or 503 when unavailable and not failing open |
+| 3 | API description | the operation has a body description | `Note`: acted on after the rest (refused in block mode, recorded in detect mode) |
 
-- **Behaviour:** only configured checks run. The first refusal answers and
-  the rest do not run. Each check keeps its response, audit event, log
-  outcome and compute-pool placement.
-- **Proof:** an old and a new gateway ran side by side on the full CRS
-  4.32 (with the body checks) and a schema-checked site. Results:
-  - 33,900 requests: BlazeHTTP's 33,877 samples, the WAF fixtures, and
-    schema, empty, no-body, large and offloaded bodies. Every one gave the
-    same status line and body.
-  - 44,637 request-log lines, including the CRS regression corpus through
-    go-ftw (5,408 stages): same status, outcome and WAF tag (the matched
-    rule).
-  - The gateway's own log lines: the same, once ids and timings are
-    removed.
-- **Gates:** all workspace tests, the ModSecurity suites (no new failures)
-  and CRS 5463/5463 pass.
+**What wafi-inspect gained for it** (§4 refined):
+- **Precedence classes.** `Stage::precedence()` and `Check::precedence()`.
+  Both the scoring `Cascade` and the deciding `Pipeline` order by
+  precedence, then cost, then declaration order. So cost never changes
+  which stage's decision wins: when two checks would refuse, the
+  higher-precedence one's response, audit event and log outcome answer.
+  The gateway's precedence is the order it has always used (the owner's
+  decision, 2026-12-28).
+- **Checks that decide and may await.** `Check<C>` returns a
+  `Decision`: `Allow`, `Refuse(R)` (the caller's answer; the rest do not
+  run), `Note(R)` (acted on after the rest), or `Findings` (scored by the
+  `VerdictPolicy`; a blocking score ends the run). `check` is async (`impl
+  Future + Send`): the antivirus awaits clamd, the others await their
+  compute-pool placement.
+- **Nothing boxed or allocated per run.** The pipeline is generic over the
+  check type, so the gateway's checks are one enum dispatched statically.
+  The run order is sorted on the stack, and the checks that ran are a
+  bitmask.
 
-Instructions per request (callgrind, build VM, `alloc_per_request`), before
-(af100e9) and after:
+**Parse once.**
+- The IR can adopt the WAF's parse: `wafi_modsec::Transaction::
+  into_request_model()` hands over the request model the transaction
+  built, and `wafi_inspect::Ir::with_model(config, request, model)` serves
+  it to every later stage. It covers arguments, cookies, body arguments,
+  errors, multipart flags, and the processor a `ctl:requestBodyProcessor`
+  forced.
+- This direction (the transaction parses; the IR adopts) rather than the
+  IR parsing and feeding the transaction keeps every ModSecurity decision
+  where it was made: `ctl:requestBodyProcessor`, `ctl:requestBodyAccess`,
+  the limits and their actions, body errors, `MULTIPART_*` flags,
+  `SecUpload*` file writes, XML documents for `XML:` targets. So the WAF's
+  verdicts cannot drift, and the security machine's parser fixes keep one
+  call path.
+- `crates/wafi-modsec/tests/inspect_wiring.rs` checks, for 3,000 generated
+  bodies under 5 configurations, that an IR adopting the transaction's
+  model lists the same values (source, name, text) and body error as the
+  IR's own parse.
+- **No gateway check reads the IR yet**, so the gateway does not build one
+  (and pays nothing). The first check that does (the semantic engine,
+  docs/waf-semantic-engine.md) takes the WAF transaction's model at the WAF
+  check.
+- The JSON Schema and API-description checks stay on their own readers.
+  The IR holds ModSecurity's flattened arguments, not a JSON document;
+  the schema validator reads numbers exactly from the document itself.
+  Feeding them from the IR would change results.
+- **Not moved: the WAF's request-header phase.** It runs in the edge guard
+  before the body is read, so it can refuse without reading one. It is a
+  separate point in the request, not a stage of the body pipeline.
+- **Found while doing this: a second parse that remains.** The response
+  phases (`Waf::check_response`) replay phases 1 and 2, re-parsing the
+  request body, when response inspection is on. Keeping the body-phase
+  transaction (or its model) for the response would remove it; recorded on
+  #138.
+
+**Proof of identity**: an old (`5047ae5`) and a new gateway side by side,
+same configuration (CRS 4.32 with the body checks; a JSON-Schema site).
+
+| Compared | What | Result |
+| --- | --- | --- |
+| responses | status line and body hash of 33,900 requests: BlazeHTTP's 33,877 samples, the WAF fixtures, and schema, empty, no-body, large and offloaded bodies | identical (28,244 × 200, 5,429 × 403, 227 × 400) |
+| request log | 39,326 lines (the requests above, then the CRS regression corpus through go-ftw), ids and timings removed | identical, incl. outcome and the WAF's matched rule |
+| CRS corpus | go-ftw's per-stage results (5,521 stages) | identical |
+| gateway log | 8,744 lines, timestamps, ids and ports removed | identical |
+
+Gates: workspace tests, the ModSecurity suites (no new failures), CRS
+5463/5463, clippy and fmt.
+
+Instructions per request (callgrind on the build VM, `alloc_per_request`),
+before (`5047ae5`) and after, both built with symbols kept (`strip=false`,
+line tables) so the two builds are of one kind:
 
 | Mode | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| plain | 48,894 | 48,816 | −0.16% |
-| waf-get | 544,688 | 542,147 | −0.47% |
-| waf-sites | 571,776 | 569,064 | −0.47% |
-| waf-large (19 KB form, offloaded) | 18,049,807 | 18,041,790 | −0.04% |
+| plain | 48,639 | 48,664 | +0.05% |
+| waf-get | 538,495 | 542,789 | +0.80% |
+| waf-json | 612,015 | 614,708 | +0.44% |
+| waf-sites | 568,176 | 568,130 | −0.01% |
+| waf-large (19 KB form, offloaded) | 18,073,896 | 18,047,679 | −0.15% |
 
-**Why a fixed order, not wafi-inspect's cost-ordered `Cascade`:**
-1. **Precedence is behaviour.** When two checks would refuse, the order
-   decides which status, audit kind and log outcome the client and the
-   operator see. Today's order (WAF first) is kept. Moving to
-   cheapest-first is a product decision: the owner's.
-2. **The checks are async and answer in their own way.** The antivirus
-   talks to clamd over the network. Each check builds its own response and
-   audit event, and has its own overload answer. `Stage::inspect` is
-   synchronous and returns findings scored by a `VerdictPolicy`.
-3. **The WAF still parses for itself.** Until wafi-modsec reads its
-   arguments through the IR (the deduplication step), a WAF stage on the IR
-   would parse every body twice.
-
-To host these checks, wafi-inspect needs an async stage, or a stage that
-returns a typed decision (response, audit, outcome) beside its findings.
-It also needs precedence classes the cost order respects, and the WAF
-reading the IR. With those, `BodyChecks` becomes a `Cascade`
-configuration.
+Builds of one source differ by up to ±2.5% per mode between kinds
+(stripped against symbols kept: waf-get +1.5% stripped, −0.07% with
+symbols, for an earlier state of this change). Code placement after LTO
+moves costs inside wafi-modsec, so a before/after must compare builds of
+one kind. The body-check path's own cost did not move:
+`serve_request_direct`'s self cost is 1,130,017 instructions in both.
 
 ### Streaming
 
