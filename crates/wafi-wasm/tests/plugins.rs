@@ -421,12 +421,12 @@ async fn grpc_server() -> SocketAddr {
             let (socket, _) = listener.accept().await.unwrap();
             let drain = drain_rx.clone();
             tokio::spawn(async move {
-                let _ = wafi_http::h2::server::serve(
+                let _ = wafi_http::server::h2::serve(
                     socket,
                     &[],
-                    wafi_http::h2::server::H2ServerConfig::default(),
+                    wafi_http::server::h2::H2ServerConfig::default(),
                     drain,
-                    wafi_http::h2::server::NoopH2Hooks,
+                    wafi_http::server::h2::NoopH2Hooks,
                     grpc_handle,
                 )
                 .await;
@@ -437,7 +437,7 @@ async fn grpc_server() -> SocketAddr {
 }
 
 async fn grpc_handle(
-    request: http::Request<wafi_http::h2::server::H2RecvBody>,
+    request: http::Request<wafi_http::server::h2::H2RecvBody>,
 ) -> http::Response<wafi_http::Body> {
     let path = request.uri().path().to_string();
     let meta = request

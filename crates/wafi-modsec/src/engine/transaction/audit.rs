@@ -594,36 +594,18 @@ fn skip_xml_pe_ref(bytes: &[u8], i: usize) -> Option<usize> {
 }
 
 /// Precomputed last positions of XML declaration closing delimiters so
-/// unclosed quotes, brackets, comments, PIs, or `>` bail out in `O(1)` without
+/// unclosed comments, CDATA sections, or `>` bail out in `O(1)` without
 /// ever capping valid declaration scans or triggering `O(N^2)` rescans.
 struct XmlLastDelims {
     last_gt: Option<usize>,
-    last_rbracket: Option<usize>,
-    rbrackets_before_last_gt: usize,
-    last_dquote_before_last_gt: Option<usize>,
-    last_squote_before_last_gt: Option<usize>,
     last_comment_end: Option<usize>,
     last_cdata_end: Option<usize>,
 }
 
 impl XmlLastDelims {
     fn scan(raw: &[u8]) -> Self {
-        let last_gt = wafi_common::find::byte_rev(b'>', raw);
-        let (rbrackets_before_last_gt, last_dquote_before_last_gt, last_squote_before_last_gt) =
-            match last_gt {
-                Some(gt) => (
-                    wafi_common::find::byte_iter(b']', &raw[..gt]).count(),
-                    wafi_common::find::byte_rev(b'"', &raw[..gt]),
-                    wafi_common::find::byte_rev(b'\'', &raw[..gt]),
-                ),
-                None => (0, None, None),
-            };
         Self {
-            last_gt,
-            last_rbracket: wafi_common::find::byte_rev(b']', raw),
-            rbrackets_before_last_gt,
-            last_dquote_before_last_gt,
-            last_squote_before_last_gt,
+            last_gt: wafi_common::find::byte_rev(b'>', raw),
             last_comment_end: wafi_common::find::sub_rev(raw, b"-->"),
             last_cdata_end: wafi_common::find::sub_rev(raw, b"]]>"),
         }
@@ -819,11 +801,6 @@ fn skip_xml_declaration_bounded(
                         continue;
                     }
                     b'[' => {
-                        if delims.last_rbracket.is_none_or(|p| p <= k)
-                            || depth >= delims.rbrackets_before_last_gt
-                        {
-                            break;
-                        }
                         depth += 1;
                         k += 1;
                         continue;
@@ -868,14 +845,8 @@ fn skip_xml_declaration_bounded(
                     memo.visited.clear();
                     return Some(first_quoted_gt.map_or(k, |gt| gt + 1));
                 } else if b == b'"' {
-                    if delims.last_dquote_before_last_gt.is_none_or(|p| p <= k) {
-                        break;
-                    }
                     quote = Some(b'"');
                 } else if b == b'\'' {
-                    if delims.last_squote_before_last_gt.is_none_or(|p| p <= k) {
-                        break;
-                    }
                     quote = Some(b'\'');
                 }
                 k += 1;
@@ -916,23 +887,12 @@ fn skip_xml_declaration_bounded(
                 return Some(first_quoted_gt.map_or(k, |gt| gt + 1));
             }
             (None, b'"') if matches!(ext_mode, 1 | 2) => {
-                if delims.last_dquote_before_last_gt.is_none_or(|p| p <= k) {
-                    break;
-                }
                 quote = Some(b'"');
             }
             (None, b'\'') if matches!(ext_mode, 1 | 2) => {
-                if delims.last_squote_before_last_gt.is_none_or(|p| p <= k) {
-                    break;
-                }
                 quote = Some(b'\'');
             }
             (None, b'[') => {
-                if delims.last_rbracket.is_none_or(|p| p <= k)
-                    || depth >= delims.rbrackets_before_last_gt
-                {
-                    break;
-                }
                 ext_mode = 3;
                 depth += 1;
             }
@@ -943,6 +903,10 @@ fn skip_xml_declaration_bounded(
             _ => {}
         }
         k += 1;
+    }
+    if let Some(gt) = first_quoted_gt {
+        memo.visited.clear();
+        return Some(gt + 1);
     }
     memo.mark_visited_dead(raw.len());
     None
@@ -968,6 +932,7 @@ fn decode_xml_with_spans_inner(
     let delims = XmlLastDelims::scan(raw);
     let mut decl_memo = XmlDeclMemo::new(raw.len());
     let mut in_prolog = initial_in_prolog;
+    let mut embedded_doctype_tail: Option<usize> = None;
     let mut i = 0;
     while i < raw.len() {
         if raw[i..].starts_with(b"<![CDATA[") {
@@ -1040,10 +1005,10 @@ fn decode_xml_with_spans_inner(
             {
                 if is_prolog_doctype && end > i + 9 {
                     // Mirror `mask_xml_args_ascii_inner` and `request.rs`:
-                    // if a `>` appeared inside a prolog DOCTYPE, decode the
-                    // embedded tail in a non-prolog sub-pass (depth 1, O(N))
-                    // so `sanitiseMatched` still redacts entity-encoded secrets
-                    // smuggled after that `>`.
+                    // if a `>` appeared inside a prolog DOCTYPE, record the
+                    // earliest embedded tail for a single non-prolog pass
+                    // through EOF (`O(N)`) so `sanitiseMatched` redacts
+                    // entity-encoded secrets both inside and spanning `end`.
                     let search_end = if raw.get(end - 1) == Some(&b'>') {
                         end - 1
                     } else {
@@ -1052,18 +1017,8 @@ fn decode_xml_with_spans_inner(
                     if search_end > i + 9 {
                         if let Some(rel) = wafi_common::find::byte(b'>', &raw[i + 9..search_end]) {
                             let sub_start = i + 9 + rel + 1;
-                            if sub_start < end {
-                                let (sub_dec, sub_spans) = decode_xml_with_spans_inner(
-                                    &raw[sub_start..end],
-                                    ws_mode,
-                                    false,
-                                );
-                                decoded.extend_from_slice(&sub_dec);
-                                spans.extend(
-                                    sub_spans
-                                        .into_iter()
-                                        .map(|(s, e)| (s + sub_start, e + sub_start)),
-                                );
+                            if sub_start < raw.len() {
+                                embedded_doctype_tail.get_or_insert(sub_start);
                             }
                         }
                     }
@@ -1207,6 +1162,17 @@ fn decode_xml_with_spans_inner(
         decoded.push(raw[i]);
         spans.push((i, i + 1));
         i += 1;
+    }
+    if let Some(sub_start) = embedded_doctype_tail {
+        decoded.push(b'\n');
+        spans.push((0, 0));
+        let (sub_dec, sub_spans) = decode_xml_with_spans_inner(&raw[sub_start..], ws_mode, false);
+        decoded.extend_from_slice(&sub_dec);
+        spans.extend(
+            sub_spans
+                .into_iter()
+                .map(|(s, e)| (s + sub_start, e + sub_start)),
+        );
     }
     (decoded, spans)
 }
@@ -1764,6 +1730,8 @@ fn find_all_multipart_content_types<'a>(content_types: &'a [String]) -> Vec<&'a 
     };
     let emit_monotonic = |ct: &'a str, parts: &[&'a str], push_unique: &mut dyn FnMut(&'a str)| {
         let base_ptr = ct.as_ptr() as usize;
+        let mut emitted_first_tail = false;
+        let mut last_tail_start: Option<usize> = None;
         let mut idx = 0;
         while idx < parts.len() {
             let trimmed = parts[idx].trim();
@@ -1780,25 +1748,63 @@ fn find_all_multipart_content_types<'a>(content_types: &'a [String]) -> Vec<&'a 
                     let end_off =
                         (parts[end_idx].as_ptr() as usize - base_ptr) + parts[end_idx].len();
                     if let Some(span) = ct.get(start_off..end_off) {
-                        let span_trimmed = span.trim();
-                        push_unique(span_trimmed);
-                        // If a quoted comma-boundary was split before a
-                        // trailing `,multipart/...`, also emit up to EOF.
-                        if end_idx + 1 < parts.len()
-                            && span_trimmed.bytes().filter(|&b| b == b'"').count() % 2 == 1
+                        push_unique(span.trim());
+                    }
+                }
+                // If another `multipart/...` piece follows in the same header,
+                // keep `O(L)` total emitted bytes while preserving boundaries
+                // containing `,multipart/...` (unquoted, single-quoted, or
+                // paired with earlier quotes) for backends that do not split
+                // `Content-Type` on `,`:
+                //  1. Emit the full suffix `ct[start_off..]` only for the
+                //     first and last such segments (`<= 2 * L` bytes).
+                //  2. Emit a bounded local join across the immediately
+                //     following `multipart/...` segment(s) (extending up to 4
+                //     segments while quotes are unbalanced or the joined piece
+                //     has no `=`), guaranteeing `O(L)` total bytes even on
+                //     500+ comma-folded headers.
+                if end_idx + 1 < parts.len() {
+                    if !emitted_first_tail {
+                        push_unique(ct[start_off..].trim());
+                        emitted_first_tail = true;
+                    } else if trimmed.contains('=') || last_tail_start.is_none() {
+                        last_tail_start = Some(start_off);
+                    }
+                    let mut join_end = end_idx;
+                    let mut joined_mps = 0usize;
+                    while join_end + 1 < parts.len() && joined_mps < 4 {
+                        let next_mp = join_end + 1;
+                        let mut seg_end = next_mp;
+                        while seg_end + 1 < parts.len()
+                            && !super::is_multipart_content_type(parts[seg_end + 1].trim())
                         {
-                            push_unique(ct[start_off..].trim());
+                            seg_end += 1;
+                        }
+                        let seg_end_off =
+                            (parts[seg_end].as_ptr() as usize - base_ptr) + parts[seg_end].len();
+                        join_end = seg_end;
+                        joined_mps += 1;
+                        if let Some(span) = ct.get(start_off..seg_end_off) {
+                            let s = span.trim();
+                            push_unique(s);
+                            let odd_dq = s.bytes().filter(|&b| b == b'"').count() % 2 == 1;
+                            let odd_sq = s.bytes().filter(|&b| b == b'\'').count() % 2 == 1;
+                            let next_is_bare = !parts[next_mp].contains('=');
+                            if !odd_dq && !odd_sq && !next_is_bare {
+                                break;
+                            }
+                        } else {
+                            break;
                         }
                     }
-                } else if end_idx + 1 < parts.len()
-                    && trimmed.bytes().filter(|&b| b == b'"').count() % 2 == 1
-                {
-                    push_unique(ct[start_off..].trim());
                 }
                 idx = end_idx + 1;
             } else {
                 idx += 1;
             }
+        }
+        if let Some(start_off) = last_tail_start {
+            push_unique(ct[start_off..].trim());
         }
     };
 
@@ -7831,6 +7837,7 @@ fn mask_xml_args_ascii_inner(
     let delims = XmlLastDelims::scan(&out);
     let mut decl_memo = XmlDeclMemo::new(out.len());
     let mut in_prolog = initial_in_prolog;
+    let mut embedded_doctype_tail: Option<usize> = None;
     // Stack of `(full_name_lower, local_name_lower, masked_subtree)`.
     let mut stack: Vec<(String, String, bool)> = Vec::new();
     // Count of open ancestors with a namespace prefix (`full_name != local_name`)
@@ -7924,9 +7931,12 @@ fn mask_xml_args_ascii_inner(
                         // If a `>` appeared inside a prolog DOCTYPE (quoted
                         // literal, comment/PI, or bogus internal subset),
                         // HTML5/lenient parsers close the DOCTYPE there and
-                        // expose following elements. Run a non-prolog sub-pass
-                        // (depth 1, strictly O(N)) over `[first_gt + 1..end]`
-                        // and union its `*` masks into `out`.
+                        // expose following elements — including elements opened
+                        // before `end` whose text or children extend past `end`.
+                        // Record the earliest embedded tail and union a single
+                        // non-prolog pass over `&raw[sub_start..]` at the end
+                        // (strictly O(N), full element-stack continuity, and
+                        // never mutates `out` under `decl_memo`).
                         let search_end = if out.get(end - 1) == Some(&b'>') {
                             end - 1
                         } else {
@@ -7937,19 +7947,8 @@ fn mask_xml_args_ascii_inner(
                                 wafi_common::find::byte(b'>', &out[i + 9..search_end])
                             {
                                 let sub_start = i + 9 + rel + 1;
-                                if sub_start < end {
-                                    let masked_sub = mask_xml_args_ascii_inner(
-                                        &out[sub_start..end],
-                                        matcher,
-                                        false,
-                                    );
-                                    for (o, &m) in
-                                        out[sub_start..end].iter_mut().zip(masked_sub.iter())
-                                    {
-                                        if m == b'*' {
-                                            *o = b'*';
-                                        }
-                                    }
+                                if sub_start < raw.len() {
+                                    embedded_doctype_tail.get_or_insert(sub_start);
                                 }
                             }
                         }
@@ -8115,6 +8114,14 @@ fn mask_xml_args_ascii_inner(
                 }
             }
             i = text_end;
+        }
+    }
+    if let Some(sub_start) = embedded_doctype_tail {
+        let masked_tail = mask_xml_args_ascii_inner(&raw[sub_start..], matcher, false);
+        for (o, &m) in out[sub_start..].iter_mut().zip(masked_tail.iter()) {
+            if m == b'*' {
+                *o = b'*';
+            }
         }
     }
     out

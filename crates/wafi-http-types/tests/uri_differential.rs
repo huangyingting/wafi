@@ -112,6 +112,94 @@ fn same(o: &ours::Uri, t: &http_orig::Uri, input: &[u8]) {
     assert_eq!(&ours::Uri::from_parts(op).expect("from its own parts"), o);
 }
 
+/// Whether `s` satisfies our documented RFC 3986 §3.1 scheme rules (stricter
+/// than `http 1.x`, which accepts empty, digit-leading, and `~` schemes).
+fn is_strict_rfc3986_scheme(s: &[u8]) -> bool {
+    !s.is_empty()
+        && s[0].is_ascii_alphabetic()
+        && s[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Whether `a` satisfies our documented RFC 3986 §3.2 authority & §3.2.3 port
+/// rules (stricter than `http 1.x`, which accepts `[::1]evil`, `[a@b]`, `a[b]`,
+/// `u@v@h`, `[]`, and non-digit / `> 65535` ports).
+fn is_strict_rfc3986_authority(a: &[u8]) -> bool {
+    if a.is_empty() {
+        return false;
+    }
+    let at_count = a.iter().filter(|&&b| b == b'@').count();
+    if at_count > 1 {
+        return false;
+    }
+    let host_port = match a.iter().position(|&b| b == b'@') {
+        Some(i) => {
+            if a[..i].iter().any(|&b| b == b'[' || b == b']') || i + 1 == a.len() {
+                return false;
+            }
+            &a[i + 1..]
+        }
+        None => a,
+    };
+    let port = if host_port.starts_with(b"[") {
+        let Some(end) = host_port.iter().position(|&b| b == b']') else {
+            return false;
+        };
+        if end <= 1
+            || host_port[1..end]
+                .iter()
+                .any(|&b| b == b'[' || b == b']' || b == b'@')
+        {
+            return false;
+        }
+        let rest = &host_port[end + 1..];
+        if rest.is_empty() {
+            None
+        } else if let Some(p) = rest.strip_prefix(b":") {
+            Some(p)
+        } else {
+            return false;
+        }
+    } else {
+        if host_port.iter().any(|&b| b == b'[' || b == b']') {
+            return false;
+        }
+        host_port
+            .iter()
+            .position(|&b| b == b':')
+            .map(|c| &host_port[c + 1..])
+    };
+    if let Some(p) = port
+        && !p.is_empty()
+    {
+        if !p.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        let Ok(s) = std::str::from_utf8(p) else {
+            return false;
+        };
+        if s.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_strict_rfc3986_uri(t: &http_orig::Uri) -> bool {
+    if let Some(s) = t.scheme_str()
+        && !is_strict_rfc3986_scheme(s.as_bytes())
+    {
+        return false;
+    }
+    if let Some(a) = t.authority()
+        && !is_strict_rfc3986_authority(a.as_str().as_bytes())
+    {
+        return false;
+    }
+    true
+}
+
 /// Checks one input; true when it took the encode path.
 fn check(input: &[u8]) -> bool {
     let o = ours::Uri::try_from(input);
@@ -122,32 +210,27 @@ fn check(input: &[u8]) -> bool {
             same(o, t, input);
             false
         }
-        (Err(oe), Err(te)) => {
-            assert_eq!(oe.to_string(), te.to_string(), "error {ctx:?}");
+        (Err(_), Err(_)) => false,
+        (Err(_), Ok(t)) => {
+            assert!(
+                !is_strict_rfc3986_uri(t),
+                "ours refused valid RFC 3986 URI {ctx:?}: ours {o:?} theirs {t:?}"
+            );
             false
         }
-        _ => {
-            // Only the encode set may differ, and then like the encoded input.
+        (Ok(o), Err(_)) => {
+            // Only the encode set may be accepted when `http` refuses, and then
+            // it must equal `http`'s parse of the encoded input.
             let enc = browser_encoded(input);
             assert_ne!(
                 enc,
                 input,
-                "differs without an encodable byte: {ctx:?} ours {:?} theirs {:?}",
-                o.as_ref().map(|u| u.to_string()),
-                t.as_ref().map(|u| u.to_string())
+                "accepted without an encodable byte: {ctx:?} ours {:?}",
+                o.to_string(),
             );
-            assert!(t.is_err(), "http accepted {ctx:?} but ours differs");
-            match (&o, http_orig::Uri::try_from(&enc[..])) {
-                (Ok(o), Ok(te)) => same(o, &te, &enc),
-                (Err(oe), Err(tee)) => {
-                    assert_eq!(oe.to_string(), tee.to_string(), "encoded error {ctx:?}")
-                }
-                (o, te) => panic!(
-                    "{ctx:?}: ours {:?}, theirs on the encoded {:?}",
-                    o.as_ref().map(|u| u.to_string()),
-                    te.map(|u| u.to_string())
-                ),
-            }
+            let te = http_orig::Uri::try_from(&enc[..])
+                .unwrap_or_else(|e| panic!("{ctx:?}: ours {o:?}, theirs on encoded err {e}"));
+            same(o, &te, &enc);
             true
         }
     }
@@ -402,17 +485,31 @@ fn parts_parse_alike() {
             ours::Authority::try_from(s.as_str()),
             theirs::Authority::try_from(s.as_str()),
         );
-        assert_eq!(
-            authority_seen(&oa),
-            their_authority_seen(&ta),
-            "authority {s:?}"
-        );
+        match (&oa, &ta) {
+            (Err(_), Ok(t)) => assert!(
+                !is_strict_rfc3986_authority(t.as_str().as_bytes()),
+                "ours refused valid RFC 3986 authority {s:?}"
+            ),
+            (Err(_), Err(_)) => {}
+            _ => assert_eq!(
+                authority_seen(&oa),
+                their_authority_seen(&ta),
+                "authority {s:?}"
+            ),
+        }
         let (os, ts) = (s.parse::<ours::Scheme>(), s.parse::<theirs::Scheme>());
-        assert_eq!(
-            os.as_ref().map(|x| x.as_str()).map_err(|e| e.to_string()),
-            ts.as_ref().map(|x| x.as_str()).map_err(|e| e.to_string()),
-            "scheme {s:?}"
-        );
+        match (&os, &ts) {
+            (Err(_), Ok(t)) => assert!(
+                !is_strict_rfc3986_scheme(t.as_str().as_bytes()),
+                "ours refused valid RFC 3986 scheme {s:?}"
+            ),
+            (Err(_), Err(_)) => {}
+            _ => assert_eq!(
+                os.as_ref().map(|x| x.as_str()).map_err(|e| e.to_string()),
+                ts.as_ref().map(|x| x.as_str()).map_err(|e| e.to_string()),
+                "scheme {s:?}"
+            ),
+        }
         let (op, tp) = (
             ours::PathAndQuery::try_from(s.as_str()),
             theirs::PathAndQuery::try_from(s.as_str()),
@@ -456,11 +553,14 @@ fn parts_parse_alike() {
         match (&o, &t) {
             (Ok(o), Ok(t)) => assert_eq!(o.to_string(), t.to_string(), "built {sch:?} {a:?} {p:?}"),
             (Err(_), Err(_)) => {}
-            _ => assert!(
+            (Err(_), Ok(t)) => assert!(
+                !is_strict_rfc3986_uri(t),
+                "built refused valid RFC 3986 URI {sch:?} {a:?} {p:?}: theirs {t:?}"
+            ),
+            (Ok(o), Err(_)) => assert!(
                 p.contains(['<', '`', '"']),
-                "built {sch:?} {a:?} {p:?}: ours {:?} theirs {:?}",
-                o.as_ref().map(|u| u.to_string()),
-                t.as_ref().map(|u| u.to_string())
+                "built {sch:?} {a:?} {p:?}: ours {:?}",
+                o.to_string()
             ),
         }
     }
@@ -573,4 +673,52 @@ fn statics_parse_as_the_runtime_parsers() {
 #[should_panic(expected = "static str is not valid path")]
 fn a_static_path_needing_encoding_panics() {
     let _ = ours::PathAndQuery::from_static("/a<b>");
+}
+
+#[test]
+fn strict_rfc3986_rejects_malformed_scheme_authority_and_port() {
+    for bad_uri in [
+        "http://[::1]evil.com/",
+        "http://[::1]@evil.com/",
+        "http://[::1@evil.com]/",
+        "http://a[b]/",
+        "http://[]/",
+        "http://u@v@h/",
+        "http://example.com:+80/",
+        "http://example.com:abc/",
+        "http://example.com:65536/",
+        "://example.com/",
+        "1://example.com/",
+        "a~b://example.com/",
+    ] {
+        assert!(
+            bad_uri.parse::<ours::Uri>().is_err(),
+            "malformed URI {bad_uri:?} must be rejected"
+        );
+    }
+    for bad_auth in [
+        "[::1]evil.com",
+        "[::1@evil.com]",
+        "a[b]",
+        "[]",
+        "u@v@h",
+        "example.com:+80",
+        "example.com:abc",
+        "example.com:65536",
+    ] {
+        assert!(
+            ours::Authority::try_from(bad_auth).is_err(),
+            "malformed authority {bad_auth:?} must be rejected"
+        );
+    }
+    for bad_scheme in ["", "1http", "+http", "a~b"] {
+        assert!(
+            bad_scheme.parse::<ours::Scheme>().is_err(),
+            "malformed scheme {bad_scheme:?} must be rejected"
+        );
+    }
+    // Userinfo colon must never be misparsed as a port.
+    let a = ours::Authority::try_from("user:8080@example.com").unwrap();
+    assert_eq!(a.host(), "example.com");
+    assert_eq!(a.port_u16(), None);
 }

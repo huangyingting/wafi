@@ -476,15 +476,18 @@ fn static_str_keys_fold_case_and_panic_when_invalid() {
     let mut m = ours::HeaderMap::new();
     m.insert("X-Upper", ours::HeaderValue::from_static("1"));
     assert_eq!(m.get("x-upper").unwrap(), "1");
-    assert!(
-        std::panic::catch_unwind(|| {
-            let mut m = ours::HeaderMap::new();
-            m.insert("bad name", ours::HeaderValue::from_static("1"));
-        })
-        .is_err()
-    );
-    assert!(m.try_entry("bad name").is_err());
-    assert!(m.get("bad name").is_none());
+    for bad in ["bad name", "x\0y", "\0"] {
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut m = ours::HeaderMap::new();
+                m.insert(bad, ours::HeaderValue::from_static("1"));
+            })
+            .is_err(),
+            "invalid static header name {bad:?} must panic"
+        );
+        assert!(m.try_entry(bad).is_err(), "{bad:?}");
+        assert!(m.get(bad).is_none(), "{bad:?}");
+    }
 }
 
 /// The most names a map holds, and the capacity it can be made with, are

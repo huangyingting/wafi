@@ -13,9 +13,10 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 wafi-http = { path = ".." }
 bytes = "1"
-http = "1"
-http-body = "1"
-http-body-util = "0.1"
+# WaFi's own HTTP types and body traits, as the workspace names them.
+http = { package = "wafi-http-types", path = "../../wafi-http-types" }
+http-body = { package = "wafi-http-body", path = "../../wafi-http-body" }
+http-body-util = { package = "wafi-http-body-util", path = "../../wafi-http-body-util" }
 tokio = { version = "1", features = ["rt", "io-util", "sync", "time", "macros"] }
 
 [[bin]]

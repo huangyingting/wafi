@@ -1,5 +1,5 @@
 //! Lightweight, security-hardened HTTP router, extractors, middleware, and
-//! server built directly on [`crate::h1::server`] and [`crate::body::Body`].
+//! server built directly on [`crate::server::h1`] and [`crate::body::Body`].
 //!
 //! Replaces `axum` / `axum::serve` across WaFi's control-plane and edge
 //! listeners with zero `hyper` / `axum` dependencies and `#![forbid(unsafe_code)]`.
@@ -24,8 +24,8 @@ use serde::de::DeserializeOwned;
 
 use crate::body::{Body, to_bytes};
 use crate::buf::ConnBuf;
-use crate::h1::server::{NoopHooks, ServerConfig};
-use crate::h2::server::{H2ServerConfig, NoopH2Hooks};
+use crate::server::h1::{NoopHooks, ServerConfig};
+use crate::server::h2::{H2ServerConfig, NoopH2Hooks};
 use crate::sse::{Event, Sse};
 
 /// HTTP request with WaFi's zero-boxing [`Body`].
@@ -1896,7 +1896,7 @@ where
                     };
 
                     if is_h2 {
-                        let _ = crate::h2::server::serve(
+                        let _ = crate::server::h2::serve(
                             tcp,
                             buf.filled(),
                             h2_cfg,
@@ -1919,7 +1919,7 @@ where
                         )
                         .await;
                     } else {
-                        let _ = crate::h1::server::serve(
+                        let _ = crate::server::h1::serve(
                             tcp,
                             buf,
                             h1_cfg,

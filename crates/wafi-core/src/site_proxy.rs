@@ -2877,7 +2877,7 @@ async fn websocket(
     };
     let Some(client_upgrade) = req
         .extensions_mut()
-        .remove::<wafi_http::h1::server::OnUpgrade>()
+        .remove::<wafi_http::server::h1::OnUpgrade>()
     else {
         log.finish(
             &app,

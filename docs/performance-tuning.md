@@ -458,14 +458,14 @@ clones for `host`, `peer_ip`, `request_id`, and `PoolKey`.
    portable fast path inline and reserving SIMD for `>= 16` bytes improved
    both portable and AVX2 paths.
 2. **Known-header O(1) lookup and single-pass hop-by-hop stripping
-   (`wafi-http/src/headers.rs`, `h1/client.rs`).**
+   (`wafi-http/src/headers.rs`, `client/h1.rs`).**
    `KnownHeader::to_header_name()` maps common headers straight to static
    `HeaderName` constants without hashing or byte validation;
    `to_header_map_stripped()` omits RFC 9110 §7.6.1 hop-by-hop headers and
    `Connection`-nominated headers during construction instead of inserting
    and removing them afterward (`send_proxied`).
 3. **Reusable per-connection header scratch & `Copy` `PoolKey`
-   (`wafi-http/src/h1/client.rs`, `h1/server.rs`).**
+   (`wafi-http/src/client/h1.rs`, `server/h1.rs`).**
    Each pooled `UpstreamConn` keeps its own `ParsedHeaders` Vec across
    requests; `PoolKey` uses `Copy` IDs instead of cloning `(String, u16)` on
    every checkout; Slowloris `header_deadline` is armed lazily only when a
@@ -536,17 +536,17 @@ Rust `async fn` trap:
 
 | Function (`poll` state machine) | Stack frame (Batch 1+2) | Stack probes (`0x1000`) | Code size | Why |
 |---|---:|---:|---:|---|
-| `h1::server::serve` | **19,704 B** | **5** | ~32 KB | Embedded `Fut` twice across `match stream_pump` arms |
+| `server::h1::serve` | **19,704 B** | **5** | ~32 KB | Embedded `Fut` twice across `match stream_pump` arms |
 | `sites::dispatch_direct` | **9,464 B** | **2** | ~18 KB | Embedded both `site_proxy` and unboxed cold cache/filter/handler closure |
 | `site_proxy::handle_inner` | **9,240 B** | **2** | **62 KB** | Unboxed files, gRPC, WebSocket, retries, body buffering, WAF, tracing |
 | `guard::guarded_inner` | **8,264 B** | **2** | **44 KB** | Unboxed rules, auth, API spec, challenge, WAF — despite **never yielding** on the hot path |
-| `h1::client::send_inner` | (inlined) | — | — | Unboxed `UpstreamConn::connect` (DNS + TCP + rustls handshake) + 2× `send_on_conn` + streaming write |
+| `client::h1::send_inner` | (inlined) | — | — | Unboxed `UpstreamConn::connect` (DNS + TCP + rustls handshake) + 2× `send_on_conn` + streaming write |
 
 Every keep-alive request pushed **~49 KB of stack frames** (larger than the
 32 KB L1 data cache!) with **11 stack-probe loops**, copying multi-KB
 future enums via `__memmove_avx_unaligned_erms` on every poll.
 
-In addition, `h1::server::read_request_head` created and dropped a fresh
+In addition, `server::h1::read_request_head` created and dropped a fresh
 `drain.changed()` future inside `tokio::select!` on every keep-alive
 request — registering and unlinking a waiter on Tokio's global `watch`
 `Notify` mutex **43,000 times per second** across cores.
@@ -554,7 +554,7 @@ request — registering and unlinking a waiter on Tokio's global `watch`
 **Fixes (Batch 3 & Batch 3b):**
 
 1. **Pin `drain_watch.wait_for(|&d| d)` once per connection** outside the
-   keep-alive loop in `wafi-http/src/h1/server.rs` (zero per-request mutex
+   keep-alive loop in `wafi-http/src/server/h1.rs` (zero per-request mutex
    or waker churn; instant graceful drain preserved).
 2. **Synchronous `try_guard_fast` in `wafi-core/src/guard.rs`.**
    Runs every applicable read-only security check synchronously (zero async
@@ -572,8 +572,8 @@ request — registering and unlinking a waiter on Tokio's global `watch`
    upstream TLS/auth, tracing, cookie LB) box to `#[cold] #[inline(never)]`
    helpers.
 4. **Box cold transport paths in `wafi-http`.**
-   `drive_streaming_handler` (`h1/server.rs`), `dial_and_send` and
-   `write_streaming_body` (`h1/client.rs`) are `#[cold] #[inline(never)]`
+   `drive_streaming_handler` (`server/h1.rs`), `dial_and_send` and
+   `write_streaming_body` (`client/h1.rs`) are `#[cold] #[inline(never)]`
    and invoked via `Box::pin(...)`, keeping DNS/TCP/rustls connect and
    streaming-body loops off the keep-alive hot path.
 

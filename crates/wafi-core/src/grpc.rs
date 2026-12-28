@@ -19,7 +19,7 @@ use http::{HeaderMap, HeaderValue, StatusCode, header};
 use http_body::Frame;
 use http_body_util::BodyExt;
 use wafi_http::Body;
-use wafi_http::h2::client::{H2Client, H2ClientConfig};
+use wafi_http::client::h2::{H2Client, H2ClientConfig};
 use wafi_http::router::Request;
 use wafi_http::router::Response;
 

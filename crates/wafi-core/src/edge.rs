@@ -726,42 +726,64 @@ where
     }
 }
 
-fn h2_server_config(edge: &Edge) -> wafi_http::h2::server::H2ServerConfig {
-    wafi_http::h2::server::H2ServerConfig {
+/// The limits every HTTP version enforces (`wafi_http::limits`), from the
+/// edge configuration, in one place: HTTP/1.1, HTTP/2 and HTTP/3 take their
+/// numbers from here. `loaded` (the listener nearly full) shortens the idle
+/// waits, as HTTP/3 reads its limits per request.
+pub(crate) fn edge_limits(edge: &Edge, loaded: bool) -> wafi_http::limits::Limits {
+    let idle_ms = edge.idle_timeout_ms;
+    wafi_http::limits::Limits {
+        max_field_section_size: edge.max_header_bytes.max(8192),
+        max_fields: 100,
         max_concurrent_streams: edge.http2_max_concurrent_streams,
-        max_header_list_size: edge.max_header_bytes.max(8192),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_timeout: Duration::from_secs(20),
         header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
-        drain_grace: DRAIN,
-        ..Default::default()
+        idle_timeout: Duration::from_millis(if loaded { idle_ms.min(5_000) } else { idle_ms }),
+        body_read_idle: Duration::from_millis(if loaded {
+            idle_ms.clamp(1_000, 5_000)
+        } else {
+            idle_ms.max(1_000)
+        }),
+        body_read_total: Duration::from_millis(edge.body_read_timeout_ms.max(1_000)),
+        send_timeout: Duration::from_millis(edge.send_timeout_ms.max(1_000)),
     }
 }
 
-fn h1_server_config(edge: &Edge) -> wafi_http::h1::server::ServerConfig {
-    wafi_http::h1::server::ServerConfig {
-        header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
+fn h2_server_config(edge: &Edge) -> wafi_http::server::h2::H2ServerConfig {
+    wafi_http::server::h2::H2ServerConfig {
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_timeout: Duration::from_secs(20),
+        drain_grace: DRAIN,
+        ..wafi_http::server::h2::H2ServerConfig::from_limits(&edge_limits(edge, false))
+    }
+}
+
+fn h1_server_config(edge: &Edge) -> wafi_http::server::h1::ServerConfig {
+    wafi_http::server::h1::ServerConfig {
         // `Connections::sweep` already enforces idle timeouts >= 2s every 1s
         // without arming a Tokio timer-wheel entry on every keep-alive request.
         // Keep the per-read timer only for sub-2s timeouts (typically tests).
         idle_timeout: (edge.idle_timeout_ms < 2000)
             .then(|| Duration::from_millis(edge.idle_timeout_ms)),
-        body_read_idle_timeout: Some(Duration::from_millis(edge.idle_timeout_ms.max(1000))),
-        limits: wafi_http::h1::parse::Limits {
-            max_header_bytes: edge.max_header_bytes.max(8192),
-            max_headers: 100,
-        },
         drain_grace: DRAIN_GRACE,
+        ..wafi_http::server::h1::ServerConfig::from_limits(&edge_limits(edge, false))
     }
 }
 
-/// Hooks connecting `wafi_http::h1::server` directly to [`Activity`] without
+/// Hooks connecting `wafi_http::server::h1` directly to [`Activity`] without
 /// any per-request `Tracked` wrapper box.
 struct EdgeH1Hooks {
     activity: Arc<Activity>,
 }
 
-impl wafi_http::h1::server::ServerHooks for EdgeH1Hooks {
+impl wafi_http::server::h1::ServerHooks for EdgeH1Hooks {
+    fn on_refused(&self, kind: wafi_http::error::Kind) {
+        tracing::debug!(
+            kind = kind.as_str(),
+            version = "HTTP/1.1",
+            "request refused"
+        );
+    }
+
     #[inline]
     fn on_request_start(&self) {
         self.activity.active.fetch_add(1, Ordering::AcqRel);
@@ -793,14 +815,18 @@ impl wafi_http::h1::server::ServerHooks for EdgeH1Hooks {
     }
 }
 
-/// Hooks connecting `wafi_http::h2::server` directly to [`Activity`] and
+/// Hooks connecting `wafi_http::server::h2` directly to [`Activity`] and
 /// HTTP/2 flood metrics.
 struct EdgeH2Hooks {
     activity: Arc<Activity>,
     flooded: wafi_common::metrics::IntCounter,
 }
 
-impl wafi_http::h2::server::H2ServerHooks for EdgeH2Hooks {
+impl wafi_http::server::h2::H2ServerHooks for EdgeH2Hooks {
+    fn on_refused(&self, kind: wafi_http::error::Kind) {
+        tracing::debug!(kind = kind.as_str(), version = "HTTP/2", "request refused");
+    }
+
     #[inline]
     fn on_stream_start(&self) {
         self.activity.active.fetch_add(1, Ordering::AcqRel);
@@ -1084,12 +1110,12 @@ async fn serve_redirect_inner(
                 conns.spawn(async move {
                     let _permit = permit;
                     let _fd_permit = fd_permit;
-                    let _ = wafi_http::h1::server::serve(
+                    let _ = wafi_http::server::h1::serve(
                         tcp,
                         wafi_http::buf::ConnBuf::new(),
                         cfg,
                         drain,
-                        wafi_http::h1::server::NoopHooks,
+                        wafi_http::server::h1::NoopHooks,
                         move |req| {
                             let acme = acme.clone();
                             async move {
@@ -1569,8 +1595,8 @@ async fn accept_loops<A>(
     service: crate::PublicService,
     listeners: Vec<std::net::TcpListener>,
     acceptor: EdgeAcceptor<A>,
-    h1: wafi_http::h1::server::ServerConfig,
-    h2: wafi_http::h2::server::H2ServerConfig,
+    h1: wafi_http::server::h1::ServerConfig,
+    h2: wafi_http::server::h2::H2ServerConfig,
     flooded: wafi_common::metrics::IntCounter,
     header_timeout: Duration,
     stop: tokio::sync::watch::Receiver<bool>,
@@ -1710,7 +1736,7 @@ fn serve_h1<S>(
     peer: SocketAddr,
     tls: Option<Arc<TlsInfo>>,
     public: crate::PublicService,
-    cfg: wafi_http::h1::server::ServerConfig,
+    cfg: wafi_http::server::h1::ServerConfig,
     drain: tokio::sync::watch::Receiver<bool>,
 ) -> impl Future<Output = std::io::Result<()>>
 where
@@ -1720,7 +1746,7 @@ where
         activity: stream.activity.activity.clone(),
     };
     let peer_ip = peer_ip_header(peer);
-    wafi_http::h1::server::serve(stream, read_buf, cfg, drain, hooks, move |req| {
+    wafi_http::server::h1::serve(stream, read_buf, cfg, drain, hooks, move |req| {
         let public = public.clone();
         let tls = tls.clone();
         let peer_ip = peer_ip.clone();
@@ -1729,9 +1755,9 @@ where
         Box::pin(async move {
             let (parts, body) = req.into_parts();
             let body = match body {
-                wafi_http::h1::server::ServerBody::Empty => wafi_http::Body::empty(),
-                wafi_http::h1::server::ServerBody::Full(Some(b)) => wafi_http::Body::from(b),
-                wafi_http::h1::server::ServerBody::Full(None) => wafi_http::Body::empty(),
+                wafi_http::server::h1::ServerBody::Empty => wafi_http::Body::empty(),
+                wafi_http::server::h1::ServerBody::Full(Some(b)) => wafi_http::Body::from(b),
+                wafi_http::server::h1::ServerBody::Full(None) => wafi_http::Body::empty(),
                 stream => wafi_http::Body::new(stream),
             };
             let mut req = http::Request::from_parts(parts, body);
@@ -1762,7 +1788,7 @@ fn serve_h2<'a, S>(
     peer: SocketAddr,
     tls: Option<Arc<TlsInfo>>,
     public: crate::PublicService,
-    cfg: wafi_http::h2::server::H2ServerConfig,
+    cfg: wafi_http::server::h2::H2ServerConfig,
     drain: tokio::sync::watch::Receiver<bool>,
 ) -> impl Future<Output = std::io::Result<()>> + 'a
 where
@@ -1772,7 +1798,7 @@ where
     let served = activity.clone();
     let hooks = EdgeH2Hooks { activity, flooded };
     let peer_ip = peer_ip_header(peer);
-    wafi_http::h2::server::serve(stream, prefix, cfg, drain, hooks, move |req| {
+    wafi_http::server::h2::serve(stream, prefix, cfg, drain, hooks, move |req| {
         let public = public.clone();
         let tls = tls.clone();
         let served = served.clone();
@@ -1808,7 +1834,7 @@ where
 
 /// Sniff cleartext or non-ALPN connections for HTTP/2 prior knowledge
 /// (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`). HTTP/1.1 requests mismatch on byte 0
-/// or 1 and pass the already-buffered bytes straight to `wafi_http::h1::server`
+/// or 1 and pass the already-buffered bytes straight to `wafi_http::server::h1`
 /// with zero extra reads or copies.
 async fn sniff_h2_or_h1<S: AsyncRead + Unpin>(
     stream: &mut S,
@@ -1867,8 +1893,8 @@ async fn accept_loop<A>(
     tls_details: bool,
     listener: tokio::net::TcpListener,
     acceptor: EdgeAcceptor<A>,
-    h1: wafi_http::h1::server::ServerConfig,
-    h2: wafi_http::h2::server::H2ServerConfig,
+    h1: wafi_http::server::h1::ServerConfig,
+    h2: wafi_http::server::h2::H2ServerConfig,
     flooded: wafi_common::metrics::IntCounter,
     header_timeout: Duration,
     stop: tokio::sync::watch::Receiver<bool>,

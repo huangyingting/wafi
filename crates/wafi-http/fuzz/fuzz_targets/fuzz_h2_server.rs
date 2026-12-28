@@ -10,8 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use wafi_http::Body;
-use wafi_http::h2::frame::CONNECTION_PREFACE;
-use wafi_http::h2::server::{H2ServerConfig, NoopH2Hooks, serve};
+use wafi_http::proto::h2::frame::CONNECTION_PREFACE;
+use wafi_http::server::h2::{H2ServerConfig, NoopH2Hooks, serve};
 
 fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();

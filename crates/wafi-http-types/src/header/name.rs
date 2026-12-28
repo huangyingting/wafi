@@ -216,7 +216,9 @@ impl HeaderName {
         let bytes = src.as_bytes();
         if !bytes.is_empty()
             && bytes.len() <= MAX_LEN
-            && bytes.iter().all(|&b| TOKEN_LOWER[b as usize] == b)
+            && bytes
+                .iter()
+                .all(|&b| b != 0 && TOKEN_LOWER[b as usize] == b)
         {
             return Some(match StandardHeader::from_lowercase(bytes) {
                 Some(std) => HeaderName::from_standard(std),

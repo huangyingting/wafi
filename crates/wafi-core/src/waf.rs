@@ -297,11 +297,12 @@ impl Waf {
         if self.presets.is_empty() && self.other_preset.is_none() {
             return None;
         }
-        let host = match head.authority.filter(|a| !a.is_empty()) {
-            Some(authority) => authority.as_bytes(),
-            None => head.headers.get(http::header::HOST)?.as_bytes(),
+        let name = match head.authority.filter(|a| !a.is_empty()) {
+            Some(authority) => crate::sites::strip_authority_host_port_bytes(authority.as_bytes()),
+            None => crate::sites::strip_host_port_bytes(
+                head.headers.get(http::header::HOST)?.as_bytes(),
+            ),
         };
-        let name = crate::sites::strip_host_port_bytes(host);
         let found = std::str::from_utf8(name).ok().and_then(|name| {
             if name.bytes().any(|b| b.is_ascii_uppercase()) {
                 self.presets.get(&name.to_ascii_lowercase())
@@ -1075,12 +1076,20 @@ mod tests {
             if let Some(v) = host_hdr {
                 rb = rb.header(http::header::HOST, v);
             }
-            let req = rb.body(()).unwrap();
-            assert_eq!(
-                crate::sites::request_host(&req).as_deref(),
-                Some(expected_site_host),
-                "request_host mismatch: authority={authority:?} host={host_hdr:?}"
-            );
+            match rb.body(()) {
+                Ok(req) => assert_eq!(
+                    crate::sites::request_host(&req).as_deref(),
+                    Some(expected_site_host),
+                    "request_host mismatch: authority={authority:?} host={host_hdr:?}"
+                ),
+                // Strict RFC 3986 URI validation rejects non-numeric authority
+                // ports (e.g. `strict.example.com:x`) before a Request can exist.
+                Err(_) => assert_eq!(
+                    authority,
+                    Some("strict.example.com:x"),
+                    "unexpected URI build error for authority={authority:?}"
+                ),
+            }
         }
     }
 }

@@ -31,23 +31,22 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{HeaderName, HeaderValue};
-use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use http_body::{Body as HttpBody, Frame as BodyFrame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::body::Error as BodyError;
 use crate::buf::{ConnBuf, PooledBuf};
-use crate::h1::server::cached_date_value;
-use crate::h2::frame::{
+use crate::headers::KnownHeader;
+use crate::proto::h2::frame::{
     self, CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE, ErrorCode,
     FRAME_HEADER_LEN, Frame, FrameError, FrameHeader, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, Setting,
     flags, frame_type,
 };
-use crate::h2::hpack::{self, HeaderField, HpackError};
-use crate::h2::{is_valid_authority, is_valid_header_value, is_valid_regular_header_name};
-use crate::headers::{KnownHeader, is_valid_token};
+use crate::proto::h2::hpack::{self, HeaderField, HpackError};
+use crate::semantics::is_valid_field_value as is_valid_header_value;
+use crate::server::h1::cached_date_value;
 
 /// Soft write-buffer high-water mark before pausing new DATA framing.
 const WRITE_BUF_HIGH_WATER: usize = 64 * 1024;
@@ -96,6 +95,8 @@ pub struct H2ServerConfig {
     pub conn_window_size: u32,
     pub max_frame_size: u32,
     pub max_header_list_size: usize,
+    /// The most regular fields in a request head (`crate::limits::Limits::max_fields`).
+    pub max_fields: usize,
     pub header_table_size: usize,
     pub max_continuation_frames: usize,
     pub max_rst_burst: f64,
@@ -116,6 +117,7 @@ impl Default for H2ServerConfig {
             conn_window_size: 4_194_304,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             max_header_list_size: 65_536,
+            max_fields: crate::proto::h1::DEFAULT_MAX_HEADERS,
             header_table_size: hpack::DEFAULT_HEADER_TABLE_SIZE,
             max_continuation_frames: 8,
             max_rst_burst: 100.0,
@@ -131,6 +133,19 @@ impl Default for H2ServerConfig {
 }
 
 impl H2ServerConfig {
+    /// The HTTP/2 server's settings from the limits every version shares
+    /// (`crate::limits`); HTTP/2's own (windows, frame size, reset and
+    /// control-frame budgets) keep their defaults.
+    pub fn from_limits(limits: &crate::limits::Limits) -> Self {
+        Self {
+            max_concurrent_streams: limits.max_concurrent_streams,
+            max_header_list_size: limits.max_field_section_size,
+            max_fields: limits.max_fields,
+            header_read_timeout: limits.header_read_timeout,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     fn effective_max_frame_size(&self) -> u32 {
         self.max_frame_size
@@ -161,6 +176,8 @@ pub trait H2ServerHooks: Send + Sync + 'static {
     fn on_stream_end(&self) {}
     fn on_stream_waiting(&self, _stream_id: u32, _waiting: bool) {}
     fn on_h2_flood(&self) {}
+    /// A request or the connection refused (`crate::error::Kind`).
+    fn on_refused(&self, _kind: crate::error::Kind) {}
     fn on_h2_fingerprint(&self, _fingerprint: &str) {}
 }
 
@@ -1957,12 +1974,16 @@ where
             match err {
                 HpackError::HeaderListTooLarge => {
                     self.hooks.on_h2_flood();
+                    self.hooks.on_refused(crate::error::Kind::LimitExceeded(
+                        crate::error::Limit::FieldSection,
+                    ));
                     self.set_terminal_goaway(
                         ErrorCode::EnhanceYourCalm,
                         b"HPACK header list too large",
                     );
                 }
                 _ => {
+                    self.hooks.on_refused(crate::error::Kind::ProtocolViolation);
                     self.set_terminal_goaway(
                         ErrorCode::CompressionError,
                         b"HPACK compression error",
@@ -2001,6 +2022,7 @@ where
         let trailers = match validate_trailers(&self.decoded_fields) {
             Ok(map) => map,
             Err(()) => {
+                self.hooks.on_refused(crate::error::Kind::Malformed);
                 self.send_client_error_rst_stream(stream_id, ErrorCode::ProtocolError);
                 return;
             }
@@ -2057,9 +2079,22 @@ where
             return;
         }
 
-        let validated = match validate_request_headers(&self.decoded_fields, end_stream) {
-            Ok(v) => v,
-            Err(()) => {
+        // The field-count limit every version shares (crate::limits).
+        let regular = self
+            .decoded_fields
+            .iter()
+            .filter(|f| f.name.first() != Some(&b':'))
+            .count();
+        let validated = match (regular <= self.config.max_fields)
+            .then(|| validate_request_headers(&self.decoded_fields, end_stream))
+        {
+            Some(Ok(v)) => v,
+            refused => {
+                self.hooks.on_refused(if refused.is_none() {
+                    crate::error::Kind::LimitExceeded(crate::error::Limit::FieldCount)
+                } else {
+                    crate::error::Kind::Malformed
+                });
                 self.send_client_error_rst_stream_with_reason(
                     stream_id,
                     ErrorCode::ProtocolError,
@@ -3048,261 +3083,29 @@ fn poll_frame_now<B: HttpBody>(body: Pin<&mut B>) -> Poll<Option<Result<BodyFram
 // Strict RFC 9113 §8.3.1 Request & Trailer Validation
 // ---------------------------------------------------------------------------
 
-struct ValidatedRequest {
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    content_length: Option<u64>,
-}
-
+/// The request rules every version shares (`crate::semantics`), plus
+/// HTTP/2's framing rule: a HEADERS frame that ends the stream carries no
+/// body, so a non-zero `Content-Length` is malformed (RFC 9113 §8.1.1).
 fn validate_request_headers(
     fields: &[HeaderField],
     end_stream: bool,
-) -> Result<ValidatedRequest, ()> {
-    let mut method_bytes: Option<&[u8]> = None;
-    let mut scheme_bytes: Option<&[u8]> = None;
-    let mut path_bytes: Option<&[u8]> = None;
-    let mut authority_bytes: Option<&[u8]> = None;
-
-    let mut seen_regular = false;
-    let mut host_bytes: Option<&[u8]> = None;
-    let mut content_length: Option<u64> = None;
-    let mut cookie_parts: Vec<&[u8]> = Vec::new();
-    let mut headers = HeaderMap::with_capacity(fields.len());
-
-    for field in fields {
-        let name = field.name.as_ref();
-        let val = field.value.as_ref();
-        if name.is_empty() {
-            return Err(());
-        }
-
-        if name[0] == b':' {
-            if seen_regular {
-                return Err(());
-            }
-            match name {
-                b":method" => {
-                    if method_bytes.is_some() || !is_valid_token(val) {
-                        return Err(());
-                    }
-                    method_bytes = Some(val);
-                }
-                b":scheme" => {
-                    if scheme_bytes.is_some() || !is_valid_scheme(val) {
-                        return Err(());
-                    }
-                    scheme_bytes = Some(val);
-                }
-                b":path" => {
-                    if path_bytes.is_some() || !is_valid_path(val) {
-                        return Err(());
-                    }
-                    path_bytes = Some(val);
-                }
-                b":authority" => {
-                    if authority_bytes.is_some() || !is_valid_authority(val) {
-                        return Err(());
-                    }
-                    authority_bytes = Some(val);
-                }
-                // Reject `:status` and all unknown pseudo-headers.
-                _ => return Err(()),
-            }
-            continue;
-        }
-
-        seen_regular = true;
-
-        if !is_valid_regular_header_name(name) || !is_valid_header_value(val) {
-            return Err(());
-        }
-
-        let known = KnownHeader::from_bytes(name);
-        match known {
-            KnownHeader::Connection
-            | KnownHeader::KeepAlive
-            | KnownHeader::ProxyConnection
-            | KnownHeader::TransferEncoding
-            | KnownHeader::Upgrade => return Err(()),
-            KnownHeader::Te => {
-                if !val.eq_ignore_ascii_case(b"trailers") {
-                    return Err(());
-                }
-            }
-            KnownHeader::Host => {
-                if !is_valid_authority(val) {
-                    return Err(());
-                }
-                if host_bytes.is_some() {
-                    // Reject duplicate Host headers (RFC 9110 §7.2).
-                    return Err(());
-                }
-                host_bytes = Some(val);
-            }
-            KnownHeader::ContentLength => {
-                let parsed = parse_content_length(val)?;
-                if let Some(prev) = content_length
-                    && prev != parsed
-                {
-                    return Err(());
-                }
-                content_length = Some(parsed);
-            }
-            KnownHeader::Cookie => {
-                cookie_parts.push(val);
-                continue;
-            }
-            _ => {}
-        }
-
-        let hname = HeaderName::from_bytes(name).map_err(|_| ())?;
-        let hval = HeaderValue::from_bytes(val).map_err(|_| ())?;
-        headers.append(hname, hval);
-    }
-
-    // RFC 9113 §8.2.3: concatenate multiple Cookie header fields with "; ".
-    if cookie_parts.len() == 1 {
-        let hval = HeaderValue::from_bytes(cookie_parts[0]).map_err(|_| ())?;
-        headers.append(http::header::COOKIE, hval);
-    } else if cookie_parts.len() > 1 {
-        let total =
-            cookie_parts.iter().map(|c| c.len()).sum::<usize>() + (cookie_parts.len() - 1) * 2;
-        let mut joined = Vec::with_capacity(total);
-        for (i, part) in cookie_parts.iter().enumerate() {
-            if i > 0 {
-                joined.extend_from_slice(b"; ");
-            }
-            joined.extend_from_slice(part);
-        }
-        let hval = HeaderValue::from_bytes(&joined).map_err(|_| ())?;
-        headers.append(http::header::COOKIE, hval);
-    }
-
-    let method = Method::from_bytes(method_bytes.ok_or(())?).map_err(|_| ())?;
-
-    // Check Host vs :authority consistency (prevents Host/:authority smuggling).
-    if let (Some(auth), Some(host)) = (authority_bytes, host_bytes)
-        && !auth.eq_ignore_ascii_case(host)
-    {
+) -> Result<crate::semantics::RequestHead, ()> {
+    let head = crate::semantics::request_from_fields(
+        fields.iter().map(|f| (f.name.as_ref(), f.value.as_ref())),
+    )
+    .map_err(|_| ())?;
+    if end_stream && head.content_length.is_some_and(|n| n != 0) {
         return Err(());
     }
-
-    // Empty body Content-Length validation on END_STREAM HEADERS.
-    if end_stream
-        && let Some(cl) = content_length
-        && cl != 0
-    {
-        return Err(());
-    }
-
-    let uri = if method == Method::CONNECT {
-        // RFC 9113 §8.5: CONNECT requires :authority and forbids :scheme and :path.
-        if scheme_bytes.is_some() || path_bytes.is_some() {
-            return Err(());
-        }
-        let auth = authority_bytes.ok_or(())?;
-        Uri::builder().authority(auth).build().map_err(|_| ())?
-    } else {
-        let scheme = scheme_bytes.ok_or(())?;
-        let path = path_bytes.ok_or(())?;
-        if path == b"*" {
-            if method != Method::OPTIONS {
-                return Err(());
-            }
-            Uri::builder().path_and_query("*").build().map_err(|_| ())?
-        } else {
-            if !path.starts_with(b"/") {
-                return Err(());
-            }
-            if let Some(auth) = authority_bytes {
-                Uri::builder()
-                    .scheme(scheme)
-                    .authority(auth)
-                    .path_and_query(path)
-                    .build()
-                    .map_err(|_| ())?
-            } else {
-                Uri::builder()
-                    .path_and_query(path)
-                    .build()
-                    .map_err(|_| ())?
-            }
-        }
-    };
-
-    Ok(ValidatedRequest {
-        method,
-        uri,
-        headers,
-        content_length,
-    })
+    Ok(head)
 }
 
+/// Trailer fields by the rule every version shares (`crate::semantics`).
 fn validate_trailers(fields: &[HeaderField]) -> Result<HeaderMap, ()> {
-    let mut map = HeaderMap::with_capacity(fields.len());
-    for field in fields {
-        let name = field.name.as_ref();
-        let val = field.value.as_ref();
-        if name.is_empty() || name[0] == b':' {
-            return Err(());
-        }
-        if !is_valid_regular_header_name(name) || !is_valid_header_value(val) {
-            return Err(());
-        }
-        if crate::headers::is_forbidden_trailer(name) {
-            return Err(());
-        }
-        let hname = HeaderName::from_bytes(name).map_err(|_| ())?;
-        let hval = HeaderValue::from_bytes(val).map_err(|_| ())?;
-        map.append(hname, hval);
-    }
-    Ok(map)
-}
-
-#[inline]
-fn is_valid_scheme(s: &[u8]) -> bool {
-    let Some(&first) = s.first() else {
-        return false;
-    };
-    if !first.is_ascii_alphabetic() {
-        return false;
-    }
-    s[1..]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-}
-
-#[inline]
-fn is_valid_path(p: &[u8]) -> bool {
-    if p.is_empty() {
-        return false;
-    }
-    for &b in p {
-        // Reject CTLs, whitespace, DEL, and non-ASCII bytes.
-        if b <= 0x20 || b >= 0x7f {
-            return false;
-        }
-    }
-    true
-}
-
-#[inline]
-fn parse_content_length(v: &[u8]) -> Result<u64, ()> {
-    if v.is_empty() {
-        return Err(());
-    }
-    let mut acc: u64 = 0;
-    for &b in v {
-        if !b.is_ascii_digit() {
-            return Err(());
-        }
-        acc = acc
-            .checked_mul(10)
-            .and_then(|n| n.checked_add((b - b'0') as u64))
-            .ok_or(())?;
-    }
-    Ok(acc)
+    crate::semantics::trailers_from_fields(
+        fields.iter().map(|f| (f.name.as_ref(), f.value.as_ref())),
+    )
+    .map_err(|_| ())
 }
 
 // ---------------------------------------------------------------------------
