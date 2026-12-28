@@ -112,14 +112,14 @@ tests; make limits that change behaviour configurable.
 
 Never commit secrets or `~/wafi-work` content.
 
-## 5. The public-repo rule
+## 5. Findings go in the repository
 
-The repository is **public**. Do not publish details of an unfixed security
-bug anywhere in it (code comments, tests, `.known` files, docs, commit
-messages, issues) until the fix is pushed. Keep findings in
-`~/wafi-work/reports/`. Ship the fix and its regression test together, then
-write it up. Some conformance runners and their known-failure lists stay
-local for this reason until the gaps they list are fixed.
+The repository is **private** (since 2026-12-28). Write findings, reports
+and lessons into `docs/` in full: our own bugs once found, third-party
+defects, competitor analyses. Ship each security fix with its regression
+test. Secrets and `~/wafi-work` content (test data, corpora) still stay
+out. If the repository is ever made public again, first review `docs/`,
+tests and `.known` files for details of unfixed bugs.
 
 ## 6. Verifying a change
 
@@ -233,4 +233,3 @@ check it before trusting a comparison.
 - The distilled rules: docs/performance-practices.md (speed) and
   docs/engineering-lessons.md (security fixes, differential tests, working
   on one branch from several machines). Add to them when a lesson recurs.
-- Respect §5: write-ups of security bugs wait until the fix is pushed.

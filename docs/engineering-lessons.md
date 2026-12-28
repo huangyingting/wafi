@@ -133,3 +133,29 @@ something that went wrong or nearly did.
     aws-lc without NIC offload; io_uring saved no CPU at a fixed rate).
     Each is written up (docs/performance-tuning.md §22) so it is not
     tried again blind.
+12. **Explain a detection difference sample by sample before acting on
+    it.** E11 suggested WaFi blocked 942550 (JSON SQL injection) far more
+    often than nginx. Replaying the benign set through the engine alone
+    (`cargo run --release -p wafi-modsec --example replay_raw`) and joining
+    each sample's verdict with nginx's statuses showed the cause was JSON
+    sent as `text/plain`, parsed into ARGS by design, and sorted the rest
+    into nginx's own 414s, a deliberate fail-closed limit, libmodsecurity
+    misses and libmodsecurity false positives. An aggregate count hides
+    which side is wrong; the per-sample join shows it.
+13. **Never stop processes by pattern on a shared machine.** One worker's
+    `pgrep -f '.../(all|blazehttp|...).sh' | xargs kill` ended the final
+    evaluation's jobs on five other rigs. Kill only the PIDs you started
+    (keep them), or your own background tasks.
+14. **When results from several places are merged, append.** Two scenarios
+    wrote `blazehttp.jsonl` on different rigs and the merge copied one over
+    the other: a whole scorecard section came out empty. Merge row files by
+    appending, and check that every table has rows.
+15. **A WAF that learns online gives no reproducible verdicts.** open-appsec
+    changed 1.6% of its verdicts between two fresh deployments and learned
+    to pass 340 more payloads from a replayed set. Measure such an engine
+    from a fresh deployment every time, report the spread, and keep
+    WaFi's own scoring frozen (docs/waf-competitors.md).
+16. **The same rules give the same detection.** WaFi, nginx + ModSecurity
+    and Caddy + Coraza with CRS 4.32 tie within a point on every detection
+    set; the engine shows in throughput, evasions and body coverage. To
+    move detection, add detectors or change rules, not engines.

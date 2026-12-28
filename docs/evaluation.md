@@ -381,8 +381,24 @@ methods and content types CRS allows by default.
   | --- | ---: |
   | nginx refused the request line as too long (414), not judged by its WAF | 12 |
   | bodies over `SecRequestBodyNoFilesLimit`, which v3 passes uninspected (WaFi refuses them, see waf-feature-parity.md) | 8 |
-  | rule matches libmodsecurity misses (a phrase list and a pattern match in the text; checked on nginx with the sample's text, details held back until reported upstream) | 27 |
+  | rule matches libmodsecurity misses (two defects below, confirmed on nginx with the samples' text) | 27 |
   | **nginx blocks, WaFi passes (10)**: libinjection XSS false positives in v3's copy (URLs with `one-to-one`, `oneway-`) | 10 |
+
+  The two libmodsecurity v3.0.12 (Ubuntu's nginx connector) defects,
+  reproduced on rig 3 with single requests:
+  - **`@pmFromFile` misses a phrase after a partial match.** CRS 930120's
+    `lfi-os-files.data` lists `.credentials`; `?q=x.credentials`,
+    `c.credentials`, `g.credentials` and `ab.credentials` are blocked, but
+    `?q=config.credentials` passes (the list also holds `.config/` and
+    `.config.local.php`, which suggests a failure-link defect in its
+    Aho-Corasick). 23 benign JSON beacons with `"config.credentials":"include"`
+    are blocked by WaFi (correctly, by the rule's text) and not by nginx.
+    The same gap passes an attack: a path ending in `config.credentials`.
+  - **A value with multi-byte UTF-8 before a doubly encoded `<script`
+    passes 941100/941160.** `param=...一课...%2522binary%253Cscript%2522...`
+    passes; the same value from the UTF-8 sequence's end on is blocked
+    (bisected on the start offset). Likely `t:utf8toUnicode` cutting the
+    value short. 4 samples.
 
 ### WAFs without the CRS: open-appsec and SafeLine (2026-12-28, rig 7)
 

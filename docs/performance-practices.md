@@ -156,7 +156,10 @@ timings lie.
    capacity reserved where the final size is known, buffers reused.
 4. **Cache what is derived and asked for repeatedly.** The X.509 subject
    string is built once at parse time; OIDs stay as bytes until someone
-   asks for text.
+   asks for text. A DNS answer names its owner again and again by one
+   compression pointer: records now share one name per pointer, and the
+   question is compared on the wire with no copy (8 A records: 13,928 →
+   5,807 instructions, against hickory's 9,920).
 5. **Keep linear what an attacker can make quadratic.** The XML reader's
    duplicate-attribute check scans up to 8 names and uses a set beyond
    that; the scan alone made a hostile body take 734 s, against 8.8 s now.

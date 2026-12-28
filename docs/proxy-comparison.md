@@ -81,7 +81,8 @@ No engine wins everywhere. open-appsec (machine-learning scoring) detects
 the most and blocks the most legitimate traffic; it also learns from what it
 sees, so its verdicts move with traffic (two fresh deployments differ on 1.6%
 of verdicts). SafeLine (semantic analysis) almost never blocks legitimate
-traffic and misses much, including every Log4Shell variant.
+traffic and misses much, including every Log4Shell variant. How each works
+and what WaFi takes from them: [waf-competitors.md](waf-competitors.md).
 
 **Where WaFi does not lead in this run:**
 - Memory per idle TLS connection: 16.6–17.2 KiB against nginx's 14.9–16.1 and
