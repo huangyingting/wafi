@@ -1048,4 +1048,200 @@ fn pass30_issue126_salvage_hardening_invariants() {
             &format!("{label} (CRS alone)"),
         );
     }
+
+    // Pass-32 regressions (Alerts 1–5)
+    // Alert 1a: 4,097 empty `--B\n` stubs after a fatal line error must not
+    // starve `SalvageBudget::take_part()` before the real attack part.
+    let mut a32_1a_body = b"--B trailing\r\n".to_vec();
+    for _ in 0..4_097 {
+        a32_1a_body.extend_from_slice(b"--B\n");
+    }
+    a32_1a_body.extend_from_slice(
+        b"--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--B--\r\n",
+    );
+    assert_blocked_by(
+        send(
+            false,
+            "/api/upload",
+            "multipart/form-data; boundary=B",
+            &a32_1a_body,
+        ),
+        "942100",
+        "A32-1a: 4097 empty stubs do not starve salvage budget (CRS alone)",
+    );
+
+    // Alert 1b: 4,097 empty stubs under earlier candidate boundary `x` must not
+    // starve a later candidate boundary `real`.
+    let mut a32_1b_body = Vec::new();
+    for _ in 0..4_097 {
+        a32_1b_body.extend_from_slice(b"--x\n");
+    }
+    a32_1b_body.extend_from_slice(
+        b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n",
+    );
+    assert_blocked_by(
+        send(
+            false,
+            "/api/upload",
+            "multipart/form-data; boundary=x; boundary=real",
+            &a32_1b_body,
+        ),
+        "942100",
+        "A32-1b: earlier candidate empty stubs do not starve later candidate (CRS alone)",
+    );
+
+    // Alert 2a & 2b: colon-containing RFC 2046 boundary (`boundary="a:b"`) and
+    // empty file part followed by `--B` must not hide Part 2 inside Part 1's `FILES`.
+    for (label, ct, body) in [
+        (
+            "A32-2a: colon boundary in part headers does not merge Part 2 into Part 1 filename",
+            "multipart/form-data; boundary=\"a:b\"",
+            b"--a:b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n--a:b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--a:b--\r\n"
+                .as_slice(),
+        ),
+        (
+            "A32-2b: empty file part followed immediately by delimiter does not swallow Part 2",
+            "multipart/form-data; boundary=B",
+            b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--B--\r\n"
+                .as_slice(),
+        ),
+    ] {
+        assert_blocked_by(
+            send(false, "/api/upload", ct, body),
+            "942100",
+            &format!("{label} (CRS alone)"),
+        );
+    }
+
+    // Alert 3a–3e: boundary salvage parser differentials.
+    let real_sqli_body =
+        b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n";
+    let prefix_sqli_body = b"--abcd\r\nContent-Disposition: form-data; name=\"p\"\r\n\r\nok\r\n--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n";
+    for (label, ct, body) in [
+        (
+            "A32-3a: single-quote decoy parameter `x='; boundary=real`",
+            "multipart/form-data; x='; boundary=real",
+            real_sqli_body.as_slice(),
+        ),
+        (
+            "A32-3b: comma-folded unclosed double quote before second multipart boundary",
+            "multipart/form-data; boundary=\"unclosed, multipart/form-data; boundary=real",
+            real_sqli_body.as_slice(),
+        ),
+        (
+            "A32-3c: RFC 9110 quoted-pair backslash escapes inside quoted boundary",
+            "multipart/form-data; x=1; boundary=\"\\r\\e\\a\\l\"",
+            real_sqli_body.as_slice(),
+        ),
+        (
+            "A32-3d: unquoted comma parameter `boundary=real,charset=utf-8` (invalid_quoting)",
+            "multipart/form-data; boundary=real,charset=utf-8",
+            real_sqli_body.as_slice(),
+        ),
+        (
+            "A32-3e: short prefix decoy boundaries do not evict real boundary from 4-cap",
+            "multipart/form-data; boundary=a; boundary=ab; boundary=abc; boundary=abcd; boundary=real",
+            prefix_sqli_body.as_slice(),
+        ),
+    ] {
+        assert_blocked_by(
+            send_p2_multi_ct(false, &[ct], body),
+            "942100",
+            &format!("{label} (phase 2 CRS alone)"),
+        );
+    }
+
+    // Alert 4a–4c: wide XML charset detection (UTF-32 shadowed by UTF-16,
+    // unclosed quote before charset=, and IANA ISO-10646-UCS-2 / UCS-4 aliases).
+    let xml_ascii = " <r><q>' and 1=1 --</q></r>";
+    let xml_utf32le: Vec<u8> = xml_ascii
+        .bytes()
+        .flat_map(|b| (b as u32).to_le_bytes())
+        .collect();
+    let xml_utf16le: Vec<u8> = xml_ascii
+        .bytes()
+        .flat_map(|b| (b as u16).to_le_bytes())
+        .collect();
+    assert_blocked_by(
+        send_p2_multi_ct(
+            false,
+            &[
+                "application/xml; charset=utf-16le",
+                "application/xml; charset=utf-32le",
+            ],
+            &xml_utf32le,
+        ),
+        "942100",
+        "A32-4a: leading charset=utf-16le must not shadow real UTF-32LE body",
+    );
+    assert_blocked_by(
+        send_p2_multi_ct(
+            false,
+            &["application/xml; x=\"unclosed; charset=utf-16le"],
+            &xml_utf16le,
+        ),
+        "942100",
+        "A32-4b: unclosed quote before charset=utf-16le must not swallow charset",
+    );
+    assert_blocked_by(
+        send_p2_multi_ct(
+            false,
+            &["application/xml; charset=ISO-10646-UCS-2"],
+            &xml_utf16le,
+        ),
+        "942100",
+        "A32-4c-ucs2: IANA ISO-10646-UCS-2 alias decodes leading-space UTF-16LE XML",
+    );
+    assert_blocked_by(
+        send_p2_multi_ct(
+            false,
+            &["application/xml; charset=ISO-10646-UCS-4"],
+            &xml_utf32le,
+        ),
+        "942100",
+        "A32-4c-ucs4: IANA ISO-10646-UCS-4 alias decodes leading-space UTF-32LE XML",
+    );
+
+    // Alert 5a–5d: malformed DOCTYPE internal subset direct text, CDATA,
+    // malformed `<!-- >` / `<? >`, and unclosed entity quote with `"` in payload.
+    for (label, body) in [
+        (
+            "A32-5a-elem: direct text after `<root><!DOCTYPE r [>`",
+            br#"<root><!DOCTYPE r [>' and 1=1 --</root>"#.as_slice(),
+        ),
+        (
+            "A32-5a-prolog: direct text after prolog `<!DOCTYPE r [>`",
+            br#"<!DOCTYPE r [>' and 1=1 --"#.as_slice(),
+        ),
+        (
+            "A32-5b-elem: CDATA after `<root><!DOCTYPE r [>`",
+            br#"<root><!DOCTYPE r [><![CDATA[' and 1=1 --]]></root>"#.as_slice(),
+        ),
+        (
+            "A32-5b-prolog: CDATA after prolog `<!DOCTYPE r [>`",
+            br#"<!DOCTYPE r [><![CDATA[' and 1=1 --]]>"#.as_slice(),
+        ),
+        (
+            "A32-5c-comment-elem: malformed `<!-- >` inside in-element DOCTYPE",
+            br#"<root><!DOCTYPE r [<!-- ><q>' and 1=1 --</q>--></root>"#.as_slice(),
+        ),
+        (
+            "A32-5c-comment-prolog: malformed `<!-- >` inside prolog DOCTYPE",
+            br#"<!DOCTYPE r [<!-- ><q>' and 1=1 --</q>-->"#.as_slice(),
+        ),
+        (
+            "A32-5c-pi-prolog: malformed `<? >` inside prolog DOCTYPE",
+            br#"<!DOCTYPE r [<? ><q>' and 1=1 --</q>?>"#.as_slice(),
+        ),
+        (
+            "A32-5d: unclosed entity quote followed by SQLi containing double quotes",
+            br#"<!DOCTYPE r [<!ENTITY a "unclosed >' OR "1"="1"<q>ok</q>"#.as_slice(),
+        ),
+    ] {
+        assert_blocked_by(
+            send(false, "/api/xml", "application/xml", body),
+            "942100",
+            &format!("{label} (CRS alone)"),
+        );
+    }
 }

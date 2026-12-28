@@ -8030,6 +8030,15 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
     let mut v2_pushed: Vec<bool> = Vec::new();
     let mut pending_key: Option<std::rc::Rc<str>> = None;
     let mut scratch = String::new();
+    let advance_array_index = |frames: &mut [JsonFlatFrame]| {
+        if let Some(JsonFlatFrame {
+            kind: JsonFlatFrameKind::Array { index, .. },
+            ..
+        }) = frames.last_mut()
+        {
+            *index += 1;
+        }
+    };
     while i < out.len() {
         let in_array = matches!(
             frames.last().map(|f| &f.kind),
@@ -8042,6 +8051,7 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                         || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
                 {
                     i = mask_json_value_flat(out, i);
+                    advance_array_index(&mut frames);
                     pending_key = None;
                     continue;
                 }
@@ -8052,6 +8062,7 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                         v2.current = None;
                     }
                     i = mask_json_value_flat(out, i);
+                    advance_array_index(&mut frames);
                     pending_key = None;
                     continue;
                 }
@@ -8075,6 +8086,7 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                         || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
                 {
                     i = mask_json_value_flat(out, i);
+                    advance_array_index(&mut frames);
                     pending_key = None;
                     continue;
                 }
@@ -8108,6 +8120,7 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                         v2.current = None;
                     }
                     i = mask_json_value_flat(out, i);
+                    advance_array_index(&mut frames);
                     continue;
                 }
                 v2_pushed.push(true);
@@ -8123,28 +8136,50 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                 last_named = Some(idx);
                 i += 1;
             }
-            b'}' | b']' => {
-                if let Some(popped) = frames.pop() {
-                    last_named = popped.prev_last_named;
+            b'}' => {
+                // Only pop matching Object frames (matching `json.rs`, which
+                // ignores stray `}` inside arrays).
+                if matches!(
+                    frames.last().map(|f| &f.kind),
+                    Some(JsonFlatFrameKind::Object(_))
+                ) {
+                    if let Some(popped) = frames.pop() {
+                        last_named = popped.prev_last_named;
+                    }
+                    if v2_pushed.pop() == Some(true) {
+                        v2.end();
+                    }
+                    if frames.is_empty() {
+                        v2.current = None;
+                    }
+                    advance_array_index(&mut frames);
+                    pending_key = None;
                 }
-                if v2_pushed.pop() == Some(true) {
-                    v2.end();
+                i += 1;
+            }
+            b']' => {
+                // Only pop matching Array frames (matching `json.rs`, which
+                // ignores stray `]` inside objects).
+                if matches!(
+                    frames.last().map(|f| &f.kind),
+                    Some(JsonFlatFrameKind::Array { .. })
+                ) {
+                    if let Some(popped) = frames.pop() {
+                        last_named = popped.prev_last_named;
+                    }
+                    if v2_pushed.pop() == Some(true) {
+                        v2.end();
+                    }
+                    if frames.is_empty() {
+                        v2.current = None;
+                    }
+                    advance_array_index(&mut frames);
+                    pending_key = None;
                 }
-                if frames.is_empty() {
-                    v2.current = None;
-                }
-                pending_key = None;
                 i += 1;
             }
             b',' => {
                 pending_key = None;
-                if let Some(JsonFlatFrame {
-                    kind: JsonFlatFrameKind::Array { index, .. },
-                    ..
-                }) = frames.last_mut()
-                {
-                    *index += 1;
-                }
                 i += 1;
             }
             b'"' | b'\'' => {
@@ -8169,7 +8204,7 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                     break;
                 };
                 let after_key = skip_json_trivia_lenient(out, after_str);
-                if out.get(after_key) == Some(&b':') {
+                if !in_array && out.get(after_key) == Some(&b':') {
                     let key_raw: std::rc::Rc<str> =
                         std::rc::Rc::from(fold_key(&unescape_json_string(&out[i + 1..key_end])));
                     let leaf_matched = matcher.matches(&key_raw);
@@ -8186,7 +8221,9 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                                 )
                         });
                     v2.current = Some(std::rc::Rc::clone(&key_raw));
-                    let val_start = skip_json_trivia_lenient(out, after_key + 1);
+                    // Skip extra `:` and stray `]` noise before the value,
+                    // matching `json.rs::salvage_json_tail`'s `ObjState::Value`.
+                    let val_start = skip_obj_value_noise(out, after_key + 1);
                     if (leaf_matched
                         || nul_matched
                         || matches_flat_v1_suffix(
@@ -8207,6 +8244,16 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                     i = val_start;
                     continue;
                 }
+                // Defense-in-depth for `"key": value` appearing inside unclosed
+                // `[` brackets (e.g. `{"a":[[[[... "password":"SECRET"}`):
+                // compute leaf-key match before potentially masking the element
+                // itself as an array item.
+                let array_colon_leaf_match = in_array && out.get(after_key) == Some(&b':') && {
+                    let key_raw = fold_key(&unescape_json_string(&out[i + 1..key_end]));
+                    matcher.matches(&key_raw)
+                        || wafi_common::find::byte(0, key_raw.as_bytes())
+                            .is_some_and(|nul_pos| matcher.matches(&key_raw[..nul_pos]))
+                };
                 if in_array
                     && (matches_flat_v1_suffix(&frames, last_named, None, matcher, &mut scratch)
                         || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
@@ -8215,7 +8262,16 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                         *slot = b'*';
                     }
                 }
+                advance_array_index(&mut frames);
                 pending_key = None;
+                if array_colon_leaf_match {
+                    let val_start = skip_obj_value_noise(out, after_key + 1);
+                    if val_start < out.len() {
+                        i = mask_json_value_flat(out, val_start);
+                        advance_array_index(&mut frames);
+                        continue;
+                    }
+                }
                 i = after_str;
             }
             b'/' if out.get(i + 1).is_some_and(|&c| c == b'/' || c == b'*') => {
@@ -8233,6 +8289,7 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                         || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
                 {
                     i = mask_json_value_flat(out, i);
+                    advance_array_index(&mut frames);
                     pending_key = None;
                     continue;
                 }
@@ -8255,7 +8312,7 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                         std::rc::Rc::from(fold_key(&String::from_utf8_lossy(&out[start..i])));
                     let leaf_matched = matcher.matches(&key_raw);
                     v2.current = Some(std::rc::Rc::clone(&key_raw));
-                    let val_start = skip_json_trivia_lenient(out, after_tok + 1);
+                    let val_start = skip_obj_value_noise(out, after_tok + 1);
                     if (leaf_matched
                         || matches_flat_v1_suffix(
                             &frames,
@@ -8278,11 +8335,27 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                 // Non-key primitive token consumed: clear `pending_key` so a
                 // subsequent comma-less key (including `"password\x00:"...`)
                 // is recognized in key position.
+                if i > start {
+                    advance_array_index(&mut frames);
+                }
                 pending_key = None;
                 if i == start {
                     i += 1;
                 }
             }
+        }
+    }
+}
+
+/// Skip JSON trivia plus stray `:` and `]` noise between an object key's `:`
+/// and its value, matching `variables/json.rs::salvage_json_tail` (`ObjState::Value`).
+fn skip_obj_value_noise(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        i = skip_json_trivia_lenient(bytes, i);
+        if matches!(bytes.get(i), Some(b':' | b']')) {
+            i += 1;
+        } else {
+            return i;
         }
     }
 }
@@ -8353,12 +8426,28 @@ fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
                         after_colon = false;
                         i += 1;
                     }
-                    b'}' | b']' => {
-                        containers.pop();
-                        after_colon = false;
-                        i += 1;
-                        if containers.is_empty() {
-                            return i;
+                    b'}' => {
+                        if containers.last() == Some(&true) {
+                            containers.pop();
+                            after_colon = false;
+                            i += 1;
+                            if containers.is_empty() {
+                                return i;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    b']' => {
+                        if containers.last() == Some(&false) {
+                            containers.pop();
+                            after_colon = false;
+                            i += 1;
+                            if containers.is_empty() {
+                                return i;
+                            }
+                        } else {
+                            i += 1;
                         }
                     }
                     b':' => {
@@ -8504,7 +8593,9 @@ fn find_lenient_json_string_end(
 }
 
 fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    // Strict RFC 8259 §2 whitespace only (excludes 0x0C form feed, which
+    // `serde_json` rejects and routes into `salvage_json_body`).
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
         i += 1;
     }
     i
@@ -8566,14 +8657,7 @@ fn mask_json_value(
                 }
                 Some(end + 1)
             }
-            None => {
-                if mask_all {
-                    for slot in &mut out[i + 1..] {
-                        *slot = b'*';
-                    }
-                }
-                None
-            }
+            None => None,
         },
         b'{' => {
             let mut cur = skip_json_ws(out, i + 1);
@@ -8739,15 +8823,55 @@ fn parse_strict_json_primitive(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-fn find_json_string_end(bytes: &[u8], mut i: usize) -> Option<usize> {
-    let mut escaped = false;
+fn parse_json_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 || !bytes[..4].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[..4]).ok()?;
+    u16::from_str_radix(s, 16).ok()
+}
+
+/// Strict RFC 8259 §7 JSON string scanner (starting right after opening `"`).
+/// Rejects unescaped control bytes (`0x00..=0x1F`), invalid escape sequences,
+/// unpaired UTF-16 surrogates, and invalid UTF-8 so any body rejected by
+/// `wafi_common::json` forces `mask_json_flat_fallback`.
+fn find_json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
     while i < bytes.len() {
-        if escaped {
-            escaped = false;
-        } else if bytes[i] == b'\\' {
-            escaped = true;
-        } else if bytes[i] == b'"' {
-            return Some(i);
+        let b = bytes[i];
+        if b == b'"' {
+            return std::str::from_utf8(&bytes[start..i]).ok().map(|_| i);
+        }
+        if b < 0x20 {
+            return None;
+        }
+        if b == b'\\' {
+            let esc = *bytes.get(i + 1)?;
+            match esc {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                    i += 2;
+                }
+                b'u' => {
+                    let code = parse_json_hex4(bytes.get(i + 2..i + 6)?)?;
+                    if (0xDC00..=0xDFFF).contains(&code) {
+                        return None;
+                    }
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if bytes.get(i + 6..i + 8) != Some(b"\\u") {
+                            return None;
+                        }
+                        let low = parse_json_hex4(bytes.get(i + 8..i + 12)?)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        i += 12;
+                    } else {
+                        i += 6;
+                    }
+                }
+                _ => return None,
+            }
+            continue;
         }
         i += 1;
     }

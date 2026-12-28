@@ -549,7 +549,7 @@ impl RequestData {
     pub(crate) fn parse_multipart_body_with_extra_cts(
         &mut self,
         content_type: &str,
-        extra_cts: &[String],
+        extra_cts: &[&str],
     ) -> bool {
         let mp = super::multipart::parse_with_extra_cts(
             content_type,
@@ -1192,6 +1192,7 @@ impl RequestData {
                     // Flush buffered text on currently open elements, then
                     // linearly salvage any remaining elements/CDATA/attributes
                     // after the syntax error.
+                    let in_prolog = path.is_empty();
                     flush_open_xml_elements(
                         &mut path,
                         &mut local_path,
@@ -1208,6 +1209,7 @@ impl RequestData {
                     let tail_start = reader.pos().min(body.len());
                     salvage_xml_tail(
                         &body[tail_start..],
+                        in_prolog,
                         into_xml,
                         into_args,
                         &mut self.xml,
@@ -1658,29 +1660,35 @@ fn collect_wide_charsets_from_content_types(content_types: &[String]) -> Vec<Xml
     for ct in content_types {
         let bytes = ct.as_bytes();
         let mut p = 0;
-        let mut in_quotes = false;
-        let mut escaped = false;
+        let mut no_more_dquote = false;
         let mut seg_start = 0;
         let mut first_segment = true;
         while p <= bytes.len() {
             let at_end = p == bytes.len();
             let b = if at_end { 0 } else { bytes[p] };
-            if !at_end && escaped {
-                escaped = false;
-                p += 1;
-                continue;
-            }
-            if !at_end && in_quotes {
-                if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_quotes = false;
+            if !at_end && b == b'"' && !no_more_dquote {
+                // Only treat `"` as a quoted-string if a closing `"` exists;
+                // an unclosed quote must not swallow subsequent `; charset=`
+                // or comma-folded `, application/xml; charset=` parameters.
+                let mut q = p + 1;
+                let mut esc = false;
+                let mut closed = None;
+                while q < bytes.len() {
+                    if esc {
+                        esc = false;
+                    } else if bytes[q] == b'\\' {
+                        esc = true;
+                    } else if bytes[q] == b'"' {
+                        closed = Some(q + 1);
+                        break;
+                    }
+                    q += 1;
                 }
-                p += 1;
-                continue;
-            }
-            if !at_end && b == b'"' {
-                in_quotes = true;
+                if let Some(after_q) = closed {
+                    p = after_q;
+                    continue;
+                }
+                no_more_dquote = true;
                 p += 1;
                 continue;
             }
@@ -1731,15 +1739,15 @@ fn collect_wide_charsets_from_content_types(content_types: &[String]) -> Vec<Xml
                     .map(|c| c.to_ascii_uppercase() as char)
                     .collect();
                 match norm.as_str() {
-                    "UTF16LE" | "UCS2LE" => push(XmlWide::Utf16Le(0)),
-                    "UTF16BE" | "UCS2BE" => push(XmlWide::Utf16Be(0)),
-                    "UTF16" | "UCS2" => {
+                    "UTF16LE" | "UCS2LE" | "ISO10646UCS2LE" => push(XmlWide::Utf16Le(0)),
+                    "UTF16BE" | "UCS2BE" | "ISO10646UCS2BE" => push(XmlWide::Utf16Be(0)),
+                    "UTF16" | "UCS2" | "ISO10646UCS2" => {
                         push(XmlWide::Utf16Be(0));
                         push(XmlWide::Utf16Le(0));
                     }
-                    "UTF32LE" | "UCS4LE" => push(XmlWide::Utf32Le(0)),
-                    "UTF32BE" | "UCS4BE" => push(XmlWide::Utf32Be(0)),
-                    "UTF32" | "UCS4" => {
+                    "UTF32LE" | "UCS4LE" | "ISO10646UCS4LE" => push(XmlWide::Utf32Le(0)),
+                    "UTF32BE" | "UCS4BE" | "ISO10646UCS4BE" => push(XmlWide::Utf32Be(0)),
+                    "UTF32" | "UCS4" | "ISO10646UCS4" => {
                         push(XmlWide::Utf32Be(0));
                         push(XmlWide::Utf32Le(0));
                     }
@@ -1763,13 +1771,16 @@ fn wide_matches_body(body: &[u8], wide: XmlWide) -> bool {
                     i += 2;
                     continue;
                 }
+                // Require non-zero low byte in every sampled UTF-16LE code unit
+                // so UTF-32LE (`[ch, 0, 0, 0]`, whose second 16-bit unit is
+                // `[0, 0]`) never false-matches as UTF-16LE.
                 return u == u16::from(b'<')
                     || (body.len() >= 4
                         && body[..body.len().min(16)]
                             .as_chunks::<2>()
                             .0
                             .iter()
-                            .all(|c| c[1] == 0));
+                            .all(|c| c[0] != 0 && c[1] == 0));
             }
             false
         }
@@ -1787,7 +1798,7 @@ fn wide_matches_body(body: &[u8], wide: XmlWide) -> bool {
                             .as_chunks::<2>()
                             .0
                             .iter()
-                            .all(|c| c[0] == 0));
+                            .all(|c| c[0] == 0 && c[1] != 0));
             }
             false
         }
@@ -1799,7 +1810,13 @@ fn wide_matches_body(body: &[u8], wide: XmlWide) -> bool {
                     i += 4;
                     continue;
                 }
-                return u == u32::from(b'<');
+                return u == u32::from(b'<')
+                    || (body.len() >= 8
+                        && body[..body.len().min(32)]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] != 0 && c[1] == 0 && c[2] == 0 && c[3] == 0));
             }
             false
         }
@@ -1811,7 +1828,13 @@ fn wide_matches_body(body: &[u8], wide: XmlWide) -> bool {
                     i += 4;
                     continue;
                 }
-                return u == u32::from(b'<');
+                return u == u32::from(b'<')
+                    || (body.len() >= 8
+                        && body[..body.len().min(32)]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] != 0));
             }
             false
         }
@@ -1831,9 +1854,20 @@ fn detect_xml_wide_encoding(body: &[u8], content_types: &[String]) -> Option<Xml
         [0xff, 0xfe, ..] => Some(XmlWide::Utf16Le(2)),
         [0, 0x3c, 0, b, ..] if is_xml_after_lt(*b) => Some(XmlWide::Utf16Be(0)),
         [0x3c, 0, b, 0, ..] if is_xml_after_lt(*b) => Some(XmlWide::Utf16Le(0)),
-        _ => collect_wide_charsets_from_content_types(content_types)
-            .into_iter()
-            .find(|&w| wide_matches_body(body, w)),
+        _ => {
+            let candidates = collect_wide_charsets_from_content_types(content_types);
+            // Check 4-byte UTF-32 candidates before 2-byte UTF-16 candidates
+            // so a leading `charset=utf-16le` header cannot shadow a real
+            // UTF-32 body when both headers are present.
+            candidates
+                .iter()
+                .copied()
+                .find(|w| {
+                    matches!(w, XmlWide::Utf32Le(_) | XmlWide::Utf32Be(_))
+                        && wide_matches_body(body, *w)
+                })
+                .or_else(|| candidates.into_iter().find(|&w| wide_matches_body(body, w)))
+        }
     }
 }
 
@@ -2090,6 +2124,18 @@ fn salvage_xml_attributes(
     }
 }
 
+/// True when `slice` begins with one of XML 1.0 §2.8's four DTD markup
+/// declarations (`<!ELEMENT`, `<!ATTLIST`, `<!ENTITY`, `<!NOTATION`) followed
+/// by ASCII whitespace.
+fn is_dtd_markup_decl(slice: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[b"<!ELEMENT", b"<!ATTLIST", b"<!ENTITY", b"<!NOTATION"];
+    PREFIXES.iter().any(|p| {
+        slice.len() > p.len()
+            && slice[..p.len()].eq_ignore_ascii_case(p)
+            && slice[p.len()].is_ascii_whitespace()
+    })
+}
+
 /// Single-pass `O(N)` lenient XML tail scanner invoked only after
 /// `crate::xml::Reader` stops on a mid-document syntax error. Extracts
 /// remaining CDATA, element text, and tag attributes within `xml_budget`,
@@ -2097,6 +2143,7 @@ fn salvage_xml_attributes(
 #[allow(clippy::too_many_arguments)]
 fn salvage_xml_tail(
     tail: &[u8],
+    mut in_prolog: bool,
     into_xml: bool,
     into_args: bool,
     xml: &mut HashMapCollection,
@@ -2110,6 +2157,7 @@ fn salvage_xml_tail(
     let mut no_more_comment_end = false;
     let mut no_more_pi_end = false;
     let mut no_more_decl_gt = false;
+    let mut doctype_scanned_up_to = 0usize;
     while pos < tail.len() {
         if tail[pos] == b'<' && !no_more_gt {
             if tail[pos..].starts_with(b"<![CDATA[") {
@@ -2147,7 +2195,13 @@ fn salvage_xml_tail(
             }
             if tail[pos..].starts_with(b"<!--") {
                 pos += 4;
-                if !no_more_comment_end {
+                // HTML5 abrupt-closing empty comments (`<!-->` and `<!--->`)
+                // close immediately rather than swallowing up to a later `-->`.
+                if tail[pos..].starts_with(b">") {
+                    pos += 1;
+                } else if tail[pos..].starts_with(b"->") {
+                    pos += 2;
+                } else if !no_more_comment_end {
                     match find_subslice(&tail[pos..], b"-->") {
                         Some(rel) => pos += rel + 3,
                         None => no_more_comment_end = true,
@@ -2174,7 +2228,9 @@ fn salvage_xml_tail(
                     pos += 2;
                     continue;
                 }
-                let is_doctype = tail.len() >= pos + 9
+                let is_doctype = in_prolog
+                    && pos >= doctype_scanned_up_to
+                    && tail.len() >= pos + 9
                     && tail[pos..pos + 9].eq_ignore_ascii_case(b"<!DOCTYPE")
                     && tail
                         .get(pos + 9)
@@ -2183,18 +2239,26 @@ fn salvage_xml_tail(
                     let mut i = pos + 9;
                     let mut quote: Option<u8> = None;
                     let mut bracket_depth = 0usize;
+                    let mut in_dtd_decl = false;
+                    let mut first_quoted_gt: Option<usize> = None;
                     let mut next_pos = None;
                     while i < tail.len() {
                         if bracket_depth > 0 {
-                            if quote.is_none() {
+                            if !in_dtd_decl && quote.is_none() {
                                 if tail[i..].starts_with(b"<!--") {
-                                    if no_more_comment_end {
-                                        break;
-                                    }
-                                    match find_subslice(&tail[i + 4..], b"-->") {
+                                    // Require the very first `>` after `<!--`
+                                    // to be a real `-->` close; a malformed
+                                    // `<!-- >` bails out at `gt + 1` so markup
+                                    // between `>` and a later `-->` is salvaged.
+                                    match wafi_common::find::byte(b'>', &tail[i + 4..]) {
                                         Some(rel) => {
-                                            i = i + 4 + rel + 3;
-                                            continue;
+                                            let gt = i + 4 + rel;
+                                            if rel >= 2 && &tail[gt - 2..=gt] == b"-->" {
+                                                i = gt + 1;
+                                                continue;
+                                            }
+                                            next_pos = Some(gt + 1);
+                                            break;
                                         }
                                         None => {
                                             no_more_comment_end = true;
@@ -2203,13 +2267,15 @@ fn salvage_xml_tail(
                                     }
                                 }
                                 if tail[i..].starts_with(b"<?") {
-                                    if no_more_pi_end {
-                                        break;
-                                    }
-                                    match find_subslice(&tail[i + 2..], b"?>") {
+                                    match wafi_common::find::byte(b'>', &tail[i + 2..]) {
                                         Some(rel) => {
-                                            i = i + 2 + rel + 2;
-                                            continue;
+                                            let gt = i + 2 + rel;
+                                            if rel >= 1 && tail[gt - 1] == b'?' {
+                                                i = gt + 1;
+                                                continue;
+                                            }
+                                            next_pos = Some(gt + 1);
+                                            break;
                                         }
                                         None => {
                                             no_more_pi_end = true;
@@ -2217,18 +2283,59 @@ fn salvage_xml_tail(
                                         }
                                     }
                                 }
-                            }
-                            // XML 1.0 §2.8: Only `<!...>` and `<?...?>` are
-                            // valid `<` tokens inside a DTD internal subset; a
-                            // normal element tag (`<q>`) means `[` (or an
-                            // unclosed quote) never closed before markup
-                            // resumed, so stop right at `<q>` to salvage it.
-                            if tail[i] == b'<'
-                                && !tail[i..].starts_with(b"<!")
-                                && !tail[i..].starts_with(b"<?")
-                            {
-                                next_pos = Some(i);
-                                break;
+                                if is_dtd_markup_decl(&tail[i..]) {
+                                    in_dtd_decl = true;
+                                    first_quoted_gt = None;
+                                    i += 2;
+                                    continue;
+                                }
+                                // Bare `>` at top level of `[...]` (`<!DOCTYPE r [>`)
+                                // is malformed XML 1.0 and terminates the bogus
+                                // declaration in HTML5/lenient parsers: resume
+                                // right after `>` so direct text and CDATA are
+                                // salvaged.
+                                if tail[i] == b'>' {
+                                    next_pos = Some(i + 1);
+                                    break;
+                                }
+                                // Any `<` other than a DTD markup declaration,
+                                // comment, or PI (including `<![CDATA[` and
+                                // normal element tags `<q>`) ends the bogus
+                                // subset immediately at `<`.
+                                if tail[i] == b'<' {
+                                    next_pos = Some(i);
+                                    break;
+                                }
+                            } else if in_dtd_decl {
+                                if let Some(q) = quote {
+                                    if tail[i] == b'>' && first_quoted_gt.is_none() {
+                                        first_quoted_gt = Some(i);
+                                    }
+                                    if tail[i] == q {
+                                        quote = None;
+                                    }
+                                    i += 1;
+                                    continue;
+                                }
+                                if tail[i] == b'>' {
+                                    in_dtd_decl = false;
+                                    first_quoted_gt = None;
+                                    i += 1;
+                                    continue;
+                                }
+                                if tail[i] == b'<' {
+                                    // Unclosed DTD declaration ran into `<`:
+                                    // rewind to the first quoted `>` if any
+                                    // (`<!ENTITY a "unclosed >' OR "1"="1"<q>`),
+                                    // otherwise stop at `<`.
+                                    next_pos = Some(first_quoted_gt.map_or(i, |gt| gt + 1));
+                                    break;
+                                }
+                                if tail[i] == b'"' || tail[i] == b'\'' {
+                                    quote = Some(tail[i]);
+                                }
+                                i += 1;
+                                continue;
                             }
                         }
                         let b = tail[i];
@@ -2249,6 +2356,12 @@ fn salvage_xml_tail(
                         }
                         i += 1;
                     }
+                    doctype_scanned_up_to = doctype_scanned_up_to.max(i);
+                    if next_pos.is_none() {
+                        if let Some(gt) = first_quoted_gt {
+                            next_pos = Some(gt + 1);
+                        }
+                    }
                     match next_pos {
                         Some(np) => pos = np,
                         None => {
@@ -2259,8 +2372,9 @@ fn salvage_xml_tail(
                 } else {
                     // Non-DOCTYPE `<!...>` (malformed/bogus declaration):
                     // never track `[` or quotes (which HTML5/lenient parsers
-                    // terminate at the first `>`), and stop at `<` if unclosed
-                    // so subsequent `<tag>` elements are never swallowed.
+                    // terminate at the first `>`), and stop at non-comment/PI
+                    // `<` (such as `<tag>` or `<![CDATA[`) if unclosed so
+                    // subsequent elements are never swallowed.
                     let mut i = pos + 2;
                     let mut next_pos = None;
                     while i < tail.len() {
@@ -2268,7 +2382,10 @@ fn salvage_xml_tail(
                             next_pos = Some(i + 1);
                             break;
                         }
-                        if tail[i] == b'<' {
+                        if tail[i] == b'<'
+                            && !tail[i..].starts_with(b"<!--")
+                            && !tail[i..].starts_with(b"<?")
+                        {
                             next_pos = Some(i);
                             break;
                         }
@@ -2308,6 +2425,9 @@ fn salvage_xml_tail(
             };
             let inside = &tail[pos + 1..gt];
             pos = gt + 1;
+            if !inside.starts_with(b"/") {
+                in_prolog = false;
+            }
             if into_xml && !inside.starts_with(b"/") {
                 let trimmed = inside.strip_suffix(b"/").unwrap_or(inside);
                 let name_end = trimmed

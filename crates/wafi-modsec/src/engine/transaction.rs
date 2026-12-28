@@ -888,19 +888,30 @@ impl Transaction {
         if let Some(forced) = self.controls.request_body_processor() {
             match forced {
                 "MULTIPART" => {
-                    let (mp_ct, extra_cts): (Option<&str>, &[String]) =
-                        if all_cts.len() == 1 && !has_ambiguous_ct {
-                            (content_type.as_deref(), &[])
-                        } else {
-                            let primary = ct_parts
-                                .iter()
-                                .copied()
-                                .find(|p| is_multipart_content_type(p))
-                                .map(str::trim)
-                                .or(content_type.as_deref());
-                            (primary, &all_cts)
-                        };
-                    self.process_multipart_body(mp_ct, extra_cts);
+                    let mut extras: Vec<&str> = Vec::new();
+                    let mp_ct: Option<&str> = if all_cts.len() == 1 && !has_ambiguous_ct {
+                        content_type.as_deref()
+                    } else {
+                        for &part in &ct_parts {
+                            let t = part.trim();
+                            if !t.is_empty() && !extras.contains(&t) {
+                                extras.push(t);
+                            }
+                        }
+                        for ct in &all_cts {
+                            let t = ct.as_str();
+                            if !t.is_empty() && !extras.contains(&t) {
+                                extras.push(t);
+                            }
+                        }
+                        ct_parts
+                            .iter()
+                            .copied()
+                            .find(|p| is_multipart_content_type(p))
+                            .map(str::trim)
+                            .or(content_type.as_deref())
+                    };
+                    self.process_multipart_body(mp_ct, &extras);
                 }
                 "URLENCODED" => {
                     self.request.parse_form_body_with_limit(true);
@@ -937,13 +948,25 @@ impl Transaction {
             // unquoted boundary is its to flag (MULTIPART_INVALID_QUOTING,
             // as v3); a folded media type or malformed header still raises
             // REQBODY_ERROR below.
-            let (mp_ct, extra_cts): (Option<&str>, &[String]) =
-                if all_cts.len() == 1 && !has_ambiguous_ct {
-                    (content_type.as_deref(), &[])
-                } else {
-                    (Some(mp_part.trim()), &all_cts)
-                };
-            self.process_multipart_body(mp_ct, extra_cts);
+            let mut extras: Vec<&str> = Vec::new();
+            let mp_ct: Option<&str> = if all_cts.len() == 1 && !has_ambiguous_ct {
+                content_type.as_deref()
+            } else {
+                for &part in &ct_parts {
+                    let t = part.trim();
+                    if !t.is_empty() && !extras.contains(&t) {
+                        extras.push(t);
+                    }
+                }
+                for ct in &all_cts {
+                    let t = ct.as_str();
+                    if !t.is_empty() && !extras.contains(&t) {
+                        extras.push(t);
+                    }
+                }
+                Some(mp_part.trim())
+            };
+            self.process_multipart_body(mp_ct, &extras);
             if has_ambiguous_ct || has_malformed_media_prefix {
                 self.request.body_error.get_or_insert_with(|| {
                     "Multipart parsing error: ambiguous or malformed Content-Type header."
@@ -1044,7 +1067,7 @@ impl Transaction {
     /// As with JSON and XML, a failure is not fatal: phase 2 still runs so
     /// rules testing `REQBODY_ERROR` or `MULTIPART_STRICT_ERROR` can act on
     /// it. Not a warning: the client chooses the body, per request.
-    fn process_multipart_body(&mut self, content_type: Option<&str>, extra_cts: &[String]) {
+    fn process_multipart_body(&mut self, content_type: Option<&str>, extra_cts: &[&str]) {
         if !self
             .request
             .parse_multipart_body_with_extra_cts(content_type.unwrap_or_default(), extra_cts)

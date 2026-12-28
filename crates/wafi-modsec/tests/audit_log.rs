@@ -6344,4 +6344,158 @@ SecRule XML:/* "@contains P30_WIDE_MATCHED" "id:30012,phase:2,pass,auditlog,sani
         !raw_m.windows(b"_SECRET".len()).any(|w| w == b"_SECRET"),
         "A31-8c: sanitiseMatched leaked JSON value with invalid \\u escape:\n{text_m}"
     );
+
+    // Pass-32 audit redaction regressions (Alerts 4, 6, 7, 8, 9).
+    let p32_log = dir.join("p32.log");
+    let p32_rules = format!(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecAuditEngine On\n\
+         SecAuditLogParts ABCHZ\n\
+         SecAuditLogType Serial\n\
+         SecAuditLog {}\n\
+         SecRule REQUEST_HEADERS:Content-Type \"@rx ^application/json\" \"id:32001,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"\n\
+         SecRule REQUEST_HEADERS:Content-Type \"@rx ^application/xml\" \"id:32002,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\"\n\
+         SecRule REQUEST_URI \"@beginsWith /p32\" \"id:32003,phase:2,pass,auditlog,\
+           sanitiseArg:password,sanitiseArg:tokens.0,sanitiseArg:users.1.password,\
+           sanitiseArg:users.password,sanitiseArg:user\"\n",
+        p32_log.display()
+    );
+    let p32_waf = ModSecurity::from_string(&p32_rules).unwrap();
+
+    let xml_p32 = " <r><password>P32_WIDE_XML_SECRET</password></r>";
+    let xml_p32_u32le: Vec<u8> = xml_p32
+        .bytes()
+        .flat_map(|b| (b as u32).to_le_bytes())
+        .collect();
+    let xml_p32_u16le: Vec<u8> = xml_p32
+        .bytes()
+        .flat_map(|b| (b as u16).to_le_bytes())
+        .collect();
+    let secret_u32le: Vec<u8> = b"P32_WIDE_XML_SECRET"
+        .iter()
+        .flat_map(|&b| (b as u32).to_le_bytes())
+        .collect();
+    let secret_u16le: Vec<u8> = b"P32_WIDE_XML_SECRET"
+        .iter()
+        .flat_map(|&b| (b as u16).to_le_bytes())
+        .collect();
+
+    type P32Case = (&'static str, Vec<&'static str>, Vec<u8>, Vec<u8>);
+    let p32_cases: Vec<P32Case> = vec![
+        (
+            "A32-4a: UTF-32LE XML redaction with leading charset=utf-16le header",
+            vec![
+                "application/xml; charset=utf-16le",
+                "application/xml; charset=utf-32le",
+            ],
+            xml_p32_u32le.clone(),
+            secret_u32le.clone(),
+        ),
+        (
+            "A32-4b: UTF-16LE XML redaction with unclosed quote before charset=",
+            vec!["application/xml; x=\"unclosed; charset=utf-16le"],
+            xml_p32_u16le.clone(),
+            secret_u16le.clone(),
+        ),
+        (
+            "A32-4c-ucs2: ISO-10646-UCS-2 XML redaction",
+            vec!["application/xml; charset=ISO-10646-UCS-2"],
+            xml_p32_u16le,
+            secret_u16le,
+        ),
+        (
+            "A32-4c-ucs4: ISO-10646-UCS-4 XML redaction",
+            vec!["application/xml; charset=ISO-10646-UCS-4"],
+            xml_p32_u32le,
+            secret_u32le,
+        ),
+        (
+            "A32-6a: double colon before JSON value (`{\"password\"::\"SECRET\"}`)",
+            vec!["application/json"],
+            br#"{"password"::"P32_DBL_COLON"}"#.to_vec(),
+            b"P32_DBL_COLON".to_vec(),
+        ),
+        (
+            "A32-6b: stray `]` after colon (`{\"password\":]\"SECRET\"}`)",
+            vec!["application/json"],
+            br#"{"password":]"P32_COL_BRKT"}"#.to_vec(),
+            b"P32_COL_BRKT".to_vec(),
+        ),
+        (
+            "A32-6c: unquoted key with double colon (`{password::\"SECRET\"}`)",
+            vec!["application/json"],
+            br#"{password::"P32_UNQ_COLON"}"#.to_vec(),
+            b"P32_UNQ_COLON".to_vec(),
+        ),
+        (
+            "A32-7a: stray `}` inside array does not pop Array frame",
+            vec!["application/json"],
+            br#"{"tokens":[},"P32_ARR_BRACE"]}"#.to_vec(),
+            b"P32_ARR_BRACE".to_vec(),
+        ),
+        (
+            "A32-7b: stray `]` inside object does not pop Object frame",
+            vec!["application/json"],
+            br#"{"users":{],"password":"P32_OBJ_BRKT"}}"#.to_vec(),
+            b"P32_OBJ_BRKT".to_vec(),
+        ),
+        (
+            "A32-7c: stray `}` inside masked container array does not exit early",
+            vec!["application/json"],
+            b"{\"user\":[},\"P32_CONT_NUL\x00:1\"]}".to_vec(),
+            b"P32_CONT_NUL".to_vec(),
+        ),
+        (
+            "A32-8a: unescaped NUL in JSON key forces fallback so salvaged password is redacted",
+            vec!["application/json"],
+            b"{\"a\x00:\":\",password:'P32_CTRL_LEAK'\"}".to_vec(),
+            b"P32_CTRL_LEAK".to_vec(),
+        ),
+        (
+            "A32-8b: unescaped LF and unpaired surrogate in JSON key force fallback",
+            vec!["application/json"],
+            b"{\"a\n\":\"1\",\"\\uD800\":\"2\",\"b\x00:\":\",password:'P32_SURR_LEAK'\"}".to_vec(),
+            b"P32_SURR_LEAK".to_vec(),
+        ),
+        (
+            "A32-8c: RFC 8259 disallowed form-feed whitespace forces fallback",
+            vec!["application/json"],
+            b"{\x0C\"a\":\"1\",\"b\x00:\":\",password:'P32_FF_LEAK'\"}".to_vec(),
+            b"P32_FF_LEAK".to_vec(),
+        ),
+        (
+            "A32-9a: array element followed by `:` is redacted as tokens.0, not treated as object key",
+            vec!["application/json"],
+            br#"{"tokens":["P32_ARR_COLON":1]}"#.to_vec(),
+            b"P32_ARR_COLON".to_vec(),
+        ),
+        (
+            "A32-9b: comma-less array element followed by `:` advances index to users.1.password",
+            vec!["application/json"],
+            br#"{"users":["a":{"password":"P32_ARR_IDX_SHIFT"}]}"#.to_vec(),
+            b"P32_ARR_IDX_SHIFT".to_vec(),
+        ),
+    ];
+
+    for (label, cts, body, wire_secret) in p32_cases {
+        truncate_log(&p32_log);
+        let mut tx = p32_waf.new_transaction();
+        tx.process_uri("/p32", "POST", "HTTP/1.1").unwrap();
+        for ct in cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let raw = std::fs::read(&p32_log).expect("p32 audit log written");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("-C--\n"), "{label}: missing -C-- section");
+        assert!(
+            !raw.windows(wire_secret.len())
+                .any(|w| w == wire_secret.as_slice()),
+            "{label}: secret leaked in audit log:\n{text}"
+        );
+    }
 }
