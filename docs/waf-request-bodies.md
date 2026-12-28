@@ -17,10 +17,16 @@ Work of 2026-12-25/26 (`5fbb631` and the commits after it).
   backends read it, and sets `MULTIPART_INVALID_PART`. `FILES` holds the
   decoded `filename*` and then `filename` when they differ. Before,
   `filename*` hid `filename` (high).
-- **Part header errors stop parsing** (missing or invalid
-  Content-Disposition, missing name, duplicate part header, missing colon,
-  folding error, a header line over 4 KiB, NUL in headers, white space
-  around `=`: GHSA-mm72). The old port recorded the error and parsed on.
+- **Part header errors set `REQBODY_ERROR` and salvage remaining parts (#126)**
+  (missing or invalid Content-Disposition, missing name, duplicate part
+  header, missing colon, folding error, a header line over 4 KiB, NUL in
+  headers, white space around `=`: GHSA-mm72). `REQBODY_ERROR` and the
+  `MULTIPART_*` strict flags remain set so `200002`/`200003` refuse the body,
+  while the current part's readable fields/filenames and every subsequent
+  boundary-delimited part are still extracted into `ARGS_POST`/`FILES` (and
+  tracked for `sanitiseArg` audit redaction). Invalid `Content-Type` headers
+  (such as RFC 2231 `boundary*0`+`boundary*1`) likewise set `REQBODY_ERROR`
+  and salvage candidate boundaries for inspection when `200002` is off.
 - **Repeated Content-Disposition headers or parameters**: a strict error,
   REQBODY_ERROR, every file name exposed (a repeat after an empty first
   value is a duplicate too: GHSA-5xf6-vj93-f8mr).
@@ -36,8 +42,9 @@ Work of 2026-12-25/26 (`5fbb631` and the commits after it).
 
 ## XML
 
-Refused with REQBODY_ERROR before anything is extracted (XML and ARGS stay
-empty), as v3.0.19:
+Refused with `REQBODY_ERROR` (so `200002` denies the body), as v3.0.19, and
+additionally salvaged into `XML:/*` / `ARGS` (#126) so CRS rules still catch
+embedded attacks when `200002` is disabled:
 - a DOCTYPE with an internal subset, empty or not ("XML: DTD internal
   subset is not allowed."); an external id alone is accepted and never
   loaded;
@@ -49,6 +56,16 @@ empty), as v3.0.19:
   (v3 decodes them; this parser reads UTF-8 only): fail closed.
 - An attribute value with an undeclared entity used to be emptied, so it
   reached no rule; it is now kept as written and the body reported.
+
+## JSON and URLENCODED parse-error salvage (#126)
+
+Every request body processor follows the same defense-in-depth rule: a parse
+error sets `REQBODY_ERROR` (or `URLENCODED_ERROR` for malformed percent
+escapes / NUL bytes in forms) without emptying `ARGS_POST`. On malformed JSON
+(e.g. NUL bytes inside/around keys, truncated strings, trailing or leading
+garbage), a linear-time iterative salvage scan extracts key/value strings
+within `ArgumentBudget` so CRS rules still inspect the payload if `200002` is
+removed.
 
 ## The argument budget (JSON and XML)
 

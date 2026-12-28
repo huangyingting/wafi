@@ -69,6 +69,7 @@ pub(super) fn flatten_json_body(
         max_depth: max_depth.unwrap_or(MAX_JSON_DEPTH),
         depth_hit: false,
         v2: v2_names.then(V2Names::default),
+        emitted: 0,
     };
     let parsed = wafi_common::json::from_slice_seed(
         body,
@@ -93,7 +94,15 @@ pub(super) fn flatten_json_body(
              limit exceeded",
             flattener.max_depth
         )),
-        Err(e) => Err(format!("JSON parsing error: {e}")),
+        Err(e) => {
+            // Leniently salvage scalars that permissive backend JSON parsers
+            // accept (e.g. NUL/control bytes around or inside keys, BOM,
+            // comments, single quotes, unquoted keys, lone surrogates, invalid
+            // UTF-8, trailing commas, concatenated roots) while still
+            // returning the strict parse error so `REQBODY_ERROR` stays 1.
+            salvage_json_body(body, &mut flattener);
+            Err(format!("JSON parsing error: {e}"))
+        }
     }
 }
 
@@ -115,6 +124,10 @@ struct Flattener<'a> {
     depth_hit: bool,
     /// ModSecurity v2 naming (`SecJsonArgNames V2`), when selected.
     v2: Option<V2Names>,
+    /// Number of scalars already added during the strict parse pass, used so
+    /// [`salvage_json_body`] skips the already-emitted prefix without
+    /// duplicating arguments.
+    emitted: usize,
 }
 
 /// ModSecurity v2's argument names (`apache2/msc_json.c`): no `json.`
@@ -215,6 +228,7 @@ impl Flattener<'_> {
             None => self.path.clone(),
         };
         self.room -= 1;
+        self.emitted += 1;
         self.args.add(name, value);
         Ok(())
     }
@@ -349,6 +363,525 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Iterative, single-pass `O(N)` lenient JSON flattener invoked only after
+/// strict RFC 8259 parsing fails.
+///
+/// Extracts scalars that permissive backend JSON parsers accept (raw NUL /
+/// control bytes around or inside keys and strings, NUL terminating a key
+/// before `:`, leading UTF-8 BOM, `//` and `/* */` comments, single-quoted
+/// strings, unquoted object keys, lone UTF-16 surrogates, `\xHH` / non-standard
+/// escapes, invalid UTF-8 bytes, trailing/extra commas, and concatenated
+/// top-level values) while honoring `room`, `ArgumentBudget`, and `max_depth`.
+///
+/// Unterminated strings at EOF are deliberately NOT emitted so bodies cut off
+/// by `SecRequestBodyLimitAction ProcessPartial` preserve v3 behavior.
+fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
+    enum ObjState {
+        KeyOrEnd,
+        Colon,
+        Value,
+        CommaOrEnd,
+    }
+    enum Frame {
+        Obj {
+            expect: ObjState,
+            key_restore: Option<usize>,
+            v2_pushed: bool,
+        },
+        Arr {
+            index: usize,
+            elem_restore: Option<usize>,
+            expect_value: bool,
+        },
+    }
+
+    let skip_existing = flattener.emitted;
+    let mut seen = 0usize;
+
+    // Reset path/v2 state left dirty by the failed strict parse.
+    flattener.path.clear();
+    flattener.path.push_str("json");
+    if let Some(v2) = flattener.v2.as_mut() {
+        *v2 = V2Names::default();
+    }
+
+    let mut pos = if body.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
+    let mut stack: Vec<Frame> = Vec::new();
+
+    let emit_scalar = |flattener: &mut Flattener<'_>, seen: &mut usize, value: String| -> bool {
+        if *seen < skip_existing {
+            *seen += 1;
+            return true;
+        }
+        if flattener.room == 0 {
+            return false;
+        }
+        let name_len = match &flattener.v2 {
+            Some(v2) => v2.name_len(),
+            None => flattener.path.len(),
+        };
+        if !flattener.budget.charge(name_len, value.len()) {
+            return false;
+        }
+        let name = match &flattener.v2 {
+            Some(v2) => v2.name(),
+            None => flattener.path.clone(),
+        };
+        flattener.room -= 1;
+        flattener.args.add(name, value);
+        *seen += 1;
+        true
+    };
+
+    let finish_value = |stack: &mut [Frame], flattener: &mut Flattener<'_>| match stack.last_mut() {
+        Some(Frame::Obj {
+            expect,
+            key_restore,
+            ..
+        }) => {
+            if let Some(r) = key_restore.take() {
+                flattener.path.truncate(r);
+            }
+            *expect = ObjState::CommaOrEnd;
+        }
+        Some(Frame::Arr {
+            index,
+            elem_restore,
+            expect_value,
+        }) => {
+            if let Some(r) = elem_restore.take() {
+                flattener.path.truncate(r);
+            }
+            *index += 1;
+            *expect_value = false;
+        }
+        None => {}
+    };
+
+    loop {
+        skip_json_trivia(body, &mut pos);
+        if pos >= body.len() {
+            break;
+        }
+        let b = body[pos];
+
+        // Object key / colon / comma handling before reading a value.
+        if let Some(Frame::Obj {
+            expect,
+            key_restore,
+            ..
+        }) = stack.last_mut()
+        {
+            match expect {
+                ObjState::KeyOrEnd => {
+                    if b == b'}' {
+                        pos += 1;
+                        if let Some(Frame::Obj {
+                            key_restore,
+                            v2_pushed,
+                            ..
+                        }) = stack.pop()
+                        {
+                            if let Some(r) = key_restore {
+                                flattener.path.truncate(r);
+                            }
+                            if v2_pushed {
+                                if let Some(v2) = flattener.v2.as_mut() {
+                                    v2.end();
+                                }
+                            }
+                        }
+                        finish_value(&mut stack, flattener);
+                        continue;
+                    }
+                    if b == b',' {
+                        pos += 1;
+                        continue;
+                    }
+                    let key = if b == b'"' || b == b'\'' {
+                        match parse_lenient_json_string(body, &mut pos, true) {
+                            Some(k) => k,
+                            None => break,
+                        }
+                    } else if b == b']' || b == b':' {
+                        pos += 1;
+                        continue;
+                    } else {
+                        let start = pos;
+                        while pos < body.len()
+                            && body[pos] > 0x20
+                            && !matches!(body[pos], b':' | b',' | b'}' | b']' | b'"' | b'\'')
+                        {
+                            pos += 1;
+                        }
+                        crate::bytes::text(&body[start..pos])
+                    };
+                    if let Some(v2) = flattener.v2.as_mut() {
+                        v2.current = Some(std::rc::Rc::from(key.as_str()));
+                    }
+                    let restore = flattener.path.len();
+                    flattener.path.push('.');
+                    flattener.path.push_str(&key);
+                    *key_restore = Some(restore);
+                    *expect = ObjState::Colon;
+                    continue;
+                }
+                ObjState::Colon => {
+                    if b == b':' {
+                        pos += 1;
+                        *expect = ObjState::Value;
+                    } else if b == b',' {
+                        pos += 1;
+                        if let Some(r) = key_restore.take() {
+                            flattener.path.truncate(r);
+                        }
+                        *expect = ObjState::KeyOrEnd;
+                    } else if b == b'}' {
+                        if let Some(r) = key_restore.take() {
+                            flattener.path.truncate(r);
+                        }
+                        *expect = ObjState::KeyOrEnd;
+                    } else {
+                        pos += 1;
+                    }
+                    continue;
+                }
+                ObjState::CommaOrEnd => {
+                    if b == b',' {
+                        pos += 1;
+                        *expect = ObjState::KeyOrEnd;
+                    } else if b == b'}' {
+                        pos += 1;
+                        if let Some(Frame::Obj { v2_pushed, .. }) = stack.pop() {
+                            if v2_pushed {
+                                if let Some(v2) = flattener.v2.as_mut() {
+                                    v2.end();
+                                }
+                            }
+                        }
+                        finish_value(&mut stack, flattener);
+                    } else if b == b'"'
+                        || b == b'\''
+                        || b.is_ascii_alphabetic()
+                        || b == b'_'
+                        || b == b'$'
+                    {
+                        *expect = ObjState::KeyOrEnd;
+                    } else {
+                        pos += 1;
+                    }
+                    continue;
+                }
+                ObjState::Value => {
+                    if b == b'}' {
+                        if let Some(r) = key_restore.take() {
+                            flattener.path.truncate(r);
+                        }
+                        *expect = ObjState::KeyOrEnd;
+                        continue;
+                    }
+                    if b == b',' {
+                        pos += 1;
+                        if let Some(r) = key_restore.take() {
+                            flattener.path.truncate(r);
+                        }
+                        *expect = ObjState::KeyOrEnd;
+                        continue;
+                    }
+                    if b == b']' || b == b':' {
+                        pos += 1;
+                        continue;
+                    }
+                }
+            }
+        } else if let Some(Frame::Arr {
+            index,
+            elem_restore,
+            expect_value,
+        }) = stack.last_mut()
+        {
+            if b == b']' {
+                pos += 1;
+                if let Some(Frame::Arr { elem_restore, .. }) = stack.pop() {
+                    if let Some(r) = elem_restore {
+                        flattener.path.truncate(r);
+                    }
+                    if let Some(v2) = flattener.v2.as_mut() {
+                        v2.end();
+                    }
+                }
+                finish_value(&mut stack, flattener);
+                continue;
+            }
+            if !*expect_value {
+                if b == b',' {
+                    pos += 1;
+                    *expect_value = true;
+                } else if matches!(b, b'{' | b'[' | b'"' | b'\'' | b'-' | b'0'..=b'9')
+                    || b.is_ascii_alphabetic()
+                {
+                    *expect_value = true;
+                } else {
+                    pos += 1;
+                }
+                continue;
+            }
+            if b == b',' {
+                pos += 1;
+                continue;
+            }
+            if b == b'}' || b == b':' {
+                pos += 1;
+                continue;
+            }
+            if elem_restore.is_none() {
+                let restore = flattener.path.len();
+                flattener.path.push('.');
+                flattener.path.push_str(&index.to_string());
+                *elem_restore = Some(restore);
+            }
+        }
+
+        // Now parse one JSON value (object, array, string, or primitive).
+        match b {
+            b'{' => {
+                if stack.len() >= flattener.max_depth {
+                    break;
+                }
+                pos += 1;
+                let v2_pushed = flattener.v2.as_mut().is_some_and(V2Names::start_map);
+                stack.push(Frame::Obj {
+                    expect: ObjState::KeyOrEnd,
+                    key_restore: None,
+                    v2_pushed,
+                });
+            }
+            b'[' => {
+                if stack.len() >= flattener.max_depth {
+                    break;
+                }
+                pos += 1;
+                if let Some(v2) = flattener.v2.as_mut() {
+                    v2.start_array();
+                }
+                stack.push(Frame::Arr {
+                    index: 0,
+                    elem_restore: None,
+                    expect_value: true,
+                });
+            }
+            b'"' | b'\'' => {
+                let Some(val) = parse_lenient_json_string(body, &mut pos, false) else {
+                    break;
+                };
+                if !emit_scalar(flattener, &mut seen, val) {
+                    break;
+                }
+                finish_value(&mut stack, flattener);
+            }
+            b',' | b'}' | b']' | b':' => {
+                pos += 1;
+            }
+            _ => {
+                let start = pos;
+                while pos < body.len()
+                    && body[pos] > 0x20
+                    && !matches!(body[pos], b',' | b'}' | b']' | b':' | b'"' | b'\'')
+                {
+                    if body[pos] == b'/' && matches!(body.get(pos + 1), Some(b'/') | Some(b'*')) {
+                        break;
+                    }
+                    pos += 1;
+                }
+                if pos == start {
+                    pos += 1;
+                    continue;
+                }
+                let raw = &body[start..pos];
+                if stack.is_empty()
+                    && !matches!(raw, b"true" | b"false" | b"null")
+                    && !raw
+                        .first()
+                        .is_some_and(|&c| c.is_ascii_digit() || c == b'-')
+                {
+                    continue;
+                }
+                let val = if raw == b"null" {
+                    String::new()
+                } else {
+                    crate::bytes::text(raw)
+                };
+                if !emit_scalar(flattener, &mut seen, val) {
+                    break;
+                }
+                finish_value(&mut stack, flattener);
+            }
+        }
+    }
+}
+
+/// Skip whitespace, raw control bytes (`0x00..=0x20`), UTF-8 BOMs, and `//` /
+/// `/* */` comments in one linear pass.
+fn skip_json_trivia(body: &[u8], pos: &mut usize) {
+    while *pos < body.len() {
+        let b = body[*pos];
+        if b <= 0x20 {
+            *pos += 1;
+        } else if body[*pos..].starts_with(b"\xEF\xBB\xBF") {
+            *pos += 3;
+        } else if b == b'/' && body.get(*pos + 1) == Some(&b'/') {
+            *pos += 2;
+            match wafi_common::find::byte(b'\n', &body[*pos..]) {
+                Some(i) => *pos += i + 1,
+                None => *pos = body.len(),
+            }
+        } else if b == b'/' && body.get(*pos + 1) == Some(&b'*') {
+            *pos += 2;
+            let mut closed = false;
+            while *pos + 1 < body.len() {
+                if body[*pos] == b'*' && body[*pos + 1] == b'/' {
+                    *pos += 2;
+                    closed = true;
+                    break;
+                }
+                *pos += 1;
+            }
+            if !closed {
+                *pos = body.len();
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+fn parse_hex4(body: &[u8], pos: usize) -> Option<u16> {
+    let bytes = body.get(pos..pos + 4)?;
+    let d0 = hex_val(bytes[0])?;
+    let d1 = hex_val(bytes[1])?;
+    let d2 = hex_val(bytes[2])?;
+    let d3 = hex_val(bytes[3])?;
+    Some(((d0 << 12) | (d1 << 8) | (d2 << 4) | d3) as u16)
+}
+
+/// Parse a double- or single-quoted JSON string leniently.
+///
+/// Returns `None` if the string reaches EOF without a closing quote (matching
+/// v3's `ProcessPartial` behavior). In key position (`in_key`), a NUL byte
+/// followed only by control/whitespace bytes and `:` terminates the key before
+/// `:`, matching C-string-terminating backend parsers; every byte is visited
+/// at most once so NUL runs remain strictly `O(N)`.
+fn parse_lenient_json_string(body: &[u8], pos: &mut usize, in_key: bool) -> Option<String> {
+    let quote = body[*pos];
+    *pos += 1;
+    let mut out = String::new();
+    while *pos < body.len() {
+        let b = body[*pos];
+        if b == quote {
+            *pos += 1;
+            return Some(out);
+        }
+        if b == 0 && in_key {
+            let mut j = *pos + 1;
+            while j < body.len() && body[j] <= 0x20 {
+                j += 1;
+            }
+            if body.get(j) == Some(&b':') {
+                *pos = j;
+                return Some(out);
+            }
+            out.push_str(&crate::bytes::text_cow(&body[*pos..j]));
+            *pos = j;
+            continue;
+        }
+        if b == b'\\' {
+            *pos += 1;
+            if *pos >= body.len() {
+                return None;
+            }
+            let esc = body[*pos];
+            *pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\'' => out.push('\''),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{08}'),
+                b'f' => out.push('\u{0C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'0' => out.push('\0'),
+                b'u' => {
+                    if let Some(code) = parse_hex4(body, *pos) {
+                        *pos += 4;
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && body.get(*pos..*pos + 2) == Some(b"\\u")
+                        {
+                            if let Some(low) = parse_hex4(body, *pos + 2) {
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    *pos += 6;
+                                    let cp = 0x10000
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    if let Some(c) = char::from_u32(cp) {
+                                        out.push(c);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        if (0xD800..=0xDFFF).contains(&code) {
+                            out.push('\u{FFFD}');
+                        } else if let Some(c) = char::from_u32(code as u32) {
+                            out.push(c);
+                        }
+                    } else {
+                        out.push('u');
+                    }
+                }
+                b'x' => {
+                    if let (Some(hi), Some(lo)) = (
+                        body.get(*pos).copied().and_then(hex_val),
+                        body.get(*pos + 1).copied().and_then(hex_val),
+                    ) {
+                        *pos += 2;
+                        let byte = ((hi << 4) | lo) as u8;
+                        out.push_str(&crate::bytes::text_cow(&[byte]));
+                    } else {
+                        out.push('x');
+                    }
+                }
+                other => out.push_str(&crate::bytes::text_cow(&[other])),
+            }
+            continue;
+        }
+        let chunk_start = *pos;
+        *pos += 1;
+        while *pos < body.len() {
+            let c = body[*pos];
+            if c == quote || c == b'\\' || (in_key && c == 0) {
+                break;
+            }
+            *pos += 1;
+        }
+        out.push_str(&crate::bytes::text_cow(&body[chunk_start..*pos]));
+    }
+    None
 }
 
 #[cfg(test)]

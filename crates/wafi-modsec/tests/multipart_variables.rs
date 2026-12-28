@@ -95,12 +95,15 @@ fn an_extended_filename_is_decoded_and_a_quoted_one_is_a_body_error() {
     );
     assert_eq!(matched(&rules, &input), ["2", "200003"]);
     // An extended value is not a quoted string: ModSecurity rejects the
-    // header, as invalid quoting, and the part has no filename.
+    // header as invalid quoting (setting MULTIPART_INVALID_QUOTING,
+    // REQBODY_ERROR, and MULTIPART_STRICT_ERROR). #126 salvage still exposes
+    // the decoded filename in FILES so upload rules cannot be bypassed when
+    // rule 200002 is off, while leaving strict MULTIPART_FILENAME unset.
     let input = body(
         r#"form-data; name="f"; filename*="utf-8''evil%3B.txt""#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["3", "200002", "200003"]);
+    assert_eq!(matched(&rules, &input), ["1", "3", "200002", "200003"]);
 }
 
 /// ModSecurity v3.0.19 (`request_body_processor/multipart.cc`,

@@ -786,21 +786,20 @@ impl RequestData {
     ///
     /// The whole document's text is also available as `REQUEST_BODY`.
     ///
-    /// As in v3.0.19 (`request_body_processor/xml.cc`), a body is refused,
-    /// before anything in it is extracted, when its DOCTYPE has an internal
-    /// subset (whose entity and attribute-list declarations a backend's
-    /// parser applies and this one does not), when it declares an XML
-    /// version other than 1.0 (1.1 reads U+0085 and U+2028 as white space),
-    /// and when it is not in an ASCII-compatible encoding (KOI-7, ISO 646,
-    /// EBCDIC, UTF-7, Shift_JIS, ... turn ASCII bytes into other letters).
-    /// UTF-16 and UCS-4, which v3 decodes, are refused too: this parser
-    /// reads UTF-8 only.
+    /// As in v3.0.19 (`request_body_processor/xml.cc`), a body sets
+    /// `REQBODY_ERROR` when its DOCTYPE has an internal subset (whose entity
+    /// and attribute-list declarations a backend's parser applies and this one
+    /// does not), when it declares an XML version other than 1.0, and when it
+    /// is not in an ASCII-compatible encoding (KOI-7, ISO 646, EBCDIC, UTF-7,
+    /// Shift_JIS, UTF-16, UCS-4). Custom DTD entities are NEVER expanded, but
+    /// literal element text and attributes (including UTF-16/UCS-4 decoded to
+    /// UTF-8 and malformed tails) are still salvaged into `XML` and `ARGS` for
+    /// defense in depth so content rules inspect them even without rule 200002.
     pub fn parse_xml_body(&mut self, mode: crate::parser::XmlArgsMode) -> Result<(), String> {
         use crate::xml::{Event, Reader, ValueError};
 
         self.body_processor = "XML".to_string();
 
-        // The body is refused before anything is extracted.
         macro_rules! refuse {
             ($msg:expr) => {{
                 let msg = format!("XML parsing error: {}", $msg);
@@ -809,16 +808,31 @@ impl RequestData {
             }};
         }
 
+        // Refusal priority matches v3:
+        // `XML_INTERNAL_SUBSET` > `XML_ENCODING_REFUSED` > `XML_VERSION_REFUSED`.
+        let mut refusal: Option<&'static str> = None;
+        let record_refusal =
+            |slot: &mut Option<&'static str>, next: &'static str| match (*slot, next) {
+                (Some(XML_INTERNAL_SUBSET), _) => {}
+                (_, XML_INTERNAL_SUBSET) => *slot = Some(XML_INTERNAL_SUBSET),
+                (Some(XML_ENCODING_REFUSED), _) => {}
+                (_, XML_ENCODING_REFUSED) => *slot = Some(XML_ENCODING_REFUSED),
+                (None, _) => *slot = Some(next),
+                _ => {}
+            };
+
         // Validate every HTTP `Content-Type` `charset` parameter with an RFC 9110
         // quote-aware parser before touching the body (rejecting non-ASCII
         // encodings, duplicate `Content-Type` headers, unquoted commas,
         // duplicate `charset` params, malformed quoting, RFC 2231 `charset*`,
-        // and quoted-semicolon `charset` smuggling).
+        // and quoted-semicolon `charset` smuggling). Record the refusal and
+        // still extract body text/attributes below for defense in depth.
         let mut ct_count = 0usize;
         for ct in self.headers.values("content-type") {
             ct_count += 1;
             if ct_count > 1 || validate_content_type_charset(ct, false).is_err() {
-                refuse!(XML_ENCODING_REFUSED);
+                record_refusal(&mut refusal, XML_ENCODING_REFUSED);
+                break;
             }
         }
 
@@ -833,22 +847,42 @@ impl RequestData {
             .iter()
             .all(|b| b.is_ascii_whitespace())
         {
+            if let Some(r) = refusal {
+                refuse!(r);
+            }
             return Ok(());
         }
         if self.over_no_files_limit() {
+            if let Some(r) = refusal {
+                refuse!(r);
+            }
             return Err(NO_FILES_LIMIT_EXCEEDED.into());
         }
         // SecArgumentsLimit counts ARGS; the `xml` collection is not ARGS
         let mut room = self.argument_room();
 
-        let body = &self.body[bom_offset..];
-        if xml_body_encoding(body) != XmlEncoding::Ascii {
-            refuse!(XML_ENCODING_REFUSED);
+        let raw_body = &self.body[bom_offset..];
+        let decoded_body: Option<Vec<u8>> = match xml_body_encoding(raw_body) {
+            XmlEncoding::Ascii => None,
+            XmlEncoding::Utf16 | XmlEncoding::Ucs4 => {
+                record_refusal(&mut refusal, XML_ENCODING_REFUSED);
+                decode_xml_utf16_or_ucs4(raw_body)
+            }
+            XmlEncoding::Refused => {
+                refuse!(XML_ENCODING_REFUSED);
+            }
+        };
+        let body = decoded_body.as_deref().unwrap_or(raw_body);
+
+        // First well-formedness error seen during parsing; parsing continues or
+        // salvages the remaining bytes so backend-readable content stays
+        // visible to rules while `REQBODY_ERROR` is still set to 1.
+        let mut first_error: Option<String> = None;
+        if wafi_common::find::byte(0, body).is_some() {
+            first_error.get_or_insert_with(|| {
+                "XML parsing error: XML: Failed to parse document (NUL byte in XML body).".into()
+            });
         }
-        // An encoding or version refusal found in the XML declaration waits
-        // for the DOCTYPE, whose internal subset is reported first, as v3
-        // reports it.
-        let mut refusal: Option<&str> = None;
 
         // `<item/>` arrives as an opening and a closing tag, so that it is
         // closed like any other element; end tags are checked against it.
@@ -876,6 +910,7 @@ impl RequestData {
         let mut xml_budget = ArgumentBudget::new(self.body.len());
         let mut args_budget = ArgumentBudget::new(self.body.len());
         let mut unresolved_entity: Option<String> = None;
+        let mut stopped_on_error = false;
 
         macro_rules! cap {
             ($into:ident, $budget:ident, $name:expr, $value:expr) => {{
@@ -889,47 +924,37 @@ impl RequestData {
             }};
         }
 
-        // The body is not well-formed XML, which libxml2 would not read.
-        macro_rules! parse_error {
+        macro_rules! record_parse_error {
             ($error:expr) => {{
-                let msg = format!(
-                    "XML parsing error: XML: Failed to parse document ({}).",
-                    $error
-                );
-                self.body_error = Some(msg.clone());
-                return Err(msg);
+                if first_error.is_none() {
+                    first_error = Some(format!(
+                        "XML parsing error: XML: Failed to parse document ({}).",
+                        $error
+                    ));
+                }
             }};
         }
 
         loop {
             let event = reader.next_event();
-            match &event {
-                Ok(Event::Decl { .. } | Event::DocType(_) | Event::Comment | Event::Pi) => {}
-                Ok(Event::Text(t)) if path.is_empty() && t.iter().all(u8::is_ascii_whitespace) => {}
-                _ => {
-                    if let Some(refusal) = refusal {
-                        refuse!(refusal);
-                    }
-                }
-            }
             match event {
                 Ok(Event::Decl { version, encoding }) => {
                     if encoding.is_some_and(|e| xml_encoding_name(e) != XmlEncoding::Ascii) {
-                        refusal = Some(XML_ENCODING_REFUSED);
+                        record_refusal(&mut refusal, XML_ENCODING_REFUSED);
                     }
                     if version != Some(b"1.0") {
-                        refusal.get_or_insert(XML_VERSION_REFUSED);
+                        record_refusal(&mut refusal, XML_VERSION_REFUSED);
                     }
                 }
                 Ok(Event::DocType(doctype)) => {
                     if has_internal_subset(doctype) {
-                        refuse!(XML_INTERNAL_SUBSET);
+                        record_refusal(&mut refusal, XML_INTERNAL_SUBSET);
                     }
                 }
                 Ok(Event::Start(e)) => {
                     if path.is_empty() {
                         if seen_root {
-                            parse_error!("extra content at the end of the document");
+                            record_parse_error!("extra content at the end of the document");
                         }
                         seen_root = true;
                     }
@@ -950,13 +975,19 @@ impl RequestData {
                     text.push(String::new());
 
                     // An attribute that is not well-formed (a value without
-                    // quotes, no value, a repeated name) makes a document
-                    // libxml2 does not read, so it is a body error rather
-                    // than an attribute to skip.
+                    // quotes, no value, a repeated name, or `&#0;`) sets
+                    // `REQBODY_ERROR`; we still leniently salvage the tag's
+                    // remaining attributes and continue reading child content.
+                    let mut parsed_keys: Vec<String> = Vec::new();
+                    let mut attr_error = false;
                     for attr in e.attributes() {
                         let attr = match attr {
                             Ok(attr) => attr,
-                            Err(error) => parse_error!(error),
+                            Err(error) => {
+                                record_parse_error!(error);
+                                attr_error = true;
+                                break;
+                            }
                         };
                         let attr_name = decode_name(attr.key);
                         // Validate and normalize every attribute — including
@@ -977,7 +1008,10 @@ impl RequestData {
                                         unresolved_entity.get_or_insert(name);
                                         standin.into_owned()
                                     }
-                                    Err(error) => parse_error!(format!("{error:?}")),
+                                    Err(error) => {
+                                        record_parse_error!(format!("{error:?}"));
+                                        normalize_xml_text_lenient(&standin)
+                                    }
                                 }
                             }
                             // A custom entity, as in text below: not
@@ -988,8 +1022,13 @@ impl RequestData {
                                 unresolved_entity.get_or_insert(name);
                                 crate::bytes::text(attr.value)
                             }
-                            Err(error) => parse_error!(format!("{error:?}")),
+                            Err(error) => {
+                                record_parse_error!(format!("{error:?}"));
+                                let raw = crate::bytes::text_cow(attr.value);
+                                normalize_xml_text_lenient(&raw)
+                            }
                         };
+                        parsed_keys.push(attr_name.clone());
                         // A namespace declaration (`xmlns`, `xmlns:p`) is
                         // document structure, not data (Namespaces in XML
                         // 1.0, section 3). Flattening it put `xmlns` into
@@ -1003,6 +1042,16 @@ impl RequestData {
                             let name = format!("xml.{}.@{}", path.join("."), attr_name);
                             cap!(xml, xml_budget, name, value);
                         }
+                    }
+                    if attr_error && into_xml {
+                        let prefix = format!("xml.{}", path.join("."));
+                        salvage_xml_attributes(
+                            e.raw_attributes(),
+                            &prefix,
+                            parsed_keys.len(),
+                            &mut self.xml,
+                            &mut xml_budget,
+                        );
                     }
                 }
                 Ok(Event::End(_)) => {
@@ -1041,7 +1090,29 @@ impl RequestData {
                             Err(_) => current.push_str(&crate::bytes::text_cow(e)),
                         }
                     } else if !e.iter().all(u8::is_ascii_whitespace) {
-                        parse_error!("character data outside root element");
+                        record_parse_error!("character data outside root element");
+                        let val = crate::bytes::text(e);
+                        let trimmed = val.trim();
+                        if into_xml && !trimmed.is_empty() {
+                            let _ = salvage_add(
+                                &mut self.xml,
+                                &mut xml_budget,
+                                "xml.#text".into(),
+                                trimmed.to_string(),
+                            );
+                        }
+                        if into_args
+                            && room > 0
+                            && !trimmed.is_empty()
+                            && salvage_add(
+                                &mut self.args_post,
+                                &mut args_budget,
+                                "xml.#text".into(),
+                                val,
+                            )
+                        {
+                            room -= 1;
+                        }
                     }
                 }
                 Ok(Event::CData(e)) => {
@@ -1050,12 +1121,35 @@ impl RequestData {
                     if let Some(current) = text.last_mut() {
                         current.push_str(&crate::bytes::text_cow(e));
                     } else {
-                        parse_error!("CDATA section outside root element");
+                        record_parse_error!("CDATA section outside root element");
+                        let val = crate::bytes::text(e);
+                        let trimmed = val.trim();
+                        if into_xml && !trimmed.is_empty() {
+                            let _ = salvage_add(
+                                &mut self.xml,
+                                &mut xml_budget,
+                                "xml.#text".into(),
+                                trimmed.to_string(),
+                            );
+                        }
+                        if into_args
+                            && room > 0
+                            && !trimmed.is_empty()
+                            && salvage_add(
+                                &mut self.args_post,
+                                &mut args_budget,
+                                "xml.#text".into(),
+                                val,
+                            )
+                        {
+                            room -= 1;
+                        }
                     }
                 }
                 Ok(Event::Ref(e)) => {
                     if text.is_empty() {
-                        parse_error!("entity reference outside root element");
+                        record_parse_error!("entity reference outside root element");
+                        continue;
                     }
                     let name = String::from_utf8_lossy(e).into_owned();
                     match resolve_entity(&name) {
@@ -1077,26 +1171,72 @@ impl RequestData {
                 }
                 Ok(Event::Eof) => break,
                 Ok(_) => {}
-                Err(e) => parse_error!(e),
+                Err(e) => {
+                    record_parse_error!(e);
+                    stopped_on_error = true;
+                    // Flush buffered text on currently open elements, then
+                    // linearly salvage any remaining elements/CDATA/attributes
+                    // after the syntax error.
+                    flush_open_xml_elements(
+                        &mut path,
+                        &mut local_path,
+                        &mut has_child,
+                        &mut text,
+                        into_xml,
+                        into_args,
+                        &mut self.xml,
+                        &mut self.args_post,
+                        &mut xml_budget,
+                        &mut args_budget,
+                        &mut room,
+                    );
+                    let tail_start = reader.pos().min(body.len());
+                    salvage_xml_tail(
+                        &body[tail_start..],
+                        into_xml,
+                        into_args,
+                        &mut self.xml,
+                        &mut self.args_post,
+                        &mut xml_budget,
+                        &mut args_budget,
+                        &mut room,
+                    );
+                    break;
+                }
             }
         }
 
         // Elements left open at end of input mean the document was cut short.
-        // The reader reports EOF rather than an error for this, so a truncated
-        // body would otherwise look like a complete one that simply had less
-        // in it.
-        if !path.is_empty() {
-            let msg = format!(
-                "XML parsing error: XML: Failed to parse document (it ends with {} \
-                 element(s) still open).",
-                path.len()
+        // Flush their buffered text for inspection before reporting the error.
+        if !stopped_on_error && !path.is_empty() {
+            let open_count = path.len();
+            flush_open_xml_elements(
+                &mut path,
+                &mut local_path,
+                &mut has_child,
+                &mut text,
+                into_xml,
+                into_args,
+                &mut self.xml,
+                &mut self.args_post,
+                &mut xml_budget,
+                &mut args_budget,
+                &mut room,
             );
-            self.body_error = Some(msg.clone());
-            return Err(msg);
+            record_parse_error!(format!("it ends with {open_count} element(s) still open"));
         }
 
         if !seen_root {
-            parse_error!("document contains no root element");
+            record_parse_error!("document contains no root element");
+        }
+
+        if let Some(r) = refusal {
+            refuse!(r);
+        }
+
+        if let Some(msg) = first_error {
+            self.body_error = Some(msg.clone());
+            return Err(msg);
         }
 
         // A custom entity is not expanded (expanding one is how XXE and
@@ -1474,6 +1614,408 @@ fn has_internal_subset(doctype: &[u8]) -> bool {
     false
 }
 
+/// Decode a UTF-16 or UCS-4/UTF-32 XML body into UTF-8 so content rules can
+/// inspect its elements and attributes even though `REQBODY_ERROR` is still
+/// set for the non-ASCII-compatible encoding. Single-pass `O(N)`.
+fn decode_xml_utf16_or_ucs4(body: &[u8]) -> Option<Vec<u8>> {
+    enum Wide {
+        Utf32Le(usize),
+        Utf32Be(usize),
+        Utf32Order2143,
+        Utf32Order3412,
+        Utf16Le(usize),
+        Utf16Be(usize),
+    }
+    let mode = match body {
+        [0xFF, 0xFE, 0x00, 0x00, ..] => Wide::Utf32Le(4),
+        [0x00, 0x00, 0xFE, 0xFF, ..] => Wide::Utf32Be(4),
+        [0, 0, 0, 0x3c, ..] => Wide::Utf32Be(0),
+        [0x3c, 0, 0, 0, ..] => Wide::Utf32Le(0),
+        [0, 0, 0x3c, 0, ..] => Wide::Utf32Order2143,
+        [0, 0x3c, 0, 0, ..] => Wide::Utf32Order3412,
+        [0xfe, 0xff, ..] => Wide::Utf16Be(2),
+        [0xff, 0xfe, ..] => Wide::Utf16Le(2),
+        [0, 0x3c, 0, 0x3f, ..] => Wide::Utf16Be(0),
+        [0x3c, 0, 0x3f, 0, ..] => Wide::Utf16Le(0),
+        _ => return None,
+    };
+    let mut out = String::with_capacity(body.len());
+    match mode {
+        Wide::Utf16Le(skip) | Wide::Utf16Be(skip) => {
+            let le = matches!(mode, Wide::Utf16Le(_));
+            let units = body[skip..].as_chunks::<2>().0.iter().map(|c| {
+                if le {
+                    u16::from_le_bytes(*c)
+                } else {
+                    u16::from_be_bytes(*c)
+                }
+            });
+            for ch in char::decode_utf16(units) {
+                out.push(ch.unwrap_or('\u{FFFD}'));
+            }
+        }
+        Wide::Utf32Le(skip) | Wide::Utf32Be(skip) => {
+            let le = matches!(mode, Wide::Utf32Le(_));
+            for c in body[skip..].as_chunks::<4>().0 {
+                let code = if le {
+                    u32::from_le_bytes(*c)
+                } else {
+                    u32::from_be_bytes(*c)
+                };
+                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+            }
+        }
+        Wide::Utf32Order2143 => {
+            for c in body.as_chunks::<4>().0 {
+                let code = u32::from_be_bytes([c[1], c[0], c[3], c[2]]);
+                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+            }
+        }
+        Wide::Utf32Order3412 => {
+            for c in body.as_chunks::<4>().0 {
+                let code = u32::from_be_bytes([c[2], c[3], c[0], c[1]]);
+                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+            }
+        }
+    }
+    Some(out.into_bytes())
+}
+
+/// Add a salvaged XML entry if it fits within `budget`; returns `false` when
+/// the budget is exhausted without aborting error reporting.
+fn salvage_add(
+    collection: &mut HashMapCollection,
+    budget: &mut ArgumentBudget,
+    name: String,
+    value: String,
+) -> bool {
+    if !budget.charge(name.len(), value.len()) {
+        return false;
+    }
+    collection.add(name, value);
+    true
+}
+
+/// Leniently expand predefined XML entities and valid numeric character
+/// references in salvaged text/attribute values without ever expanding custom
+/// DTD entities or failing on malformed references. Single-pass `O(N)`.
+fn normalize_xml_text_lenient(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(rel) = wafi_common::find::byte(b'&', &bytes[pos..]) else {
+            out.push_str(&text[pos..]);
+            break;
+        };
+        out.push_str(&text[pos..pos + rel]);
+        let amp = pos + rel;
+        // Scan at most 32 bytes for `;` so bare `&` never rescans the tail.
+        let search_end = (amp + 1 + 32).min(bytes.len());
+        if let Some(semi_rel) = wafi_common::find::byte(b';', &bytes[amp + 1..search_end]) {
+            let name = &text[amp + 1..amp + 1 + semi_rel];
+            if let Some(resolved) = resolve_entity(name) {
+                out.push_str(&resolved);
+                pos = amp + 1 + semi_rel + 1;
+                continue;
+            }
+        }
+        out.push('&');
+        pos = amp + 1;
+    }
+    out
+}
+
+/// Flush buffered text from any elements still open on the XML stack after a
+/// mid-document syntax error or premature EOF.
+#[allow(clippy::too_many_arguments)]
+fn flush_open_xml_elements(
+    path: &mut Vec<String>,
+    local_path: &mut Vec<String>,
+    has_child: &mut Vec<bool>,
+    text: &mut Vec<String>,
+    into_xml: bool,
+    into_args: bool,
+    xml: &mut HashMapCollection,
+    args_post: &mut HashMapCollection,
+    xml_budget: &mut ArgumentBudget,
+    args_budget: &mut ArgumentBudget,
+    room: &mut usize,
+) {
+    while let Some(collected) = text.pop() {
+        let trimmed = collected.trim();
+        if into_xml && !trimmed.is_empty() && !path.is_empty() {
+            let name = format!("xml.{}", path.join("."));
+            let _ = salvage_add(xml, xml_budget, name, trimmed.to_string());
+        }
+        if into_args && has_child.last() == Some(&false) && *room > 0 && !collected.is_empty() {
+            let name = format!("xml.{}", local_path.join("."));
+            if salvage_add(args_post, args_budget, name, collected) {
+                *room -= 1;
+            }
+        }
+        path.pop();
+        local_path.pop();
+        has_child.pop();
+    }
+}
+
+/// Leniently extract attributes from a tag's raw attribute slice after a strict
+/// attribute error (unquoted value, duplicate attribute, malformed entity, etc.),
+/// skipping the first `skip_count` attributes already extracted by the strict
+/// loop and skipping `xmlns` / `xmlns:*` declarations. Single-pass `O(N)`.
+fn salvage_xml_attributes(
+    raw: &[u8],
+    element_prefix: &str,
+    skip_count: usize,
+    xml: &mut HashMapCollection,
+    xml_budget: &mut ArgumentBudget,
+) {
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0);
+    let mut pos = 0;
+    let mut seen = 0usize;
+    while pos < raw.len() {
+        while pos < raw.len() && is_ws(raw[pos]) {
+            pos += 1;
+        }
+        if pos >= raw.len() {
+            break;
+        }
+        let key_start = pos;
+        while pos < raw.len() && !is_ws(raw[pos]) && !matches!(raw[pos], b'=' | b'/' | b'>') {
+            pos += 1;
+        }
+        let key_bytes = &raw[key_start..pos];
+        if key_bytes.is_empty() {
+            pos += 1;
+            continue;
+        }
+        while pos < raw.len() && is_ws(raw[pos]) {
+            pos += 1;
+        }
+        if raw.get(pos) != Some(&b'=') {
+            continue;
+        }
+        pos += 1;
+        while pos < raw.len() && is_ws(raw[pos]) {
+            pos += 1;
+        }
+        if pos >= raw.len() {
+            break;
+        }
+        let val_bytes = if raw[pos] == b'"' || raw[pos] == b'\'' {
+            let quote = raw[pos];
+            pos += 1;
+            let start = pos;
+            match wafi_common::find::byte(quote, &raw[pos..]) {
+                Some(len) => {
+                    pos += len + 1;
+                    &raw[start..start + len]
+                }
+                None => {
+                    pos = raw.len();
+                    &raw[start..]
+                }
+            }
+        } else {
+            let start = pos;
+            while pos < raw.len() && !is_ws(raw[pos]) && raw[pos] != b'>' {
+                pos += 1;
+            }
+            &raw[start..pos]
+        };
+        let key = decode_name(key_bytes);
+        if seen < skip_count {
+            seen += 1;
+            continue;
+        }
+        seen += 1;
+        if is_namespace_declaration(&key) {
+            continue;
+        }
+        let raw_val = crate::bytes::text_cow(val_bytes);
+        let value = normalize_xml_text_lenient(&raw_val);
+        let name = format!("{element_prefix}.@{key}");
+        if !salvage_add(xml, xml_budget, name, value) {
+            break;
+        }
+    }
+}
+
+/// Single-pass `O(N)` lenient XML tail scanner invoked only after
+/// `crate::xml::Reader` stops on a mid-document syntax error. Extracts
+/// remaining CDATA, element text, and tag attributes within `xml_budget`,
+/// `args_budget`, and `room` without ever expanding custom DTD entities.
+#[allow(clippy::too_many_arguments)]
+fn salvage_xml_tail(
+    tail: &[u8],
+    into_xml: bool,
+    into_args: bool,
+    xml: &mut HashMapCollection,
+    args_post: &mut HashMapCollection,
+    xml_budget: &mut ArgumentBudget,
+    args_budget: &mut ArgumentBudget,
+    room: &mut usize,
+) {
+    let mut pos = 0usize;
+    let mut no_more_gt = false;
+    while pos < tail.len() {
+        if tail[pos] == b'<' && !no_more_gt {
+            if tail[pos..].starts_with(b"<![CDATA[") {
+                pos += 9;
+                let start = pos;
+                let end = match find_subslice(&tail[pos..], b"]]>") {
+                    Some(rel) => {
+                        pos += rel + 3;
+                        start + rel
+                    }
+                    None => {
+                        pos = tail.len();
+                        tail.len()
+                    }
+                };
+                let val = crate::bytes::text(&tail[start..end]);
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    if into_xml {
+                        let _ = salvage_add(
+                            xml,
+                            xml_budget,
+                            "xml.#salvage".into(),
+                            trimmed.to_string(),
+                        );
+                    }
+                    if into_args
+                        && *room > 0
+                        && salvage_add(args_post, args_budget, "xml.#salvage".into(), val)
+                    {
+                        *room -= 1;
+                    }
+                }
+                continue;
+            }
+            if tail[pos..].starts_with(b"<!--") {
+                pos += 4;
+                match find_subslice(&tail[pos..], b"-->") {
+                    Some(rel) => pos += rel + 3,
+                    None => break,
+                }
+                continue;
+            }
+            if tail[pos..].starts_with(b"<!") || tail[pos..].starts_with(b"<?") {
+                let mut i = pos + 2;
+                let mut quote: Option<u8> = None;
+                let mut bracket_depth = 0usize;
+                let mut found = None;
+                while i < tail.len() {
+                    let b = tail[i];
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    } else if b == b'[' {
+                        bracket_depth += 1;
+                    } else if b == b']' && bracket_depth > 0 {
+                        bracket_depth -= 1;
+                    } else if b == b'>' && bracket_depth == 0 {
+                        found = Some(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                match found {
+                    Some(gt) => pos = gt + 1,
+                    None => break,
+                }
+                continue;
+            }
+            // Start or end tag: locate closing `>` (single forward scan).
+            let mut i = pos + 1;
+            let mut quote: Option<u8> = None;
+            let mut found = None;
+            while i < tail.len() {
+                let b = tail[i];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(gt) = found else {
+                no_more_gt = true;
+                continue;
+            };
+            let inside = &tail[pos + 1..gt];
+            pos = gt + 1;
+            if into_xml && !inside.starts_with(b"/") {
+                let trimmed = inside.strip_suffix(b"/").unwrap_or(inside);
+                let name_end = trimmed
+                    .iter()
+                    .position(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0))
+                    .unwrap_or(trimmed.len());
+                if name_end > 0 && name_end < trimmed.len() {
+                    let tag = decode_name(&trimmed[..name_end]);
+                    let prefix = format!("xml.{tag}");
+                    salvage_xml_attributes(&trimmed[name_end..], &prefix, 0, xml, xml_budget);
+                }
+            }
+            continue;
+        }
+        // Plain text up to next `<` (or EOF when no more `>` exist).
+        let start = pos;
+        if no_more_gt {
+            pos = tail.len();
+        } else {
+            pos += 1;
+            match wafi_common::find::byte(b'<', &tail[pos..]) {
+                Some(rel) => pos += rel,
+                None => pos = tail.len(),
+            }
+        }
+        let raw = crate::bytes::text_cow(&tail[start..pos]);
+        let val = normalize_xml_text_lenient(&raw);
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            if into_xml {
+                let _ = salvage_add(xml, xml_budget, "xml.#salvage".into(), trimmed.to_string());
+            }
+            if into_args
+                && *room > 0
+                && salvage_add(args_post, args_budget, "xml.#salvage".into(), val)
+            {
+                *room -= 1;
+            }
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let first = needle[0];
+    let mut pos = 0;
+    while let Some(rel) = wafi_common::find::byte(first, &haystack[pos..]) {
+        let idx = pos + rel;
+        if haystack[idx..].starts_with(needle) {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
 /// Deepest element nesting the XML processor will descend.
 ///
 /// The reader (crate::xml) does not recurse, so this bounds work and
@@ -1820,7 +2362,7 @@ mod tests {
     }
 
     #[test]
-    fn an_xml_internal_subset_is_refused_before_anything_is_extracted() {
+    fn an_xml_internal_subset_sets_reqbody_error_and_salvages_literal_content() {
         for body in [
             r#"<!DOCTYPE r [<!ATTLIST a n CDATA "attack">]><r><a/></r>"#,
             r#"<!DOCTYPE r [<!ENTITY e "attack">]><r><a>&e;</a></r>"#,
@@ -1835,7 +2377,25 @@ mod tests {
                 "XML parsing error: XML: DTD internal subset is not allowed.",
                 "{body}"
             );
-            assert!(req.xml.all().is_empty() && req.args_post.all().is_empty());
+            // Custom entities in the internal subset must NEVER be expanded.
+            if body.contains("&e;") || body.contains("ATTLIST") {
+                assert!(
+                    !req.xml.all().iter().any(|(_, v)| v.contains("attack")),
+                    "custom entity / ATTLIST default must not expand: {body}"
+                );
+                assert!(
+                    !req.args_post
+                        .all()
+                        .iter()
+                        .any(|(_, v)| v.contains("attack")),
+                    "custom entity / ATTLIST default must not expand into ARGS: {body}"
+                );
+            }
+            // Literal element content IS salvaged for defense-in-depth rules.
+            if body.contains("<a>attack</a>") {
+                assert_eq!(req.args_post.get("xml.r.a"), Some(vec!["attack"]));
+                assert_eq!(req.xml.get("xml.r.a"), Some(vec!["attack"]));
+            }
         }
         // An external identifier only (never loaded), with `[` in a literal
         for body in [
@@ -1859,7 +2419,9 @@ mod tests {
                 r.unwrap_err(),
                 "XML parsing error: XML: Unsupported XML version (only 1.0 is accepted)."
             );
-            assert!(req.xml.all().is_empty());
+            if body.contains("<id>x</id>") {
+                assert_eq!(req.xml.get("xml.job.id"), Some(vec!["x"]));
+            }
         }
         for body in ["<?xml version=\"1.0\"?><job>x</job>", "<job>x</job>"] {
             assert_eq!(xml(body.as_bytes()).0, Ok(()), "{body}");
@@ -1874,13 +2436,17 @@ mod tests {
             b"<?xml version=\"1.0\" encoding=\"ISO646-DE\"?><a>x</a>",
             b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><a>x</a>",
             b"<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a>x</a>",
-            b"\xff\xfe<\0a\0/\0>\0",
+            b"\xff\xfe<\0a\0>\0x\0<\0/\0a\0>\0",
             b"\0<\0?\0x\0m\0l\0",
             b"\x4c\x6f\xa7\x94\x93\x40",
         ] {
             let (r, req) = xml(body);
             assert_eq!(r.unwrap_err(), refused, "{body:?}");
-            assert!(req.xml.all().is_empty());
+            // Literal ASCII and decoded UTF-16 bodies are still salvaged for
+            // content-rule inspection while EBCDIC stays refused empty.
+            if body.ends_with(b"<a>x</a>") || body.starts_with(b"\xff\xfe") {
+                assert_eq!(req.xml.get("xml.a"), Some(vec!["x"]), "{body:?}");
+            }
         }
         for encoding in [
             "utf8",

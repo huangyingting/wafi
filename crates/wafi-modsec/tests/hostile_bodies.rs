@@ -430,3 +430,89 @@ fn pass7_wave7a4_7a5_media_type_essence_and_no_files_limit() {
         .expect("ctl URLENCODED must enforce SecRequestBodyNoFilesLimit");
     assert_eq!(blocked3.status, 413);
 }
+
+#[test]
+fn issue126_malformed_body_salvage_is_linear_and_stack_safe() {
+    // 1. Deeply nested malformed JSON and XML (triggering #126 salvage paths)
+    // must not overflow tokio's 2 MiB stack.
+    let n = 100_000usize;
+    request(
+        "application/json",
+        format!("{{\"k\"\x00:{}1", "[".repeat(n)).into_bytes(),
+    );
+    request(
+        "application/xml",
+        format!(
+            "<!DOCTYPE r [<!ENTITY e \"x\">]><r>{}<leaf>' and 1=1 --</leaf></r>",
+            "<a x=\"1\">".repeat(n)
+        )
+        .into_bytes(),
+    );
+
+    // 2. Malformed multipart / JSON / XML salvage must grow linearly (<= 10x for 4x).
+    type BodyGen = Box<dyn Fn(usize) -> Vec<u8>>;
+    let cases: Vec<(&'static str, &'static str, BodyGen)> = vec![
+        (
+            "malformed multipart salvage",
+            "multipart/form-data; boundary=B",
+            Box::new(|sz| {
+                let mut out = Vec::with_capacity(sz + 64);
+                let part = b"--B\r\nContent-Disposition: form-da\x00a; name=\"f\"\r\nconten\x00-x: 1\r\n\r\nval\r\n";
+                while out.len() < sz {
+                    out.extend_from_slice(part);
+                }
+                out.extend_from_slice(b"--B--\r\n");
+                out
+            }),
+        ),
+        (
+            "malformed json salvage",
+            "application/json",
+            Box::new(|sz| {
+                let mut out = Vec::with_capacity(sz + 32);
+                out.push(b'{');
+                let entry = b"\"k\"\x00:\"v\",";
+                while out.len() < sz {
+                    out.extend_from_slice(entry);
+                }
+                out.extend_from_slice(b"\"z\":\"ok\"}");
+                out
+            }),
+        ),
+        (
+            "malformed xml DTD salvage",
+            "application/xml",
+            Box::new(|sz| {
+                let mut out = Vec::with_capacity(sz + 128);
+                out.extend_from_slice(b"<!DOCTYPE r [<!ENTITY a \"b\">]><r>");
+                let node = b"<n a=\"1\">val</n>";
+                while out.len() < sz {
+                    out.extend_from_slice(node);
+                }
+                out.extend_from_slice(b"</r>");
+                out
+            }),
+        ),
+    ];
+    let sizes = if cfg!(debug_assertions) {
+        [64_000usize, 256_000]
+    } else {
+        [250_000, 1_000_000]
+    };
+    let mut slow = Vec::new();
+    for (name, ct, make) in cases {
+        let times: Vec<Duration> = sizes
+            .iter()
+            .map(|&sz| (0..3).map(|_| request(ct, make(sz))).min().unwrap())
+            .collect();
+        let ratio = times[1].as_secs_f64() / times[0].as_secs_f64().max(1e-3);
+        if ratio > 10.0 {
+            slow.push(format!("{name}: {times:?} (x{ratio:.1} per 4x)"));
+        }
+    }
+    assert!(
+        slow.is_empty(),
+        "issue #126 salvage grew faster than linearly:\n{}",
+        slow.join("\n")
+    );
+}

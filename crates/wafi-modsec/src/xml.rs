@@ -86,6 +86,12 @@ impl<'a> Tag<'a> {
         }
     }
 
+    /// Raw attribute slice as written inside the start tag, for lenient
+    /// salvage after a strict attribute error.
+    pub(crate) fn raw_attributes(&self) -> &'a [u8] {
+        self.attributes
+    }
+
     /// The attributes, in order; an error ends them.
     pub fn attributes(&self) -> Attributes<'a> {
         Attributes {
@@ -315,6 +321,11 @@ impl<'a> Reader<'a> {
             open: Vec::new(),
             pending_end: None,
         }
+    }
+
+    /// Current byte offset into the input slice.
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
     }
 
     /// How many elements are open.

@@ -18,6 +18,11 @@
 //!   and file of a body that did not parse to its final boundary, which
 //!   leaves them to no rule but one on `REQBODY_ERROR`; backends (PHP, Go's
 //!   `mime/multipart`) still read such a body's parts.
+//! - After a part-header or Content-Type error (#126 / WAFFLED E14), `REQBODY_ERROR`
+//!   and the strict flags are still set, and the processor salvages remaining
+//!   parts and best-effort boundaries (including RFC 2231 `boundary*0`+`boundary*1`
+//!   and quoted/NUL-tainted part headers) into `ARGS_POST` / `FILES` so OWASP CRS
+//!   still inspects embedded payloads even when `200002` is disabled.
 //! - A part whose headers are rejected (v3 stops there) still has the file
 //!   names of each of its Content-Disposition headers in `FILES`: a backend
 //!   that reads the header its own way, or takes the other of two, would
@@ -208,6 +213,7 @@ pub fn parse(content_type: &str, body: &[u8], no_files_limit: Option<usize>) -> 
         Ok(b) => b,
         Err(e) => {
             mp.fatal(e);
+            salvage_on_ct_error(content_type, body, &mut mp);
             return mp;
         }
     };
@@ -509,7 +515,7 @@ impl<'a> Parser<'a> {
             let line = &body[pos..=pos + i];
             pos += i + 1;
             if !self.line(line, line_start) {
-                self.salvage();
+                self.salvage_from(body, line_start, pos);
                 return;
             }
             if self.complete {
@@ -785,6 +791,63 @@ impl<'a> Parser<'a> {
                 value: Vec::new(),
             });
         }
+    }
+
+    /// Parsing stopped on a fatal line error (e.g. NUL byte in part headers,
+    /// malformed/duplicate header, invalid Content-Disposition, or a boundary
+    /// line with trailing whitespace/quotes): keep all v3 flags and errors
+    /// intact while linearly salvaging the current part and every remaining
+    /// part into `mp.parts` and `mp.value_spans` so backend-readable fields
+    /// are never dropped uninspected when no `REQBODY_ERROR` rule denies.
+    fn salvage_from(&mut self, body: &[u8], failed_line_start: usize, next_pos: usize) {
+        let failed_line = &body[failed_line_start..next_pos];
+        let failed_content = strip_line_ending(failed_line);
+        let mut budget = SalvageBudget::new(body.len());
+
+        let initial_part: Option<SalvagePart> =
+            if let Some(is_final) = is_lenient_delimiter(failed_content, self.boundary, true) {
+                // Failed on a lenient delimiter (e.g. trailing LWSP, quoted, or
+                // whitespace-prefixed boundary): flush the preceding part first.
+                if let Some(c) = self.current.take() {
+                    if !c.in_headers {
+                        self.current = Some(c);
+                        self.close_part();
+                    } else {
+                        SalvagePart::from_current(c).finish(self.mp, &mut budget);
+                    }
+                }
+                if is_final {
+                    return;
+                }
+                Some(SalvagePart::new())
+            } else if let Some(c) = self.current.take() {
+                if !c.in_headers {
+                    self.current = Some(c);
+                    self.close_part();
+                    None
+                } else {
+                    let mut part = SalvagePart::from_current(c);
+                    if failed_line == b"\r\n" || failed_line == b"\n" {
+                        // Failed inside `end_of_headers()`: headers are already
+                        // collected and `next_pos` starts this part's body.
+                        part.in_headers = false;
+                    } else {
+                        part.push_header_line(failed_content);
+                    }
+                    Some(part)
+                }
+            } else {
+                None
+            };
+
+        salvage_lines(
+            self.boundary,
+            body,
+            next_pos,
+            initial_part,
+            self.mp,
+            &mut budget,
+        );
     }
 
     /// v3's `process_part_header`, for one line of a part's head, its line
@@ -2249,6 +2312,681 @@ fn charset_check(charset: &str, value: &[u8]) -> CharsetCheck {
         CharsetCheck::Allowed
     }
 }
+
+/// Bounds CPU and memory consumed by lenient multipart salvage so hostile
+/// bodies stay strictly `O(N)`.
+struct SalvageBudget {
+    remaining_bytes: usize,
+    remaining_parts: usize,
+}
+
+impl SalvageBudget {
+    fn new(body_len: usize) -> Self {
+        Self {
+            remaining_bytes: body_len.saturating_mul(2).max(4096),
+            remaining_parts: 4096,
+        }
+    }
+
+    fn take_part(&mut self) -> bool {
+        if self.remaining_parts == 0 {
+            return false;
+        }
+        self.remaining_parts -= 1;
+        true
+    }
+
+    fn take_bytes(&mut self, n: usize) -> usize {
+        let take = n.min(self.remaining_bytes);
+        self.remaining_bytes -= take;
+        take
+    }
+}
+
+/// Upper bounds on per-part salvaged header storage so a DoS body with many
+/// malformed header lines stays linear and bounded.
+const MAX_SALVAGE_HEADERS: usize = 64;
+const MAX_SALVAGE_HEADER_BYTES: usize = 16 * 1024;
+
+struct SalvagePart {
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    header_bytes: usize,
+    name: String,
+    given_filenames: Vec<Vec<u8>>,
+    value: Vec<u8>,
+    raw_value_start: Option<usize>,
+    raw_value_end: usize,
+    held: Ending,
+    in_headers: bool,
+}
+
+impl SalvagePart {
+    fn new() -> Self {
+        Self {
+            headers: Vec::new(),
+            header_bytes: 0,
+            name: String::new(),
+            given_filenames: Vec::new(),
+            value: Vec::new(),
+            raw_value_start: None,
+            raw_value_end: 0,
+            held: Ending::None,
+            in_headers: true,
+        }
+    }
+
+    fn from_current(c: Current) -> Self {
+        let mut header_bytes = 0usize;
+        let mut headers = Vec::new();
+        for (k, v) in c.headers {
+            if headers.len() >= MAX_SALVAGE_HEADERS {
+                break;
+            }
+            let add = k.len().saturating_add(v.len());
+            if header_bytes.saturating_add(add) > MAX_SALVAGE_HEADER_BYTES {
+                break;
+            }
+            header_bytes += add;
+            headers.push((k, v));
+        }
+        Self {
+            headers,
+            header_bytes,
+            name: c.name,
+            given_filenames: c.given_filenames,
+            value: c.value,
+            raw_value_start: c.raw_value_start,
+            raw_value_end: c.raw_value_end,
+            held: Ending::None,
+            in_headers: c.in_headers,
+        }
+    }
+
+    fn push_header_line(&mut self, line: &[u8]) {
+        if self.header_bytes >= MAX_SALVAGE_HEADER_BYTES {
+            return;
+        }
+        // Folded header continuation (leading whitespace).
+        if line.first().is_some_and(|&c| is_space(c)) {
+            if let Some((_, val)) = self.headers.last_mut() {
+                let rest = chomp(trim_start(line));
+                let room = MAX_SALVAGE_HEADER_BYTES.saturating_sub(self.header_bytes);
+                if room > 1 && !rest.is_empty() {
+                    let take = rest.len().min(room - 1);
+                    val.push(b' ');
+                    val.extend_from_slice(&rest[..take]);
+                    self.header_bytes += 1 + take;
+                }
+            }
+            return;
+        }
+        if self.headers.len() >= MAX_SALVAGE_HEADERS {
+            return;
+        }
+        let Some(colon) = wafi_common::find::byte(b':', line) else {
+            return;
+        };
+        // Strip NULs from the header name so `Content-Disposition` is
+        // recognized even when a NUL precedes `:` or sits on the line.
+        let name: Vec<u8> = line[..colon].iter().copied().filter(|&b| b != 0).collect();
+        let name = trim_ascii_slice(&name);
+        if name.is_empty() {
+            return;
+        }
+        let value = chomp(trim_start(&line[colon + 1..]));
+        let room = MAX_SALVAGE_HEADER_BYTES.saturating_sub(self.header_bytes);
+        if name.len() >= room {
+            return;
+        }
+        let val_take = value.len().min(room - name.len());
+        self.header_bytes += name.len() + val_take;
+        self.headers
+            .push((name.to_vec(), value[..val_take].to_vec()));
+    }
+
+    fn push_data_line(
+        &mut self,
+        content: &[u8],
+        line_start: usize,
+        ending: Ending,
+        budget: &mut SalvageBudget,
+    ) {
+        let held_bytes = self.held.bytes();
+        let held_take = budget.take_bytes(held_bytes.len());
+        if held_take > 0 {
+            self.value.extend_from_slice(&held_bytes[..held_take]);
+        }
+        let data_take = budget.take_bytes(content.len());
+        if data_take > 0 {
+            self.value.extend_from_slice(&content[..data_take]);
+        }
+        if self.raw_value_start.is_none() {
+            self.raw_value_start = Some(line_start);
+        }
+        self.raw_value_end = line_start + content.len();
+        self.held = ending;
+    }
+
+    fn finish(self, mp: &mut Multipart, budget: &mut SalvageBudget) {
+        if !budget.take_part() {
+            return;
+        }
+        let mut names: Vec<String> = Vec::new();
+        if !self.name.is_empty() {
+            names.push(self.name);
+        }
+        let mut plain_filenames: Vec<String> = Vec::new();
+        let mut star_filenames: Vec<String> = Vec::new();
+        for (hdr, val) in &self.headers {
+            if !hdr.eq_ignore_ascii_case(b"content-disposition") {
+                continue;
+            }
+            salvage_content_disposition(val, &mut names, &mut plain_filenames, &mut star_filenames);
+        }
+        for f in &self.given_filenames {
+            if !f.is_empty() {
+                let s = crate::bytes::text(f);
+                if !plain_filenames.contains(&s) {
+                    plain_filenames.push(s);
+                }
+            }
+        }
+
+        let mut all_filenames = Vec::new();
+        for f in star_filenames.iter().chain(plain_filenames.iter()) {
+            if !f.is_empty() && !all_filenames.contains(f) {
+                all_filenames.push(f.clone());
+            }
+        }
+
+        let primary_name = names.first().cloned().unwrap_or_default();
+
+        // Record raw value span for audit redaction whenever a named part has
+        // value bytes.
+        if !primary_name.is_empty() {
+            if let Some(start) = self.raw_value_start {
+                if self.raw_value_end > start {
+                    mp.value_spans
+                        .push((primary_name.clone(), start..self.raw_value_end));
+                }
+            }
+        }
+
+        // File upload with a non-empty `filename`: expose in `FILES` (matching
+        // `close_part` and legacy `salvage`).
+        if !plain_filenames.is_empty() {
+            mp.parts.push(Part {
+                name: primary_name,
+                filenames: all_filenames,
+                value: self.value,
+            });
+            return;
+        }
+
+        // `filename*` without `filename`: expose filename in `FILES` for RFC
+        // 2231 backends AND keep the part value as a form field for PHP/v3.
+        if !star_filenames.is_empty() {
+            mp.parts.push(Part {
+                name: primary_name.clone(),
+                filenames: star_filenames,
+                value: Vec::new(),
+            });
+        }
+
+        if names.is_empty() {
+            return;
+        }
+
+        let decoded_views = transfer_decoded(&self.headers, &self.value);
+        // Emit under at most two distinct `name` values (first and last when
+        // duplicate `name` parameters disagree across backends).
+        let emit_names: Vec<String> = if names.len() <= 2 {
+            names
+        } else {
+            vec![names[0].clone(), names[names.len() - 1].clone()]
+        };
+        for name in emit_names {
+            if !decoded_views.is_empty() {
+                mp.parts.push(Part {
+                    name: name.clone(),
+                    filenames: Vec::new(),
+                    value: self.value.clone(),
+                });
+                for decoded in &decoded_views {
+                    if budget.take_bytes(decoded.len()) == decoded.len() {
+                        mp.parts.push(Part {
+                            name: name.clone(),
+                            filenames: Vec::new(),
+                            value: decoded.clone(),
+                        });
+                    }
+                }
+            } else {
+                mp.parts.push(Part {
+                    name,
+                    filenames: Vec::new(),
+                    value: self.value.clone(),
+                });
+            }
+        }
+    }
+}
+
+fn strip_line_ending(line: &[u8]) -> &[u8] {
+    if let Some(c) = line.strip_suffix(b"\r\n") {
+        c
+    } else if let Some(c) = line.strip_suffix(b"\n") {
+        c
+    } else {
+        line
+    }
+}
+
+fn trim_ascii_slice(s: &[u8]) -> &[u8] {
+    let start = s
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0))
+        .unwrap_or(s.len());
+    let end = s
+        .iter()
+        .rposition(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0))
+        .map_or(start, |i| i + 1);
+    &s[start..end]
+}
+
+/// Whether `content` (line without trailing `\r\n`/`\n`) is a lenient boundary
+/// delimiter `--<boundary>` (or `--<boundary>--`), tolerating RFC 2046 §5.1.1
+/// trailing LWSP, trailing NULs, and quoted/whitespace-prefixed boundary lines.
+/// Returns `Some(is_final)`.
+fn is_lenient_delimiter(
+    content: &[u8],
+    boundary: &[u8],
+    allow_trailing_junk: bool,
+) -> Option<bool> {
+    if boundary.is_empty() || !content.starts_with(b"--") {
+        return None;
+    }
+    let trimmed = chomp(content);
+    let mut rest = &trimmed[2..];
+    // Tolerate leading whitespace after `--` (`-- boundary`).
+    while let Some(&b) = rest.first() {
+        if is_space(b) {
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+    let quoted = rest.first() == Some(&b'"');
+    if quoted {
+        rest = &rest[1..];
+    }
+    if !rest.starts_with(boundary) {
+        return None;
+    }
+    let mut tail = &rest[boundary.len()..];
+    if quoted {
+        if let Some(t) = tail.strip_prefix(b"\"") {
+            tail = t;
+        }
+    }
+    let is_final = if let Some(t) = tail.strip_prefix(b"--") {
+        tail = t;
+        true
+    } else {
+        false
+    };
+    let tail_clean = trim_ascii_slice(tail);
+    if tail_clean.is_empty() || allow_trailing_junk {
+        Some(is_final)
+    } else {
+        None
+    }
+}
+
+/// Linearly scan `body[start_pos..]` from `initial_part`, salvaging parts into
+/// `mp` without touching any v3 flags or metadata collections.
+fn salvage_lines(
+    boundary: &[u8],
+    body: &[u8],
+    start_pos: usize,
+    mut current: Option<SalvagePart>,
+    mp: &mut Multipart,
+    budget: &mut SalvageBudget,
+) {
+    let mut pos = start_pos;
+    while let Some(i) = wafi_common::find::byte(b'\n', &body[pos..]) {
+        let line_start = pos;
+        let line = &body[pos..=pos + i];
+        pos += i + 1;
+        let (content, ending) = match line.strip_suffix(b"\r\n") {
+            Some(c) => (c, Ending::Crlf),
+            None => (&line[..line.len() - 1], Ending::Lf),
+        };
+        if let Some(is_final) = is_lenient_delimiter(content, boundary, false) {
+            if let Some(part) = current.take() {
+                part.finish(mp, budget);
+            }
+            if is_final {
+                return;
+            }
+            current = Some(SalvagePart::new());
+            continue;
+        }
+        if let Some(part) = current.as_mut() {
+            if part.in_headers {
+                if content.is_empty() || content.iter().all(|&b| b == b'\r') {
+                    part.in_headers = false;
+                } else {
+                    part.push_header_line(content);
+                }
+            } else {
+                part.push_data_line(content, line_start, ending, budget);
+            }
+        }
+    }
+    let rest = &body[pos..];
+    if let Some(mut part) = current.take() {
+        if !rest.is_empty()
+            && is_lenient_delimiter(rest, boundary, false).is_none()
+            && !part.in_headers
+        {
+            part.push_data_line(rest, pos, Ending::None, budget);
+        }
+        part.finish(mp, budget);
+    }
+}
+
+/// Leniently extract `name`, `filename`, and `filename*` parameters from a
+/// `Content-Disposition` value, ignoring whatever disposition token precedes
+/// the first `;` and tolerating NUL bytes, whitespace around `=`, single or
+/// double quotes, unquoted tokens, unknown parameters, and repeated parameters.
+fn salvage_content_disposition(
+    v: &[u8],
+    names: &mut Vec<String>,
+    plain_filenames: &mut Vec<String>,
+    star_filenames: &mut Vec<String>,
+) {
+    let Some(first_semi) = wafi_common::find::byte(b';', v) else {
+        return;
+    };
+    let mut p = first_semi + 1;
+    while p < v.len() {
+        while p < v.len() && matches!(v[p], b' ' | b'\t' | b'\r' | b'\n' | b';' | 0) {
+            p += 1;
+        }
+        if p >= v.len() {
+            break;
+        }
+        let param_start = p;
+        while p < v.len() && v[p] != b'=' && v[p] != b';' {
+            p += 1;
+        }
+        let param_raw: Vec<u8> = v[param_start..p]
+            .iter()
+            .copied()
+            .filter(|&b| b != 0)
+            .collect();
+        let param = trim_ascii_slice(&param_raw);
+        if p >= v.len() || v[p] != b'=' {
+            if p < v.len() && v[p] == b';' {
+                p += 1;
+            }
+            continue;
+        }
+        p += 1; // skip '='
+        while p < v.len() && matches!(v[p], b' ' | b'\t' | 0) {
+            p += 1;
+        }
+        let mut value = Vec::new();
+        if p < v.len() && (v[p] == b'"' || v[p] == b'\'') {
+            let quote = v[p];
+            p += 1;
+            while p < v.len() {
+                if v[p] == b'\\' && p + 1 < v.len() {
+                    if v[p + 1] == quote || v[p + 1] == b'\\' {
+                        p += 1;
+                    }
+                    value.push(v[p]);
+                    p += 1;
+                } else if v[p] == quote {
+                    p += 1;
+                    break;
+                } else {
+                    value.push(v[p]);
+                    p += 1;
+                }
+            }
+            // Advance to next ';' (skipping trailing whitespace/NULs like
+            // `name="field1"\x00`).
+            while p < v.len() && v[p] != b';' {
+                p += 1;
+            }
+        } else {
+            let val_start = p;
+            while p < v.len() && v[p] != b';' {
+                p += 1;
+            }
+            value.extend_from_slice(trim_ascii_slice(&v[val_start..p]));
+        }
+        if p < v.len() && v[p] == b';' {
+            p += 1;
+        }
+
+        if param.eq_ignore_ascii_case(b"name") {
+            let s = crate::bytes::text(&value);
+            if !s.is_empty() && !names.contains(&s) {
+                names.push(s);
+            }
+        } else if param.eq_ignore_ascii_case(b"filename") {
+            let s = crate::bytes::text(&value);
+            if !s.is_empty() && !plain_filenames.contains(&s) {
+                plain_filenames.push(s);
+            }
+        } else if param.eq_ignore_ascii_case(b"filename*") {
+            let decoded = decode_lenient_ext_value(&value);
+            let s = crate::bytes::text(&decoded);
+            if !s.is_empty() && !star_filenames.contains(&s) {
+                star_filenames.push(s);
+            }
+        }
+    }
+}
+
+/// Lenient RFC 8187 / RFC 2231 `charset'lang'percent-encoded` decoder.
+fn decode_lenient_ext_value(raw: &[u8]) -> Vec<u8> {
+    let payload = if let Some(q1) = wafi_common::find::byte(b'\'', raw) {
+        if let Some(q2) = wafi_common::find::byte(b'\'', &raw[q1 + 1..]) {
+            &raw[q1 + 1 + q2 + 1..]
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    wafi_common::percent::decode(payload).into_owned()
+}
+
+/// When strict `boundary()` rejects the `Content-Type` header (e.g. uppercase
+/// `BOUNDARY=`, RFC 2231 `boundary*0=..; boundary*1=..`, parameters before
+/// `boundary=`, duplicate `boundary=`, or quoted boundary with trailing
+/// parameters), leniently extract candidate boundaries that actually occur in
+/// `body` and salvage their parts for inspection while keeping `mp.flags.fatal`
+/// and `mp.error` untouched.
+fn salvage_on_ct_error(content_type: &str, body: &[u8], mp: &mut Multipart) {
+    if body.is_empty() {
+        return;
+    }
+    let candidates = salvage_boundaries(content_type);
+    if candidates.is_empty() {
+        return;
+    }
+    let mut budget = SalvageBudget::new(body.len());
+    for candidate in candidates {
+        let delimiter = [b"--", candidate.as_bytes()].concat();
+        if wafi_common::find::Finder::new(&delimiter)
+            .find(body)
+            .is_none()
+        {
+            continue;
+        }
+        salvage_lines(candidate.as_bytes(), body, 0, None, mp, &mut budget);
+    }
+}
+
+/// Extract up to 3 deduplicated candidate boundary tokens from a malformed
+/// `Content-Type` header (case-insensitive `boundary=`, RFC 2231 `boundary*0..`
+/// continuations, `boundary*=`, parameters before/after `boundary=`, and
+/// duplicate `boundary=` parameters).
+fn salvage_boundaries(ct: &str) -> Vec<String> {
+    let bytes = &ct.as_bytes()[..ct.len().min(8192)];
+    let mut direct: Vec<String> = Vec::new();
+    let mut sections: Vec<(usize, bool, Vec<u8>)> = Vec::new();
+
+    // Advance past the media type token (`multipart/form-data`, etc.) up to the
+    // first `;` or ASCII whitespace.
+    let mut p = 0;
+    while p < bytes.len() && bytes[p] != b';' && !is_space(bytes[p]) {
+        p += 1;
+    }
+
+    while p < bytes.len() {
+        while p < bytes.len() && (bytes[p] == b';' || is_space(bytes[p]) || bytes[p] == 0) {
+            p += 1;
+        }
+        if p >= bytes.len() {
+            break;
+        }
+        let name_start = p;
+        while p < bytes.len() && bytes[p] != b'=' && bytes[p] != b';' {
+            p += 1;
+        }
+        if p >= bytes.len() || bytes[p] != b'=' {
+            if p < bytes.len() && bytes[p] == b';' {
+                p += 1;
+            }
+            continue;
+        }
+        let raw_name: Vec<u8> = bytes[name_start..p]
+            .iter()
+            .copied()
+            .filter(|&b| b != 0)
+            .collect();
+        let name = trim_ascii_slice(&raw_name);
+        p += 1; // skip '='
+        while p < bytes.len() && (is_space(bytes[p]) || bytes[p] == 0) {
+            p += 1;
+        }
+        let mut val = Vec::new();
+        if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
+            let quote = bytes[p];
+            p += 1;
+            while p < bytes.len() {
+                if bytes[p] == b'\\' && p + 1 < bytes.len() {
+                    if bytes[p + 1] == quote || bytes[p + 1] == b'\\' {
+                        p += 1;
+                    }
+                    val.push(bytes[p]);
+                    p += 1;
+                } else if bytes[p] == quote {
+                    p += 1;
+                    break;
+                } else {
+                    val.push(bytes[p]);
+                    p += 1;
+                }
+            }
+            while p < bytes.len() && bytes[p] != b';' {
+                p += 1;
+            }
+        } else {
+            let val_start = p;
+            while p < bytes.len() && bytes[p] != b';' {
+                p += 1;
+            }
+            val.extend_from_slice(trim_ascii_slice(&bytes[val_start..p]));
+        }
+        if p < bytes.len() && bytes[p] == b';' {
+            p += 1;
+        }
+
+        if name.eq_ignore_ascii_case(b"boundary") {
+            let clean = trim_ascii_slice(&val);
+            if !clean.is_empty() && clean.len() <= 256 {
+                let s = crate::bytes::text(clean);
+                if !direct.contains(&s) {
+                    direct.push(s);
+                }
+            }
+        } else if name.eq_ignore_ascii_case(b"boundary*") {
+            let decoded = decode_lenient_ext_value(&val);
+            let clean = trim_ascii_slice(&decoded);
+            if !clean.is_empty() && clean.len() <= 256 {
+                let s = crate::bytes::text(clean);
+                if !direct.contains(&s) {
+                    direct.push(s);
+                }
+            }
+        } else if name.len() > 9 && name[..9].eq_ignore_ascii_case(b"boundary*") {
+            let tail = &name[9..];
+            let (digits, is_ext) = match tail.strip_suffix(b"*") {
+                Some(d) => (d, true),
+                None => (tail, false),
+            };
+            if let Ok(digits_str) = std::str::from_utf8(digits) {
+                if let Ok(idx) = digits_str.parse::<usize>() {
+                    if idx < 64 && sections.len() < 64 {
+                        sections.push((idx, is_ext, val));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    if !sections.is_empty() {
+        sections.sort_by_key(|(idx, _, _)| *idx);
+        let mut assembled = Vec::new();
+        for (idx, is_ext, raw) in sections {
+            if is_ext {
+                if idx == 0 {
+                    assembled.extend_from_slice(&decode_lenient_ext_value(&raw));
+                } else {
+                    assembled.extend_from_slice(&wafi_common::percent::decode(&raw));
+                }
+            } else {
+                assembled.extend_from_slice(&raw);
+            }
+            if assembled.len() > 256 {
+                break;
+            }
+        }
+        let clean = trim_ascii_slice(&assembled);
+        if !clean.is_empty() && clean.len() <= 256 {
+            out.push(crate::bytes::text(clean));
+        }
+    }
+    // Keep first and last (and one more if room) from duplicate `boundary=`.
+    if let Some(first) = direct.first() {
+        if !out.contains(first) && out.len() < 3 {
+            out.push(first.clone());
+        }
+    }
+    if let Some(last) = direct.last() {
+        if !out.contains(last) && out.len() < 3 {
+            out.push(last.clone());
+        }
+    }
+    for cand in direct.into_iter().skip(1) {
+        if out.len() >= 3 {
+            break;
+        }
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2511,7 +3249,7 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_part_header_stops_parsing() {
+    fn a_duplicate_part_header_sets_error_and_salvages_parts() {
         let b = body(
             &[
                 "--XyZ",
@@ -2530,7 +3268,10 @@ mod tests {
             mp.error.as_deref(),
             Some("Multipart: Duplicate part header: content-disposition.")
         );
-        assert!(mp.parts.is_empty());
+        // Both candidate names are salvaged with their value so content rules
+        // still inspect whichever header an origin framework accepts.
+        assert!(mp.parts.iter().any(|p| p.name == "a" && p.value == b"x"));
+        assert!(mp.parts.iter().any(|p| p.name == "b" && p.value == b"x"));
     }
 
     #[test]
@@ -2729,32 +3470,39 @@ mod tests {
     }
 
     #[test]
-    fn part_header_errors_stop_parsing() {
+    fn part_header_errors_set_error_and_salvage_parts() {
         let long = format!("X-Long: {}", "a".repeat(MAX_HEADER));
-        for (headers, error) in [
+        for (headers, error, expect_file) in [
             (
                 &["Content-Disposition: form-data; name=\"a\"", long.as_str()][..],
                 "Multipart: Part header line over 4096 bytes long",
+                false,
             ),
             (
                 &["Content-Disposition: form-data; name =\"a\""],
                 "Multipart: Invalid Content-Disposition header (name).",
+                false,
             ),
             (
                 &["Content-Disposition: form-data; filename=\"a\""],
                 "Multipart: Content-Disposition header missing name field.",
+                true,
             ),
             (
                 &["Content-Disposition: form-data; name=\"a\"; size=1"],
                 "Multipart: Invalid Content-Disposition header (-11): unknown parameter: \
                  form-data; name=\"a\"; size=1",
+                false,
             ),
         ] {
             let mp = parse(CT, &one_part(headers, "x"));
             assert!(mp.flags.fatal && mp.flags.invalid_part, "{error}");
             assert_eq!(mp.error.as_deref(), Some(error));
-            // Nothing read, but the file names given
-            assert!(mp.parts.iter().all(|p| p.is_file() && p.value.is_empty()));
+            // Exact v3 error and flags are kept while the part's value / file
+            // name is still salvaged for defense-in-depth inspection.
+            assert_eq!(mp.parts.len(), 1, "{error}");
+            assert_eq!(mp.parts[0].is_file(), expect_file, "{error}");
+            assert_eq!(mp.parts[0].value, b"x", "{error}");
         }
     }
 

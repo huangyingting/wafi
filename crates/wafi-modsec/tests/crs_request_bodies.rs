@@ -393,3 +393,195 @@ fn argument_names_repeating_a_long_key_are_refused_in_bounded_time() {
         );
     }
 }
+
+/// Issue #126 (WAFFLED / E14): a body-processor parse error must never empty
+/// `ARGS_POST`, `FILES`, or `XML:/*`. Every processor still sets `REQBODY_ERROR`
+/// (so `200002` refuses the body under gateway rules) AND salvages the
+/// readable fields/files/text nodes so OWASP CRS rules block embedded attacks
+/// even when `200002`–`200016` are disabled.
+#[test]
+fn waffled_malformed_bodies_are_refused_and_salvaged_for_crs() {
+    let mp_ct = "multipart/form-data; boundary=real";
+    let mp_cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        (
+            "multipart NUL in part header name",
+            b"--real\r\ncontent-disposition: form-data; name=\"field1\"\r\nconten\x00-extra: x\r\n\r\n<script>alert(document.cookie)</script>\r\n--real--\r\n".to_vec(),
+            "941100",
+        ),
+        (
+            "multipart NUL in Content-Disposition type",
+            b"--real\r\ncontent-disposition: form-da\x00a; name=\"field1\"\r\n\r\n<script>alert(document.cookie)</script>\r\n--real--\r\n".to_vec(),
+            "941100",
+        ),
+        (
+            "multipart NUL in part Content-Type",
+            b"--real\r\ncontent-disposition: form-data; name=\"field1\"\r\nContent-Type: tex\x00t/plain;charset=UTF-8\r\n\r\n<script>alert(document.cookie)</script>\r\n--real--\r\n".to_vec(),
+            "941100",
+        ),
+        (
+            "multipart NUL before LF on Content-Disposition",
+            b"--real\r\ncontent-disposition: form-data; name=\"field1\"\x00\nContent-Type: text/plain\r\n\r\n<script>alert(document.cookie)</script>\r\n--real--\r\n".to_vec(),
+            "941100",
+        ),
+        (
+            "multipart oversized >4KiB part header before subsequent XSS part",
+            format!(
+                "--real\r\nContent-Disposition: form-data; name=\"p1\"\r\nX-Pad: {}\r\n\r\nok\r\n--real\r\nContent-Disposition: form-data; name=\"field1\"\r\n\r\n<script>alert(1)</script>\r\n--real--\r\n",
+                "A".repeat(4200)
+            )
+            .into_bytes(),
+            "941100",
+        ),
+        (
+            "multipart header error before subsequent .php file upload",
+            b"--real\r\nconten\x00-bad: 1\r\n\r\nx\r\n--real\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"shell.php\"\r\n\r\nGIF89a\r\n--real--\r\n".to_vec(),
+            "933110",
+        ),
+    ];
+    for (label, body, crs_rule) in mp_cases {
+        assert_blocked_by(post(mp_ct, &body), "200002", label);
+        assert_blocked_by(
+            send(false, "/upload", mp_ct, &body),
+            crs_rule,
+            &format!("{label} (CRS alone)"),
+        );
+    }
+
+    // RFC 2231 `boundary*0`+`boundary*1`: refused by 920470 (phase 1) and 200002,
+    // AND even if both 920470 and 200002-200016 are removed, boundary salvage
+    // extracts `real` and CRS 941100 blocks the XSS payload.
+    let rfc2231_ct = "multipart/form-data; boundary*0=re;boundary*1=al";
+    let rfc2231_body = b"--real\r\ncontent-disposition: form-data; name=\"field1\"\r\n\r\n<script>alert(document.cookie)</script>\r\n--real--\r\n";
+    assert_blocked_by(
+        post(rfc2231_ct, rfc2231_body),
+        "920470",
+        "RFC 2231 boundary",
+    );
+    let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .canonicalize()
+        .unwrap();
+    let r = repo.display();
+    let no_920470 = ModSecurity::from_string(&format!(
+        "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+         Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
+         Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+         {TUNING}\n\
+         Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
+         SecRuleRemoveById 200002-200016 920470\n"
+    ))
+    .unwrap();
+    let mut tx = no_920470.new_transaction();
+    tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Host", "app.test").unwrap();
+    tx.add_request_header("User-Agent", "Mozilla/5.0").unwrap();
+    tx.add_request_header("Accept", "*/*").unwrap();
+    tx.add_request_header("Content-Type", rfc2231_ct).unwrap();
+    tx.add_request_header("Content-Length", &rfc2231_body.len().to_string())
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(rfc2231_body).unwrap();
+    tx.process_request_body().unwrap();
+    assert!(
+        tx.intervention().is_some() && tx.matched_rules().iter().any(|id| id == "941100"),
+        "RFC 2231 boundary salvage must trigger CRS 941100 without 200002 or 920470 ({:?})",
+        tx.matched_rules()
+    );
+
+    // JSON parse-error salvage (NUL after key, NUL replacing quote, NUL in key,
+    // truncated body, malformed syntax before payload).
+    let json_cases: Vec<(&str, &[u8], &str)> = vec![
+        (
+            "JSON NUL between key and colon",
+            b"{\"field1\"\x00:\"<script>alert(document.cookie)</script>\"}",
+            "941100",
+        ),
+        (
+            "JSON NUL replacing closing key quote",
+            b"{\"field1\x00:\"<script>alert(document.cookie)</script>\"}",
+            "941100",
+        ),
+        (
+            "JSON NUL inside key",
+            b"{\"f\x00eld1\":\"<script>alert(document.cookie)</script>\"}",
+            "941100",
+        ),
+        (
+            "JSON trailing garbage after SQLi object",
+            br#"{"item":"book","note":"' and 1=1 --"} trailing"#,
+            "942100",
+        ),
+        (
+            "JSON single-quoted key/value and trailing comma",
+            br#"{'item':'book','note':'\' and 1=1 --',}"#,
+            "942100",
+        ),
+        (
+            "JSON syntax error before XSS pair",
+            br#"{bad, "q": "<script>alert(1)</script>"}"#,
+            "941100",
+        ),
+    ];
+    for (label, body, crs_rule) in json_cases {
+        assert_blocked_by(
+            send(true, "/api/orders", "application/json", body),
+            "200002",
+            label,
+        );
+        assert_blocked_by(
+            send(false, "/api/orders", "application/json", body),
+            crs_rule,
+            &format!("{label} (CRS alone)"),
+        );
+    }
+
+    // XML parse-error salvage (DTD internal subset, version 1.1, disallowed
+    // encoding, malformed unclosed tags).
+    let xml_cases: Vec<(&str, &[u8], &str)> = vec![
+        (
+            "XML DTD internal subset + entity/comment SQLi",
+            br#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE BOOK [<!ENTITY writer "hi">]><BOOK><genre:schema xmlns:genre="http://localhost"><genre:field1 attr="history">&gt;<!--comment-->&writer;' and 1=1 --</genre:field1></genre:schema>]</BOOK>"#,
+            "942100",
+        ),
+        (
+            "XML version 1.1 SQLi",
+            br#"<?xml version="1.1"?><job><id>' and 1=1 --</id></job>"#,
+            "942100",
+        ),
+        (
+            "XML KOI-7 encoding SQLi",
+            br#"<?xml version="1.0" encoding="KOI-7"?><order><note>' and 1=1 --</note></order>"#,
+            "942100",
+        ),
+        (
+            "XML unclosed element before SQLi",
+            br#"<root><broken><field1>' and 1=1 --</field1></root>"#,
+            "942100",
+        ),
+    ];
+    for (label, body, crs_rule) in xml_cases {
+        assert_blocked_by(
+            send(true, "/api/xml", "application/xml", body),
+            "200002",
+            label,
+        );
+        assert_blocked_by(
+            send(false, "/api/xml", "application/xml", body),
+            crs_rule,
+            &format!("{label} (CRS alone)"),
+        );
+    }
+
+    // URLENCODED: invalid percent-escape and NUL byte still expose remaining
+    // form parameters to CRS rules (and flag URLENCODED_ERROR).
+    let form_body = b"bad=%ZZ&nul=a\x00b&field1=%3Cscript%3Ealert(1)%3C/script%3E";
+    assert_blocked_by(
+        send(
+            false,
+            "/form",
+            "application/x-www-form-urlencoded",
+            form_body,
+        ),
+        "941100",
+        "URLENCODED malformed escape + NUL still inspects field1",
+    );
+}

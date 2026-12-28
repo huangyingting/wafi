@@ -52,6 +52,8 @@ conformance gaps listed under "Open".
 | E5 | Medium | The injection classifier failed open under a flood: one key filling the queue pushed other keys' prompts to "overloaded" and through unchecked | classifier scenario (L2) | `9a85f92` (per-key fair share; `Throttled` never passes) | `a_client_is_throttled_only_past_its_share_while_others_wait` | fixed |
 | E6 | Low (false positive) | PL3: a PHP alias in `*_NAMES` counted one parameter twice (921180 parameter pollution) | paranoia curves (E4) | `0aee63a` | `one_parameter_with_a_php_alias_is_one_parameter`, `a_repeated_parameter_is_still_pollution` | fixed |
 | E7 | Low (false positive) | Bodies of a type no processor takes are parsed into ARGS (fail-closed): 921150 on beacons once such types are allowed | E11 (CRS tuned for APIs) | `4979720` (`SecRequestBodyUnknownArgs Off` gives v3's handling; default unchanged) | `unknown_body_arguments` | by design, configurable |
+| E8 | High | WAFFLED E14 (#126): body-processor parse errors across `MULTIPART` (part headers, NULs, RFC 2231 `boundary*0`/`boundary*1`), `JSON` (NULs, broken quotes, truncation), `XML` (DTD internal subset, v1.1, KOI-7, broken tags), and `URLENCODED` dropped `ARGS_POST`/`FILES`/`XML:/*`, bypassing CRS when `200002` is off | WAFFLED corpus (E14) | `#126` (preserve `REQBODY_ERROR` / `URLENCODED_ERROR` and salvage fields/files/XML text nodes within `ArgumentBudget`) | `waffled_malformed_bodies_are_refused_and_salvaged_for_crs`, `issue126_malformed_body_salvage_is_linear_and_stack_safe`, `issue126_salvaged_multipart_parts_are_redacted_in_audit_log` | fixed |
+| T22 | Low (regression) | Pass-28 lexer hardening (`7bfa289`) kept `at_logical_line_start = false` across top-level `\\`+newline, breaking `stray_backslashes_are_ignored` (#128) | `cargo test --release -p wafi-modsec` (#128) | `#128` (`Lexer::next_top_level_token()` allows directive recognition only between completed directives while preserving Pass-28 smuggling invariants) | `stray_backslashes_are_ignored`, `issue128_top_level_stray_backslash_preserves_pass28_invariants` | fixed |
 
 ## 3. Security audit passes (the security machine)
 
@@ -109,6 +111,7 @@ it found, with tests (the commit messages list each finding):
 | `55b213b` | 2026-12-27 | security: pass 3 hardening across unix_sys, multipart, PCRE, parser, chains, and audit sanitisation |
 | `5a954c7` | 2026-12-27 | security: fix 15 Pass-2 findings across json_schema and wafi-modsec |
 | `84ae813` | 2026-12-27 | security: fix 22 findings across wafi-common, wafi-core, and wafi-modsec |
+| `3b1be9b` | 2026-12-28 | security: fix Pass-29 mTLS, H2/H3 authority, LLM scheduler, audit log, and ModSec parser findings |
 | `7bfa289` | 2026-12-28 | security: fix Pass-28 guard, audit redaction, and modsec lexer/parser invariants |
 | `809f8fc` | 2026-12-28 | security: fix Pass-27 findings across http, cache, guard/llm, audit, lexer, and parser |
 | `f0ff951` | 2026-12-28 | wafi-http: an idle HTTP/2 connection gives back its stream state |
@@ -118,7 +121,7 @@ it found, with tests (the commit messages list each finding):
 
 All low severity, each listed with its reason in
 `crates/wafi-modsec/tests/data/ext_modsec_regression.known` (21 low
-entries; the other 73 entries there are documented deviations):
+entries; the other 76 entries there are documented deviations):
 
 - **Configuration errors** v3 reports at load are not all reported (7 entries).
 - **Directives and body corners:** the JSON depth directive, empty XML

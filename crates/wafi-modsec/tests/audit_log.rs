@@ -5912,3 +5912,64 @@ fn pass29_multipart_bare_cr_leading_ws_decoy_and_preamble_extra_tw_redaction() {
         );
     }
 }
+
+/// Issue #126: multipart parts salvaged after part-header or Content-Type
+/// errors must still record accurate `value_spans` so `sanitiseArg` redacts
+/// secrets in audit section C.
+#[test]
+fn issue126_salvaged_multipart_parts_are_redacted_in_audit_log() {
+    let dir = scratch("issue126");
+    let log = dir.join("i126.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /i126\" \"id:126001,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let cases: [(&str, &str, &[u8], &str); 4] = [
+        (
+            "NUL in part header name",
+            "multipart/form-data; boundary=real",
+            b"--real\r\nContent-Disposition: form-data; name=\"password\"\r\nconten\x00-extra: x\r\n\r\nI126_NUL_HDR_SECRET\r\n--real--\r\n",
+            "I126_NUL_HDR_SECRET",
+        ),
+        (
+            "NUL in Content-Disposition type",
+            "multipart/form-data; boundary=real",
+            b"--real\r\nContent-Disposition: form-da\x00a; name=\"password\"\r\n\r\nI126_NUL_CD_SECRET\r\n--real--\r\n",
+            "I126_NUL_CD_SECRET",
+        ),
+        (
+            "header error in part 1 before password in part 2",
+            "multipart/form-data; boundary=real",
+            b"--real\r\nconten\x00-bad: 1\r\n\r\njunk\r\n--real\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nI126_PART2_SECRET\r\n--real--\r\n",
+            "I126_PART2_SECRET",
+        ),
+        (
+            "RFC 2231 boundary*0 + boundary*1 salvage",
+            "multipart/form-data; boundary*0=re;boundary*1=al",
+            b"--real\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nI126_RFC2231_SECRET\r\n--real--\r\n",
+            "I126_RFC2231_SECRET",
+        ),
+    ];
+
+    for (label, ct, body, secret) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/i126", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(text.contains("-C--\n"), "{label}: missing -C-- section");
+        assert!(
+            !text.contains(secret),
+            "{label}: salvaged multipart part leaked {secret}:\n{text}"
+        );
+    }
+}
