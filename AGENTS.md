@@ -19,6 +19,8 @@ Spot GPU LLM service for Asia (README.md); the gateway grew into the product.
 | `wafi-core` | gateway core: proxy, static files, WAF glue, TLS/ACME, edge security, JSON + JSON Schema, Redis/DNS clients, MaxMind reader, L4 protocol inspectors (PostgreSQL, MySQL, Redis, SSH) |
 | `wafi-http` | in-house HTTP/1.1 & HTTP/2 server and client stack, router, WHATWG URL parser, SSE, headers, and body framing (replaced `hyper`, `reqwest`, `tower`, `tower-http`) |
 | `wafi-modsec` | the WAF engine: SecLang parser, ModSecurity v3.0.19 semantics, operators, transformations, libinjection port |
+| `wafi-inspect` | the request analysis IR, stages and cascade, and the request/body parsers wafi-modsec uses (moved from wafi-modsec, `src/model`, `src/bytes.rs`, `src/xml.rs`: edit them there) |
+| `wafi-runtime` | the compute pool (priorities, per-key fairness, deadlines, admission, reserved lanes, batching), per-request arenas, the stage result cache |
 | `wafi-guard` | DeBERTa prompt-injection classifier and tokenizer, with per-CPU kernels |
 | `wafi-auth`, `wafi-llm`, `wafi-wasm` | gateway auth (API keys, OAuth/OIDC, Entra, admin sessions), OpenAI-compatible LLM proxy + guardrails, and Proxy-Wasm plugins |
 | `wafi-gateway`, `wafi-edge` | the two gateway binaries (with and without the LLM API) |

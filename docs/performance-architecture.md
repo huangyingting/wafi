@@ -332,8 +332,8 @@ first round, where the threads are cold.
 
 ## 9. `wafi-inspect` (built, 2026-12-28)
 
-`crates/wafi-inspect`, a library; nothing calls it yet (§7 step 3 makes the
-WAF read through it).
+`crates/wafi-inspect`: the IR, the stages, and the request model's parsers,
+which the WAF engine (wafi-modsec) reads through since 2026-12-28.
 
 **The IR** (`ir`): `Ir::new(config, &request)` borrows the request and
 parses nothing until asked.
@@ -351,13 +351,14 @@ parses nothing until asked.
   unquoted commas, multipart anywhere first, then XML, JSON, urlencoded,
   NDJSON (an extra the WAF has none of). Ambiguous or malformed headers
   are a body error (`content_type_ambiguous()`).
-- **The parsers in `src/v3` are a temporary copy** of wafi-modsec's
-  (`variables/request.rs`, `json.rs`, `multipart.rs`, `budget.rs`,
-  `collection.rs`, `xml.rs`, and the transaction's Content-Type splitting),
-  as of commit `6626167`. The plan is one copy: step 3 moves them so
-  wafi-modsec reads its arguments through this crate. Until then
-  `tests/differential.rs` keeps the two equal (below); when it fails after a
-  wafi-modsec change, port that change (src/v3/mod.rs says how).
+- **One copy of the parsers** (`src/model`, `src/bytes.rs`, `src/xml.rs`):
+  wafi-modsec's request model (`variables/request.rs`, `json.rs`,
+  `multipart.rs`, `budget.rs`, `uploads.rs`, `HashMapCollection`, `xml.rs`,
+  `bytes.rs`, and the transaction's Content-Type helpers) moved here with
+  `git mv` on 2026-12-28 (until then `src/v3` held a temporary copy). The WAF
+  engine re-exports them at their old paths and reads its arguments through
+  them; wafi-modsec depends on this crate. Their Apache-2.0 origin
+  (zentinel-modsec) is in the crate's NOTICE.
 
 **Stages** (`stage`): `trait Stage` with `id`, `version`, `reads` (which IR
 parts), `cost(ir)`, `max_tier`, `streaming`, `inspect(ir, ctx) -> Findings`,
@@ -382,27 +383,15 @@ within the body limit (`Session`).
 (§8) implements them through `Module::place` and its `ResultCache`, keyed
 by `StageKey`; wiring them is part of step 3.
 
-**Proof that the IR sees what the WAF sees** (`tests/differential.rs`, in
-plain `cargo test --workspace`):
-- **The request model:** argument names, values and order, cookies,
-  files, body errors, limit and multipart flags against wafi-modsec's
-  `RequestData`, under five configurations (default; JSON v2 names and XML
-  into ARGS; XML OnlyArgs with unknown bodies off; tight limits with `;`
-  as separator; partial no-files processing). On every case:
-  - 3,000 generated bodies of every type;
-  - 52 edge-case seeds and 120 rounds of mutations of each: 28,200
-    comparisons. The seeds include the scaled shapes of Pass-35's fixes:
-    32 boundary decoys, 35 non-multipart headers, 500 floats before a NUL;
-  - with `WAFI_TEST_DATA`, the CRS regression corpus (27,365 comparisons)
-    and the ModSecurity suite's requests.
-- **The whole transaction:** every request above also runs through a
-  rule-less WAF transaction with the same configuration, and its argument
-  count and body error must match.
-- **Processor choice:** 165 Content-Type shapes, compared with the
-  engine's `REQBODY_PROCESSOR` and `REQBODY_ERROR`.
-- **The alarm works:** with the pre-Pass-35 copy, the always-on mutated
-  corpus fails separately for each of the three Pass-35 changes (XML,
-  multipart, JSON), with no test data needed.
+**Proof that the IR sees what the WAF sees.** Until the move,
+`tests/differential.rs` compared the copy with wafi-modsec's own parsers
+(3,000 generated bodies and 28,200 mutated edge cases under five
+configurations, the CRS corpus and the ModSecurity suite; all identical).
+With one copy, `crates/wafi-modsec/tests/inspect_wiring.rs` checks that both
+read paths stay wired to it: on the 3,000 generated bodies under the five
+configurations, the IR's argument list equals the transaction's `ARGS`
+(names, values, order: `Transaction::arguments`) with the same body error,
+and both choose the same body processor for 160 Content-Type shapes.
 
 **Cost** (`tools/compare/benches/inspect.rs`, callgrind on the build VM,
 portable path, instructions per request on the WAF fixtures):
