@@ -1,0 +1,227 @@
+//! Allocations (and instructions, under callgrind) per request through the
+//! gateway, from the bytes a client sends to the upstream's answer.
+//!
+//! The gateway runs in process on one current-thread runtime (as each core's
+//! runtime in production) with a counting allocator around the system
+//! allocator (counts do not depend on which allocator serves them, and
+//! valgrind's DHAT sees malloc, not mimalloc's own pages). The
+//! client and the upstream are threads speaking raw HTTP/1.1 keep-alive over
+//! loopback with fixed buffers: they allocate nothing per request, so what is
+//! counted is the gateway's.
+//!
+//! ```text
+//! cargo run --release -p wafi-gateway --example alloc_per_request -- <mode> [requests]
+//!   mode: plain | waf-get | waf-json      (WAF: the shipped config + CRS, PL1)
+//! ```
+//!
+//! Instructions per request, or allocations by call site: run it under
+//! `valgrind --tool=callgrind` (or `--tool=dhat`) with two request counts and
+//! take the difference over the difference in requests (start-up and rule
+//! loading cancel out). `WARMUP` (2,000) sets the requests sent first.
+
+use std::alloc::{GlobalAlloc, Layout};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use wafi_auth::keys::KeyStore;
+use wafi_core::config::{Config, Site, SiteKind};
+use wafi_core::public_router;
+use wafi_core::waf::{WafConfig, WafMode};
+use wafi_gateway::{Settings, build};
+
+struct Counting;
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
+static INNER: std::alloc::System = std::alloc::System;
+
+// SAFETY: forwards every call to the system allocator unchanged; only counts.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Relaxed);
+        BYTES.fetch_add(layout.size() as u64, Relaxed);
+        // SAFETY: the caller upholds alloc's contract.
+        unsafe { INNER.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Relaxed);
+        BYTES.fetch_add(layout.size() as u64, Relaxed);
+        // SAFETY: as alloc.
+        unsafe { INNER.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: ptr came from this allocator with this layout.
+        unsafe { INNER.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCS.fetch_add(1, Relaxed);
+        BYTES.fetch_add(new_size as u64, Relaxed);
+        // SAFETY: as realloc's contract.
+        unsafe { INNER.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+const RESPONSE: &[u8] =
+    b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nok";
+
+/// Where the header block ends in `buf[..n]`, and the Content-Length it gave.
+fn head_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let mut length = 0;
+    for line in buf[..end].split(|&b| b == b'\n') {
+        if line.len() > 15 && line[..15].eq_ignore_ascii_case(b"content-length:") {
+            for &b in &line[15..] {
+                if b.is_ascii_digit() {
+                    length = length * 10 + usize::from(b - b'0');
+                }
+            }
+        }
+    }
+    Some((end, length))
+}
+
+/// Read one message (head and Content-Length body) into `buf`; false at EOF.
+fn read_message(stream: &mut TcpStream, buf: &mut [u8]) -> bool {
+    let mut n = 0;
+    loop {
+        if let Some((end, length)) = head_end(&buf[..n])
+            && n >= end + length
+        {
+            return true;
+        }
+        match stream.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(m) => n += m,
+        }
+    }
+}
+
+fn upstream() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 1 << 20];
+                while read_message(&mut stream, &mut buf) {
+                    if stream.write_all(RESPONSE).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn repo(path: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path)
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mode = args.next().unwrap_or_else(|| "waf-get".into());
+    let requests: u64 = args.next().map_or(10_000, |n| n.parse().unwrap());
+    let request: Vec<u8> = match mode.as_str() {
+        "plain" | "waf-get" => b"GET /products?category=books&page=2&sort=price HTTP/1.1\r\n\
+            Host: shop.example\r\n\
+            User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n\
+            Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n\
+            Accept-Language: en-US,en;q=0.9\r\n\
+            Accept-Encoding: gzip, deflate, br\r\n\
+            Cookie: session=8f3a2c1d9e7b6a5f; theme=dark\r\n\
+            Referer: https://shop.example/\r\n\r\n"
+            .to_vec(),
+        "waf-json" => {
+            let body = br#"{"order":{"id":19,"items":[{"sku":"A-1","qty":2}],"paid":true},"note":"leave at the door"}"#;
+            let mut r = format!(
+                "POST /api/orders HTTP/1.1\r\nHost: shop.example\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64)\r\n\
+                 Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(body);
+            r
+        }
+        other => panic!("unknown mode {other}"),
+    };
+    let up = upstream();
+    let waf = (mode != "plain").then(|| WafConfig {
+        mode: WafMode::Block,
+        rules: vec![
+            repo("deploy/gateway/waf/wafi-engine.conf"),
+            repo("third_party/coreruleset/crs-setup.conf.example"),
+            repo("deploy/gateway/waf/wafi-before-crs.conf"),
+            repo("third_party/coreruleset/rules/*.conf"),
+        ],
+    });
+    let mut config = Config {
+        waf,
+        sites: vec![Site {
+            hosts: vec!["shop.example".into()],
+            kind: SiteKind::proxy(),
+            upstreams: vec![format!("http://127.0.0.1:{up}")],
+            waf: Some(if mode == "plain" {
+                WafMode::Off
+            } else {
+                WafMode::Block
+            }),
+            ..Default::default()
+        }],
+        ..Config::default()
+    };
+    config.edge.requests_per_minute_per_ip = u32::MAX;
+    config.edge.max_connections_per_ip = 1 << 20;
+
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let app = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addr_tx.send(listener.local_addr().unwrap()).unwrap();
+            wafi_http::router::serve(listener, public_router(app))
+                .await
+                .unwrap();
+        });
+    });
+    let addr = addr_rx.recv().unwrap();
+
+    let mut client = TcpStream::connect(addr).unwrap();
+    client.set_nodelay(true).unwrap();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut send = |n: u64| {
+        for _ in 0..n {
+            client.write_all(&request).unwrap();
+            assert!(read_message(&mut client, &mut buf), "connection closed");
+            assert!(
+                buf.starts_with(b"HTTP/1.1 200"),
+                "{}",
+                String::from_utf8_lossy(&buf[..64])
+            );
+        }
+    };
+    // Warm up: pools, caches, the first upstream connection (WARMUP, 2,000).
+    send(std::env::var("WARMUP").map_or(2_000, |n| n.parse().unwrap()));
+    let (a0, b0) = (ALLOCS.load(Relaxed), BYTES.load(Relaxed));
+    let started = std::time::Instant::now();
+    send(requests);
+    let elapsed = started.elapsed();
+    let (allocs, bytes) = (ALLOCS.load(Relaxed) - a0, BYTES.load(Relaxed) - b0);
+    println!(
+        "{mode}: {requests} requests, {:.1} allocations and {:.0} bytes allocated per request, {:.1} µs per request (one connection, wall)",
+        allocs as f64 / requests as f64,
+        bytes as f64 / requests as f64,
+        elapsed.as_secs_f64() * 1e6 / requests as f64
+    );
+}

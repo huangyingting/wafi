@@ -354,19 +354,51 @@ impl ParsedHeaders {
             .filter(move |h| h.known == known)
     }
 
+    /// The bytes every header value lies in, copied once: each value is
+    /// then a shared slice of them rather than an allocation of its own
+    /// (`HeaderValue::from_bytes` copies; `from_maybe_shared` with `Bytes`
+    /// does not, and validates the same).
+    fn values_block(&self, buf: &[u8]) -> (bytes::Bytes, usize) {
+        let start = self
+            .headers
+            .iter()
+            .map(|h| h.val_off as usize)
+            .min()
+            .unwrap_or(0);
+        let end = self
+            .headers
+            .iter()
+            .map(|h| h.val_off as usize + h.val_len as usize)
+            .max()
+            .unwrap_or(0);
+        (
+            bytes::Bytes::copy_from_slice(&buf[start..end.max(start)]),
+            start,
+        )
+    }
+
+    fn shared_value(
+        block: &bytes::Bytes,
+        base: usize,
+        h: &RawHeader,
+    ) -> Result<http::header::HeaderValue, http::header::InvalidHeaderValue> {
+        let start = h.val_off as usize - base;
+        http::header::HeaderValue::from_maybe_shared(block.slice(start..start + h.val_len as usize))
+    }
+
     /// Convert parsed wire headers into an `http::HeaderMap` (used at the
     /// adapter boundary for `axum`/WAF layers that still expect `HeaderMap`).
     pub fn to_header_map(&self, buf: &[u8]) -> Result<http::HeaderMap, http::Error> {
         // Pre-size past the 16-slot threshold so downstream `X-Forwarded-*`
         // insertions never trigger the `HeaderMap` 4->8->16->32 resize cascade.
         let mut map = http::HeaderMap::with_capacity(self.headers.len().saturating_add(6).max(12));
+        let (block, base) = self.values_block(buf);
         for h in &self.headers {
             let name = match h.known.to_header_name() {
                 Some(n) => n,
                 None => http::header::HeaderName::from_bytes(h.name(buf))?,
             };
-            let val = http::header::HeaderValue::from_bytes(h.value(buf))?;
-            map.append(name, val);
+            map.append(name, Self::shared_value(&block, base, h)?);
         }
         Ok(map)
     }
@@ -389,6 +421,7 @@ impl ParsedHeaders {
 
         // Leave headroom for gateway response security headers without resizing.
         let mut map = http::HeaderMap::with_capacity(self.headers.len().saturating_add(4).max(12));
+        let (block, base) = self.values_block(buf);
         for h in &self.headers {
             if h.known.is_hop_by_hop() {
                 continue;
@@ -408,8 +441,7 @@ impl ParsedHeaders {
                 Some(n) => n,
                 None => http::header::HeaderName::from_bytes(h.name(buf))?,
             };
-            let val = http::header::HeaderValue::from_bytes(h.value(buf))?;
-            map.append(name, val);
+            map.append(name, Self::shared_value(&block, base, h)?);
         }
         Ok(map)
     }
