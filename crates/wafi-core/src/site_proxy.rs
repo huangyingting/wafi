@@ -1675,8 +1675,8 @@ async fn handle_inner(
         // during decompression so compressed bodies cannot burst past the
         // gateway memory cap before the permit check runs.
         let mut _decoded_permit: Option<crate::bulkhead::MemoryPermit> = None;
-        // A body with a Content-Encoding is decoded on the WAF's threads when
-        // those take large inspections (`edge.waf_offload_bytes`): its size
+        // A body with a Content-Encoding is decoded on the compute pool when
+        // it takes large inspections (`edge.waf_offload_bytes`): its size
         // once decoded is unknown until then, and inflating a decompression
         // bomb up to the limit on a core's event loop stalled every
         // connection of that core. A full queue sheds the request: the body
@@ -1687,11 +1687,16 @@ async fn handle_inner(
             let (headers, body) = (parts.headers.clone(), bytes.clone());
             let (limit, budget) = (site.max_body_bytes, app.body_budget.clone());
             let ratio = app.config.edge.max_decompression_ratio;
-            match crate::waf_pool::run(move || decode_body(&headers, &body, limit, ratio, &budget))
+            let decode =
+                crate::compute::Offload::new(&app.compute.decode, 1, app.compute.client_key(ip));
+            match decode
+                .run(bytes.len(), move || {
+                    decode_body(&headers, &body, limit, ratio, &budget)
+                })
                 .await
             {
                 Ok(decoding) => decoding,
-                Err(crate::waf_pool::Busy) => {
+                Err(crate::compute::Busy(_)) => {
                     app.metrics
                         .bulkhead_rejected
                         .with_label_values(&[site.name.as_str(), "decode_pool"])
@@ -1760,7 +1765,7 @@ async fn handle_inner(
             return crate::guard::denial_response(&denial, None);
         }
         // The JSON Schema and API-description checks parse and walk the
-        // whole body: a long one on the WAF's threads, as its WAF inspection.
+        // whole body: a long one on the compute pool, as its WAF inspection.
         let schema_errors = match schema {
             None => None,
             Some(_) => {
@@ -1770,16 +1775,22 @@ async fn handle_inner(
                     parts.uri.path().to_owned(),
                 );
                 let (content_type, body) = (content_type.clone(), inspected.clone());
-                match offloaded(app.config.edge.waf_offload_bytes, body.len(), move || {
-                    let schema = inspection
-                        .as_ref()
-                        .and_then(|i| i.schema_for(&method, &path))?;
-                    check_schema(schema, content_type.as_deref(), &body).err()
-                })
-                .await
+                let check = crate::compute::Offload::new(
+                    &app.compute.check,
+                    app.config.edge.waf_offload_bytes,
+                    app.compute.client_key(ip),
+                );
+                match check
+                    .run(body.len(), move || {
+                        let schema = inspection
+                            .as_ref()
+                            .and_then(|i| i.schema_for(&method, &path))?;
+                        check_schema(schema, content_type.as_deref(), &body).err()
+                    })
+                    .await
                 {
                     Ok(errors) => errors,
-                    Err(crate::waf_pool::Busy) => return body_checks_busy(&app, &site, log),
+                    Err(crate::compute::Busy(_)) => return body_checks_busy(&app, &site, log),
                 }
             }
         };
@@ -1853,13 +1864,19 @@ async fn handle_inner(
                 content_type.clone(),
                 inspected.clone(),
             );
-            match offloaded(app.config.edge.waf_offload_bytes, body.len(), move || {
-                operation.check_body(content_type.as_deref(), &body).err()
-            })
-            .await
+            let check = crate::compute::Offload::new(
+                &app.compute.check,
+                app.config.edge.waf_offload_bytes,
+                app.compute.client_key(ip),
+            );
+            match check
+                .run(body.len(), move || {
+                    operation.check_body(content_type.as_deref(), &body).err()
+                })
+                .await
             {
                 Ok(violation) => api_violation = violation,
-                Err(crate::waf_pool::Busy) => return body_checks_busy(&app, &site, log),
+                Err(crate::compute::Busy(_)) => return body_checks_busy(&app, &site, log),
             }
         }
         if keep_waf_decoded {
@@ -2542,11 +2559,11 @@ async fn body_phase(
     };
     let pending = parts.extensions.get::<crate::waf::PendingHead>();
     let verdict = match waf
-        .check_body_after_offloaded(&head, bytes, pending, app.config.edge.waf_offload_bytes)
+        .check_body_after_offloaded(&head, bytes, pending, &waf_offload(app, ctx.ip))
         .await
     {
         Ok(verdict) => verdict?,
-        Err(crate::waf_pool::Busy) => return waf_busy(app, mode),
+        Err(crate::compute::Busy(_)) => return waf_busy(app, mode),
     };
     let (tag, denial) = crate::guard::waf_verdict(
         app,
@@ -2583,22 +2600,18 @@ fn decode_body(
     )
 }
 
-/// `check` run inline, or on the WAF's threads ([`crate::waf_pool`]) when
-/// the body it reads holds `len` bytes or more (`offload`,
-/// `edge.waf_offload_bytes`; 0: always inline), so that a long check does not
-/// hold up the other connections of this core.
-async fn offloaded<R, F>(offload: usize, len: usize, check: F) -> Result<R, crate::waf_pool::Busy>
-where
-    R: Send + 'static,
-    F: FnOnce() -> R + Send + 'static,
-{
-    if offload == 0 || len < offload {
-        return Ok(check());
-    }
-    crate::waf_pool::run(check).await
+/// Where a WAF inspection of a body from `ip` runs: inline under
+/// `edge.waf_offload_bytes`, else on the compute pool ([`crate::compute`])
+/// under the client's fair share.
+pub fn waf_offload(app: &App, ip: std::net::IpAddr) -> crate::compute::Offload {
+    crate::compute::Offload::new(
+        &app.compute.waf,
+        app.config.edge.waf_offload_bytes,
+        app.compute.client_key(ip),
+    )
 }
 
-/// The WAF's threads were busy, so a body's schema or API-description check
+/// The compute pool refused a body's schema or API-description check
 /// did not run: the request is shed, as one whose body could not be decoded.
 fn body_checks_busy(app: &App, site: &Site, log: Logged) -> Response {
     app.metrics
@@ -2769,14 +2782,14 @@ async fn inspect_response(
             status_code,
             waf_headers,
             &inspected_resp_body,
-            app.config.edge.waf_offload_bytes,
+            &waf_offload(app, ctx.ip),
         )
         .await
     {
         Ok(verdict) => verdict,
-        // As a request body the WAF's threads had no room for: refused in
+        // As a request body the compute pool had no room for: refused in
         // block mode, let through in detect mode.
-        Err(crate::waf_pool::Busy) => match waf_busy(app, mode) {
+        Err(crate::compute::Busy(_)) => match waf_busy(app, mode) {
             Some((_, denial)) => return Err(denial),
             None => None,
         },
@@ -3148,16 +3161,16 @@ struct MessageInspection {
 
 /// A client message the site's rules refuse: close code and reason, and the
 /// WAF's verdict when the WAF refused it. A text message of
-/// `edge.waf_offload_bytes` or more is judged on the WAF's threads
-/// ([`crate::waf_pool`]), as request bodies are: inline, a long message (its
+/// `edge.waf_offload_bytes` or more is judged on the compute pool
+/// ([`crate::compute`]), as request bodies are: inline, a long message (its
 /// JSON parse and the CRS rules) held up every connection of the core.
 /// `Err(Busy)`: the threads' queue was full and the message was not judged.
 async fn message_violation(
     inspect: &MessageInspection,
     head: &RequestHead<'_>,
     message: &wafi_http::ws::Message,
-    offload: usize,
-) -> Result<Option<(u16, String, Option<crate::waf::Verdict>)>, crate::waf_pool::Busy> {
+    offload: &crate::compute::Offload,
+) -> Result<Option<(u16, String, Option<crate::waf::Verdict>)>, crate::compute::Busy> {
     use wafi_http::ws::Message;
     let text = match message {
         Message::Text(text) => text,
@@ -3173,7 +3186,7 @@ async fn message_violation(
     let Some(waf) = inspect.waf.as_ref() else {
         return Ok(None);
     };
-    let verdict = if offload == 0 || text.len() < offload {
+    let verdict = if offload.runs_inline(text.len()) {
         message_verdict(waf, head, text)
     } else {
         let (waf, head, text) = (
@@ -3181,7 +3194,11 @@ async fn message_violation(
             crate::waf::OwnedHead::of(head),
             text.clone(),
         );
-        crate::waf_pool::run(move || message_verdict(&waf, &head.head(), &text)).await?
+        offload
+            .run(text.len(), move || {
+                message_verdict(&waf, &head.head(), &text)
+            })
+            .await?
     };
     Ok(verdict.map(|verdict| {
         (
@@ -3296,7 +3313,7 @@ where
                         return "closed:message_rate";
                     }
                 }
-                let judged = message_violation(&inspect, &head, &message, app.config.edge.waf_offload_bytes).await;
+                let judged = message_violation(&inspect, &head, &message, &waf_offload(&app, ctx.ip)).await;
                 let Ok(violation) = judged else {
                     // The WAF's threads were busy: block mode refuses the
                     // message (try again later), detect mode lets it pass.
@@ -3402,6 +3419,12 @@ mod tests {
         }
     }
 
+    /// Offload on the compute pool from `below` bytes.
+    fn test_offload(below: usize) -> crate::compute::Offload {
+        let compute = crate::compute::Compute::global(&crate::config::Edge::default());
+        crate::compute::Offload::new(&compute.waf, below, 0)
+    }
+
     fn message_headers() -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "ws.example".parse().unwrap());
@@ -3416,7 +3439,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn body_checks_run_off_the_core_when_long() {
         let here = std::thread::current().id();
-        let ran = |offload, len| offloaded(offload, len, || std::thread::current().id());
+        let compute = crate::compute::Compute::global(&crate::config::Edge::default());
+        let ran = |offload, len| {
+            let offload = crate::compute::Offload::new(&compute.check, offload, 0);
+            async move { offload.run(len, || std::thread::current().id()).await }
+        };
         assert_eq!(ran(16 << 10, 100).await.unwrap(), here);
         assert_ne!(ran(16 << 10, 16 << 10).await.unwrap(), here);
         assert_eq!(ran(0, 1 << 30).await.unwrap(), here);
@@ -3437,10 +3464,15 @@ mod tests {
             format!("plain <script>alert(1)</script> {pad}"),
         ] {
             let message = Message::Text(text);
-            let inline = message_violation(&inspect, &head, &message, 0)
-                .await
-                .unwrap();
-            let offloaded = message_violation(&inspect, &head, &message, 1)
+            let inline = message_violation(
+                &inspect,
+                &head,
+                &message,
+                &crate::compute::Offload::inline(),
+            )
+            .await
+            .unwrap();
+            let offloaded = message_violation(&inspect, &head, &message, &test_offload(1))
                 .await
                 .unwrap();
             assert_eq!(
@@ -3457,7 +3489,7 @@ mod tests {
             r#"{{"q":"1' UNION SELECT password FROM users--","pad":"{pad}"}}"#
         ));
         assert!(
-            message_violation(&inspect, &head, &attack, 1)
+            message_violation(&inspect, &head, &attack, &test_offload(1))
                 .await
                 .unwrap()
                 .is_some()
@@ -3493,16 +3525,21 @@ mod tests {
         // Inline (0: no offload) the ticker cannot run until it is over.
         let started = std::time::Instant::now();
         let before = ticks.load(Ordering::Relaxed);
-        message_violation(&inspect, &head, &message, 0)
-            .await
-            .unwrap();
+        message_violation(
+            &inspect,
+            &head,
+            &message,
+            &crate::compute::Offload::inline(),
+        )
+        .await
+        .unwrap();
         let inline_time = started.elapsed();
         let inline_ticks = ticks.load(Ordering::Relaxed) - before;
         assert_eq!(inline_ticks, 0, "inline took {inline_time:?}");
         // On the WAF's threads it runs meanwhile.
         let started = std::time::Instant::now();
         let before = ticks.load(Ordering::Relaxed);
-        message_violation(&inspect, &head, &message, 16 << 10)
+        message_violation(&inspect, &head, &message, &test_offload(16 << 10))
             .await
             .unwrap();
         let elapsed = started.elapsed();

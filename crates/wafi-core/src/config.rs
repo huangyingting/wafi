@@ -1340,10 +1340,23 @@ pub struct Edge {
     /// for ciphers the kernel does not take. See `ktls.rs`.
     pub ktls: bool,
     /// WAF inspections of a request or response body at least this long run
-    /// on the WAF's own threads (`waf_pool`) rather than inline, so that a
+    /// on the compute pool (`compute_threads`) rather than inline, so that a
     /// large body does not hold up the other connections of its core. 0
     /// keeps every inspection inline.
     pub waf_offload_bytes: usize,
+    /// Threads of the compute pool, which runs the CPU work too long for a
+    /// connection's core: large WAF inspections, body decompression and
+    /// schema checks (`crate::compute`). 0: half the cores, at least one.
+    /// Read at start-up; a reload does not resize it.
+    pub compute_threads: usize,
+    /// Jobs the compute pool holds (waiting or running) before it sheds
+    /// further work (503). 0: 64 a thread.
+    pub compute_max_jobs: usize,
+    /// Bytes of work one client may always have on the compute pool; past
+    /// it, while other clients wait too, a client may hold at most an equal
+    /// share, and its further work is shed (503) rather than queued ahead
+    /// of everyone else's. 0: 1 MiB.
+    pub compute_key_floor_bytes: usize,
     /// A request body sent with a Content-Encoding may decode, past 1 MiB,
     /// to at most this many times its size as sent; over it the request is
     /// refused (413), as over the body limit. Forms and JSON compress 3 to
@@ -1402,6 +1415,9 @@ impl Default for Edge {
             per_core_runtime: true,
             ktls: false,
             waf_offload_bytes: 16 * 1024,
+            compute_threads: 0,
+            compute_max_jobs: 0,
+            compute_key_floor_bytes: 0,
             max_decompression_ratio: crate::coding::DEFAULT_MAX_RATIO,
             tls_session_tickets: true,
             tls_session_cache: 10_000,

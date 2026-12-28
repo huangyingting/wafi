@@ -10,6 +10,7 @@ publish.workspace = true
 # security policy, sites (reverse proxy, files), the extension API.
 [dependencies]
 wafi-common.workspace = true
+wafi-runtime = { path = "../wafi-runtime" }
 wafi-http.workspace = true
 http.workspace = true
 anyhow.workspace = true

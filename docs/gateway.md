@@ -1408,7 +1408,10 @@ max_header_bytes = 32768           # request line + headers (431 beyond)
 http2_max_concurrent_streams = 128
 per_core_runtime = true            # a single-threaded runtime per core, as nginx's workers
 ktls = false                       # TLS 1.3 records en/decrypted by the kernel (see below)
-waf_offload_bytes = 16384          # WAF inspections of a body this long run on the WAF's threads (0: inline)
+waf_offload_bytes = 16384          # WAF inspections of a body this long run on the compute pool (0: inline)
+compute_threads = 0                # compute pool threads (0: half the cores); read at start-up
+compute_max_jobs = 0               # jobs the pool holds before it sheds (0: 64 a thread)
+compute_key_floor_bytes = 0        # bytes of work a client may always hold; past it, a fair share while others wait (0: 1 MiB)
 max_decompression_ratio = 64       # a compressed request body past 1 MiB may decode to this many times its size (0: no cap)
 tls_session_tickets = true         # TLS 1.3 resumption by tickets (keys in memory, rotated; no 0-RTT)
 tls_session_cache = 10000          # sessions kept for resumption by ID (TLS 1.2); 0: none
@@ -1441,16 +1444,18 @@ tls_session_cache = 10000          # sessions kept for resumption by ID (TLS 1.2
     [performance-tuning.md](performance-tuning.md).
 
 * **Compressed request bodies.** A body sent with a Content-Encoding is
-  decoded for whatever inspects it, on the WAF's threads (its decoded size
-  is unknown until then), within the site's body limit and, past 1 MiB, at
+  decoded for whatever inspects it, on the compute pool (module `decode`;
+  its decoded size is unknown until then), within the site's body limit and, past 1 MiB, at
   most `max_decompression_ratio` times its size as sent; over it, 413,
   logged as `rejected:content_coding`. Forms and JSON compress 3 to 20
   times and a decompression bomb a thousand or more; raise the ratio for a
-  site that receives highly repetitive bodies. A full WAF queue sheds the
-  request (503, `rejected:decode_busy`).
+  site that receives highly repetitive bodies. A full pool, or a client
+  over its share, sheds the request (503, `rejected:decode_busy`).
 
 * **Long WAF inspections off the core.** A body of `waf_offload_bytes` or
-  more is inspected on the WAF's own threads, half the cores (`waf_pool`).
+  more is inspected on the compute pool (`crate::compute`, the
+  `wafi-runtime` scheduler; docs/performance-architecture.md), half the
+  cores by default (`compute_threads`).
   The request waits for the verdict without holding up its core. Inline, a
   64 KiB form (~30 ms of CRS) or a 1 MiB body (~65 ms) stalled every other
   connection of that core.
@@ -1462,8 +1467,14 @@ tls_session_cache = 10000          # sessions kept for resumption by ID (TLS 1.2
     half the machine (1 MiB raw bodies: 37/s inline, 32/s offloaded),
     leaving the rest to everyone else.
   * Smaller inspections stay inline: a handoff would cost more than they do.
-  * When the threads' queue is full, a request is refused with 503 in block
-    mode (it cannot go on uninspected) and goes on in detect mode.
+  * When the pool is full (`compute_max_jobs`), or the client already holds
+    more than its fair share of it while others wait
+    (`compute_key_floor_bytes`), a request is refused with 503 in block
+    mode (it cannot go on uninspected) and goes on in detect mode. One
+    client's stream of large bodies cannot queue ahead of everyone else's.
+  * Metrics: `wafi_gateway_compute_*` per module (`waf`, `decode`, `check`) and
+    class: jobs, refusals by reason (`overloaded`, `throttled`, `expired`,
+    `panicked`), queue and run time, waiting and running.
   * The same holds for the other checks that read a whole body or message:
     - a WebSocket text message of `waf_offload_bytes` or more is judged on
       these threads, its JSON parse included; a full queue closes the

@@ -16,6 +16,7 @@ pub mod cache;
 pub mod cli;
 pub mod coding;
 pub mod compress;
+pub mod compute;
 pub mod config;
 pub mod crs;
 pub mod dns;
@@ -53,7 +54,6 @@ pub mod upstream_auth;
 pub mod upstream_pool;
 pub mod upstream_tls;
 pub mod waf;
-pub mod waf_pool;
 pub mod x509;
 #[cfg(target_os = "linux")]
 pub mod xdp;
@@ -99,6 +99,9 @@ pub struct App {
     /// Live registry of active L4 TCP listeners for admin debug introspection.
     pub tcp_registry: Arc<tcp::TcpRegistry>,
     pub metrics: Metrics,
+    /// The process's compute pool (`edge.compute_threads`): large WAF
+    /// inspections, body decoding, schema checks.
+    pub compute: &'static compute::Compute,
     pub reqlog: RequestLog,
     /// General outbound client (feeds, identity providers, APIs).
     pub client: wafi_http::client::Client,
@@ -116,6 +119,11 @@ impl App {
         config.resolve_kinds();
         let admin_sessions = admin_auth::Sessions::open(config.security.state_dir.as_deref())?;
         let metrics = Metrics::new();
+        let compute = compute::Compute::global(&config.edge);
+        for collector in compute.collectors() {
+            // Each App has a registry of its own; the pool is the process's.
+            let _ = metrics.registry.register(collector);
+        }
         let reqlog = match &config.request_log {
             Some(path) => RequestLog::spawn(path.clone(), metrics.log_dropped.clone())?,
             None => RequestLog::disabled(metrics.log_dropped.clone()),
@@ -177,6 +185,7 @@ impl App {
             tcp_registry: Arc::new(tcp::TcpRegistry::default()),
             config,
             metrics,
+            compute,
             reqlog,
             client,
             admin_sessions,

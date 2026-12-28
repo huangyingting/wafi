@@ -26,7 +26,7 @@ The coming modules spend CPU per request, not I/O: a semantic analysis of
 every value, an ML score, schema validation of large bodies, token
 accounting and guard classification of LLM traffic. Today each module
 brings its own machinery for that:
-- the WAF: `waf_pool` and `edge.waf_offload_bytes`;
+- the WAF: `waf_pool` and `edge.waf_offload_bytes` (now the compute pool, see §8);
 - the prompt-injection classifier: its own queue with per-key fairness;
 - body decompression: a borrowed slot on the WAF pool.
 

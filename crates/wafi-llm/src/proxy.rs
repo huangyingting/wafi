@@ -411,15 +411,15 @@ pub async fn completions(
                 &head,
                 &body,
                 pending_head.as_ref(),
-                app.config.edge.waf_offload_bytes,
+                &wafi_core::site_proxy::waf_offload(&app, ip),
             )
             .await
         {
             Ok(verdict) => verdict,
-            // The WAF's threads had no room for a large prompt: refused in
+            // The compute pool had no room for a large prompt: refused in
             // block mode (it cannot go on uninspected), let through in
             // detect mode.
-            Err(wafi_core::waf_pool::Busy) if mode == WafMode::Block => {
+            Err(wafi_core::compute::Busy(_)) if mode == WafMode::Block => {
                 return reject(
                     fin,
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -428,7 +428,7 @@ pub async fn completions(
                     "the gateway is busy; retry shortly",
                 );
             }
-            Err(wafi_core::waf_pool::Busy) => None,
+            Err(wafi_core::compute::Busy(_)) => None,
         };
         if let Some(verdict) = verdict {
             let (tag, denial) = waf_verdict(
