@@ -1,5 +1,7 @@
 # Security
 
+Every security finding so far, its fix and its regression test: [security-findings.md](security-findings.md).
+
 ## Threat model
 
 | Threat | Controls |
