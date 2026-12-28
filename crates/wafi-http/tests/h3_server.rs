@@ -1,0 +1,451 @@
+//! The HTTP/3 server (`wafi_http::server::h3`) against a raw QUIC client
+//! that writes frames byte by byte: the protocol errors RFC 9114 and
+//! RFC 9204 require (the cases h3spec checks), and a plain request.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use wafi_http::proto::h3::code::*;
+use wafi_http::proto::h3::frame::{self, ty};
+use wafi_http::proto::h3::qpack;
+use wafi_http::server::h3;
+
+struct Server {
+    addr: SocketAddr,
+    served: Arc<AtomicUsize>,
+    cert: rustls::pki_types::CertificateDer<'static>,
+    _endpoint: quinn::Endpoint,
+}
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+async fn server() -> Server {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert = generated.cert.der().clone();
+    let key: rustls::pki_types::PrivateKeyDer<'static> =
+        rustls::pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into();
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let endpoint = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(quic)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let served = Arc::new(AtomicUsize::new(0));
+    let (ep, count) = (endpoint.clone(), served.clone());
+    tokio::spawn(async move {
+        while let Some(incoming) = ep.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let limits: h3::LimitsFn = Arc::new(|| h3::Limits {
+                    max_field_section_size: 16 * 1024,
+                    header_read_timeout: Duration::from_secs(5),
+                    body_read_idle: Duration::from_secs(5),
+                    body_read_total: Duration::from_secs(10),
+                    send_timeout: Duration::from_secs(5),
+                    idle_timeout: Duration::from_secs(30),
+                });
+                let (_tx, drain) = tokio::sync::watch::channel(false);
+                let handler = move |req: http::Request<wafi_http::Body>| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        http::Response::builder()
+                            .status(200)
+                            .header("x-path", path)
+                            .body(wafi_http::Body::from("hello"))
+                            .unwrap()
+                    }
+                };
+                let _ = h3::serve_connection(conn, limits, drain, handler).await;
+                drop(_tx);
+            });
+        }
+    });
+    Server {
+        addr,
+        served,
+        cert,
+        _endpoint: endpoint,
+    }
+}
+
+async fn connect(s: &Server) -> (quinn::Endpoint, quinn::Connection) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(s.cert.clone()).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    let conn = endpoint
+        .connect(s.addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    (endpoint, conn)
+}
+
+/// Open the client's control stream with an empty SETTINGS, then `extra`.
+async fn control(conn: &quinn::Connection, extra: &[u8]) -> quinn::SendStream {
+    let mut send = conn.open_uni().await.unwrap();
+    let mut out = vec![0x00];
+    frame::encode_settings(&[], &mut out);
+    out.extend_from_slice(extra);
+    send.write_all(&out).await.unwrap();
+    send
+}
+
+fn headers_frame(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut block = Vec::new();
+    qpack::encoder::encode(fields.iter().map(|&(n, v)| (n, v)), &mut block);
+    let mut out = Vec::new();
+    frame::encode_header(ty::HEADERS, block.len() as u64, &mut out);
+    out.extend_from_slice(&block);
+    out
+}
+
+fn get(path: &[u8]) -> Vec<(&'static [u8], Vec<u8>)> {
+    vec![
+        (b":method", b"GET".to_vec()),
+        (b":scheme", b"https".to_vec()),
+        (b":authority", b"localhost".to_vec()),
+        (b":path", path.to_vec()),
+    ]
+}
+
+/// Send `bytes` on a new request stream and read the answer: the status of
+/// a response, or the code the stream was reset with.
+async fn exchange(conn: &quinn::Connection, bytes: &[u8]) -> Result<(u16, Vec<u8>), u64> {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    // The server may stop reading early (431): the write may fail then.
+    let _ = send.write_all(bytes).await;
+    let _ = send.finish();
+    let mut buf = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), recv.read_chunk(65536, true)).await {
+            Ok(Ok(Some(c))) => buf.extend_from_slice(&c.bytes),
+            Ok(Ok(None)) => break,
+            Ok(Err(quinn::ReadError::Reset(code))) => return Err(code.into_inner()),
+            Ok(Err(e)) => panic!("read: {e}"),
+            Err(_) => panic!("no answer"),
+        }
+    }
+    let h = frame::decode_header(&buf).unwrap();
+    assert_eq!(h.ty, ty::HEADERS);
+    let block = Bytes::copy_from_slice(&buf[h.header_len..h.header_len + h.len as usize]);
+    let fields = qpack::decoder::decode(&block, 1 << 20).unwrap();
+    let status = std::str::from_utf8(&fields[0].value)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut body = Vec::new();
+    let mut rest = &buf[h.header_len + h.len as usize..];
+    while let Some(d) = frame::decode_header(rest) {
+        let end = d.header_len + d.len as usize;
+        if d.ty == ty::DATA {
+            body.extend_from_slice(&rest[d.header_len..end]);
+        }
+        rest = &rest[end..];
+    }
+    Ok((status, body))
+}
+
+/// The code the server closed the connection with.
+async fn closed_with(conn: &quinn::Connection) -> u64 {
+    match tokio::time::timeout(Duration::from_secs(5), conn.closed()).await {
+        Ok(quinn::ConnectionError::ApplicationClosed(c)) => c.error_code.into_inner(),
+        Ok(other) => panic!("closed otherwise: {other}"),
+        Err(_) => panic!("connection not closed"),
+    }
+}
+
+fn request_bytes(fields: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+    let f: Vec<(&[u8], &[u8])> = fields.iter().map(|(n, v)| (*n, &v[..])).collect();
+    headers_frame(&f)
+}
+
+#[tokio::test]
+async fn a_request_is_served() {
+    let s = server().await;
+    let (_ep, conn) = connect(&s).await;
+    let _ctrl = control(&conn, &[]).await;
+    let (status, body) = exchange(&conn, &request_bytes(&get(b"/hello")))
+        .await
+        .unwrap();
+    assert_eq!((status, &body[..]), (200, &b"hello"[..]));
+    // TE: trailers is allowed.
+    let mut f = get(b"/te");
+    f.push((b"te", b"trailers".to_vec()));
+    assert_eq!(exchange(&conn, &request_bytes(&f)).await.unwrap().0, 200);
+}
+
+#[tokio::test]
+async fn malformed_requests_are_stream_errors_and_not_served() {
+    let s = server().await;
+    let (_ep, conn) = connect(&s).await;
+    let _ctrl = control(&conn, &[]).await;
+    for (name, value) in [
+        (&b"connection"[..], &b"close"[..]),
+        (b"keep-alive", b"1"),
+        (b"proxy-connection", b"1"),
+        (b"transfer-encoding", b"chunked"),
+        (b"upgrade", b"websocket"),
+        (b"te", b"gzip"),
+    ] {
+        let mut f = get(b"/");
+        f.push((name, value.to_vec()));
+        assert_eq!(
+            exchange(&conn, &request_bytes(&f)).await,
+            Err(H3_MESSAGE_ERROR),
+            "{name:?}"
+        );
+    }
+    // Pseudo-fields: duplicated, missing, after a field.
+    let mut dup = get(b"/");
+    dup.push((b":path", b"/".to_vec()));
+    assert_eq!(
+        exchange(&conn, &request_bytes(&dup)).await,
+        Err(H3_MESSAGE_ERROR)
+    );
+    let missing = vec![(&b":method"[..], b"GET".to_vec())];
+    assert_eq!(
+        exchange(&conn, &request_bytes(&missing)).await,
+        Err(H3_MESSAGE_ERROR)
+    );
+    // :method, :scheme https and :path, but no :authority or Host (h3spec).
+    let mut no_authority = get(b"/");
+    no_authority.retain(|(n, _)| *n != b":authority");
+    assert_eq!(
+        exchange(&conn, &request_bytes(&no_authority)).await,
+        Err(H3_MESSAGE_ERROR)
+    );
+    assert_eq!(s.served.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn data_before_headers_closes_the_connection() {
+    let s = server().await;
+    let (_ep, conn) = connect(&s).await;
+    let _ctrl = control(&conn, &[]).await;
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let mut out = Vec::new();
+    frame::encode_header(ty::DATA, 1, &mut out);
+    out.push(b'x');
+    send.write_all(&out).await.unwrap();
+    assert_eq!(closed_with(&conn).await, H3_FRAME_UNEXPECTED);
+}
+
+async fn control_case(extra_after_settings: Option<&[u8]>, raw: Option<&[u8]>) -> u64 {
+    let s = server().await;
+    let (_ep, conn) = connect(&s).await;
+    let mut send = conn.open_uni().await.unwrap();
+    match (extra_after_settings, raw) {
+        (Some(extra), _) => {
+            let mut out = vec![0x00];
+            frame::encode_settings(&[], &mut out);
+            out.extend_from_slice(extra);
+            send.write_all(&out).await.unwrap();
+        }
+        (None, Some(raw)) => send.write_all(raw).await.unwrap(),
+        _ => unreachable!(),
+    }
+    let code = closed_with(&conn).await;
+    drop(send);
+    code
+}
+
+#[tokio::test]
+async fn control_stream_rules() {
+    // MAX_PUSH_ID before SETTINGS.
+    assert_eq!(
+        control_case(None, Some(&[0x00, 0x0d, 0x01, 0x00])).await,
+        H3_MISSING_SETTINGS
+    );
+    // DATA, HEADERS, a second SETTINGS on the control stream.
+    assert_eq!(
+        control_case(Some(&[0x00, 0x00]), None).await,
+        H3_FRAME_UNEXPECTED
+    );
+    assert_eq!(
+        control_case(Some(&[0x01, 0x00]), None).await,
+        H3_FRAME_UNEXPECTED
+    );
+    assert_eq!(
+        control_case(Some(&[0x04, 0x00]), None).await,
+        H3_FRAME_UNEXPECTED
+    );
+    // SETTINGS cut inside a pair; HTTP/2 setting; a repeated identifier.
+    assert_eq!(
+        control_case(None, Some(&[0x00, 0x04, 0x01, 0x01])).await,
+        H3_FRAME_ERROR
+    );
+    assert_eq!(
+        control_case(None, Some(&[0x00, 0x04, 0x02, 0x02, 0x00])).await,
+        H3_SETTINGS_ERROR
+    );
+    assert_eq!(
+        control_case(
+            None,
+            Some(&[0x00, 0x04, 0x06, 0x40, 0x40, 0x00, 0x40, 0x40, 0x00])
+        )
+        .await,
+        H3_SETTINGS_ERROR
+    );
+    // CANCEL_PUSH for a push ID never allowed; MAX_PUSH_ID going down.
+    assert_eq!(
+        control_case(Some(&[0x03, 0x01, 0x00]), None).await,
+        H3_ID_ERROR
+    );
+    assert_eq!(
+        control_case(Some(&[0x0d, 0x01, 0x05, 0x0d, 0x01, 0x03]), None).await,
+        H3_ID_ERROR
+    );
+    // GOAWAY going up; MAX_PUSH_ID with an octet too many.
+    assert_eq!(
+        control_case(Some(&[0x07, 0x01, 0x00, 0x07, 0x01, 0x04]), None).await,
+        H3_ID_ERROR
+    );
+    assert_eq!(
+        control_case(Some(&[0x0d, 0x02, 0x05, 0x00]), None).await,
+        H3_FRAME_ERROR
+    );
+    // A GOAWAY claiming 2^30 octets is refused before any is read.
+    assert_eq!(
+        control_case(
+            Some(&[0x07, 0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00]),
+            None
+        )
+        .await,
+        H3_EXCESSIVE_LOAD
+    );
+}
+
+#[tokio::test]
+async fn a_long_unknown_frame_on_the_control_stream_is_ignored() {
+    let s = server().await;
+    let (_ep, conn) = connect(&s).await;
+    let mut extra = Vec::new();
+    frame::encode_header(0x21, 40_000, &mut extra);
+    extra.extend(std::iter::repeat_n(0u8, 40_000));
+    let _ctrl = control(&conn, &extra).await;
+    let (status, _) = exchange(&conn, &request_bytes(&get(b"/"))).await.unwrap();
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn critical_streams_and_qpack_streams() {
+    // Closing the control stream.
+    {
+        let s = server().await;
+        let (_ep, conn) = connect(&s).await;
+        let mut ctrl = control(&conn, &[]).await;
+        ctrl.finish().unwrap();
+        assert_eq!(closed_with(&conn).await, H3_CLOSED_CRITICAL_STREAM);
+    }
+    // A second control stream; a push stream from the client.
+    for second in [0x00u8, 0x01] {
+        let s = server().await;
+        let (_ep, conn) = connect(&s).await;
+        let _ctrl = control(&conn, &[]).await;
+        let mut other = conn.open_uni().await.unwrap();
+        let mut out = vec![second];
+        if second == 0x00 {
+            frame::encode_settings(&[], &mut out);
+        }
+        other.write_all(&out).await.unwrap();
+        assert_eq!(
+            closed_with(&conn).await,
+            H3_STREAM_CREATION_ERROR,
+            "{second}"
+        );
+    }
+    // Encoder stream: capacity over the limit; closed; cut inside an
+    // instruction. Decoder stream: Insert Count Increment 0; closed.
+    let cases: [(&[u8], bool, u64); 5] = [
+        (
+            &[0x02, 0x3f, 0xe1, 0xc7, 0xaf, 0xa0, 0x25],
+            false,
+            QPACK_ENCODER_STREAM_ERROR,
+        ),
+        (&[0x02], true, H3_CLOSED_CRITICAL_STREAM),
+        (&[0x02, 0x3f], true, H3_CLOSED_CRITICAL_STREAM),
+        (&[0x03, 0x00], false, QPACK_DECODER_STREAM_ERROR),
+        (&[0x03], true, H3_CLOSED_CRITICAL_STREAM),
+    ];
+    for (bytes, finish, want) in cases {
+        let s = server().await;
+        let (_ep, conn) = connect(&s).await;
+        let _ctrl = control(&conn, &[]).await;
+        let mut st = conn.open_uni().await.unwrap();
+        st.write_all(bytes).await.unwrap();
+        if finish {
+            st.finish().unwrap();
+        }
+        assert_eq!(closed_with(&conn).await, want, "{bytes:?}");
+    }
+}
+
+#[tokio::test]
+async fn qpack_errors_close_the_connection() {
+    for block in [
+        &[0x00u8, 0x00, 0xff, 0x24][..],             // static index 99
+        &[0x00, 0x00, 0x80],                         // dynamic index 0
+        &[0x00, 0x00, 0x5f, 0x1d, 0x05, b'a', b'b'], // cut short
+        &[0x00, 0x00, 0x5f, 0x1d, 0x81, 0x00],       // bad Huffman padding
+    ] {
+        let s = server().await;
+        let (_ep, conn) = connect(&s).await;
+        let _ctrl = control(&conn, &[]).await;
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let mut out = Vec::new();
+        frame::encode_header(ty::HEADERS, block.len() as u64, &mut out);
+        out.extend_from_slice(block);
+        send.write_all(&out).await.unwrap();
+        let _ = send.finish();
+        assert_eq!(
+            closed_with(&conn).await,
+            QPACK_DECOMPRESSION_FAILED,
+            "{block:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancel_push_on_a_request_stream_is_unexpected() {
+    let s = server().await;
+    let (_ep, conn) = connect(&s).await;
+    let _ctrl = control(&conn, &[]).await;
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(&[0x03, 0x01, 0x00]).await.unwrap();
+    assert_eq!(closed_with(&conn).await, H3_FRAME_UNEXPECTED);
+}
+
+#[tokio::test]
+async fn oversized_header_sections_get_431() {
+    let s = server().await;
+    let (_ep, conn) = connect(&s).await;
+    let _ctrl = control(&conn, &[]).await;
+    let mut f = get(b"/");
+    f.push((b"x-big", vec![b'a'; 20_000]));
+    let (status, _) = exchange(&conn, &request_bytes(&f)).await.unwrap();
+    assert_eq!(status, 431);
+    assert_eq!(s.served.load(Ordering::SeqCst), 0);
+}
