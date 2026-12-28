@@ -7,6 +7,14 @@ The WAF engine on its own, against libmodsecurity and Coraza: [waf-comparison.md
 
 ## The evaluation of 2026-12-28 (scripts/bench/eval/parallel.sh)
 
+**Possibly contaminated: being re-run.** A first attempt of this run was
+killed at 03:09 UTC; its scenario scripts survived their parent and kept
+driving rigs 2–6 (a second load and engine switches) until 05:17, through
+the whole of the run below (03:20–04:20). Throughput, latency and CPU rows
+are suspect; verdict counts less so. parallel.sh now runs each rig's group
+in its own process group, kills it on exit and refuses a busy rig; the
+clean re-run replaces this section.
+
 wafi-gateway built from `4979720` (before the per-site presets `b96b40e`, a
 0.5–3.7% instruction change on WAF requests); 21 scenarios over 5 leased
 rigs (Xeon 8370C; proxy D4s_v5), each scenario running every engine on one

@@ -46,14 +46,17 @@ LEASED=() JOBS=()
 # Waits for this step's jobs only (a bare wait would wait for the renewer).
 wait_jobs() { [ ${#JOBS[@]} -eq 0 ] || wait "${JOBS[@]}"; JOBS=(); }
 release_all() {
+  # The rig groups' process groups (step 3), if any still run.
+  for f in "$OUT"/.pgid-*; do [ -f "$f" ] && kill -- "-$(cat "$f")" 2> /dev/null; rm -f "$f"; done
   [ -n "${RENEWER:-}" ] && kill "$RENEWER" 2> /dev/null
   for r in "${LEASED[@]}"; do "$LEASE" release "$r" "$LEASE_OWNER"; done
 }
+trap release_all EXIT
+trap 'exit 130' INT TERM
 if [ -n "${RIGS:-}" ]; then
   read -r -a RIGS <<< "$RIGS"
 else
   [ -x "$LEASE" ] || { echo "no lease tool at $LEASE; set RIGS" >&2; exit 2; }
-  trap release_all EXIT
   for _ in $(seq "${NRIGS:-6}"); do r=$("$LEASE" acquire "$LEASE_OWNER" 60) || break; LEASED+=("$r"); done
   [ ${#LEASED[@]} -gt 0 ] || { echo "no rig free" >&2; exit 1; }
   RIGS=("${LEASED[@]}")
@@ -79,6 +82,12 @@ ready_rig() { # rig -> 0 when ready (log in $OUT/ready-rig<n>.log)
     for _ in $(seq 30); do ssh -n -o ConnectTimeout=5 -o BatchMode=yes "$h" true 2>/dev/null && { ok=1; break; }; sleep 5; done
     [ -n "$ok" ] || { echo "rig $r: $h unreachable"; return 1; }
   done
+  # Nobody else measuring there: a second load, or an engine switched under
+  # a scenario, spoils both (2026-12-28: a killed run's orphaned scenarios
+  # drove five rigs for two hours under the next run).
+  local busy
+  busy=$(ssh -n "azureuser@10.0.0.${r}1" "pgrep -a -x 'wrk|wrk2|h2load|gotestwaf' ; pgrep -a -f 'eval/[a-z0-9_]+\.py|blazehttp'" 2>/dev/null)
+  [ -z "$busy" ] || { echo "rig $r: the client is busy: $busy"; return 1; }
   RIG=$r "$PROXIES_DIR/setup.sh" "$BIN" || return 1
   [ "$(ssh -n "$b" 'curl -s "http://127.0.0.1:8080/slow?ms=1"')" = ok ] || { echo "rig $r: slow upstream down"; return 1; }
   ssh -n "$p" 'sudo bench-proxy stop < /dev/null > /dev/null'
@@ -132,7 +141,11 @@ echo "== running $(date -u +%T)"
 for r in "${UP[@]}"; do
   [ -n "${GROUP[$r]}" ] || continue
   # shellcheck disable=SC2086
-  ( RIG=$r OUT="$OUT/rig$r" "$EVAL/all.sh" ${GROUP[$r]} > "$OUT/rig$r.log" 2>&1; echo "rig $r done (exit $?) $(date -u +%T)" ) &
+  # Each group in a process group of its own (setsid), recorded, so that
+  # however this run ends its scenarios end with it: killing all.sh alone
+  # left its scenario scripts running.
+  ( RIG=$r OUT="$OUT/rig$r" bash -c 'echo $$ > "$1"; shift; exec setsid "$@"' _ "$OUT/.pgid-$r" "$EVAL/all.sh" ${GROUP[$r]} \
+      > "$OUT/rig$r.log" 2>&1; echo "rig $r done (exit $?) $(date -u +%T)" ) &
   JOBS+=($!)
 done
 wait_jobs

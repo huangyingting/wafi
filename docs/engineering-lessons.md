@@ -159,3 +159,9 @@ something that went wrong or nearly did.
     and Caddy + Coraza with CRS 4.32 tie within a point on every detection
     set; the engine shows in throughput, evasions and body coverage. To
     move detection, add detectors or change rules, not engines.
+17. **Killing a script does not kill its children.** The parent of a
+    measurement run was killed; its scenario scripts, each driving a rig,
+    lived on for two hours and ran under the next run on the same rigs. Start
+    every long run in a process group of its own (`setsid`), record it, kill
+    the group on exit, and check that a machine is idle before measuring on
+    it (scripts/bench/eval/parallel.sh does all three).
