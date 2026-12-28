@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 wafi-common.workspace = true
 wafi-runtime = { path = "../wafi-runtime" }
+wafi-inspect = { path = "../wafi-inspect" }
 wafi-http.workspace = true
 http.workspace = true
 anyhow.workspace = true

@@ -178,14 +178,14 @@ impl Cascade {
             let key = self
                 .cache
                 .key(stage.id(), stage.version(), snapshot, &bytes);
-            let findings = match self.cache.get(&key) {
+            let findings = match self.cache.get(&key, &bytes) {
                 Some(found) => {
                     *hits += 1;
                     found
                 }
                 None => {
                     let found = stage.inspect_value(value, ir);
-                    self.cache.put(key, &found);
+                    self.cache.put(key, &bytes, &found);
                     found
                 }
             };

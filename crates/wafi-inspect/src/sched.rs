@@ -50,8 +50,11 @@ pub struct CacheKey {
 pub trait ResultCache: Send + Sync {
     /// The key of `value` for `stage` (`version`) under `snapshot`.
     fn key(&self, stage: &str, version: u32, snapshot: u64, value: &[u8]) -> CacheKey;
-    fn get(&self, key: &CacheKey) -> Option<Findings>;
-    fn put(&self, key: CacheKey, findings: &Findings);
+    /// The findings kept for `value` under `key`. The value itself is passed
+    /// too: a cache may key by the whole value (wafi-runtime's does), so a
+    /// hash collision can never answer for another value.
+    fn get(&self, key: &CacheKey, value: &[u8]) -> Option<Findings>;
+    fn put(&self, key: CacheKey, value: &[u8], findings: &Findings);
 }
 
 /// Caches nothing.
@@ -68,10 +71,10 @@ impl ResultCache for NoCache {
             value_len: value.len(),
         }
     }
-    fn get(&self, _key: &CacheKey) -> Option<Findings> {
+    fn get(&self, _key: &CacheKey, _value: &[u8]) -> Option<Findings> {
         None
     }
-    fn put(&self, _key: CacheKey, _findings: &Findings) {}
+    fn put(&self, _key: CacheKey, _value: &[u8], _findings: &Findings) {}
 }
 
 /// A small bounded cache for tests and for use before `wafi-runtime`'s:
@@ -121,11 +124,11 @@ impl ResultCache for SimpleCache {
         }
     }
 
-    fn get(&self, key: &CacheKey) -> Option<Findings> {
+    fn get(&self, key: &CacheKey, _value: &[u8]) -> Option<Findings> {
         self.inner.lock().ok()?.0.get(key).cloned()
     }
 
-    fn put(&self, key: CacheKey, findings: &Findings) {
+    fn put(&self, key: CacheKey, _value: &[u8], findings: &Findings) {
         let Ok(mut guard) = self.inner.lock() else {
             return;
         };
