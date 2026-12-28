@@ -5,14 +5,20 @@
 # counters (CPU time, context switches, page faults; Azure VMs expose no
 # hardware counters) to divide by the requests served. Results in <out dir>/<workload>/.
 #
-#   profile.sh <out dir> <wafi-gateway binary with symbols> [workload...]
+#   [RIG=n] profile.sh <out dir> <wafi-gateway binary with symbols> [workload...]
 #
 # Workloads: as run.sh's specs, e.g. "h1 /1k 256" "waf json 256" (quoted);
 # the default is every one of both categories.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 BIN=$2; shift 2
-PROXY=${PROXY_HOST:-azureuser@10.0.0.20} CLIENT=${CLIENT_HOST:-azureuser@10.0.0.21}
+# Rig n (RIG, as up.sh): its proxy and client; the load goes to that proxy
+# (load.sh's own default is rig 2's, 10.0.0.20, which once sent a profile's
+# load to another run's rig).
+RIG=${RIG:-2}
+[[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG: $RIG" >&2; exit 2; }
+PROXY=${PROXY_HOST:-azureuser@10.0.0.${RIG}0} CLIENT=${CLIENT_HOST:-azureuser@10.0.0.${RIG}1}
+TARGET=${PROXY#*@}
 SPECS=("$@")
 [ ${#SPECS[@]} -eq 0 ] && SPECS=("h1 /1k 256" "h1 /16k 256" "tls /1k 128" "h2 /1k 64"
   "waf get 256" "waf form 256" "waf json 256" "waf json_2k 256" "waf multipart 256" "waf sqli 256")
@@ -41,7 +47,7 @@ for spec in "${SPECS[@]}"; do
       /usr/local/bin/wafi-gateway-prof serve --config %q
     for _ in $(seq 50); do curl -sk -o /dev/null --resolve bench.test:443:127.0.0.1 https://bench.test/1k && break; sleep 0.2; done' "/etc/bench/$config.toml")
   ssh -n "$PROXY" "$start_cmd"
-  ssh -n "$CLIENT" "$(printf 'SECS=32 bench/load.sh prof %q %q %q' "$kind" "$what" "$n")" > "$OUT/$name.load.json" &
+  ssh -n "$CLIENT" "$(printf 'TARGET=%q SECS=32 bench/load.sh prof %q %q %q' "$TARGET" "$kind" "$what" "$n")" > "$OUT/$name.load.json" &
   perf_cmd=$(printf 'sleep 9; pid=$(systemctl show -p MainPID --value bench-prof)
     rm -rf prof && mkdir prof && cd prof
     sudo perf stat -e task-clock,context-switches,cpu-migrations,page-faults -p "$pid" -o stat.txt -- sleep 8
