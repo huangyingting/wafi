@@ -95,7 +95,7 @@ scripts/security-audit-tests.sh          # security-invariant and audit suites
 scripts/crs-conformance.sh               # OWASP CRS corpus, exact count gate
 (cd tools/compare && cargo test --release)   # differential tests
 fuzz/run.sh 60                           # fuzz/'s targets, a minute each
-(cd crates/wafi-http/fuzz && cargo +nightly fuzz run <target>)   # HTTP/1.1, HTTP/2 codecs
+FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60   # the HTTP/1.1 and HTTP/2 codecs
 ```
 
 - `crates/wafi-modsec/tests/data/*.known` are ratchets: known failure

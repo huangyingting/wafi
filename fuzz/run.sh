@@ -8,6 +8,9 @@
 #   fuzz/run.sh <seconds per target> [target...]
 #
 # e.g. fuzz/run.sh 60 (every target, a minute each), fuzz/run.sh 600 yaml.
+# FUZZ_DIR names another cargo-fuzz workspace to run instead of this one
+# (FUZZ_DIR=crates/wafi-http/fuzz: the HTTP/1.1 and HTTP/2 codecs); its
+# seeds, corpora, artifacts and logs are kept there.
 # The codec targets run a second time at WAFI_SIMD=portable (the vector
 # kernels and the plain code). Needs cargo-fuzz and a nightly toolchain.
 # JOBS (default 1) runs that many fuzzing processes per target, AT_ONCE
@@ -15,7 +18,7 @@
 # cores). Each target runs in logs/<target>/, where the processes of
 # JOBS > 1 write their fuzz-<n>.log, and its output goes to run.log.
 set -uo pipefail
-cd "$(dirname "$0")" || exit 1
+cd "${FUZZ_DIR:-$(dirname "$0")}" || exit 1
 SECONDS_EACH=${1:?usage: fuzz/run.sh <seconds per target> [target...]}
 shift
 TARGETS=("$@")

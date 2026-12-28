@@ -71,8 +71,9 @@ nothing hangs or exhausts memory). Each also checks:
 The HTTP/1.1 and HTTP/2 codecs and drivers have their own cargo-fuzz
 workspace, `crates/wafi-http/fuzz` (`fuzz_h1_request`, `fuzz_h1_response`,
 `fuzz_h1_chunked`, `fuzz_h1_server`, `fuzz_h2_frame`, `fuzz_hpack`,
-`fuzz_h2_server`, `fuzz_h2_client`, `fuzz_router_sse_simd`): run them
-there with `cargo +nightly fuzz run <target>`.
+`fuzz_h2_server`, `fuzz_h2_client`, `fuzz_router_sse_simd`), run by the
+same script: `FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh <seconds>
+[target...]`. CI fuzzes both workspaces nightly.
 
 The differential targets use the comparisons of `tools/compare`'s tests
 (`tools/compare/src/diff`). The deliberate differences are listed there and in

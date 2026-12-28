@@ -1,4 +1,5 @@
-# Every night: each fuzz target for a bounded time (fuzz/run.sh), their
+# Every night: each fuzz target for a bounded time (fuzz/run.sh), those of
+# fuzz/ and of crates/wafi-http/fuzz (the HTTP/1.1 and HTTP/2 codecs), their
 # corpora kept between nights; the timing test of constant-time
 # comparison, which needs a quiet machine; and the differential tests
 # with twenty times the inputs.
@@ -52,6 +53,37 @@ jobs:
         with:
           name: fuzz-artifacts-${{ matrix.shard }}
           path: fuzz/artifacts
+          retention-days: 30
+
+  # The HTTP/1.1 and HTTP/2 codecs and drivers: a cargo-fuzz workspace of
+  # their own (crates/wafi-http/fuzz), run by the same script.
+  fuzz-http:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/wafi-http/fuzz
+          cache-all-crates: true
+      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: The corpora of earlier nights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: crates/wafi-http/fuzz/corpus
+          key: fuzz-http-corpus-${{ github.run_id }}
+          restore-keys: fuzz-http-corpus-
+      - name: Fuzz
+        run: FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh "${{ inputs.seconds || '300' }}"
+      - name: The inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-http-artifacts
+          path: crates/wafi-http/fuzz/artifacts
           retention-days: 30
 
   long-tests:
