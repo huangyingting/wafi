@@ -269,6 +269,39 @@ impl<'r> Ir<'r> {
         self.model.get_or_init(|| self.build_model())
     }
 
+    /// The transaction's routing of this body ([`route`]); one plain
+    /// `Content-Type` header is routed without building the media types.
+    fn routing(&self) -> Routing {
+        let mut cts = self
+            .request
+            .headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str());
+        match (cts.next(), cts.next()) {
+            (Some(ct), None) if !ct.bytes().any(|b| matches!(b, b',' | b'"' | b'(' | b'\\')) => {
+                Routing {
+                    processor: self.processor,
+                    multipart: (self.processor == Processor::Multipart)
+                        .then(|| (ct.to_string(), Vec::new())),
+                    // No comma, so one part and nothing folded; broken
+                    // parameters (`boundary=  x`, a bare name) still count.
+                    ambiguous_or_malformed: content_type::split_unquoted_commas(ct).1
+                        || content_type::has_malformed_media_type_prefix(ct),
+                }
+            }
+            _ => route(&self.request.headers),
+        }
+    }
+
+    /// Whether the `Content-Type` headers are ambiguous or malformed as the
+    /// WAF's transaction judges them (several headers, a folded media type,
+    /// broken quoting, a media type that is not RFC 9110's `type/subtype`):
+    /// a body error whichever processor reads the body.
+    pub fn content_type_ambiguous(&self) -> bool {
+        self.routing().ambiguous_or_malformed
+    }
+
     fn body_source(&self) -> Source {
         match self.processor {
             Processor::Json => Source::Json,
@@ -357,20 +390,38 @@ impl<'r> Ir<'r> {
         for (name, value) in &self.request.headers {
             data.add_header(name, value);
         }
-        if !self.config.body_access || self.request.body.is_empty() {
+        if !self.config.body_access {
             return data;
         }
+        // An empty body is still processed, as the transaction does: an
+        // empty multipart or JSON body can be a body error.
         data.append_body(&self.request.body);
-        let content_type = self
-            .request
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .map_or("", |(_, value)| value.trim_matches([' ', '\t']));
+        let routing = self.routing();
         match self.processor {
             Processor::Urlencoded => data.parse_form_body_with_limit(true),
             Processor::Multipart => {
-                data.parse_multipart_body(content_type);
+                let (ct, extras) = routing.multipart.clone().unwrap_or_else(|| {
+                    // Forced by the caller with no multipart header: the
+                    // first Content-Type, as the transaction does.
+                    let first = self
+                        .request
+                        .headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                        .map_or(String::new(), |(_, v)| v.clone());
+                    (first, Vec::new())
+                });
+                let extras: Vec<&str> = extras.iter().map(String::as_str).collect();
+                data.parse_multipart_body_with_extra_cts(&ct, &extras);
+                if routing.ambiguous_or_malformed {
+                    data.body_error.get_or_insert_with(|| {
+                        "Multipart parsing error: ambiguous or malformed Content-Type header."
+                            .to_string()
+                    });
+                    if let Some(flags) = data.multipart.as_mut() {
+                        flags.fatal = true;
+                    }
+                }
             }
             Processor::Json => {
                 let _ = data.parse_json_body(self.config.json_v2_names);
@@ -387,21 +438,111 @@ impl<'r> Ir<'r> {
                 }
             }
         }
+        // As the transaction: an ambiguous or malformed Content-Type with a
+        // body is a body error whichever processor ran.
+        if self.processor != Processor::Multipart
+            && routing.ambiguous_or_malformed
+            && !self.request.body.is_empty()
+        {
+            data.body_error.get_or_insert_with(|| {
+                "Request body error: ambiguous or malformed Content-Type header.".to_string()
+            });
+        }
         data
     }
 }
 
-/// wafi-modsec's processor choice from `Content-Type` when no
-/// `ctl:requestBodyProcessor` forced one: the first header's media type
-/// (computed once; the same tests as wafi-modsec's transaction).
-fn auto_processor(headers: &[(String, String)]) -> Processor {
-    let Some(ct) = headers
+/// How wafi-modsec's transaction routes a body by its `Content-Type`
+/// headers (`process_request_body`): every header, split on unquoted commas;
+/// multipart if any part is, else XML, JSON, urlencoded; what the multipart
+/// parser is given; and whether the headers are ambiguous or malformed
+/// (several headers, a folded media type, broken quoting, a non-RFC 9110
+/// media type), which is a body error.
+#[derive(Debug, Default)]
+struct Routing {
+    processor: Processor,
+    /// The multipart parser's Content-Type, and the other parts and headers
+    /// it may salvage a boundary from.
+    multipart: Option<(String, Vec<String>)>,
+    ambiguous_or_malformed: bool,
+}
+
+fn route(headers: &[(String, String)]) -> Routing {
+    let all: Vec<&str> = headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map(|(_, value)| value.as_str())
-    else {
+        .filter(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let Some(&first) = all.first() else {
+        return Routing::default();
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    let (mut malformed_quotes, mut folded) = (false, false);
+    for ct in &all {
+        let (p, malformed) = content_type::split_unquoted_commas(ct);
+        malformed_quotes |= malformed;
+        folded |= p.iter().skip(1).any(|p| content_type::is_media_type(p));
+        parts.extend(p);
+    }
+    let malformed_prefix = all
+        .iter()
+        .any(|ct| content_type::has_malformed_media_type_prefix(ct));
+    let ambiguous = all.len() > 1 || folded || malformed_quotes;
+    let essence_is = |test: fn(&str) -> bool| {
+        parts
+            .iter()
+            .any(|p| test(&content_type::media_type_essence(p)))
+    };
+    let mut routing = Routing {
+        ambiguous_or_malformed: ambiguous || malformed_prefix,
+        ..Routing::default()
+    };
+    if let Some(&mp) = parts
+        .iter()
+        .find(|p| content_type::is_multipart_content_type(p))
+    {
+        routing.processor = Processor::Multipart;
+        routing.multipart = Some(if all.len() == 1 && !ambiguous {
+            (first.to_string(), Vec::new())
+        } else {
+            let mut extras: Vec<String> = Vec::new();
+            for t in parts.iter().map(|p| p.trim()).chain(all.iter().copied()) {
+                if !t.is_empty() && !extras.iter().any(|e| e == t) {
+                    extras.push(t.to_string());
+                }
+            }
+            (mp.trim().to_string(), extras)
+        });
+    } else if essence_is(content_type::is_xml_content_type) {
+        routing.processor = Processor::Xml;
+    } else if essence_is(content_type::is_json_content_type) {
+        routing.processor = Processor::Json;
+    } else if parts
+        .iter()
+        .any(|p| content_type::is_urlencoded_content_type(p))
+    {
+        routing.processor = Processor::Urlencoded;
+    } else if essence_is(|e| e == "application/x-ndjson" || e == "application/jsonl") {
+        routing.processor = Processor::Ndjson;
+    }
+    routing
+}
+
+/// wafi-modsec's processor choice from `Content-Type` when no
+/// `ctl:requestBodyProcessor` forced one (as its transaction routes:
+/// [`route`]). One plain header, the common case, is decided here without
+/// splitting or allocating.
+fn auto_processor(headers: &[(String, String)]) -> Processor {
+    let mut cts = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str());
+    let Some(ct) = cts.next() else {
         return Processor::Auto;
     };
+    if cts.next().is_some() || ct.bytes().any(|b| matches!(b, b',' | b'"' | b'(' | b'\\')) {
+        return route(headers).processor;
+    }
     let prefixed = |mime: &str| {
         ct.trim_start()
             .get(..mime.len())
@@ -412,6 +553,18 @@ fn auto_processor(headers: &[(String, String)]) -> Processor {
     const URLENCODED: &str = "application/x-www-form-urlencoded";
     if prefixed(MULTIPART) {
         return Processor::Multipart;
+    }
+    // The type whole, then the end of the media type (a parameter, space or
+    // nothing): its essence is exactly that type, so no essence to build.
+    let exactly = |mime: &str| {
+        prefixed(mime)
+            && matches!(
+                ct.trim_start().as_bytes().get(mime.len()),
+                None | Some(b';' | b' ' | b'\t')
+            )
+    };
+    if exactly(URLENCODED) {
+        return Processor::Urlencoded;
     }
     let essence = content_type::media_type_essence(ct);
     if essence == MULTIPART {

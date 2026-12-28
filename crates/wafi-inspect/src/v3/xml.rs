@@ -609,18 +609,27 @@ impl<'a> Reader<'a> {
             let end = self
                 .find(start + 2, b"?>")
                 .ok_or(self.error(start, "a processing instruction never closed"))?;
-            self.pos = end + 2;
             let body = &input[start + 2..end];
             let target_end = body.iter().position(|&b| is_space(b)).unwrap_or(body.len());
-            // The target is a name: it starts with a letter, `_`, `:` or a
-            // character beyond ASCII (`<?>` is not one).
-            if target_end == 0
-                || !(body[0].is_ascii_alphabetic()
+            // W3C XML 1.0 §2.6 `PITarget ::= Name`: validate both the leading
+            // NameStartChar and every subsequent NameChar BEFORE advancing
+            // `self.pos`, and refuse `>` inside PI data so HTML5 bogus
+            // comments (`<?x><q>...</q>?>`, `<?x ><q>...</q>?>`) fail strict
+            // parsing and hand the full range to `salvage_xml_tail`.
+            let valid_target = target_end > 0
+                && (body[0].is_ascii_alphabetic()
                     || matches!(body[0], b'_' | b':')
                     || body[0] >= 0x80)
-            {
-                return Err(self.error(start, "a processing instruction without a target"));
+                && body[1..target_end].iter().all(|&b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-' | b'.') || b >= 0x80
+                });
+            if !valid_target {
+                return Err(self.error(start, "a processing instruction without a valid target"));
             }
+            if wafi_common::find::byte(b'>', body).is_some() {
+                return Err(self.error(start, "a processing instruction containing `>`"));
+            }
+            self.pos = end + 2;
             if &body[..target_end] == b"xml" {
                 let attrs = Tag {
                     name: b"xml",
@@ -675,21 +684,42 @@ impl<'a> Reader<'a> {
             self.pos = end + 1;
             return Ok(Event::End(name));
         }
-        // A start tag: to the `>` outside quoted attribute values.
+        // A start tag: to the `>` outside quoted attribute values. Only enter
+        // quote mode after `=` + optional whitespace (W3C XML 1.0 §3.1) and
+        // refuse bare quotes or `<` in attribute-name position so HTML5
+        // bare-quote start tags (`<a ">`, `<a '>`) fail strict parsing with
+        // `self.pos` still at `start` and enter `salvage_xml_tail`.
         let mut end = None;
         let mut i = 0;
-        while let Some(j) = wafi_common::find::byte3(b'>', b'"', b'\'', &rest[i..]) {
-            let at = i + j;
-            match rest[at] {
-                b'>' => {
-                    end = Some(start + 1 + at);
-                    break;
-                }
-                quote => match wafi_common::find::byte(quote, &rest[at + 1..]) {
-                    Some(k) => i = at + 1 + k + 1,
-                    None => break,
-                },
+        let mut expect_attr_val = false;
+        while i < rest.len() {
+            let b = rest[i];
+            if b == b'>' {
+                end = Some(start + 1 + i);
+                break;
             }
+            if b == b'<' {
+                return Err(self.error(start + 1 + i, "unexpected `<` in start tag"));
+            }
+            if b == b'"' || b == b'\'' {
+                if !expect_attr_val {
+                    return Err(self.error(start + 1 + i, "unexpected quote in start tag"));
+                }
+                match wafi_common::find::byte(b, &rest[i + 1..]) {
+                    Some(k) => {
+                        i = i + 1 + k + 1;
+                        expect_attr_val = false;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if b == b'=' {
+                expect_attr_val = true;
+            } else if !is_space(b) {
+                expect_attr_val = false;
+            }
+            i += 1;
         }
         let end = end.ok_or(self.error(start, "a start tag never closed"))?;
         let mut inner = &input[start + 1..end];

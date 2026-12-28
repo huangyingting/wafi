@@ -383,11 +383,20 @@ enum NulColonMode {
 }
 
 fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
-    // Run the quote-parity-preserving pass first so valid quoted keys that
-    // contain raw `\x00:` (`{"a\x00:":...,"1":"payload"}`) never invert quote
-    // parity or spend Pass 2's room/budget on mismatched paths.
+    // Record the strict-parsed prefix count before Pass 1: strict `serde_json`
+    // rejects every raw `\x00` byte, so both passes emit the exact same prefix
+    // scalars before the failure point. Passing `strict_emitted` to both passes
+    // prevents strict-normalized floats (`0.0` -> `"0"`) from missing Pass 2's
+    // raw-slice `existing` set and starving Pass 2's `room` or `ArgumentBudget`.
+    let strict_emitted = flattener.emitted;
     let initial_room = flattener.room;
-    let saw_nul_colon = salvage_json_body_pass(body, flattener, NulColonMode::DetectOnly, None);
+    let saw_nul_colon = salvage_json_body_pass(
+        body,
+        flattener,
+        NulColonMode::DetectOnly,
+        strict_emitted,
+        None,
+    );
     if saw_nul_colon {
         // Also run a C-string `\x00:`-truncating pass with its own fresh room
         // and ArgumentBudget so neither pass can starve the other when keys
@@ -400,7 +409,13 @@ fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
             .collect();
         flattener.room = initial_room;
         flattener.budget = ArgumentBudget::new(body.len());
-        let _ = salvage_json_body_pass(body, flattener, NulColonMode::Truncate, Some(&existing));
+        let _ = salvage_json_body_pass(
+            body,
+            flattener,
+            NulColonMode::Truncate,
+            strict_emitted,
+            Some(&existing),
+        );
     }
 }
 
@@ -408,6 +423,7 @@ fn salvage_json_body_pass(
     body: &[u8],
     flattener: &mut Flattener<'_>,
     nul_colon_mode: NulColonMode,
+    skip_existing: usize,
     existing: Option<&std::collections::HashSet<(String, String)>>,
 ) -> bool {
     enum ObjState {
@@ -429,11 +445,6 @@ fn salvage_json_body_pass(
         },
     }
 
-    let skip_existing = if existing.is_some() {
-        0
-    } else {
-        flattener.emitted
-    };
     let mut seen = 0usize;
     let mut saw_nul_colon = false;
 

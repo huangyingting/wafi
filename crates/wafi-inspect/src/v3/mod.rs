@@ -4,13 +4,21 @@
 //! multipart), with `SecArgumentsLimit`, `SecRequestBodyNoFilesLimit`, the
 //! argument byte budget and the body errors v3 reports.
 //!
-//! This is wafi-modsec's request model (`variables/request.rs`, `json.rs`,
-//! `multipart.rs`, `budget.rs`, `xml.rs`), moved here so the WAF and every
-//! other inspection stage read the same arguments from one parse
-//! (docs/performance-architecture.md §4). Until the migration step makes
-//! wafi-modsec read through this crate and drops its own copy, the two are
-//! kept identical by `tests/differential.rs`, which runs both on the same
-//! requests.
+//! **A temporary copy.** These are wafi-modsec's body parsers
+//! (`variables/request.rs`, `json.rs`, `multipart.rs`, `budget.rs`,
+//! `collection.rs`, `xml.rs`), copied as of commit `6626167` (Pass-35) with
+//! module paths renamed (`crate::bytes` is `crate::text` here), its tests
+//! left behind, and clippy's edition-2024 rewrites. The plan is one copy:
+//! the migration step makes wafi-modsec read its arguments through this
+//! crate and deletes its own (docs/performance-architecture.md §4, issue
+//! #138 step 3). Until then `tests/differential.rs` runs both on the same
+//! requests and fails on any difference; it runs in plain `cargo test`
+//! (a generated corpus and thousands of mutations of edge-case seeds) and,
+//! with `WAFI_TEST_DATA`, the CRS corpus and the ModSecurity suite too. When
+//! it fails after a wafi-modsec change, port that change here: apply
+//! `git diff <old>..<new> -- crates/wafi-modsec/src/variables
+//! crates/wafi-modsec/src/xml.rs` with `crate::bytes::` rewritten to
+//! `crate::text::`, and fix what does not apply by hand.
 
 // Moved whole from wafi-modsec: items only the WAF engine reads (spans,
 // flags, helpers of its transaction) stay until it reads through here.
