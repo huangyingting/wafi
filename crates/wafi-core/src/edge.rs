@@ -930,6 +930,22 @@ pub fn server_provider() -> Arc<rustls::crypto::CryptoProvider> {
         kx_group::X25519,
         kx_group::SECP256R1,
     ];
+    // The same suites, AES-128-GCM ahead of AES-256-GCM in each family: the
+    // order matters only when the server chooses (`edge.tls_prefer_aes128`).
+    {
+        use rustls::CipherSuite as S;
+        let aes128 = |s: &rustls::SupportedCipherSuite| {
+            matches!(
+                s.suite(),
+                S::TLS13_AES_128_GCM_SHA256
+                    | S::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                    | S::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            )
+        };
+        // Stable: within the AES-128 suites and within the others, the
+        // provider's own order stays.
+        provider.cipher_suites.sort_by_key(|s| !aes128(s));
+    }
     Arc::new(provider)
 }
 
@@ -1029,6 +1045,7 @@ fn rustls_config(
         // the bounded-TTL cache serves TLS 1.2. No early data (0-RTT can be replayed).
         if edge.tls_session_tickets {
             config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()?;
+            config.send_tls13_tickets = edge.tls_tickets_per_connection;
         }
         config.session_storage = if edge.tls_session_cache > 0 {
             ExpiringSessionCache::new(edge.tls_session_cache, TLS12_SESSION_CACHE_TTL_SECS)
@@ -1036,7 +1053,40 @@ fn rustls_config(
             Arc::new(rustls::server::NoServerSessionStorage {})
         };
     }
+    // Server order (AES-128-GCM first, from `server_provider`) instead of
+    // the client's; TlsAcceptor keeps the client's order for a client that
+    // puts ChaCha20 first (`client_order`).
+    config.ignore_client_order = edge.tls_prefer_aes128;
     Ok(Arc::new(config))
+}
+
+/// Whether the client's first cipher suite is ChaCha20-Poly1305: a device
+/// without AES instructions, whose own order the server keeps
+/// (`edge.tls_prefer_aes128`).
+fn prefers_chacha(hello: &rustls::server::ClientHello<'_>) -> bool {
+    use rustls::CipherSuite as S;
+    matches!(
+        hello.cipher_suites().first(),
+        Some(
+            S::TLS13_CHACHA20_POLY1305_SHA256
+                | S::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                | S::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        )
+    )
+}
+
+/// The config a handshake goes on with: `config`, or for a client that
+/// puts ChaCha20 first, `config` choosing in the client's order.
+fn suite_order_for(
+    config: Arc<rustls::ServerConfig>,
+    hello: &rustls::server::ClientHello<'_>,
+) -> Arc<rustls::ServerConfig> {
+    if !config.ignore_client_order || !prefers_chacha(hello) {
+        return config;
+    }
+    let mut config = (*config).clone();
+    config.ignore_client_order = false;
+    Arc::new(config)
 }
 
 /// Plain-HTTP listener that redirects every request to HTTPS, and answers
@@ -1457,6 +1507,7 @@ impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
                 Some(auth) if auth.asks(name.as_deref()) => (auth.config.clone(), true),
                 _ => (config, false),
             };
+            let config = suite_order_for(config, &start.client_hello());
             let tls = start.into_stream(config).await?;
             let connection = tls.get_ref().1;
             let info = TlsInfo {
@@ -2241,6 +2292,150 @@ mod tests {
     /// A returning client resumes its session instead of a full handshake,
     /// with tickets (TLS 1.3) and with the session cache (TLS 1.2); neither
     /// when both are off.
+    /// `edge.tls_tickets_per_connection` tickets reach the client, and
+    /// with `edge.tls_prefer_aes128` the server chooses AES-128-GCM for a
+    /// client that lists AES-256-GCM first, but keeps the order of one that
+    /// lists ChaCha20 first.
+    #[test]
+    fn tickets_and_suite_preference_follow_the_settings() {
+        use rustls::CipherSuite as S;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cert = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+        let key =
+            PrivateKeyDer::from_pem_slice(cert.signing_key.serialize_pem().as_bytes()).unwrap();
+        let certified = Arc::new(
+            rustls::sign::CertifiedKey::from_der(
+                vec![cert.cert.der().clone()],
+                key,
+                &rustls::crypto::aws_lc_rs::default_provider(),
+            )
+            .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+
+        /// A client session store counting the TLS 1.3 tickets it is given.
+        #[derive(Debug)]
+        struct Counting(
+            Arc<rustls::client::ClientSessionMemoryCache>,
+            Arc<AtomicUsize>,
+        );
+        impl rustls::client::ClientSessionStore for Counting {
+            fn set_kx_hint(
+                &self,
+                n: rustls::pki_types::ServerName<'static>,
+                g: rustls::NamedGroup,
+            ) {
+                self.0.set_kx_hint(n, g)
+            }
+            fn kx_hint(&self, n: &rustls::pki_types::ServerName<'_>) -> Option<rustls::NamedGroup> {
+                self.0.kx_hint(n)
+            }
+            fn set_tls12_session(
+                &self,
+                n: rustls::pki_types::ServerName<'static>,
+                v: rustls::client::Tls12ClientSessionValue,
+            ) {
+                self.0.set_tls12_session(n, v)
+            }
+            fn tls12_session(
+                &self,
+                n: &rustls::pki_types::ServerName<'_>,
+            ) -> Option<rustls::client::Tls12ClientSessionValue> {
+                self.0.tls12_session(n)
+            }
+            fn remove_tls12_session(&self, n: &rustls::pki_types::ServerName<'static>) {
+                self.0.remove_tls12_session(n)
+            }
+            fn insert_tls13_ticket(
+                &self,
+                n: rustls::pki_types::ServerName<'static>,
+                v: rustls::client::Tls13ClientSessionValue,
+            ) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.insert_tls13_ticket(n, v)
+            }
+            fn take_tls13_ticket(
+                &self,
+                n: &rustls::pki_types::ServerName<'static>,
+            ) -> Option<rustls::client::Tls13ClientSessionValue> {
+                self.0.take_tls13_ticket(n)
+            }
+        }
+
+        // One handshake through rustls's Acceptor and `suite_order_for`,
+        // as TlsAcceptor does: the suite chosen and the tickets received.
+        let handshake = |edge: &crate::config::Edge,
+                         client_suites: &[rustls::SupportedCipherSuite]| {
+            let server = rustls_config(Arc::new(FixedCert(certified.clone())), None, edge).unwrap();
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.cipher_suites = client_suites.to_vec();
+            let tickets = Arc::new(AtomicUsize::new(0));
+            let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            client.resumption = rustls::client::Resumption::store(Arc::new(Counting(
+                Arc::new(rustls::client::ClientSessionMemoryCache::new(32)),
+                tickets.clone(),
+            )));
+            let mut c =
+                rustls::ClientConnection::new(Arc::new(client), "a.test".try_into().unwrap())
+                    .unwrap();
+            let mut acceptor = rustls::server::Acceptor::default();
+            let mut buf = Vec::new();
+            c.write_tls(&mut buf).unwrap();
+            acceptor.read_tls(&mut buf.as_slice()).unwrap();
+            let accepted = acceptor.accept().unwrap().unwrap();
+            let config = suite_order_for(server, &accepted.client_hello());
+            let mut s = accepted.into_connection(config).unwrap();
+            for _ in 0..16 {
+                let mut buf = Vec::new();
+                s.write_tls(&mut buf).unwrap();
+                c.read_tls(&mut buf.as_slice()).unwrap();
+                c.process_new_packets().unwrap();
+                let mut buf = Vec::new();
+                c.write_tls(&mut buf).unwrap();
+                s.read_tls(&mut buf.as_slice()).unwrap();
+                s.process_new_packets().unwrap();
+                if !c.is_handshaking() && !s.is_handshaking() && !s.wants_write() {
+                    break;
+                }
+            }
+            (
+                c.negotiated_cipher_suite().unwrap().suite(),
+                tickets.load(Ordering::Relaxed),
+            )
+        };
+        use rustls::crypto::aws_lc_rs::cipher_suite::{
+            TLS13_AES_128_GCM_SHA256 as A128, TLS13_AES_256_GCM_SHA384 as A256,
+            TLS13_CHACHA20_POLY1305_SHA256 as CHACHA,
+        };
+        let openssl_order = [A256, CHACHA, A128];
+        let chacha_first = [CHACHA, A256, A128];
+
+        // Defaults: AES-128 preferred, two tickets.
+        let mut edge = crate::config::Edge::default();
+        assert_eq!(
+            handshake(&edge, &openssl_order),
+            (S::TLS13_AES_128_GCM_SHA256, 2)
+        );
+        edge.tls_prefer_aes128 = false;
+        edge.tls_tickets_per_connection = 1;
+        assert_eq!(
+            handshake(&edge, &openssl_order),
+            (S::TLS13_AES_256_GCM_SHA384, 1)
+        );
+        edge.tls_prefer_aes128 = true;
+        assert_eq!(
+            handshake(&edge, &chacha_first).0,
+            S::TLS13_CHACHA20_POLY1305_SHA256
+        );
+        // A client offering no AES-128 still gets what it offers.
+        assert_eq!(handshake(&edge, &[A256]).0, S::TLS13_AES_256_GCM_SHA384);
+    }
+
     #[test]
     fn returning_clients_resume_their_sessions() {
         use rustls::HandshakeKind;
