@@ -3056,6 +3056,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wafi-semantic"
+version = "0.1.0"
+
+[[package]]
 name = "wafi-wasm"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,651 @@
+//! The grammar: one pass over the tokens that follow a breakout point,
+//! alternating between "an operand is due" and "an operator is due". It is a
+//! permissive superset of SQL expressions, SELECT lists and the clauses an
+//! injection appends. No recursion and no stack: parentheses are counted.
+
+use super::lexer::{Kind, Lexer, Token};
+
+/// Tokens walked in one context before giving up.
+const MAX_TOKENS: u32 = 4096;
+
+/// What the walk saw.
+#[derive(Debug, Default)]
+pub(super) struct Seen {
+    pub boolean: bool,
+    pub comparison: bool,
+    pub constant_comparison: bool,
+    /// `OR 1`, `OR true`: a condition that is true by itself.
+    pub true_condition: bool,
+    pub union_select: bool,
+    pub stacked: bool,
+    pub dangerous: bool,
+    pub file_write: bool,
+    pub procedure: bool,
+    pub subquery: bool,
+    pub function: bool,
+    pub operator: bool,
+    pub order_by: bool,
+    pub order_by_position: bool,
+    pub closed_paren: bool,
+    /// A comment cut off the rest of the statement.
+    pub truncated: bool,
+    /// The first operand is a bare identifier.
+    pub word_head: bool,
+    /// The tokens up to the end form valid SQL.
+    pub complete: bool,
+    pub over_budget: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keyword {
+    And,
+    Or,
+    Xor,
+    Not,
+    Unary,
+    True,
+    False,
+    Null,
+    Select,
+    Union,
+    All,
+    From,
+    Order,
+    Group,
+    By,
+    Into,
+    Outfile,
+    Compare,
+    Arithmetic,
+    Clause,
+    Join,
+    Trailer,
+    Procedure,
+    Waitfor,
+    Statement(Statement),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Statement {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Schema,
+    Truncate,
+    Exec,
+    Declare,
+    Shutdown,
+    Set,
+    Use,
+    Grant,
+    Show,
+}
+
+fn keyword(word: &[u8]) -> Option<Keyword> {
+    use Keyword as K;
+    use Statement as S;
+    let mut buf = [0u8; 16];
+    let lower = buf.get_mut(..word.len())?;
+    lower.copy_from_slice(word);
+    lower.make_ascii_lowercase();
+    Some(match &*lower {
+        b"and" => K::And,
+        b"or" => K::Or,
+        b"xor" => K::Xor,
+        b"not" => K::Not,
+        b"binary" | b"distinct" | b"distinctrow" | b"case" | b"exists" | b"interval" | b"top" => {
+            K::Unary
+        }
+        b"true" => K::True,
+        b"false" => K::False,
+        b"null" => K::Null,
+        b"select" => K::Select,
+        b"union" | b"intersect" | b"except" | b"minus" => K::Union,
+        b"all" => K::All,
+        b"from" => K::From,
+        b"order" => K::Order,
+        b"group" => K::Group,
+        b"by" => K::By,
+        b"into" => K::Into,
+        b"outfile" | b"dumpfile" => K::Outfile,
+        b"like" | b"rlike" | b"regexp" | b"ilike" | b"glob" | b"in" | b"between" | b"is"
+        | b"sounds" => K::Compare,
+        b"div" | b"mod" => K::Arithmetic,
+        b"where" | b"having" | b"on" | b"when" | b"then" | b"else" | b"limit" | b"offset"
+        | b"as" | b"collate" | b"escape" => K::Clause,
+        b"join" | b"inner" | b"left" | b"right" | b"cross" | b"outer" | b"natural" | b"full" => {
+            K::Join
+        }
+        b"end" | b"asc" | b"desc" => K::Trailer,
+        b"procedure" => K::Procedure,
+        b"waitfor" => K::Waitfor,
+        b"insert" | b"replace" => K::Statement(S::Insert),
+        b"update" => K::Statement(S::Update),
+        b"delete" => K::Statement(S::Delete),
+        b"drop" | b"create" | b"alter" | b"rename" => K::Statement(S::Schema),
+        b"truncate" => K::Statement(S::Truncate),
+        b"exec" | b"execute" => K::Statement(S::Exec),
+        b"declare" => K::Statement(S::Declare),
+        b"shutdown" => K::Statement(S::Shutdown),
+        b"set" => K::Statement(S::Set),
+        b"use" => K::Statement(S::Use),
+        b"grant" | b"revoke" => K::Statement(S::Grant),
+        b"show" => K::Statement(S::Show),
+        _ => return None,
+    })
+}
+
+fn is_one_of(word: &[u8], list: &[&str]) -> bool {
+    list.iter().any(|w| word.eq_ignore_ascii_case(w.as_bytes()))
+}
+
+/// Functions that delay, read files, reach the network or run code.
+const DANGEROUS_FUNCTIONS: &[&str] = &[
+    "sleep",
+    "benchmark",
+    "pg_sleep",
+    "load_file",
+    "extractvalue",
+    "updatexml",
+    "randomblob",
+    "load_extension",
+    "pg_read_file",
+    "pg_ls_dir",
+    "lo_import",
+    "lo_export",
+    "openrowset",
+    "opendatasource",
+    "sys_exec",
+    "sys_eval",
+];
+
+/// Names that are dangerous wherever an operand or statement uses them.
+const DANGEROUS_NAMES: &[&str] = &[
+    "xp_cmdshell",
+    "sp_executesql",
+    "sp_oacreate",
+    "utl_inaddr",
+    "utl_http",
+    "dbms_pipe",
+    "dbms_lock",
+    "dbms_xmlgen",
+    "ctxsys",
+];
+
+#[derive(Clone, Copy)]
+enum Operand<'a> {
+    Text,
+    /// Any other constant.
+    Value,
+    Column(&'a [u8]),
+}
+
+enum Stop {
+    /// The input ends, or a construct was confirmed, with valid SQL.
+    Complete,
+    Invalid,
+}
+
+struct Walk<'a> {
+    lexer: Lexer<'a>,
+    quoted: bool,
+    seen: Seen,
+    depth: u32,
+    budget: u32,
+    operand_due: bool,
+    /// Operands and operators after the head, closing parentheses aside.
+    steps: u32,
+    in_select: bool,
+    in_list: bool,
+    union_pending: bool,
+    after_boolean: bool,
+    compare_pending: bool,
+    lhs: Option<Operand<'a>>,
+    /// The previous token was a word that `(` would call.
+    callee: Option<&'a [u8]>,
+    after_open: bool,
+    true_pending: bool,
+}
+
+impl<'a> Walk<'a> {
+    fn next(&mut self) -> Result<Option<Token>, Stop> {
+        if self.budget == 0 {
+            self.seen.over_budget = true;
+            return Err(Stop::Invalid);
+        }
+        self.budget -= 1;
+        Ok(self.lexer.next_token())
+    }
+
+    fn word(&self, token: Token) -> Option<Keyword> {
+        (token.kind == Kind::Word)
+            .then(|| keyword(self.lexer.text(token)))
+            .flatten()
+    }
+
+    fn operand(&mut self, operand: Operand<'a>) {
+        if self.compare_pending {
+            self.compare_pending = false;
+            self.seen.comparison = true;
+            let constant = match (self.lhs, operand) {
+                (Some(Operand::Column(a)), Operand::Column(b)) => a.eq_ignore_ascii_case(b),
+                (Some(Operand::Column(_)) | None, _) | (_, Operand::Column(_)) => false,
+                _ => true,
+            };
+            self.seen.constant_comparison |= constant;
+        }
+        self.lhs = Some(operand);
+        self.operand_due = false;
+        self.seen.union_select |= std::mem::take(&mut self.union_pending);
+    }
+
+    fn operator(&mut self) {
+        self.seen.operator = true;
+        self.operand_due = true;
+        self.true_pending = false;
+        self.steps += 1;
+    }
+
+    fn boolean(&mut self) {
+        self.commit_true();
+        self.operator();
+        self.seen.boolean = true;
+        self.after_boolean = true;
+    }
+
+    fn compare(&mut self) {
+        self.operator();
+        self.compare_pending = true;
+    }
+
+    /// A literal condition stands alone once nothing extends it.
+    fn commit_true(&mut self) {
+        self.seen.true_condition |= std::mem::take(&mut self.true_pending);
+    }
+
+    fn want_operand(&mut self, token: Token) -> Result<(), Stop> {
+        let text = self.lexer.text(token);
+        let after_boolean = std::mem::take(&mut self.after_boolean);
+        match token.kind {
+            Kind::Number => {
+                self.true_pending = after_boolean && text.iter().any(|b| (b'1'..=b'9').contains(b));
+                self.seen.order_by_position |= self.seen.order_by;
+                self.operand(Operand::Value);
+            }
+            Kind::Str { .. } => self.operand(Operand::Text),
+            Kind::Variable | Kind::Name => self.operand(Operand::Column(text)),
+            Kind::Open => {
+                self.depth += 1;
+                self.after_open = true;
+                self.after_boolean = after_boolean;
+            }
+            Kind::Close if self.after_open && self.depth > 0 => {
+                self.depth -= 1;
+                self.operand_due = false;
+            }
+            Kind::Arithmetic if matches!(text, b"-" | b"+" | b"~" | b"!") => {
+                self.after_boolean = after_boolean;
+            }
+            Kind::Arithmetic if text == b"*" && (self.in_select || self.after_open) => {
+                self.operand(Operand::Value);
+            }
+            Kind::Word => match keyword(text) {
+                Some(Keyword::Not | Keyword::Unary | Keyword::All) => {
+                    self.after_boolean = after_boolean;
+                }
+                Some(Keyword::Select) => {
+                    self.in_select = true;
+                    self.seen.subquery |= self.depth > 0;
+                }
+                Some(Keyword::True) => {
+                    self.true_pending = after_boolean;
+                    self.operand(Operand::Value);
+                }
+                Some(Keyword::False | Keyword::Null) => self.operand(Operand::Value),
+                Some(
+                    Keyword::And
+                    | Keyword::Or
+                    | Keyword::Xor
+                    | Keyword::From
+                    | Keyword::Union
+                    | Keyword::Order
+                    | Keyword::Group
+                    | Keyword::By
+                    | Keyword::Into
+                    | Keyword::Compare
+                    | Keyword::Clause,
+                ) => return Err(Stop::Invalid),
+                _ => {
+                    self.seen.dangerous |= is_one_of(text, DANGEROUS_NAMES);
+                    self.callee = Some(text);
+                    self.operand(Operand::Column(text));
+                }
+            },
+            _ => return Err(Stop::Invalid),
+        }
+        Ok(())
+    }
+
+    fn want_operator(&mut self, token: Token, callee: Option<&'a [u8]>) -> Result<(), Stop> {
+        match token.kind {
+            Kind::Compare => self.compare(),
+            Kind::Arithmetic => self.operator(),
+            Kind::Logical => self.boolean(),
+            Kind::Open => {
+                let Some(name) = callee else {
+                    return Err(Stop::Invalid);
+                };
+                self.seen.function = true;
+                self.seen.dangerous |= is_one_of(name, DANGEROUS_FUNCTIONS);
+                self.true_pending = false;
+                self.depth += 1;
+                self.operand_due = true;
+                self.after_open = true;
+                self.steps += 1;
+            }
+            Kind::Close => {
+                self.commit_true();
+                if self.depth > 0 {
+                    self.depth -= 1;
+                } else if self.steps == 0 {
+                    // Closes a parenthesis the application opened.
+                    self.seen.closed_paren = true;
+                } else {
+                    return Err(Stop::Invalid);
+                }
+                self.lhs = None;
+            }
+            Kind::Comma if self.depth > 0 || self.in_select || self.in_list => {
+                self.operand_due = true;
+            }
+            Kind::Dot => self.operand_due = true,
+            // MySQL concatenates adjacent strings.
+            Kind::Str { .. } if matches!(self.lhs, Some(Operand::Text)) => {}
+            Kind::Semicolon => return self.stacked(),
+            Kind::Word => return self.word_operator(token),
+            _ => return Err(Stop::Invalid),
+        }
+        Ok(())
+    }
+
+    fn expect(&mut self, wanted: Keyword) -> Result<(), Stop> {
+        match self.next()? {
+            Some(token) if self.word(token) == Some(wanted) => Ok(()),
+            _ => Err(Stop::Invalid),
+        }
+    }
+
+    fn word_operator(&mut self, token: Token) -> Result<(), Stop> {
+        let text = self.lexer.text(token);
+        match keyword(text) {
+            Some(Keyword::And | Keyword::Or | Keyword::Xor) => self.boolean(),
+            Some(Keyword::Not | Keyword::Join | Keyword::Trailer) => {}
+            Some(Keyword::Compare) => self.compare(),
+            Some(Keyword::Arithmetic) => self.operator(),
+            Some(Keyword::Union) => return self.union(),
+            Some(Keyword::From | Keyword::Clause) => {
+                self.commit_true();
+                self.operand_due = true;
+                self.steps += 1;
+            }
+            Some(Keyword::Order | Keyword::Group) => {
+                self.expect(Keyword::By)?;
+                self.commit_true();
+                self.seen.order_by = true;
+                self.in_list = true;
+                self.operand_due = true;
+                self.steps += 1;
+            }
+            Some(Keyword::Into) => {
+                if let Some(next) = self.next()? {
+                    if self.word(next) == Some(Keyword::Outfile) {
+                        self.seen.file_write = true;
+                    } else if next.kind != Kind::Word && next.kind != Kind::Variable {
+                        return Err(Stop::Invalid);
+                    }
+                }
+                self.operand_due = true;
+                self.steps += 1;
+            }
+            Some(Keyword::Procedure) => match self.next()? {
+                Some(next) if is_one_of(self.lexer.text(next), &["analyse"]) => {
+                    self.seen.procedure = true;
+                    return Err(Stop::Complete);
+                }
+                _ => return Err(Stop::Invalid),
+            },
+            Some(Keyword::Waitfor) => return self.statement_after(Keyword::Waitfor),
+            // MSSQL needs no `;` between statements.
+            Some(Keyword::Statement(
+                s @ (Statement::Exec | Statement::Declare | Statement::Shutdown),
+            )) if self.quoted => return self.statement_after(Keyword::Statement(s)),
+            // An alias in a select list or a sort key.
+            _ if self.in_select || self.in_list => {}
+            _ => return Err(Stop::Invalid),
+        }
+        Ok(())
+    }
+
+    fn union(&mut self) -> Result<(), Stop> {
+        loop {
+            let Some(token) = self.next()? else {
+                return Err(Stop::Invalid);
+            };
+            match self.word(token) {
+                Some(Keyword::All) => {}
+                Some(Keyword::Unary) => {}
+                Some(Keyword::Select) => break,
+                _ if token.kind == Kind::Open => self.depth += 1,
+                _ => return Err(Stop::Invalid),
+            }
+        }
+        self.commit_true();
+        self.union_pending = true;
+        self.in_select = true;
+        self.operand_due = true;
+        self.steps += 1;
+        Ok(())
+    }
+
+    /// After `;`: another statement, confirmed by the token it must have next.
+    fn stacked(&mut self) -> Result<(), Stop> {
+        self.commit_true();
+        let Some(token) = self.next()? else {
+            return Err(Stop::Complete);
+        };
+        match self.word(token) {
+            Some(Keyword::Select) => self.statement_after(Keyword::Statement(Statement::Select)),
+            Some(k @ (Keyword::Statement(_) | Keyword::Waitfor)) => self.statement_after(k),
+            _ if token.kind == Kind::Terminator => {
+                self.truncate(token);
+                Err(Stop::Complete)
+            }
+            _ => Err(Stop::Invalid),
+        }
+    }
+
+    fn statement_after(&mut self, head: Keyword) -> Result<(), Stop> {
+        let next = self.next()?;
+        let kind = next.map(|t| t.kind);
+        let text = next.map_or(&b""[..], |t| self.lexer.text(t));
+        let is_word = kind == Some(Kind::Word);
+        let confirmed = match head {
+            Keyword::Waitfor => is_one_of(text, &["delay", "time"]),
+            Keyword::Statement(statement) => match statement {
+                Statement::Select => matches!(
+                    kind,
+                    Some(
+                        Kind::Number
+                            | Kind::Str { .. }
+                            | Kind::Variable
+                            | Kind::Word
+                            | Kind::Name
+                            | Kind::Open
+                            | Kind::Arithmetic
+                    )
+                ),
+                Statement::Insert => is_one_of(text, &["into"]),
+                Statement::Delete => is_one_of(text, &["from"]),
+                Statement::Schema => is_one_of(
+                    text,
+                    &[
+                        "table",
+                        "database",
+                        "schema",
+                        "view",
+                        "procedure",
+                        "function",
+                        "trigger",
+                        "user",
+                        "index",
+                        "or",
+                        "login",
+                        "role",
+                    ],
+                ),
+                Statement::Truncate => is_word || kind == Some(Kind::Name),
+                Statement::Exec => {
+                    self.seen.dangerous |= is_one_of(text, DANGEROUS_NAMES);
+                    is_word || matches!(kind, Some(Kind::Open | Kind::Variable))
+                }
+                Statement::Declare => kind == Some(Kind::Variable),
+                Statement::Shutdown => matches!(
+                    kind,
+                    None | Some(Kind::Terminator | Kind::Semicolon | Kind::Word)
+                ),
+                Statement::Update => (is_word || kind == Some(Kind::Name)) && self.reaches_set()?,
+                Statement::Set => {
+                    kind == Some(Kind::Variable)
+                        || is_word && self.next()?.is_some_and(|t| t.kind == Kind::Compare)
+                }
+                Statement::Use => {
+                    is_word
+                        && self
+                            .next()?
+                            .is_none_or(|t| matches!(t.kind, Kind::Terminator | Kind::Semicolon))
+                }
+                Statement::Grant => is_word,
+                Statement::Show => is_one_of(
+                    text,
+                    &["databases", "tables", "columns", "grants", "variables"],
+                ),
+            },
+            _ => false,
+        };
+        if confirmed {
+            self.seen.stacked = true;
+            Err(Stop::Complete)
+        } else {
+            Err(Stop::Invalid)
+        }
+    }
+
+    /// `UPDATE [schema.]table SET`.
+    fn reaches_set(&mut self) -> Result<bool, Stop> {
+        for _ in 0..5 {
+            match self.next()? {
+                Some(t) if t.kind == Kind::Word && is_one_of(self.lexer.text(t), &["set"]) => {
+                    return Ok(true);
+                }
+                Some(t) if matches!(t.kind, Kind::Dot | Kind::Word | Kind::Name) => {}
+                _ => break,
+            }
+        }
+        Ok(false)
+    }
+
+    /// `--` and `#` cut the statement only where a database reads them as a
+    /// comment in running text: before a space or at the end.
+    fn truncate(&mut self, token: Token) {
+        let text = self.lexer.text(token);
+        let after = match text {
+            [b'#', rest @ ..] => rest.first(),
+            [b'-', b'-', rest @ ..] => rest.first(),
+            _ => None,
+        };
+        self.seen.truncated |= after.is_none_or(|&b| b <= 0x20 || b == b'-');
+    }
+
+    fn run(&mut self) -> Stop {
+        loop {
+            let token = match self.next() {
+                Ok(Some(token)) => token,
+                Ok(None) => return self.end(),
+                Err(stop) => return stop,
+            };
+            if token.kind == Kind::Terminator {
+                self.truncate(token);
+                return self.end();
+            }
+            let callee = self.callee.take();
+            let after_open = self.after_open;
+            let result = if self.operand_due {
+                let result = self.want_operand(token);
+                if token.kind != Kind::Open {
+                    self.after_open = false;
+                }
+                result
+            } else {
+                self.after_open = after_open && token.kind == Kind::Open;
+                self.want_operator(token, callee)
+            };
+            if let Err(stop) = result {
+                return stop;
+            }
+        }
+    }
+
+    fn end(&mut self) -> Stop {
+        if self.operand_due {
+            Stop::Invalid
+        } else {
+            self.commit_true();
+            Stop::Complete
+        }
+    }
+}
+
+/// Walks `input` from `start`. In a quoted context the string before `start`
+/// is the first operand; otherwise the input begins the expression.
+pub(super) fn walk(input: &[u8], start: usize, backslash: bool, quoted: bool) -> Seen {
+    let mut walk = Walk {
+        lexer: Lexer::new(input, start, backslash),
+        quoted,
+        seen: Seen::default(),
+        depth: 0,
+        budget: MAX_TOKENS,
+        operand_due: !quoted,
+        steps: 0,
+        in_select: false,
+        in_list: false,
+        union_pending: false,
+        after_boolean: false,
+        compare_pending: false,
+        lhs: quoted.then_some(Operand::Text),
+        callee: None,
+        after_open: false,
+        true_pending: false,
+    };
+    if !quoted {
+        let mut peek = walk.lexer.clone();
+        let mut first = peek.next_token();
+        while first.is_some_and(|t| t.kind == Kind::Open) {
+            first = peek.next_token();
+        }
+        if let Some(token) = first {
+            match walk.word(token) {
+                // Appended to a statement: `UNION SELECT ...`.
+                Some(Keyword::Union) => {
+                    walk.operand_due = false;
+                    walk.lhs = Some(Operand::Value);
+                }
+                None => walk.seen.word_head = token.kind == Kind::Word,
+                Some(_) => {}
+            }
+        }
+    }
+    let stop = walk.run();
+    walk.seen.complete = matches!(stop, Stop::Complete);
+    walk.seen
+}

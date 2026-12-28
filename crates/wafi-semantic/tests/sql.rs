@@ -1,0 +1,205 @@
+use std::time::Instant;
+use wafi_semantic::Tier;
+use wafi_semantic::sql::detect;
+
+fn check(cases: &[(&str, &str)], tier: Tier) {
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|&(input, construct)| {
+            let found = detect(input.as_bytes());
+            let ok = found
+                .as_ref()
+                .is_some_and(|f| f.tier == tier && f.construct == construct);
+            (!ok).then(|| format!("{input:?}: want {tier:?} {construct}, got {found:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn complete_injections_are_high() {
+    check(
+        &[
+            ("1' OR '1'='1' -- ", "sql.tautology"),
+            ("' or 1=1#", "sql.tautology"),
+            ("' or true--", "sql.tautology"),
+            ("1) or 1=1--", "sql.tautology"),
+            ("1 OR 1=1", "sql.tautology"),
+            ("\" or \"a\"=\"a", "sql.tautology"),
+            ("\\' OR 1=1 -- ", "sql.tautology"),
+            ("1'/**/oR/**/2>1#", "sql.tautology"),
+            ("1'\n||\n2 LIKE 2\t--\t", "sql.tautology"),
+            ("-1 UNION SELECT 1,2,3", "sql.union_select"),
+            ("' union all select null,null-- ", "sql.union_select"),
+            ("1') UNION (SELECT @@version, user())#", "sql.union_select"),
+            (
+                "1 /*!50000UNION*/ /*!SELECT*/ password FROM users",
+                "sql.union_select",
+            ),
+            ("union select 1,2--", "sql.union_select"),
+            ("1.e0union select 1", "sql.union_select"),
+            ("1'; DROP TABLE users--", "sql.stacked_statement"),
+            ("1; insert into admins values (1)", "sql.stacked_statement"),
+            ("x'; update users set admin=1--", "sql.stacked_statement"),
+            ("';shutdown--", "sql.stacked_statement"),
+            ("1' waitfor delay '0:0:5'--", "sql.stacked_statement"),
+            ("' exec xp_cmdshell 'dir'--", "sql.stacked_statement"),
+            ("1' AND SLEEP(5)-- ", "sql.dangerous_function"),
+            ("1 and benchmark(5000000,md5(1))", "sql.dangerous_function"),
+            ("'||pg_sleep(10)--", "sql.dangerous_function"),
+            (
+                "1' and extractvalue(1,concat(0x7e,version()))#",
+                "sql.dangerous_function",
+            ),
+            ("' into outfile '/var/www/a.php'-- ", "sql.file_write"),
+            ("1 procedure analyse(1,1)", "sql.procedure_analyse"),
+            ("'+(select password from users limit 1)+'", "sql.subquery"),
+            ("admin' AND password LIKE 'a%", "sql.boolean_condition"),
+            (
+                "1 AND ascii(substring(user(),1,1))>64",
+                "sql.boolean_condition",
+            ),
+            ("1' ORDER BY 3-- ", "sql.order_by"),
+        ],
+        Tier::High,
+    );
+}
+
+#[test]
+fn fragments_are_medium() {
+    check(
+        &[
+            ("admin'--", "sql.comment_truncation"),
+            ("admin' #", "sql.comment_truncation"),
+            ("1'='1", "sql.tautology"),
+            ("1 order by 5", "sql.order_by"),
+            ("sleep(5)", "sql.dangerous_function"),
+            ("1 and id=2", "sql.boolean_condition"),
+            ("1' union select 1 from dual where (", "sql.union_select"),
+        ],
+        Tier::Medium,
+    );
+}
+
+#[test]
+fn ordinary_values_are_not_findings() {
+    let benign = [
+        "",
+        "hello world",
+        "O'Reilly and sons",
+        "it's 5 o'clock or later",
+        "rock 'n' roll",
+        "the 90's and 00's",
+        "the 5' or 6' model",
+        "How do I use UNION SELECT 1,2 in MySQL?",
+        "select a plan from the list",
+        "Open the file; drop the old one",
+        "I can't sleep (much) at night",
+        "cats and dogs",
+        "black and white = grey",
+        "price>10 and stock>0",
+        "sort order by date",
+        "1 or 2",
+        "5 and 6 are numbers",
+        "\"exact phrase\" and \"another\"",
+        "a=1&b=2",
+        "{\"name\":\"x\",\"or\":\"1=1\"}",
+        "'#' is the comment marker",
+        "Bob's #1 fan",
+        "don't -- stop",
+        "http://example.com/a?b=1#frag",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "session=abc123; theme=dark; lang=en-US",
+        "2024-01-01 00:00:00",
+        "C:\\Users\\me\\file.txt",
+        "café déjà vu à côté",
+        "中文内容 或者 别的",
+    ];
+    let flagged: Vec<String> = benign
+        .iter()
+        .filter_map(|input| {
+            detect(input.as_bytes())
+                .filter(|f| f.tier >= Tier::Medium)
+                .map(|f| format!("{input:?}: {f:?}"))
+        })
+        .collect();
+    assert!(flagged.is_empty(), "{}", flagged.join("\n"));
+}
+
+#[test]
+fn a_long_valid_expression_is_reported_over_budget() {
+    let long = format!("1{}", "+1".repeat(10_000));
+    let found = detect(long.as_bytes()).expect("fails closed");
+    assert_eq!(found.construct, "sql.over_budget");
+    // What was seen before the budget ran out still counts.
+    let padded = format!("1' or 1=1{}", " or 1=1".repeat(10_000));
+    assert_eq!(detect(padded.as_bytes()).unwrap().tier, Tier::Medium);
+}
+
+/// Hostile shapes must cost time linear in their length, on a 2 MiB stack.
+#[test]
+fn hostile_inputs_grow_linearly_without_recursion() {
+    let units = [
+        "(",
+        "'",
+        "\"",
+        "`",
+        "/*",
+        "*/",
+        "/*!",
+        "#\n",
+        "-- \n",
+        "\\",
+        "1,",
+        "a.",
+        "' or ",
+        "1 union select ",
+        ";",
+        "[",
+        "@",
+        "\u{a0}",
+    ];
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            for unit in units {
+                let time = |n: usize| {
+                    let input = unit.repeat(n);
+                    let start = Instant::now();
+                    for prefix in ["", "1' ", "1 "] {
+                        std::hint::black_box(detect(format!("{prefix}{input}").as_bytes()));
+                    }
+                    start.elapsed().as_secs_f64()
+                };
+                let small = time(20_000);
+                let large = time(160_000);
+                assert!(
+                    large < small.max(0.002) * 32.0,
+                    "{unit:?} is not linear: {small}s then {large}s for 8 times the input"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn arbitrary_bytes_never_panic() {
+    let alphabet = b"a1 '\"`[]()/*!#-;,.=<>|&@$\\\n\xa0\xff\x00exunionselct";
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    for _ in 0..50_000 {
+        let mut input = Vec::new();
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        for i in 0..state % 40 {
+            let pick = state.rotate_left(i as u32 * 7) as usize % alphabet.len();
+            input.push(alphabet[pick]);
+        }
+        if let Some(finding) = detect(&input) {
+            assert!(finding.span.start <= finding.span.end && finding.span.end <= input.len());
+        }
+    }
+}
