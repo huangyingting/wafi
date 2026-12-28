@@ -426,7 +426,7 @@ impl<'a> VariableResolver<'a> {
                 // The request line as it arrived. CRS 920100 tests this with a
                 // negated regex, so leaving it unresolved made that rule match
                 // every request rather than none.
-                scalar(visit, "REQUEST_LINE", request.request_line())
+                scalar(visit, "REQUEST_LINE", request.request_line_ref())
             }
             VariableName::FullRequest => {
                 if let Some(full) = request.full_request() {

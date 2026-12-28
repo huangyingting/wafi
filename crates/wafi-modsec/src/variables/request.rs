@@ -132,6 +132,10 @@ pub struct RequestData {
     /// `SecArgumentSeparator`, set by the transaction before the request is
     /// read.
     pub limits: BodyLimits,
+    /// `REQUEST_LINE`, built when a rule first reads it and kept: CRS reads
+    /// it from about a dozen rules a request. The setters of the method,
+    /// target and protocol forget it.
+    request_line: std::sync::OnceLock<String>,
 }
 
 /// `SecArgumentsLimit`, `SecRequestBodyNoFilesLimit`,
@@ -253,6 +257,7 @@ impl RequestData {
     /// request ([`set_method`](Self::set_method) first) that names none.
     /// `QUERY_STRING` stays raw; its arguments are form-decoded.
     pub fn set_uri(&mut self, uri: &str) {
+        self.request_line = std::sync::OnceLock::new();
         self.uri_raw = uri.to_string();
         self.uri_parse_error = uri_parse_error(uri, &self.method);
         // A raw `#` ends the target, as in v3: rules written for v3 match
@@ -275,22 +280,31 @@ impl RequestData {
 
     /// Set the HTTP method.
     pub fn set_method(&mut self, method: &str) {
+        self.request_line = std::sync::OnceLock::new();
         self.method = method.to_string();
     }
 
     /// Set the protocol.
     pub fn set_protocol(&mut self, protocol: &str) {
+        self.request_line = std::sync::OnceLock::new();
         self.protocol = protocol.to_string();
     }
 
     /// The request line as it arrived (`REQUEST_LINE`).
     pub fn request_line(&self) -> String {
-        let uri = if self.uri_raw.is_empty() {
-            &self.uri
-        } else {
-            &self.uri_raw
-        };
-        format!("{} {} {}", self.method, uri, self.protocol)
+        self.request_line_ref().to_owned()
+    }
+
+    /// [`request_line`](Self::request_line), built once and borrowed.
+    pub(crate) fn request_line_ref(&self) -> &str {
+        self.request_line.get_or_init(|| {
+            let uri = if self.uri_raw.is_empty() {
+                &self.uri
+            } else {
+                &self.uri_raw
+            };
+            format!("{} {} {}", self.method, uri, self.protocol)
+        })
     }
 
     /// `FULL_REQUEST`, from phase 2 on, as v3.0.19 builds it: the request
@@ -299,7 +313,7 @@ impl RequestData {
     /// for every request.
     pub fn full_request(&self) -> Option<String> {
         let with_body = self.full_request?;
-        let mut out = self.request_line();
+        let mut out = self.request_line_ref().to_owned();
         out.push_str("\n\n");
         for (name, value) in self.headers.all() {
             out.push_str(name);
@@ -325,7 +339,7 @@ impl RequestData {
             .map(|(name, value)| name.len() + 2 + value.len() + 1)
             .sum();
         let body = if with_body { self.body.len() } else { 0 };
-        Some(self.request_line().len() + 2 + headers + 1 + body)
+        Some(self.request_line_ref().len() + 2 + headers + 1 + body)
     }
 
     /// `REMOTE_USER`: the user name of a `Basic` Authorization header, as v3
@@ -1599,6 +1613,21 @@ fn form_decode(component: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REQUEST_LINE is built once and kept; the setters forget it.
+    #[test]
+    fn the_request_line_follows_its_parts() {
+        let mut req = RequestData::new();
+        req.set_method("GET");
+        req.set_uri("/a?x=1");
+        req.set_protocol("HTTP/1.1");
+        assert_eq!(req.request_line(), "GET /a?x=1 HTTP/1.1");
+        req.set_uri("/b");
+        assert_eq!(req.request_line(), "GET /b HTTP/1.1");
+        req.set_method("POST");
+        req.set_protocol("HTTP/2.0");
+        assert_eq!(req.request_line_ref(), "POST /b HTTP/2.0");
+    }
 
     #[test]
     fn test_parse_cookie_header() {

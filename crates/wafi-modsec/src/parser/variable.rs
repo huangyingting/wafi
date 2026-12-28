@@ -23,12 +23,26 @@ impl VariableSpec {
     /// target without its `&`, as ModSecurity v3 names it, with a regular
     /// expression as `ARGS:regex(^id)`.
     pub fn counted_name(&self) -> String {
+        // Built with one allocation of the exact size: it is made for every
+        // match of a counted target (CRS's `&TX:…` checks match on most
+        // requests), and `format!`'s machinery cost more than the copy.
         let variable = self.name.seclang_name();
-        match &self.selection {
-            None => variable.to_owned(),
-            Some(Selection::Key(key)) => format!("{variable}:{key}"),
-            Some(Selection::Regex(pattern)) => format!("{variable}:regex({})", pattern.as_str()),
+        let (key, regex) = match &self.selection {
+            None => return variable.to_owned(),
+            Some(Selection::Key(key)) => (key.as_str(), false),
+            Some(Selection::Regex(pattern)) => (pattern.as_str(), true),
+        };
+        let mut name = String::with_capacity(variable.len() + key.len() + 8);
+        name.push_str(variable);
+        name.push(':');
+        if regex {
+            name.push_str("regex(");
+            name.push_str(key);
+            name.push(')');
+        } else {
+            name.push_str(key);
         }
+        name
     }
 }
 
@@ -1059,6 +1073,14 @@ pub(crate) fn parse_single_variable(input: &str) -> Result<VariableSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counted_names_are_the_target_without_its_ampersand() {
+        let name = |target: &str| parse_variables(target).unwrap()[0].counted_name();
+        assert_eq!(name("&ARGS"), "ARGS");
+        assert_eq!(name("&TX:anomaly_score"), "TX:anomaly_score");
+        assert_eq!(name("&ARGS:/^id/"), "ARGS:regex(^id)");
+    }
 
     #[test]
     fn test_parse_simple_variable() {
