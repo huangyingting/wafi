@@ -1,0 +1,17 @@
+[package]
+name = "wafi-http-types"
+description = "WaFi's own HTTP types (request, response, URI, headers, method, status, version), API-compatible with the `http` crate 1.x it replaces"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "wafi_http_types"
+
+[dependencies]
+bytes = { workspace = true }
+
+[dev-dependencies]
+# The crate this replaces, for differential tests only.
+http-orig = { package = "http", version = "1" }
