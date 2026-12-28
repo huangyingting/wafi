@@ -35,10 +35,14 @@ libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 # HTTP/3 (QUIC).
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+# The http crate itself, for the boundary with crates still on it
+# (instant-acme; h3 until WaFi's own HTTP/3): src/http_compat.rs.
+http1 = { package = "http", version = "1" }
+http-body-util1 = { package = "http-body-util", version = "0.1" }
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
-http-body = "1"
-http-body-util = "0.1"
+http-body.workspace = true
+http-body-util.workspace = true
 # Static files (ServeDir) and response compression.
 regex = "1"
 # The response cache (cache.rs): size-bounded, per-entry expiry.

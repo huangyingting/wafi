@@ -38,7 +38,7 @@ fn unframe(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
 /// `echo:<message>:<x-forwarded-for>`; `Fail` answers INVALID_ARGUMENT;
 /// `Stream` sends each message back upper-cased as it comes. Records the
 /// headers it got.
-async fn grpc_server(seen: Arc<Mutex<Vec<http::HeaderMap>>>) -> SocketAddr {
+async fn grpc_server(seen: Arc<Mutex<Vec<http1::HeaderMap>>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -58,7 +58,7 @@ async fn grpc_server(seen: Arc<Mutex<Vec<http::HeaderMap>>>) -> SocketAddr {
 }
 
 async fn handle(
-    request: http::Request<h2::RecvStream>,
+    request: http1::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
 ) {
     let path = request.uri().path().to_string();
@@ -69,14 +69,14 @@ async fn handle(
         .unwrap_or_default();
     let mut body = request.into_body();
     let ok = || {
-        http::Response::builder()
+        http1::Response::builder()
             .status(200)
             .header("content-type", "application/grpc")
             .body(())
             .unwrap()
     };
     let trailers = |code: &str| {
-        let mut t = http::HeaderMap::new();
+        let mut t = http1::HeaderMap::new();
         t.insert("grpc-status", code.parse().unwrap());
         t
     };
@@ -147,7 +147,7 @@ async fn call(
     let (client, connection) = h2::client::handshake(tcp).await.unwrap();
     tokio::spawn(connection);
     let mut client = client.ready().await.unwrap();
-    let mut request = http::Request::post(format!("http://{host}{path}"))
+    let mut request = http1::Request::post(format!("http://{host}{path}"))
         .header("content-type", "application/grpc")
         .header("te", "trailers");
     for (k, v) in extra {
@@ -182,7 +182,7 @@ async fn call(
         };
         let (parts, mut body) = response.into_parts();
         let header =
-            |h: &http::HeaderMap, k: &str| h.get(k).map(|v| v.to_str().unwrap().to_string());
+            |h: &http1::HeaderMap, k: &str| h.get(k).map(|v| v.to_str().unwrap().to_string());
         let mut out = Outcome {
             http: parts.status.as_u16(),
             messages: vec![],
@@ -475,7 +475,7 @@ fn pki(dir: &std::path::Path) -> (String, (String, String), (String, String)) {
 async fn grpc_tls_server(
     ca: &str,
     (cert, key): (String, String),
-    seen: Arc<Mutex<Vec<http::HeaderMap>>>,
+    seen: Arc<Mutex<Vec<http1::HeaderMap>>>,
 ) -> SocketAddr {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -682,7 +682,7 @@ async fn pass6_rejects_non_post_http1_and_duplicate_ct_grpc_requests() {
     let (client, connection) = h2::client::handshake(tcp).await.unwrap();
     tokio::spawn(connection);
     let mut client = client.ready().await.unwrap();
-    let req = http::Request::get("http://grpc.test/test.Echo/Unary")
+    let req = http1::Request::get("http://grpc.test/test.Echo/Unary")
         .header("content-type", "application/grpc")
         .body(())
         .unwrap();

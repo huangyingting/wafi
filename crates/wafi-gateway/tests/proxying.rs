@@ -123,14 +123,17 @@ async fn send(
     headers: &[(&str, &str)],
 ) -> (u16, HeaderMap, Value) {
     let mut request = client()
-        .request(method, format!("http://{}{path}", gw.addr))
+        .request(
+            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap(),
+            format!("http://{}{path}", gw.addr),
+        )
         .header("host", host);
     for (k, v) in headers {
         request = request.header(*k, *v);
     }
     let response = request.send().await.unwrap();
     let status = response.status().as_u16();
-    let headers = response.headers().clone();
+    let headers = ours(response.headers());
     let body = response.bytes().await.unwrap();
     (
         status,
@@ -646,7 +649,7 @@ async fn text(
     }
     let response = request.send().await.unwrap();
     let status = response.status().as_u16();
-    let headers = response.headers().clone();
+    let headers = ours(response.headers());
     (status, headers, response.text().await.unwrap())
 }
 
@@ -1116,4 +1119,16 @@ set = {{ "Cache-Control" = "private, no-store" }}
         "site response Cache-Control: private, no-store must prevent caching"
     );
     assert_eq!(hits.load(Ordering::Relaxed), 2);
+}
+
+/// A reqwest (http crate) header map as WaFi's own.
+fn ours(map: &reqwest::header::HeaderMap) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for (name, value) in map {
+        out.append(
+            http::HeaderName::from_bytes(name.as_str().as_bytes()).unwrap(),
+            http::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+        );
+    }
+    out
 }

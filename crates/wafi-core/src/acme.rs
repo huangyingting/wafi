@@ -665,19 +665,27 @@ impl AcmeHttp {
 impl instant_acme::HttpClient for AcmeHttp {
     fn request(
         &self,
-        request: http::Request<instant_acme::BodyWrapper<bytes::Bytes>>,
+        request: http1::Request<instant_acme::BodyWrapper<bytes::Bytes>>,
     ) -> std::pin::Pin<
         Box<dyn Future<Output = Result<instant_acme::BytesResponse, instant_acme::Error>> + Send>,
     > {
+        // instant-acme speaks the `http` crate; WaFi's client our own types
+        // (crate::http_compat).
+        use crate::http_compat as compat;
         let client = self.0.clone();
         Box::pin(async move {
             let other = |e: Box<dyn std::error::Error + Send + Sync>| instant_acme::Error::Other(e);
             let (parts, body) = request.into_parts();
-            let Ok(body) = http_body_util::BodyExt::collect(body).await;
+            let Ok(body) = http_body_util1::BodyExt::collect(body).await;
             let body = body.to_bytes();
+            let method =
+                compat::method_from_http1(&parts.method).map_err(|e| other(Box::new(e)))?;
+            let uri = compat::uri_from_http1(&parts.uri).map_err(|e| other(Box::new(e)))?;
+            let headers =
+                compat::headers_from_http1(&parts.headers).map_err(|e| other(Box::new(e)))?;
             let response = client
-                .request(parts.method, parts.uri)
-                .headers(parts.headers)
+                .request(method, uri)
+                .headers(headers)
                 .body(body)
                 .send()
                 .await
@@ -685,6 +693,7 @@ impl instant_acme::HttpClient for AcmeHttp {
             let (mut head, ()) = http::Response::new(()).into_parts();
             head.status = response.status();
             head.headers = response.headers().clone();
+            let head = compat::response_parts_to_http1(&head).map_err(|e| other(Box::new(e)))?;
             let body = response.bytes().await.map_err(|e| other(Box::new(e)))?;
             Ok(instant_acme::BytesResponse {
                 parts: head,

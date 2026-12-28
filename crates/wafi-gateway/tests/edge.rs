@@ -327,7 +327,7 @@ async fn http2_clients_pass_the_waf() {
             .uri("http://llm.test/healthz")
             .header("user-agent", ua)
             .header("accept", "*/*")
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .body(http_body_util1::Empty::<bytes::Bytes>::new())
             .unwrap()
     };
     let ok = sender.send_request(request("curl/8.5.0")).await.unwrap();
@@ -574,9 +574,9 @@ async fn h3_client(
 
 async fn h3_request(
     send: &mut h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
-    request: http::Request<()>,
+    request: http1::Request<()>,
     body: Option<&str>,
-) -> (u16, http::HeaderMap, String) {
+) -> (u16, http1::HeaderMap, String) {
     use bytes::Buf;
     let mut stream = send.send_request(request).await.unwrap();
     if let Some(body) = body {
@@ -655,7 +655,7 @@ async fn http3_serves_the_same_router() {
     let mut h3 = h3_client(cert.clone(), udp).await.unwrap();
     let base = format!("https://localhost:{}", udp.port());
     let get = |path: &str| {
-        http::Request::get(format!("{base}{path}"))
+        http1::Request::get(format!("{base}{path}"))
             .body(())
             .unwrap()
     };
@@ -663,7 +663,7 @@ async fn http3_serves_the_same_router() {
     assert_eq!((status, body.as_str()), (200, "ok"));
     assert!(headers.contains_key("strict-transport-security"));
     // A request body through the LLM API.
-    let chat = http::Request::post(format!("{base}/v1/chat/completions"))
+    let chat = http1::Request::post(format!("{base}/v1/chat/completions"))
         .header("authorization", format!("Bearer {}", running.secret))
         .header("content-type", "application/json")
         .body(())
@@ -683,7 +683,7 @@ async fn http3_serves_the_same_router() {
         .unwrap()
         .status();
     let signed = |path: &str| {
-        http::Request::get(format!("{base}{path}"))
+        http1::Request::get(format!("{base}{path}"))
             .header("authorization", format!("Bearer {}", running.secret))
             .body(())
             .unwrap()

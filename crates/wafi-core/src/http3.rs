@@ -168,6 +168,15 @@ async fn connection(
                         let Ok(Ok((req, stream))) = tokio::time::timeout(header_timeout, resolver.resolve_request()).await else {
                             return;
                         };
+                        // h3 speaks the `http` crate; the router WaFi's own types.
+                        let req = match crate::http_compat::request_from_http1(req) {
+                            Ok(req) => req,
+                            Err(_) => {
+                                let (mut send, _) = stream.split();
+                                let _ = send_h3_error(&mut send, http::StatusCode::BAD_REQUEST, "bad request", timeouts.send).await;
+                                return;
+                            }
+                        };
                         if let Err(e) = request(router, req, stream, remote, timeouts).await {
                             tracing::debug!(%remote, error = %format!("{e:#}"), "HTTP/3 request failed");
                         }
@@ -306,6 +315,9 @@ where
         .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(http::header::CONTENT_LENGTH, msg.len().to_string())
         .body(())?;
+    let (parts, ()) = resp.into_parts();
+    let resp =
+        http1::Response::from_parts(crate::http_compat::response_parts_to_http1(&parts)?, ());
     tokio::time::timeout(send_timeout, send.send_response(resp))
         .await
         .map_err(|_| anyhow::anyhow!("HTTP/3 error response write timed out"))??;
@@ -469,7 +481,10 @@ where
     }
     tokio::time::timeout(
         timeouts.send,
-        send.send_response(http::Response::from_parts(parts, ())),
+        send.send_response(http1::Response::from_parts(
+            crate::http_compat::response_parts_to_http1(&parts)?,
+            (),
+        )),
     )
     .await
     .map_err(|_| anyhow::anyhow!("HTTP/3 response headers write timed out"))??;
@@ -496,6 +511,7 @@ where
                             filtered.append(name, val);
                         }
                         if !filtered.is_empty() {
+                            let filtered = crate::http_compat::headers_to_http1(&filtered)?;
                             tokio::time::timeout(timeouts.send, send.send_trailers(filtered))
                                 .await
                                 .map_err(|_| {
