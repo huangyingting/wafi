@@ -111,6 +111,15 @@ impl ModSecurity {
     pub fn rule_count(&self) -> usize {
         self.ruleset.rule_count()
     }
+
+    /// How many leading phase-1 rules run once, when the rules load, rather
+    /// than for every request (CRS's TX-only initialization). A diagnostic:
+    /// a request-dependent rule that writes TX before them cuts it short.
+    pub fn prepared_rule_count(&self) -> usize {
+        self.ruleset
+            .initial_state()
+            .map_or(0, |state| state.prepared_rules())
+    }
 }
 
 impl std::fmt::Debug for ModSecurity {

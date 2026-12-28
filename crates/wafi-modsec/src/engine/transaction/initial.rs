@@ -140,6 +140,12 @@ impl InitialState {
     }
 
     /// The `TX` variables a transaction that takes this state over shares.
+    /// How many phase-1 rules the prepared runs cover (a diagnostic: rules
+    /// placed before CRS's initialization can cut it short).
+    pub(in crate::engine) fn prepared_rules(&self) -> usize {
+        self.segments.iter().map(|s| s.end - s.start).sum()
+    }
+
     pub(in crate::engine) fn tx(&self) -> &HashMapCollection {
         &self.tx
     }

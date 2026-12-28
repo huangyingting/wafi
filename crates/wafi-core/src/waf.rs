@@ -129,6 +129,47 @@ pub struct RequestHead<'a> {
     pub peer: SocketAddr,
 }
 
+/// The last rules entry, the CRS rule files, with the generated `tuning`
+/// (per-site SecLang) inserted. Right after CRS's initialization
+/// (`REQUEST-901-INITIALIZATION.conf`) when the entry is a glob that holds
+/// it: the tuning's rules match on the Host header and set TX, and placed
+/// before the initialization they ended the run of TX-only rules the
+/// engine prepares once at load, so every request ran CRS's ~55 setup
+/// rules again. After it they set the same values: 901 only defaults what
+/// is unset (methods, content types, paranoia levels, the threshold),
+/// later rules read them, and the rule removals still precede the rules
+/// they remove. Otherwise before the entry, as always.
+fn with_tuning(entry: &str, tuning: &str) -> anyhow::Result<String> {
+    let include = |path: &str| format!("Include \"{path}\"\n");
+    if tuning.trim().is_empty() || !entry.contains(['*', '?', '[']) {
+        return Ok(format!("{tuning}\n{}", include(entry)));
+    }
+    // The files as the engine's Include would read them, in its order.
+    let files: Vec<String> = wafi_common::glob::glob(entry)
+        .map_err(|e| anyhow::anyhow!("rule glob {entry}: {e:?}"))?
+        .into_iter()
+        .filter(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    let Some(init) = files.iter().position(|f| {
+        std::path::Path::new(f)
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("REQUEST-901-"))
+    }) else {
+        return Ok(format!("{tuning}\n{}", include(entry)));
+    };
+    let mut out = String::new();
+    for (i, file) in files.iter().enumerate() {
+        anyhow::ensure!(!file.contains('"'), "rule path contains a quote");
+        out.push_str(&include(file));
+        if i == init {
+            out.push_str(tuning);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
 /// Real detections are CRS rules 911100–944999 (requests) and 950100–956999
 /// (responses) whose last three digits are at least 100; lower suffixes are
 /// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping. The
@@ -154,13 +195,13 @@ impl Waf {
         }
         let mut directives = String::new();
         for (i, path) in config.rules.iter().enumerate() {
-            if i + 1 == config.rules.len() {
-                directives.push_str(tuning);
-                directives.push('\n');
-            }
             let text = path.to_str().context("rule paths must be UTF-8")?;
             anyhow::ensure!(!text.contains('"'), "rule path contains a quote");
-            directives.push_str(&format!("Include \"{text}\"\n"));
+            if i + 1 == config.rules.len() {
+                directives.push_str(&with_tuning(text, tuning)?);
+            } else {
+                directives.push_str(&format!("Include \"{text}\"\n"));
+            }
         }
         let engine = ModSecurity::from_string(&directives)
             .map_err(|e| anyhow::anyhow!("loading WAF rules: {e}"))?;
@@ -537,6 +578,48 @@ mod tests {
         })
         .unwrap()
         .unwrap()
+    }
+
+    /// Per-site tuning (Host-matched rules setting TX) goes after CRS's
+    /// initialization: before it, it ended the run of TX-only rules the
+    /// engine prepares once at load, and every request ran ~55 setup rules
+    /// again. Placed after, it still takes effect: one host's methods allow
+    /// PUT, which CRS's defaults refuse on every other host.
+    #[test]
+    fn site_tuning_keeps_crs_initialization_prepared() {
+        let root = repo_root();
+        let config = WafConfig {
+            mode: WafMode::Block,
+            rules: vec![
+                root.join("deploy/gateway/waf/wafi-engine.conf"),
+                root.join("third_party/coreruleset/crs-setup.conf.example"),
+                root.join("deploy/gateway/waf/wafi-before-crs.conf"),
+                root.join("third_party/coreruleset/rules/*.conf"),
+            ],
+        };
+        let tuning = "SecRule REQUEST_HEADERS:Host \"@rx ^(?:put\\.example)(?::\\d+)?$\" \
+            \"id:9000100,phase:1,pass,nolog,t:none,t:lowercase,\
+            setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT|'\"";
+        let plain = Waf::load_with(&config, "").unwrap().unwrap();
+        let tuned = Waf::load_with(&config, tuning).unwrap().unwrap();
+        assert!(plain.engine.prepared_rule_count() > 20);
+        assert_eq!(
+            tuned.engine.prepared_rule_count(),
+            plain.engine.prepared_rule_count()
+        );
+        let mut on_tuned_host = headers(&[]);
+        on_tuned_host.insert("host", "put.example".parse().unwrap());
+        let elsewhere = headers(&[]);
+        assert!(
+            tuned
+                .check_body(&head("PUT", "/", &on_tuned_host), b"")
+                .is_none()
+        );
+        assert!(
+            tuned
+                .check_body(&head("PUT", "/", &elsewhere), b"")
+                .is_some()
+        );
     }
 
     fn head<'a>(method: &'a str, uri: &'a str, headers: &'a HeaderMap) -> RequestHead<'a> {
