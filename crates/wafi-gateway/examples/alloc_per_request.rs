@@ -2,9 +2,11 @@
 //! gateway, from the bytes a client sends to the upstream's answer.
 //!
 //! The gateway runs in process on one current-thread runtime (as each core's
-//! runtime in production) with a counting allocator around the system
-//! allocator (counts do not depend on which allocator serves them, and
-//! valgrind's DHAT sees malloc, not mimalloc's own pages). The
+//! runtime in production) with a counting allocator around mimalloc, the
+//! gateway binary's allocator, so instructions per request are production's.
+//! Built with `RUSTFLAGS='--cfg alloc_system'` it counts around the system
+//! allocator instead, for valgrind's DHAT, which sees malloc and not
+//! mimalloc's own pages (counts do not depend on the allocator). The
 //! client and the upstream are threads speaking raw HTTP/1.1 keep-alive over
 //! loopback with fixed buffers: they allocate nothing per request, so what is
 //! counted is the gateway's.
@@ -34,6 +36,9 @@ use wafi_gateway::{Settings, build};
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(alloc_system))]
+static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(alloc_system)]
 static INNER: std::alloc::System = std::alloc::System;
 
 // SAFETY: forwards every call to the system allocator unchanged; only counts.

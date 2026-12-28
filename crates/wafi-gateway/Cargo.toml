@@ -48,3 +48,8 @@ h2 = "0.4"
 http = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
+
+[lints.rust]
+# examples/alloc_per_request.rs: `--cfg alloc_system` counts around the
+# system allocator (for DHAT) instead of mimalloc.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(alloc_system)'] }
