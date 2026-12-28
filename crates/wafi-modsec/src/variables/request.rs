@@ -965,6 +965,26 @@ impl RequestData {
                     if has_internal_subset(doctype) {
                         record_refusal(&mut refusal, XML_INTERNAL_SUBSET);
                     }
+                    // If `>` appears inside a quoted literal or comment/PI
+                    // within a valid prolog DOCTYPE (e.g.
+                    // `<!DOCTYPE r [<!-- ><q>...</q>-->]>` or
+                    // `<!DOCTYPE r SYSTEM "><q>...</q>">`), HTML5/lenient
+                    // parsers close `<!DOCTYPE` at that first `>` and parse
+                    // everything after it. Salvage the embedded slice with
+                    // `in_prolog = false` while strict parsing continues.
+                    if let Some(gt) = doctype_embedded_gt(doctype) {
+                        salvage_xml_tail(
+                            &doctype[gt + 1..],
+                            false,
+                            into_xml,
+                            into_args,
+                            &mut self.xml,
+                            &mut self.args_post,
+                            &mut xml_budget,
+                            &mut args_budget,
+                            &mut room,
+                        );
+                    }
                 }
                 Ok(Event::Start(e)) => {
                     if path.is_empty() {
@@ -1192,7 +1212,7 @@ impl RequestData {
                     // Flush buffered text on currently open elements, then
                     // linearly salvage any remaining elements/CDATA/attributes
                     // after the syntax error.
-                    let in_prolog = path.is_empty();
+                    let in_prolog = !seen_root && path.is_empty();
                     flush_open_xml_elements(
                         &mut path,
                         &mut local_path,
@@ -1647,14 +1667,133 @@ enum XmlWide {
     Utf16Be(usize),
 }
 
+/// Return the first byte offset of a `>` appearing inside a quoted literal,
+/// comment (before `-->`), or processing instruction (before `?>`) inside a
+/// `Event::DocType` body. Clean DTD declarations such as
+/// `BOOK [<!ENTITY writer "hi">]` return `None`.
+fn doctype_embedded_gt(doctype: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_dtd_decl = false;
+    let mut quote: Option<u8> = None;
+    while i < doctype.len() {
+        if depth > 0 && !in_dtd_decl && quote.is_none() {
+            if doctype[i..].starts_with(b"<!--") {
+                if let Some(rel) = wafi_common::find::byte(b'>', &doctype[i + 4..]) {
+                    let gt = i + 4 + rel;
+                    if rel >= 2 && &doctype[gt - 2..=gt] == b"-->" {
+                        i = gt + 1;
+                        continue;
+                    }
+                    return Some(gt);
+                }
+                return None;
+            }
+            if doctype[i..].starts_with(b"<?") {
+                if let Some(rel) = wafi_common::find::byte(b'>', &doctype[i + 2..]) {
+                    let gt = i + 2 + rel;
+                    if rel >= 1 && doctype[gt - 1] == b'?' {
+                        i = gt + 1;
+                        continue;
+                    }
+                    return Some(gt);
+                }
+                return None;
+            }
+            if is_dtd_markup_decl(&doctype[i..]) {
+                in_dtd_decl = true;
+                i += 2;
+                continue;
+            }
+        }
+        let b = doctype[i];
+        if let Some(q) = quote {
+            if b == b'>' {
+                return Some(i);
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if in_dtd_decl {
+            if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                in_dtd_decl = false;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'[' {
+            depth += 1;
+        } else if b == b']' && depth > 0 {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Extract all distinct wide-charset candidates from `Content-Type` headers
-/// using an RFC 9110 quote-aware parameter splitter (respecting `"..."` quoted
-/// strings and `\` quoted-pairs) and `xml_encoding_name`-style normalization.
+/// using both an RFC 9110 quote-aware parameter splitter (respecting `"..."`
+/// quoted strings and `\` quoted-pairs) and a quote-blind `;`/`,` fallback when
+/// `"` appears so an unclosed quote can never pair with a later `charset="..."`
+/// opening quote and shadow it.
 fn collect_wide_charsets_from_content_types(content_types: &[String]) -> Vec<XmlWide> {
     let mut out: Vec<XmlWide> = Vec::new();
     let mut push = |w: XmlWide| {
         if !out.contains(&w) {
             out.push(w);
+        }
+    };
+    let mut push_segment = |seg: &str| {
+        let trimmed = seg.trim();
+        let Some((k, raw_v)) = trimmed.split_once('=') else {
+            return;
+        };
+        if !k.trim().eq_ignore_ascii_case("charset") {
+            return;
+        }
+        // Unquote `"..."` (unescaping RFC 9110 quoted-pairs) or `'...'`,
+        // then normalize identically to `xml_encoding_name` (uppercase
+        // ASCII alphanumerics only).
+        let v = raw_v.trim();
+        let unquoted = if let Some(inner) = v.strip_prefix('"') {
+            let mut buf = String::with_capacity(inner.len());
+            let mut esc = false;
+            for ch in inner.chars() {
+                if esc {
+                    buf.push(ch);
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    buf.push(ch);
+                }
+            }
+            buf
+        } else {
+            v.trim_matches('\'').to_string()
+        };
+        let norm: String = unquoted
+            .bytes()
+            .filter(u8::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_uppercase() as char)
+            .collect();
+        match norm.as_str() {
+            "UTF16LE" | "UCS2LE" | "ISO10646UCS2LE" => push(XmlWide::Utf16Le(0)),
+            "UTF16BE" | "UCS2BE" | "ISO10646UCS2BE" => push(XmlWide::Utf16Be(0)),
+            "UTF16" | "UCS2" | "ISO10646UCS2" => {
+                push(XmlWide::Utf16Be(0));
+                push(XmlWide::Utf16Le(0));
+            }
+            "UTF32LE" | "UCS4LE" | "ISO10646UCS4LE" => push(XmlWide::Utf32Le(0)),
+            "UTF32BE" | "UCS4BE" | "ISO10646UCS4BE" => push(XmlWide::Utf32Be(0)),
+            "UTF32" | "UCS4" | "ISO10646UCS4" => {
+                push(XmlWide::Utf32Be(0));
+                push(XmlWide::Utf32Le(0));
+            }
+            _ => {}
         }
     };
     for ct in content_types {
@@ -1703,59 +1842,17 @@ fn collect_wide_charsets_from_content_types(content_types: &[String]) -> Vec<Xml
                 if was_first {
                     continue;
                 }
-                let trimmed = seg.trim();
-                let Some((k, raw_v)) = trimmed.split_once('=') else {
-                    continue;
-                };
-                if !k.trim().eq_ignore_ascii_case("charset") {
-                    continue;
-                }
-                // Unquote `"..."` (unescaping RFC 9110 quoted-pairs) or `'...'`,
-                // then normalize identically to `xml_encoding_name` (uppercase
-                // ASCII alphanumerics only).
-                let v = raw_v.trim();
-                let unquoted = if let Some(inner) = v.strip_prefix('"') {
-                    let mut buf = String::with_capacity(inner.len());
-                    let mut esc = false;
-                    for ch in inner.chars() {
-                        if esc {
-                            buf.push(ch);
-                            esc = false;
-                        } else if ch == '\\' {
-                            esc = true;
-                        } else if ch == '"' {
-                            break;
-                        } else {
-                            buf.push(ch);
-                        }
-                    }
-                    buf
-                } else {
-                    v.trim_matches('\'').to_string()
-                };
-                let norm: String = unquoted
-                    .bytes()
-                    .filter(u8::is_ascii_alphanumeric)
-                    .map(|c| c.to_ascii_uppercase() as char)
-                    .collect();
-                match norm.as_str() {
-                    "UTF16LE" | "UCS2LE" | "ISO10646UCS2LE" => push(XmlWide::Utf16Le(0)),
-                    "UTF16BE" | "UCS2BE" | "ISO10646UCS2BE" => push(XmlWide::Utf16Be(0)),
-                    "UTF16" | "UCS2" | "ISO10646UCS2" => {
-                        push(XmlWide::Utf16Be(0));
-                        push(XmlWide::Utf16Le(0));
-                    }
-                    "UTF32LE" | "UCS4LE" | "ISO10646UCS4LE" => push(XmlWide::Utf32Le(0)),
-                    "UTF32BE" | "UCS4BE" | "ISO10646UCS4BE" => push(XmlWide::Utf32Be(0)),
-                    "UTF32" | "UCS4" | "ISO10646UCS4" => {
-                        push(XmlWide::Utf32Be(0));
-                        push(XmlWide::Utf32Le(0));
-                    }
-                    _ => {}
-                }
+                push_segment(seg);
                 continue;
             }
             p += 1;
+        }
+        // Quote-blind pass when `"` appears so an unclosed quote paired with a
+        // later quoted `charset="utf-16le"` or `y=""` can never shadow it.
+        if bytes.contains(&b'"') {
+            for seg in ct.split([';', ',']) {
+                push_segment(seg);
+            }
         }
     }
     out
@@ -2285,7 +2382,6 @@ fn salvage_xml_tail(
                                 }
                                 if is_dtd_markup_decl(&tail[i..]) {
                                     in_dtd_decl = true;
-                                    first_quoted_gt = None;
                                     i += 2;
                                     continue;
                                 }
@@ -2306,6 +2402,30 @@ fn salvage_xml_tail(
                                     next_pos = Some(i);
                                     break;
                                 }
+                                // Bare quotes outside a DTD markup declaration
+                                // inside `[...]` (`<!DOCTYPE r ["><q>...</q>"`)
+                                // are invalid XML 1.0; bail immediately to the
+                                // first `>` or non-comment/PI `<` so subsequent
+                                // markup is never swallowed by quote state.
+                                if tail[i] == b'"' || tail[i] == b'\'' {
+                                    let mut j = i + 1;
+                                    while j < tail.len() {
+                                        if tail[j] == b'>' {
+                                            next_pos = Some(j + 1);
+                                            break;
+                                        }
+                                        if tail[j] == b'<'
+                                            && !tail[j..].starts_with(b"<!--")
+                                            && !tail[j..].starts_with(b"<?")
+                                        {
+                                            next_pos = Some(j);
+                                            break;
+                                        }
+                                        j += 1;
+                                    }
+                                    i = j;
+                                    break;
+                                }
                             } else if in_dtd_decl {
                                 if let Some(q) = quote {
                                     if tail[i] == b'>' && first_quoted_gt.is_none() {
@@ -2319,7 +2439,6 @@ fn salvage_xml_tail(
                                 }
                                 if tail[i] == b'>' {
                                     in_dtd_decl = false;
-                                    first_quoted_gt = None;
                                     i += 1;
                                     continue;
                                 }
@@ -2339,11 +2458,14 @@ fn salvage_xml_tail(
                             }
                         }
                         let b = tail[i];
-                        if bracket_depth == 0 && b == b'>' {
+                        if bracket_depth == 0 && quote.is_none() && b == b'>' {
                             next_pos = Some(i + 1);
                             break;
                         }
                         if let Some(q) = quote {
+                            if b == b'>' && first_quoted_gt.is_none() {
+                                first_quoted_gt = Some(i);
+                            }
                             if b == q {
                                 quote = None;
                             }
@@ -2357,16 +2479,38 @@ fn salvage_xml_tail(
                         i += 1;
                     }
                     doctype_scanned_up_to = doctype_scanned_up_to.max(i);
-                    if next_pos.is_none() {
-                        if let Some(gt) = first_quoted_gt {
-                            next_pos = Some(gt + 1);
-                        }
-                    }
                     match next_pos {
-                        Some(np) => pos = np,
+                        Some(np) => {
+                            // If a `>` appeared inside a quoted literal within
+                            // the DOCTYPE (e.g. `<!ENTITY a "unclosed ><q>...</q>">`
+                            // or `<!DOCTYPE r "><q>...</q><t>"</t>`), salvage
+                            // the embedded range `[gt + 1..np]` with
+                            // `in_prolog = false` (non-recursive, O(N)) before
+                            // continuing at `np`.
+                            if let Some(gt) = first_quoted_gt {
+                                if gt + 1 < np {
+                                    salvage_xml_tail(
+                                        &tail[gt + 1..np],
+                                        false,
+                                        into_xml,
+                                        into_args,
+                                        xml,
+                                        args_post,
+                                        xml_budget,
+                                        args_budget,
+                                        room,
+                                    );
+                                }
+                            }
+                            pos = np;
+                        }
                         None => {
-                            no_more_decl_gt = true;
-                            pos += 2;
+                            if let Some(gt) = first_quoted_gt {
+                                pos = gt + 1;
+                            } else {
+                                no_more_decl_gt = true;
+                                pos += 2;
+                            }
                         }
                     }
                 } else {

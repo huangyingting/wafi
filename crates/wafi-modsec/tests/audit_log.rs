@@ -6499,3 +6499,157 @@ SecRule XML:/* "@contains P30_WIDE_MATCHED" "id:30012,phase:2,pass,auditlog,sani
         );
     }
 }
+
+/// Pass-33 security-review audit-redaction regressions:
+/// - Alert 2: Unclosed quote pairing with later quoted `boundary="real"` or
+///   folded `, application/json` / `, multipart/form-data` media type still
+///   redacts secrets in audit section C.
+/// - Alert 5: Quote-closed JSON key containing `\x00:`
+///   (`{"a\x00:":"1","password":"SECRET"}`) must not orphan `"` and invert
+///   quote parity in `mask_json_flat_fallback`.
+/// - Alert 6: `mask_json_flat_fallback` state parity with `json.rs`:
+///   `["secret":]` must not swallow `]`, `["password":,"SECRET"]` must not
+///   double-bump array index, `{"a":"b":{"password":"S"}}` must not treat `"b"`
+///   as a key, and `["a";{"password":"S"}]` must not bump index on `;`.
+/// - Alert 7: XML audit redaction (`mask_xml_args_ascii` AND `sanitiseMatched`
+///   via `decode_xml_with_spans`) handles non-DOCTYPE `<!FOO "...">` bogus
+///   declarations, out-of-prolog `<!DOCTYPE`, prolog DOCTYPE embedded `>`, and
+///   HTML5 `<!-->` / `<!--->` comments.
+#[test]
+fn pass33_audit_redaction_regressions() {
+    let dir = scratch("pass33_audit");
+    let log = dir.join("p33.log");
+    let rules = format!(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecAuditEngine On\n\
+         SecAuditLogType Serial\n\
+         SecAuditLog {}\n\
+         SecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_HEADERS:Content-Type \"@contains json\" \"id:33001,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"\n\
+         SecRule REQUEST_HEADERS:Content-Type \"@contains xml\" \"id:33002,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\"\n\
+         SecRule REQUEST_URI \"@streq /p33\" \"id:33003,phase:2,pass,auditlog,\
+             sanitiseArg:password,\
+             sanitiseArg:json.users.0.secret,\
+             sanitiseArg:json.users.1.password,\
+             sanitiseArg:json.tokens.1,\
+             sanitiseArg:xml.req.secret,\
+             sanitiseArg:secret\"\n\
+         SecRule XML:/* \"@rx P33_MATCHED_[A-Z]+\" \"id:33004,phase:2,pass,auditlog,sanitiseMatched\"\n",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let cases: Vec<(&str, Vec<&str>, Vec<u8>, Vec<u8>)> = vec![
+        // Alert 2: unclosed quote shadowing quoted boundary / folded JSON CT
+        (
+            "A33-2-mp: unclosed quote before quoted boundary in audit redaction",
+            vec![r#"multipart/form-data; x="unclosed; boundary="real""#],
+            b"--real\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP33_MP_QBOUND\r\n--real--\r\n".to_vec(),
+            b"P33_MP_QBOUND".to_vec(),
+        ),
+        (
+            "A33-2-folded-json: text/plain; x=\"unclosed, application/json",
+            vec![r#"text/plain; x="unclosed, application/json"#],
+            br#"{"password":"P33_FOLDED_JSON"}"#.to_vec(),
+            b"P33_FOLDED_JSON".to_vec(),
+        ),
+        // Alert 5: quote-closed JSON key with `\x00:` must not invert quote parity
+        (
+            "A33-5a: quote-closed key with NUL+colon before string value",
+            vec!["application/json"],
+            b"{\"a\x00:\":\"1\",\"password\":\"P33_NUL_PARITY_1\"}".to_vec(),
+            b"P33_NUL_PARITY_1".to_vec(),
+        ),
+        (
+            "A33-5b: quote-closed key with NUL+colon before numeric value",
+            vec!["application/json"],
+            b"{\"a\x00:\":1,\"password\":\"P33_NUL_PARITY_2\"}".to_vec(),
+            b"P33_NUL_PARITY_2".to_vec(),
+        ),
+        // Alert 6: mask_json_flat_fallback state-machine parity with json.rs
+        (
+            "A33-6a: [\"secret\":] must not swallow `]` and corrupt outer path",
+            vec!["application/json"],
+            br#"{"x":["secret":],"users":[{"secret":"P33_ARR_CLOSE_BRKT"}]}"#.to_vec(),
+            b"P33_ARR_CLOSE_BRKT".to_vec(),
+        ),
+        (
+            "A33-6b: [\"password\":,\"SECRET\"] must not double-increment array index",
+            vec!["application/json"],
+            br#"{"tokens":["password":,"P33_ARR_DBL_INC"]}"#.to_vec(),
+            b"P33_ARR_DBL_INC".to_vec(),
+        ),
+        (
+            "A33-6c: value followed by stray `:{` must not treat value as object key",
+            vec!["application/json"],
+            br#"{"users":{"a":"b":{"secret":"P33_VAL_COLON_OBJ"},"password":"P33_VAL_COLON_NEXT"}}"#.to_vec(),
+            b"P33_VAL_COLON_NEXT".to_vec(),
+        ),
+        (
+            "A33-6d: non-value punctuation `;` in array must not bump index",
+            vec!["application/json"],
+            br#"{"users":["a";{"password":"P33_ARR_SEMI"}]}"#.to_vec(),
+            b"P33_ARR_SEMI".to_vec(),
+        ),
+        // Alert 7: XML bogus declarations, out-of-prolog DOCTYPE, prolog DOCTYPE
+        // embedded `>`, HTML5 abrupt comments, and entity-encoded sanitiseMatched
+        (
+            "A33-7a: bogus <!FOO \"unclosed\"> cannot swallow following <secret>",
+            vec!["application/xml"],
+            br#"<req><!FOO "><secret>P33_XML_BOGUS_DECL</secret>"</req>"#.to_vec(),
+            b"P33_XML_BOGUS_DECL".to_vec(),
+        ),
+        (
+            "A33-7b: out-of-prolog <!DOCTYPE inside element cannot swallow <secret>",
+            vec!["application/xml"],
+            br#"<req><!DOCTYPE r [<!-- <secret>P33_XML_IN_ELEM_DTD</secret> -->]></req>"#.to_vec(),
+            b"P33_XML_IN_ELEM_DTD".to_vec(),
+        ),
+        (
+            "A33-7c: prolog DOCTYPE with embedded > inside <!ENTITY> redacts <secret>",
+            vec!["application/xml"],
+            br#"<!DOCTYPE req [<!ENTITY a "><secret>P33_XML_PROLOG_ENT</secret>">]><req/>"#.to_vec(),
+            b"P33_XML_PROLOG_ENT".to_vec(),
+        ),
+        (
+            "A33-7d: HTML5 abrupt comment <!--> cannot swallow <secret>",
+            vec!["application/xml"],
+            br#"<req><!--><secret>P33_XML_HTML5_CMT1</secret>--></req>"#.to_vec(),
+            b"P33_XML_HTML5_CMT1".to_vec(),
+        ),
+        (
+            "A33-7e: HTML5 abrupt comment <!---> cannot swallow <secret>",
+            vec!["application/xml"],
+            br#"<req><!---><secret>P33_XML_HTML5_CMT2</secret>--></req>"#.to_vec(),
+            b"P33_XML_HTML5_CMT2".to_vec(),
+        ),
+        (
+            "A33-7f: sanitiseMatched redacts entity-encoded secret inside prolog DOCTYPE",
+            vec!["application/xml"],
+            br#"<!DOCTYPE req [<!ENTITY a "><q>&#80;33_MATCHED_ENT</q>">]><req/>"#.to_vec(),
+            b"33_MATCHED_ENT".to_vec(),
+        ),
+    ];
+
+    for (label, cts, body, wire_secret) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p33", "POST", "HTTP/1.1").unwrap();
+        for ct in cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let raw = std::fs::read(&log).expect("p33 audit log written");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("-C--\n"), "{label}: missing -C-- section");
+        assert!(
+            !raw.windows(wire_secret.len())
+                .any(|w| w == wire_secret.as_slice()),
+            "{label}: secret leaked in audit log:\n{text}"
+        );
+    }
+}

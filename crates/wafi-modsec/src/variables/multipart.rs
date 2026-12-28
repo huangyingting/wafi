@@ -332,9 +332,15 @@ fn boundary(ct: &str, flags: &mut MultipartFlags) -> Result<String, String> {
         return Err("Multipart: Invalid boundary in C-T (content).".into());
     }
     if !boundary_characters_valid(b) {
-        // A parameter after the boundary (`boundary=x; charset=utf-8`)
-        if let Some(semicolon) = b.find(';') {
-            b = &b[..semicolon];
+        // A parameter after an unquoted boundary (`boundary=x; charset=utf-8`).
+        // Never truncate an already-quoted boundary at `;` (`boundary="real;x"`),
+        // because RFC 9110 parsers treat `;` inside quotes as part of the
+        // boundary; returning `Err` sets `REQBODY_ERROR` and invokes
+        // `salvage_on_ct_headers` to inspect both `"real;x"` and `"real"`.
+        if !flags.boundary_quoted {
+            if let Some(semicolon) = b.find(';') {
+                b = &b[..semicolon];
+            }
         }
         if !boundary_characters_valid(b) {
             return Err("Multipart: Invalid boundary in C-T (characters).".into());
@@ -2514,7 +2520,12 @@ impl SalvageBudget {
     fn new(body_len: usize) -> Self {
         Self {
             remaining_bytes: body_len.saturating_mul(2).max(4096),
-            remaining_parts: 4096,
+            // Every emitted part requires at least a delimiter line and a
+            // `Content-Disposition` header (>= 31 wire bytes), so scaling the
+            // part cap to `body_len / 16 + 64` stays strictly O(N) while
+            // preventing 4,096 empty file stubs or tiny fields from starving
+            // later form fields within `SecRequestBodyLimit`.
+            remaining_parts: body_len.saturating_div(16).saturating_add(64),
         }
     }
 
@@ -3175,6 +3186,26 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
             );
         }
 
+        // Quote-blind passes when quotes appear: an unclosed `"` / `'` before a
+        // later quoted `boundary="real"` (or `y=""`) would otherwise pair with
+        // the later opening quote and swallow `; boundary=` / `, ...; boundary=`.
+        if bytes.contains(&b'"') || bytes.contains(&b'\'') {
+            collect_boundary_params_quote_blind(
+                bytes,
+                false,
+                &mut semi_pass.direct,
+                &mut semi_pass.plain_sections,
+                &mut semi_pass.ext_sections,
+            );
+            collect_boundary_params_quote_blind(
+                bytes,
+                true,
+                &mut comma_pass.direct,
+                &mut comma_pass.plain_sections,
+                &mut comma_pass.ext_sections,
+            );
+        }
+
         passes.push((semi_pass, comma_pass));
     }
 
@@ -3443,6 +3474,181 @@ fn collect_boundary_params(
                 }
             }
         }
+    }
+}
+
+fn record_boundary_param(
+    name: &[u8],
+    val: &[u8],
+    alt_val: Option<&[u8]>,
+    direct: &mut Vec<String>,
+    plain_sections: &mut [Option<Vec<u8>>; 64],
+    ext_sections: &mut [Option<Vec<u8>>; 64],
+) {
+    if name.eq_ignore_ascii_case(b"boundary") {
+        push_direct_candidate(direct, val);
+        if let Some(alt) = alt_val {
+            push_direct_candidate(direct, alt);
+        }
+    } else if name.eq_ignore_ascii_case(b"boundary*") {
+        let decoded = decode_lenient_ext_value(val);
+        push_direct_candidate(direct, &decoded);
+        if let Some(alt) = alt_val {
+            let decoded_alt = decode_lenient_ext_value(alt);
+            push_direct_candidate(direct, &decoded_alt);
+        }
+    } else if name.len() > 9 && name[..9].eq_ignore_ascii_case(b"boundary*") {
+        let tail = &name[9..];
+        let (digits, is_ext) = match tail.strip_suffix(b"*") {
+            Some(d) => (d, true),
+            None => (tail, false),
+        };
+        // Reject RFC 2231 leading zeros (e.g. `01`); allow `0` and `1..63`.
+        let valid_index = !digits.is_empty()
+            && digits.iter().all(u8::is_ascii_digit)
+            && (digits.len() == 1 || digits[0] != b'0');
+        if valid_index {
+            if let Ok(digits_str) = std::str::from_utf8(digits) {
+                if let Ok(idx) = digits_str.parse::<usize>() {
+                    if idx < 64 {
+                        let slot = if is_ext {
+                            &mut ext_sections[idx]
+                        } else {
+                            &mut plain_sections[idx]
+                        };
+                        if slot.is_none() {
+                            *slot = Some(val.to_vec());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Quote-blind parameter scan splitting directly on `;` (and `,` when
+/// `split_commas` is true) so an unclosed quote in an earlier parameter can
+/// never pair with a later quoted `boundary="real"` and shadow it. When a
+/// `boundary*` parameter itself opens with `"` or `'`, also extracts its
+/// bounded quoted-string value (up to 512 bytes, strictly O(N)) so quoted
+/// boundaries containing `;` or `,` (e.g. `x="unclosed; boundary="real;x"`)
+/// are recovered alongside the separator-delimited segment.
+fn collect_boundary_params_quote_blind(
+    bytes: &[u8],
+    split_commas: bool,
+    direct: &mut Vec<String>,
+    plain_sections: &mut [Option<Vec<u8>>; 64],
+    ext_sections: &mut [Option<Vec<u8>>; 64],
+) {
+    let is_sep = |b: u8| b == b';' || (split_commas && b == b',');
+    let mut p = 0;
+    while p < bytes.len() && !is_sep(bytes[p]) && !is_space(bytes[p]) {
+        p += 1;
+    }
+
+    while p < bytes.len() {
+        while p < bytes.len() && (is_sep(bytes[p]) || is_space(bytes[p]) || bytes[p] == 0) {
+            p += 1;
+        }
+        if p >= bytes.len() {
+            break;
+        }
+        let seg_start = p;
+        while p < bytes.len() && !is_sep(bytes[p]) {
+            p += 1;
+        }
+        let seg_end = p;
+        if p < bytes.len() && is_sep(bytes[p]) {
+            p += 1;
+        }
+
+        let seg = &bytes[seg_start..seg_end];
+        let Some(eq) = wafi_common::find::byte(b'=', seg) else {
+            continue;
+        };
+        let raw_name: Vec<u8> = seg[..eq].iter().copied().filter(|&b| b != 0).collect();
+        let name = trim_ascii_slice(&raw_name);
+        let is_boundary = name.eq_ignore_ascii_case(b"boundary")
+            || (name.len() >= 9 && name[..9].eq_ignore_ascii_case(b"boundary*"));
+        if !is_boundary {
+            continue;
+        }
+
+        let mut val_off = seg_start + eq + 1;
+        while val_off < seg_end && (is_space(bytes[val_off]) || bytes[val_off] == 0) {
+            val_off += 1;
+        }
+        let raw_seg_val = trim_ascii_slice(&bytes[val_off..seg_end]);
+        let stripped = if raw_seg_val.len() >= 2
+            && ((raw_seg_val[0] == b'"' && raw_seg_val[raw_seg_val.len() - 1] == b'"')
+                || (raw_seg_val[0] == b'\'' && raw_seg_val[raw_seg_val.len() - 1] == b'\''))
+        {
+            &raw_seg_val[1..raw_seg_val.len() - 1]
+        } else if raw_seg_val
+            .first()
+            .is_some_and(|&c| c == b'"' || c == b'\'')
+        {
+            trim_ascii_slice(&raw_seg_val[1..])
+        } else {
+            raw_seg_val
+        };
+
+        // If the boundary value opens with `"` or `'`, try a bounded (<=512 B)
+        // RFC 9110 quoted-string read across separators so `boundary="real;x"`
+        // after an unclosed quote is also recovered without advancing `p`.
+        if let Some(&quote @ (b'"' | b'\'')) = bytes.get(val_off) {
+            let max_end = (val_off + 1 + 512).min(bytes.len());
+            let mut q = val_off + 1;
+            let mut closed = false;
+            let mut unescaped = Vec::new();
+            let mut literal_bs = Vec::new();
+            let mut has_rfc_qpair = false;
+            while q < max_end {
+                if bytes[q] == b'\\' && q + 1 < max_end {
+                    let next = bytes[q + 1];
+                    let is_qpair = next == b'\t' || (0x20..=0x7E).contains(&next) || next >= 0x80;
+                    if is_qpair {
+                        unescaped.push(next);
+                        if next == quote || next == b'\\' {
+                            literal_bs.push(next);
+                        } else {
+                            literal_bs.push(b'\\');
+                            literal_bs.push(next);
+                            has_rfc_qpair = true;
+                        }
+                        q += 2;
+                        continue;
+                    }
+                    unescaped.push(bytes[q]);
+                    literal_bs.push(bytes[q]);
+                    q += 1;
+                } else if bytes[q] == quote {
+                    closed = true;
+                    break;
+                } else {
+                    unescaped.push(bytes[q]);
+                    literal_bs.push(bytes[q]);
+                    q += 1;
+                }
+            }
+            if closed {
+                record_boundary_param(
+                    name,
+                    &unescaped,
+                    has_rfc_qpair.then_some(literal_bs.as_slice()),
+                    direct,
+                    plain_sections,
+                    ext_sections,
+                );
+            }
+        }
+
+        let alt = stripped
+            .iter()
+            .position(|&b| is_space(b) || b == b',' || b == b'(')
+            .filter(|&cut| cut > 0)
+            .map(|cut| &stripped[..cut]);
+        record_boundary_param(name, stripped, alt, direct, plain_sections, ext_sections);
     }
 }
 

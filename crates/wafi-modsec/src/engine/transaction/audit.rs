@@ -696,19 +696,37 @@ impl XmlDeclMemo {
 fn skip_xml_declaration_bounded(
     raw: &[u8],
     start: usize,
+    in_prolog: bool,
     delims: &XmlLastDelims,
     memo: &mut XmlDeclMemo,
 ) -> Option<usize> {
     if delims.last_gt.is_none_or(|p| p < start + 2) {
         return None;
     }
-    let is_doctype = starts_with_xml_doctype(&raw[start..]);
+    let is_doctype = in_prolog && starts_with_xml_doctype(&raw[start..]);
+    if !is_doctype {
+        // Non-DOCTYPE or out-of-prolog `<!...>` declarations match
+        // `request.rs::salvage_xml_tail`: never track quotes or `[`, terminate
+        // at the first `>`, or stop at non-comment/PI `<` so subsequent
+        // elements are never swallowed.
+        let mut k = start + 2;
+        while k < raw.len() {
+            if raw[k] == b'>' {
+                return Some(k + 1);
+            }
+            if raw[k] == b'<' && !raw[k..].starts_with(b"<!--") && !raw[k..].starts_with(b"<?") {
+                return Some(k);
+            }
+            k += 1;
+        }
+        return None;
+    }
     let mut quote: Option<u8> = None;
     let mut depth = 0usize;
     let mut k = start + 2;
     memo.visited.clear();
     while k < raw.len() {
-        if let Some(bit) = XmlDeclMemo::state_bit(is_doctype, depth, quote) {
+        if let Some(bit) = XmlDeclMemo::state_bit(true, depth, quote) {
             if memo.is_dead(k, bit) {
                 break;
             }
@@ -720,7 +738,7 @@ fn skip_xml_declaration_bounded(
             memo.deep_budget -= 1;
         }
         let b = raw[k];
-        if is_doctype && depth > 0 && quote.is_none() {
+        if depth > 0 && quote.is_none() {
             if raw[k..].starts_with(b"<!--") {
                 if delims.last_comment_end.is_none_or(|p| p < k + 4) {
                     break;
@@ -742,9 +760,6 @@ fn skip_xml_declaration_bounded(
                 continue;
             }
         }
-        if !is_doctype && quote.is_none() && b == b'<' && raw.get(k + 1) == Some(&b'!') {
-            break;
-        }
         match (quote, b) {
             (Some(q), _) if b == q => quote = None,
             (Some(_), _) => {}
@@ -760,7 +775,7 @@ fn skip_xml_declaration_bounded(
                 }
                 quote = Some(b'\'');
             }
-            (None, b'[') if is_doctype => {
+            (None, b'[') => {
                 if delims.last_rbracket.is_none_or(|p| p <= k)
                     || depth >= delims.rbrackets_before_last_gt
                 {
@@ -768,7 +783,7 @@ fn skip_xml_declaration_bounded(
                 }
                 depth += 1;
             }
-            (None, b']') if is_doctype => depth = depth.saturating_sub(1),
+            (None, b']') => depth = depth.saturating_sub(1),
             (None, b'>') if depth == 0 => {
                 memo.visited.clear();
                 return Some(k + 1);
@@ -788,10 +803,19 @@ fn skip_xml_declaration_bounded(
 /// requested whitespace/EOL normalization mode while mapping each decoded byte
 /// back to its raw wire span.
 fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize, usize)>) {
+    decode_xml_with_spans_inner(raw, ws_mode, true)
+}
+
+fn decode_xml_with_spans_inner(
+    raw: &[u8],
+    ws_mode: XmlWsMode,
+    initial_in_prolog: bool,
+) -> (Vec<u8>, Vec<(usize, usize)>) {
     let mut decoded = Vec::with_capacity(raw.len());
     let mut spans = Vec::with_capacity(raw.len());
     let delims = XmlLastDelims::scan(raw);
     let mut decl_memo = XmlDeclMemo::new(raw.len());
+    let mut in_prolog = initial_in_prolog;
     let mut i = 0;
     while i < raw.len() {
         if raw[i..].starts_with(b"<![CDATA[") {
@@ -836,6 +860,16 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
             continue;
         }
         if raw[i..].starts_with(b"<!--") {
+            // HTML5 abrupt-closing empty comments (`<!-->` and `<!--->`) close
+            // immediately, matching `request.rs::salvage_xml_tail`.
+            if raw[i + 4..].starts_with(b">") {
+                i += 5;
+                continue;
+            }
+            if raw[i + 4..].starts_with(b"->") {
+                i += 6;
+                continue;
+            }
             // Never jump to EOF on an unclosed `<!--` so subsequent `<secret>`
             // elements remain decoded and redactable.
             if delims.last_comment_end.is_some_and(|p| p >= i + 4) {
@@ -848,7 +882,30 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
             continue;
         }
         if raw[i..].starts_with(b"<!") && starts_with_xml_decl_keyword(&raw[i..]) {
-            if let Some(end) = skip_xml_declaration_bounded(raw, i, &delims, &mut decl_memo) {
+            let is_prolog_doctype = in_prolog && starts_with_xml_doctype(&raw[i..]);
+            if let Some(end) =
+                skip_xml_declaration_bounded(raw, i, in_prolog, &delims, &mut decl_memo)
+            {
+                if is_prolog_doctype && end > i + 10 {
+                    // Mirror `mask_xml_args_ascii_inner` and `request.rs`:
+                    // if a `>` appeared inside a prolog DOCTYPE, decode the
+                    // embedded tail in a non-prolog sub-pass (depth 1, O(N))
+                    // so `sanitiseMatched` still redacts entity-encoded secrets
+                    // smuggled after that `>`.
+                    if let Some(rel) = wafi_common::find::byte(b'>', &raw[i + 9..end - 1]) {
+                        let sub_start = i + 9 + rel + 1;
+                        if sub_start < end {
+                            let (sub_dec, sub_spans) =
+                                decode_xml_with_spans_inner(&raw[sub_start..end], ws_mode, false);
+                            decoded.extend_from_slice(&sub_dec);
+                            spans.extend(
+                                sub_spans
+                                    .into_iter()
+                                    .map(|(s, e)| (s + sub_start, e + sub_start)),
+                            );
+                        }
+                    }
+                }
                 i = end;
                 continue;
             }
@@ -862,6 +919,13 @@ fn decode_xml_with_spans(raw: &[u8], ws_mode: XmlWsMode) -> (Vec<u8>, Vec<(usize
             }
             i += 2;
             continue;
+        }
+        if raw[i] == b'<'
+            && raw
+                .get(i + 1)
+                .is_some_and(|&c| c != b'!' && c != b'?' && c != b'/')
+        {
+            in_prolog = false;
         }
         if raw[i] == b'&' {
             let mut resolved: Option<(char, usize)> = None;
@@ -7567,12 +7631,21 @@ fn xml_attr_matches(
 }
 
 fn mask_xml_args_ascii(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
+    mask_xml_args_ascii_inner(raw, matcher, true)
+}
+
+fn mask_xml_args_ascii_inner(
+    raw: &[u8],
+    matcher: &SanitiseArgMatcher,
+    initial_in_prolog: bool,
+) -> Vec<u8> {
     if matcher.is_empty() || raw.is_empty() {
         return raw.to_vec();
     }
     let mut out = raw.to_vec();
     let delims = XmlLastDelims::scan(&out);
     let mut decl_memo = XmlDeclMemo::new(out.len());
+    let mut in_prolog = initial_in_prolog;
     // Stack of `(full_name_lower, local_name_lower, masked_subtree)`.
     let mut stack: Vec<(String, String, bool)> = Vec::new();
     // Count of open ancestors with a namespace prefix (`full_name != local_name`)
@@ -7588,6 +7661,16 @@ fn mask_xml_args_ascii(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
     while i < out.len() {
         if out[i] == b'<' {
             if out[i..].starts_with(b"<!--") {
+                // HTML5 abrupt-closing empty comments (`<!-->` and `<!--->`)
+                // close immediately, matching `request.rs::salvage_xml_tail`.
+                if out[i + 4..].starts_with(b">") {
+                    i += 5;
+                    continue;
+                }
+                if out[i + 4..].starts_with(b"->") {
+                    i += 6;
+                    continue;
+                }
                 if delims.last_comment_end.is_some_and(|p| p >= i + 4) {
                     if let Some(rel) = wafi_common::find::sub(&out[i + 4..], b"-->") {
                         i = i + 4 + rel + 3;
@@ -7642,10 +7725,41 @@ fn mask_xml_args_ascii(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
             if out[i..].starts_with(b"<!") {
                 // Never jump to EOF on an unclosed/malformed `<!...` so
                 // subsequent `<secret>` elements still get redacted.
-                i = skip_xml_declaration_bounded(&out, i, &delims, &mut decl_memo).unwrap_or(i + 2);
+                let is_prolog_doctype = in_prolog && starts_with_xml_doctype(&out[i..]);
+                if let Some(end) =
+                    skip_xml_declaration_bounded(&out, i, in_prolog, &delims, &mut decl_memo)
+                {
+                    if is_prolog_doctype && end > i + 10 {
+                        // If a `>` appeared inside a prolog DOCTYPE (quoted
+                        // literal, comment/PI, or bogus internal subset),
+                        // HTML5/lenient parsers close the DOCTYPE there and
+                        // expose following elements. Run a non-prolog sub-pass
+                        // (depth 1, strictly O(N)) over `[first_gt + 1..end]`
+                        // and union its `*` masks into `out`.
+                        if let Some(rel) = wafi_common::find::byte(b'>', &out[i + 9..end - 1]) {
+                            let sub_start = i + 9 + rel + 1;
+                            if sub_start < end {
+                                let masked_sub =
+                                    mask_xml_args_ascii_inner(&out[sub_start..end], matcher, false);
+                                for (o, &m) in out[sub_start..end].iter_mut().zip(masked_sub.iter())
+                                {
+                                    if m == b'*' {
+                                        *o = b'*';
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    i = end;
+                } else {
+                    i += 2;
+                }
                 continue;
             }
             let is_close = out.get(i + 1) == Some(&b'/');
+            if !is_close {
+                in_prolog = false;
+            }
             let name_start = if is_close { i + 2 } else { i + 1 };
             let mut j = name_start;
             while j < out.len() && !matches!(out[j], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | 0)
@@ -7839,21 +7953,48 @@ fn mask_json_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
         // partial mutations made by `mask_json_value` before hitting malformed
         // syntax can never corrupt quote/comment parity, then union both passes.
         let mut flat = raw.to_vec();
-        mask_json_flat_fallback(&mut flat, start, matcher);
+        mask_json_flat_fallback(&mut flat, start, matcher, true);
         for (o, &f) in out.iter_mut().zip(flat.iter()) {
             if f == b'*' {
                 *o = b'*';
+            }
+        }
+        // When raw NUL bytes appear, also run a quote-parity-preserving pass
+        // without early `\x00:` key termination and union its masks so a
+        // quote-closed key containing `\x00:` (e.g.
+        // `{"a\x00:":"1","password":"SECRET"}`) cannot invert quote parity and
+        // unmask later secrets.
+        if raw[start..].contains(&0) {
+            let mut flat_qp = raw.to_vec();
+            mask_json_flat_fallback(&mut flat_qp, start, matcher, false);
+            for (o, &f) in out.iter_mut().zip(flat_qp.iter()) {
+                if f == b'*' {
+                    *o = b'*';
+                }
             }
         }
     }
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatObjState {
+    KeyOrEnd,
+    Colon,
+    Value,
+    CommaOrEnd,
+}
+
 enum JsonFlatFrameKind {
-    Object(Option<std::rc::Rc<str>>),
+    Object {
+        key: Option<std::rc::Rc<str>>,
+        state: FlatObjState,
+    },
     Array {
         key: Option<std::rc::Rc<str>>,
         index: usize,
+        expect_value: bool,
+        last_str_matched_leaf: bool,
     },
 }
 
@@ -7899,7 +8040,7 @@ fn matches_flat_v1_suffix(
         }
         let frame = &frames[idx];
         match &frame.kind {
-            JsonFlatFrameKind::Object(Some(k)) => {
+            JsonFlatFrameKind::Object { key: Some(k), .. } => {
                 let added = if rev_segs.is_empty() {
                     k.len()
                 } else {
@@ -7912,8 +8053,8 @@ fn matches_flat_v1_suffix(
                 rev_segs.push(std::borrow::Cow::Borrowed(k.as_ref()));
                 total += added;
             }
-            JsonFlatFrameKind::Object(None) => {}
-            JsonFlatFrameKind::Array { key, index } => {
+            JsonFlatFrameKind::Object { key: None, .. } => {}
+            JsonFlatFrameKind::Array { key, index, .. } => {
                 let idx_str = index.to_string();
                 let added = if rev_segs.is_empty() {
                     idx_str.len()
@@ -8019,40 +8160,304 @@ fn matches_flat_v2_suffix(
     matcher.matches(buf)
 }
 
-/// Iterative `O(N)` path-aware fallback JSON redactor used when nesting depth
-/// (>128), trailing garbage/NDJSON, or earlier malformed syntax prevents full
-/// recursive JSON parsing from reaching later `"key": value` pairs or indexed
-/// array elements (`json.passwords.0`, `json.users.0.token`, `array.array`).
-fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMatcher) {
+/// Iterative `O(N)` path-aware fallback JSON redactor mirroring
+/// `variables/json.rs::salvage_json_body`'s explicit `ObjState` / `Arr` state
+/// machine so deep nesting (>128), trailing garbage/NDJSON, or earlier syntax
+/// errors keep exact V1/V2 path and array-index parity with `json.rs`.
+fn mask_json_flat_fallback(
+    out: &mut [u8],
+    mut i: usize,
+    matcher: &SanitiseArgMatcher,
+    allow_nul_colon_key: bool,
+) {
     let mut frames: Vec<JsonFlatFrame> = Vec::new();
     let mut last_named: Option<usize> = None;
     let mut v2 = crate::variables::V2Names::default();
     let mut v2_pushed: Vec<bool> = Vec::new();
     let mut pending_key: Option<std::rc::Rc<str>> = None;
     let mut scratch = String::new();
-    let advance_array_index = |frames: &mut [JsonFlatFrame]| {
+
+    let finish_value = |frames: &mut [JsonFlatFrame],
+                        pending_key: &mut Option<std::rc::Rc<str>>| {
+        *pending_key = None;
+        match frames.last_mut().map(|f| &mut f.kind) {
+            Some(JsonFlatFrameKind::Object { state, .. }) => {
+                *state = FlatObjState::CommaOrEnd;
+            }
+            Some(JsonFlatFrameKind::Array {
+                index,
+                expect_value,
+                last_str_matched_leaf,
+                ..
+            }) => {
+                *index += 1;
+                *expect_value = false;
+                *last_str_matched_leaf = false;
+            }
+            None => {}
+        }
+    };
+
+    let pop_frame = |frames: &mut Vec<JsonFlatFrame>,
+                     last_named: &mut Option<usize>,
+                     v2: &mut crate::variables::V2Names,
+                     v2_pushed: &mut Vec<bool>,
+                     pending_key: &mut Option<std::rc::Rc<str>>| {
+        if let Some(popped) = frames.pop() {
+            *last_named = popped.prev_last_named;
+        }
+        if v2_pushed.pop() == Some(true) {
+            v2.end();
+        }
+        if frames.is_empty() {
+            v2.current = None;
+        }
+        finish_value(frames, pending_key);
+    };
+
+    let key_matches = |key_raw: &str,
+                       frames: &[JsonFlatFrame],
+                       last_named: Option<usize>,
+                       v2: &crate::variables::V2Names,
+                       scratch: &mut String|
+     -> bool {
+        if matcher.matches(key_raw) {
+            return true;
+        }
+        if wafi_common::find::byte(0, key_raw.as_bytes()).is_some_and(|nul_pos| {
+            let prefix = &key_raw[..nul_pos];
+            matcher.matches(prefix)
+                || matches_flat_v1_suffix(frames, last_named, Some(prefix), matcher, scratch)
+        }) {
+            return true;
+        }
+        matches_flat_v1_suffix(frames, last_named, Some(key_raw), matcher, scratch)
+            || matches_flat_v2_suffix(v2, matcher, scratch)
+    };
+
+    loop {
+        i = skip_json_trivia_lenient(out, i);
+        if i >= out.len() {
+            break;
+        }
+        let b = out[i];
+
+        // Object key / colon / comma / value state handling (matching `json.rs`).
         if let Some(JsonFlatFrame {
-            kind: JsonFlatFrameKind::Array { index, .. },
+            kind: JsonFlatFrameKind::Object { state, .. },
             ..
         }) = frames.last_mut()
         {
-            *index += 1;
+            match *state {
+                FlatObjState::KeyOrEnd => {
+                    if b == b'}' {
+                        i += 1;
+                        pop_frame(
+                            &mut frames,
+                            &mut last_named,
+                            &mut v2,
+                            &mut v2_pushed,
+                            &mut pending_key,
+                        );
+                        continue;
+                    }
+                    if matches!(b, b',' | b']' | b':') {
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        let Some((key_end, after_str)) =
+                            find_lenient_json_string_end(out, i + 1, b, allow_nul_colon_key)
+                        else {
+                            break;
+                        };
+                        let key_raw: std::rc::Rc<str> = std::rc::Rc::from(fold_key(
+                            &unescape_json_string(&out[i + 1..key_end]),
+                        ));
+                        v2.current = Some(std::rc::Rc::clone(&key_raw));
+                        pending_key = Some(key_raw);
+                        *state = FlatObjState::Colon;
+                        i = after_str;
+                        continue;
+                    }
+                    if b != b'{' && b != b'[' {
+                        let start = i;
+                        while i < out.len()
+                            && out[i] > 0x20
+                            && !matches!(
+                                out[i],
+                                b':' | b',' | b'}' | b']' | b'{' | b'[' | b'"' | b'\''
+                            )
+                            && !(out[i] == b'/'
+                                && out.get(i + 1).is_some_and(|&c| c == b'/' || c == b'*'))
+                        {
+                            i += 1;
+                        }
+                        if i > start {
+                            let key_raw: std::rc::Rc<str> = std::rc::Rc::from(fold_key(
+                                &String::from_utf8_lossy(&out[start..i]),
+                            ));
+                            v2.current = Some(std::rc::Rc::clone(&key_raw));
+                            pending_key = Some(key_raw);
+                            *state = FlatObjState::Colon;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    // Stray `{` or `[` in `KeyOrEnd`: fall through to value
+                    // parsing so nested keys inside it are still inspected.
+                }
+                FlatObjState::Colon => {
+                    if b == b':' {
+                        i += 1;
+                        *state = FlatObjState::Value;
+                    } else if b == b',' {
+                        i += 1;
+                        pending_key = None;
+                        *state = FlatObjState::KeyOrEnd;
+                    } else if b == b'}' {
+                        pending_key = None;
+                        *state = FlatObjState::KeyOrEnd;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                FlatObjState::CommaOrEnd => {
+                    if b == b',' {
+                        i += 1;
+                        *state = FlatObjState::KeyOrEnd;
+                    } else if b == b'}' {
+                        i += 1;
+                        pop_frame(
+                            &mut frames,
+                            &mut last_named,
+                            &mut v2,
+                            &mut v2_pushed,
+                            &mut pending_key,
+                        );
+                    } else if b == b'"'
+                        || b == b'\''
+                        || b.is_ascii_alphabetic()
+                        || b == b'_'
+                        || b == b'$'
+                    {
+                        *state = FlatObjState::KeyOrEnd;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                FlatObjState::Value => {
+                    if b == b'}' {
+                        pending_key = None;
+                        *state = FlatObjState::KeyOrEnd;
+                        continue;
+                    }
+                    if b == b',' {
+                        i += 1;
+                        pending_key = None;
+                        *state = FlatObjState::KeyOrEnd;
+                        continue;
+                    }
+                    if b == b']' || b == b':' {
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(ref key_raw) = pending_key {
+                        if key_matches(key_raw, &frames, last_named, &v2, &mut scratch) {
+                            i = mask_json_value_flat(out, i, allow_nul_colon_key);
+                            finish_value(&mut frames, &mut pending_key);
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else if let Some(JsonFlatFrame {
+            kind:
+                JsonFlatFrameKind::Array {
+                    expect_value,
+                    last_str_matched_leaf,
+                    ..
+                },
+            ..
+        }) = frames.last_mut()
+        {
+            if b == b']' {
+                i += 1;
+                pop_frame(
+                    &mut frames,
+                    &mut last_named,
+                    &mut v2,
+                    &mut v2_pushed,
+                    &mut pending_key,
+                );
+                continue;
+            }
+            if !*expect_value {
+                if b == b',' {
+                    i += 1;
+                    *expect_value = true;
+                    *last_str_matched_leaf = false;
+                } else if b == b':' && *last_str_matched_leaf {
+                    // Defense-in-depth for `"password": value` appearing inside
+                    // unclosed `[` brackets (e.g. `{"a":[[[[... "password":"S"}`):
+                    // skip ONLY trivia and extra `:` (never `]`), and only mask
+                    // and advance array index when a real value actually follows.
+                    *last_str_matched_leaf = false;
+                    let mut val_start = i + 1;
+                    loop {
+                        val_start = skip_json_trivia_lenient(out, val_start);
+                        if out.get(val_start) == Some(&b':') {
+                            val_start += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let starts_value = out.get(val_start).is_some_and(|&c| {
+                        matches!(c, b'"' | b'\'' | b'{' | b'[' | b'-' | b'0'..=b'9')
+                            || c.is_ascii_alphabetic()
+                    });
+                    if starts_value {
+                        i = mask_json_value_flat(out, val_start, allow_nul_colon_key);
+                        finish_value(&mut frames, &mut pending_key);
+                    } else {
+                        i = val_start;
+                    }
+                } else if matches!(b, b'{' | b'[' | b'"' | b'\'' | b'-' | b'0'..=b'9')
+                    || b.is_ascii_alphabetic()
+                {
+                    *expect_value = true;
+                    *last_str_matched_leaf = false;
+                } else {
+                    *last_str_matched_leaf = false;
+                    i += 1;
+                }
+                continue;
+            }
+            if matches!(b, b',' | b'}' | b':') {
+                i += 1;
+                continue;
+            }
+        } else if matches!(b, b',' | b'}' | b']' | b':') {
+            i += 1;
+            continue;
         }
-    };
-    while i < out.len() {
+
+        // Parse one JSON value (`{`, `[`, string, or primitive).
         let in_array = matches!(
             frames.last().map(|f| &f.kind),
             Some(JsonFlatFrameKind::Array { .. })
         );
-        match out[i] {
+        match b {
             b'{' => {
                 if in_array
                     && (matches_flat_v1_suffix(&frames, last_named, None, matcher, &mut scratch)
                         || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
                 {
-                    i = mask_json_value_flat(out, i);
-                    advance_array_index(&mut frames);
-                    pending_key = None;
+                    i = mask_json_value_flat(out, i, allow_nul_colon_key);
+                    finish_value(&mut frames, &mut pending_key);
                     continue;
                 }
                 let pushed = v2.start_map();
@@ -8061,9 +8466,8 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                     if frames.is_empty() {
                         v2.current = None;
                     }
-                    i = mask_json_value_flat(out, i);
-                    advance_array_index(&mut frames);
-                    pending_key = None;
+                    i = mask_json_value_flat(out, i, allow_nul_colon_key);
+                    finish_value(&mut frames, &mut pending_key);
                     continue;
                 }
                 v2_pushed.push(pushed);
@@ -8072,7 +8476,10 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                 let prev_last_named = last_named;
                 let idx = frames.len();
                 frames.push(JsonFlatFrame {
-                    kind: JsonFlatFrameKind::Object(obj_key),
+                    kind: JsonFlatFrameKind::Object {
+                        key: obj_key,
+                        state: FlatObjState::KeyOrEnd,
+                    },
                     prev_last_named,
                 });
                 if is_named {
@@ -8085,9 +8492,8 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                     && (matches_flat_v1_suffix(&frames, last_named, None, matcher, &mut scratch)
                         || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
                 {
-                    i = mask_json_value_flat(out, i);
-                    advance_array_index(&mut frames);
-                    pending_key = None;
+                    i = mask_json_value_flat(out, i, allow_nul_colon_key);
+                    finish_value(&mut frames, &mut pending_key);
                     continue;
                 }
                 let arr_key = pending_key.take();
@@ -8119,8 +8525,8 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                     if frames.is_empty() {
                         v2.current = None;
                     }
-                    i = mask_json_value_flat(out, i);
-                    advance_array_index(&mut frames);
+                    i = mask_json_value_flat(out, i, allow_nul_colon_key);
+                    finish_value(&mut frames, &mut pending_key);
                     continue;
                 }
                 v2_pushed.push(true);
@@ -8130,63 +8536,16 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                     kind: JsonFlatFrameKind::Array {
                         key: arr_key,
                         index: 0,
+                        expect_value: true,
+                        last_str_matched_leaf: false,
                     },
                     prev_last_named,
                 });
                 last_named = Some(idx);
                 i += 1;
             }
-            b'}' => {
-                // Only pop matching Object frames (matching `json.rs`, which
-                // ignores stray `}` inside arrays).
-                if matches!(
-                    frames.last().map(|f| &f.kind),
-                    Some(JsonFlatFrameKind::Object(_))
-                ) {
-                    if let Some(popped) = frames.pop() {
-                        last_named = popped.prev_last_named;
-                    }
-                    if v2_pushed.pop() == Some(true) {
-                        v2.end();
-                    }
-                    if frames.is_empty() {
-                        v2.current = None;
-                    }
-                    advance_array_index(&mut frames);
-                    pending_key = None;
-                }
-                i += 1;
-            }
-            b']' => {
-                // Only pop matching Array frames (matching `json.rs`, which
-                // ignores stray `]` inside objects).
-                if matches!(
-                    frames.last().map(|f| &f.kind),
-                    Some(JsonFlatFrameKind::Array { .. })
-                ) {
-                    if let Some(popped) = frames.pop() {
-                        last_named = popped.prev_last_named;
-                    }
-                    if v2_pushed.pop() == Some(true) {
-                        v2.end();
-                    }
-                    if frames.is_empty() {
-                        v2.current = None;
-                    }
-                    advance_array_index(&mut frames);
-                    pending_key = None;
-                }
-                i += 1;
-            }
-            b',' => {
-                pending_key = None;
-                i += 1;
-            }
             b'"' | b'\'' => {
-                let quote = out[i];
-                let expecting_key = !in_array && pending_key.is_none();
-                let Some((key_end, after_str)) =
-                    find_lenient_json_string_end(out, i + 1, quote, expecting_key)
+                let Some((str_end, after_str)) = find_lenient_json_string_end(out, i + 1, b, false)
                 else {
                     if in_array
                         && (matches_flat_v1_suffix(
@@ -8203,94 +8562,61 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                     }
                     break;
                 };
-                let after_key = skip_json_trivia_lenient(out, after_str);
-                if !in_array && out.get(after_key) == Some(&b':') {
-                    let key_raw: std::rc::Rc<str> =
-                        std::rc::Rc::from(fold_key(&unescape_json_string(&out[i + 1..key_end])));
-                    let leaf_matched = matcher.matches(&key_raw);
-                    let nul_matched = !leaf_matched
-                        && wafi_common::find::byte(0, key_raw.as_bytes()).is_some_and(|nul_pos| {
-                            let prefix = &key_raw[..nul_pos];
-                            matcher.matches(prefix)
-                                || matches_flat_v1_suffix(
-                                    &frames,
-                                    last_named,
-                                    Some(prefix),
-                                    matcher,
-                                    &mut scratch,
-                                )
-                        });
-                    v2.current = Some(std::rc::Rc::clone(&key_raw));
-                    // Skip extra `:` and stray `]` noise before the value,
-                    // matching `json.rs::salvage_json_tail`'s `ObjState::Value`.
-                    let val_start = skip_obj_value_noise(out, after_key + 1);
-                    if (leaf_matched
-                        || nul_matched
-                        || matches_flat_v1_suffix(
-                            &frames,
-                            last_named,
-                            Some(&key_raw),
-                            matcher,
-                            &mut scratch,
-                        )
-                        || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
-                        && val_start < out.len()
-                    {
-                        i = mask_json_value_flat(out, val_start);
-                        pending_key = None;
-                        continue;
+                // Root-level defense-in-depth for bare `"key": value` outside
+                // any `{...}` container (e.g. after stray `}`).
+                if frames.is_empty() {
+                    let after_key = skip_json_trivia_lenient(out, after_str);
+                    if out.get(after_key) == Some(&b':') {
+                        let key_raw = fold_key(&unescape_json_string(&out[i + 1..str_end]));
+                        let matched = matcher.matches(&key_raw)
+                            || wafi_common::find::byte(0, key_raw.as_bytes())
+                                .is_some_and(|nul_pos| matcher.matches(&key_raw[..nul_pos]));
+                        if matched {
+                            i = mask_json_value_flat(out, after_key + 1, allow_nul_colon_key);
+                            continue;
+                        }
                     }
-                    pending_key = Some(key_raw);
-                    i = val_start;
-                    continue;
                 }
-                // Defense-in-depth for `"key": value` appearing inside unclosed
-                // `[` brackets (e.g. `{"a":[[[[... "password":"SECRET"}`):
-                // compute leaf-key match before potentially masking the element
-                // itself as an array item.
-                let array_colon_leaf_match = in_array && out.get(after_key) == Some(&b':') && {
-                    let key_raw = fold_key(&unescape_json_string(&out[i + 1..key_end]));
-                    matcher.matches(&key_raw)
-                        || wafi_common::find::byte(0, key_raw.as_bytes())
-                            .is_some_and(|nul_pos| matcher.matches(&key_raw[..nul_pos]))
+                let leaf_match_for_array = in_array && {
+                    let after_key = skip_json_trivia_lenient(out, after_str);
+                    out.get(after_key) == Some(&b':') && {
+                        let key_raw = fold_key(&unescape_json_string(&out[i + 1..str_end]));
+                        matcher.matches(&key_raw)
+                            || wafi_common::find::byte(0, key_raw.as_bytes())
+                                .is_some_and(|nul_pos| matcher.matches(&key_raw[..nul_pos]))
+                    }
                 };
                 if in_array
                     && (matches_flat_v1_suffix(&frames, last_named, None, matcher, &mut scratch)
                         || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
                 {
-                    for slot in &mut out[i + 1..key_end] {
+                    for slot in &mut out[i + 1..str_end] {
                         *slot = b'*';
                     }
                 }
-                advance_array_index(&mut frames);
-                pending_key = None;
-                if array_colon_leaf_match {
-                    let val_start = skip_obj_value_noise(out, after_key + 1);
-                    if val_start < out.len() {
-                        i = mask_json_value_flat(out, val_start);
-                        advance_array_index(&mut frames);
-                        continue;
+                finish_value(&mut frames, &mut pending_key);
+                if leaf_match_for_array {
+                    if let Some(JsonFlatFrame {
+                        kind:
+                            JsonFlatFrameKind::Array {
+                                last_str_matched_leaf,
+                                ..
+                            },
+                        ..
+                    }) = frames.last_mut()
+                    {
+                        *last_str_matched_leaf = true;
                     }
                 }
                 i = after_str;
-            }
-            b'/' if out.get(i + 1).is_some_and(|&c| c == b'/' || c == b'*') => {
-                i = skip_json_trivia_lenient(out, i);
-            }
-            b if b <= 0x20 || b == b':' => {
-                i += 1;
-            }
-            0xEF if out[i..].starts_with(&[0xEF, 0xBB, 0xBF]) => {
-                i += 3;
             }
             _ => {
                 if in_array
                     && (matches_flat_v1_suffix(&frames, last_named, None, matcher, &mut scratch)
                         || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
                 {
-                    i = mask_json_value_flat(out, i);
-                    advance_array_index(&mut frames);
-                    pending_key = None;
+                    i = mask_json_value_flat(out, i, allow_nul_colon_key);
+                    finish_value(&mut frames, &mut pending_key);
                     continue;
                 }
                 let start = i;
@@ -8304,42 +8630,19 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                 {
                     i += 1;
                 }
-                // Unquoted object key (`{password:"SECRET"}`), matching
-                // `json.rs::salvage_json_tail`.
-                let after_tok = skip_json_trivia_lenient(out, i);
-                if !in_array && i > start && out.get(after_tok) == Some(&b':') {
-                    let key_raw: std::rc::Rc<str> =
-                        std::rc::Rc::from(fold_key(&String::from_utf8_lossy(&out[start..i])));
-                    let leaf_matched = matcher.matches(&key_raw);
-                    v2.current = Some(std::rc::Rc::clone(&key_raw));
-                    let val_start = skip_obj_value_noise(out, after_tok + 1);
-                    if (leaf_matched
-                        || matches_flat_v1_suffix(
-                            &frames,
-                            last_named,
-                            Some(&key_raw),
-                            matcher,
-                            &mut scratch,
-                        )
-                        || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
-                        && val_start < out.len()
-                    {
-                        i = mask_json_value_flat(out, val_start);
-                        pending_key = None;
-                        continue;
+                if frames.is_empty() && i > start {
+                    let after_tok = skip_json_trivia_lenient(out, i);
+                    if out.get(after_tok) == Some(&b':') {
+                        let key_raw = fold_key(&String::from_utf8_lossy(&out[start..i]));
+                        if matcher.matches(&key_raw) {
+                            i = mask_json_value_flat(out, after_tok + 1, allow_nul_colon_key);
+                            continue;
+                        }
                     }
-                    pending_key = Some(key_raw);
-                    i = val_start;
-                    continue;
                 }
-                // Non-key primitive token consumed: clear `pending_key` so a
-                // subsequent comma-less key (including `"password\x00:"...`)
-                // is recognized in key position.
                 if i > start {
-                    advance_array_index(&mut frames);
-                }
-                pending_key = None;
-                if i == start {
+                    finish_value(&mut frames, &mut pending_key);
+                } else {
                     i += 1;
                 }
             }
@@ -8347,23 +8650,10 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
     }
 }
 
-/// Skip JSON trivia plus stray `:` and `]` noise between an object key's `:`
-/// and its value, matching `variables/json.rs::salvage_json_tail` (`ObjState::Value`).
-fn skip_obj_value_noise(bytes: &[u8], mut i: usize) -> usize {
-    loop {
-        i = skip_json_trivia_lenient(bytes, i);
-        if matches!(bytes.get(i), Some(b':' | b']')) {
-            i += 1;
-        } else {
-            return i;
-        }
-    }
-}
-
 /// Mask a single JSON value (double- or single-quoted string, primitive, or
 /// balanced `{...}`/`[...]`, tolerating JSON5/lenient comments and NUL trivia)
 /// iteratively with O(1) recursion depth.
-fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
+fn mask_json_value_flat(out: &mut [u8], start: usize, allow_nul_colon_key: bool) -> usize {
     let start = skip_json_trivia_lenient(out, start);
     match out.get(start).copied() {
         Some(q @ (b'"' | b'\'')) => match find_lenient_json_string_end(out, start + 1, q, false) {
@@ -8393,7 +8683,12 @@ fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
                 let expecting_key = in_obj && !after_colon;
                 match out[i] {
                     q @ (b'"' | b'\'') => {
-                        match find_lenient_json_string_end(out, i + 1, q, expecting_key) {
+                        match find_lenient_json_string_end(
+                            out,
+                            i + 1,
+                            q,
+                            expecting_key && allow_nul_colon_key,
+                        ) {
                             Some((end, after_str)) => {
                                 let after = skip_json_trivia_lenient(out, after_str);
                                 let is_obj_key = expecting_key && out.get(after) == Some(&b':');

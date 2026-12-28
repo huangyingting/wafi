@@ -378,6 +378,28 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
 /// Unterminated strings at EOF are deliberately NOT emitted so bodies cut off
 /// by `SecRequestBodyLimitAction ProcessPartial` preserve v3 behavior.
 fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
+    let nul_colon_triggered = salvage_json_body_pass(body, flattener, true, None);
+    if nul_colon_triggered {
+        // An early `\x00:` key termination can orphan a quote-closed key's
+        // closing `"` (`{"a\x00:":1,"1":"' OR 1=1 --"}`) and invert quote
+        // parity for all subsequent fields. Run a second quote-parity-
+        // preserving pass without `\x00:` truncation and emit any fields not
+        // already captured by Pass 1.
+        let existing: std::collections::HashSet<(String, String)> = flattener
+            .args
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let _ = salvage_json_body_pass(body, flattener, false, Some(&existing));
+    }
+}
+
+fn salvage_json_body_pass(
+    body: &[u8],
+    flattener: &mut Flattener<'_>,
+    allow_nul_colon: bool,
+    existing: Option<&std::collections::HashSet<(String, String)>>,
+) -> bool {
     enum ObjState {
         KeyOrEnd,
         Colon,
@@ -399,8 +421,9 @@ fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
 
     let skip_existing = flattener.emitted;
     let mut seen = 0usize;
+    let mut nul_colon_triggered = false;
 
-    // Reset path/v2 state left dirty by the failed strict parse.
+    // Reset path/v2 state left dirty by the failed strict parse (or Pass 1).
     flattener.path.clear();
     flattener.path.push_str("json");
     if let Some(v2) = flattener.v2.as_mut() {
@@ -426,13 +449,19 @@ fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
             Some(v2) => v2.name_len(),
             None => flattener.path.len(),
         };
-        if !flattener.budget.charge(name_len, value.len()) {
-            return false;
-        }
         let name = match &flattener.v2 {
             Some(v2) => v2.name(),
             None => flattener.path.clone(),
         };
+        if let Some(set) = existing {
+            if set.contains(&(name.clone(), value.clone())) {
+                *seen += 1;
+                return true;
+            }
+        }
+        if !flattener.budget.charge(name_len, value.len()) {
+            return false;
+        }
         flattener.room -= 1;
         flattener.args.add(name, value);
         *seen += 1;
@@ -505,7 +534,12 @@ fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
                         continue;
                     }
                     let key = if b == b'"' || b == b'\'' {
-                        match parse_lenient_json_string(body, &mut pos, true) {
+                        match parse_lenient_json_string(
+                            body,
+                            &mut pos,
+                            allow_nul_colon,
+                            &mut nul_colon_triggered,
+                        ) {
                             Some(k) => k,
                             None => break,
                         }
@@ -677,7 +711,9 @@ fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
                 });
             }
             b'"' | b'\'' => {
-                let Some(val) = parse_lenient_json_string(body, &mut pos, false) else {
+                let mut ignored = false;
+                let Some(val) = parse_lenient_json_string(body, &mut pos, false, &mut ignored)
+                else {
                     break;
                 };
                 if !emit_scalar(flattener, &mut seen, val) {
@@ -724,6 +760,7 @@ fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
             }
         }
     }
+    nul_colon_triggered
 }
 
 /// Skip whitespace, raw control bytes (`0x00..=0x20`), UTF-8 BOMs, and `//` /
@@ -786,7 +823,12 @@ fn parse_hex4(body: &[u8], pos: usize) -> Option<u16> {
 /// followed only by control/whitespace bytes and `:` terminates the key before
 /// `:`, matching C-string-terminating backend parsers; every byte is visited
 /// at most once so NUL runs remain strictly `O(N)`.
-fn parse_lenient_json_string(body: &[u8], pos: &mut usize, in_key: bool) -> Option<String> {
+fn parse_lenient_json_string(
+    body: &[u8],
+    pos: &mut usize,
+    in_key: bool,
+    nul_colon_triggered: &mut bool,
+) -> Option<String> {
     let quote = body[*pos];
     *pos += 1;
     let mut out = String::new();
@@ -802,6 +844,7 @@ fn parse_lenient_json_string(body: &[u8], pos: &mut usize, in_key: bool) -> Opti
                 j += 1;
             }
             if body.get(j) == Some(&b':') {
+                *nul_colon_triggered = true;
                 *pos = j;
                 return Some(out);
             }

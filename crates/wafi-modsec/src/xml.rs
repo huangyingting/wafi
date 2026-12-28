@@ -302,6 +302,17 @@ fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r')
 }
 
+/// Whether `slice` begins with a W3C XML 1.0 §2.8 DTD markup declaration
+/// (`<!ELEMENT`, `<!ATTLIST`, `<!ENTITY`, `<!NOTATION`) followed by XML space.
+fn is_xml_dtd_markup_decl(slice: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[b"<!ELEMENT", b"<!ATTLIST", b"<!ENTITY", b"<!NOTATION"];
+    PREFIXES.iter().any(|p| {
+        slice.len() > p.len()
+            && slice[..p.len()].eq_ignore_ascii_case(p)
+            && is_space(slice[p.len()])
+    })
+}
+
 /// Reads a document's events.
 pub struct Reader<'a> {
     input: &'a [u8],
@@ -310,6 +321,9 @@ pub struct Reader<'a> {
     open: Vec<&'a [u8]>,
     /// An empty element's end, sent after its start.
     pending_end: Option<&'a [u8]>,
+    /// Whether any start element has been seen (used to confine `<!DOCTYPE`
+    /// to the XML 1.0 §2.8 prolog).
+    seen_element: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -320,6 +334,7 @@ impl<'a> Reader<'a> {
             pos: 0,
             open: Vec::new(),
             pending_end: None,
+            seen_element: false,
         }
     }
 
@@ -385,6 +400,13 @@ impl<'a> Reader<'a> {
         let input = self.input;
         let rest = &input[start + 1..];
         if rest.starts_with(b"!--") {
+            // HTML5 abrupt-closing empty comments (`<!-->` and `<!--->`) are
+            // invalid XML 1.0 §2.5 comments (`--` before `>`). Reject them so
+            // `salvage_xml_tail` closes them immediately instead of swallowing
+            // smuggled elements up to a later `-->`.
+            if rest.starts_with(b"!-->") || rest.starts_with(b"!--->") {
+                return Err(self.error(start, "a comment with invalid `--`"));
+            }
             let end = self
                 .find(start + 4, b"-->")
                 .ok_or(self.error(start, "a comment never closed"))?;
@@ -400,52 +422,155 @@ impl<'a> Reader<'a> {
             return Ok(Event::CData(&input[body..end]));
         }
         if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"!DOCTYPE") {
+            if !self.open.is_empty() || self.seen_element {
+                return Err(self.error(start, "a DOCTYPE outside the prolog"));
+            }
             let body = start + 9;
-            // White space, then the root element's name.
-            let named = input.get(body).is_some_and(|&b| is_space(b))
-                && input[body..]
-                    .iter()
-                    .find(|&&b| !is_space(b))
-                    .is_some_and(|&b| !matches!(b, b'>' | b'[' | b'"' | b'\''));
-            if !named {
+            // White space, then the root element's name (XML 1.0 §2.8).
+            if !input.get(body).is_some_and(|&b| is_space(b)) {
                 return Err(self.error(start, "a DOCTYPE without a name"));
             }
-            // To the `>` outside quotes and the internal subset's brackets,
-            // skipping W3C XML 1.0 internal-subset comments (`<!--...-->`) and
-            // processing instructions (`<?...?>`) when `depth > 0`.
-            let (mut quote, mut depth) = (None, 0usize);
             let mut i = body;
+            while i < input.len() && is_space(input[i]) {
+                i += 1;
+            }
+            let name_start = i;
+            while i < input.len()
+                && !is_space(input[i])
+                && !matches!(input[i], b'>' | b'[' | b']' | b'"' | b'\'' | b'<')
+            {
+                i += 1;
+            }
+            if i == name_start {
+                return Err(self.error(start, "a DOCTYPE without a name"));
+            }
+            // Optional ExternalID (`SYSTEM SystemLiteral` | `PUBLIC PubidLiteral SystemLiteral`)
+            // before an optional `[...]` internal subset and `>`. Bare quotes
+            // without `SYSTEM`/`PUBLIC` (e.g. `<!DOCTYPE r "><q>...</q>"`) are
+            // rejected so lenient salvage inspects any HTML5-smuggled markup.
+            let mut allowed_quotes: u8 = 0;
+            let mut seen_ext_id = false;
+            let mut seen_subset = false;
             while i < input.len() {
-                if depth > 0 && quote.is_none() {
-                    if input[i..].starts_with(b"<!--") {
-                        let end = self
-                            .find(i + 4, b"-->")
-                            .ok_or(self.error(start, "a comment in DOCTYPE never closed"))?;
-                        i = end + 3;
-                        continue;
-                    }
-                    if input[i..].starts_with(b"<?") {
-                        let end = self.find(i + 2, b"?>").ok_or(
-                            self.error(start, "a processing instruction in DOCTYPE never closed"),
-                        )?;
-                        i = end + 2;
-                        continue;
-                    }
+                while i < input.len() && is_space(input[i]) {
+                    i += 1;
+                }
+                if i >= input.len() {
+                    break;
                 }
                 let b = input[i];
-                match (quote, b) {
-                    (Some(q), _) if b == q => quote = None,
-                    (Some(_), _) => {}
-                    (None, b'"' | b'\'') => quote = Some(b),
-                    (None, b'[') => depth += 1,
-                    (None, b']') => depth = depth.saturating_sub(1),
-                    (None, b'>') if depth == 0 => {
-                        self.pos = i + 1;
-                        return Ok(Event::DocType(&input[body..i]));
+                if b == b'>' {
+                    if allowed_quotes > 0 {
+                        return Err(self.error(i, "incomplete external ID in DOCTYPE"));
                     }
-                    _ => {}
+                    self.pos = i + 1;
+                    return Ok(Event::DocType(&input[body..i]));
                 }
-                i += 1;
+                if !seen_subset && !seen_ext_id {
+                    if input[i..].starts_with(b"SYSTEM")
+                        && input.get(i + 6).is_some_and(|&c| is_space(c))
+                    {
+                        seen_ext_id = true;
+                        allowed_quotes = 1;
+                        i += 6;
+                        continue;
+                    }
+                    if input[i..].starts_with(b"PUBLIC")
+                        && input.get(i + 6).is_some_and(|&c| is_space(c))
+                    {
+                        seen_ext_id = true;
+                        allowed_quotes = 2;
+                        i += 6;
+                        continue;
+                    }
+                }
+                if !seen_subset && (b == b'"' || b == b'\'') {
+                    if allowed_quotes == 0 {
+                        return Err(self.error(i, "unexpected quote in DOCTYPE"));
+                    }
+                    allowed_quotes -= 1;
+                    let close = self
+                        .find(i + 1, &[b])
+                        .ok_or(self.error(start, "a DOCTYPE never closed"))?;
+                    i = close + 1;
+                    continue;
+                }
+                if !seen_subset && b == b'[' {
+                    if allowed_quotes > 0 {
+                        return Err(self.error(i, "incomplete external ID in DOCTYPE"));
+                    }
+                    seen_subset = true;
+                    i += 1;
+                    let mut depth = 1usize;
+                    let mut in_dtd_decl = false;
+                    let mut quote: Option<u8> = None;
+                    while i < input.len() && depth > 0 {
+                        if !in_dtd_decl && quote.is_none() {
+                            if input[i..].starts_with(b"<!--") {
+                                if input[i..].starts_with(b"<!-->")
+                                    || input[i..].starts_with(b"<!--->")
+                                {
+                                    return Err(self.error(i, "a comment with invalid `--`"));
+                                }
+                                let end = self.find(i + 4, b"-->").ok_or(
+                                    self.error(start, "a comment in DOCTYPE never closed"),
+                                )?;
+                                i = end + 3;
+                                continue;
+                            }
+                            if input[i..].starts_with(b"<?") {
+                                let end = self.find(i + 2, b"?>").ok_or(self.error(
+                                    start,
+                                    "a processing instruction in DOCTYPE never closed",
+                                ))?;
+                                i = end + 2;
+                                continue;
+                            }
+                            if is_xml_dtd_markup_decl(&input[i..]) {
+                                in_dtd_decl = true;
+                                i += 2;
+                                continue;
+                            }
+                            match input[i] {
+                                b'[' => {
+                                    depth += 1;
+                                    i += 1;
+                                    continue;
+                                }
+                                b']' => {
+                                    depth -= 1;
+                                    i += 1;
+                                    continue;
+                                }
+                                b'>' | b'<' | b'"' | b'\'' => {
+                                    return Err(self.error(i, "malformed DOCTYPE internal subset"));
+                                }
+                                _ => {
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        let ch = input[i];
+                        if let Some(q) = quote {
+                            if ch == q {
+                                quote = None;
+                            }
+                        } else if ch == b'"' || ch == b'\'' {
+                            quote = Some(ch);
+                        } else if ch == b'>' {
+                            in_dtd_decl = false;
+                        } else if ch == b'<' {
+                            return Err(self.error(i, "unclosed declaration in DOCTYPE"));
+                        }
+                        i += 1;
+                    }
+                    if depth > 0 || in_dtd_decl || quote.is_some() {
+                        return Err(self.error(start, "a DOCTYPE never closed"));
+                    }
+                    continue;
+                }
+                return Err(self.error(i, "invalid syntax in DOCTYPE"));
             }
             return Err(self.error(start, "a DOCTYPE never closed"));
         }
@@ -553,6 +678,7 @@ impl<'a> Reader<'a> {
             return Err(self.error(start, "a tag without a name"));
         }
         self.pos = end + 1;
+        self.seen_element = true;
         self.open.push(name);
         if empty {
             self.pending_end = Some(name);

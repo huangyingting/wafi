@@ -297,6 +297,25 @@ fn split_unquoted_commas(value: &str) -> (Vec<&str>, bool) {
     } else {
         parts.push(&value[start..]);
     }
+    if malformed {
+        // When quoting/parameter syntax is malformed (e.g. an unclosed `"`
+        // paired with a later parameter's opening `"` in
+        // `text/plain; x="unclosed, multipart/form-data; boundary="real"`),
+        // append quote-blind comma-split pieces alongside the quote-aware
+        // parts so body-processor routing and audit redaction see folded
+        // media types regardless of quote parity.
+        let mut extra = Vec::new();
+        for &part in &parts {
+            if part.contains(',') {
+                for piece in part.split(',') {
+                    if !parts.contains(&piece) && !extra.contains(&piece) {
+                        extra.push(piece);
+                    }
+                }
+            }
+        }
+        parts.extend(extra);
+    }
     (parts, malformed)
 }
 

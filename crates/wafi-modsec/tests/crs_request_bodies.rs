@@ -1245,3 +1245,186 @@ fn pass30_issue126_salvage_hardening_invariants() {
         );
     }
 }
+
+/// Pass-33 security-review regressions:
+/// - Alert 1: Quoted multipart boundary containing `;` (`boundary="real;x"`)
+///   must NOT be silently truncated to `"real"` — it returns `REQBODY_ERROR`
+///   and triggers `salvage_on_ct_headers` so `--real;x` parts are inspected.
+/// - Alert 2: An unclosed quote before a quoted parameter (`x="unclosed;
+///   boundary="real"`, `x="unclosed; charset="utf-16le"`, `text/plain;
+///   x="unclosed, multipart/form-data; boundary="real"`) must NOT pair with
+///   the later parameter's opening quote and shadow it.
+/// - Alert 3: Flooding 4,096 empty file-stub parts (~240 KB) in a salvaged
+///   multipart body must NOT exhaust `SalvageBudget::remaining_parts` and drop
+///   a trailing SQLi form field.
+/// - Alert 4: Out-of-prolog `<!DOCTYPE` inside elements, malformed/bare-quote
+///   DOCTYPEs (`<!DOCTYPE r "><q>...</q>"`, `<!DOCTYPE r ["><q>...</q>"`),
+///   `<!ENTITY a "unclosed ><q>...</q>">`, prolog DOCTYPE embedded `>`, and
+///   HTML5 `<!-->` / `<!--->` comments must never swallow SQLi elements.
+/// - Alert 5 (`json.rs` twin): Quote-closed JSON key containing `\x00:`
+///   (`{"a\x00:":1,"1":"' OR 1=1 --"}`) must not invert quote parity and drop
+///   subsequent fields in `salvage_json_body`.
+#[test]
+fn pass33_security_review_regressions() {
+    let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .canonicalize()
+        .expect("the repository");
+    let r = repo.display();
+    let p2_crs = ModSecurity::from_string(&format!(
+        "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+         Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
+         Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+         {TUNING}\n\
+         Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
+         SecRuleRemoveById 920420 920470 920480 920530 920620 921421 200002-200016\n"
+    ))
+    .expect("phase-2 CRS rules load");
+    let send_p2 = |ct: &str, body: &[u8]| -> (Option<u16>, Vec<String>) {
+        let mut tx = p2_crs.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        for (name, value) in [
+            ("Host", "app.test"),
+            (
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0",
+            ),
+            ("Accept", "*/*"),
+            ("Content-Type", ct),
+            ("Content-Length", &body.len().to_string()),
+        ] {
+            tx.add_request_header(name, value).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        let intervention = tx.intervention();
+        let rules = tx
+            .matched_rules()
+            .iter()
+            .chain(intervention.iter().flat_map(|i| &i.rule_ids))
+            .map(ToString::to_string)
+            .collect();
+        (intervention.map(|i| i.status), rules)
+    };
+
+    // Alert 1: Quoted boundary containing `;` (`boundary="real;x"`).
+    assert_blocked_by(
+        send_p2(
+            r#"multipart/form-data; boundary="real;x""#,
+            b"--real;x\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real;x--\r\n",
+        ),
+        "942100",
+        "A33-1: quoted boundary containing semicolon inspects --real;x part",
+    );
+
+    // Alert 2a: Unclosed quote pairing with quoted boundary's opening quote.
+    for (label, ct, body) in [
+        (
+            "A33-2a-simple: x=\"unclosed; boundary=\"real\"",
+            r#"multipart/form-data; x="unclosed; boundary="real""#,
+            b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n"
+                .as_slice(),
+        ),
+        (
+            "A33-2a-semi: x=\"unclosed; boundary=\"real;x\"",
+            r#"multipart/form-data; x="unclosed; boundary="real;x""#,
+            b"--real;x\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real;x--\r\n"
+                .as_slice(),
+        ),
+        (
+            "A33-2b-folded: text/plain; x=\"unclosed, multipart/form-data; boundary=\"real\"",
+            r#"text/plain; x="unclosed, multipart/form-data; boundary="real""#,
+            b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n"
+                .as_slice(),
+        ),
+    ] {
+        assert_blocked_by(send_p2(ct, body), "942100", label);
+    }
+
+    // Alert 2c: Unclosed quote pairing with quoted `charset="utf-16le"` (and folded media type).
+    let utf16le_xml: Vec<u8> = " <r><q>' and 1=1 --</q></r>"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for (label, ct) in [
+        (
+            "A33-2c-charset: unclosed quote before charset=\"utf-16le\"",
+            r#"application/xml; x="unclosed; charset="utf-16le""#,
+        ),
+        (
+            "A33-2c-folded: folded text/plain; x=\"unclosed, application/xml; charset=\"utf-16le\"",
+            r#"text/plain; x="unclosed, application/xml; charset="utf-16le""#,
+        ),
+    ] {
+        assert_blocked_by(send_p2(ct, &utf16le_xml), "942100", label);
+    }
+
+    // Alert 3: 4,096 empty file-stub parts must NOT starve `SalvageBudget::remaining_parts`.
+    let mut stub_flood = Vec::with_capacity(4100 * 64);
+    for _ in 0..4100 {
+        stub_flood.extend_from_slice(
+            b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\n\r\n",
+        );
+    }
+    stub_flood.extend_from_slice(
+        b"--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--B--\r\n",
+    );
+    assert_blocked_by(
+        send_p2("multipart/form-data; boundary=B; boundary=B", &stub_flood),
+        "942100",
+        "A33-3: 4100 file-stub parts cannot exhaust multipart salvage remaining_parts",
+    );
+
+    // Alert 4: Out-of-prolog DOCTYPE, bare quotes in DOCTYPE / subset,
+    // closed `<!ENTITY ... "unclosed ><q>...">`, prolog DOCTYPE embedded `>`,
+    // and HTML5 abrupt comments `<!-->` / `<!--->`.
+    for (label, body) in [
+        (
+            "A33-4a-in-elem: <!DOCTYPE inside open element",
+            br#"<root><!DOCTYPE r [<!-- <q>' and 1=1 --</q> -->]></root>"#.as_slice(),
+        ),
+        (
+            "A33-4b-bare-quote: bare quote in prolog DOCTYPE",
+            br#"<!DOCTYPE r "><q>' and 1=1 --</q><t>"</t><root/>"#.as_slice(),
+        ),
+        (
+            "A33-4c-subset-quote: bare quote inside DOCTYPE internal subset",
+            br#"<!DOCTYPE r ["><q>' and 1=1 --</q><t>"</t>"#.as_slice(),
+        ),
+        (
+            "A33-4d-entity-gt: closed <!ENTITY> with embedded > before tag",
+            br#"<!DOCTYPE r [<!ENTITY a "unclosed ><q>' and 1=1 --</q>"><r/>"#.as_slice(),
+        ),
+        (
+            "A33-4e-prolog-comment-gt: valid prolog DOCTYPE with embedded > inside comment",
+            br#"<!DOCTYPE r [<!-- ><q>' and 1=1 --</q>-->]><r/>"#.as_slice(),
+        ),
+        (
+            "A33-4f-html5-comment-1: HTML5 abrupt comment <!-->",
+            br#"<r><!--><q>' and 1=1 --</q>--></r>"#.as_slice(),
+        ),
+        (
+            "A33-4f-html5-comment-2: HTML5 abrupt comment <!--->",
+            br#"<r><!---><q>' and 1=1 --</q>--></r>"#.as_slice(),
+        ),
+    ] {
+        assert_blocked_by(
+            send(false, "/api/xml", "application/xml", body),
+            "942100",
+            label,
+        );
+    }
+
+    // Alert 5 (json.rs twin): Quote-closed key with `\x00:` must not invert
+    // quote parity and hide subsequent SQLi values in `salvage_json_body`.
+    assert_blocked_by(
+        send(
+            false,
+            "/api/json",
+            "application/json",
+            b"{\"a\x00:\":1,\"1\":\"' OR 1=1 --\"}",
+        ),
+        "942100",
+        "A33-5-json: quote-closed key containing NUL+colon preserves quote parity",
+    );
+}
