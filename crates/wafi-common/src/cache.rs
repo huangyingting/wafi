@@ -558,7 +558,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         if self.add_weight(weight, freed) > self.capacity {
             // This shard ran dry, or other insertions came between: the
             // other shards in turn, one lock at a time.
-            self.evict_elsewhere(&mut dropped);
+            self.evict_elsewhere(shard, &mut dropped);
         }
     }
 
@@ -573,12 +573,21 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
     }
 
     /// Evict from shards in turn until the weight fits, or every shard has
-    /// run dry.
+    /// run dry: the other shards first, the inserting shard `own` last.
+    /// Its own shard ran dry before the entry just set joined it, so
+    /// evicting there first would drop that entry (the only one, or the
+    /// newest, of its small queue) and keep older ones elsewhere: an
+    /// insertion that keeps nothing.
     #[cold]
-    fn evict_elsewhere(&self, dropped: &mut Dropped<Slot<K, V>>) {
+    fn evict_elsewhere(&self, own: usize, dropped: &mut Dropped<Slot<K, V>>) {
+        let shards = self.shards.len();
         let mut dry = 0;
-        while self.weight.load(Relaxed) > self.capacity && dry < self.shards.len() {
-            let shard = self.next.fetch_add(1, Relaxed) & (self.shards.len() - 1);
+        // Shards other than `own` that ran dry in a row.
+        while self.weight.load(Relaxed) > self.capacity && dry < shards - 1 {
+            let shard = self.next.fetch_add(1, Relaxed) & (shards - 1);
+            if shard == own {
+                continue;
+            }
             let mut slab = self.write(shard);
             match slab.evict() {
                 Some(slot) => {
@@ -587,6 +596,17 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
                     dry = 0;
                 }
                 None => dry += 1,
+            }
+        }
+        // Still over (other insertions came between): its own shard too.
+        while self.weight.load(Relaxed) > self.capacity {
+            let mut slab = self.write(own);
+            match slab.evict() {
+                Some(slot) => {
+                    self.weight.fetch_sub(slot.weight, Relaxed);
+                    dropped.push(slot);
+                }
+                None => break,
             }
         }
     }
@@ -1000,5 +1020,34 @@ mod tests {
         });
         assert!(weight <= 1000);
         assert_eq!((lru.weight(), lru.len()), (weight, len));
+    }
+
+    /// An entry just set (not heavier than the capacity) is kept, even
+    /// when its shard had nothing to evict and the room comes from others.
+    /// The eviction across shards once took the new entry first (the only
+    /// one of its shard's small queue): the insertion kept nothing, and
+    /// a run of such insertions kept the map's hit rate near zero.
+    #[test]
+    fn keeps_the_entry_just_set_when_room_comes_from_other_shards() {
+        for shards in [2, 8, 64] {
+            for capacity in [8u64, 38, 100] {
+                let lru: Cache<u32, u32> = Cache::with_shards(capacity, shards);
+                let mut x = 0x9E37_79B9u32 ^ capacity as u32;
+                for i in 0..5_000u32 {
+                    // xorshift: keys and weights spread over the shards
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    let (key, weight) = (x % 200, u64::from(x >> 8) % capacity + 1);
+                    lru.insert(key, i, weight, None);
+                    assert_eq!(
+                        lru.get(&key),
+                        Some(i),
+                        "{shards} shards, capacity {capacity}, #{i}"
+                    );
+                    assert!(lru.weight() <= capacity);
+                }
+            }
+        }
     }
 }

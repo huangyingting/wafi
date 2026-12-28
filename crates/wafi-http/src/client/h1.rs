@@ -66,6 +66,11 @@ pub struct PoolPolicy {
     pub max_conn_lifetime: Option<Duration>,
     pub tcp_keepalive: Option<Duration>,
     pub tcp_user_timeout: Option<Duration>,
+    /// How long a request may wait for an upstream it cannot reach: a dial
+    /// that fails transiently (refused, reset, timed out: nothing was sent)
+    /// is tried again with backoff until this much time has passed since the
+    /// first try. Zero tries once (fail at once).
+    pub connect_patience: Duration,
 }
 
 impl Default for PoolPolicy {
@@ -76,6 +81,7 @@ impl Default for PoolPolicy {
             max_conn_lifetime: Some(DEFAULT_MAX_LIFETIME),
             tcp_keepalive: Some(DEFAULT_TCP_KEEPALIVE),
             tcp_user_timeout: Some(DEFAULT_TCP_USER_TIMEOUT),
+            connect_patience: Duration::ZERO,
         }
     }
 }
@@ -1213,7 +1219,8 @@ where
     B: HttpBody<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let mut conn = UpstreamConn::connect(client, origin).await?;
+    let patient = parts.extensions.get::<NoConnectPatience>().is_none();
+    let mut conn = connect_patiently(client, origin, patient).await?;
     let resp = send_on_conn(
         &mut conn,
         origin,
@@ -1232,6 +1239,65 @@ where
     .await
     .map_err(|e| Error::Failed(e.into_boxed()))?;
     Ok(finish_response(conn, pool_key, client.pool, resp))
+}
+
+/// A request extension: dial once, without waiting out
+/// [`PoolPolicy::connect_patience`], because the caller has another upstream
+/// to try next (failing over beats waiting for this one).
+#[derive(Clone, Copy, Debug)]
+pub struct NoConnectPatience;
+
+/// A dial failure worth trying again: the upstream refused, reset or did
+/// not answer the connection (a restart, a blip). Others (DNS refusals of
+/// the resolver policy, TLS and certificate errors) are not.
+fn transient_connect(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Connect(e) if matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::TimedOut
+        )
+    )
+}
+
+/// [`UpstreamConn::connect`], tried again after a transient failure with
+/// backoff (25 ms doubling to 1 s, with jitter so waiting requests do not
+/// dial in step) until `connect_patience` has passed since the first try.
+/// Nothing reached the upstream, so any request may wait this way.
+async fn connect_patiently(
+    client: &ClientConfig,
+    origin: &Origin,
+    patient: bool,
+) -> Result<UpstreamConn, Error> {
+    let patience = if patient {
+        client.pool.connect_patience
+    } else {
+        Duration::ZERO
+    };
+    let start = tokio::time::Instant::now();
+    let mut last = match UpstreamConn::connect(client, origin).await {
+        Err(e) if !patience.is_zero() && transient_connect(&e) => e,
+        done => return done,
+    };
+    let deadline = start + patience;
+    let mut backoff = Duration::from_millis(25);
+    loop {
+        // Up to a quarter less, so waiters spread out.
+        let jitter = backoff.mul_f64(0.25 * wafi_common::rand::f64());
+        let pause = backoff - jitter;
+        if tokio::time::Instant::now() + pause >= deadline {
+            return Err(last);
+        }
+        tokio::time::sleep(pause).await;
+        backoff = (backoff * 2).min(Duration::from_secs(1));
+        match UpstreamConn::connect(client, origin).await {
+            Err(e) if transient_connect(&e) => last = e,
+            done => return done,
+        }
+    }
 }
 
 #[cold]
@@ -1937,6 +2003,103 @@ mod tests {
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
         ClientConfig::new(tls, Duration::from_secs(2)).with_pool_policy(policy)
+    }
+
+    /// A port nothing listens on yet: bound, its address taken, released.
+    async fn closed_port() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    /// Answers "ok" on `addr` from `after` on (the upstream coming back).
+    fn serve_ok_after(addr: std::net::SocketAddr, after: Duration) {
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let listener = TcpListener::bind(addr).await.unwrap();
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    if tcp.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = tcp
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_a_restarting_upstream_within_its_patience() {
+        let get = || {
+            Request::builder()
+                .uri("/")
+                .body(crate::Body::empty())
+                .unwrap()
+        };
+        // Without patience: refused at once, as before.
+        let addr = closed_port().await;
+        let origin = Origin::parse(&format!("http://{addr}")).unwrap();
+        let client = test_client(PoolPolicy::default());
+        let started = std::time::Instant::now();
+        let Err(e) = send(&client, &origin, get()).await else {
+            panic!("a closed port answered");
+        };
+        assert!(e.is_connect(), "{e}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // With patience: the upstream comes back 300 ms later and answers.
+        let addr = closed_port().await;
+        let origin = Origin::parse(&format!("http://{addr}")).unwrap();
+        let client = test_client(PoolPolicy {
+            connect_patience: Duration::from_secs(3),
+            ..PoolPolicy::default()
+        });
+        serve_ok_after(addr, Duration::from_millis(300));
+        let resp = send(&client, &origin, get()).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // A dead upstream still fails, once the patience is spent.
+        let addr = closed_port().await;
+        let origin = Origin::parse(&format!("http://{addr}")).unwrap();
+        let client = test_client(PoolPolicy {
+            connect_patience: Duration::from_millis(400),
+            ..PoolPolicy::default()
+        });
+        let started = std::time::Instant::now();
+        let Err(e) = send(&client, &origin, get()).await else {
+            panic!("a closed port answered");
+        };
+        assert!(e.is_connect(), "{e}");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(200) && waited < Duration::from_millis(1_500),
+            "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn only_transient_dial_failures_are_waited_out() {
+        let connect = |kind| Error::Connect(io::Error::new(kind, "x"));
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::TimedOut,
+        ] {
+            assert!(transient_connect(&connect(kind)), "{kind:?}");
+        }
+        for kind in [
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(!transient_connect(&connect(kind)), "{kind:?}");
+        }
+        assert!(!transient_connect(&Error::Failed("sent".into())));
     }
 
     #[tokio::test]

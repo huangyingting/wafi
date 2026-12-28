@@ -38,8 +38,10 @@ fn command(product: &Product) -> Command {
         .subcommand(
             Command::new("reload")
                 .about(
-                    "Check the configuration, then have the running gateway (`--pid`) \
-                     hand over to a new process with it, without dropping connections",
+                    "Have the running gateway (`--pid`) hand over to a new process \
+                     with the configuration, without dropping connections; if the \
+                     new process fails, the old one keeps serving and the \
+                     configuration's errors are printed",
                 )
                 .arg(config_arg())
                 .arg(Arg::option("pid").required()),
@@ -217,10 +219,24 @@ pub fn main(product: Product) -> anyhow::Result<()> {
             "check" => check(m.required("config")),
             "reload" => {
                 let pid: i32 = m.required("pid");
-                check(m.required("config"))?;
-                let outcome = crate::handoff::request_reload(pid)?;
-                println!("{outcome}");
-                Ok(())
+                // The new process loads and checks the configuration itself,
+                // and a failure leaves the running one serving. So the
+                // check runs only to explain a failed reload: before the
+                // signal it added a second load of the configuration (the
+                // WAF rules included) to every reload.
+                match crate::handoff::request_reload(pid) {
+                    Ok(outcome) => {
+                        println!("{outcome}");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        match check(m.required("config")) {
+                            Err(reason) => Err(reason
+                                .context("reload failed, the gateway keeps running as before")),
+                            Ok(()) => Err(e),
+                        }
+                    }
+                }
             }
             "version" => {
                 let modules: Vec<&str> = ext::modules().iter().map(|m| m.name()).collect();
@@ -507,12 +523,12 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
 
 async fn serve(path: PathBuf) -> anyhow::Result<()> {
     use crate::handoff;
-    // aws-lc seeds its random number generator on first use, from CPU
-    // jitter entropy: about 40 ms of hashing, which the first TLS handshake
-    // paid (its key share and nonces), so the gateway answered its first
-    // client 40 ms late. Seed it now, on a thread of its own, while the
-    // configuration and the rules load; a handshake that comes sooner
-    // waits for the same seeding, never longer than before.
+    // aws-lc seeds its random number generator on first use. Built as this
+    // workspace builds it (.cargo/config.toml) that takes microseconds, from
+    // the kernel; a build that keeps aws-lc's CPU jitter entropy spends
+    // about 40 ms hashing, which the TLS set-up (session ticket keys) and
+    // the first handshake wait for. Seed it now, on a thread of its own,
+    // while the configuration and the rules load.
     std::thread::spawn(|| {
         let mut seed = [0u8; 32];
         let _ = aws_lc_rs::rand::fill(&mut seed);

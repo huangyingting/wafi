@@ -409,6 +409,19 @@ timeouts = { connect_ms = 2000, first_byte_ms = 30000 }
   * Streamed bodies are never sent again.
   * `wafi_gateway_upstream_retries_total{site,reason}` counts retries; the
     request log's `attempts` shows them per request.
+* **Waiting for an upstream that is restarting.** When the last upstream
+  left refuses, resets or does not answer the connection (nothing was sent,
+  so any method may wait), the connection is tried again with backoff
+  (25 ms doubling to 1 s, with jitter) until `upstream_pool.connect_patience_ms`
+  (5 s) has passed since the first try. A restart or a blip then costs
+  latency instead of 502s; a dead upstream still fails after the patience.
+  An attempt that has another upstream after it never waits: it fails over
+  at once. `0` restores failing at once.
+
+  ```toml
+  [upstream_pool]
+  connect_patience_ms = 5000
+  ```
 * **Timeouts**, `connect_ms` and `first_byte_ms` (until the response
   headers), replace `[timeouts]` for the site or route.
 
@@ -1419,6 +1432,8 @@ compute_key_floor_bytes = 0        # bytes of work a client may always hold; pas
 max_decompression_ratio = 64       # a compressed request body past 1 MiB may decode to this many times its size (0: no cap)
 tls_session_tickets = true         # TLS 1.3 resumption by tickets (keys in memory, rotated; no 0-RTT)
 tls_session_cache = 10000          # sessions kept for resumption by ID (TLS 1.2); 0: none
+tls_tickets_per_connection = 2     # TLS 1.3 tickets after each handshake (1-8)
+tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the client puts ChaCha20 first
 ```
 
 * **TLS session resumption.** A returning client resumes its session
@@ -1427,6 +1442,20 @@ tls_session_cache = 10000          # sessions kept for resumption by ID (TLS 1.2
   do. Ticket keys live only in memory and rotate, so a restart or a key
   rotation means one full handshake; 0-RTT early data stays off (it can be
   replayed).
+
+* **Cipher-suite choice and tickets.** With `tls_prefer_aes128` the server
+  picks AES-128-GCM when the client offers it, instead of following a
+  client (OpenSSL's default order) that lists AES-256-GCM first; a client
+  that lists ChaCha20-Poly1305 first (no AES instructions) keeps its order.
+  Under TLS 1.3 AES-128-GCM's key schedule runs on SHA-256, which CPUs
+  accelerate, where AES-256-GCM's runs on SHA-384: on a new connection a
+  request (wrk/OpenSSL, rig D4s_v5, 2026-12-28) proxy CPU fell from
+  411–438 µs to 357–368 µs (−14%) and connections a second rose 13%. Both
+  suites are in every safe default set; set it false for a policy that
+  requires AES-256. `tls_tickets_per_connection` (rustls's default 2):
+  one ticket saved 2–3% on the same load and kept 99.7–99.9% of returning
+  clients resuming (P4), but a client opening several connections at once
+  resumes only as many as it holds tickets, so the default stays 2.
 
 * **Kernel TLS (`ktls`, off by default).** After a TLS 1.3 handshake with
   AES-GCM or ChaCha20-Poly1305, the traffic keys go to the kernel (`modprobe

@@ -1,0 +1,7 @@
+[env]
+# aws-lc seeds its random generator from the kernel (getrandom, with RDRAND
+# or RNDR mixed in), as BoringSSL and OpenSSL do, instead of first running
+# CPU jitter entropy: about 40 ms of CPU at start-up, which held up the
+# first TLS handshake and so the gateway's start and every reload
+# (docs/performance-tuning.md §23).
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

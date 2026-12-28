@@ -37,6 +37,8 @@ CASES=(
   "tools|ct_eq/1024/|ours|subtle|2000"
   "cache|cache/get hit, 1 thread/|ours|moka|10000"
   "cache|metrics/counter_vec 2 labels with_label_values().inc(), 1 thread/|ours|prometheus|10000"
+  # More instructions than prometheus by design, less time (docs/performance-practices.md §2 item 10).
+  "cache|metrics/counter_vec 3 labels with_label_values().inc(), 1 thread/|ours|prometheus|10000"
   "text|yaml::to_json/CRS tests (61 files)/|ours|serde_yaml|4"
   "text|nfc/latin decomposed/|ours|icu_normalizer|500"
   "text|idna::to_ascii/unicode/|ours|idna|2000"

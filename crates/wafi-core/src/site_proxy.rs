@@ -2128,6 +2128,16 @@ async fn handle_inner(
             *request.method_mut() = parts.method.clone();
             *request.uri_mut() = uri;
             *request.headers_mut() = headers;
+            if buffered.is_some()
+                && attempt < tries
+                && retry_on(crate::config::RetryOn::ConnectFailure)
+            {
+                // Another upstream comes next: fail over rather than wait
+                // out `upstream_pool.connect_patience_ms` for this one.
+                request
+                    .extensions_mut()
+                    .insert(wafi_http::client::h1::NoConnectPatience);
+            }
             let connector = match &tls {
                 Some(tls) => &tls.upstream,
                 None => &app.upstream,
@@ -2535,182 +2545,274 @@ struct BodyChecks<'a> {
     body_read: bool,
 }
 
-impl BodyChecks<'_> {
-    /// The configured checks, in order.
-    fn stages(&self) -> impl Iterator<Item = BodyCheck> + '_ {
-        let waf = self.waf.is_some()
-            && self.mode != WafMode::Off
-            && (self.body_read
-                || self
-                    .parts
-                    .extensions
-                    .get::<crate::guard::WafBodyPending>()
-                    .is_some());
-        [
-            (BodyCheck::Waf, waf),
-            (BodyCheck::Schema, self.schema.is_some()),
-            (
+/// What a body check answers when it refuses (the response, already logged
+/// and audited) or notes (an API-description violation, acted on after the
+/// rest: refused in block mode, recorded in detect mode).
+enum BodyAnswer {
+    Refused(Response),
+    Api(crate::api::Violation),
+}
+
+/// One request's state as its body checks run: what they read, the request
+/// context they audit with, and the log line the refusing check finishes.
+struct BodyCx<'a> {
+    checks: &'a BodyChecks<'a>,
+    ctx: &'a mut RequestContext,
+    /// Taken by the check that finishes the line (a refusal).
+    log: Option<Logged>,
+    body: &'a Bytes,
+}
+
+/// The request-body checks, by precedence (today's order: the WAF first, the
+/// API description last). Each costs nothing on a request it is not
+/// configured for.
+static BODY_PIPELINE: std::sync::LazyLock<wafi_inspect::Pipeline<BodyCheck>> =
+    std::sync::LazyLock::new(|| {
+        wafi_inspect::Pipeline::new(
+            vec![
+                BodyCheck::Waf,
+                BodyCheck::Schema,
                 BodyCheck::Antivirus,
-                self.body_read && self.antivirus.is_some(),
-            ),
-            (BodyCheck::Api, self.api_operation.is_some()),
-        ]
-        .into_iter()
-        .filter_map(|(check, on)| on.then_some(check))
+                BodyCheck::Api,
+            ],
+            wafi_inspect::VerdictPolicy::default(),
+        )
+    });
+
+impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
+    type Refusal = BodyAnswer;
+
+    fn id(&self) -> &'static str {
+        match self {
+            BodyCheck::Waf => "waf",
+            BodyCheck::Schema => "schema",
+            BodyCheck::Antivirus => "antivirus",
+            BodyCheck::Api => "api",
+        }
     }
 
-    /// Run the configured checks on `body` in order. `Err` is the response
-    /// of the first that refused (logged and audited); `Ok` gives the log
-    /// back with an API-description violation to act on after the others
-    /// (detect mode records it, block mode refuses).
-    async fn run(
-        &self,
-        ctx: &mut RequestContext,
-        mut log: Logged,
-        body: &Bytes,
-    ) -> Result<(Logged, Option<crate::api::Violation>), Response> {
-        let (app, site, parts, ip) = (self.app, self.site, self.parts, self.ip);
-        let mut api_violation = None;
-        for check in self.stages() {
-            match check {
-                BodyCheck::Waf => {
-                    let waf = self.waf.expect("configured");
-                    crate::guard::ensure_request_id(ctx);
-                    if let Some((tag, denial)) =
-                        Box::pin(body_phase(app, ctx, waf, self.mode, parts, self.peer, body)).await
-                    {
-                        log.set_waf(tag);
-                        log.finish(app, site, denial.status, None, "rejected:waf");
-                        return Err(crate::guard::denial_response(&denial, None));
-                    }
+    /// Which check's refusal answers when several would refuse: the order
+    /// the gateway has always used (docs/performance-architecture.md §10).
+    fn precedence(&self) -> wafi_inspect::Precedence {
+        wafi_inspect::Precedence(match self {
+            BodyCheck::Waf => 0,
+            BodyCheck::Schema => 1,
+            BodyCheck::Antivirus => 2,
+            BodyCheck::Api => 3,
+        })
+    }
+
+    fn enabled(&self, cx: &BodyCx<'a>) -> bool {
+        let c = cx.checks;
+        match self {
+            // With no body read, the WAF's body phase runs only if the edge
+            // guard left it pending.
+            BodyCheck::Waf => {
+                c.waf.is_some()
+                    && c.mode != WafMode::Off
+                    && (c.body_read
+                        || c.parts
+                            .extensions
+                            .get::<crate::guard::WafBodyPending>()
+                            .is_some())
+            }
+            BodyCheck::Schema => c.schema.is_some(),
+            BodyCheck::Antivirus => c.body_read && c.antivirus.is_some(),
+            BodyCheck::Api => c.api_operation.is_some(),
+        }
+    }
+
+    async fn check(&self, cx: &mut BodyCx<'a>) -> wafi_inspect::Decision<BodyAnswer> {
+        use wafi_inspect::Decision;
+        let c = cx.checks;
+        let (app, site, parts, ip, body) = (c.app, c.site, c.parts, c.ip, cx.body);
+        match self {
+            BodyCheck::Waf => {
+                let waf = c.waf.expect("configured");
+                crate::guard::ensure_request_id(cx.ctx);
+                if let Some((tag, denial)) =
+                    Box::pin(body_phase(app, cx.ctx, waf, c.mode, parts, c.peer, body)).await
+                {
+                    let mut log = cx.log.take().expect("one refusal finishes the line");
+                    log.set_waf(tag);
+                    log.finish(app, site, denial.status, None, "rejected:waf");
+                    return Decision::Refuse(BodyAnswer::Refused(crate::guard::denial_response(
+                        &denial, None,
+                    )));
                 }
-                BodyCheck::Schema => {
-                    // The JSON Schema and API-description checks parse and
-                    // walk the whole body: a long one on the compute pool, as
-                    // its WAF inspection (an empty one inline).
-                    let schema = self.schema.expect("configured");
-                    let (inspection, method, path) = (
-                        self.inspection.clone(),
-                        parts.method.as_str().to_owned(),
-                        parts.uri.path().to_owned(),
-                    );
-                    let (content_type, body) = (self.content_type.map(str::to_owned), body.clone());
-                    let check = crate::compute::Offload::new(
-                        &app.compute.check,
-                        app.config.edge.waf_offload_bytes,
-                        app.compute.client_key(ip),
-                    );
-                    let errors = match check
-                        .run(body.len(), move || {
-                            let schema = inspection
-                                .as_ref()
-                                .and_then(|i| i.schema_for(&method, &path))?;
-                            check_schema(schema, content_type.as_deref(), &body).err()
-                        })
-                        .await
-                    {
-                        Ok(errors) => errors,
-                        Err(crate::compute::Busy(_)) => {
-                            return Err(body_checks_busy(app, site, log));
-                        }
-                    };
-                    if let Some(errors) = errors {
-                        crate::guard::ensure_request_id(ctx);
+                Decision::Allow
+            }
+            BodyCheck::Schema => {
+                // The JSON Schema and API-description checks parse and walk
+                // the whole body: a long one on the compute pool, as its WAF
+                // inspection (an empty one inline).
+                let schema = c.schema.expect("configured");
+                let (inspection, method, path) = (
+                    c.inspection.clone(),
+                    parts.method.as_str().to_owned(),
+                    parts.uri.path().to_owned(),
+                );
+                let (content_type, owned) = (c.content_type.map(str::to_owned), body.clone());
+                let check = crate::compute::Offload::new(
+                    &app.compute.check,
+                    app.config.edge.waf_offload_bytes,
+                    app.compute.client_key(ip),
+                );
+                let errors = match check
+                    .run(owned.len(), move || {
+                        let schema = inspection
+                            .as_ref()
+                            .and_then(|i| i.schema_for(&method, &path))?;
+                        check_schema(schema, content_type.as_deref(), &owned).err()
+                    })
+                    .await
+                {
+                    Ok(errors) => errors,
+                    Err(crate::compute::Busy(_)) => {
+                        let log = cx.log.take().expect("one refusal finishes the line");
+                        return Decision::Refuse(BodyAnswer::Refused(body_checks_busy(
+                            app, site, log,
+                        )));
+                    }
+                };
+                let Some(errors) = errors else {
+                    return Decision::Allow;
+                };
+                crate::guard::ensure_request_id(cx.ctx);
+                let event = SecurityEvent::new(
+                    cx.ctx,
+                    parts.method.as_str(),
+                    &parts.uri,
+                    &parts.headers,
+                    "block",
+                    "schema",
+                    400,
+                );
+                app.security.audit.record(event.detail(format!(
+                    "{}: {}",
+                    schema.file.display(),
+                    errors.join("; ")
+                )));
+                let log = cx.log.take().expect("one refusal finishes the line");
+                log.finish(app, site, 400, None, "rejected:schema");
+                Decision::Refuse(BodyAnswer::Refused(
+                    (
+                        StatusCode::BAD_REQUEST,
+                        wafi_http::router::Json(wafi_common::json!({
+                            "error": "request body does not match the schema",
+                            "details": errors,
+                        })),
+                    )
+                        .into_response(),
+                ))
+            }
+            BodyCheck::Antivirus => {
+                let av = c.antivirus.expect("configured");
+                // If multiple Content-Type headers were supplied, pass `None`
+                // so `scan_body` scans the full raw body instead of trusting
+                // only the first header's boundary parameter.
+                let av_ct = (!c.multiple_content_types)
+                    .then_some(c.content_type)
+                    .flatten();
+                match Box::pin(crate::security::antivirus::scan_body(av, av_ct, body)).await {
+                    Ok(crate::security::antivirus::Scan::Clean) => Decision::Allow,
+                    Ok(crate::security::antivirus::Scan::Infected { signature, part }) => {
+                        tracing::warn!(%ip, site = %site.name, %signature, %part, "malware upload blocked");
                         let event = SecurityEvent::new(
-                            ctx,
+                            cx.ctx,
                             parts.method.as_str(),
                             &parts.uri,
                             &parts.headers,
                             "block",
-                            "schema",
-                            400,
+                            "antivirus",
+                            403,
                         );
-                        app.security.audit.record(event.detail(format!(
-                            "{}: {}",
-                            schema.file.display(),
-                            errors.join("; ")
-                        )));
-                        log.finish(app, site, 400, None, "rejected:schema");
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            wafi_http::router::Json(wafi_common::json!({
-                                "error": "request body does not match the schema",
-                                "details": errors,
-                            })),
-                        )
-                            .into_response());
+                        app.security
+                            .refused(event.detail(format!("{signature} in {part}")), ip, true)
+                            .await;
+                        let log = cx.log.take().expect("one refusal finishes the line");
+                        log.finish(app, site, 403, None, "rejected:malware");
+                        Decision::Refuse(BodyAnswer::Refused(status(
+                            StatusCode::FORBIDDEN,
+                            "upload rejected: malware detected",
+                        )))
+                    }
+                    Err(e) if av.fail_open => {
+                        tracing::warn!(error = %format!("{e:#}"), "upload not scanned (antivirus unavailable; failing open)");
+                        Decision::Allow
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %format!("{e:#}"), "upload refused: antivirus unavailable");
+                        let log = cx.log.take().expect("one refusal finishes the line");
+                        log.finish(app, site, 503, None, "rejected:antivirus_unavailable");
+                        Decision::Refuse(BodyAnswer::Refused(status(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "uploads cannot be scanned right now; try again later",
+                        )))
                     }
                 }
-                BodyCheck::Antivirus => {
-                    let av = self.antivirus.expect("configured");
-                    // If multiple Content-Type headers were supplied, pass
-                    // `None` so `scan_body` scans the full raw body instead
-                    // of trusting only the first header's boundary parameter.
-                    let av_ct = (!self.multiple_content_types)
-                        .then_some(self.content_type)
-                        .flatten();
-                    match Box::pin(crate::security::antivirus::scan_body(av, av_ct, body)).await {
-                        Ok(crate::security::antivirus::Scan::Clean) => {}
-                        Ok(crate::security::antivirus::Scan::Infected { signature, part }) => {
-                            tracing::warn!(%ip, site = %site.name, %signature, %part, "malware upload blocked");
-                            let event = SecurityEvent::new(
-                                ctx,
-                                parts.method.as_str(),
-                                &parts.uri,
-                                &parts.headers,
-                                "block",
-                                "antivirus",
-                                403,
-                            );
-                            app.security
-                                .refused(event.detail(format!("{signature} in {part}")), ip, true)
-                                .await;
-                            log.finish(app, site, 403, None, "rejected:malware");
-                            return Err(status(
-                                StatusCode::FORBIDDEN,
-                                "upload rejected: malware detected",
-                            ));
-                        }
-                        Err(e) if av.fail_open => {
-                            tracing::warn!(error = %format!("{e:#}"), "upload not scanned (antivirus unavailable; failing open)");
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %format!("{e:#}"), "upload refused: antivirus unavailable");
-                            log.finish(app, site, 503, None, "rejected:antivirus_unavailable");
-                            return Err(status(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "uploads cannot be scanned right now; try again later",
-                            ));
-                        }
-                    }
-                }
-                BodyCheck::Api => {
-                    let operation = self.api_operation.expect("configured");
-                    let (operation, content_type, body) = (
-                        Arc::clone(&operation.0),
-                        self.content_type.map(str::to_owned),
-                        body.clone(),
-                    );
-                    let check = crate::compute::Offload::new(
-                        &app.compute.check,
-                        app.config.edge.waf_offload_bytes,
-                        app.compute.client_key(ip),
-                    );
-                    match check
-                        .run(body.len(), move || {
-                            operation.check_body(content_type.as_deref(), &body).err()
-                        })
-                        .await
-                    {
-                        Ok(violation) => api_violation = violation,
-                        Err(crate::compute::Busy(_)) => {
-                            return Err(body_checks_busy(app, site, log));
-                        }
+            }
+            BodyCheck::Api => {
+                let operation = c.api_operation.expect("configured");
+                let (operation, content_type, owned) = (
+                    Arc::clone(&operation.0),
+                    c.content_type.map(str::to_owned),
+                    body.clone(),
+                );
+                let check = crate::compute::Offload::new(
+                    &app.compute.check,
+                    app.config.edge.waf_offload_bytes,
+                    app.compute.client_key(ip),
+                );
+                match check
+                    .run(owned.len(), move || {
+                        operation.check_body(content_type.as_deref(), &owned).err()
+                    })
+                    .await
+                {
+                    Ok(Some(violation)) => Decision::Note(BodyAnswer::Api(violation)),
+                    Ok(None) => Decision::Allow,
+                    Err(crate::compute::Busy(_)) => {
+                        let log = cx.log.take().expect("one refusal finishes the line");
+                        Decision::Refuse(BodyAnswer::Refused(body_checks_busy(app, site, log)))
                     }
                 }
             }
         }
-        Ok((log, api_violation))
+    }
+}
+
+impl BodyChecks<'_> {
+    /// Run the configured checks on `body` through the body-check pipeline
+    /// ([`BODY_PIPELINE`]). `Err` is the response of the first that refused
+    /// (logged and audited); `Ok` gives the log back with an API-description
+    /// violation to act on after the others (detect mode records it, block
+    /// mode refuses).
+    async fn run(
+        &self,
+        ctx: &mut RequestContext,
+        log: Logged,
+        body: &Bytes,
+    ) -> Result<(Logged, Option<crate::api::Violation>), Response> {
+        let mut cx = BodyCx {
+            checks: self,
+            ctx,
+            log: Some(log),
+            body,
+        };
+        let run = BODY_PIPELINE.run(&mut cx).await;
+        if let Some((_, answer)) = run.refused {
+            return Err(match answer {
+                BodyAnswer::Refused(response) => response,
+                // An API violation is a note, never a refusal.
+                BodyAnswer::Api(_) => unreachable!("the API check notes"),
+            });
+        }
+        let violation = run.notes.into_iter().find_map(|(_, answer)| match answer {
+            BodyAnswer::Api(violation) => Some(violation),
+            BodyAnswer::Refused(_) => None,
+        });
+        Ok((cx.log.expect("no refusal finished the line"), violation))
     }
 }
 
