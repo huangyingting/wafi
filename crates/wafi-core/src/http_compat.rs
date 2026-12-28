@@ -1,7 +1,7 @@
 //! Conversions between WaFi's own HTTP types (`http`, i.e. wafi-http-types)
 //! and the `http` crate 1.x (`http1`) that third-party crates outside the
-//! request path still speak: `instant-acme` (the ACME client) and, until
-//! WaFi's own HTTP/3 replaces it, `h3`. Each conversion copies names and
+//! request path still speak: `instant-acme` (the ACME client). HTTP/3 is
+//! WaFi's own (`wafi_http::server::h3`). Each conversion copies names and
 //! values as bytes; anything the other side refuses is an error, never a
 //! silent change.
 

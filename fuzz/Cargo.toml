@@ -15,6 +15,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+bytes = "1"
 wafi-common = { path = "../crates/wafi-common" }
 wafi-core = { path = "../crates/wafi-core", features = ["test-hooks"] }
 wafi-guard = { path = "../crates/wafi-guard" }
@@ -266,6 +267,20 @@ bench = false
 [[bin]]
 name = "http_uri"
 path = "fuzz_targets/http_uri.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_frame"
+path = "fuzz_targets/h3_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_qpack"
+path = "fuzz_targets/h3_qpack.rs"
 test = false
 doc = false
 bench = false

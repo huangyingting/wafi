@@ -819,7 +819,8 @@ pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError>
 
 /// Bounded Huffman decode that fails immediately with [`HpackError::HeaderListTooLarge`]
 /// if the decoded output would exceed `max_out_len` bytes.
-fn huffman_decode_bounded(
+/// (Shared with QPACK, `crate::proto::h3::qpack`; to move to `proto::huffman`.)
+pub(crate) fn huffman_decode_bounded(
     input: &[u8],
     max_out_len: usize,
     out: &mut Vec<u8>,
