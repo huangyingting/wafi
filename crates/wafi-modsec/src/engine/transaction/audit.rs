@@ -1502,7 +1502,7 @@ fn find_all_multipart_content_types<'a>(content_types: &'a [String]) -> Vec<&'a 
 
 #[inline]
 fn is_param_ws_char(c: char) -> bool {
-    c.is_whitespace() || c == '\x0b'
+    c.is_whitespace() || matches!(c, '\x0b' | '\x1c'..='\x1f')
 }
 
 #[inline]
@@ -1790,7 +1790,7 @@ fn split_header_params<'a>(
                 inline_comment_depth -= 1;
             }
         } else if after_closed_quote {
-            if ch.is_whitespace() {
+            if is_param_ws_char(ch) {
                 continue;
             }
             if !allow_cfws && ch == '(' {
@@ -1804,7 +1804,7 @@ fn split_header_params<'a>(
             after_eq = true;
             expect_quote = true;
         } else if expect_quote {
-            if ch.is_whitespace() {
+            if is_param_ws_char(ch) {
                 continue;
             }
             if !allow_cfws && ch == '(' {
@@ -2904,7 +2904,7 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
             }
         }
         push_unique(full);
-        let raw_ascii_trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+        let raw_ascii_trimmed = raw.trim_matches(|c: char| c.is_ascii() && is_param_ws_char(c));
         if raw_ascii_trimmed != v && raw_ascii_trimmed != raw.trim() {
             push_unique(raw_ascii_trimmed.to_string());
         }
@@ -2955,10 +2955,10 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
             // unstripped token alongside the single-quote-unquoted value.
             push_unique(v.to_string());
             let token = v
-                .split(|c: char| c.is_ascii_whitespace() || c == '(')
+                .split(|c: char| is_param_ws_char(c) || c == '(')
                 .next()
                 .unwrap_or("")
-                .trim();
+                .trim_matches(is_param_ws_char);
             if !token.is_empty() {
                 push_unique(token.to_string());
             }
@@ -2991,7 +2991,7 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
         if raw_trimmed != v {
             push_unique(raw_trimmed.to_string());
         }
-        let raw_ascii_trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+        let raw_ascii_trimmed = raw.trim_matches(|c: char| c.is_ascii() && is_param_ws_char(c));
         if raw_ascii_trimmed != v && raw_ascii_trimmed != raw_trimmed {
             push_unique(raw_ascii_trimmed.to_string());
         }
@@ -3007,7 +3007,7 @@ fn unquote_param_values(raw: &str) -> Vec<String> {
             }
         }
         if let Some(stripped) = v.strip_suffix('"').or_else(|| v.strip_suffix('\'')) {
-            push_unique(stripped.trim().to_string());
+            push_unique(trim_param_ws(stripped).to_string());
         }
     }
     let mut extra: Vec<String> = Vec::new();
@@ -3334,7 +3334,7 @@ fn parse_rfc2231_param_key(raw_key: &str, base_name: &str) -> Option<(Rfc2231Key
         } else if ch == '(' {
             has_ws_or_cfws = true;
             depth = 1;
-        } else if ch.is_whitespace() {
+        } else if is_param_ws_char(ch) {
             has_ws_or_cfws = true;
         } else {
             clean.push(ch);
@@ -3356,7 +3356,7 @@ fn parse_rfc2231_param_key(raw_key: &str, base_name: &str) -> Option<(Rfc2231Key
         || (trimmed_ascii.len() == clean.len()
             && !trimmed_ascii
                 .chars()
-                .any(|c| c.is_whitespace() || matches!(c, '(' | ')')));
+                .any(|c| is_param_ws_char(c) || matches!(c, '(' | ')')));
     if after_star.is_empty() {
         return Some((Rfc2231KeyKind::SingleExt, is_strict_clean_key));
     }
@@ -4445,101 +4445,119 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
         }
     };
 
-    let mut extract_from_lines = |lines: Vec<&str>, fold_vt_ff: bool| {
-        let mut logical_lines: Vec<String> = Vec::new();
-        for line in lines {
-            let starts_fold = line.bytes().next().is_some_and(|b| {
-                matches!(b, b' ' | b'\t') || (fold_vt_ff && matches!(b, 0x0b | 0x0c))
-            });
-            if !line.is_empty() && (starts_fold || !line.contains(':')) {
-                if let Some(last) = logical_lines.last_mut() {
-                    last.push(' ');
-                    last.push_str(if fold_vt_ff {
-                        line.trim_start_matches([' ', '\t', '\x0b', '\x0c'])
-                    } else {
-                        line.trim_start_matches([' ', '\t'])
-                    });
+    let mut extract_from_lines = |lines: &[&str], fold_vt_ff: bool| {
+        let mut run_pass = |fold_colonless: bool| {
+            let mut logical_lines: Vec<String> = Vec::new();
+            for &line in lines {
+                let starts_fold = line.bytes().next().is_some_and(|b| {
+                    matches!(b, b' ' | b'\t') || (fold_vt_ff && matches!(b, 0x0b | 0x0c))
+                });
+                if !line.is_empty() && (starts_fold || (fold_colonless && !line.contains(':'))) {
+                    if let Some(last) = logical_lines.last_mut() {
+                        last.push(' ');
+                        last.push_str(if fold_vt_ff {
+                            line.trim_start_matches([' ', '\t', '\x0b', '\x0c'])
+                        } else {
+                            line.trim_start_matches([' ', '\t'])
+                        });
+                        continue;
+                    }
+                }
+                logical_lines.push(line.to_string());
+            }
+            for line in logical_lines {
+                let Some((hdr_name, hdr_val)) = line.split_once(':') else {
+                    continue;
+                };
+                if !hdr_name
+                    .trim_matches(|c: char| c <= ' ' || c.is_whitespace())
+                    .eq_ignore_ascii_case("content-disposition")
+                {
                     continue;
                 }
-            }
-            logical_lines.push(line.to_string());
-        }
-        for line in logical_lines {
-            let Some((hdr_name, hdr_val)) = line.split_once(':') else {
-                continue;
-            };
-            if !hdr_name
-                .trim_matches(|c: char| c <= ' ' || c.is_whitespace())
-                .eq_ignore_ascii_case("content-disposition")
-            {
-                continue;
-            }
-            let tiers = collect_header_param_candidates(hdr_val);
-            let comma_params = if hdr_val.contains(',') {
-                split_header_params_comma(hdr_val)
-            } else {
-                Vec::new()
-            };
-            let tier_slices: [&[&str]; 12] = [
-                tiers.rfc_cfws_primary.as_slice(),
-                tiers.v3_cfws_primary.as_slice(),
-                tiers.noesc_cfws_primary.as_slice(),
-                tiers.noesc_quoted_primary.as_slice(),
-                tiers.rfc_quoted_primary.as_slice(),
-                tiers.v3_quoted_primary.as_slice(),
-                comma_params.as_slice(),
-                tiers.ws_fallback.as_slice(),
-                tiers.anomaly_fallback.as_slice(),
-                tiers.parity_fallback.as_slice(),
-                tiers.closed_eq_fallback.as_slice(),
-                tiers.tail_fallback.as_slice(),
-            ];
-            // Decode RFC 2231 `name*` / `name*0..N` per isolated tier FIRST so
-            // divergent modes (e.g. `noesc_cfws` seeing `filename="x\"; name*0=BAD; y=\""`)
-            // can never poison `rfc_cfws`'s `name*0=pass; name*1=word` assembly.
-            for slice in tier_slices {
-                let decoded = decode_rfc2231_param_groups(slice, "name");
-                for group in decoded
+                let tiers = collect_header_param_candidates(hdr_val);
+                let comma_params = if hdr_val.contains(',') {
+                    split_header_params_comma(hdr_val)
+                } else {
+                    Vec::new()
+                };
+                let tier_slices: [&[&str]; 12] = [
+                    tiers.rfc_cfws_primary.as_slice(),
+                    tiers.v3_cfws_primary.as_slice(),
+                    tiers.noesc_cfws_primary.as_slice(),
+                    tiers.noesc_quoted_primary.as_slice(),
+                    tiers.rfc_quoted_primary.as_slice(),
+                    tiers.v3_quoted_primary.as_slice(),
+                    comma_params.as_slice(),
+                    tiers.ws_fallback.as_slice(),
+                    tiers.anomaly_fallback.as_slice(),
+                    tiers.parity_fallback.as_slice(),
+                    tiers.closed_eq_fallback.as_slice(),
+                    tiers.tail_fallback.as_slice(),
+                ];
+                // Decode RFC 2231 `name*` / `name*0..N` per isolated tier FIRST so
+                // divergent modes (e.g. `noesc_cfws` seeing `filename="x\"; name*0=BAD; y=\""`)
+                // can never poison `rfc_cfws`'s `name*0=pass; name*1=word` assembly.
+                for slice in tier_slices {
+                    let decoded = decode_rfc2231_param_groups(slice, "name");
+                    for group in decoded
+                        .cont_strict
+                        .into_iter()
+                        .chain(decoded.ext_strict)
+                        .chain(decoded.relaxed)
+                    {
+                        for name in group {
+                            push_unique(name);
+                        }
+                    }
+                }
+                let all_params: Vec<&str> =
+                    tier_slices.iter().flat_map(|s| s.iter().copied()).collect();
+                for &param in &all_params {
+                    let Some((k, v)) =
+                        split_param_key_val_cfws(param).or_else(|| param.split_once('='))
+                    else {
+                        continue;
+                    };
+                    let key = strip_rfc2045_cfws(k);
+                    if key.eq_ignore_ascii_case("name") {
+                        for name in unquote_param_values(v) {
+                            push_unique(name);
+                        }
+                    }
+                }
+                let decoded_all = decode_rfc2231_param_groups(&all_params, "name");
+                for group in decoded_all
                     .cont_strict
                     .into_iter()
-                    .chain(decoded.ext_strict)
-                    .chain(decoded.relaxed)
+                    .chain(decoded_all.ext_strict)
+                    .chain(decoded_all.relaxed)
                 {
                     for name in group {
                         push_unique(name);
                     }
                 }
             }
-            let all_params: Vec<&str> =
-                tier_slices.iter().flat_map(|s| s.iter().copied()).collect();
-            for &param in &all_params {
-                let Some((k, v)) =
-                    split_param_key_val_cfws(param).or_else(|| param.split_once('='))
-                else {
-                    continue;
-                };
-                let key = strip_rfc2045_cfws(k);
-                if key.eq_ignore_ascii_case("name") {
-                    for name in unquote_param_values(v) {
-                        push_unique(name);
-                    }
-                }
-            }
-            let decoded_all = decode_rfc2231_param_groups(&all_params, "name");
-            for group in decoded_all
-                .cont_strict
-                .into_iter()
-                .chain(decoded_all.ext_strict)
-                .chain(decoded_all.relaxed)
-            {
-                for name in group {
-                    push_unique(name);
-                }
-            }
+        };
+        // Run standard RFC 822 SP/HTAB folding first so a following colon-less
+        // junk line (e.g. `name=password\r\nx`) cannot mutate the field name
+        // under Go/Python/FastAPI/busboy/Werkzeug; if any non-first non-folded
+        // line lacks `:`, also run PHP `rfc1867.c` colon-less folding.
+        run_pass(false);
+        let has_colonless_cont = lines.iter().skip(1).any(|line| {
+            !line.is_empty()
+                && !line.bytes().next().is_some_and(|b| {
+                    matches!(b, b' ' | b'\t') || (fold_vt_ff && matches!(b, 0x0b | 0x0c))
+                })
+                && !line.contains(':')
+        });
+        if has_colonless_cont {
+            run_pass(true);
         }
     };
 
-    extract_from_lines(split_header_lines_any(&text), false);
+    let any_lines = split_header_lines_any(&text);
+    extract_from_lines(&any_lines, false);
 
     // Inspect raw header bytes once for control-folding (`\x0b`/`\x0c`) and
     // bare `\r` or bare `\n` line breaks so clean CRLF headers do zero extra work.
@@ -4565,7 +4583,7 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
     if has_vt_ff {
         // C `isspace` unfolding (PHP/libmodsecurity): `\x0b`/`\x0c` fold lines
         // such as `\x0bfilename="a:b"; name="password"` onto `Content-Disposition`.
-        extract_from_lines(split_header_lines_any(&text), true);
+        extract_from_lines(&any_lines, true);
     }
     if has_bare_cr {
         // LF-only line splitting (PHP/Go/Python): bare `\r` inside a quoted
@@ -4575,13 +4593,13 @@ fn extract_multipart_field_names(headers: &[u8]) -> Vec<String> {
             .split('\n')
             .map(|l| l.strip_suffix('\r').unwrap_or(l))
             .collect();
-        extract_from_lines(lf_lines, has_vt_ff);
+        extract_from_lines(&lf_lines, has_vt_ff);
     }
     if has_bare_cr || has_bare_lf {
         // Strict CRLF line splitting (Apache Tomcat): neither bare `\n` nor
         // bare `\r` inside a header value splits `Content-Disposition`.
         let crlf_lines: Vec<&str> = text.split("\r\n").collect();
-        extract_from_lines(crlf_lines, false);
+        extract_from_lines(&crlf_lines, false);
     }
 
     names
@@ -5133,15 +5151,54 @@ impl ReversedBoundaryTrie {
     }
 }
 
-fn extend_cd_header_span(raw: &[u8], start: usize, hdr_end: usize) -> usize {
+fn extend_cd_header_span(
+    raw: &[u8],
+    start: usize,
+    hdr_end: usize,
+    mode: MultipartBoundaryLineMode,
+) -> usize {
     let mut pos = start;
     let mut first = true;
     while pos < hdr_end {
-        let line_end = raw[pos..hdr_end]
-            .iter()
-            .position(|&b| b == b'\r' || b == b'\n')
-            .map(|off| pos + off)
-            .unwrap_or(hdr_end);
+        let (line_end, next_pos) = match mode {
+            MultipartBoundaryLineMode::Lenient => {
+                match wafi_common::find::byte2(b'\r', b'\n', &raw[pos..hdr_end]) {
+                    Some(off) => {
+                        let le = pos + off;
+                        let np = if raw[le] == b'\r' && raw.get(le + 1) == Some(&b'\n') {
+                            (le + 2).min(hdr_end)
+                        } else {
+                            le + 1
+                        };
+                        (le, np)
+                    }
+                    None => (hdr_end, hdr_end),
+                }
+            }
+            MultipartBoundaryLineMode::LfOrCrlf => {
+                match wafi_common::find::byte(b'\n', &raw[pos..hdr_end]) {
+                    Some(off) => {
+                        let lf = pos + off;
+                        let le = if lf > pos && raw[lf - 1] == b'\r' {
+                            lf - 1
+                        } else {
+                            lf
+                        };
+                        (le, lf + 1)
+                    }
+                    None => (hdr_end, hdr_end),
+                }
+            }
+            MultipartBoundaryLineMode::StrictCrlf => {
+                match wafi_common::find::sub(&raw[pos..hdr_end], b"\r\n") {
+                    Some(off) => {
+                        let le = pos + off;
+                        (le, (le + 2).min(hdr_end))
+                    }
+                    None => (hdr_end, hdr_end),
+                }
+            }
+        };
         let line = &raw[pos..line_end];
         if !first {
             let starts_fold = line
@@ -5153,15 +5210,7 @@ fn extend_cd_header_span(raw: &[u8], start: usize, hdr_end: usize) -> usize {
             }
         }
         first = false;
-        pos = line_end;
-        if pos < hdr_end && raw[pos] == b'\r' {
-            pos += 1;
-            if pos < hdr_end && raw[pos] == b'\n' {
-                pos += 1;
-            }
-        } else if pos < hdr_end && raw[pos] == b'\n' {
-            pos += 1;
-        }
+        pos = next_pos;
     }
     hdr_end
 }
@@ -5267,7 +5316,7 @@ impl CdSpanCache {
 
     fn check(
         &mut self,
-        spans: &[(usize, usize, bool)],
+        spans: &[(usize, usize, Option<usize>)],
         raw: &[u8],
         lenient_blanks: &[(usize, usize)],
         matcher: &SanitiseArgMatcher,
@@ -5278,15 +5327,17 @@ impl CdSpanCache {
         let mut visited_false: Vec<usize> = Vec::new();
         let mut matched = false;
         while idx < spans.len() {
-            let (cd_start, cd_end, has_leading_ws) = spans[idx];
+            let (cd_start, cd_end, leading_ws_min_start) = spans[idx];
             if cd_start >= hdr_end {
                 Self::flush_visited(&mut visited_false, &mut self.skip_false, idx);
                 break;
             }
-            if has_leading_ws && cd_start != part_start {
-                Self::flush_visited(&mut visited_false, &mut self.skip_false, idx);
-                idx += 1;
-                continue;
+            if let Some(min_start) = leading_ws_min_start {
+                if part_start < min_start {
+                    Self::flush_visited(&mut visited_false, &mut self.skip_false, idx);
+                    idx += 1;
+                    continue;
+                }
             }
             let is_match = if cd_end <= hdr_end {
                 if let Some(cached) = self.full[idx] {
@@ -5310,7 +5361,7 @@ impl CdSpanCache {
                 matched = true;
                 break;
             }
-            if cd_end <= hdr_end && !has_leading_ws {
+            if cd_end <= hdr_end && leading_ws_min_start.is_none() {
                 // Only path-compress spans that contain no internal lenient
                 // blank line (so their full evaluation is invariant across all
                 // lenient, LF-only, and strict queries).
@@ -5443,6 +5494,14 @@ fn mask_multipart_boundaries_single_pass(
     } else {
         Vec::new()
     };
+    let mut lenient_no_tw: Vec<Vec<(usize, bool, usize)>> = vec![Vec::new(); active.len()];
+    let mut lf_no_tw: Vec<Vec<(usize, bool, usize)>> = vec![Vec::new(); active.len()];
+    let mut strict_no_tw: Vec<Vec<(usize, bool, usize)>> = if has_crlf_in_raw {
+        vec![Vec::new(); active.len()]
+    } else {
+        Vec::new()
+    };
+    let mut saw_extra_tw: Vec<bool> = vec![false; active.len()];
     let mut lenient_blanks: Vec<(usize, usize)> = Vec::new();
     let mut lf_only_blanks: Vec<(usize, usize)> = Vec::new();
     let mut strict_crlf_blanks: Vec<(usize, usize)> = Vec::new();
@@ -5461,11 +5520,14 @@ fn mask_multipart_boundaries_single_pass(
     // - `ctrl_*`: standalone `\x0b`/`\x0c`-prefixed `Content-Disposition:`
     //   headers (Tomcat), kept separate so primary tracks never split a
     //   C-`isspace()`-folded header on a colon-less `\x0bContent-Disposition`.
-    let mut cd_spans_crlf: Vec<(usize, usize, bool)> = Vec::new();
+    // - `no_tw_*`: primary tracks that ignore boundaries carrying extra trailing
+    //   SP/HTAB so a decoy `--B \r\n` inside a header block never prematurely
+    //   closes `Content-Disposition:` under zero-trailing-WS parsers.
+    let mut cd_spans_crlf: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut open_crlf: Option<usize> = None;
-    let mut cd_spans_lf: Vec<(usize, usize, bool)> = Vec::new();
+    let mut cd_spans_lf: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut open_lf: Option<usize> = None;
-    let mut cd_spans_lenient: Vec<(usize, usize, bool)> = Vec::new();
+    let mut cd_spans_lenient: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut open_lenient: Option<usize> = None;
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum TrackMode {
@@ -5482,7 +5544,7 @@ fn mask_multipart_boundaries_single_pass(
     }
     struct AuxCdTrack {
         mode: TrackMode,
-        spans: Vec<(usize, usize, bool)>,
+        spans: Vec<(usize, usize, Option<usize>)>,
         open: Option<usize>,
         active: bool,
     }
@@ -5500,10 +5562,15 @@ fn mask_multipart_boundaries_single_pass(
                 self.spans[idx].1 = pos;
             }
         }
-        fn open_at(&mut self, line_start: usize, raw_len: usize, has_leading_ws: bool) {
+        fn open_at(
+            &mut self,
+            line_start: usize,
+            raw_len: usize,
+            leading_ws_min_start: Option<usize>,
+        ) {
             self.close_at(line_start);
             self.open = Some(self.spans.len());
-            self.spans.push((line_start, raw_len, has_leading_ws));
+            self.spans.push((line_start, raw_len, leading_ws_min_start));
         }
         #[allow(clippy::too_many_arguments)]
         fn step_preamble(
@@ -5512,13 +5579,14 @@ fn mask_multipart_boundaries_single_pass(
             mode_preamble: bool,
             mode_line_start: bool,
             is_blank_line: bool,
+            line_is_ws_only: bool,
             line_start: usize,
             raw_len: usize,
             prev_break: BreakKind,
             cur_break: BreakKind,
             line_starts_folded_ws: bool,
             line_has_colon: bool,
-            line_cd: Option<bool>,
+            line_cd: Option<Option<usize>>,
         ) {
             let closes_blank = match self.mode {
                 TrackMode::StrictCrlf => {
@@ -5554,12 +5622,13 @@ fn mask_multipart_boundaries_single_pass(
                     };
                     let keep_open = self.open.is_some()
                         && (ignore_break || line_starts_folded_ws || !line_has_colon)
-                        && !(reset_on_folded_cd && (ignore_break || line_cd.is_some()));
+                        && !(reset_on_folded_cd
+                            && (ignore_break || line_cd.is_some() || line_is_ws_only));
                     if !keep_open {
                         self.close_at(line_start);
                         self.active = true;
-                        if let Some(has_leading_ws) = line_cd {
-                            self.open_at(line_start, raw_len, has_leading_ws);
+                        if let Some(leading_ws_min) = line_cd {
+                            self.open_at(line_start, raw_len, leading_ws_min);
                         }
                     }
                 }
@@ -5585,17 +5654,75 @@ fn mask_multipart_boundaries_single_pass(
                     };
                     if ignore_break || line_starts_folded_ws {
                         // Keep open across non-mode line breaks and folded continuations.
-                    } else if let Some(has_leading_ws) = line_cd {
-                        self.open_at(line_start, raw_len, has_leading_ws);
+                    } else if let Some(leading_ws_min) = line_cd {
+                        self.open_at(line_start, raw_len, leading_ws_min);
                     } else if line_has_colon
                         && (self.mode == TrackMode::StrictCrlf
                             || matches!(prev_break, BreakKind::Crlf | BreakKind::Lf))
                     {
                         self.close_at(line_start);
                     }
-                } else if let Some(has_leading_ws) = line_cd {
-                    self.open_at(line_start, raw_len, has_leading_ws);
+                } else if let Some(leading_ws_min) = line_cd {
+                    self.open_at(line_start, raw_len, leading_ws_min);
                 }
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn step_primary(
+            &mut self,
+            part_resets: bool,
+            is_blank_line: bool,
+            line_start: usize,
+            raw_len: usize,
+            prev_break: BreakKind,
+            cur_break: BreakKind,
+            line_starts_folded_ws: bool,
+            line_has_colon: bool,
+            line_cd: Option<Option<usize>>,
+        ) {
+            if part_resets {
+                self.close_at(line_start);
+            }
+            if is_blank_line {
+                let closes_blank = match self.mode {
+                    TrackMode::StrictCrlf => {
+                        cur_break == BreakKind::Crlf
+                            && line_start >= 2
+                            && prev_break == BreakKind::Crlf
+                    }
+                    TrackMode::LfOrCrlf => {
+                        matches!(cur_break, BreakKind::Lf | BreakKind::Crlf)
+                            && matches!(prev_break, BreakKind::Lf | BreakKind::Crlf)
+                    }
+                    TrackMode::Lenient => true,
+                };
+                if closes_blank {
+                    let end = if self.mode == TrackMode::StrictCrlf {
+                        line_start - 2
+                    } else {
+                        line_start
+                    };
+                    self.close_at(end);
+                }
+                return;
+            }
+            let ignore_break = self.open.is_some()
+                && match self.mode {
+                    TrackMode::StrictCrlf => prev_break != BreakKind::Crlf,
+                    TrackMode::LfOrCrlf => prev_break == BreakKind::Cr,
+                    TrackMode::Lenient => false,
+                };
+            if ignore_break || (self.open.is_some() && line_starts_folded_ws) {
+                return;
+            }
+            if let Some(leading_ws_min) = line_cd {
+                self.open_at(line_start, raw_len, leading_ws_min);
+            } else if self.open.is_some()
+                && line_has_colon
+                && (self.mode == TrackMode::StrictCrlf
+                    || matches!(prev_break, BreakKind::Crlf | BreakKind::Lf))
+            {
+                self.close_at(line_start);
             }
         }
         #[allow(clippy::too_many_arguments)]
@@ -5640,6 +5767,9 @@ fn mask_multipart_boundaries_single_pass(
     let mut ctrl_reset_crlf = AuxCdTrack::new(TrackMode::StrictCrlf);
     let mut ctrl_reset_lf = AuxCdTrack::new(TrackMode::LfOrCrlf);
     let mut ctrl_reset_lenient = AuxCdTrack::new(TrackMode::Lenient);
+    let mut no_tw_crlf = AuxCdTrack::new(TrackMode::StrictCrlf);
+    let mut no_tw_lf = AuxCdTrack::new(TrackMode::LfOrCrlf);
+    let mut no_tw_lenient = AuxCdTrack::new(TrackMode::Lenient);
     let mut long_preamble_part_starts_crlf: Vec<usize> = Vec::new();
     let mut long_preamble_part_starts_lf: Vec<usize> = Vec::new();
     let mut long_preamble_part_starts_lenient: Vec<usize> = Vec::new();
@@ -5652,8 +5782,17 @@ fn mask_multipart_boundaries_single_pass(
         let mut found_lenient = false;
         let mut found_lf = false;
         let mut found_strict = !has_crlf_in_raw;
+        let mut found_lenient_no_tw = false;
+        let mut found_lf_no_tw = false;
+        let mut found_strict_no_tw = !has_crlf_in_raw;
         for start in overlapping_sub_iter(raw, &delim) {
-            if found_lenient && found_lf && found_strict {
+            if found_lenient
+                && found_lf
+                && found_strict
+                && found_lenient_no_tw
+                && found_lf_no_tw
+                && found_strict_no_tw
+            {
                 break;
             }
             let mut cursor = start + delim.len();
@@ -5663,9 +5802,11 @@ fn mask_multipart_boundaries_single_pass(
             } else {
                 false
             };
+            let ws_start = cursor;
             while matches!(raw.get(cursor), Some(b' ' | b'\t')) {
                 cursor += 1;
             }
+            let extra_tw = cursor > ws_start;
             let (eol_next, eol_break) = if raw.get(cursor..cursor + 2) == Some(b"\r\n") {
                 (Some(cursor + 2), BreakKind::Crlf)
             } else if raw.get(cursor) == Some(&b'\n') {
@@ -5680,23 +5821,41 @@ fn mask_multipart_boundaries_single_pass(
             let Some(next_after) = eol_next else {
                 continue;
             };
+            if extra_tw {
+                saw_extra_tw[bid] = true;
+            }
             if start == 0 || matches!(raw[start - 1], b'\n' | b'\r') {
                 found_lenient = true;
+                if !extra_tw {
+                    found_lenient_no_tw = true;
+                }
                 let prev_is_cr = start > 0 && raw[start - 1] == b'\r';
                 let prev_is_crlf = start == 0 || (start >= 2 && &raw[start - 2..start] == b"\r\n");
                 if is_closing {
                     if !prev_is_cr && (eol_break != BreakKind::Cr || cursor == raw.len()) {
                         found_lf = true;
+                        if !extra_tw {
+                            found_lf_no_tw = true;
+                        }
                     }
                     if prev_is_crlf && (eol_break == BreakKind::Crlf || cursor == raw.len()) {
                         found_strict = true;
+                        if !extra_tw {
+                            found_strict_no_tw = true;
+                        }
                     }
                 } else {
                     if eol_break != BreakKind::Cr {
                         found_lf = true;
+                        if !extra_tw {
+                            found_lf_no_tw = true;
+                        }
                     }
                     if eol_break == BreakKind::Crlf {
                         found_strict = true;
+                        if !extra_tw {
+                            found_strict_no_tw = true;
+                        }
                     }
                 }
                 continue;
@@ -5721,6 +5880,27 @@ fn mask_multipart_boundaries_single_pass(
                     strict_occ[bid].push((start, false, next_after));
                     long_preamble_part_starts_crlf.push(next_after);
                 }
+                if !extra_tw {
+                    if !found_lenient_no_tw {
+                        found_lenient_no_tw = true;
+                        lenient_no_tw[bid].push((start, false, next_after));
+                        long_preamble_part_starts_lenient.push(next_after);
+                        long_preamble_part_starts_lf.push(next_after);
+                        if has_crlf_in_raw {
+                            long_preamble_part_starts_crlf.push(next_after);
+                        }
+                    }
+                    if !found_lf_no_tw && eol_break != BreakKind::Cr {
+                        found_lf_no_tw = true;
+                        lf_no_tw[bid].push((start, false, next_after));
+                        long_preamble_part_starts_lf.push(next_after);
+                    }
+                    if !found_strict_no_tw && eol_break == BreakKind::Crlf {
+                        found_strict_no_tw = true;
+                        strict_no_tw[bid].push((start, false, next_after));
+                        long_preamble_part_starts_crlf.push(next_after);
+                    }
+                }
             }
         }
     }
@@ -5737,9 +5917,13 @@ fn mask_multipart_boundaries_single_pass(
     let mut prev_line_was_strict_crlf_line_start = false;
     let mut prev_line_was_lf_line_start = false;
     let mut prev_line_was_lenient_line_start = false;
+    let mut prev_line_was_strict_crlf_no_tw = false;
+    let mut prev_line_was_lf_no_tw = false;
+    let mut prev_line_was_lenient_no_tw = false;
     let mut prev_line_was_preamble_crlf = false;
     let mut prev_line_was_preamble_lf = false;
     let mut prev_line_was_preamble_lenient = false;
+    let mut ws_only_run_start = 0usize;
     let mut line_start = 0usize;
     while line_start < raw.len() {
         let (content_end, next_line_start, has_line_break, cur_break) =
@@ -5766,10 +5950,23 @@ fn mask_multipart_boundaries_single_pass(
             .first()
             .is_some_and(|&b| matches!(b, 0x0b | 0x0c));
         let is_blank_line = has_line_break && content_end == line_start;
+        let line_is_ws_only = if line_slice.is_ascii() {
+            line_slice.iter().all(|&b| b <= 0x20)
+        } else {
+            String::from_utf8_lossy(line_slice)
+                .chars()
+                .all(|c| c <= ' ' || c.is_whitespace())
+        };
         let line_cd = if is_blank_line {
             None
         } else {
-            line_starts_content_disposition(line_slice)
+            line_starts_content_disposition(line_slice).map(|has_leading_ws| {
+                if has_leading_ws {
+                    Some(ws_only_run_start)
+                } else {
+                    None
+                }
+            })
         };
         let is_strict_crlf_line_start = prev_line_was_strict_crlf_line_start;
         let is_lf_line_start = prev_line_was_lf_line_start;
@@ -5878,15 +6075,16 @@ fn mask_multipart_boundaries_single_pass(
             }
         } else if open_lenient.is_some() && line_starts_folded_ws {
             // Folded continuation inside the current part (` `, `\t`, `\x0b`, `\x0c`).
-        } else if let Some(has_leading_ws) = line_cd {
-            let keep_leading_ws_open = open_lenient
-                .is_some_and(|open| cd_spans_lenient[open].2 && prev_break != BreakKind::Crlf);
+        } else if let Some(leading_ws_min) = line_cd {
+            let keep_leading_ws_open = open_lenient.is_some_and(|open| {
+                cd_spans_lenient[open].2.is_some() && prev_break != BreakKind::Crlf
+            });
             if !keep_leading_ws_open {
                 if let Some(open) = open_lenient.take() {
                     cd_spans_lenient[open].1 = line_start;
                 }
                 open_lenient = Some(cd_spans_lenient.len());
-                cd_spans_lenient.push((line_start, raw.len(), has_leading_ws));
+                cd_spans_lenient.push((line_start, raw.len(), leading_ws_min));
             }
         } else if open_lenient.is_some()
             && matches!(prev_break, BreakKind::Crlf | BreakKind::Lf)
@@ -5895,6 +6093,24 @@ fn mask_multipart_boundaries_single_pass(
             if let Some(open) = open_lenient.take() {
                 cd_spans_lenient[open].1 = line_start;
             }
+        }
+
+        for (track, part_resets) in [
+            (&mut no_tw_crlf, prev_line_was_strict_crlf_no_tw),
+            (&mut no_tw_lf, prev_line_was_lf_no_tw),
+            (&mut no_tw_lenient, prev_line_was_lenient_no_tw),
+        ] {
+            track.step_primary(
+                part_resets,
+                is_blank_line,
+                line_start,
+                raw.len(),
+                prev_break,
+                cur_break,
+                line_starts_folded_ws,
+                line_has_colon,
+                line_cd,
+            );
         }
 
         // Mode-matched auxiliary span tracks for parts opened by a
@@ -5945,6 +6161,7 @@ fn mask_multipart_boundaries_single_pass(
                 mode_preamble,
                 mode_line_start,
                 is_blank_line,
+                line_is_ws_only,
                 line_start,
                 raw.len(),
                 prev_break,
@@ -6009,7 +6226,7 @@ fn mask_multipart_boundaries_single_pass(
                     && line_cd.is_some()
                     && (reset_on_ctrl_cd || track.open.is_none())
                 {
-                    track.open_at(line_start, raw.len(), false);
+                    track.open_at(line_start, raw.len(), None);
                 } else if track.open.is_some() {
                     if line_starts_folded_ws {
                         // Keep open across folded continuations (including colon-less `\x0b`/`\x0c`).
@@ -6031,6 +6248,9 @@ fn mask_multipart_boundaries_single_pass(
         let mut line_start_matched_boundary = false;
         let mut line_start_matched_strict_crlf = false;
         let mut line_start_matched_lf = false;
+        let mut line_start_matched_no_tw = false;
+        let mut line_start_matched_strict_crlf_no_tw = false;
+        let mut line_start_matched_lf_no_tw = false;
         let mut preamble_matched_crlf = false;
         let mut preamble_matched_lf = false;
         let mut preamble_matched_lenient = false;
@@ -6047,25 +6267,47 @@ fn mask_multipart_boundaries_single_pass(
                     }
                     let token = &raw[line_start + 2..end];
                     if let Some(&bid) = candidate_map.get(token) {
+                        let extra_tw = avail_ws > tw;
+                        if extra_tw {
+                            saw_extra_tw[bid] = true;
+                        }
                         line_start_matched_boundary = true;
                         lenient_occ[bid].push((line_start, false, next_line_start));
+                        if !extra_tw {
+                            line_start_matched_no_tw = true;
+                            lenient_no_tw[bid].push((line_start, false, next_line_start));
+                        }
                         if prev_break != BreakKind::Cr && cur_break != BreakKind::Cr {
                             line_start_matched_lf = true;
                             lf_occ[bid].push((line_start, false, next_line_start));
+                            if !extra_tw {
+                                line_start_matched_lf_no_tw = true;
+                                lf_no_tw[bid].push((line_start, false, next_line_start));
+                            }
                         } else {
                             preamble_matched_lf = true;
                             if cur_break != BreakKind::Cr && lf_occ[bid].is_empty() {
                                 lf_occ[bid].push((line_start, false, next_line_start));
+                            }
+                            if !extra_tw && cur_break != BreakKind::Cr && lf_no_tw[bid].is_empty() {
+                                lf_no_tw[bid].push((line_start, false, next_line_start));
                             }
                         }
                         if has_crlf_in_raw {
                             if prev_is_crlf && has_crlf {
                                 line_start_matched_strict_crlf = true;
                                 strict_occ[bid].push((line_start, false, next_line_start));
+                                if !extra_tw {
+                                    line_start_matched_strict_crlf_no_tw = true;
+                                    strict_no_tw[bid].push((line_start, false, next_line_start));
+                                }
                             } else {
                                 preamble_matched_crlf = true;
                                 if has_crlf && strict_occ[bid].is_empty() {
                                     strict_occ[bid].push((line_start, false, next_line_start));
+                                }
+                                if !extra_tw && has_crlf && strict_no_tw[bid].is_empty() {
+                                    strict_no_tw[bid].push((line_start, false, next_line_start));
                                 }
                             }
                         }
@@ -6077,17 +6319,33 @@ fn mask_multipart_boundaries_single_pass(
                 if &token[token.len() - 2..] == b"--" {
                     let closing_key = &token[..token.len() - 2];
                     if let Some(&bid) = candidate_map.get(closing_key) {
+                        let extra_tw = avail_ws > 0;
+                        if extra_tw {
+                            saw_extra_tw[bid] = true;
+                        }
                         line_start_matched_boundary = true;
                         lenient_occ[bid].push((line_start, true, next_line_start));
+                        if !extra_tw {
+                            line_start_matched_no_tw = true;
+                            lenient_no_tw[bid].push((line_start, true, next_line_start));
+                        }
                         if prev_break != BreakKind::Cr
                             && (cur_break != BreakKind::Cr || !has_line_break)
                         {
                             line_start_matched_lf = true;
                             lf_occ[bid].push((line_start, true, next_line_start));
+                            if !extra_tw {
+                                line_start_matched_lf_no_tw = true;
+                                lf_no_tw[bid].push((line_start, true, next_line_start));
+                            }
                         }
                         if has_crlf_in_raw && prev_is_crlf && (has_crlf || !has_line_break) {
                             line_start_matched_strict_crlf = true;
                             strict_occ[bid].push((line_start, true, next_line_start));
+                            if !extra_tw {
+                                line_start_matched_strict_crlf_no_tw = true;
+                                strict_no_tw[bid].push((line_start, true, next_line_start));
+                            }
                         }
                     }
                 }
@@ -6103,9 +6361,13 @@ fn mask_multipart_boundaries_single_pass(
                 if end <= line_start + 2 {
                     continue;
                 }
+                let extra_tw = avail_ws > tw;
                 preamble_trie.match_suffixes(&raw[line_start..end], |start_rel, bid| {
                     if start_rel == 0 {
                         return;
+                    }
+                    if extra_tw {
+                        saw_extra_tw[bid] = true;
                     }
                     let abs_start = line_start + start_rel;
                     if lenient_occ[bid].is_empty() {
@@ -6123,6 +6385,24 @@ fn mask_multipart_boundaries_single_pass(
                     if has_crlf_in_raw && has_crlf && strict_occ[bid].is_empty() {
                         strict_occ[bid].push((abs_start, false, next_line_start));
                         preamble_matched_crlf = true;
+                    }
+                    if !extra_tw {
+                        if lenient_no_tw[bid].is_empty() {
+                            lenient_no_tw[bid].push((abs_start, false, next_line_start));
+                            preamble_matched_lenient = true;
+                            preamble_matched_lf = true;
+                            if has_crlf_in_raw {
+                                preamble_matched_crlf = true;
+                            }
+                        }
+                        if cur_break != BreakKind::Cr && lf_no_tw[bid].is_empty() {
+                            lf_no_tw[bid].push((abs_start, false, next_line_start));
+                            preamble_matched_lf = true;
+                        }
+                        if has_crlf_in_raw && has_crlf && strict_no_tw[bid].is_empty() {
+                            strict_no_tw[bid].push((abs_start, false, next_line_start));
+                            preamble_matched_crlf = true;
+                        }
                     }
                 });
             }
@@ -6192,18 +6472,39 @@ fn mask_multipart_boundaries_single_pass(
                     false,
                 );
             }
+            if line_start_matched_no_tw {
+                for track in [&mut no_tw_crlf, &mut no_tw_lf, &mut no_tw_lenient] {
+                    track.close_on_boundary(
+                        line_start,
+                        content_end,
+                        prev_is_crlf,
+                        has_crlf,
+                        prev_is_cr,
+                        cur_is_cr,
+                        false,
+                    );
+                }
+            }
         }
 
         prev_line_was_strict_crlf_line_start = line_start_matched_strict_crlf;
         prev_line_was_lf_line_start = line_start_matched_lf;
         prev_line_was_lenient_line_start = line_start_matched_boundary;
+        prev_line_was_strict_crlf_no_tw = line_start_matched_strict_crlf_no_tw;
+        prev_line_was_lf_no_tw = line_start_matched_lf_no_tw;
+        prev_line_was_lenient_no_tw = line_start_matched_no_tw;
         prev_line_was_preamble_crlf = preamble_matched_crlf;
         prev_line_was_preamble_lf = preamble_matched_lf;
         prev_line_was_preamble_lenient = preamble_matched_lenient;
+        if !line_is_ws_only {
+            ws_only_run_start = next_line_start;
+        }
         prev_break = cur_break;
         line_start = next_line_start;
     }
 
+    let any_extra_tw = saw_extra_tw.iter().any(|&b| b);
+    let empty_spans: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let all_span_lists = [
         &cd_spans_crlf,
         &cd_spans_lf,
@@ -6220,13 +6521,28 @@ fn mask_multipart_boundaries_single_pass(
         &ctrl_reset_crlf.spans,
         &ctrl_reset_lf.spans,
         &ctrl_reset_lenient.spans,
+        if any_extra_tw {
+            &no_tw_crlf.spans
+        } else {
+            &empty_spans
+        },
+        if any_extra_tw {
+            &no_tw_lf.spans
+        } else {
+            &empty_spans
+        },
+        if any_extra_tw {
+            &no_tw_lenient.spans
+        } else {
+            &empty_spans
+        },
     ];
     if all_span_lists.iter().all(|s| s.is_empty()) {
         return;
     }
 
-    type CdSpanSlice<'a> = &'a [(usize, usize, bool)];
-    let mut caches: [CdSpanCache; 15] = all_span_lists.map(|s| CdSpanCache::new(s.len()));
+    type CdSpanSlice<'a> = &'a [(usize, usize, Option<usize>)];
+    let mut caches: [CdSpanCache; 18] = all_span_lists.map(|s| CdSpanCache::new(s.len()));
     let preamble_pairs: [(CdSpanSlice<'_>, CdSpanSlice<'_>); 12] = [
         (&preamble_fold_crlf.spans, &preamble_reset_crlf.spans),
         (&preamble_fold_lf.spans, &preamble_reset_lf.spans),
@@ -6269,11 +6585,13 @@ fn mask_multipart_boundaries_single_pass(
                 continue;
             }
             let r_idx = reset_spans.partition_point(|s| s.0 < part_start);
-            for &(r_start, r_end, r_leading_ws) in &reset_spans[r_idx..] {
+            for &(r_start, r_end, r_leading_ws_min) in &reset_spans[r_idx..] {
                 if r_start >= hdr_end {
                     break;
                 }
-                if (r_leading_ws && r_start != part_start) || r_end >= hdr_end {
+                if r_leading_ws_min.is_some_and(|min_start| part_start < min_start)
+                    || r_end >= hdr_end
+                {
                     continue;
                 }
                 let f_idx = fold_spans.partition_point(|s| s.0 <= r_start);
@@ -6391,10 +6709,26 @@ fn mask_multipart_boundaries_single_pass(
         if !lf.is_empty() && lf != occ {
             collect_pass(lf, false);
         }
+        if saw_extra_tw[idx] {
+            let l_ntw = &lenient_no_tw[idx];
+            if !l_ntw.is_empty() && l_ntw != occ {
+                collect_pass(l_ntw, false);
+            }
+            let lf_ntw = &lf_no_tw[idx];
+            if !lf_ntw.is_empty() && lf_ntw != lf && lf_ntw != l_ntw {
+                collect_pass(lf_ntw, false);
+            }
+        }
     }
-    for occ in &strict_occ {
+    for (idx, occ) in strict_occ.iter().enumerate() {
         if !occ.is_empty() {
             collect_pass(occ, true);
+        }
+        if saw_extra_tw[idx] {
+            let s_ntw = &strict_no_tw[idx];
+            if !s_ntw.is_empty() && s_ntw != occ {
+                collect_pass(s_ntw, true);
+            }
         }
     }
 
@@ -6520,6 +6854,7 @@ impl MultipartSplitCache {
         raw: &[u8],
         part_start: usize,
         part_end: usize,
+        mode: MultipartBoundaryLineMode,
         finder: fn(&[u8]) -> Option<(usize, usize)>,
     ) -> Option<(usize, usize)> {
         if let Some((cached_end, no_from)) = self.none_range {
@@ -6529,12 +6864,29 @@ impl MultipartSplitCache {
         }
         if let Some((cached_end, hdr_end, body_abs)) = self.last_split {
             if cached_end == part_end && part_start < hdr_end {
-                // Fast check for a blank line right at `part_start` (e.g.
-                // `part` begins with `\r\n` / `\n` / `\r`).
+                // O(1) offset-0 blank-line check per line-ending regime so a
+                // non-matching leading `\n` or `\r` under `StrictCrlf`/`LfOrCrlf`
+                // never falls through to an O(N) `finder` rescan.
                 let lead = &raw[part_start..part_end.min(part_start + 2)];
-                if lead.starts_with(b"\r\n") || lead.starts_with(b"\n") || lead.starts_with(b"\r") {
-                    if let Some((hdr_len, body_rel)) = finder(&raw[part_start..part_end]) {
-                        return Some((part_start + hdr_len, part_start + body_rel));
+                match mode {
+                    MultipartBoundaryLineMode::StrictCrlf => {
+                        if lead.starts_with(b"\r\n") {
+                            return Some((part_start, part_start + 2));
+                        }
+                    }
+                    MultipartBoundaryLineMode::LfOrCrlf => {
+                        if lead.starts_with(b"\r\n") {
+                            return Some((part_start, part_start + 2));
+                        } else if lead.starts_with(b"\n") {
+                            return Some((part_start, part_start + 1));
+                        }
+                    }
+                    MultipartBoundaryLineMode::Lenient => {
+                        if lead.starts_with(b"\r\n") {
+                            return Some((part_start, part_start + 2));
+                        } else if lead.starts_with(b"\n") || lead.starts_with(b"\r") {
+                            return Some((part_start, part_start + 1));
+                        }
                     }
                 }
                 return Some((hdr_end, body_abs));
@@ -6639,20 +6991,31 @@ fn mask_multipart_for_boundary_pass(
         return flags;
     }
 
-    // Exact RFC 2046 left-to-right non-overlapping boundary walk: a standard
-    // parser consumes each boundary line through `part_start` and skips any
-    // self-overlapping phantom match starting before `part_start`.
+    // Exact RFC 2046 left-to-right non-overlapping boundary walks:
+    // - Walk 1 (`min_prefix = 0`): parsers that allow a zero-byte empty part
+    //   immediately at `part_start` (reusing the previous boundary's trailing
+    //   line break as the next boundary's leading line break).
+    // - Walk 2 (`min_prefix = 2` for `StrictCrlf`, `1` for `LfOrCrlf`/`Lenient`):
+    //   parsers that consume the trailing line break exclusively and require a
+    //   fresh preceding line break after `part_start`, skipping any phantom
+    //   self-overlapping match starting right at `part_start`.
     let mut greedy_part_starts: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut greedy_cursor = 0usize;
-    for &(start, is_closing, part_start) in &boundaries {
-        if start < greedy_cursor {
-            continue;
+    let exclusive_prefix = match mode {
+        MultipartBoundaryLineMode::StrictCrlf => 2usize,
+        MultipartBoundaryLineMode::LfOrCrlf | MultipartBoundaryLineMode::Lenient => 1usize,
+    };
+    for min_prefix in [0usize, exclusive_prefix] {
+        let mut greedy_cursor = 0usize;
+        for &(start, is_closing, part_start) in &boundaries {
+            if start < greedy_cursor {
+                continue;
+            }
+            greedy_cursor = part_start.saturating_add(min_prefix);
+            if is_closing {
+                break;
+            }
+            greedy_part_starts.insert(part_start);
         }
-        greedy_cursor = part_start;
-        if is_closing {
-            break;
-        }
-        greedy_part_starts.insert(part_start);
     }
 
     // Collect every non-closing boundary's `(part_start, part_end)` without
@@ -6698,8 +7061,13 @@ fn mask_multipart_for_boundary_pass(
     let mut crlf_cache = MultipartSplitCache::new();
     let mut split_groups: HashMap<(usize, usize, usize), Vec<usize>> = HashMap::new();
     for &(part_start, part_end) in &parts {
-        let lenient_split =
-            lenient_cache.find(raw, part_start, part_end, find_multipart_header_body_split);
+        let lenient_split = lenient_cache.find(
+            raw,
+            part_start,
+            part_end,
+            MultipartBoundaryLineMode::Lenient,
+            find_multipart_header_body_split,
+        );
         if let Some((hdr_end, body_abs)) = lenient_split {
             split_groups
                 .entry((hdr_end, body_abs, part_end))
@@ -6710,6 +7078,7 @@ fn mask_multipart_for_boundary_pass(
             raw,
             part_start,
             part_end,
+            MultipartBoundaryLineMode::LfOrCrlf,
             find_multipart_lf_header_body_split,
         );
         if let Some((hdr_end, body_abs)) = lf_split {
@@ -6724,6 +7093,7 @@ fn mask_multipart_for_boundary_pass(
             raw,
             part_start,
             part_end,
+            MultipartBoundaryLineMode::StrictCrlf,
             find_multipart_strict_crlf_header_body_split,
         );
         if let Some((hdr_end, body_abs)) = crlf_split {
@@ -6750,12 +7120,13 @@ fn mask_multipart_for_boundary_pass(
             .any(|name| matcher.matches(name));
         if !matched && starts.len() > 1 {
             // First evaluate any true RFC 2046 left-to-right non-overlapping
-            // `part_start` in this group (at most one per non-overlapping part,
-            // strictly O(N) total) so phantom earlier matches never shadow it.
-            let mut tested_greedy = None;
+            // `part_start` in this group (at most two per non-overlapping part
+            // across empty-part and exclusive-CRLF walks, strictly O(N) total)
+            // so phantom earlier matches never shadow it.
+            let mut tested_greedy: Vec<usize> = Vec::new();
             for &s in &starts[1..] {
                 if s > min_start && s < hdr_end && greedy_part_starts.contains(&s) {
-                    tested_greedy = Some(s);
+                    tested_greedy.push(s);
                     if extract_multipart_field_names(&raw[s..hdr_end])
                         .iter()
                         .any(|name| matcher.matches(name))
@@ -6768,58 +7139,109 @@ fn mask_multipart_for_boundary_pass(
             // Also evaluate any overlapping `starts[1..]` that begins a genuine
             // `Content-Disposition` header (Unicode whitespace aware, exact
             // header-name match) extended through all folded/colon-less
-            // continuation lines up to the next non-folded header line.
+            // continuation lines up to the next non-folded header line under
+            // the active line-ending mode (plus LF/CRLF modes when bare `\r` or
+            // bare `\n` appears in the header block).
             if !matched {
-                let mut cd_spans: Vec<(usize, usize)> = Vec::new();
-                let mut last_span_end = 0usize;
-                for &s in &starts[1..] {
-                    if s <= min_start || s >= hdr_end || Some(s) == tested_greedy {
-                        continue;
-                    }
-                    let first_line_end = raw[s..hdr_end]
-                        .iter()
-                        .position(|&b| b == b'\r' || b == b'\n')
-                        .map(|off| s + off)
-                        .unwrap_or(hdr_end);
-                    if line_starts_content_disposition(&raw[s..first_line_end]).is_none() {
-                        continue;
-                    }
-                    let span_end = if s < last_span_end {
-                        last_span_end
-                    } else {
-                        let end = extend_cd_header_span(raw, s, hdr_end);
-                        last_span_end = end;
-                        end
-                    };
-                    cd_spans.push((s, span_end));
-                }
-                // Distinct `span_end` groups are pairwise disjoint; within any
-                // folded run sharing one `span_end`, cap evaluations to at most
-                // 8 candidates (first 4 + last 4) so total work remains O(N).
-                let mut g = 0usize;
-                while g < cd_spans.len() && !matched {
-                    let span_end = cd_spans[g].1;
-                    let mut g_end = g + 1;
-                    while g_end < cd_spans.len() && cd_spans[g_end].1 == span_end {
-                        g_end += 1;
-                    }
-                    let group = &cd_spans[g..g_end];
-                    let iter_indices: Vec<usize> = if group.len() <= 8 {
-                        (0..group.len()).collect()
-                    } else {
-                        (0..4).chain(group.len() - 4..group.len()).collect()
-                    };
-                    for idx in iter_indices {
-                        let (s, end) = group[idx];
-                        if extract_multipart_field_names(&raw[s..end])
-                            .iter()
-                            .any(|name| matcher.matches(name))
-                        {
-                            matched = true;
-                            break;
+                let hdr_slice = &raw[min_start..hdr_end];
+                let mut has_bare_cr = false;
+                let mut has_bare_lf = false;
+                let mut hi = 0usize;
+                while hi < hdr_slice.len() {
+                    if hdr_slice[hi] == b'\r' {
+                        if hdr_slice.get(hi + 1) == Some(&b'\n') {
+                            hi += 2;
+                            continue;
                         }
+                        has_bare_cr = true;
+                    } else if hdr_slice[hi] == b'\n' {
+                        has_bare_lf = true;
                     }
-                    g = g_end;
+                    hi += 1;
+                }
+                let mut span_modes = vec![mode];
+                if has_bare_cr && !span_modes.contains(&MultipartBoundaryLineMode::LfOrCrlf) {
+                    span_modes.push(MultipartBoundaryLineMode::LfOrCrlf);
+                }
+                if (has_bare_cr || has_bare_lf)
+                    && !span_modes.contains(&MultipartBoundaryLineMode::StrictCrlf)
+                {
+                    span_modes.push(MultipartBoundaryLineMode::StrictCrlf);
+                }
+                for span_mode in span_modes {
+                    if matched {
+                        break;
+                    }
+                    let mut cd_spans: Vec<(usize, usize)> = Vec::new();
+                    let mut last_span_end = 0usize;
+                    for &s in &starts[1..] {
+                        if s <= min_start || s >= hdr_end || tested_greedy.contains(&s) {
+                            continue;
+                        }
+                        let first_line_end = match span_mode {
+                            MultipartBoundaryLineMode::Lenient => {
+                                wafi_common::find::byte2(b'\r', b'\n', &raw[s..hdr_end])
+                                    .map(|off| s + off)
+                                    .unwrap_or(hdr_end)
+                            }
+                            MultipartBoundaryLineMode::LfOrCrlf => {
+                                wafi_common::find::byte(b'\n', &raw[s..hdr_end])
+                                    .map(|off| {
+                                        let lf = s + off;
+                                        if lf > s && raw[lf - 1] == b'\r' {
+                                            lf - 1
+                                        } else {
+                                            lf
+                                        }
+                                    })
+                                    .unwrap_or(hdr_end)
+                            }
+                            MultipartBoundaryLineMode::StrictCrlf => {
+                                wafi_common::find::sub(&raw[s..hdr_end], b"\r\n")
+                                    .map(|off| s + off)
+                                    .unwrap_or(hdr_end)
+                            }
+                        };
+                        if line_starts_content_disposition(&raw[s..first_line_end]).is_none() {
+                            continue;
+                        }
+                        let span_end = if s < last_span_end {
+                            last_span_end
+                        } else {
+                            let end = extend_cd_header_span(raw, s, hdr_end, span_mode);
+                            last_span_end = end;
+                            end
+                        };
+                        cd_spans.push((s, span_end));
+                    }
+                    // Distinct `span_end` groups are pairwise disjoint; within any
+                    // folded run sharing one `span_end`, cap evaluations to at most
+                    // 8 candidates (first 4 + last 4) so total work remains O(N).
+                    let mut g = 0usize;
+                    while g < cd_spans.len() && !matched {
+                        let span_end = cd_spans[g].1;
+                        let mut g_end = g + 1;
+                        while g_end < cd_spans.len() && cd_spans[g_end].1 == span_end {
+                            g_end += 1;
+                        }
+                        let group = &cd_spans[g..g_end];
+                        let iter_indices: Vec<usize> = if group.len() <= 8 {
+                            (0..group.len()).collect()
+                        } else {
+                            (0..4).chain(group.len() - 4..group.len()).collect()
+                        };
+                        for idx in iter_indices {
+                            let (s, end) = group[idx];
+                            if extract_multipart_field_names(&raw[s..end])
+                                .iter()
+                                .any(|name| matcher.matches(name))
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        g = g_end;
+                    }
                 }
             }
         }

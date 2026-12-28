@@ -202,15 +202,56 @@ impl Tokenizer {
         self.encode_inner(text, None).0
     }
 
-    /// Encode at most `max_tokens + 1` tokens of `text`, returning
+    /// Encode at most `max_tokens` tokens of `text`, returning
     /// `(ids, truncated)` where `truncated` is `true` iff `text` yields more
-    /// than `max_tokens` tokens. Stops early so oversized inputs do not burn
-    /// CPU tokenizing suffixes that will be rejected as truncated.
+    /// than `max_tokens` tokens (or exceeds the safe byte budget for
+    /// `max_tokens` tokens). Stops before full-string normalization or Viterbi
+    /// DP so oversized spaceless, NFKC-expanding, or padding-flood inputs
+    /// cannot exhaust CPU/RAM.
     pub fn encode_truncated(&self, text: &str, max_tokens: usize) -> (Vec<u32>, bool) {
         self.encode_inner(text, Some(max_tokens))
     }
 
+    fn max_bytes_for_tokens(&self, max_tokens: usize) -> usize {
+        max_tokens
+            .saturating_add(1)
+            .saturating_mul(self.unigram.max_piece_bytes.max(16))
+            .clamp(4096, 256 * 1024)
+    }
+
+    fn exceeds_collapsed_byte_budget(text: &str, max_bytes: usize) -> bool {
+        if text.len() <= max_bytes {
+            return false;
+        }
+        // Reject raw multi-megabyte floods immediately in O(1) without scanning.
+        if text.len() > max_bytes.saturating_mul(4) {
+            return true;
+        }
+        let mut collapsed = 0usize;
+        let mut in_ws = true;
+        for c in text.chars() {
+            if c.is_whitespace() || matches!(c, '\u{2581}' | '\u{FFFD}') {
+                if !in_ws {
+                    collapsed += 1;
+                    in_ws = true;
+                }
+            } else {
+                collapsed += c.len_utf8();
+                in_ws = false;
+            }
+            if collapsed > max_bytes {
+                return true;
+            }
+        }
+        false
+    }
+
     fn encode_inner(&self, text: &str, max_tokens: Option<usize>) -> (Vec<u32>, bool) {
+        if let Some(limit) = max_tokens
+            && Self::exceeds_collapsed_byte_budget(text, self.max_bytes_for_tokens(limit))
+        {
+            return (Vec::new(), true);
+        }
         let cap = match max_tokens {
             Some(limit) => (text.len() / 4).min(limit.saturating_add(16)),
             None => text.len() / 4,
@@ -220,23 +261,50 @@ impl Tokenizer {
         for (piece, token) in split_tokens(text, &self.raw_tokens) {
             if let Some(id) = token {
                 ids.push(id);
-                if max_tokens.is_some_and(|limit| ids.len() > limit) {
+                if let Some(limit) = max_tokens
+                    && ids.len() > limit
+                {
+                    ids.truncate(limit);
                     return (ids, true);
                 }
                 continue;
             }
+            if let Some(limit) = max_tokens {
+                let remaining = limit.saturating_sub(ids.len());
+                if Self::exceeds_collapsed_byte_budget(piece, self.max_bytes_for_tokens(remaining))
+                {
+                    ids.truncate(limit);
+                    return (ids, true);
+                }
+            }
             let normalized = self.normalize(piece);
+            if let Some(limit) = max_tokens {
+                let remaining = limit.saturating_sub(ids.len());
+                if Self::exceeds_collapsed_byte_budget(
+                    &normalized,
+                    self.max_bytes_for_tokens(remaining),
+                ) {
+                    ids.truncate(limit);
+                    return (ids, true);
+                }
+            }
             for (piece, token) in split_tokens(&normalized, &self.normalized_tokens) {
                 match token {
                     Some(id) => {
                         ids.push(id);
-                        if max_tokens.is_some_and(|limit| ids.len() > limit) {
+                        if let Some(limit) = max_tokens
+                            && ids.len() > limit
+                        {
+                            ids.truncate(limit);
                             return (ids, true);
                         }
                     }
                     None if piece.is_empty() => {}
                     None => {
                         if self.words(piece, &mut ids, &mut scratch, max_tokens) {
+                            if let Some(limit) = max_tokens {
+                                ids.truncate(limit);
+                            }
                             return (ids, true);
                         }
                     }
@@ -293,12 +361,22 @@ impl Tokenizer {
         let mut buf = [0; 4];
         let replacement = self.replacement.encode_utf8(&mut buf).as_bytes();
         let bytes = piece.as_bytes();
+        let max_piece_bytes = self.unigram.max_piece_bytes.max(16);
         let mut word = |raw: &str, scratch: &mut Scratch| -> bool {
             let rest = match raw.as_bytes()[0] {
                 b' ' => &raw[1..],
                 _ if raw.as_bytes().starts_with(replacement) => &raw[replacement.len()..],
                 _ => raw,
             };
+            if let Some(limit) = max_tokens {
+                let remaining = limit.saturating_sub(ids.len()).saturating_add(1);
+                let max_word_bytes = remaining
+                    .saturating_mul(max_piece_bytes)
+                    .clamp(1024, 256 * 1024);
+                if rest.len() > max_word_bytes {
+                    return true;
+                }
+            }
             scratch.word.clear();
             scratch.word.push(self.replacement);
             scratch.word.push_str(rest);
@@ -581,6 +659,8 @@ struct Unigram {
     unk_id: u32,
     /// `min_score - 10`, as SentencePiece penalises unknown characters.
     unk_score: f64,
+    /// Maximum UTF-8 byte length of any piece in the vocabulary.
+    max_piece_bytes: usize,
 }
 
 /// The best way found to a position of a word: the last piece's id, the
@@ -615,9 +695,11 @@ impl Unigram {
         let mut scores = Vec::with_capacity(vocab.len());
         let mut pieces = Vec::with_capacity(vocab.len());
         let mut min = f64::INFINITY;
+        let mut max_piece_bytes = 1usize;
         for (id, entry) in vocab.iter().enumerate() {
             let piece = entry[0].as_str().context("vocab entry without a piece")?;
             let score = entry[1].as_f64().context("vocab entry without a score")?;
+            max_piece_bytes = max_piece_bytes.max(piece.len());
             pieces.push((piece.as_bytes(), id as u32));
             scores.push(score);
             min = min.min(score);
@@ -627,6 +709,7 @@ impl Unigram {
             trie: Trie::new(pieces),
             unk_id,
             unk_score: min - 10.0,
+            max_piece_bytes,
         })
     }
 
@@ -970,6 +1053,36 @@ mod tests {
             split_tokens("a[CLS]", &t.raw_tokens),
             [("a", None), ("[CLS]", Some(1))]
         );
+    }
+
+    #[test]
+    fn encode_truncated_rejects_oversized_spaceless_and_padding_without_viterbi() {
+        let t = tiny();
+        // Normal short inputs still tokenize accurately under encode_truncated.
+        assert_eq!(
+            t.encode_truncated("hello world", 10),
+            (vec![7, 12, 13], false)
+        );
+        assert!(t.encode_truncated("hello world", 2).1);
+
+        // 10 MiB spaceless word must fail closed in O(1) without allocating
+        // 24 * 10 MiB Viterbi DP state.
+        let huge_spaceless = "rad/s2".repeat(1_800_000);
+        let started = std::time::Instant::now();
+        let (ids, truncated) = t.encode_truncated(&huge_spaceless, 1848);
+        assert!(truncated);
+        assert!(ids.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "encode_truncated spent {:?} on 10 MiB spaceless input",
+            started.elapsed()
+        );
+
+        // Single oversized spaceless word below the outer cap still trips the
+        // per-word byte cap before Unigram::encode runs.
+        let long_word = "z".repeat(4000);
+        let (_, truncated) = t.encode_truncated(&long_word, 2);
+        assert!(truncated);
     }
 
     #[test]

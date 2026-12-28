@@ -171,9 +171,19 @@ impl Classifier {
         window.saturating_add(max_windows.saturating_sub(1).saturating_mul(step))
     }
 
-    /// Count `(windows, tokens, truncated)` for `text` using early-exit
-    /// tokenization without running a model forward pass.
-    pub fn inspect_windows(&self, text: &str) -> (usize, usize, bool) {
+    /// Maximum total model tokens (including `[CLS]`/`[SEP]` and window
+    /// overlap) produced by one un-truncated text across `options.max_windows`.
+    pub fn max_model_tokens_per_text(&self) -> usize {
+        self.options
+            .max_windows
+            .max(1)
+            .saturating_mul(self.options.window.saturating_add(2))
+    }
+
+    /// Pre-tokenize `text` with early-exit truncation and exact window/model
+    /// token accounting so queued workers can score token IDs directly without
+    /// re-tokenizing raw strings.
+    pub fn prepare_tokens(&self, text: &str) -> PreparedTokens {
         let Options {
             window,
             overlap,
@@ -184,15 +194,35 @@ impl Classifier {
         let max_tokens = self.max_tokens_per_text();
         let (tokens, truncated) = self.tokenizer.encode_truncated(text, max_tokens);
         if truncated {
-            return (max_windows.max(1), tokens.len(), true);
+            return PreparedTokens {
+                tokens: Vec::new(),
+                windows: max_windows.max(1),
+                model_tokens: self.max_model_tokens_per_text().saturating_add(1),
+                truncated: true,
+            };
         }
         let mut windows = 1usize;
         let mut start = 0usize;
+        let mut model_tokens = tokens.len().min(window).saturating_add(2);
         while start + window < tokens.len() {
             start += step;
             windows += 1;
+            let len = (start + window).min(tokens.len()).saturating_sub(start);
+            model_tokens = model_tokens.saturating_add(len.saturating_add(2));
         }
-        (windows.min(max_windows.max(1)), tokens.len(), false)
+        PreparedTokens {
+            tokens,
+            windows: windows.min(max_windows.max(1)),
+            model_tokens,
+            truncated: false,
+        }
+    }
+
+    /// Count `(windows, tokens, truncated)` for `text` using early-exit
+    /// tokenization without running a model forward pass.
+    pub fn inspect_windows(&self, text: &str) -> (usize, usize, bool) {
+        let prepared = self.prepare_tokens(text);
+        (prepared.windows, prepared.tokens.len(), prepared.truncated)
     }
 
     /// Probability of each label for exactly these token ids.
@@ -211,6 +241,14 @@ impl Classifier {
     /// as few batches as [`BATCH_TOKENS`] allows, which costs much less
     /// than scoring them one by one when they are short.
     pub fn score_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Score>> {
+        let tokenized: Vec<Vec<u32>> = texts.iter().map(|t| self.tokenizer.encode(t)).collect();
+        let items: Vec<(&[u32], bool)> = tokenized.iter().map(|t| (t.as_slice(), false)).collect();
+        self.score_tokens_batch(&items)
+    }
+
+    /// Score pre-tokenized texts directly without re-running the tokenizer,
+    /// isolating worker latency measurements to pure model forward passes.
+    pub fn score_tokens_batch(&self, items: &[(&[u32], bool)]) -> anyhow::Result<Vec<Score>> {
         let Options {
             window,
             overlap,
@@ -218,16 +256,15 @@ impl Classifier {
             ..
         } = self.options;
         let step = window - overlap;
-        let mut scores = Vec::with_capacity(texts.len());
-        // (text, token ids with [CLS] and [SEP]) of every window.
+        let mut scores = Vec::with_capacity(items.len());
+        // (item index, token ids with [CLS] and [SEP]) of every window.
         let mut windows: Vec<(usize, Vec<u32>)> = Vec::new();
-        for (t, text) in texts.iter().enumerate() {
-            let tokens = self.tokenizer.encode(text);
+        for (t, &(tokens, pre_truncated)) in items.iter().enumerate() {
             let mut starts = vec![0usize];
             while starts.last().unwrap() + window < tokens.len() {
                 starts.push(starts.last().unwrap() + step);
             }
-            let truncated = starts.len() > max_windows;
+            let truncated = pre_truncated || starts.len() > max_windows;
             starts.truncate(max_windows);
             for &start in &starts {
                 let mut ids = Vec::with_capacity(window + 2);
@@ -267,6 +304,15 @@ impl Classifier {
         }
         Ok(scores)
     }
+}
+
+/// Pre-tokenized window accounting returned by [`Classifier::prepare_tokens`].
+#[derive(Debug, Clone)]
+pub struct PreparedTokens {
+    pub tokens: Vec<u32>,
+    pub windows: usize,
+    pub model_tokens: usize,
+    pub truncated: bool,
 }
 
 /// Tokens per forward pass when scoring a batch: enough to share the

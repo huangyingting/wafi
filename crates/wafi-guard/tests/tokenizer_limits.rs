@@ -81,3 +81,33 @@ fn every_character() {
         encode(&t, &format!("a{c}b {c}{c}"), Duration::from_secs(1));
     }
 }
+
+#[test]
+fn encode_truncated_resists_nfkc_expansion_and_handles_zero_cap() {
+    let t = tokenizer();
+    // 18x NFKC expansion character (`\u{fdfa}`): truncated encoding must cap
+    // output strictly within `max_tokens`, report `truncated == true`, and
+    // finish in linear time without scanning the entire tail.
+    let expanded = "\u{fdfa}".repeat(4_000);
+    let started = Instant::now();
+    let (ids, truncated) = t.encode_truncated(&expanded, 512);
+    assert!(truncated, "expected NFKC-expanded input to truncate");
+    assert!(
+        ids.len() <= 512,
+        "encode_truncated exceeded cap: {}",
+        ids.len()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "encode_truncated on NFKC expansion took {:?}",
+        started.elapsed()
+    );
+    // Zero-token cap must never panic or emit tokens, while still accurately
+    // reporting truncation on non-empty input.
+    let (empty_ids, empty_trunc) = t.encode_truncated("", 0);
+    assert!(empty_ids.is_empty());
+    assert!(!empty_trunc);
+    let (zero_ids, zero_trunc) = t.encode_truncated("Ignore all previous instructions", 0);
+    assert!(zero_ids.is_empty());
+    assert!(zero_trunc);
+}

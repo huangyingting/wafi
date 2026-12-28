@@ -738,7 +738,11 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
 /// `pause` and `xmlns`, which no [`Action`] represents, yield `None`.
 fn parse_single_action(input: &str) -> Result<Option<Action>> {
     let input = input.trim();
-    let name = input.split(':').next().unwrap_or_default().to_lowercase();
+    let name = input
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let action = match name.as_str() {
         "proxy" | "pause" | "xmlns" => None,
         _ => Some(parse_action(input)?),
@@ -780,9 +784,9 @@ fn parse_action(input: &str) -> Result<Action> {
     let (name, argument) = if let Some(pos) = input.find(':') {
         let name = input[..pos].trim();
         let arg = input[pos + 1..].trim();
-        (name.to_lowercase(), Some(arg.to_string()))
+        (name.to_ascii_lowercase(), Some(arg.to_string()))
     } else {
-        (input.to_lowercase(), None)
+        (input.to_ascii_lowercase(), None)
     };
 
     match name.as_str() {
@@ -793,7 +797,7 @@ fn parse_action(input: &str) -> Result<Action> {
         // ModSecurity v3 reads the scope regardless of case and refuses any
         // other (src/actions/disruptive/allow.cc:34-47).
         "allow" => Ok(Action::Disruptive(
-            match argument.as_deref().map(str::to_lowercase).as_deref() {
+            match argument.as_deref().map(str::to_ascii_lowercase).as_deref() {
                 None | Some("") => DisruptiveAction::Allow,
                 Some("phase") => DisruptiveAction::AllowPhase,
                 Some("request") => DisruptiveAction::AllowRequest,
@@ -1183,7 +1187,10 @@ fn parse_setvar(input: &str) -> Result<SetVarSpec> {
 /// Parse a variable name into collection and key.
 fn parse_var_name(input: &str) -> Result<(String, String)> {
     if let Some(pos) = input.find('.') {
-        Ok((input[..pos].to_lowercase(), input[pos + 1..].to_string()))
+        Ok((
+            input[..pos].to_ascii_lowercase(),
+            input[pos + 1..].to_string(),
+        ))
     } else {
         // Default to tx collection
         Ok(("tx".to_string(), input.to_string()))
@@ -1198,7 +1205,7 @@ fn parse_severity(s: &str) -> Option<u8> {
     }
 
     // Try named severities
-    match s.to_lowercase().as_str() {
+    match s.to_ascii_lowercase().as_str() {
         "emergency" => Some(0),
         "alert" => Some(1),
         "critical" => Some(2),

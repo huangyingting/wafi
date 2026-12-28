@@ -21,8 +21,8 @@ cargo test -p wafi-common --test security_invariants --test limits
 echo "==> [2/9] wafi-auth: auth/strip_credentials differential, lockout, SSRF/config invariants"
 cargo test -p wafi-auth --test security_invariants
 
-echo "==> [3/9] wafi-modsec: chain symmetry, persistent TTL/overflow, RFC 9110 CT, transform fuzz, hostile bodies"
-cargo test -p wafi-modsec --test security_invariants --test hostile_bodies --test persistent_collections
+echo "==> [3/9] wafi-modsec: chain symmetry, audit redaction, persistent TTL/overflow, RFC 9110 CT, transform fuzz, hostile bodies"
+cargo test -p wafi-modsec --test security_invariants --test audit_log --test hostile_bodies --test persistent_collections
 
 echo "==> [4/9] wafi-http: H1/H2 server+client smuggling, floods, wire fuzzing, router traversal, userinfo"
 cargo test -p wafi-http --test h1_security --test h2_server_security --test h2_client --test router_security --test client

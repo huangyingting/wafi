@@ -3843,18 +3843,18 @@ fn pass18_parser_lexer_and_chain_invariants() {
         );
     }
 
-    // P18-3: Genuine standalone directives after a broken unclosed quote MUST
-    // NOT be swallowed (`SecRule ARGS " #" "..."`, `SecAction " id:...,msg:'a#b',..."`,
-    // `SecRule ARGS "\\\nfoo" "..."`, `SecRule ARGS '@rx " deny' "..."`).
+    // P18-3: Genuine standalone non-weakening `SecRule` directives after a
+    // broken unclosed quote MUST NOT be swallowed (`SecRule ARGS " #" "..."`,
+    // `SecRule ... " id:...,msg:'a#b',deny"`, `SecRule ARGS "\\\nfoo" "..."`,
+    // `SecRule ARGS '@rx " deny' "..."`). (`SecAction` / `setvar` is
+    // intentionally NOT recovered across `\`+newline per Pass-28 #4.)
     let ms_standalone = ModSecurity::from_string(concat!(
         "SecRuleEngine On\n",
         "SecIgnoreRuleCompilationErrors On\n",
         "SecRule ARGS:broken \"@rx unclosed\\\n",
         "SecRule ARGS:k_p183a \" #\" \"id:18301,phase:1,deny,status:403\"\n",
         "SecRule ARGS:broken \"@rx unclosed\\\n",
-        "SecAction \" id:18302,phase:1,msg:'a#b',pass,setvar:tx.p183b=1\"\n",
-        "SecRule TX:p183b \"@eq 1\" \"id:18305,phase:1,deny,status:403,chain\"\n",
-        "    SecRule ARGS:k_p183b \"@streq 1\" \"t:none\"\n",
+        "SecRule ARGS:k_p183b \"@streq 1\" \" id:18302,phase:1,msg:'a#b',deny,status:403\"\n",
         "SecRule ARGS:broken \"@rx unclosed\\\n",
         "SecRule ARGS:k_p183c \"\\\n",
         "foo\" \"id:18303,phase:1,deny,status:403\"\n",
@@ -3866,7 +3866,7 @@ fn pass18_parser_lexer_and_chain_invariants() {
         ("/?k_p183a=%20%23", "P18-3a SecRule with \" #\" operator"),
         (
             "/?k_p183b=1",
-            "P18-3b SecAction with leading space + msg:'a#b'",
+            "P18-3b SecRule with leading space + msg:'a#b'",
         ),
         ("/?k_p183c=foo", "P18-3c SecRule with multiline quoted arg"),
         (
@@ -6503,4 +6503,257 @@ fn pass27_lexer_and_parser_invariants() {
             "Pass-27 parser invariant failed for `{key}`"
         );
     }
+}
+
+/// Pass-28 lexer, action case-folding, parser failed-rule chain recovery, and
+/// Phase-2 `O(N)` DoS invariants (#1–#10, #17):
+/// - #1: Continuation `\`+LF / bare `\r` never falsely emits `Directive` or
+///   recovers non-recoverable directives (`SecRuleEngine Off`).
+/// - #2: Scanner/pre-scanner parity for stray `\` runs, `COLLECTION:/.../`
+///   regex keys with `,`/`:`/`'`, non-variable attached `'`, mid-word `\`+LF,
+///   and literal `'` clearing `regex_escaped` inside regex keys.
+/// - #3: ASCII-only case folding in action/directive dispatch (`U+212A` Kelvin
+///   sign / `U+017F` long-s cannot alias `skip`/`skipAfter`/`SecRuleEngine`).
+/// - #4: `SecAction`/`SecDefaultAction`/`SecMarker` and weakening `SecRule`
+///   actions (`setvar`/`chain`/`nolog`/`initcol`) are never recovered across
+///   unclosed quotes; bare `\r` inside `#` comments does not split directives.
+/// - #5–#10: Parser `simulate_raw_action_states`, `has_unbalanced_escaped_quote_before_delim`,
+///   `in_comma_list`, Phase-2 `active_before`/`skip_line_continuations`,
+///   `tail_probes` `contains_clean_delim_quote`, symmetric single-quoted
+///   standalone lists + quote-aware `before_q`, and tightened
+///   `res_op_preceded_by_escaped_dq`.
+/// - #17: Phase 2 remains strictly `O(N)` on 4,000-token malformed tails.
+#[test]
+fn pass28_lexer_parser_and_dos_invariants() {
+    let assert_blocks_403 = |label: &str, rules: &str, uri: &str| {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: expected 403 block on {uri}"
+        );
+    };
+
+    // #1, #2, #3, #4: Lexer & action ASCII case-folding invariants.
+    let lexer_cases = [
+        (
+            "P28-1a continuation into SecRuleEngine Off inside recovery",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"@rx 1\\\n\
+             SecRule ARGS:x \"@rx 1\" \\\n\
+             SecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28101,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-1b bare CR into SecRuleEngine Off inside recovery",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"@rx 1\\\n\
+             SecRuleEngine On\rSecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28102,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-1c normal line continuation before SecRuleEngine Off does not emit Directive",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx 1\" \\\n\
+             SecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28103,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-2a stray backslash run before quoted action hiding ctl:ruleEngine=Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"@rx 1\\\n\
+             SecRule ARGS:hit \"@rx 1\" \\\\\"id:28201,phase:2,pass,ctl:ruleEngine=Off\" # \"foo\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28211,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-2b regex variable key with comma+colon+apostrophe hiding ctl:ruleEngine=Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx 1\\\n\
+             SecRule ARGS:/a,b:'/ '@rx .*' 'id:28202,phase:2,pass,ctl:ruleEngine=Off' # 'foo\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28212,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-2c attached apostrophe on non-variable token must not flip quote parity",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx 1\\\n\
+             SecRule ARGS:hit @rx:' 'id:28203,phase:2,pass,ctl:ruleEngine=Off' # 'foo\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28213,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-2d mid-word continuation inside regex variable key",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx 1\\\n\
+             SecRule ARGS:/a,b:\\\n'/ '@rx .*' 'id:28204,phase:2,pass,ctl:ruleEngine=Off' # 'foo\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28214,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-3a Kelvin-sign U+212A skip must not skip following deny rule",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28301,phase:2,pass,s\u{212A}ip:1\"\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28311,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-3b long-s U+017F skip must not skip following deny rule",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28302,phase:2,pass,\u{017F}kip:1\"\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28312,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-4a SecAction setvar after unclosed quote continuation is not recovered",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"@rx 1\\\n\
+             SecAction \"id:28401,phase:2,pass,allow\" # \"foo\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28411,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-4b SecRule with setvar after unclosed quote continuation is not recovered",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"@rx 1\\\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28402,phase:2,pass,setvar:tx.skip=1\" # \"foo\n\
+             SecRule TX:skip \"@eq 1\" \"id:28403,phase:2,allow\"\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28412,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "P28-4c bare CR inside # comment must not split into SecRuleEngine Off",
+            "SecRuleEngine On\n\
+             # benign comment\rSecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:28413,phase:2,deny,status:403\"\n",
+        ),
+    ];
+    for (label, rules) in lexer_cases {
+        assert_blocks_403(label, rules, "/?hit=1");
+    }
+
+    // #2e: Escaped backslash before literal apostrophe inside regex key `ARGS:/a\'/|ARGS:hit`
+    // must clear `regex_escaped` so the closing `/` ends the regex cleanly and
+    // `|ARGS:hit` is parsed as a second variable.
+    assert_blocks_403(
+        "P28-2e literal apostrophe after backslash inside regex variable key",
+        "SecRuleEngine On\n\
+         SecRule ARGS:/a\\'/|ARGS:hit \"@streq 1\" \"id:28215,phase:2,deny,status:403\"\n",
+        "/?hit=1",
+    );
+
+    // #5–#10: Parser failed-rule chain recovery invariants.
+    let decoys_35 = "log ".repeat(35);
+    let p28_parser_rules = format!(
+        concat!(
+            "SecRuleEngine On\n",
+            "SecIgnoreRuleCompilationErrors On\n",
+            // #5a–#5c: Glued non-action words (`alert(`, `id:1,alert(`, `msg:foo`)
+            // before standalone quoted action list must keep `chain` visible.
+            "SecRule ARGS:x @pm alert(\"id:28501,phase:2,deny,badact,chain\"\n",
+            "    SecRule ARGS:p28_5a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_5a \"@streq 1\" \"id:28551,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x @pm id:1,alert(\"id:28502,phase:2,deny,badact,chain\"\n",
+            "    SecRule ARGS:p28_5b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_5b \"@streq 1\" \"id:28552,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x @pm msg:foo\"id:28503,phase:2,deny,badact,chain\"\n",
+            "    SecRule ARGS:p28_5c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_5c \"@streq 1\" \"id:28553,phase:2,deny,status:403\"\n",
+            // #6a: Balanced inner escaped quotes `msg:\"foo\"` in standalone quoted list.
+            "SecRule ARGS:x @pm msg: \"id:28601,phase:2,deny,badact,msg:\\\"foo\\\",chain\"\n",
+            "    SecRule ARGS:p28_6a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_6a \"@streq 1\" \"id:28651,phase:2,deny,status:403\"\n",
+            // #6b: Spaced comma-list before `msg: "id:c:\dir\",status:403"` (uses `in_comma_list`).
+            "SecRule ARGS:x @pm foo id:28602, phase:2, deny, badact, chain, msg: \"id:c:\\dir\\\",status:403\"\n",
+            "    SecRule ARGS:p28_6b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_6b \"@streq 1\" \"id:28652,phase:2,deny,status:403\"\n",
+            // #6c: Unknown `customact:` inside active known comma-list.
+            "SecRule ARGS:x @pm foo id:28603,phase:2,deny,badact,chain,customact: \"id:c:\\dir\\\",status:403\"\n",
+            "    SecRule ARGS:p28_6c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_6c \"@streq 1\" \"id:28653,phase:2,deny,status:403\"\n",
+            // #7a: Unquoted `id:999,pass` inside unclosed `msg:'...` in Phase 1/2.
+            "SecRule ARGS:x @pm foo id:28701,phase:2,deny,badact,chain,msg:'hello id:999,pass\n",
+            "    SecRule ARGS:p28_7a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_7a \"@streq 1\" \"id:28751,phase:2,deny,status:403\"\n",
+            // #7a-sp: Same with comma-spaced action list before unclosed `msg:'...`.
+            "SecRule ARGS:x @pm foo id:28711, phase:2, deny, badact, chain, msg:'hello id:999,pass\n",
+            "    SecRule ARGS:p28_7a_sp \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_7a_sp \"@streq 1\" \"id:28753,phase:2,deny,status:403\"\n",
+            // #7b: Glued via `\`+LF continuation (`msg:\<LF>"hello 'world"'\<LF>,tag:'x'`).
+            "SecRule ARGS:x @pm foo id:28702,phase:2,deny,badact,chain,msg:\\\n\"hello 'world\"'\\\n,tag:'x'\n",
+            "    SecRule ARGS:p28_7b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_7b \"@streq 1\" \"id:28752,phase:2,deny,status:403\"\n",
+            // #8: `tail_probes` `active_jump` on `msg:',status:403` inside active `InQuote`.
+            "SecRule ARGS:x @pm {decoys_35}id:28801,phase:2,deny,badact,chain,msg:'hello {decoys_35}msg:',status:403\n",
+            "    SecRule ARGS:p28_8 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_8 \"@streq 1\" \"id:28851,phase:2,deny,status:403\"\n",
+            // #9a: Symmetric single-quoted standalone last action list with literal `"` on `tag:users"` after `msg:"a\",tag:"` leaves `"` open.
+            "SecRule ARGS:x @pm foo id:28901,chain,msg:\"a\\\",tag:\" 'id:28902,phase:2,deny,badact,tag:users\",status:403'\n",
+            "SecRule ARGS:p28_9a \"@streq 1\" \"id:28951,phase:2,deny,status:403\"\n",
+            // #9b: Comma inside inner `msg:"a,tag:x'` must not masquerade as literal `tag:x'`.
+            "SecRule ARGS:x @pm foo id:28903,phase:2,deny,badact,chain,msg:'a \"id:999,msg:\\\"a,tag:x',pass\"\n",
+            "    SecRule ARGS:p28_9b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p28_9b \"@streq 1\" \"id:28952,phase:2,deny,status:403\"\n",
+            // #10a–#10c: `res_op_preceded_by_escaped_dq` must not false-chain on invalid var,
+            // balanced/even interior `\"` pairs, or mid-word `a\"b`.
+            "SecRule BAD_VAR:'a @pm foo id:28910,chain,msg:\"x' \\\"@badop 1\"\n",
+            "SecRule ARGS:p28_10a \"@streq 1\" \"id:28961,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo id:28911,chain,msg:\"x' \\\"@badop \\\"foo\\\"\"\n",
+            "SecRule ARGS:p28_10b \"@streq 1\" \"id:28962,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:'a @pm foo id:28912,chain,msg:\"x' \\\"@badop a\\\"b\"\n",
+            "SecRule ARGS:p28_10c \"@streq 1\" \"id:28963,phase:2,deny,status:403\"\n",
+        ),
+        decoys_35 = decoys_35,
+    );
+    let ms_p28 = ModSecurity::from_string(&p28_parser_rules).unwrap();
+    for key in [
+        "p28_5a",
+        "p28_5b",
+        "p28_5c",
+        "p28_6a",
+        "p28_6b",
+        "p28_6c",
+        "p28_7a",
+        "p28_7a_sp",
+        "p28_7b",
+        "p28_8",
+        "p28_9a",
+        "p28_9b",
+        "p28_10a",
+        "p28_10b",
+        "p28_10c",
+    ] {
+        let mut tx = ms_p28.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "Pass-28 parser invariant failed for `{key}`"
+        );
+    }
+
+    // #17: Phase 2 must remain strictly `O(N)` on 4,000-token malformed unquoted tails.
+    let many_words = "tok ".repeat(4_000);
+    let dos_rules = format!(
+        "SecRuleEngine On\n\
+         SecIgnoreRuleCompilationErrors On\n\
+         SecRule ARGS:x @pm foo id:28917,phase:2,deny,badact,chain,msg:'{many_words}id:999,pass\n\
+             SecRule ARGS:p28_17 \"@streq 1\" \"allow\"\n\
+         SecRule ARGS:p28_17 \"@streq 1\" \"id:28967,phase:2,deny,status:403\"\n"
+    );
+    let t0 = std::time::Instant::now();
+    assert_blocks_403(
+        "P28-17 O(N) Phase 2 malformed tail",
+        &dos_rules,
+        "/?p28_17=1",
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "P28-17 Phase 2 took {:?}, expected linear < 2s",
+        t0.elapsed()
+    );
 }

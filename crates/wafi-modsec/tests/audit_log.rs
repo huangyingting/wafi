@@ -3498,6 +3498,143 @@ fn pass13_audit_redaction_invariants() {
     }
 }
 
+#[test]
+fn pass28_audit_multipart_redaction_and_dos_invariants() {
+    let dir = scratch("pass28");
+    let log = dir.join("p28.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p28\" \"id:92801,phase:2,pass,auditlog,\
+         sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let cases: Vec<(&str, String, Vec<u8>, &str)> = vec![
+        // #13a: Self-overlapping multiline boundary where RFC 2046 exclusive CRLF
+        // consumption skips `start == part_start` and matches the next offset.
+        (
+            "P28-13a self-overlapping multiline boundary exclusive-CRLF walk",
+            "multipart/form-data; boundary=\"A\r\n--A\"".to_string(),
+            b"--A\r\n--A\r\n--A\r\n--A\r\n--A\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP28_13A_SECRET\r\n--A\r\n--A--\r\n".to_vec(),
+            "P28_13A_SECRET",
+        ),
+        // #13b: Multiline boundary + bare `\r` followed by `X:1; name="password"`
+        // inside overlapping `Content-Disposition:` (`extend_cd_header_span` mode).
+        (
+            "P28-13b extend_cd_header_span ignores bare CR in StrictCrlf/LfOrCrlf",
+            "multipart/form-data; boundary=\"B\r\n--B\"".to_string(),
+            b"--B\r\n--B\r\nX-Noise: 1\r\n--B\r\n--B\r\nContent-Disposition: form-data\rX:1; name=\"password\"\r\n\r\nP28_13B_SECRET\r\n--B\r\n--B--\r\n".to_vec(),
+            "P28_13B_SECRET",
+        ),
+        // #14a: Extra-trailing-WS decoy closing boundary `--P28B-- \r\n` inside
+        // a sensitive body must not cut off masking for zero-TW parsers.
+        (
+            "P28-14a decoy closing boundary with trailing space inside body",
+            "multipart/form-data; boundary=P28B14A".to_string(),
+            b"--P28B14A\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nfirst\r\n--P28B14A-- \r\nP28_14A_SECRET\r\n--P28B14A--\r\n".to_vec(),
+            "P28_14A_SECRET",
+        ),
+        // #14b: Extra-trailing-WS decoy opening boundary `--P28B14B \r\n` inside
+        // a `Content-Disposition` header must not truncate masking under zero-TW parsers.
+        (
+            "P28-14b decoy opening boundary with trailing space mid-header",
+            "multipart/form-data; boundary=P28B14B".to_string(),
+            b"--P28B14B\r\nContent-Disposition: form-data;\r\n--P28B14B \r\n name=\"password\"\r\n\r\nP28_14B_SECRET\r\n--P28B14B--\r\n".to_vec(),
+            "P28_14B_SECRET",
+        ),
+        // #15a: Python `str.isspace()` control separators `\x1c..\x1f` around quotes.
+        (
+            "P28-15a FS/GS/RS/US whitespace around quoted param value",
+            "multipart/form-data; boundary=P28B15A".to_string(),
+            b"--P28B15A\r\nContent-Disposition: form-data; name=\x1c\"password\"\x1f; x=1\r\n\r\nP28_15A_SECRET\r\n--P28B15A--\r\n".to_vec(),
+            "P28_15A_SECRET",
+        ),
+        // #15b: `\x1d` inside RFC 2231 parameter key (`name\x1d*0=pass; name*1=word`).
+        (
+            "P28-15b FS/GS/RS/US inside RFC 2231 parameter key",
+            "multipart/form-data; boundary=P28B15B".to_string(),
+            b"--P28B15B\r\nContent-Disposition: form-data; name\x1d*0=pass; name*1=word\r\n\r\nP28_15B_SECRET\r\n--P28B15B--\r\n".to_vec(),
+            "P28_15B_SECRET",
+        ),
+        // #19a: Whitespace-only line before leading-WS ` Content-Disposition:`.
+        (
+            "P28-19a whitespace-only line before leading-WS Content-Disposition",
+            "multipart/form-data; boundary=P28B19A".to_string(),
+            b"--P28B19A\r\n   \r\n Content-Disposition: form-data; name=\"password\"\r\n\r\nP28_19A_SECRET\r\n--P28B19A--\r\n".to_vec(),
+            "P28_19A_SECRET",
+        ),
+        // #19b: Preamble boundary + whitespace-only line + leading-WS ` Content-Disposition:`.
+        (
+            "P28-19b preamble boundary + ws-only line + leading-WS CD",
+            "multipart/form-data; boundary=P28B19B".to_string(),
+            b"junk--P28B19B\r\n\t \r\n Content-Disposition: form-data; name=\"password\"\r\n\r\nP28_19B_SECRET\r\n--P28B19B--\r\n".to_vec(),
+            "P28_19B_SECRET",
+        ),
+        // #20: Colon-less trailing line after unquoted `name=password` must NOT
+        // prevent standard SP/HTAB parsers from seeing `name=password`.
+        (
+            "P28-20 colon-less trailing line after unquoted name=password",
+            "multipart/form-data; boundary=P28B20".to_string(),
+            b"--P28B20\r\nContent-Disposition: form-data; name=password\r\njunk_no_colon\r\n\r\nP28_20_SECRET\r\n--P28B20--\r\n".to_vec(),
+            "P28_20_SECRET",
+        ),
+    ];
+
+    for (label, ct, body, secret) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p28", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", &ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-28 audit log missing section C:\n{text}"
+        );
+        assert!(
+            !text.contains(secret),
+            "{label}: Pass-28 multipart audit redaction leaked {secret}:\n{text}"
+        );
+    }
+
+    // #16: O(N) MultipartSplitCache::find when thousands of self-overlapping
+    // multiline boundaries start parts with bare `\n` before a late `\r\n\r\n`.
+    {
+        truncate_log(&log);
+        let mut body = Vec::with_capacity(200_000);
+        for _ in 0..8_000 {
+            body.extend_from_slice(b"--M\n--M\n\n");
+        }
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"password\"\r\n\r\nP28_16_SECRET\r\n--M\n--M--\r\n");
+        let started = std::time::Instant::now();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p28", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=\"M\n--M\"")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "P28-16 MultipartSplitCache took {:?} on 8000 overlapping bare-LF parts",
+            elapsed
+        );
+        let text = read(&log);
+        assert!(
+            !text.contains("P28_16_SECRET"),
+            "P28-16 secret leaked in O(N) cache test"
+        );
+    }
+}
+
 /// Pass-14 adversarial audit redaction & DoS invariants (`A1`–`A10`):
 /// - A1: `push_quote_agnostic_ws_params` linear `O(L)` byte budget + escaped
 ///   `\)` inside `(...)` prevents `O(L^2)` memory/CPU DoS while redacting head & tail.
