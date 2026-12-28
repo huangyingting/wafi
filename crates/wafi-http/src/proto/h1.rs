@@ -101,6 +101,19 @@ pub enum ParseError {
 }
 
 impl ParseError {
+    /// The kind of refusal (`crate::error`), for logs and metrics.
+    pub fn kind(self) -> crate::error::Kind {
+        use crate::error::{Kind, Limit};
+        match self {
+            Self::HeadersTooLarge => Kind::LimitExceeded(Limit::FieldSection),
+            Self::UriTooLong => Kind::LimitExceeded(Limit::Target),
+            Self::UnsupportedVersion
+            | Self::UnsupportedTransferEncoding
+            | Self::ExpectationFailed => Kind::Unsupported,
+            _ => Kind::Malformed,
+        }
+    }
+
     /// Exact HTTP status code a server MUST return (and then close the
     /// connection) for this client parse error.
     pub fn status_code(self) -> u16 {
@@ -514,10 +527,10 @@ pub(crate) fn parse_header_lines(
     }
 }
 
-/// Validate RFC 9110 §7.2 / RFC 9112 §3.2 `Host = uri-host [ ":" port ]` rules:
-/// - HTTP/1.1 MUST carry exactly one `Host` header.
-/// - No whitespace, control bytes, non-ASCII, or `/ \ @ ? #`.
-/// - If a `:port` suffix is present, it MUST be a valid 1..=65535 decimal port.
+/// Validate RFC 9110 §7.2 / RFC 9112 §3.2 `Host` rules: HTTP/1.1 MUST carry
+/// exactly one `Host`, and its value is an authority by the rule every
+/// version shares (`crate::semantics::is_valid_host`; empty is allowed in
+/// HTTP/1.x only).
 fn validate_request_host(
     buf: &[u8],
     headers: &ParsedHeaders,
@@ -530,7 +543,7 @@ fn validate_request_host(
             return Err(ParseError::InvalidHost);
         }
         let val = h.value(buf);
-        if !is_valid_host_header(val) {
+        if !crate::semantics::is_valid_host(version.to_http(), val) {
             return Err(ParseError::InvalidHost);
         }
     }
@@ -538,58 +551,6 @@ fn validate_request_host(
         return Err(ParseError::InvalidHost);
     }
     Ok(())
-}
-
-fn is_valid_host_header(val: &[u8]) -> bool {
-    if val.is_empty() {
-        return true;
-    }
-    if val
-        .iter()
-        .any(|&b| b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
-    {
-        return false;
-    }
-    let port = if val[0] == b'[' {
-        let Some(end) = val.iter().position(|&b| b == b']') else {
-            return false;
-        };
-        if end <= 1
-            || !val[1..end]
-                .iter()
-                .all(|&b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'%'))
-        {
-            return false;
-        }
-        let rest = &val[end + 1..];
-        if rest.is_empty() {
-            None
-        } else if let Some(p) = rest.strip_prefix(b":") {
-            Some(p)
-        } else {
-            return false;
-        }
-    } else if let Some(colon) = val.iter().position(|&b| b == b':') {
-        if colon == 0 {
-            return false;
-        }
-        Some(&val[colon + 1..])
-    } else {
-        None
-    };
-    if let Some(p) = port {
-        if p.is_empty() || p.len() > 5 || !p.iter().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        let mut n = 0u32;
-        for &b in p {
-            n = n * 10 + u32::from(b - b'0');
-        }
-        if n == 0 || n > 65535 {
-            return false;
-        }
-    }
-    true
 }
 
 /// Validate `Expect` header per RFC 9110 §10.1.1 (only `100-continue` allowed).
@@ -610,24 +571,13 @@ fn validate_expect(buf: &[u8], headers: &ParsedHeaders) -> Result<bool, ParseErr
 /// signs/spaces inside numbers, checked `u64`, all comma-separated or
 /// repeated values MUST be numerically identical.
 fn parse_content_length(buf: &[u8], headers: &ParsedHeaders) -> Result<Option<u64>, ParseError> {
+    // The value rule every version shares (crate::semantics).
     let mut found: Option<u64> = None;
     for h in headers.iter_known(KnownHeader::ContentLength) {
-        let val = h.value(buf);
-        if val.is_empty() {
-            return Err(ParseError::InvalidContentLength);
-        }
-        for part in val.split(|&b| b == b',') {
-            let trimmed = trim_ows(part);
-            if trimmed.is_empty() {
-                return Err(ParseError::InvalidContentLength);
-            }
-            let n = parse_ascii_u64(trimmed).ok_or(ParseError::InvalidContentLength)?;
-            match found {
-                Some(prev) if prev != n => return Err(ParseError::InvalidContentLength),
-                None => found = Some(n),
-                _ => {}
-            }
-        }
+        found = Some(
+            crate::semantics::content_length_value(h.value(buf), found)
+                .map_err(|_| ParseError::InvalidContentLength)?,
+        );
     }
     Ok(found)
 }
@@ -815,21 +765,6 @@ pub fn trim_ows(mut s: &[u8]) -> &[u8] {
         }
     }
     s
-}
-
-#[inline]
-fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut n = 0u64;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        n = n.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-    }
-    Some(n)
 }
 
 // ---------------------------------------------------------------------------

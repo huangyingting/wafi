@@ -46,25 +46,8 @@ use crate::proto::h3::{Error, varint};
 use crate::semantics;
 
 /// The limits of one connection, read anew for each request (the caller
-/// may tighten them under load). Named as `crate::limits::Limits` will name
-/// them for every HTTP version.
-#[derive(Clone, Debug)]
-pub struct Limits {
-    /// SETTINGS_MAX_FIELD_SECTION_SIZE: request header sections larger
-    /// than this (name + value + 32 per field) are answered 431.
-    pub max_field_section_size: usize,
-    /// From a request stream's opening to its whole header section.
-    pub header_read_timeout: Duration,
-    /// Between two pieces of a request body.
-    pub body_read_idle: Duration,
-    /// For the whole request body.
-    pub body_read_total: Duration,
-    /// For each write of the response.
-    pub send_timeout: Duration,
-    /// A connection with no request in flight for this long is closed (QUIC's
-    /// own idle timer is reset by any packet, PINGs included).
-    pub idle_timeout: Duration,
-}
+/// may tighten them under load): the struct every version shares.
+pub use crate::limits::Limits;
 
 /// The source of a connection's limits.
 pub type LimitsFn = Arc<dyn Fn() -> Limits + Send + Sync>;
@@ -754,11 +737,30 @@ async fn request<F, Fut, B>(
                 return;
             }
         };
+    // The field-count limit every version shares (crate::limits): 431, as
+    // for a field section over its size.
+    if fields
+        .iter()
+        .filter(|f| f.name.first() != Some(&b':'))
+        .count()
+        > limits.max_fields
+    {
+        let kind = crate::error::Kind::LimitExceeded(crate::error::Limit::FieldCount);
+        tracing::debug!(kind = kind.as_str(), "HTTP/3 request refused");
+        let respond = StreamEnd::Respond(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "request header fields too large",
+        );
+        end_stream(&shared, &mut send, respond, &limits).await;
+        let _ = r.recv.stop(code(H3_REQUEST_REJECTED));
+        return;
+    }
     let head =
         match semantics::request_from_fields(fields.iter().map(|f| (&f.name[..], &f.value[..]))) {
             Ok(head) => head,
             Err(semantics::Malformed(reason)) => {
-                tracing::debug!(reason, "malformed HTTP/3 request");
+                let kind = crate::error::Kind::Malformed;
+                tracing::debug!(kind = kind.as_str(), reason, "HTTP/3 request refused");
                 let _ = send.reset(code(H3_MESSAGE_ERROR));
                 let _ = r.recv.stop(code(H3_MESSAGE_ERROR));
                 return;

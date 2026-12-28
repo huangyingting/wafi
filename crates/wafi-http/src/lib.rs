@@ -17,7 +17,9 @@
 pub mod body;
 pub mod buf;
 pub mod client;
+pub mod error;
 pub mod headers;
+pub mod limits;
 pub mod proto;
 pub mod router;
 pub mod semantics;

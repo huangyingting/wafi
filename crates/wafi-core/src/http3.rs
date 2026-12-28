@@ -133,30 +133,12 @@ async fn connection(
     )
     .await
     .context("QUIC handshake timed out")??;
-    let max_field_section_size = edge.max_header_bytes;
-    let header_read_timeout = Duration::from_millis(edge.header_read_timeout_ms);
-    let (idle_ms, body_read_ms, send_ms) = (
-        edge.idle_timeout_ms,
-        edge.body_read_timeout_ms,
-        edge.send_timeout_ms,
-    );
     // Read for each request: when the listener is nearly full, idle reads
-    // and idle connections get 5 s at most, as on TCP.
-    let limits: h3::LimitsFn = Arc::new(move || {
-        let loaded = limiter.load() >= 0.8;
-        h3::Limits {
-            max_field_section_size,
-            header_read_timeout,
-            body_read_idle: Duration::from_millis(if loaded {
-                idle_ms.clamp(1_000, 5_000)
-            } else {
-                idle_ms.max(1_000)
-            }),
-            body_read_total: Duration::from_millis(body_read_ms.max(1_000)),
-            send_timeout: Duration::from_millis(send_ms.max(1_000)),
-            idle_timeout: Duration::from_millis(if loaded { idle_ms.min(5_000) } else { idle_ms }),
-        }
-    });
+    // and idle connections get 5 s at most, as on TCP. The numbers are the
+    // ones HTTP/1.1 and HTTP/2 use (crate::edge::edge_limits).
+    let edge = edge.clone();
+    let limits: h3::LimitsFn =
+        Arc::new(move || crate::edge::edge_limits(&edge, limiter.load() >= 0.8));
     let handler = move |mut req: wafi_http::router::Request| {
         req.extensions_mut()
             .insert(wafi_http::router::ConnectInfo(remote));

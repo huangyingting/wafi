@@ -726,32 +726,46 @@ where
     }
 }
 
+/// The limits every HTTP version enforces (`wafi_http::limits`), from the
+/// edge configuration, in one place: HTTP/1.1, HTTP/2 and HTTP/3 take their
+/// numbers from here. `loaded` (the listener nearly full) shortens the idle
+/// waits, as HTTP/3 reads its limits per request.
+pub(crate) fn edge_limits(edge: &Edge, loaded: bool) -> wafi_http::limits::Limits {
+    let idle_ms = edge.idle_timeout_ms;
+    wafi_http::limits::Limits {
+        max_field_section_size: edge.max_header_bytes.max(8192),
+        max_fields: 100,
+        max_concurrent_streams: edge.http2_max_concurrent_streams,
+        header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
+        idle_timeout: Duration::from_millis(if loaded { idle_ms.min(5_000) } else { idle_ms }),
+        body_read_idle: Duration::from_millis(if loaded {
+            idle_ms.clamp(1_000, 5_000)
+        } else {
+            idle_ms.max(1_000)
+        }),
+        body_read_total: Duration::from_millis(edge.body_read_timeout_ms.max(1_000)),
+        send_timeout: Duration::from_millis(edge.send_timeout_ms.max(1_000)),
+    }
+}
+
 fn h2_server_config(edge: &Edge) -> wafi_http::server::h2::H2ServerConfig {
     wafi_http::server::h2::H2ServerConfig {
-        max_concurrent_streams: edge.http2_max_concurrent_streams,
-        max_header_list_size: edge.max_header_bytes.max(8192),
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_timeout: Duration::from_secs(20),
-        header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
         drain_grace: DRAIN,
-        ..Default::default()
+        ..wafi_http::server::h2::H2ServerConfig::from_limits(&edge_limits(edge, false))
     }
 }
 
 fn h1_server_config(edge: &Edge) -> wafi_http::server::h1::ServerConfig {
     wafi_http::server::h1::ServerConfig {
-        header_read_timeout: Duration::from_millis(edge.header_read_timeout_ms),
         // `Connections::sweep` already enforces idle timeouts >= 2s every 1s
         // without arming a Tokio timer-wheel entry on every keep-alive request.
         // Keep the per-read timer only for sub-2s timeouts (typically tests).
         idle_timeout: (edge.idle_timeout_ms < 2000)
             .then(|| Duration::from_millis(edge.idle_timeout_ms)),
-        body_read_idle_timeout: Some(Duration::from_millis(edge.idle_timeout_ms.max(1000))),
-        limits: wafi_http::proto::h1::Limits {
-            max_header_bytes: edge.max_header_bytes.max(8192),
-            max_headers: 100,
-        },
         drain_grace: DRAIN_GRACE,
+        ..wafi_http::server::h1::ServerConfig::from_limits(&edge_limits(edge, false))
     }
 }
 
@@ -762,6 +776,14 @@ struct EdgeH1Hooks {
 }
 
 impl wafi_http::server::h1::ServerHooks for EdgeH1Hooks {
+    fn on_refused(&self, kind: wafi_http::error::Kind) {
+        tracing::debug!(
+            kind = kind.as_str(),
+            version = "HTTP/1.1",
+            "request refused"
+        );
+    }
+
     #[inline]
     fn on_request_start(&self) {
         self.activity.active.fetch_add(1, Ordering::AcqRel);
@@ -801,6 +823,10 @@ struct EdgeH2Hooks {
 }
 
 impl wafi_http::server::h2::H2ServerHooks for EdgeH2Hooks {
+    fn on_refused(&self, kind: wafi_http::error::Kind) {
+        tracing::debug!(kind = kind.as_str(), version = "HTTP/2", "request refused");
+    }
+
     #[inline]
     fn on_stream_start(&self) {
         self.activity.active.fetch_add(1, Ordering::AcqRel);

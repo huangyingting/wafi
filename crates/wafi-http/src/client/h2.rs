@@ -47,7 +47,10 @@ use crate::proto::h2::frame::{
     write_rst_stream, write_settings, write_settings_ack, write_window_update,
 };
 use crate::proto::h2::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder, HpackError};
-use crate::proto::h2::{is_valid_header_value, is_valid_regular_header_name};
+use crate::semantics::{
+    is_valid_field_value as is_valid_header_value,
+    is_valid_lowercase_name as is_valid_regular_header_name,
+};
 
 /// Maximum client stream ID allowed before retiring a connection for new streams.
 const MAX_CLIENT_STREAM_ID: u32 = 0x7fff_fff0;

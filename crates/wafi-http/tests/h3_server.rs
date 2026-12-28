@@ -57,6 +57,7 @@ async fn server() -> Server {
                     body_read_total: Duration::from_secs(10),
                     send_timeout: Duration::from_secs(5),
                     idle_timeout: Duration::from_secs(30),
+                    ..h3::Limits::default()
                 });
                 let (_tx, drain) = tokio::sync::watch::channel(false);
                 let handler = move |req: http::Request<wafi_http::Body>| {
