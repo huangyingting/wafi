@@ -80,6 +80,8 @@ enum Statement {
     Use,
     Grant,
     Show,
+    Call,
+    Begin,
 }
 
 fn keyword(word: &[u8]) -> Option<Keyword> {
@@ -132,6 +134,8 @@ fn keyword(word: &[u8]) -> Option<Keyword> {
         b"use" => K::Statement(S::Use),
         b"grant" | b"revoke" => K::Statement(S::Grant),
         b"show" => K::Statement(S::Show),
+        b"call" => K::Statement(S::Call),
+        b"begin" => K::Statement(S::Begin),
         _ => return None,
     })
 }
@@ -169,6 +173,7 @@ const DANGEROUS_NAMES: &[&str] = &[
     "utl_http",
     "dbms_pipe",
     "dbms_lock",
+    "user_lock",
     "dbms_xmlgen",
     "ctxsys",
 ];
@@ -290,6 +295,8 @@ impl<'a> Walk<'a> {
             Kind::Arithmetic if text == b"*" && (self.in_select || self.after_open) => {
                 self.operand(Operand::Value);
             }
+            // MSSQL's `database..table`.
+            Kind::Dot if token.start > 0 && self.lexer.byte(token.start - 1) == b'.' => {}
             Kind::Word => match keyword(text) {
                 Some(Keyword::Not | Keyword::Unary | Keyword::All) => {
                     self.after_boolean = after_boolean;
@@ -303,6 +310,13 @@ impl<'a> Walk<'a> {
                     self.operand(Operand::Value);
                 }
                 Some(Keyword::False | Keyword::Null) => self.operand(Operand::Value),
+                // `CASE WHEN`.
+                Some(Keyword::Clause) if text.eq_ignore_ascii_case(b"when") => {}
+                // SQLite's `like(pattern, text)` and `glob(..)`.
+                Some(Keyword::Compare) if self.peek_kind() == Some(Kind::Open) => {
+                    self.callee = Some(text);
+                    self.operand(Operand::Column(text));
+                }
                 Some(
                     Keyword::And
                     | Keyword::Or
@@ -359,7 +373,17 @@ impl<'a> Walk<'a> {
             Kind::Comma if self.depth > 0 || self.in_select || self.in_list => {
                 self.operand_due = true;
             }
+            // A column list the application left open: `1,(select ..)`.
+            Kind::Comma if self.opens_subquery() => {
+                self.in_list = true;
+                self.operand_due = true;
+                self.steps += 1;
+            }
             Kind::Dot => self.operand_due = true,
+            Kind::Cast => match self.next()? {
+                Some(t) if t.kind == Kind::Word => {}
+                _ => return Err(Stop::Invalid),
+            },
             // MySQL concatenates adjacent strings.
             Kind::Str { .. } if matches!(self.lhs, Some(Operand::Text)) => {}
             Kind::Semicolon => return self.stacked(),
@@ -381,6 +405,8 @@ impl<'a> Walk<'a> {
         match keyword(text) {
             Some(Keyword::And | Keyword::Or | Keyword::Xor) => self.boolean(),
             Some(Keyword::Not | Keyword::Join | Keyword::Trailer) => {}
+            Some(Keyword::Compare)
+                if text.eq_ignore_ascii_case(b"in") && self.full_text_mode()? => {}
             Some(Keyword::Compare) => self.compare(),
             Some(Keyword::Arithmetic) => self.operator(),
             Some(Keyword::Union) => return self.union(),
@@ -427,6 +453,37 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
+    fn peek_kind(&self) -> Option<Kind> {
+        self.lexer.clone().next_token().map(|t| t.kind)
+    }
+
+    /// `(select`, `(case` or `(cast` comes next.
+    fn opens_subquery(&self) -> bool {
+        let mut peek = self.lexer.clone();
+        peek.next_token().is_some_and(|t| t.kind == Kind::Open)
+            && peek
+                .next_token()
+                .is_some_and(|t| is_one_of(peek.text(t), &["select", "case", "cast"]))
+    }
+
+    /// MySQL's `MATCH .. AGAINST (.. IN BOOLEAN MODE)`, after `IN`.
+    fn full_text_mode(&mut self) -> Result<bool, Stop> {
+        let mut peek = self.lexer.clone();
+        let boolean = peek
+            .next_token()
+            .is_some_and(|t| is_one_of(peek.text(t), &["boolean", "natural"]));
+        if boolean {
+            for _ in 0..3 {
+                match self.next()? {
+                    Some(t) if is_one_of(self.lexer.text(t), &["mode"]) => return Ok(true),
+                    Some(t) if t.kind == Kind::Word => {}
+                    _ => break,
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn union(&mut self) -> Result<(), Stop> {
         loop {
             let Some(token) = self.next()? else {
@@ -454,6 +511,22 @@ impl<'a> Walk<'a> {
         let Some(token) = self.next()? else {
             return Err(Stop::Complete);
         };
+        // `;(select ..)`.
+        if token.kind == Kind::Open {
+            let mut next = self.next()?;
+            while next.is_some_and(|t| t.kind == Kind::Open) {
+                next = self.next()?;
+            }
+            return match next {
+                Some(t) if self.word(t) == Some(Keyword::Select) => {
+                    self.statement_after(Keyword::Statement(Statement::Select))
+                }
+                _ => Err(Stop::Invalid),
+            };
+        }
+        if is_one_of(self.lexer.text(token), &["if"]) {
+            return self.conditional_statement();
+        }
         match self.word(token) {
             Some(Keyword::Select) => self.statement_after(Keyword::Statement(Statement::Select)),
             Some(k @ (Keyword::Statement(_) | Keyword::Waitfor)) => self.statement_after(k),
@@ -530,6 +603,13 @@ impl<'a> Walk<'a> {
                     text,
                     &["databases", "tables", "columns", "grants", "variables"],
                 ),
+                Statement::Call => is_word && self.reaches_call()?,
+                // A PL/SQL block; only one that runs a package an attack uses.
+                Statement::Begin => {
+                    let dangerous = is_one_of(text, DANGEROUS_NAMES);
+                    self.seen.dangerous |= dangerous;
+                    dangerous || is_one_of(text, &["declare"])
+                }
             },
             _ => false,
         };
@@ -539,6 +619,45 @@ impl<'a> Walk<'a> {
         } else {
             Err(Stop::Invalid)
         }
+    }
+
+    /// MSSQL's `;IF(condition) statement`. Scripts write `if (..)` too, so
+    /// only statements no other language starts that way count.
+    fn conditional_statement(&mut self) -> Result<(), Stop> {
+        let mut depth = 0u32;
+        loop {
+            match self.next()?.map(|t| t.kind) {
+                Some(Kind::Open) => depth += 1,
+                Some(Kind::Close) if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Some(_) if depth > 0 => {}
+                _ => return Err(Stop::Invalid),
+            }
+        }
+        match self.next()?.and_then(|t| self.word(t)) {
+            Some(Keyword::Select) => self.statement_after(Keyword::Statement(Statement::Select)),
+            Some(k @ Keyword::Waitfor) => self.statement_after(k),
+            Some(k @ Keyword::Statement(Statement::Exec | Statement::Schema)) => {
+                self.statement_after(k)
+            }
+            _ => Err(Stop::Invalid),
+        }
+    }
+
+    /// `CALL [schema.]procedure(`, after the first name.
+    fn reaches_call(&mut self) -> Result<bool, Stop> {
+        for _ in 0..3 {
+            match self.next()?.map(|t| t.kind) {
+                Some(Kind::Open) => return Ok(true),
+                Some(Kind::Dot) if self.next()?.is_some_and(|t| t.kind == Kind::Word) => {}
+                _ => break,
+            }
+        }
+        Ok(false)
     }
 
     /// `UPDATE [schema.]table SET`.

@@ -66,6 +66,70 @@ fn complete_injections_are_high() {
 }
 
 #[test]
+fn dialect_forms_are_read() {
+    check(
+        &[
+            (
+                "1' and 1=(case when 1=1 then 1 else 0 end)-- ",
+                "sql.tautology",
+            ),
+            (
+                "1' and 1=(select count(*) from rdb$fields)-- ",
+                "sql.subquery",
+            ),
+            (
+                "1 and 2853=cast(version()::text as numeric)",
+                "sql.boolean_condition",
+            ),
+            (
+                "1' and 8148=like('a',upper(hex(randomblob(9))))-- ",
+                "sql.dangerous_function",
+            ),
+            ("1' in boolean mode) and 9198=9198-- ", "sql.tautology"),
+            (
+                "1';(select * from (select(sleep(5)))a)-- ",
+                "sql.stacked_statement",
+            ),
+            (
+                "1';call regexp_substring(repeat('a',9),null)-- ",
+                "sql.stacked_statement",
+            ),
+            (
+                "1';begin dbms_lock.sleep(5); end-- ",
+                "sql.stacked_statement",
+            ),
+            (
+                "1,(select 1 from(select count(*),floor(rand(0)*2)x from t group by x)a)",
+                "sql.subquery",
+            ),
+            (
+                "1;if(7=7) select 1 else drop function x-- ",
+                "sql.stacked_statement",
+            ),
+            (
+                "1 and 1=(select 1 from master..sysdatabases)",
+                "sql.tautology",
+            ),
+        ],
+        Tier::High,
+    );
+    for benign in [
+        "thanks; call me tomorrow",
+        "Hi; begin with the basics",
+        "in case when you need it",
+        "1,(see note)",
+        "I like (most) of it",
+        "std::string value",
+        "costs $5 in boolean terms",
+        "a(); if (x) return;",
+        "path..name",
+        "(select one from the list)",
+    ] {
+        assert_eq!(detect(benign.as_bytes()), None, "{benign:?}");
+    }
+}
+
+#[test]
 fn fragments_are_medium() {
     check(
         &[
@@ -75,6 +139,10 @@ fn fragments_are_medium() {
             ("1 order by 5", "sql.order_by"),
             ("sleep(5)", "sql.dangerous_function"),
             ("1 and id=2", "sql.boolean_condition"),
+            (
+                "(select count(*) from generate_series(1,9))",
+                "sql.subquery",
+            ),
             ("1' union select 1 from dual where (", "sql.union_select"),
         ],
         Tier::Medium,

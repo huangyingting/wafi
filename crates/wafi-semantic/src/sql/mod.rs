@@ -49,6 +49,8 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
         (High, "sql.tautology")
     } else if seen.subquery && (quoted || seen.operator) {
         (High, "sql.subquery")
+    } else if seen.subquery && seen.function {
+        (Medium, "sql.subquery")
     } else if seen.boolean && seen.comparison && value_head {
         let tier = if quoted || seen.function {
             High

@@ -19,6 +19,8 @@ pub(super) enum Kind {
     Arithmetic,
     /// `&&` and `||`.
     Logical,
+    /// PostgreSQL's `::`, before a type name.
+    Cast,
     Open,
     Close,
     Comma,
@@ -86,8 +88,12 @@ impl<'a> Lexer<'a> {
         &self.input[token.start..token.end]
     }
 
-    fn at(&self, i: usize) -> u8 {
+    pub fn byte(&self, i: usize) -> u8 {
         self.input.get(i).copied().unwrap_or(0)
+    }
+
+    fn at(&self, i: usize) -> u8 {
+        self.byte(i)
     }
 
     /// Controls and space, and a lone Latin-1 no-break space (not the second
@@ -149,7 +155,11 @@ impl<'a> Lexer<'a> {
     }
 
     fn word_end(&self, mut i: usize) -> usize {
-        while i < self.input.len() && is_word(self.input[i]) && !self.is_space(i) {
+        // `$` continues a name (`v$version`, `rdb$fields`) without starting one.
+        while i < self.input.len()
+            && (is_word(self.input[i]) || self.input[i] == b'$')
+            && !self.is_space(i)
+        {
             i += 1;
         }
         i
@@ -227,6 +237,7 @@ impl<'a> Lexer<'a> {
             b'<' if next == b'=' && self.at(start + 2) == b'>' => (Kind::Compare, start + 3),
             b'<' if matches!(next, b'=' | b'>') => (Kind::Compare, start + 2),
             b'>' | b'!' | b'=' | b':' if next == b'=' => (Kind::Compare, start + 2),
+            b':' if next == b':' => (Kind::Cast, start + 2),
             b'<' if next == b'<' => (Kind::Arithmetic, start + 2),
             b'>' if next == b'>' => (Kind::Arithmetic, start + 2),
             b'<' | b'>' | b'=' => (Kind::Compare, start + 1),
