@@ -1585,7 +1585,7 @@ async fn handle_inner(
     let keep_waf_decoded = waf.is_some()
         && mode != WafMode::Off
         && inspection.as_ref().is_some_and(|i| i.inspect_responses);
-    let mut api_violation = None;
+    let api_violation;
     if has_body
         && (mode != WafMode::Off
             || schema.is_some()
@@ -1756,128 +1756,28 @@ async fn handle_inner(
                     .into_response();
             }
         };
-        if let (Some(waf), true) = (&waf, mode != WafMode::Off)
-            && let Some((tag, denial)) =
-                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, &inspected)).await
-        {
-            log.set_waf(tag);
-            log.finish(&app, &site, denial.status, None, "rejected:waf");
-            return crate::guard::denial_response(&denial, None);
-        }
-        // The JSON Schema and API-description checks parse and walk the
-        // whole body: a long one on the compute pool, as its WAF inspection.
-        let schema_errors = match schema {
-            None => None,
-            Some(_) => {
-                let (inspection, method, path) = (
-                    inspection.clone(),
-                    parts.method.as_str().to_owned(),
-                    parts.uri.path().to_owned(),
-                );
-                let (content_type, body) = (content_type.clone(), inspected.clone());
-                let check = crate::compute::Offload::new(
-                    &app.compute.check,
-                    app.config.edge.waf_offload_bytes,
-                    app.compute.client_key(ip),
-                );
-                match check
-                    .run(body.len(), move || {
-                        let schema = inspection
-                            .as_ref()
-                            .and_then(|i| i.schema_for(&method, &path))?;
-                        check_schema(schema, content_type.as_deref(), &body).err()
-                    })
-                    .await
-                {
-                    Ok(errors) => errors,
-                    Err(crate::compute::Busy(_)) => return body_checks_busy(&app, &site, log),
-                }
-            }
+        let checks = BodyChecks {
+            app: &app,
+            site: &site,
+            parts: &parts,
+            peer,
+            ip,
+            waf: waf.as_ref(),
+            mode,
+            inspection: &inspection,
+            schema,
+            content_type: content_type.as_deref(),
+            multiple_content_types,
+            antivirus,
+            api_operation: api_operation.as_ref(),
+            body_read: true,
         };
-        if let (Some(schema), Some(errors)) = (schema, schema_errors) {
-            let event = SecurityEvent::new(
-                &ctx,
-                parts.method.as_str(),
-                &parts.uri,
-                &parts.headers,
-                "block",
-                "schema",
-                400,
-            );
-            app.security.audit.record(event.detail(format!(
-                "{}: {}",
-                schema.file.display(),
-                errors.join("; ")
-            )));
-            log.finish(&app, &site, 400, None, "rejected:schema");
-            return (
-                StatusCode::BAD_REQUEST,
-                wafi_http::router::Json(wafi_common::json!({
-                    "error": "request body does not match the schema",
-                    "details": errors,
-                })),
-            )
-                .into_response();
-        }
-        if let Some(av) = antivirus {
-            // If multiple Content-Type headers were supplied, pass `None` so
-            // `scan_body` scans the full raw body instead of trusting only the
-            // first header's boundary parameter.
-            let av_ct = (!multiple_content_types)
-                .then_some(content_type.as_deref())
-                .flatten();
-            match Box::pin(crate::security::antivirus::scan_body(av, av_ct, &inspected)).await {
-                Ok(crate::security::antivirus::Scan::Clean) => {}
-                Ok(crate::security::antivirus::Scan::Infected { signature, part }) => {
-                    tracing::warn!(%ip, site = %site.name, %signature, %part, "malware upload blocked");
-                    let event = SecurityEvent::new(
-                        &ctx,
-                        parts.method.as_str(),
-                        &parts.uri,
-                        &parts.headers,
-                        "block",
-                        "antivirus",
-                        403,
-                    );
-                    app.security
-                        .refused(event.detail(format!("{signature} in {part}")), ip, true)
-                        .await;
-                    log.finish(&app, &site, 403, None, "rejected:malware");
-                    return status(StatusCode::FORBIDDEN, "upload rejected: malware detected");
-                }
-                Err(e) if av.fail_open => {
-                    tracing::warn!(error = %format!("{e:#}"), "upload not scanned (antivirus unavailable; failing open)");
-                }
-                Err(e) => {
-                    tracing::error!(error = %format!("{e:#}"), "upload refused: antivirus unavailable");
-                    log.finish(&app, &site, 503, None, "rejected:antivirus_unavailable");
-                    return status(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "uploads cannot be scanned right now; try again later",
-                    );
-                }
+        match Box::pin(checks.run(&mut ctx, log, &inspected)).await {
+            Ok((kept, violation)) => {
+                log = kept;
+                api_violation = violation;
             }
-        }
-        if let Some(operation) = &api_operation {
-            let (operation, content_type, body) = (
-                Arc::clone(&operation.0),
-                content_type.clone(),
-                inspected.clone(),
-            );
-            let check = crate::compute::Offload::new(
-                &app.compute.check,
-                app.config.edge.waf_offload_bytes,
-                app.compute.client_key(ip),
-            );
-            match check
-                .run(body.len(), move || {
-                    operation.check_body(content_type.as_deref(), &body).err()
-                })
-                .await
-            {
-                Ok(violation) => api_violation = violation,
-                Err(crate::compute::Busy(_)) => return body_checks_busy(&app, &site, log),
-            }
+            Err(refused) => return refused,
         }
         if keep_waf_decoded {
             waf_request_body = Some(inspected);
@@ -1888,55 +1788,30 @@ async fn handle_inner(
         }
         buffered = Some(bytes);
     } else {
-        if let (Some(waf), true) = (&waf, mode != WafMode::Off)
-            && parts
-                .extensions
-                .get::<crate::guard::WafBodyPending>()
-                .is_some()
-        {
-            crate::guard::ensure_request_id(&mut ctx);
-            if let Some((tag, denial)) =
-                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
-            {
-                // The edge guard inspected only the head, and no body was read
-                // here: the body phase (where CRS checks arguments) still runs.
-                log.set_waf(tag);
-                log.finish(&app, &site, denial.status, None, "rejected:waf");
-                return crate::guard::denial_response(&denial, None);
+        // No body was read: the same checks on an empty body (the WAF's
+        // body phase only if the edge guard left it pending).
+        let checks = BodyChecks {
+            app: &app,
+            site: &site,
+            parts: &parts,
+            peer,
+            ip,
+            waf: waf.as_ref(),
+            mode,
+            inspection: &inspection,
+            schema,
+            content_type: content_type.as_deref(),
+            multiple_content_types,
+            antivirus: None,
+            api_operation: api_operation.as_ref(),
+            body_read: false,
+        };
+        match Box::pin(checks.run(&mut ctx, log, &Bytes::new())).await {
+            Ok((kept, violation)) => {
+                log = kept;
+                api_violation = violation;
             }
-        }
-        if let Some(schema) = schema
-            && let Err(errors) = check_schema(schema, content_type.as_deref(), b"")
-        {
-            crate::guard::ensure_request_id(&mut ctx);
-            let event = SecurityEvent::new(
-                &ctx,
-                parts.method.as_str(),
-                &parts.uri,
-                &parts.headers,
-                "block",
-                "schema",
-                400,
-            );
-            app.security.audit.record(event.detail(format!(
-                "{}: {}",
-                schema.file.display(),
-                errors.join("; ")
-            )));
-            log.finish(&app, &site, 400, None, "rejected:schema");
-            return (
-                StatusCode::BAD_REQUEST,
-                wafi_http::router::Json(wafi_common::json!({
-                    "error": "request body does not match the schema",
-                    "details": errors,
-                })),
-            )
-                .into_response();
-        }
-        if let Some(operation) = &api_operation
-            && let Err(violation) = operation.0.check_body(content_type.as_deref(), b"")
-        {
-            api_violation = Some(violation);
+            Err(refused) => return refused,
         }
     }
     if let Some(violation) = api_violation {
@@ -2620,6 +2495,223 @@ fn body_checks_busy(app: &App, site: &Site, log: Logged) -> Response {
         .inc();
     log.finish(app, site, 503, None, "rejected:check_busy");
     shed_503(1, "gateway busy")
+}
+
+/// One of the request-body checks, in the order they decide: the first
+/// that refuses answers, and the rest do not run
+/// (docs/performance-architecture.md §10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyCheck {
+    /// The WAF's body phase (CRS's argument rules).
+    Waf,
+    /// `[sites.schemas]`: the body against its JSON Schema.
+    Schema,
+    /// `scan_uploads`: the body through the antivirus.
+    Antivirus,
+    /// The site's API description: the body against its operation.
+    Api,
+}
+
+/// The request-body checks of one request: what each needs, and which are
+/// configured. Only configured checks run, so a site without them pays
+/// nothing.
+struct BodyChecks<'a> {
+    app: &'a Arc<App>,
+    site: &'a Arc<Site>,
+    parts: &'a http::request::Parts,
+    peer: SocketAddr,
+    ip: std::net::IpAddr,
+    waf: Option<&'a Arc<crate::waf::Waf>>,
+    mode: WafMode,
+    inspection: &'a Option<Arc<crate::security::policy::SitePolicy>>,
+    schema: Option<&'a crate::security::policy::SchemaCheck>,
+    content_type: Option<&'a str>,
+    multiple_content_types: bool,
+    antivirus: Option<&'a crate::security::antivirus::AntivirusConfig>,
+    api_operation: Option<&'a crate::api::ApiOperation>,
+    /// Whether the body was read (otherwise the checks see an empty body,
+    /// and the WAF's body phase runs only if the edge guard left it
+    /// pending).
+    body_read: bool,
+}
+
+impl BodyChecks<'_> {
+    /// The configured checks, in order.
+    fn stages(&self) -> impl Iterator<Item = BodyCheck> + '_ {
+        let waf = self.waf.is_some()
+            && self.mode != WafMode::Off
+            && (self.body_read
+                || self
+                    .parts
+                    .extensions
+                    .get::<crate::guard::WafBodyPending>()
+                    .is_some());
+        [
+            (BodyCheck::Waf, waf),
+            (BodyCheck::Schema, self.schema.is_some()),
+            (
+                BodyCheck::Antivirus,
+                self.body_read && self.antivirus.is_some(),
+            ),
+            (BodyCheck::Api, self.api_operation.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(check, on)| on.then_some(check))
+    }
+
+    /// Run the configured checks on `body` in order. `Err` is the response
+    /// of the first that refused (logged and audited); `Ok` gives the log
+    /// back with an API-description violation to act on after the others
+    /// (detect mode records it, block mode refuses).
+    async fn run(
+        &self,
+        ctx: &mut RequestContext,
+        mut log: Logged,
+        body: &Bytes,
+    ) -> Result<(Logged, Option<crate::api::Violation>), Response> {
+        let (app, site, parts, ip) = (self.app, self.site, self.parts, self.ip);
+        let mut api_violation = None;
+        for check in self.stages() {
+            match check {
+                BodyCheck::Waf => {
+                    let waf = self.waf.expect("configured");
+                    crate::guard::ensure_request_id(ctx);
+                    if let Some((tag, denial)) =
+                        Box::pin(body_phase(app, ctx, waf, self.mode, parts, self.peer, body)).await
+                    {
+                        log.set_waf(tag);
+                        log.finish(app, site, denial.status, None, "rejected:waf");
+                        return Err(crate::guard::denial_response(&denial, None));
+                    }
+                }
+                BodyCheck::Schema => {
+                    // The JSON Schema and API-description checks parse and
+                    // walk the whole body: a long one on the compute pool, as
+                    // its WAF inspection (an empty one inline).
+                    let schema = self.schema.expect("configured");
+                    let (inspection, method, path) = (
+                        self.inspection.clone(),
+                        parts.method.as_str().to_owned(),
+                        parts.uri.path().to_owned(),
+                    );
+                    let (content_type, body) = (self.content_type.map(str::to_owned), body.clone());
+                    let check = crate::compute::Offload::new(
+                        &app.compute.check,
+                        app.config.edge.waf_offload_bytes,
+                        app.compute.client_key(ip),
+                    );
+                    let errors = match check
+                        .run(body.len(), move || {
+                            let schema = inspection
+                                .as_ref()
+                                .and_then(|i| i.schema_for(&method, &path))?;
+                            check_schema(schema, content_type.as_deref(), &body).err()
+                        })
+                        .await
+                    {
+                        Ok(errors) => errors,
+                        Err(crate::compute::Busy(_)) => {
+                            return Err(body_checks_busy(app, site, log));
+                        }
+                    };
+                    if let Some(errors) = errors {
+                        crate::guard::ensure_request_id(ctx);
+                        let event = SecurityEvent::new(
+                            ctx,
+                            parts.method.as_str(),
+                            &parts.uri,
+                            &parts.headers,
+                            "block",
+                            "schema",
+                            400,
+                        );
+                        app.security.audit.record(event.detail(format!(
+                            "{}: {}",
+                            schema.file.display(),
+                            errors.join("; ")
+                        )));
+                        log.finish(app, site, 400, None, "rejected:schema");
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            wafi_http::router::Json(wafi_common::json!({
+                                "error": "request body does not match the schema",
+                                "details": errors,
+                            })),
+                        )
+                            .into_response());
+                    }
+                }
+                BodyCheck::Antivirus => {
+                    let av = self.antivirus.expect("configured");
+                    // If multiple Content-Type headers were supplied, pass
+                    // `None` so `scan_body` scans the full raw body instead
+                    // of trusting only the first header's boundary parameter.
+                    let av_ct = (!self.multiple_content_types)
+                        .then_some(self.content_type)
+                        .flatten();
+                    match Box::pin(crate::security::antivirus::scan_body(av, av_ct, body)).await {
+                        Ok(crate::security::antivirus::Scan::Clean) => {}
+                        Ok(crate::security::antivirus::Scan::Infected { signature, part }) => {
+                            tracing::warn!(%ip, site = %site.name, %signature, %part, "malware upload blocked");
+                            let event = SecurityEvent::new(
+                                ctx,
+                                parts.method.as_str(),
+                                &parts.uri,
+                                &parts.headers,
+                                "block",
+                                "antivirus",
+                                403,
+                            );
+                            app.security
+                                .refused(event.detail(format!("{signature} in {part}")), ip, true)
+                                .await;
+                            log.finish(app, site, 403, None, "rejected:malware");
+                            return Err(status(
+                                StatusCode::FORBIDDEN,
+                                "upload rejected: malware detected",
+                            ));
+                        }
+                        Err(e) if av.fail_open => {
+                            tracing::warn!(error = %format!("{e:#}"), "upload not scanned (antivirus unavailable; failing open)");
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %format!("{e:#}"), "upload refused: antivirus unavailable");
+                            log.finish(app, site, 503, None, "rejected:antivirus_unavailable");
+                            return Err(status(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "uploads cannot be scanned right now; try again later",
+                            ));
+                        }
+                    }
+                }
+                BodyCheck::Api => {
+                    let operation = self.api_operation.expect("configured");
+                    let (operation, content_type, body) = (
+                        Arc::clone(&operation.0),
+                        self.content_type.map(str::to_owned),
+                        body.clone(),
+                    );
+                    let check = crate::compute::Offload::new(
+                        &app.compute.check,
+                        app.config.edge.waf_offload_bytes,
+                        app.compute.client_key(ip),
+                    );
+                    match check
+                        .run(body.len(), move || {
+                            operation.check_body(content_type.as_deref(), &body).err()
+                        })
+                        .await
+                    {
+                        Ok(violation) => api_violation = violation,
+                        Err(crate::compute::Busy(_)) => {
+                            return Err(body_checks_busy(app, site, log));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((log, api_violation))
+    }
 }
 
 fn waf_busy(app: &App, mode: WafMode) -> Option<(String, crate::security::Denial)> {
