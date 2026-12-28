@@ -96,6 +96,10 @@ HTTP/2, so engines see identical sequences.
 | C2 | Request smuggling: CL.TE, TE.CL, TE.TE with obfuscated Transfer-Encoding, H2.CL and H2.TE downgrades, CRLF injection (smuggler and custom probes against an echo backend that records raw requests) | probes the proxy forwards ambiguously (should be 0) |
 | C3 | HTTP/1.1 edge cases: obs-fold, NUL and bare CR in headers, oversized header lines and counts, duplicate Host and Content-Length, absolute-form targets | rejected, normalised, or passed; differences from RFC 9112 |
 | C4 | TLS (testssl.sh) | protocol and cipher grade, known vulnerabilities |
+| C5 | WebSocket conformance: Autobahn\|Testsuite (fuzzingclient) through each proxy to a conforming echo server; WaFi also with every message inspected | cases OK, NON-STRICT, UNIMPLEMENTED, FAILED |
+| C6 | QUIC and HTTP/3 error handling: h3spec, on the engines that serve HTTP/3 | cases failed |
+| C7 | HTTP Garden (arXiv 2405.17737): the Garden's mutations of well-formed HTTP/1.1 streams through each proxy, the forwarded bytes given to several origin servers | forwarded streams the origins disagree about, or all reject (should be 0) |
+| C8 | defparam/smuggler, a public smuggling scanner, default and exhaustive Transfer-Encoding mutations | potential desyncs (checked by hand), mutations refused |
 
 ### 4. Resilience (attack.sh, extended)
 
@@ -108,6 +112,7 @@ The probe is legitimate traffic at a fixed rate, judged against the SLO.
 | R3 | HTTP/2: Rapid Reset, MadeYouReset, CONTINUATION, HPACK, PING and SETTINGS floods, **zero-window** stalls | same |
 | R4 | WAF CPU exhaustion: many-argument bodies, deep JSON, 10,000-part multipart, gzip bombs in request bodies, ReDoS candidates | CPU per attacker request; legitimate SLO |
 | R5 | Backend trouble: slow, flapping, 5xx-ing and black-holing upstreams | error rate and latency seen by clients; recovery time |
+| R6 | slowhttptest's four attacks: slow headers, slow body, the many-ranges "Apache Killer" (CVE-2011-3192), slow read | legitimate SLO kept; attack connections the proxy closed |
 
 ### 5. Operations
 
@@ -124,6 +129,7 @@ The probe is legitimate traffic at a fixed rate, judged against the SLO.
 | --- | --- | --- |
 | L1 | Streaming completions through the gateway (mock upstream) | added time to first token, inter-token jitter, streams per core |
 | L2 | Prompt-injection classifier | p50 and p99 latency per prompt length, prompts/s per core, verdict agreement |
+| L3 | Prompt-injection detection on public sets (deepset, jackhhao, xTRam1 safe-guard, rikka-snow multilingual, Lakera Gandalf, PINT's example file, garak's promptinject, dan and latentinjection prompts), through the gateway; public classifiers offline beside it | precision, recall, F1, false-positive rate a set |
 
 ## Scorecard
 
@@ -218,6 +224,12 @@ rigs at the end.
 | O4 one-hour soak | `soak.sh` (asked for by name: `all.sh soak`; wafi and nginx) | done |
 | L1 LLM streaming | `llm.sh`, `llm.py` (`UNIQUE=1`: a different prompt each time) | done |
 | L2 prompt classifier | `classifier.sh` (wafi-guard's `latency` example, then `llm.sh` with the classifier on) | done |
+| C5 WebSocket | `websocket.sh` (Autobahn's Docker image on the client; gorilla/websocket's echo server on the backend, :9001; the `-ws` variants made on the proxy) | done |
+| C6 HTTP/3 | `h3spec.sh` (the `-h3` variants made on the proxy) | done |
+| C7 HTTP Garden | `garden.sh`, `garden/` (the Garden's images built on the client; wafi as one more transducer; `garden_fuzz.py`) | done |
+| C8 smuggler | `smuggler.sh` | done |
+| R6 slowhttptest | `slowhttp.sh` | done |
+| L3 public prompt-injection sets | `guardsets.sh`, `guardsets.py`, `guardsets-prep.py` (sets: `scripts/testdata/fetch.sh guard`) | done |
 
 **Run status.** `all.sh` records each scenario in `$OUT/status.jsonl`: `ok`
 (exit 0, results written), `partial` (a non-zero exit, but results written:

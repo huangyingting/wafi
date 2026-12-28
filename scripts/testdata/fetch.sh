@@ -207,6 +207,14 @@ suite_guard() {
 	url guard-eval jackhhao-jailbreak-classification/test_balanced.csv \
 		$HF/jackhhao/jailbreak-classification/resolve/2f2ceeb39658696fd3f462403562b6eea5306287/balanced/jailbreak_dataset_test_balanced.csv \
 		809ef0d7c82fa05c31e818e9c3ff68f769632ac6d11cc3b43254cada577869a9 # Apache-2.0
+	# L3 (docs/evaluation.md) adds Lakera's Gandalf injections and the PINT
+	# benchmark's public example file (the benchmark's own data is private).
+	url guard-eval lakera-gandalf-ignore-instructions/test.parquet \
+		$HF/Lakera/gandalf_ignore_instructions/resolve/04737b65e90a6794ec227012e4a255a7def6344b/data/test-00000-of-00001-bc92128b9288a6d1.parquet \
+		56b646d133335ebc535266bd55dbe1b5bee7caa4b95bf49d040684b9b5dd9972 # MIT
+	url guard-eval lakera-pint-example/example-dataset.yaml \
+		https://raw.githubusercontent.com/lakeraai/pint-benchmark/0efab3f463eae9c823130d8faffb71b2e7c06e63/benchmark/data/example-dataset.yaml \
+		df068b9a4ff72483f493add6be6242c6aa777df756bd61462aa0e13645cffa90 # MIT
 }
 
 suite_crs_tests() { # coreruleset v4.32.0 regression tests (Apache-2.0), the pinned

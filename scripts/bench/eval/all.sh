@@ -6,12 +6,16 @@
 #
 # Scenarios, in order (the default: all but soak): slo h2mix scale hol
 # conns resume verdicts blazehttp gotestwaf tuned paranoia evasion datasets
-# waffled h2spec tls smuggle exhaust backend ops ruleupdate llm, and soak (O4, an hour an engine: ask
+# waffled h2spec tls smuggle exhaust backend ops ruleupdate llm websocket h3spec
+# smuggler slowhttp, and soak (O4, an hour an engine: ask
 # for it by name; SOAK_ENGINES, "wafi nginx" by default) and comparators (WAFs
 # without the CRS, proxies/comparators.sh, installed with docker on the proxy:
 # GoTestWAF, BlazeHTTP, evasion and the datasets through COMPARATORS,
 # "openappsec-waf safeline-waf" by default; ask for it by name, after the
-# performance scenarios, as it leaves the docker daemon on the proxy). MOCK: the
+# performance scenarios, as it leaves the docker daemon on the proxy), garden
+# (C7: the HTTP Garden's images built on the client, about 30 minutes; the
+# wafi-gateway binary in WAFI_BIN, by default the proxy's own copy) and
+# guardsets (L3: GUARD_SETS, the guardsets-prep.py output). MOCK: the
 # wafi-mock-llm binary (default ~/wafi-work/verify/build-sea/bin/eval/).
 # PLAIN and WAF override the engine lists ("wafi nginx" ...).
 #
@@ -26,13 +30,13 @@ set -uo pipefail
 source "$(dirname "$0")/env.sh"
 SCENARIOS=("$@")
 [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo h2mix scale hol conns resume verdicts blazehttp gotestwaf tuned paranoia
-  evasion datasets waffled h2spec tls smuggle exhaust backend ops ruleupdate llm)
+  evasion datasets waffled h2spec tls smuggle exhaust backend ops ruleupdate llm websocket h3spec smuggler slowhttp)
 read -r -a PLAIN <<< "${PLAIN:-${PLAIN_ENGINES[*]}}"
 read -r -a WAF <<< "${WAF:-${WAF_ENGINES[*]}}"
 for engine in "${PLAIN[@]}" "${WAF[@]}"; do validate_name "$engine" engine; done
 for s in "${SCENARIOS[@]}"; do
   case $s in
-    slo|h2mix|scale|hol|conns|resume|verdicts|blazehttp|gotestwaf|tuned|paranoia|evasion|datasets|waffled|h2spec|tls|smuggle|exhaust|backend|ops|ruleupdate|llm|soak|comparators) ;;
+    slo|h2mix|scale|hol|conns|resume|verdicts|blazehttp|gotestwaf|tuned|paranoia|evasion|datasets|waffled|h2spec|tls|smuggle|exhaust|backend|ops|ruleupdate|llm|soak|comparators|websocket|h3spec|garden|smuggler|slowhttp|guardsets) ;;
     *) echo "unknown scenario: $s" >&2; exit 2 ;;
   esac
 done
@@ -89,6 +93,14 @@ for s in "${SCENARIOS[@]}"; do
     llm) "$EVAL/llm.sh" "${MOCK:-$HOME/wafi-work/verify/build-sea/bin/eval/wafi-mock-llm}" ;;
     smuggle) "$EVAL/smuggle.sh" "${PLAIN[@]}" ;;
     exhaust) "$EVAL/exhaust.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
+    websocket) "$EVAL/websocket.sh" ;;
+    h3spec) "$EVAL/h3spec.sh" ;;
+    smuggler) "$EVAL/smuggler.sh" "${PLAIN[@]}" ;;
+    slowhttp) "$EVAL/slowhttp.sh" "${PLAIN[@]}" ;;
+    garden) bin=${WAFI_BIN:-}
+      if [ -z "$bin" ]; then bin=$(mktemp); scp -q "$PROXY:/usr/local/bin/wafi-gateway" "$bin"; fi
+      "$EVAL/garden.sh" "$bin" ;;
+    guardsets) "$EVAL/guardsets.sh" "${MOCK:-$HOME/wafi-work/verify/build-sea/bin/eval/wafi-mock-llm}" "${GUARD_SETS:-}" ;;
   esac > "$OUT/$s.log" 2>&1
   code=$?
   added=$(( $(lines "$results") - before ))

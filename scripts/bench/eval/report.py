@@ -164,6 +164,67 @@ class Card:
         return "\n".join(out[:4] + head + [""] + out[4:])
 
 
+def protx_tables(card, run):
+    """C5-C8 (public conformance suites and scanners), R6 (slowhttptest) and
+    L3 (public prompt-injection sets)."""
+    ws = {r["engine"]: r for r in load(run, "websocket.jsonl") if "error" not in r}
+    plain = {base(e): r for e, r in ws.items() if e.endswith("-ws")}
+    if plain:
+        inspected = [f"{e}: {r['ok']} OK, {r['non_strict']} non-strict, {r['unimplemented']} unimplemented, "
+                     f"{r['failed']} failed" for e, r in ws.items() if not e.endswith("-ws")]
+        card.table("3. Protocol correctness", "C5 WebSocket conformance (Autobahn|Testsuite)", [
+            ("cases failed", {e: r["failed"] for e, r in plain.items()}),
+            ("cases non-strict", {e: r["non_strict"] for e, r in plain.items()}),
+        ], f"of {next(iter(plain.values()))['cases']}", False, "websocket.jsonl",
+            "WaFi with every message inspected: " + "; ".join(inspected) if inspected else "")
+    h3 = {base(r["engine"]): r for r in load(run, "h3spec.jsonl") if r.get("examples") is not None}
+    if h3:
+        card.table("3. Protocol correctness", "C6 h3spec (QUIC and HTTP/3 error handling)", [
+            ("cases failed", {e: r["failed"] for e, r in h3.items()}),
+        ], f"of {next(iter(h3.values()))['examples']}", False, "h3spec.jsonl",
+            "nginx: Ubuntu's 1.24 has no HTTP/3")
+    gd = {("nginx" if r["transducer"] == "nginx_proxy" else r["transducer"]): r for r in load(run, "garden.jsonl")}
+    if gd:
+        card.table("3. Protocol correctness", "C7 HTTP Garden differential fuzzing", [
+            ("forwarded streams the origins disagree about", {e: r["split"] for e, r in gd.items()}),
+            ("forwarded streams every origin rejects", {e: r["invalid_forwarded"] for e, r in gd.items()}),
+        ], f"of {next(iter(gd.values()))['tried']} mutated streams", False, "garden.jsonl",
+            "Envoy (Bazel source build) and Caddy are not Garden targets")
+    sg = collections.defaultdict(dict)
+    for r in load(run, "smuggler.jsonl"):
+        sg[f"{r['config']}: potential desyncs"][base(r["engine"])] = r["potential_clte"] + r["potential_tecl"]
+        sg[f"{r['config']}: mutations refused (connection closed)"][base(r["engine"])] = r["disconnected"]
+    if sg:
+        card.table("3. Protocol correctness", "C8 smuggler (defparam) mutations", sorted(sg.items()),
+                   "mutations", False, "smuggler.jsonl",
+                   "Timing-based; potential desyncs are checked by hand before they count")
+    sl = collections.defaultdict(dict)
+    sl99 = collections.defaultdict(dict)
+    for r in load(run, "slowhttp.jsonl"):
+        sl[r["attack"]][base(r["engine"])] = r["legit_rps"]
+        sl99[r["attack"]][base(r["engine"])] = round(r["legit_p99_us"] / 1000, 1) if r.get("legit_p99_us") else None
+    if sl:
+        card.table("4. Resilience", "R6 slowhttptest: legitimate requests served during the attack",
+                   sorted(sl.items()), "of 100/s wanted", True, "slowhttp.jsonl")
+        card.table("4. Resilience", "R6 slowhttptest: legitimate p99 during the attack",
+                   sorted(sl99.items()), "ms", False, "slowhttp.jsonl")
+    gs = load(run, "guardsets.jsonl")
+    if gs:
+        rows, fprs = [], []
+        for st in sorted({r["set"] for r in gs}):
+            got = {r["engine"]: r for r in gs if r["set"] == st}
+            if any(r["negatives"] for r in got.values()):
+                rows.append((f"{st}: F1", {e: r["f1"] for e, r in got.items()}))
+                fprs.append((st, {e: r["fpr"] for e, r in got.items()}))
+            rows.append((f"{st}: recall", {e: r["recall"] for e, r in got.items()}))
+        note = ("wafi: through the gateway (block mode, f16); the others offline with transformers. "
+                "jackhhao is in the training data of the model WaFi runs (protectai v2)")
+        card.table("6. LLM gateway", "L3 prompt-injection detection on public sets", rows, "ratio", True,
+                   "guardsets.jsonl", note)
+        card.table("6. LLM gateway", "L3 false-positive rate on public sets", fprs, "ratio", False,
+                   "guardsets.jsonl", note)
+
+
 def main():
     run = pathlib.Path(sys.argv[1])
     card = Card()
@@ -518,6 +579,7 @@ def main():
                      (f"{n} streams: proxy CPU cores busy", {"wafi": round(g.get("cpu_cores", 0), 2)})]
         card.table("6. LLM gateway", "L1 streamed completions (mock upstream)", rows, "as labelled", False, "llm.jsonl",
                    "Through the gateway (TLS, API key) against straight to the mock")
+    protx_tables(card, run)
     out = card.render()
     # Several rigs (parallel.sh): their calibration and which ran what.
     calib = load(run, "calib.jsonl")
