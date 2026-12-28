@@ -6655,3 +6655,149 @@ fn pass33_audit_redaction_regressions() {
         );
     }
 }
+
+/// Pass-34 security-review audit-redaction regressions:
+/// - Alert 1: Malformed prolog `<!DOCTYPE [...]>` containing bare `<secret ...>`
+///   elements or bare quotes before the first `>` must stop at `<secret` so
+///   both attribute values (`@token`) and element text (`secret`) are redacted
+///   under `sanitiseArg` and `sanitiseMatched`.
+/// - Alert 2: `find_all_multipart_content_types` must stay strictly monotonic
+///   when `Content-Type` has malformed quoting + folded `multipart/form-data`
+///   with comma-containing boundaries (even when `multipart_value_spans` is
+///   empty via `ctl:requestBodyProcessor=JSON`).
+/// - Alert 3 (audit twin): HTML5 bogus comment `<?x><secret>...</secret>?>`
+///   must close at `>` rather than swallowing `<secret>` up to `?>`.
+#[test]
+fn pass34_audit_redaction_regressions() {
+    let dir = scratch("pass34");
+    let log = dir.join("p34-audit.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\nSecParseXmlIntoArgs On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p34-json\" \"id:34000,phase:1,pass,nolog,\
+         ctl:requestBodyProcessor=JSON\"\n\
+         SecRule REQUEST_URI \"@beginsWith /p34\" \"id:34001,phase:2,pass,auditlog,\
+         sanitiseArg:password,sanitiseArg:secret,sanitiseArg:xml.secret.@token,\
+         sanitiseArg:token\"\n\
+         SecRule XML:/* \"@rx P34_A1C_MATCHED\" \"id:34002,phase:2,pass,auditlog,\
+         sanitiseMatched\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    type AuditCase<'a> = (&'a str, &'a str, &'a str, &'a [u8], &'a [&'a [u8]]);
+    let cases: &[AuditCase<'_>] = &[
+        // Alert 1a: bare `<secret token="...">...</secret>` inside prolog DOCTYPE subset
+        (
+            "A34-1a: bare element inside DOCTYPE internal subset redacts attr + text",
+            "/p34",
+            "application/xml",
+            br#"<!DOCTYPE r [<secret token="P34_A1A_ATTR">P34_A1A_VAL</secret>]><r/>"#,
+            &[b"P34_A1A_ATTR", b"P34_A1A_VAL"],
+        ),
+        // Alert 1b: bare quote before `<secret>` inside prolog DOCTYPE subset
+        (
+            "A34-1b: bare quote before element in DOCTYPE subset redacts attr + text",
+            "/p34",
+            "application/xml",
+            br#"<!DOCTYPE r ["<secret token='P34_A1B_ATTR'>P34_A1B_VAL</secret>"]><r/>"#,
+            &[b"P34_A1B_ATTR", b"P34_A1B_VAL"],
+        ),
+        // Alert 1c: entity-encoded attribute inside prolog DOCTYPE subset (`sanitiseMatched`)
+        (
+            "A34-1c: sanitiseMatched redacts entity-encoded attr inside DOCTYPE subset",
+            "/p34",
+            "application/xml",
+            br#"<!DOCTYPE r [<secret token="&#80;34_A1C_MATCHED"/>]><r/>"#,
+            &[b"34_A1C_MATCHED"],
+        ),
+        // Alert 1d: depth-0 bare `<secret>` and bare quote without SYSTEM/PUBLIC
+        (
+            "A34-1d: depth-0 bare element in DOCTYPE redacts attr + text",
+            "/p34",
+            "application/xml",
+            br#"<!DOCTYPE r <secret token="P34_A1D_ATTR">P34_A1D_VAL</secret>><r/>"#,
+            &[b"P34_A1D_ATTR", b"P34_A1D_VAL"],
+        ),
+        (
+            "A34-1e: depth-0 bare quote in DOCTYPE without SYSTEM/PUBLIC redacts attr + text",
+            "/p34",
+            "application/xml",
+            br#"<!DOCTYPE r "<secret token='P34_A1E_ATTR'>P34_A1E_VAL</secret>"><r/>"#,
+            &[b"P34_A1E_ATTR", b"P34_A1E_VAL"],
+        ),
+        // Alert 2a: quoted comma in earlier CT + folded multipart with comma boundary + trailing unclosed quote
+        (
+            "A34-2a: folded multipart comma boundary with trailing unclosed quote (JSON ctl)",
+            "/p34-json",
+            r#"application/json; x="a,b", multipart/form-data; boundary=foo,bar; z="unclosed"#,
+            b"--foo,bar\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP34_A2A_SECRET\r\n--foo,bar--\r\n",
+            &[b"P34_A2A_SECRET"],
+        ),
+        // Alert 2b: earlier unclosed quote + folded multipart with quoted comma boundary
+        (
+            "A34-2b: earlier unclosed quote + folded multipart quoted comma boundary (JSON ctl)",
+            "/p34-json",
+            r#"application/json; x="unclosed, multipart/form-data; boundary="a,b""#,
+            b"--a,b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP34_A2B_SECRET\r\n--a,b--\r\n",
+            &[b"P34_A2B_SECRET"],
+        ),
+        // Alert 3 (audit twin): HTML5 bogus comment `<?x>` cannot swallow `<secret>` up to `?>`
+        (
+            "A34-3-audit-a: HTML5 bogus comment <?x> closes at > inside element",
+            "/p34",
+            "application/xml",
+            br#"<req><?x><secret>P34_A3_PI_SECRET</secret>?></req>"#,
+            &[b"P34_A3_PI_SECRET"],
+        ),
+        (
+            "A34-3-audit-b: HTML5 bogus comment <?x> inside prolog DOCTYPE SYSTEM > tail",
+            "/p34",
+            "application/xml",
+            br#"<!DOCTYPE r SYSTEM "> <?x><secret>P34_A3_DTD_PI</secret>?>"><r/>"#,
+            &[b"P34_A3_DTD_PI"],
+        ),
+        (
+            "A34-1f: unclosed comment with <secret> inside DOCTYPE subset redacts attr + text",
+            "/p34",
+            "application/xml",
+            br#"<!DOCTYPE r [<!-- <secret token="P34_A1F_ATTR">P34_A1F_VAL</secret>]><r/>"#,
+            &[b"P34_A1F_ATTR", b"P34_A1F_VAL"],
+        ),
+        (
+            "A34-1g: unclosed PI with <secret> inside DOCTYPE subset redacts attr + text",
+            "/p34",
+            "application/xml",
+            br#"<!DOCTYPE r [<?pi <secret token="P34_A1G_ATTR">P34_A1G_VAL</secret>]><r/>"#,
+            &[b"P34_A1G_ATTR", b"P34_A1G_VAL"],
+        ),
+        (
+            "A34-1h: illegal 2nd quote after SYSTEM in DOCTYPE redacts attr + text",
+            "/p34",
+            "application/xml",
+            br#"<!DOCTYPE r SYSTEM "x" "<secret token='P34_A1H_ATTR'>P34_A1H_VAL</secret>"><r/>"#,
+            &[b"P34_A1H_ATTR", b"P34_A1H_VAL"],
+        ),
+    ];
+
+    for &(label, uri, ct, body, secrets) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri(uri, "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let raw = std::fs::read(&log).expect("p34 audit log written");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("-C--\n"), "{label}: missing -C-- section");
+        for &wire_secret in secrets {
+            assert!(
+                !raw.windows(wire_secret.len()).any(|w| w == wire_secret),
+                "{label}: secret {:?} leaked in audit log:\n{text}",
+                String::from_utf8_lossy(wire_secret)
+            );
+        }
+    }
+}

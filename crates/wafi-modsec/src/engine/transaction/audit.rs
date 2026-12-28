@@ -561,6 +561,38 @@ fn starts_with_xml_doctype(slice: &[u8]) -> bool {
             .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'[' | b'>'))
 }
 
+/// Whether `slice` starts with a W3C XML 1.0 §2.8 DTD markup declaration
+/// (`<!ELEMENT`, `<!ATTLIST`, `<!ENTITY`, `<!NOTATION`) followed by whitespace.
+fn starts_with_xml_dtd_markup_decl(slice: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[b"<!element", b"<!attlist", b"<!entity", b"<!notation"];
+    PREFIXES.iter().any(|p| {
+        slice.len() > p.len()
+            && slice[..p.len()].eq_ignore_ascii_case(p)
+            && slice[p.len()].is_ascii_whitespace()
+    })
+}
+
+/// Skip a valid W3C XML 1.0 §2.8 parameter entity reference (`%Name;`) at `i`.
+fn skip_xml_pe_ref(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'%') {
+        return None;
+    }
+    let mut j = i + 1;
+    let &first = bytes.get(j)?;
+    if !(first.is_ascii_alphabetic() || matches!(first, b'_' | b':') || first >= 0x80) {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len()
+        && (bytes[j].is_ascii_alphanumeric()
+            || matches!(bytes[j], b'_' | b':' | b'-' | b'.')
+            || bytes[j] >= 0x80)
+    {
+        j += 1;
+    }
+    (bytes.get(j) == Some(&b';')).then_some(j + 1)
+}
+
 /// Precomputed last positions of XML declaration closing delimiters so
 /// unclosed quotes, brackets, comments, PIs, or `>` bail out in `O(1)` without
 /// ever capping valid declaration scans or triggering `O(N^2)` rescans.
@@ -571,7 +603,6 @@ struct XmlLastDelims {
     last_dquote_before_last_gt: Option<usize>,
     last_squote_before_last_gt: Option<usize>,
     last_comment_end: Option<usize>,
-    last_pi_end: Option<usize>,
     last_cdata_end: Option<usize>,
 }
 
@@ -594,16 +625,15 @@ impl XmlLastDelims {
             last_dquote_before_last_gt,
             last_squote_before_last_gt,
             last_comment_end: wafi_common::find::sub_rev(raw, b"-->"),
-            last_pi_end: wafi_common::find::sub_rev(raw, b"?>"),
             last_cdata_end: wafi_common::find::sub_rev(raw, b"]]>"),
         }
     }
 }
 
-/// Exact memoization table for failed XML declaration scans at `depth <= 3`,
-/// lazy sorted `-->` / `?>` jump tables so nested comments/PIs inside
-/// `<!DOCTYPE [...]>` never rescan overlapping suffixes, and a bounded
-/// fallback budget for deeper nested brackets (`depth >= 4`).
+/// Exact memoization table for failed XML `<!DOCTYPE>` declaration scans at
+/// `depth <= 3`, lazy sorted `>` jump table so nested comments/PIs never
+/// rescan overlapping suffixes, and a bounded fallback budget for deeper
+/// nested brackets (`depth >= 4`).
 ///
 /// Every buffer is lazily allocated only when needed, so valid XML bodies
 /// allocate zero bytes, while repeated malformed `<!DOCTYPE [`, `<!ELEMENT '`,
@@ -611,10 +641,9 @@ impl XmlLastDelims {
 /// subsequent real `<!DOCTYPE ...>` declaration and remain strictly
 /// `O(N log N)` in worst-case total runtime.
 struct XmlDeclMemo {
-    dead: Vec<u16>,
-    visited: Vec<(usize, u16)>,
-    comment_ends: Option<Vec<usize>>,
-    pi_ends: Option<Vec<usize>>,
+    dead: Vec<u32>,
+    visited: Vec<(usize, u32)>,
+    gt_ends: Option<Vec<usize>>,
     deep_budget: usize,
 }
 
@@ -623,31 +652,34 @@ impl XmlDeclMemo {
         Self {
             dead: Vec::new(),
             visited: Vec::new(),
-            comment_ends: None,
-            pi_ends: None,
+            gt_ends: None,
             deep_budget: len.saturating_mul(8).max(8192),
         }
     }
 
     #[inline]
-    fn state_bit(is_doctype: bool, depth: usize, quote: Option<u8>) -> Option<u16> {
-        let q: u16 = match quote {
+    fn state_bit(depth: usize, mode: u8, quote: Option<u8>) -> Option<u32> {
+        if depth > 3 {
+            return None;
+        }
+        let q: u32 = match quote {
             None => 0,
             Some(b'"') => 1,
             Some(b'\'') => 2,
             _ => return None,
         };
-        if !is_doctype {
-            (depth == 0).then_some(1u16 << q)
-        } else if depth <= 3 {
-            Some(1u16 << (3 + (depth as u16) * 3 + q))
+        let idx = if depth == 0 {
+            debug_assert!(mode <= 3);
+            u32::from(mode) * 3 + q
         } else {
-            None
-        }
+            debug_assert!(mode <= 1);
+            12 + (((depth as u32) - 1) * 2 + u32::from(mode)) * 3 + q
+        };
+        Some(1u32 << idx)
     }
 
     #[inline]
-    fn is_dead(&self, pos: usize, bit: u16) -> bool {
+    fn is_dead(&self, pos: usize, bit: u32) -> bool {
         self.dead.get(pos).is_some_and(|&m| m & bit != 0)
     }
 
@@ -664,35 +696,23 @@ impl XmlDeclMemo {
         self.visited.clear();
     }
 
-    /// Find the first `-->` at or after `from` using a lazily built sorted
+    /// Find the first `>` at or after `from` using a lazily built sorted
     /// position table (`O(N)` once + `O(log N)` per lookup, zero rescans).
-    fn next_comment_end(&mut self, raw: &[u8], from: usize) -> Option<usize> {
+    fn next_gt(&mut self, raw: &[u8], from: usize) -> Option<usize> {
         let ends = self
-            .comment_ends
-            .get_or_insert_with(|| wafi_common::find::sub_iter(raw, b"-->").collect());
-        let idx = ends.partition_point(|&p| p < from);
-        ends.get(idx).copied()
-    }
-
-    /// Find the first `?>` at or after `from` using a lazily built sorted
-    /// position table (`O(N)` once + `O(log N)` per lookup, zero rescans).
-    fn next_pi_end(&mut self, raw: &[u8], from: usize) -> Option<usize> {
-        let ends = self
-            .pi_ends
-            .get_or_insert_with(|| wafi_common::find::sub_iter(raw, b"?>").collect());
+            .gt_ends
+            .get_or_insert_with(|| wafi_common::find::byte_iter(b'>', raw).collect());
         let idx = ends.partition_point(|&p| p < from);
         ends.get(idx).copied()
     }
 }
 
 /// Skip a quote- and bracket-aware XML `<!...>` declaration matching
-/// `xml.rs::Reader::markup` (`<!DOCTYPE ...>`) plus W3C XML 1.0 internal-subset
-/// comments (`<!--...-->`) and processing instructions (`<?...?>`) when
-/// `depth > 0`: bails in `O(1)` when required closing delimiters do not exist
-/// before `last_gt`, indexes `-->` / `?>` lazily in `memo` to avoid repeated
-/// `memmem::find` rescans, and unconditionally memoizes failed
-/// `(is_doctype, depth <= 3, quote)` states in `memo` (including after
-/// `deep_budget` hits 0, since `deep_budget` is monotonically non-increasing).
+/// `xml.rs::Reader::markup` and `request.rs::salvage_xml_tail`: bails out
+/// immediately at `<` or invalid internal-subset tokens (per W3C XML 1.0 §2.8)
+/// so embedded elements like `<!DOCTYPE r [<secret token="S">V</secret>]>` are
+/// parsed with full attribute and element-stack masking instead of having
+/// their opening tag skipped.
 fn skip_xml_declaration_bounded(
     raw: &[u8],
     start: usize,
@@ -723,10 +743,22 @@ fn skip_xml_declaration_bounded(
     }
     let mut quote: Option<u8> = None;
     let mut depth = 0usize;
+    let mut in_dtd_decl = false;
+    // W3C XML 1.0 §2.8 ExternalID quote budget at `depth == 0`:
+    // 0 = before ExternalID/intSubset, 1 = 1 quote left (`SYSTEM` or 2nd
+    // `PUBLIC` literal), 2 = 2 quotes left (`PUBLIC`), 3 = done (no more
+    // `SYSTEM`/`PUBLIC` or quoted literals allowed).
+    let mut ext_mode: u8 = 0;
+    let mut first_quoted_gt: Option<usize> = None;
     let mut k = start + 2;
     memo.visited.clear();
     while k < raw.len() {
-        if let Some(bit) = XmlDeclMemo::state_bit(true, depth, quote) {
+        let mode = if depth == 0 {
+            ext_mode
+        } else {
+            u8::from(in_dtd_decl)
+        };
+        if let Some(bit) = XmlDeclMemo::state_bit(depth, mode, quote) {
             if memo.is_dead(k, bit) {
                 break;
             }
@@ -738,38 +770,158 @@ fn skip_xml_declaration_bounded(
             memo.deep_budget -= 1;
         }
         let b = raw[k];
-        if depth > 0 && quote.is_none() {
-            if raw[k..].starts_with(b"<!--") {
-                if delims.last_comment_end.is_none_or(|p| p < k + 4) {
-                    break;
+        if depth > 0 {
+            if !in_dtd_decl && quote.is_none() {
+                if raw[k..].starts_with(b"<!--") {
+                    if raw[k + 4..].starts_with(b">") {
+                        memo.visited.clear();
+                        return Some(k + 5);
+                    }
+                    if raw[k + 4..].starts_with(b"->") {
+                        memo.visited.clear();
+                        return Some(k + 6);
+                    }
+                    let Some(gt) = memo.next_gt(raw, k + 4) else {
+                        break;
+                    };
+                    if gt >= k + 6 && &raw[gt - 2..=gt] == b"-->" {
+                        k = gt + 1;
+                        continue;
+                    }
+                    memo.visited.clear();
+                    if let Some(rel) = wafi_common::find::byte(b'<', &raw[k + 4..gt]) {
+                        return Some(k + 4 + rel);
+                    }
+                    return Some(gt + 1);
                 }
-                let Some(end_pos) = memo.next_comment_end(raw, k + 4) else {
-                    break;
-                };
-                k = end_pos + 3;
+                if raw[k..].starts_with(b"<?") {
+                    let Some(gt) = memo.next_gt(raw, k + 2) else {
+                        break;
+                    };
+                    if gt >= k + 3 && raw[gt - 1] == b'?' {
+                        k = gt + 1;
+                        continue;
+                    }
+                    memo.visited.clear();
+                    if let Some(rel) = wafi_common::find::byte(b'<', &raw[k + 2..gt]) {
+                        return Some(k + 2 + rel);
+                    }
+                    return Some(gt + 1);
+                }
+                if starts_with_xml_dtd_markup_decl(&raw[k..]) {
+                    in_dtd_decl = true;
+                    k += 2;
+                    continue;
+                }
+                match b {
+                    b' ' | b'\t' | b'\r' | b'\n' => {
+                        k += 1;
+                        continue;
+                    }
+                    b'[' => {
+                        if delims.last_rbracket.is_none_or(|p| p <= k)
+                            || depth >= delims.rbrackets_before_last_gt
+                        {
+                            break;
+                        }
+                        depth += 1;
+                        k += 1;
+                        continue;
+                    }
+                    b']' => {
+                        depth -= 1;
+                        k += 1;
+                        continue;
+                    }
+                    b'%' => {
+                        if let Some(next) = skip_xml_pe_ref(raw, k) {
+                            k = next;
+                            continue;
+                        }
+                        memo.visited.clear();
+                        return Some(k);
+                    }
+                    b'>' => {
+                        memo.visited.clear();
+                        return Some(k + 1);
+                    }
+                    _ => {
+                        // Bare `<secret ...>`, bare quotes, or stray text in
+                        // `[...]` violate W3C XML 1.0 §2.8; stop right at `k`
+                        // so elements/attributes/text are redacted in full.
+                        memo.visited.clear();
+                        return Some(k);
+                    }
+                }
+            }
+            if in_dtd_decl {
+                if let Some(q) = quote {
+                    if b == b'>' && first_quoted_gt.is_none() {
+                        first_quoted_gt = Some(k);
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'>' {
+                    in_dtd_decl = false;
+                } else if b == b'<' {
+                    memo.visited.clear();
+                    return Some(first_quoted_gt.map_or(k, |gt| gt + 1));
+                } else if b == b'"' {
+                    if delims.last_dquote_before_last_gt.is_none_or(|p| p <= k) {
+                        break;
+                    }
+                    quote = Some(b'"');
+                } else if b == b'\'' {
+                    if delims.last_squote_before_last_gt.is_none_or(|p| p <= k) {
+                        break;
+                    }
+                    quote = Some(b'\'');
+                }
+                k += 1;
                 continue;
             }
-            if raw[k..].starts_with(b"<?") {
-                if delims.last_pi_end.is_none_or(|p| p < k + 2) {
-                    break;
-                }
-                let Some(end_pos) = memo.next_pi_end(raw, k + 2) else {
-                    break;
-                };
-                k = end_pos + 2;
+        }
+        // `depth == 0`
+        if quote.is_none()
+            && ext_mode == 0
+            && k > start + 2
+            && raw[k - 1].is_ascii_whitespace()
+            && raw.get(k + 6).is_some_and(|c| c.is_ascii_whitespace())
+        {
+            if raw[k..].starts_with(b"SYSTEM") {
+                ext_mode = 1;
+                k += 6;
+                continue;
+            }
+            if raw[k..].starts_with(b"PUBLIC") {
+                ext_mode = 2;
+                k += 6;
                 continue;
             }
         }
         match (quote, b) {
-            (Some(q), _) if b == q => quote = None,
+            (Some(q), _) if b == q => {
+                quote = None;
+                ext_mode = if ext_mode == 2 { 1 } else { 3 };
+            }
+            (Some(_), b'>') => {
+                if first_quoted_gt.is_none() {
+                    first_quoted_gt = Some(k);
+                }
+            }
             (Some(_), _) => {}
-            (None, b'"') => {
+            (None, b'<') => {
+                memo.visited.clear();
+                return Some(first_quoted_gt.map_or(k, |gt| gt + 1));
+            }
+            (None, b'"') if matches!(ext_mode, 1 | 2) => {
                 if delims.last_dquote_before_last_gt.is_none_or(|p| p <= k) {
                     break;
                 }
                 quote = Some(b'"');
             }
-            (None, b'\'') => {
+            (None, b'\'') if matches!(ext_mode, 1 | 2) => {
                 if delims.last_squote_before_last_gt.is_none_or(|p| p <= k) {
                     break;
                 }
@@ -781,10 +933,10 @@ fn skip_xml_declaration_bounded(
                 {
                     break;
                 }
+                ext_mode = 3;
                 depth += 1;
             }
-            (None, b']') => depth = depth.saturating_sub(1),
-            (None, b'>') if depth == 0 => {
+            (None, b'>') => {
                 memo.visited.clear();
                 return Some(k + 1);
             }
@@ -886,23 +1038,33 @@ fn decode_xml_with_spans_inner(
             if let Some(end) =
                 skip_xml_declaration_bounded(raw, i, in_prolog, &delims, &mut decl_memo)
             {
-                if is_prolog_doctype && end > i + 10 {
+                if is_prolog_doctype && end > i + 9 {
                     // Mirror `mask_xml_args_ascii_inner` and `request.rs`:
                     // if a `>` appeared inside a prolog DOCTYPE, decode the
                     // embedded tail in a non-prolog sub-pass (depth 1, O(N))
                     // so `sanitiseMatched` still redacts entity-encoded secrets
                     // smuggled after that `>`.
-                    if let Some(rel) = wafi_common::find::byte(b'>', &raw[i + 9..end - 1]) {
-                        let sub_start = i + 9 + rel + 1;
-                        if sub_start < end {
-                            let (sub_dec, sub_spans) =
-                                decode_xml_with_spans_inner(&raw[sub_start..end], ws_mode, false);
-                            decoded.extend_from_slice(&sub_dec);
-                            spans.extend(
-                                sub_spans
-                                    .into_iter()
-                                    .map(|(s, e)| (s + sub_start, e + sub_start)),
-                            );
+                    let search_end = if raw.get(end - 1) == Some(&b'>') {
+                        end - 1
+                    } else {
+                        end
+                    };
+                    if search_end > i + 9 {
+                        if let Some(rel) = wafi_common::find::byte(b'>', &raw[i + 9..search_end]) {
+                            let sub_start = i + 9 + rel + 1;
+                            if sub_start < end {
+                                let (sub_dec, sub_spans) = decode_xml_with_spans_inner(
+                                    &raw[sub_start..end],
+                                    ws_mode,
+                                    false,
+                                );
+                                decoded.extend_from_slice(&sub_dec);
+                                spans.extend(
+                                    sub_spans
+                                        .into_iter()
+                                        .map(|(s, e)| (s + sub_start, e + sub_start)),
+                                );
+                            }
                         }
                     }
                 }
@@ -911,9 +1073,15 @@ fn decode_xml_with_spans_inner(
             }
         }
         if raw[i..].starts_with(b"<?") {
-            if delims.last_pi_end.is_some_and(|p| p >= i + 2) {
-                if let Some(rel) = wafi_common::find::sub(&raw[i + 2..], b"?>") {
-                    i = i + 2 + rel + 2;
+            if delims.last_gt.is_some_and(|p| p >= i + 2) {
+                if let Some(gt) = decl_memo.next_gt(raw, i + 2) {
+                    if gt >= i + 3 && raw[gt - 1] == b'?' {
+                        i = gt + 1;
+                    } else if let Some(rel) = wafi_common::find::byte(b'<', &raw[i + 2..gt]) {
+                        i = i + 2 + rel;
+                    } else {
+                        i = gt + 1;
+                    }
                     continue;
                 }
             }
@@ -1594,39 +1762,56 @@ fn find_all_multipart_content_types<'a>(content_types: &'a [String]) -> Vec<&'a 
             found.push(cand);
         }
     };
-    for ct in content_types {
-        let ct_trimmed = ct.trim();
-        if super::is_multipart_content_type(ct_trimmed) {
-            push_unique(ct_trimmed);
-        }
-        let (parts, _) = super::split_unquoted_commas(ct);
+    let emit_monotonic = |ct: &'a str, parts: &[&'a str], push_unique: &mut dyn FnMut(&'a str)| {
         let base_ptr = ct.as_ptr() as usize;
         let mut idx = 0;
         while idx < parts.len() {
             let trimmed = parts[idx].trim();
             if super::is_multipart_content_type(trimmed) {
                 push_unique(trimmed);
-                // If subsequent comma-split parts are NOT new `multipart/`
-                // declarations (e.g. `boundary=a,b/c`), also emit the contiguous
-                // unsplit slice up to the next `multipart/` part or end.
                 let mut end_idx = idx;
                 while end_idx + 1 < parts.len()
                     && !super::is_multipart_content_type(parts[end_idx + 1].trim())
                 {
                     end_idx += 1;
                 }
+                let start_off = parts[idx].as_ptr() as usize - base_ptr;
                 if end_idx > idx {
-                    let start_off = parts[idx].as_ptr() as usize - base_ptr;
                     let end_off =
                         (parts[end_idx].as_ptr() as usize - base_ptr) + parts[end_idx].len();
                     if let Some(span) = ct.get(start_off..end_off) {
-                        push_unique(span.trim());
+                        let span_trimmed = span.trim();
+                        push_unique(span_trimmed);
+                        // If a quoted comma-boundary was split before a
+                        // trailing `,multipart/...`, also emit up to EOF.
+                        if end_idx + 1 < parts.len()
+                            && span_trimmed.bytes().filter(|&b| b == b'"').count() % 2 == 1
+                        {
+                            push_unique(ct[start_off..].trim());
+                        }
                     }
+                } else if end_idx + 1 < parts.len()
+                    && trimmed.bytes().filter(|&b| b == b'"').count() % 2 == 1
+                {
+                    push_unique(ct[start_off..].trim());
                 }
                 idx = end_idx + 1;
             } else {
                 idx += 1;
             }
+        }
+    };
+
+    for ct in content_types {
+        let ct_trimmed = ct.trim();
+        if super::is_multipart_content_type(ct_trimmed) {
+            push_unique(ct_trimmed);
+        }
+        let (primary, malformed) = super::split_quote_aware_commas(ct);
+        emit_monotonic(ct, &primary, &mut push_unique);
+        if malformed || ct.contains('"') {
+            let quote_blind: Vec<&'a str> = ct.split(',').collect();
+            emit_monotonic(ct, &quote_blind, &mut push_unique);
         }
     }
     found
@@ -7713,9 +7898,15 @@ fn mask_xml_args_ascii_inner(
                 continue;
             }
             if out[i..].starts_with(b"<?") {
-                if delims.last_pi_end.is_some_and(|p| p >= i + 2) {
-                    if let Some(rel) = wafi_common::find::sub(&out[i + 2..], b"?>") {
-                        i = i + 2 + rel + 2;
+                if delims.last_gt.is_some_and(|p| p >= i + 2) {
+                    if let Some(gt) = decl_memo.next_gt(&out, i + 2) {
+                        if gt >= i + 3 && out[gt - 1] == b'?' {
+                            i = gt + 1;
+                        } else if let Some(rel) = wafi_common::find::byte(b'<', &out[i + 2..gt]) {
+                            i = i + 2 + rel;
+                        } else {
+                            i = gt + 1;
+                        }
                         continue;
                     }
                 }
@@ -7729,22 +7920,35 @@ fn mask_xml_args_ascii_inner(
                 if let Some(end) =
                     skip_xml_declaration_bounded(&out, i, in_prolog, &delims, &mut decl_memo)
                 {
-                    if is_prolog_doctype && end > i + 10 {
+                    if is_prolog_doctype && end > i + 9 {
                         // If a `>` appeared inside a prolog DOCTYPE (quoted
                         // literal, comment/PI, or bogus internal subset),
                         // HTML5/lenient parsers close the DOCTYPE there and
                         // expose following elements. Run a non-prolog sub-pass
                         // (depth 1, strictly O(N)) over `[first_gt + 1..end]`
                         // and union its `*` masks into `out`.
-                        if let Some(rel) = wafi_common::find::byte(b'>', &out[i + 9..end - 1]) {
-                            let sub_start = i + 9 + rel + 1;
-                            if sub_start < end {
-                                let masked_sub =
-                                    mask_xml_args_ascii_inner(&out[sub_start..end], matcher, false);
-                                for (o, &m) in out[sub_start..end].iter_mut().zip(masked_sub.iter())
-                                {
-                                    if m == b'*' {
-                                        *o = b'*';
+                        let search_end = if out.get(end - 1) == Some(&b'>') {
+                            end - 1
+                        } else {
+                            end
+                        };
+                        if search_end > i + 9 {
+                            if let Some(rel) =
+                                wafi_common::find::byte(b'>', &out[i + 9..search_end])
+                            {
+                                let sub_start = i + 9 + rel + 1;
+                                if sub_start < end {
+                                    let masked_sub = mask_xml_args_ascii_inner(
+                                        &out[sub_start..end],
+                                        matcher,
+                                        false,
+                                    );
+                                    for (o, &m) in
+                                        out[sub_start..end].iter_mut().zip(masked_sub.iter())
+                                    {
+                                        if m == b'*' {
+                                            *o = b'*';
+                                        }
                                     }
                                 }
                             }

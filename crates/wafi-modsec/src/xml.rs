@@ -542,12 +542,40 @@ impl<'a> Reader<'a> {
                                     i += 1;
                                     continue;
                                 }
-                                b'>' | b'<' | b'"' | b'\'' => {
-                                    return Err(self.error(i, "malformed DOCTYPE internal subset"));
-                                }
-                                _ => {
+                                b if is_space(b) => {
                                     i += 1;
                                     continue;
+                                }
+                                b'%' => {
+                                    // W3C XML 1.0 §2.8 DeclSep ::= PEReference | S
+                                    // PEReference ::= '%' Name ';'
+                                    let name_start = i + 1;
+                                    let mut j = name_start;
+                                    if j < input.len()
+                                        && (input[j].is_ascii_alphabetic()
+                                            || matches!(input[j], b'_' | b':')
+                                            || input[j] >= 0x80)
+                                    {
+                                        j += 1;
+                                        while j < input.len()
+                                            && (input[j].is_ascii_alphanumeric()
+                                                || matches!(input[j], b'_' | b':' | b'-' | b'.')
+                                                || input[j] >= 0x80)
+                                        {
+                                            j += 1;
+                                        }
+                                        if input.get(j) == Some(&b';') {
+                                            i = j + 1;
+                                            continue;
+                                        }
+                                    }
+                                    return Err(self.error(
+                                        i,
+                                        "malformed parameter entity reference in DOCTYPE",
+                                    ));
+                                }
+                                _ => {
+                                    return Err(self.error(i, "malformed DOCTYPE internal subset"));
                                 }
                             }
                         }
