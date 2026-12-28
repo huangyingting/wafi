@@ -82,7 +82,7 @@ timings lie.
    English (#86).
 8. **Prove which binary you measured.** Tarballs keep mtimes and cargo
    reuses stale artifacts, so wipe the target directory for every A/B build
-   and print a version (AGENTS.md §8).
+   and print a version.
 9. **Make the harness fail loudly.** Check every load run's status codes
    before reading its profile, refuse a summary that parsed nothing, and
    give test servers their own ports (#93).

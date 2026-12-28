@@ -9,7 +9,7 @@ the repository in `$WAFI_CI_STATE` (default `~/wafi-work/ci`).
 ## Why
 
 - The development machine has 8 cores and is shared: a full gate run took
-  1–1.5 h there and its timings are noisy (AGENTS.md §6).
+  1–1.5 h there and its timings are noisy.
 - Public SSH is closed by governance, and `az vm run-command` returns early
   on long scripts and re-uploads the tree every run. A VM in the
   development machine's own VNet (`AgentOS-vnet`, 10.0.0.0/16) is reached by

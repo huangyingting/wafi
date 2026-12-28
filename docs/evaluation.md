@@ -1124,5 +1124,5 @@ Notes:
   GoTestWAF panics on a random delay of 0 (1 ms is used); h2spec's release
   binary offers only TLS 1.2 (it is rebuilt with a current Go).
 - **Security findings.** A scenario that finds a weakness in WaFi records it
-  outside the repository until the fix is pushed (the public-repo rule,
-  AGENTS.md §5).
+  in `docs/` with its fix and regression test (the repository is private
+  since 2026-12-28; docs/decisions.md).

@@ -90,7 +90,7 @@ something that went wrong or nearly did.
    an hour, and the tree keeps changing in that time. Make a worktree from
    `HEAD`, apply the change, run the gates there, commit there, rebase onto
    the fetched branch, and re-run the gates of the crates both sides
-   touched before pushing (AGENTS.md §3).
+   touched before pushing.
 3. **Keep units small enough to land.** A change that waits a day collides
    with a day of the other machine's work.
 4. **Parallel agents on one 8-core machine were not faster.** Builds

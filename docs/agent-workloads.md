@@ -115,7 +115,7 @@ Prerequisites: `az login` with rights on the subscription; this machine in
    ```
    CPU families and the VM size for each: [azure-vm-sizes.md](azure-vm-sizes.md).
 
-Constraints that shape all of this (AGENTS.md §8): no inbound SSH from the
+Constraints that shape all of this: no inbound SSH from the
 internet (rigs and the build VM are reached on private addresses in the
 same VNet; other VMs through run-command), no storage account keys, no NAT
 gateway (a public IP per VM, outbound only), no paid services beyond Spot

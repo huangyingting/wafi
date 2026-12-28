@@ -12,7 +12,7 @@ within each area. Technical detail lives in the linked documents.
 | 2026-12-22 | Azure actions on the GPU VMs go through a per-tenant actuator (an Azure Function with that tenant's managed identity). | owner | Some tenants allow no app registrations; managed identities are bound to their tenant. |
 | 2026-12-23 | The gateway is split into `wafi-core` and modules (`wafi-auth`, `wafi-llm`, `wafi-wasm`), shipped as `wafi-gateway` (all) and `wafi-edge` (no LLM). Auth runs before the WAF on authenticated sites, so unauthenticated probes on LLM sites get 401, not 403. | owner | A reverse proxy + WAF others can reuse, with LLM and auth as add-ons (docs/extensions.md). |
 | 2026-12-24 | The product is **WaFi** (repository `huangyingting/wafi`); a self-hosted edge in the manner of Cloudflare: reverse proxy, WAF, XDP firewall ("judge at L7, enforce at the lowest layer"), epic #62. Deployed Azure resources keep their `fleet-*` names. | owner | The gateway grew into the product. |
-| 2026-12-28 | The repository is **private**; findings go into `docs/` in full (AGENTS.md §5). | owner | Every report and lesson belongs in the repository. |
+| 2026-12-28 | The repository is **private**; findings go into `docs/` in full. | owner | Every report and lesson belongs in the repository. |
 
 ## Owning the code
 
@@ -49,7 +49,7 @@ within each area. Technical detail lives in the linked documents.
 | --- | --- | --- | --- |
 | 2026-12-22 | No NAT gateway: each test VM gets a public IP for outbound, with no inbound rules. | owner | Cost. |
 | 2026-12-23 | Volumetric DDoS: no paid Azure DDoS IP Protection (~US$199/month) or Front Door; Azure's free infrastructure protection plus XDP and edge limits. The switch exists (`gateway.ddos_ip_protection`, `ddosIpProtection` in infra/gateway/main.bicep). | owner | Cost (docs/ddos-runbook.md). |
-| 2026-12-23 | Governance constraints accepted as given: no SSH to the gateway VM (run-command), no storage account keys (Entra auth and user-delegation SAS), gateway VM kept deallocated except for tests. | subscription policy | docs/operations.md, AGENTS.md §8. |
+| 2026-12-23 | Governance constraints accepted as given: no SSH to the gateway VM (run-command), no storage account keys (Entra auth and user-delegation SAS), gateway VM kept deallocated except for tests. | subscription policy | docs/operations.md, docs/build-and-rigs.md. |
 | 2026-12-24 | Test VMs for CPU work are created without asking (Spot, own resource group) and deleted when results are in. Other spending needs the owner. | owner | Testing on every CPU family is routine. |
 | 2026-12-27 | Build and test VMs live in the development machine's VNet, reached by SSH on private addresses; the build VM starts on demand and deallocates after 20 idle minutes; every worker builds there (docs/build-and-rigs.md). | owner | Speed (13 min gates against 1–1.5 h) and cost. |
 | 2026-12-27/28 | Deallocate a worker's VMs as soon as it finishes; rigs are a shared, leased pool used only while measuring. | owner | Cost; three VMs are not needed to write code. |
@@ -61,8 +61,10 @@ within each area. Technical detail lives in the linked documents.
 
 | Date | Decision | By | Why |
 | --- | --- | --- | --- |
-| 2026-12-25 | Commit and push every verified unit to `security/hardening`; never force push, never push `main`. | owner | A second machine syncs from the branch (AGENTS.md §3). |
+| 2026-12-25 | Commit and push every verified unit to `security/hardening`; never force push, never push `main`. | owner | A second machine syncs from the branch. |
 | 2026-12-28 | `security/hardening` merged into `main` (PR #99); all work continues on `main`, `security/hardening` frozen. | owner | Consolidate the code on one branch. |
+| 2026-12-28 | The performance machine works on `main` and integrates: it reviews, gates and merges the other machines' pull requests. Other machines work on their own branches (e.g. `security/<topic>`) and send a pull request per verified unit with the gate results. | owner | One integrator on one branch. |
+| 2026-12-28 | `AGENTS.md` holds general guidelines only; machine roles, workflow and test-machine state live in this log, `docs/` and each agent's own memory. | owner | AGENTS.md is shared by every machine. |
 | 2026-12-25 | Results, test data and secrets in `~/wafi-work`; `/tmp` for build caches only. | owner | `/tmp` is wiped on reboot. |
 | 2026-12-25 | Record lessons as they happen: GitHub issues (index #97) and `docs/`. | owner | The experience is a project asset. |
 | 2026-12-25 → 27 | Parallel agents only on request, each with its own worktree, crates, build label and rig. | owner | Five agents in one tree interleaved hunks; concurrency pays only when work is disjoint. |

@@ -1,5 +1,5 @@
 #!/bin/bash
-# The gates of AGENTS.md §6 for one worktree, on a build VM (run by
+# The gates of AGENTS.md §3 for one worktree, on a build VM (run by
 # scripts/bench/verify-vm.sh: the tree is at /root/Fleet, this directory
 # is the bench directory). The label keeps a target directory per worktree
 # (tar keeps mtimes: one tree's files must never meet another tree's
