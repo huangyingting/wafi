@@ -49,6 +49,7 @@ fuzz_target!(|data: &[u8]| {
             header_read_timeout: Duration::from_millis(50),
             idle_timeout: Some(Duration::from_millis(50)),
             drain_grace: Duration::from_millis(50),
+            ..ServerConfig::default()
         };
 
         let server = tokio::spawn(async move {
