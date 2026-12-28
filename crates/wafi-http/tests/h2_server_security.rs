@@ -3449,3 +3449,74 @@ async fn pass6_h2_tiny_data_flood_and_oversized_settings_rejected() {
         task.await.unwrap().unwrap();
     }
 }
+
+/// An idle connection gives back its stream state (stream map, queues,
+/// header scratch, the streams' channels) a second after its last stream,
+/// and makes it again for the next: requests before and after the release
+/// are served alike, a body's flow-control messages included, and the HPACK
+/// dynamic table (which the client's encoder indexes into) is kept.
+#[tokio::test]
+async fn an_idle_connection_releases_stream_state_and_serves_on() {
+    let hooks = SharedHooks::new();
+    let (io, _drain, server_task) = spawn_server(
+        H2ServerConfig::default(),
+        vec![],
+        hooks.clone(),
+        echo_handler,
+    );
+    let mut client = RawH2Client::new(io);
+    client.handshake().await;
+    idle_exchange(&mut client, 1).await;
+    // Past IDLE_RELEASE_AFTER (1 s): the state is released.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    idle_exchange(&mut client, 5).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    idle_exchange(&mut client, 9).await;
+    assert_eq!(hooks.starts(), 6);
+    assert_eq!(hooks.ends(), 6);
+    drop(client);
+    let _ = server_task.await;
+}
+
+/// A GET on stream `get`, then a POST of 10 KB on `get + 2` echoed back, both
+/// answered (the client grants no window: three exchanges fit in 64 KiB).
+async fn idle_exchange(client: &mut RawH2Client<tokio::io::DuplexStream>, get: u32) {
+    let post = get + 2;
+    client
+        .send_headers(
+            get,
+            &[
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":authority", b"idle.example"),
+                (b":path", b"/again"),
+                (b"x-repeated", b"indexed after the first request"),
+            ],
+            true,
+        )
+        .await;
+    let (hdrs, body, _) = client.read_complete_response(get).await;
+    let hmap: HashMap<_, _> = hdrs.into_iter().collect();
+    assert_eq!(hmap.get(":status").map(String::as_str), Some("200"));
+    assert_eq!(body, b"ok");
+    let payload = vec![b'p'; 10_000];
+    client
+        .send_headers(
+            post,
+            &[
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":authority", b"idle.example"),
+                (b":path", b"/echo"),
+                (b"x-repeated", b"indexed after the first request"),
+            ],
+            false,
+        )
+        .await;
+    for chunk in payload.chunks(16_000) {
+        client.send_data(post, chunk, false).await;
+    }
+    client.send_data(post, b"", true).await;
+    let (_, body, _) = client.read_complete_response(post).await;
+    assert_eq!(body.len(), payload.len());
+}

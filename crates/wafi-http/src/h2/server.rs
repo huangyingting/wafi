@@ -64,6 +64,10 @@ const FINGERPRINT_MAX_SETTINGS_LEN: usize = 120;
 /// Maximum HPACK encoder dynamic table size our server will allocate even if a
 /// peer advertises a huge `SETTINGS_HEADER_TABLE_SIZE`.
 const MAX_SERVER_ENCODER_TABLE_SIZE: usize = 65_536;
+/// How long a connection stays idle (no stream, nothing to send) before it
+/// gives back what streams use (`Connection::release_idle_state`): a client
+/// sending request after request never waits that long, so it keeps them.
+const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(1);
 /// Timeout for flushing a terminal `GOAWAY` frame before closing the socket.
 const GOAWAY_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Opaque payload for the 2-phase graceful drain `PING`.
@@ -699,6 +703,36 @@ struct TerminalGoAway {
 // Core HTTP/2 Connection State Machine
 // ---------------------------------------------------------------------------
 
+/// What stream tasks and request bodies send the connection.
+struct Chans {
+    resp_tx: mpsc::UnboundedSender<StreamEvent>,
+    resp_rx: mpsc::UnboundedReceiver<StreamEvent>,
+    cmd_tx: mpsc::UnboundedSender<ConnCmd>,
+    cmd_rx: mpsc::UnboundedReceiver<ConnCmd>,
+}
+
+impl Chans {
+    fn new() -> Self {
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        Self {
+            resp_tx,
+            resp_rx,
+            cmd_tx,
+            cmd_rx,
+        }
+    }
+
+    /// No stream task or request body holds a sender, and nothing waits to
+    /// be read: dropping the channels loses nothing.
+    fn unused(&self) -> bool {
+        self.resp_tx.strong_count() == 1
+            && self.cmd_tx.strong_count() == 1
+            && self.resp_rx.is_empty()
+            && self.cmd_rx.is_empty()
+    }
+}
+
 struct Connection<IO, S, F, Fut, B>
 where
     S: H2ServerHooks,
@@ -750,10 +784,15 @@ where
     control_bucket: TokenBucket,
     fingerprint: H2FingerprintExtractor,
 
-    resp_tx: mpsc::UnboundedSender<StreamEvent>,
-    resp_rx: mpsc::UnboundedReceiver<StreamEvent>,
-    cmd_tx: mpsc::UnboundedSender<ConnCmd>,
-    cmd_rx: mpsc::UnboundedReceiver<ConnCmd>,
+    /// The streams' channels to the connection, made for the first stream
+    /// and dropped once the connection is idle with no sender left (each
+    /// channel allocates its first block of 32 messages, ~5 KB, when made).
+    chans: Option<Chans>,
+    /// When the connection went idle with stream state still held; the
+    /// state is released `IDLE_RELEASE_AFTER` later. `None` while streams are
+    /// open, and once released until the next stream.
+    idle_since: Option<Instant>,
+    idle_released: bool,
 
     drain_fut: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
     drain_state: DrainState,
@@ -814,9 +853,6 @@ where
             .header_table_size
             .max(hpack::DEFAULT_HEADER_TABLE_SIZE);
 
-        let (resp_tx, resp_rx) = mpsc::unbounded_channel();
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-
         let already_draining = *drain.borrow();
         let drain_fut = if already_draining {
             None
@@ -843,8 +879,8 @@ where
 
             hpack_decoder: hpack::Decoder::with_max_size(initial_decoder_limit),
             hpack_encoder: hpack::Encoder::with_max_size(hpack::DEFAULT_HEADER_TABLE_SIZE),
-            decoded_fields: Vec::with_capacity(32),
-            hpack_encode_buf: Vec::with_capacity(512),
+            decoded_fields: Vec::new(),
+            hpack_encode_buf: Vec::new(),
 
             awaiting_initial_settings: true,
             initial_settings_deadline: now + config.header_read_timeout,
@@ -862,19 +898,18 @@ where
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
 
             max_client_stream_id: 0,
-            active_streams: HashMap::with_capacity(16),
+            active_streams: HashMap::new(),
             recently_closed: RecentlyClosed::new(),
-            write_queue: VecDeque::with_capacity(16),
+            write_queue: VecDeque::new(),
 
             pending_headers: None,
             rst_bucket: TokenBucket::new(config.max_rst_burst, config.max_rst_per_sec),
             control_bucket: TokenBucket::new(config.max_control_burst, config.max_control_per_sec),
             fingerprint: H2FingerprintExtractor::default(),
 
-            resp_tx,
-            resp_rx,
-            cmd_tx,
-            cmd_rx,
+            chans: None,
+            idle_since: None,
+            idle_released: false,
 
             drain_fut,
             drain_state: DrainState::None,
@@ -912,6 +947,27 @@ where
             let inc = self.conn_recv_window_target - DEFAULT_INITIAL_WINDOW_SIZE;
             frame::write_window_update(&mut self.write_buf, 0, inc);
         }
+    }
+
+    /// Once idle for `IDLE_RELEASE_AFTER` (no stream open, nothing to send),
+    /// give back what only open streams use: the stream map and queues,
+    /// header-block scratch, and the streams' channels once nothing holds a
+    /// sender. They are made again for the next stream. The HPACK tables keep
+    /// their entries (RFC 7541).
+    fn release_idle_state(&mut self) {
+        if self.chans.as_ref().is_some_and(Chans::unused) {
+            self.chans = None;
+        }
+        self.active_streams.shrink_to(0);
+        self.write_queue.shrink_to(0);
+        self.socket_write_waiting.shrink_to(0);
+        self.streams_in_write_buf.shrink_to(0);
+        if self.pending_headers.is_none() {
+            self.decoded_fields.clear();
+            self.decoded_fields.shrink_to(0);
+        }
+        self.hpack_encode_buf.clear();
+        self.hpack_encode_buf.shrink_to(0);
     }
 
     async fn run(&mut self) -> io::Result<()> {
@@ -958,7 +1014,9 @@ where
             }
 
             // 2. Drain window-release / dropped-body commands from H2RecvBody.
-            while let Poll::Ready(Some(cmd)) = self.cmd_rx.poll_recv(cx) {
+            while let Some(chans) = &mut self.chans
+                && let Poll::Ready(Some(cmd)) = chans.cmd_rx.poll_recv(cx)
+            {
                 self.handle_conn_cmd(cmd);
                 progressed = true;
             }
@@ -1005,7 +1063,9 @@ where
             }
 
             // 5. Drain handler response events.
-            while let Poll::Ready(Some(ev)) = self.resp_rx.poll_recv(cx) {
+            while let Some(chans) = &mut self.chans
+                && let Poll::Ready(Some(ev)) = chans.resp_rx.poll_recv(cx)
+            {
                 self.handle_stream_event(ev);
                 progressed = true;
             }
@@ -1032,7 +1092,16 @@ where
                 return Poll::Ready(Ok(()));
             }
 
-            // 9. Handle timers (initial settings, continuation timeout, drain, keepalive).
+            // 9. Handle timers (initial settings, continuation timeout, drain,
+            //    keepalive, idle release).
+            if self.idle_since.is_none()
+                && !self.idle_released
+                && self.active_streams.is_empty()
+                && self.pending_headers.is_none()
+                && self.write_buf.is_empty()
+            {
+                self.idle_since = Some(Instant::now());
+            }
             if let Some(deadline) = self.next_deadline() {
                 let now = Instant::now();
                 if now >= deadline {
@@ -1313,10 +1382,23 @@ where
                 consider(self.last_read_at + interval);
             }
         }
+        if let Some(since) = self.idle_since {
+            consider(since + IDLE_RELEASE_AFTER);
+        }
         earliest
     }
 
     fn handle_expired_timers(&mut self, now: Instant) {
+        if let Some(since) = self.idle_since
+            && now >= since + IDLE_RELEASE_AFTER
+        {
+            self.idle_since = None;
+            if self.active_streams.is_empty() && self.pending_headers.is_none() {
+                self.release_idle_state();
+                self.idle_released = true;
+            }
+        }
+
         if self.awaiting_initial_settings && !self.read_eof && now >= self.initial_settings_deadline
         {
             self.set_terminal_goaway(ErrorCode::ProtocolError, b"initial settings timeout");
@@ -2001,7 +2083,7 @@ where
                 H2RecvBody::streaming(
                     stream_id,
                     rx,
-                    self.cmd_tx.clone(),
+                    self.chans.get_or_insert_with(Chans::new).cmd_tx.clone(),
                     stream_queued_chunks.clone(),
                     self.conn_queued_chunks.clone(),
                     validated.content_length,
@@ -2018,7 +2100,9 @@ where
 
         let send_sem = Arc::new(Semaphore::new(RESPONSE_CHUNK_PERMITS));
         let handler = self.handler.clone();
-        let resp_tx = self.resp_tx.clone();
+        self.idle_since = None;
+        self.idle_released = false;
+        let resp_tx = self.chans.get_or_insert_with(Chans::new).resp_tx.clone();
         let task_sem = send_sem.clone();
 
         let task_handle = tokio::spawn(async move {
