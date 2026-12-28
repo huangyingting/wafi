@@ -27,7 +27,7 @@ fn parse(c: &mut Criterion) {
             b.iter(|| wafi_http_types::Uri::try_from(black_box(t.as_bytes())).is_ok())
         });
         g.bench_function("http", |b| {
-            b.iter(|| http_orig::Uri::try_from(black_box(t.as_bytes())).is_ok())
+            b.iter(|| ::http::Uri::try_from(black_box(t.as_bytes())).is_ok())
         });
         g.finish();
         let shared = Bytes::from_static(t.as_bytes());
@@ -36,7 +36,7 @@ fn parse(c: &mut Criterion) {
             b.iter(|| wafi_http_types::Uri::from_maybe_shared(black_box(shared.clone())).is_ok())
         });
         g.bench_function("http", |b| {
-            b.iter(|| http_orig::Uri::from_maybe_shared(black_box(shared.clone())).is_ok())
+            b.iter(|| ::http::Uri::from_maybe_shared(black_box(shared.clone())).is_ok())
         });
         g.finish();
     }
@@ -45,7 +45,7 @@ fn parse(c: &mut Criterion) {
 fn accessors(c: &mut Criterion) {
     let t = TARGETS[2].1;
     let ours: wafi_http_types::Uri = t.parse().unwrap();
-    let theirs: http_orig::Uri = t.parse().unwrap();
+    let theirs: ::http::Uri = t.parse().unwrap();
     let mut g = c.benchmark_group("http_uri::path+query+authority/origin 200 B");
     g.bench_function("ours", |b| {
         b.iter(|| {

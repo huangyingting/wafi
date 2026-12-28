@@ -25,7 +25,8 @@ serde_json = "=1.0.157"
 tokio = { version = "1", features = ["rt", "io-util", "macros", "net", "time", "sync"] }
 
 # The crates replaced, pinned to the versions replaced.
-http-orig = { package = "http", version = "=1.6.0" }
+# The crate wafi-http-types replaces (benches compare against it).
+http = "=1.6.0"
 clap = { version = "=4.6.10", features = ["env"] }
 prometheus = { version = "=0.14.0", default-features = false }
 moka = { version = "=0.12.16", features = ["sync"] }
@@ -148,4 +149,8 @@ harness = false
 
 [[bench]]
 name = "http_uri"
+harness = false
+
+[[bench]]
+name = "http_header"
 harness = false
