@@ -15,13 +15,20 @@
 //!   bounded by a budget.
 //! * [`cache`]: a result cache shared by stages, keyed by stage, version,
 //!   configuration snapshot and the value's bytes.
+//! * [`lane`]: threads of the pool reserved for one module, gathering
+//!   waiting work into batches (the prompt-injection classifier), and the
+//!   gathering rules any module can use ([`GatherQueue`]).
 
 #![deny(unsafe_code)]
 
 pub mod arena;
 pub mod cache;
+pub mod lane;
 pub mod pool;
 
 pub use arena::{Arena, ArenaPool, Budget, OverBudget, PooledArena, Span, TypedArena};
 pub use cache::{ResultCache, StageKey};
+pub use lane::{
+    GatherItem, GatherLimits, GatherQueue, Lane, LaneConfig, LaneWork, Refusal, round_robin_gather,
+};
 pub use pool::{Class, ComputePool, Job, Module, ModuleConfig, Place, PoolConfig, Rejected};

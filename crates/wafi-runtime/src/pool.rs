@@ -92,7 +92,7 @@ pub enum Class {
 }
 
 impl Class {
-    const ALL: [Class; 3] = [Class::Interactive, Class::Bulk, Class::Background];
+    pub(crate) const ALL: [Class; 3] = [Class::Interactive, Class::Bulk, Class::Background];
 
     fn index(self) -> usize {
         match self {
@@ -410,7 +410,7 @@ impl ClassQueue {
 /// (itself included) would be past its share by adding `cost`: past
 /// `floor`, an equal share. A key alone is never past it. (The rule of
 /// wafi-llm's classifier queue, in cost.)
-fn over_share(mine: u64, total: u64, active: usize, cost: u64, floor: u64) -> bool {
+pub fn over_share(mine: u64, total: u64, active: usize, cost: u64, floor: u64) -> bool {
     if active <= 1 {
         return false;
     }
@@ -578,6 +578,11 @@ struct PoolMetrics {
     run_seconds: HistogramVec,
     waiting: IntGaugeVec,
     running: IntGaugeVec,
+    lane_batches: IntCounterVec,
+    lane_items: IntCounterVec,
+    lane_run_seconds: HistogramVec,
+    lane_threads: IntGaugeVec,
+    lane_panicked: IntCounterVec,
 }
 
 impl PoolMetrics {
@@ -609,8 +614,50 @@ impl PoolMetrics {
         )
         .expect("metric");
         let run_seconds = HistogramVec::new(
-            HistogramOpts::new("compute_run_seconds", "Time a compute job ran").buckets(buckets),
+            HistogramOpts::new("compute_run_seconds", "Time a compute job ran")
+                .buckets(buckets.clone()),
             &["module", "class"],
+        )
+        .expect("metric");
+        let lane_batches = IntCounterVec::new(
+            Opts::new(
+                "compute_lane_batches_total",
+                "Batches run on a module's reserved lane",
+            ),
+            &["module"],
+        )
+        .expect("metric");
+        let lane_items = IntCounterVec::new(
+            Opts::new(
+                "compute_lane_items_total",
+                "Items run in batches on a module's reserved lane",
+            ),
+            &["module"],
+        )
+        .expect("metric");
+        let lane_run_seconds = HistogramVec::new(
+            HistogramOpts::new(
+                "compute_lane_run_seconds",
+                "Time a batch ran on a module's reserved lane",
+            )
+            .buckets(buckets),
+            &["module"],
+        )
+        .expect("metric");
+        let lane_threads = IntGaugeVec::new(
+            Opts::new(
+                "compute_lane_threads",
+                "Threads reserved for a module's lane",
+            ),
+            &["module"],
+        )
+        .expect("metric");
+        let lane_panicked = IntCounterVec::new(
+            Opts::new(
+                "compute_lane_panicked_total",
+                "Batches on a module's reserved lane that panicked",
+            ),
+            &["module"],
         )
         .expect("metric");
         let waiting = IntGaugeVec::new(
@@ -630,6 +677,11 @@ impl PoolMetrics {
             run_seconds,
             waiting,
             running,
+            lane_batches,
+            lane_items,
+            lane_run_seconds,
+            lane_threads,
+            lane_panicked,
         }
     }
 }
@@ -1047,7 +1099,30 @@ impl ComputePool {
         }
     }
 
-    /// How many worker threads run.
+    /// Threads reserved for one module, gathering and running its batches
+    /// (docs/performance-architecture.md §8.2): no other module's job runs
+    /// on them, so its capacity cannot be taken by another module's flood.
+    pub fn lane<W: crate::lane::LaneWork>(
+        &self,
+        config: crate::lane::LaneConfig,
+        work: W,
+    ) -> crate::lane::Lane<W> {
+        let m = &self.shared.metrics;
+        let labels = [config.name];
+        crate::lane::Lane::start(
+            config,
+            work,
+            crate::lane::LaneMetrics {
+                batches: m.lane_batches.with_label_values(&labels),
+                items: m.lane_items.with_label_values(&labels),
+                run_seconds: m.lane_run_seconds.with_label_values(&labels),
+                threads: m.lane_threads.with_label_values(&labels),
+                panicked: m.lane_panicked.with_label_values(&labels),
+            },
+        )
+    }
+
+    /// How many worker threads run (lanes' reserved threads apart).
     pub fn threads(&self) -> usize {
         self.shared.limits.threads
     }
@@ -1079,6 +1154,11 @@ impl ComputePool {
                 shared: Arc::downgrade(&self.shared),
                 gauge: m.running.clone(),
             }),
+            Box::new(m.lane_batches.clone()),
+            Box::new(m.lane_items.clone()),
+            Box::new(m.lane_run_seconds.clone()),
+            Box::new(m.lane_threads.clone()),
+            Box::new(m.lane_panicked.clone()),
         ]
     }
 }
