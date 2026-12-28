@@ -115,21 +115,26 @@ impl<S> Pipeline<S> {
     }
 
     /// The enabled checks' positions for this request, in the order they
-    /// run: by precedence, then cost, then declaration order. Kept on the
-    /// stack: a run allocates nothing for its order.
-    fn order<C: ?Sized>(&self, cx: &C) -> ([(Precedence, Cost, u8); MAX_CHECKS], usize)
+    /// run: by precedence, then cost, then declaration order. A plain
+    /// function, so the sort keys never live in the (async) run's state:
+    /// the run keeps only the positions.
+    fn order<C: ?Sized>(&self, cx: &C) -> ([u8; MAX_CHECKS], usize)
     where
         S: Check<C>,
     {
-        let mut order = [(Precedence::default(), Cost::default(), 0u8); MAX_CHECKS];
+        let mut keys = [(Precedence::default(), Cost::default(), 0u8); MAX_CHECKS];
         let mut n = 0;
         for (i, check) in self.checks.iter().enumerate() {
             if check.enabled(cx) {
-                order[n] = (check.precedence(), check.cost(cx), i as u8);
+                keys[n] = (check.precedence(), check.cost(cx), i as u8);
                 n += 1;
             }
         }
-        order[..n].sort_unstable();
+        keys[..n].sort_unstable();
+        let mut order = [0u8; MAX_CHECKS];
+        for (slot, key) in order.iter_mut().zip(&keys[..n]) {
+            *slot = key.2;
+        }
         (order, n)
     }
 
@@ -145,7 +150,7 @@ impl<S> Pipeline<S> {
             ran: 0,
         };
         let (order, n) = self.order(cx);
-        for &(_, _, i) in &order[..n] {
+        for &i in &order[..n] {
             let check = &self.checks[usize::from(i)];
             run.ran |= 1 << i;
             match check.check(cx).await {
