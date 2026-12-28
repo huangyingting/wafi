@@ -20,6 +20,9 @@ wafi-core = { path = "../crates/wafi-core", features = ["test-hooks"] }
 wafi-guard = { path = "../crates/wafi-guard" }
 wafi-modsec = { path = "../crates/wafi-modsec" }
 wafi-http = { path = "../crates/wafi-http" }
+wafi-http-types = { path = "../crates/wafi-http-types" }
+# The crate wafi-http-types replaces, for http_uri's differential check.
+http-orig = { package = "http", version = "=1.6.0" }
 # The differential comparisons, shared with tools/compare's tests.
 wafi-compare = { path = "../tools/compare" }
 serde_json = "1"
@@ -256,6 +259,13 @@ bench = false
 [[bin]]
 name = "multi_literal"
 path = "fuzz_targets/multi_literal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_uri"
+path = "fuzz_targets/http_uri.rs"
 test = false
 doc = false
 bench = false
