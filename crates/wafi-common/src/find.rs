@@ -7,7 +7,9 @@
 //! Bytes are compared a vector at a time where the CPU has one (32 with
 //! AVX2, 16 with SSE2 or NEON; `crate::simd` decides, `WAFI_SIMD=portable`
 //! keeps to plain code), four vectors a round in long inputs (one branch
-//! for 128 bytes), else eight bytes a word (SWAR). The end of an input is
+//! for 128 bytes), else eight bytes a word (SWAR), four words a round past
+//! 40 bytes (one branch for 32), skipping words without a top bit when every
+//! needle has one. The end of an input is
 //! read as one last, overlapping vector rather than byte by byte.
 //!
 //! A byte string is found by its two rarest bytes (by a table of how often
@@ -507,7 +509,59 @@ mod portable {
     }
 
     pub(super) fn forward<const N: usize>(needles: [u8; N], hay: &[u8]) -> Option<usize> {
+        // Inputs with a whole 32-byte block past the first word take the
+        // block loop, kept out of line so short inputs (most values) keep
+        // a small, register-light function.
+        if hay.len() >= 40 {
+            // The first word here: a match near the start (the common case)
+            // is found without the call or a block's other three words.
+            let m = matches_low(needles, word(hay, 0));
+            if m != 0 {
+                return Some((m.trailing_zeros() / 8) as usize);
+            }
+            return forward_long(needles, hay);
+        }
         let mut at = 0;
+        while at + 8 <= hay.len() {
+            let m = matches_low(needles, word(hay, at));
+            if m != 0 {
+                return Some(at + (m.trailing_zeros() / 8) as usize);
+            }
+            at += 8;
+        }
+        hay[at..]
+            .iter()
+            .position(|b| needles.contains(b))
+            .map(|i| at + i)
+    }
+
+    /// [`forward`] for 40 bytes or more past their first word (checked by
+    /// the caller): four words a round, one branch for 32 bytes. Needles
+    /// that all have the top bit set (0x80..=0xFF) cannot be in a word
+    /// without a top bit: such words are passed on one OR and one AND a
+    /// word, which is most of text.
+    #[inline(never)]
+    fn forward_long<const N: usize>(needles: [u8; N], hay: &[u8]) -> Option<usize> {
+        let mut at = 8;
+        let high = needles.iter().all(|&n| n >= 0x80);
+        let (blocks, _) = hay[8..].as_chunks::<32>();
+        for block in blocks {
+            let w: [u64; 4] = std::array::from_fn(|k| {
+                u64::from_le_bytes(block[8 * k..8 * k + 8].try_into().expect("8 bytes"))
+            });
+            if high && (w[0] | w[1] | w[2] | w[3]) & HI == 0 {
+                at += 32;
+                continue;
+            }
+            let m = w.map(|w| matches_low(needles, w));
+            if (m[0] | m[1] | m[2] | m[3]) != 0 {
+                // A word without a match has no bit set; in the first with
+                // one, the lowest set bit is exact.
+                let k = m.iter().position(|&m| m != 0).expect("a match");
+                return Some(at + 8 * k + (m[k].trailing_zeros() / 8) as usize);
+            }
+            at += 32;
+        }
         while at + 8 <= hay.len() {
             let m = matches_low(needles, word(hay, at));
             if m != 0 {
@@ -1004,6 +1058,32 @@ mod tests {
                         assert_eq!(path.reverse([n, b'c'], &hay), expect);
                         let expect = hay.iter().filter(|&&b| b == n || b == b'c').count();
                         assert_eq!(path.count([n, b'c'], &hay), expect);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One needle at every position of ASCII text (and none), for needles
+    /// with and without the top bit and their mixes: every length around
+    /// the portable path's first word and 32-byte blocks.
+    #[test]
+    fn a_lone_match_is_found_wherever_it_is() {
+        let text = b"the quick brown fox jumps over the lazy dog ";
+        for path in Path::all() {
+            for len in 0..200 {
+                let base: Vec<u8> = text.iter().cycle().take(len).copied().collect();
+                for at in (0..len).map(Some).chain([None]) {
+                    for n in [0xEF, 0x80, b'~', 0] {
+                        let mut hay = base.clone();
+                        if let Some(at) = at {
+                            hay[at] = n;
+                        }
+                        assert_eq!(path.forward([n], &hay), at, "{path:?} {len} {n}");
+                        assert_eq!(path.forward([n, 0xFF], &hay), at, "{path:?} {len} {n}");
+                        assert_eq!(path.forward([0xFE, n, 0xFF], &hay), at, "{path:?} {len}");
+                        let it: Vec<usize> = byte_iter(n, &hay).collect();
+                        assert_eq!(it, at.into_iter().collect::<Vec<_>>(), "{len} {n}");
                     }
                 }
             }

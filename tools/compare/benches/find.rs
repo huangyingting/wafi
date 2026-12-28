@@ -45,7 +45,20 @@ fn bytes(c: &mut Criterion) {
     g.bench_function("ours", |b| b.iter(|| wafi_common::find::byte(b'q', black_box(&hay))));
     g.bench_function("memchr", |b| b.iter(|| memchr::memchr(b'q', black_box(&hay))));
     g.finish();
+    // A byte that is not there, as the stand-in check's 0xEF in text.
     let hay = text(4096);
+    let mut g = c.benchmark_group("find::byte_iter absent high byte/4 KiB");
+    g.bench_function("ours", |b| {
+        b.iter(|| wafi_common::find::byte_iter(0xEF, black_box(&hay)).next())
+    });
+    g.bench_function("memchr", |b| b.iter(|| memchr::memchr_iter(0xEF, black_box(&hay)).next()));
+    g.finish();
+    let mut g = c.benchmark_group("find::byte_iter absent ASCII byte/4 KiB");
+    g.bench_function("ours", |b| {
+        b.iter(|| wafi_common::find::byte_iter(b'~', black_box(&hay)).next())
+    });
+    g.bench_function("memchr", |b| b.iter(|| memchr::memchr_iter(b'~', black_box(&hay)).next()));
+    g.finish();
     let mut g = c.benchmark_group("find::byte_iter spaces/4 KiB");
     g.bench_function("ours", |b| {
         b.iter(|| wafi_common::find::byte_iter(b' ', black_box(&hay)).count())

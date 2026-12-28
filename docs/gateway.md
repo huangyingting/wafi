@@ -409,6 +409,19 @@ timeouts = { connect_ms = 2000, first_byte_ms = 30000 }
   * Streamed bodies are never sent again.
   * `wafi_gateway_upstream_retries_total{site,reason}` counts retries; the
     request log's `attempts` shows them per request.
+* **Waiting for an upstream that is restarting.** When the last upstream
+  left refuses, resets or does not answer the connection (nothing was sent,
+  so any method may wait), the connection is tried again with backoff
+  (25 ms doubling to 1 s, with jitter) until `upstream_pool.connect_patience_ms`
+  (5 s) has passed since the first try. A restart or a blip then costs
+  latency instead of 502s; a dead upstream still fails after the patience.
+  An attempt that has another upstream after it never waits: it fails over
+  at once. `0` restores failing at once.
+
+  ```toml
+  [upstream_pool]
+  connect_patience_ms = 5000
+  ```
 * **Timeouts**, `connect_ms` and `first_byte_ms` (until the response
   headers), replace `[timeouts]` for the site or route.
 

@@ -1989,6 +1989,47 @@ async fn sniff_h2_or_h1<S: AsyncRead + Unpin>(
     }
 }
 
+/// A connection whose protocol ALPN did not name: HTTP/2's preface or
+/// HTTP/1.1, by its first bytes, then served.
+#[allow(clippy::too_many_arguments)]
+async fn sniff_then_serve<S>(
+    mut stream: GuardedStream<S>,
+    counters: EdgeCounters,
+    peer: SocketAddr,
+    tls: Option<Arc<TlsInfo>>,
+    public: crate::PublicService,
+    (h1, h2): (
+        wafi_http::server::h1::ServerConfig,
+        wafi_http::server::h2::H2ServerConfig,
+    ),
+    header_timeout: Duration,
+    mut drain: tokio::sync::watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some((is_h2, buf)) = sniff_h2_or_h1(&mut stream, header_timeout, &mut drain).await else {
+        return;
+    };
+    if is_h2 {
+        let _ = Box::pin(serve_h2(
+            stream,
+            buf.filled(),
+            counters,
+            peer,
+            tls,
+            public,
+            h2,
+            drain,
+        ))
+        .await;
+    } else {
+        let _ = Box::pin(serve_h1(
+            stream, buf, counters, peer, tls, public, h1, drain,
+        ))
+        .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop<A>(
     public: crate::PublicService,
@@ -2026,9 +2067,9 @@ where
                 };
                 let (acceptor, public, counters) =
                     (acceptor.clone(), public.clone(), counters.clone());
-                let mut drain = drain_rx.clone();
+                let drain = drain_rx.clone();
                 connections.spawn(async move {
-                    let mut stream = match acceptor.accept(tcp, ()).await {
+                    let stream = match acceptor.accept(tcp, ()).await {
                         Ok((stream, _)) => stream,
                         Err(e) => {
                             tracing::debug!(%peer, error = %e, "connection refused or handshake failed");
@@ -2057,27 +2098,21 @@ where
                             let _ = Box::pin(serve_h2(stream, &[], counters, peer, tls, public, h2, drain))
                                 .await;
                         }
+                        // Boxed too: awaited here, the sniff would keep room
+                        // for the stream and its buffer in every connection's
+                        // task, whatever protocol ALPN chose.
                         _ => {
-                            let Some((is_h2, buf)) =
-                                sniff_h2_or_h1(&mut stream, header_timeout, &mut drain).await
-                            else {
-                                return;
-                            };
-                            if is_h2 {
-                                let _ = Box::pin(serve_h2(
-                                    stream,
-                                    buf.filled(),
-                                    counters,
-                                    peer,
-                                    tls,
-                                    public,
-                                    h2,
-                                    drain,
-                                ))
-                                .await;
-                            } else {
-                                let _ = Box::pin(serve_h1(stream, buf, counters, peer, tls, public, h1, drain)).await;
-                            }
+                            Box::pin(sniff_then_serve(
+                                stream,
+                                counters,
+                                peer,
+                                tls,
+                                public,
+                                (h1, h2),
+                                header_timeout,
+                                drain,
+                            ))
+                            .await;
                         }
                     }
                 });
