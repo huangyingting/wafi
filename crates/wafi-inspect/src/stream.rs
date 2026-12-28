@@ -67,6 +67,10 @@ pub struct Splitter {
     pending: BytesMut,
     /// Multipart: whether the first boundary was seen.
     in_part: bool,
+    /// SSE: where the search for the end of the pending event resumes, so a
+    /// long event arriving in many pieces is scanned once, not once per
+    /// piece.
+    scanned: usize,
 }
 
 impl Splitter {
@@ -76,6 +80,7 @@ impl Splitter {
             max_chunk: max_chunk.max(1),
             pending: BytesMut::new(),
             in_part: false,
+            scanned: 0,
         }
     }
 
@@ -92,6 +97,7 @@ impl Splitter {
         while let Some((end, skip)) = self.boundary() {
             let piece = self.pending.split_to(end).freeze();
             let _ = self.pending.split_to(skip);
+            self.scanned = 0;
             if let Some(chunk) = self.chunk(piece) {
                 out.push(chunk);
             }
@@ -99,6 +105,7 @@ impl Splitter {
         // Bound what is held: an over-long unit is passed on in pieces.
         while self.pending.len() > self.max_chunk {
             let piece = self.pending.split_to(self.max_chunk).freeze();
+            self.scanned = 0;
             out.push(match self.framing {
                 Framing::Multipart(_) if self.in_part => Chunk::Part {
                     headers: Bytes::new(),
@@ -125,16 +132,9 @@ impl Splitter {
         let p = &self.pending[..];
         match &self.framing {
             Framing::Sse => {
-                // A blank line: \n\n, \r\n\r\n or \r\r.
-                (0..p.len()).find_map(|i| {
-                    if p[i..].starts_with(b"\r\n\r\n") {
-                        Some((i, 4))
-                    } else if p[i..].starts_with(b"\n\n") || p[i..].starts_with(b"\r\r") {
-                        Some((i, 2))
-                    } else {
-                        None
-                    }
-                })
+                let (end, resume) = sse_event_end(p, self.scanned);
+                self.scanned = resume;
+                end
             }
             Framing::Ndjson => p.iter().position(|&b| b == b'\n').map(|i| (i, 1)),
             Framing::Multipart(boundary) => {
@@ -178,8 +178,7 @@ impl Splitter {
             Framing::Sse => {
                 let mut event = String::new();
                 let mut data: Vec<u8> = Vec::new();
-                for line in piece.split(|&b| b == b'\n') {
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                for line in sse_lines(&piece) {
                     if let Some(v) = line.strip_prefix(b"data:") {
                         if !data.is_empty() {
                             data.push(b'\n');
@@ -219,6 +218,73 @@ impl Splitter {
             Framing::Raw => Some(Chunk::Raw(piece)),
         }
     }
+}
+
+/// The end of the first SSE event in `buf`, searching from `from`: a blank
+/// line, i.e. two line terminators in a row, each CRLF, LF or CR (WHATWG
+/// HTML, server-sent events), mixed ones included (`\r\n\n`, `\n\r\n`).
+/// Returns where the event ends and how many terminator bytes follow, or
+/// `None` if no complete blank line is there yet (a CR at the end may be
+/// the start of a CRLF), and where the next search may resume.
+fn sse_event_end(buf: &[u8], from: usize) -> (Option<(usize, usize)>, usize) {
+    // The length of the line terminator at `at`; `None` if it cannot be
+    // told yet (a CR at the end of what has arrived).
+    let terminator = |at: usize| -> Option<usize> {
+        match buf[at] {
+            b'\n' => Some(1),
+            b'\r' if at + 1 >= buf.len() => None,
+            b'\r' if buf[at + 1] == b'\n' => Some(2),
+            _ => Some(1),
+        }
+    };
+    let mut i = from;
+    loop {
+        let Some(at) = buf[i..].iter().position(|&b| b == b'\n' || b == b'\r') else {
+            return (None, buf.len());
+        };
+        i += at;
+        let Some(first) = terminator(i) else {
+            return (None, i);
+        };
+        let next = i + first;
+        if next >= buf.len() {
+            return (None, i);
+        }
+        if buf[next] == b'\n' || buf[next] == b'\r' {
+            let Some(second) = terminator(next) else {
+                return (None, i);
+            };
+            return (Some((i, first + second)), 0);
+        }
+        i = next;
+    }
+}
+
+/// An SSE event's lines, split on CRLF, LF or CR.
+fn sse_lines(event: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = event;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        match rest.iter().position(|&b| b == b'\n' || b == b'\r') {
+            Some(at) => {
+                let line = &rest[..at];
+                let len = if rest[at] == b'\r' && rest.get(at + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                rest = &rest[at + len..];
+                Some(line)
+            }
+            None => {
+                let line = rest;
+                rest = &[];
+                Some(line)
+            }
+        }
+    })
 }
 
 /// One stream's inspection: streaming stages per chunk, the others on the
@@ -408,6 +474,63 @@ mod tests {
         got.extend(s.push(b"lo\ndata: world\n\nevent: done\r\ndata: x\r\n\r\n"));
         got.extend(s.finish());
         assert_eq!(data(&got), [":hello\nworld", "done:x"]);
+    }
+
+    #[test]
+    fn sse_events_end_at_any_pair_of_line_terminators() {
+        // WHATWG: each line ends with CRLF, LF or CR; a blank line ends the
+        // event, whatever terminators make it up.
+        let terminators: [&[u8]; 3] = [b"\r\n", b"\n", b"\r"];
+        for first in terminators {
+            for second in terminators {
+                if first == b"\r" && second == b"\n" {
+                    // CR then LF is one terminator (CRLF), not two.
+                    continue;
+                }
+                let mut stream = b"data: a".to_vec();
+                stream.extend_from_slice(first);
+                stream.extend_from_slice(second);
+                stream.extend_from_slice(b"data: b");
+                stream.extend_from_slice(first);
+                stream.extend_from_slice(b"data: c");
+                stream.extend_from_slice(second);
+                stream.extend_from_slice(first);
+                // Whole, and cut at every byte: the same events.
+                let mut whole = Splitter::new(Framing::Sse, 1024);
+                let mut expected = whole.push(&stream);
+                expected.extend(whole.finish());
+                assert_eq!(data(&expected), [":a", ":b\nc"], "{first:?} {second:?}");
+                for cut in 0..=stream.len() {
+                    let mut s = Splitter::new(Framing::Sse, 1024);
+                    let mut got = s.push(&stream[..cut]);
+                    got.extend(s.push(&stream[cut..]));
+                    got.extend(s.finish());
+                    assert_eq!(got, expected, "{first:?} {second:?} cut at {cut}");
+                }
+                let mut s = Splitter::new(Framing::Sse, 1024);
+                let mut got = Vec::new();
+                for b in &stream {
+                    got.extend(s.push(std::slice::from_ref(b)));
+                }
+                got.extend(s.finish());
+                assert_eq!(got, expected, "{first:?} {second:?} byte by byte");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_sse_event_in_many_pieces_is_scanned_once() {
+        // The search resumes where it stopped: no rescans of the pending
+        // bytes, so the work grows linearly with the event.
+        let mut s = Splitter::new(Framing::Sse, 1 << 20);
+        let line = b"data: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+        for _ in 0..10_000 {
+            assert!(s.push(line).is_empty());
+            assert!(s.scanned + 64 >= s.pending.len());
+        }
+        let got = s.push(b"\n");
+        assert_eq!(got.len(), 1);
+        assert_eq!(s.scanned, 0);
     }
 
     #[test]
