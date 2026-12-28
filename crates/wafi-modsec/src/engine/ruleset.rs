@@ -460,6 +460,7 @@ impl CompiledRuleset {
         let unicode_map = load_unicode_map(&directives)?;
 
         let excluded = excluded_rules(&directives);
+        let prepared = prepare_operators(&directives);
         let mut target_updates: Vec<TargetUpdate> = Vec::new();
         let mut unresolvable_operands: BTreeMap<String, usize> = BTreeMap::new();
         // `SecRuleUpdateActionById` is applied once every rule is compiled,
@@ -668,8 +669,13 @@ impl CompiledRuleset {
                             })
                         })?;
                         (placeholder, rule.operator.negated)
+                    } else if let Some(operator) = (rule.operator.name == OperatorName::Rx)
+                        .then(|| prepared.patterns.get(rule.operator.argument.as_str()))
+                        .flatten()
+                    {
+                        (Arc::clone(operator), rule.operator.negated)
                     } else {
-                        compile_operator_reporting(&rule.operator, &id)?
+                        compile_operator_reporting(&rule.operator, &id, &prepared.phrase_files)?
                     };
 
                     let tags = extract_tags(&rule.actions);
@@ -1766,12 +1772,114 @@ fn report_unsupported_xml_selectors(variables: &[VariableSpec], rule_id: &Option
     }
 }
 
+/// The `@rx` operators and `@pmFromFile` phrase sets of the rules, prepared
+/// on several threads before the rules are compiled in order. Preparing a
+/// pattern (its syntax tree, and the requirements and literals the
+/// prefilters use; the automaton is built at first use) or a phrase file
+/// depends on nothing else, and was most of a ruleset's load time (CRS 4.32:
+/// 220 of 245 ms for the patterns, the longest 10-17 ms each; 13 ms for the
+/// phrase files). Only what prepares cleanly is kept: anything else is
+/// compiled again in order, where its error is reported as before. Rules
+/// writing the same pattern or file share one operator, as it depends on
+/// that alone.
+#[derive(Default)]
+struct Prepared {
+    patterns: HashMap<String, Arc<dyn Operator>>,
+    phrase_files: HashMap<String, Arc<crate::operators::PmOperator>>,
+}
+
+enum Preparing {
+    Pattern(Arc<dyn Operator>),
+    PhraseFile(Arc<crate::operators::PmOperator>),
+}
+
+fn prepare_operators(directives: &[Directive]) -> Prepared {
+    let mut jobs: Vec<(bool, &str)> = directives
+        .iter()
+        .filter_map(|directive| match directive {
+            Directive::SecRule(rule) if !rule.operator.expands_macros() => match rule.operator.name
+            {
+                OperatorName::Rx => Some((false, rule.operator.argument.as_str())),
+                OperatorName::PmFromFile | OperatorName::Pmf => {
+                    Some((true, rule.operator.argument.as_str()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    jobs.sort_unstable();
+    jobs.dedup();
+    // Longest first, so the slow ones do not end up last on one thread.
+    jobs.sort_by_key(|&(_, argument)| std::cmp::Reverse(argument.len()));
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(16)
+        .min(jobs.len() / 8);
+    if threads <= 1 {
+        return Prepared::default();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<(String, Preparing)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut prepared = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(file, argument)) = jobs.get(i) else {
+                            break;
+                        };
+                        let result = if file {
+                            crate::operators::PmOperator::from_file(argument)
+                                .ok()
+                                .map(|pm| Preparing::PhraseFile(Arc::new(pm)))
+                        } else {
+                            compile_operator(&OperatorSpec {
+                                negated: false,
+                                name: OperatorName::Rx,
+                                argument: argument.to_string(),
+                            })
+                            .ok()
+                            .map(Preparing::Pattern)
+                        };
+                        if let Some(result) = result {
+                            prepared.push((argument.to_string(), result));
+                        }
+                    }
+                    prepared
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap_or_default())
+            .collect()
+    });
+    let mut prepared = Prepared::default();
+    for (argument, result) in done {
+        match result {
+            Preparing::Pattern(operator) => {
+                prepared.patterns.insert(argument, operator);
+            }
+            Preparing::PhraseFile(operator) => {
+                prepared.phrase_files.insert(argument, operator);
+            }
+        }
+    }
+    prepared
+}
+
 fn compile_operator_reporting(
     spec: &OperatorSpec,
     rule_id: &Option<String>,
+    phrase_files: &HashMap<String, Arc<PmOperator>>,
 ) -> Result<(Arc<dyn Operator>, bool)> {
     if matches!(spec.name, OperatorName::PmFromFile | OperatorName::Pmf) {
-        let operator = PmOperator::from_file(&spec.argument)?;
+        let operator = match phrase_files.get(&spec.argument) {
+            Some(operator) => Arc::clone(operator),
+            None => Arc::new(PmOperator::from_file(&spec.argument)?),
+        };
         if operator.is_empty() {
             // Loaded as ModSecurity v3 loads it, but a deployment that left
             // the file empty most likely did not mean the rule to be dead.
@@ -1781,7 +1889,7 @@ fn compile_operator_reporting(
                 "phrase file holds no phrase, so the operator matches no value"
             );
         }
-        return Ok((Arc::new(operator), spec.negated));
+        return Ok((operator, spec.negated));
     }
     if spec.name == OperatorName::ValidateByteRange {
         let (operator, invalid) = ValidateByteRangeOperator::parse(&spec.argument);

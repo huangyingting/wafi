@@ -135,34 +135,68 @@ pub(super) fn prepare<'a>(
             }
         }
     }
-    groups
-        .into_iter()
-        .enumerate()
-        .map(|(group, Gathered { strings, slots, .. })| {
-            let words = (slots as usize).div_ceil(64);
-            // A DFA: a pass over a value costs a table lookup a byte. One
-            // larger than MAX_DFA is an NFA, slower and much smaller.
-            let searcher = MultiLiteral::with_budget(strings.iter().map(|(s, _)| s), true, MAX_DFA);
-            let mut serves = vec![0u64; searcher.output_count() * words];
-            for output in 0..searcher.output_count() {
-                if let Some(parent) = searcher.output_parent(output as u32) {
-                    let (src, dst) = (parent as usize * words, output * words);
-                    serves.copy_within(src..src + words, dst);
-                }
-                for &id in searcher.output_own(output as u32) {
-                    for &slot in &strings[id as usize].1 {
-                        serves[output * words + slot as usize / 64] |= 1 << (slot % 64);
-                    }
+    // Each group's automaton depends on nothing else: they are built on
+    // several threads (CRS 4.32: 33 groups, about 10 ms of a load in one).
+    let build = |group: usize, Gathered { strings, slots, .. }: &Gathered<'a>| {
+        let slots = *slots;
+        let words = (slots as usize).div_ceil(64);
+        // A DFA: a pass over a value costs a table lookup a byte. One
+        // larger than MAX_DFA is an NFA, slower and much smaller.
+        let searcher = MultiLiteral::with_budget(strings.iter().map(|(s, _)| s), true, MAX_DFA);
+        let mut serves = vec![0u64; searcher.output_count() * words];
+        for output in 0..searcher.output_count() {
+            if let Some(parent) = searcher.output_parent(output as u32) {
+                let (src, dst) = (parent as usize * words, output * words);
+                serves.copy_within(src..src + words, dst);
+            }
+            for &id in searcher.output_own(output as u32) {
+                for &slot in &strings[id as usize].1 {
+                    serves[output * words + slot as usize / 64] |= 1 << (slot % 64);
                 }
             }
-            Some(ChainLiterals {
-                group: group as u32,
-                searcher,
-                serves,
-                words,
-            })
+        }
+        Some(ChainLiterals {
+            group: group as u32,
+            searcher,
+            serves,
+            words,
         })
-        .collect()
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(16)
+        .min(groups.len() / 4);
+    if threads <= 1 {
+        return groups
+            .iter()
+            .enumerate()
+            .map(|(group, gathered)| build(group, gathered))
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut built: Vec<(usize, Option<ChainLiterals>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let group = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(gathered) = groups.get(group) else {
+                            break;
+                        };
+                        done.push((group, build(group, gathered)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a literal group failed to build"))
+            .collect()
+    });
+    built.sort_unstable_by_key(|&(group, _)| group);
+    built.into_iter().map(|(_, literals)| literals).collect()
 }
 
 #[cfg(test)]
