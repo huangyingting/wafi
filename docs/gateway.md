@@ -254,8 +254,19 @@ without `hosts` is the catch-all). Proxy behaviour:
   URL with a path puts that path in front of the request path. Together they
   rewrite prefixes, WebSocket upgrades included.
 * WebSocket upgrades are forwarded to `http://` upstreams. Where messages
-  are inspected (`websocket` in the site's policy), compression
-  (`permessage-deflate`) is not negotiated, so they cross readable.
+  are inspected (`websocket` in the site's policy), the gateway relays
+  whole messages, both directions at once (a client may send a 16 MiB
+  message while the upstream echoes the one before), and the upstream is
+  asked for no extension. `permessage-deflate` (RFC 7692) is agreed with the
+  client only: its compressed messages are inflated, on the compute
+  threads, within `max_message_bytes` and `edge.max_decompression_ratio`,
+  and judged as they read; what the gateway sends the client is never
+  compressed (RFC 7692 lets either side send uncompressed messages). The
+  offer's parameters are honoured (`client_max_window_bits`,
+  `server_max_window_bits` 8–15 echoed, both `*_no_context_takeover`); an
+  offer with an unknown, repeated or invalid parameter is skipped for the
+  next one. `compression = false` in the site's `websocket` policy
+  declines the extension, so clients send plain messages.
 * Responses stream; nothing is buffered or time-limited after the first byte.
 * `compress` compresses what the upstream sent uncompressed, for clients
   that accept it. Event streams, images and tiny bodies are left as they
@@ -1172,7 +1183,12 @@ fail_open = false                      # uploads are refused (503) while clamd i
 ```
 
 Schema failures return 400 with the first errors; WebSocket violations
-close the connection with 1008 (policy), 1003 (binary) or 1009 (size).
+close the connection with 1008 (policy), 1003 (binary), 1009 (size,
+inflated size included), 1007 (a compressed message that does not inflate
+or is not UTF-8 text) or 1013 (the compute threads are full); a protocol
+error closes it with 1002 after the upstream's reply in flight has been
+delivered. Each refusal is logged (`WebSocket connection closed by
+policy`, with the reason and close code) and audited.
 
 Response inspection goes on with the request's own WAF transaction, kept
 from the request phases: phases 3 and 4 run after them without evaluating

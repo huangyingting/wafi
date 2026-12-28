@@ -856,13 +856,45 @@ rig 7. R6 and C8 ran on rig 2 after 05:17; C6, L3 and C7 ran on rig 7.
   9.2.4–9.2.6), which the rig's rules hold to their request-body limits
   (`SecRequestBodyNoFilesLimit` 128 KiB, `SecRequestBodyLimit` 12.5 MiB):
   over them a message is refused, not passed uninspected. With the limits
-  raised to 32 MiB (wafi-wsil): the messages up to 1 MiB pass (9.1.2, 9.1.3); those of 4 MiB or more still fail, the connection closed after about 31 s for text and binary not echoed within 10 s, with nothing logged (being looked into); NUL is still refused (920270). The 10 non-strict cases (reserved
+  raised to 32 MiB (wafi-wsil): the messages up to 1 MiB pass (9.1.2, 9.1.3); those of 4 MiB or more still fail, the connection closed after about 31 s for text and binary not echoed within 10 s, with nothing logged (fixed in #129: below); NUL is still refused (920270). The 10 non-strict cases (reserved
   bits and opcodes, a stray continuation frame, invalid UTF-8 split over
   frames) end the connection as required, but the valid message sent just
   before the bad frame is not echoed first: the inspected path holds a
   message until it is judged, and the bad frame ends the connection before
   that. For invalid UTF-8 the failure comes at the message's end, not at
   the first bad fragment.
+
+**C5 after #129 (2026-12-28, rig 4, the same suite).** The inspected
+relay now runs both directions at once (a 4 MiB+ message failed because
+the relay wrote the whole message upstream while the echo server, which
+streams, was already writing it back and nobody read it), agrees
+permessage-deflate with the client and inflates its messages for
+inspection, delivers the upstream's reply in flight before closing on a
+protocol error, and fails invalid UTF-8 as its bytes arrive.
+
+| | before | after |
+| --- | ---: | ---: |
+| WaFi (wafi-ws): OK / non-strict / unimpl. / failed | 472 / 0 / 0 / 0 | 472 / 0 / 0 / 0 |
+| inspected (wafi-wsi) | 236 / 12 / 216 / 8 | 312 / 0 / 0 / 160 |
+| inspected, WAF limits 32 MiB (wafi-wsil) | 240 / 11 / 216 / 5 | 316 / 1 / 0 / 155 |
+| inspected, WAF in detect mode (wafi-wsid) | 241 / 11 / 216 / 4 | **472 / 0 / 0 / 0** |
+
+- wafi-wsil: the 4–16 MiB messages (9.1.4–9.1.6, 9.2.4–9.2.6) pass. Its
+  155 failures are the WAF's verdicts, logged one by one (`WebSocket
+  connection closed by policy`, reason and close code): 6.7.1 (NUL, CRS
+  920270) and 154 compression cases (12.1, 12.4, 13.*), whose inflated
+  random text and HTML CRS refuses (932370 136 times, 941xxx XSS rules on
+  12.4's HTML) exactly as it refuses the same text uncompressed. In detect
+  mode (wafi-wsid), where the same messages are inflated and judged but
+  the verdicts only logged, all 475 cases conform
+  as the plain proxy does: 472 OK, 3 informational, the compression cases
+  included (before: 216 unimplemented, 11 non-strict, the 8 and 16 MiB
+  messages failed).
+- wafi-wsi additionally refuses text over the rig rules' 128 KiB body limit
+  (9.1.2–9.1.6; rule 200002 or the limit itself), as designed.
+- The one non-strict case left (4.1.5 in one of three inspected runs: the
+  echo of the message before a reserved opcode not received) is timing;
+  the other runs passed it.
 
 **C6 h3spec v0.1.15 (86 cases; by name, `bench.test`: Envoy's QUIC refuses
 an IP address as the server name).**

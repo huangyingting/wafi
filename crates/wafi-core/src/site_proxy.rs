@@ -3432,11 +3432,13 @@ async fn message_violation(
             .await?
     };
     Ok(verdict.map(|verdict| {
-        (
-            1008,
-            format!("WAF rules {}", verdict.rules.join(",")),
-            Some(verdict),
-        )
+        // (No attack rule: an engine refusal, e.g. a body limit.)
+        let reason = if verdict.rules.is_empty() {
+            format!("WAF refusal (status {})", verdict.status)
+        } else {
+            format!("WAF rules {}", verdict.rules.join(","))
+        };
+        (1008, reason, Some(verdict))
     }))
 }
 

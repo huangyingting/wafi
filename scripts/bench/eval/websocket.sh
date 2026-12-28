@@ -8,12 +8,14 @@
 # (wafi-ws) and with every message inspected (wafi-wsi: the WAF on and
 # `websocket` inspection in the site's policy (the site named bench.test,
 # which the client connects to), limits raised out of the way:
-# 16 MiB messages, binary allowed; inspection does not negotiate
-# permessage-deflate, so the compression cases, 12.* and 13.*, are
-# UNIMPLEMENTED there by design).
+# 16 MiB messages, binary allowed; permessage-deflate is agreed with the
+# client and its messages inflated for inspection, so the compression
+# cases, 12.* and 13.*, run there too). wafi-wsid is wafi-wsil with the WAF
+# in detect mode: every message still inflated and judged, the verdicts
+# only logged, so that what is left is the protocol's.
 #
 #   [RIG=7] [OUT=dir] websocket.sh [engine...]
-#     (default: wafi-ws wafi-wsi wafi-wsil nginx-ws haproxy-ws envoy-ws caddy-ws)
+#     (default: wafi-ws wafi-wsi wafi-wsil wafi-wsid nginx-ws haproxy-ws envoy-ws caddy-ws)
 #
 # The cases: all but the long 9.3-9.8 performance cases (fragmented and
 # chunked 1-16 MiB messages; 9.1 and 9.2, single messages up to 16 MiB,
@@ -24,7 +26,7 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 ENGINES=("$@")
-[ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi-ws wafi-wsi wafi-wsil nginx-ws haproxy-ws envoy-ws caddy-ws)
+[ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi-ws wafi-wsi wafi-wsil wafi-wsid nginx-ws haproxy-ws envoy-ws caddy-ws)
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 IMAGE=${AUTOBAHN_IMAGE:-crossbario/autobahn-testsuite:25.10.1}
 [[ "$IMAGE" =~ ^[a-z0-9./_-]+:[A-Za-z0-9._-]+$ ]] || { echo "invalid image: $IMAGE" >&2; exit 2; }
@@ -69,6 +71,9 @@ wafi-gateway check --config wafi-wsi.toml > /dev/null
 { cat waf.conf; printf 'SecRequestBodyLimit 33554432\nSecRequestBodyNoFilesLimit 33554432\n'; } > waf-wsl.conf
 sed 's|/etc/bench/waf.conf|/etc/bench/waf-wsl.conf|' wafi-wsi.toml > wafi-wsil.toml
 wafi-gateway check --config wafi-wsil.toml > /dev/null
+sed 's|^mode = "block"$|mode = "detect"|' wafi-wsil.toml > wafi-wsid.toml
+grep -q '^mode = "detect"$' wafi-wsid.toml
+wafi-gateway check --config wafi-wsid.toml > /dev/null
 sed -e 's|:8080;|:9001;|' \
     -e 's|proxy_set_header Connection "";|proxy_set_header Upgrade \$http_upgrade; proxy_set_header Connection "upgrade"; proxy_read_timeout 600s; proxy_send_timeout 600s;|' \
     nginx.conf > nginx-ws.conf
