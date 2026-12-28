@@ -1633,11 +1633,23 @@ impl LlmGuard {
         }
     }
 
-    /// Inspect (and possibly redact) a prompt in place.
+    /// Inspect (and possibly redact) a prompt in place, as one anonymous
+    /// client.
     pub async fn inspect_request(
         &self,
         json: &mut Value,
         imds: &wafi_http::client::Client,
+    ) -> Result<Report, Blocked> {
+        self.inspect_request_for(json, imds, "").await
+    }
+
+    /// [`inspect_request`](Self::inspect_request) for `client` (an API
+    /// key): the prompt-injection model shares its queue fairly by client.
+    pub async fn inspect_request_for(
+        &self,
+        json: &mut Value,
+        imds: &wafi_http::client::Client,
+        client: &str,
     ) -> Result<Report, Blocked> {
         let mut report = Report::default();
         if self.has_input_guards()
@@ -2463,7 +2475,7 @@ impl LlmGuard {
                     });
                 }
             } else {
-                for verdict in model.check_all(&model_texts).await {
+                for verdict in model.check_all_for(&model_texts, client).await {
                     match verdict {
                         Verdict::Score(p) if model.is_injection(p) => {
                             report.add(model.config.action, "injection_model");
@@ -2488,6 +2500,22 @@ impl LlmGuard {
                             }
                         }
                         Verdict::Score(_) | Verdict::Skipped => {}
+                        // The client's own excess: refused in block mode
+                        // whatever fail_open says, so a flood cannot slip
+                        // prompts through unchecked.
+                        Verdict::Throttled if model.config.action == Mode::Block => {
+                            report.add(Mode::Block, "injection_model_throttled");
+                            return Err(Blocked {
+                                status: 429,
+                                reason:
+                                    "too many prompts awaiting the injection check for this client"
+                                        .into(),
+                                report,
+                            });
+                        }
+                        Verdict::Throttled => {
+                            report.add(Mode::Log, "injection_model_throttled");
+                        }
                         Verdict::Unavailable(why) if model.config.fail_open => {
                             tracing::warn!(reason = %why, "prompt-injection model gave no verdict; allowing the request");
                             report.add(Mode::Log, "injection_model_unavailable");

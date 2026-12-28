@@ -1170,6 +1170,7 @@ max_concurrency = 2                     # batches at once; other texts queue
 max_batch = 8                           # queued texts scored together
 precision = "f16"                       # f16 | f32 | bf16 | int8 (bf16, int8: opt-in)
 timeout_ms = 3000                       # no verdict in time (or none possible in time): pass (fail_open = true) or 503
+client_floor_windows = 32               # windows an API key may always have queued; past it, a fair share (429 beyond)
 
 [llm.content_safety]                    # Azure AI Content Safety
 endpoint = "https://my-safety.cognitiveservices.azure.com"
@@ -1309,11 +1310,28 @@ verdict at once (metric result `overloaded`). The request then passes
 (`fail_open = true`, the default, logged as `injection_model_unavailable`)
 or is refused with 503, without first waiting out the timeout. Either way
 an overloaded classifier checks fewer prompts, so size it for the prompt
-rate: an attacker who floods it with distinct prompts pushes others into
-`fail_open`. With 200 concurrent streams of distinct prompts on a Xeon
+rate. With 200 concurrent streams of distinct prompts on a Xeon
 8370C (4 vCPUs, f16), the median time to the first token was 3,053 ms
 before this (every request waited out the timeout) and is 52.5 ms now,
 while the model kept scoring about 40 prompts a second.
+
+**Fair share between API keys.** The queue is shared by API key: scoring
+threads take texts round robin by key, so one key's backlog does not delay
+another's, and the overload estimate for a text counts only what is scored
+before it in that order. A key may always have `client_floor_windows`
+510-token windows queued (default 32, about 32 short prompts). Past it,
+while other keys wait, it may hold at most an equal share of the queued
+windows. A key over its share, or whose own backlog past the floor is what
+keeps its text waiting (also alone, and also when the text then times out),
+gets no verdict, and it is **never** let through by `fail_open`:
+- in block mode the request is refused with 429 and `Retry-After: 1`
+  (logged as `injection_model_throttled`);
+- in log mode it is logged and passes.
+
+Metric result `throttled`. So a key that floods the classifier with
+distinct prompts has its own excess refused, and the other keys' prompts
+keep getting verdicts rather than falling into `fail_open`. A key whose
+prompts stay within the floor is scored exactly as before.
 
 **Capacity.** 64-token prompts, milliseconds of scoring per prompt in
 batches of 8 (`batch_bench`), 1 and 4 threads:

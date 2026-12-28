@@ -546,7 +546,10 @@ pub async fn completions(
     // Prompt protection (sensitive data, injection, Content Safety).
     let guard = app.security.policy.load().part::<LlmGuard>("llm");
     if let Some(guard) = &guard {
-        match guard.inspect_request(&mut json, &app.imds).await {
+        match guard
+            .inspect_request_for(&mut json, &app.imds, &key.id)
+            .await
+        {
             Ok(report) if !report.is_empty() => {
                 audit_llm(
                     &app,
@@ -568,6 +571,18 @@ pub async fn completions(
                 );
                 let status =
                     StatusCode::from_u16(blocked.status).unwrap_or(StatusCode::BAD_REQUEST);
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    // This key's prompts fill its share of the injection
+                    // model's queue: retry shortly.
+                    let response = reject(
+                        fin,
+                        status,
+                        "injection_check_throttled",
+                        "rate_limit_error",
+                        &blocked.reason,
+                    );
+                    return with_retry_after(response, 1);
+                }
                 return reject(
                     fin,
                     status,

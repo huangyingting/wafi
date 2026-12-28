@@ -9,6 +9,13 @@
 //! again on every turn. Texts waiting for the model are scored together
 //! (dynamic batching): a lone request is scored at once, and under load the
 //! queued texts share one pass through the weights.
+//!
+//! The queue is shared fairly between clients (API keys): texts are taken
+//! round robin by client, and while others wait, a client already holding
+//! more than an equal share of the queued work (past `client_floor_windows`)
+//! is throttled rather than queued. One client flooding distinct prompts
+//! cannot push everyone else's prompts past the timeout into `fail_open`,
+//! and its own excess is refused, never let through unchecked.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -66,6 +73,12 @@ pub struct InjectionModelConfig {
     /// The model's label for injections.
     #[serde(default = "label")]
     pub label: String,
+    /// 510-token windows a client may always have queued. Past it, while
+    /// other clients wait too, a client may hold at most an equal share of
+    /// the queued windows; beyond, its texts are throttled (429 in block
+    /// mode, logged in log mode), never let through unchecked.
+    #[serde(default = "thirty_two")]
+    pub client_floor_windows: usize,
 }
 
 fn block() -> Mode {
@@ -85,6 +98,9 @@ fn four() -> usize {
 }
 fn eight() -> usize {
     8
+}
+fn thirty_two() -> usize {
+    32
 }
 fn f16() -> String {
     "f16".into()
@@ -279,17 +295,43 @@ pub enum Verdict {
     Skipped,
     /// No verdict (timeout, error).
     Unavailable(String),
+    /// Not scored: the client already holds more than its share of the
+    /// queue while others wait, or its own backlog is what keeps it waiting.
+    /// Unlike `Unavailable`, never let through by `fail_open`: the client's
+    /// own excess is refused.
+    Throttled,
 }
 
 pub struct InjectionModel {
     pub config: InjectionModelConfig,
-    classifier: Arc<wafi_guard::Classifier>,
+    classifier: Arc<dyn Scorer>,
     queue: Arc<Queue>,
     cache: Mutex<Cache>,
 }
 
-/// Texts queued at most; beyond, texts get no verdict.
+/// Texts queued at most; beyond, texts get no verdict. A client within its
+/// fair share is still queued, up to twice this, while others hold the rest.
 const QUEUE_LIMIT: usize = 1024;
+
+/// What scores texts: the model, or a stand-in in tests.
+trait Scorer: Send + Sync + 'static {
+    fn score_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<wafi_guard::Score>>;
+    /// `(windows, tokens, truncated)` of a text, without scoring it.
+    fn inspect_windows(&self, text: &str) -> (usize, usize, bool);
+    fn max_tokens_per_text(&self) -> usize;
+}
+
+impl Scorer for wafi_guard::Classifier {
+    fn score_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<wafi_guard::Score>> {
+        wafi_guard::Classifier::score_batch(self, texts)
+    }
+    fn inspect_windows(&self, text: &str) -> (usize, usize, bool) {
+        wafi_guard::Classifier::inspect_windows(self, text)
+    }
+    fn max_tokens_per_text(&self) -> usize {
+        wafi_guard::Classifier::max_tokens_per_text(self)
+    }
+}
 
 type Reply = tokio::sync::oneshot::Sender<Result<(f32, bool), String>>;
 
@@ -299,6 +341,10 @@ type Reply = tokio::sync::oneshot::Sender<Result<(f32, bool), String>>;
 struct Job {
     text: String,
     key: [u8; 32],
+    /// The client (API key) that queued it; requests of other clients that
+    /// join it wait on it too, but its place in the round robin is this
+    /// client's.
+    client: Arc<str>,
     /// Estimated number of 512-token windows (`1..=max_windows`) so short and
     /// long queued texts are weighted proportionally in drain-time estimates.
     est_windows: usize,
@@ -411,6 +457,60 @@ fn prune_closed_jobs(jobs: &mut VecDeque<Job>) {
     });
 }
 
+/// The windows each client has queued.
+fn windows_by_client(jobs: &VecDeque<Job>) -> HashMap<&str, usize> {
+    let mut by_client: HashMap<&str, usize> = HashMap::new();
+    for job in jobs {
+        let w = by_client.entry(&job.client).or_default();
+        *w = w.saturating_add(job.est_windows);
+    }
+    by_client
+}
+
+/// Whether a client holding `mine` of `total` queued windows, among
+/// `active` clients (itself included), would hold more than its share by
+/// queueing `est` more: past `floor`, an equal share of the queue. A client
+/// alone is never over its share.
+fn over_share(mine: usize, total: usize, active: usize, est: usize, floor: usize) -> bool {
+    if active <= 1 {
+        return false;
+    }
+    let after = mine.saturating_add(est);
+    let share = total.saturating_add(est).div_ceil(active);
+    after > floor.max(share)
+}
+
+/// The indices of the jobs a worker takes next, at most `max`: round robin
+/// over clients, each client's jobs in queue order, so one client's backlog
+/// does not hold up the others. With one client, the first `max` jobs.
+fn pick_round_robin(jobs: &VecDeque<Job>, max: usize) -> Vec<usize> {
+    let mut picked = Vec::with_capacity(max.min(jobs.len()));
+    let mut taken: HashMap<&str, usize> = HashMap::new();
+    let mut taken_job = vec![false; jobs.len()];
+    let mut round = 0;
+    while picked.len() < max {
+        let mut any = false;
+        for (i, job) in jobs.iter().enumerate() {
+            if picked.len() >= max {
+                break;
+            }
+            let count = taken.entry(&job.client).or_default();
+            if !taken_job[i] && *count == round {
+                *count += 1;
+                taken_job[i] = true;
+                picked.push(i);
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+        round += 1;
+    }
+    picked.sort_unstable();
+    picked
+}
+
 struct ActiveWorkerGuard<'a> {
     queue: &'a Queue,
 }
@@ -425,12 +525,7 @@ impl Drop for ActiveWorkerGuard<'_> {
 /// A scoring thread: takes everything queued (up to `max_batch` texts)
 /// and scores it in one batch. Texts whose requests stopped waiting are
 /// dropped unscored.
-fn worker(
-    queue: Arc<Queue>,
-    classifier: Arc<wafi_guard::Classifier>,
-    max_batch: usize,
-    timeout_ms: u64,
-) {
+fn worker(queue: Arc<Queue>, classifier: Arc<dyn Scorer>, max_batch: usize, timeout_ms: u64) {
     loop {
         let (batch, started_alone, start_epoch) = {
             let mut state = queue.state.lock().unwrap();
@@ -444,8 +539,12 @@ fn worker(
                 }
                 state = queue.ready.wait(state).unwrap();
             }
-            let n = state.jobs.len().min(max_batch);
-            let batch: Vec<Job> = state.jobs.drain(..n).collect();
+            let picked = pick_round_robin(&state.jobs, max_batch);
+            let mut batch = Vec::with_capacity(picked.len());
+            for &i in picked.iter().rev() {
+                batch.extend(state.jobs.remove(i));
+            }
+            batch.reverse();
             state.active_workers += 1;
             if state.active_workers > 1 {
                 state.contention_epoch = state.contention_epoch.wrapping_add(1);
@@ -547,8 +646,20 @@ impl InjectionModel {
             "max_batch must be 1-64"
         );
         ensure!(config.max_windows >= 1, "max_windows must be at least 1");
+        ensure!(
+            config.client_floor_windows >= 1,
+            "client_floor_windows must be at least 1"
+        );
         config.precision.parse::<wafi_guard::Precision>()?;
-        let classifier = load_shared(&config)?;
+        let classifier: Arc<dyn Scorer> = load_shared(&config)?;
+        Self::with_scorer(config, classifier)
+    }
+
+    /// The queue and its scoring threads around `classifier`.
+    fn with_scorer(
+        config: InjectionModelConfig,
+        classifier: Arc<dyn Scorer>,
+    ) -> anyhow::Result<Self> {
         let queue = Arc::new(Queue::default());
         for i in 0..config.max_concurrency {
             let (queue, classifier, max_batch, timeout_ms) = (
@@ -599,6 +710,13 @@ impl InjectionModel {
     /// backlog behind workers), failing closed on any individual text or
     /// aggregate request budget that exceeds the model's inspection window.
     pub async fn check_all<S: AsRef<str>>(&self, texts: &[S]) -> Vec<Verdict> {
+        self.check_all_for(texts, "").await
+    }
+
+    /// [`check_all`](Self::check_all) for `client` (an API key), whose
+    /// share of the queue is kept apart from other clients'.
+    pub async fn check_all_for<S: AsRef<str>>(&self, texts: &[S], client: &str) -> Vec<Verdict> {
+        let client: Arc<str> = Arc::from(client);
         if texts.is_empty() {
             return Vec::new();
         }
@@ -703,6 +821,7 @@ impl InjectionModel {
                                         *key,
                                         *windows,
                                         Some(req_id),
+                                        &client,
                                     )
                                 },
                             ))
@@ -715,6 +834,7 @@ impl InjectionModel {
                             Verdict::Truncated(p) => Verdict::Truncated(*p),
                             Verdict::Skipped => Verdict::Skipped,
                             Verdict::Unavailable(s) => Verdict::Unavailable(s.clone()),
+                            Verdict::Throttled => Verdict::Throttled,
                         });
                     }
                 }
@@ -765,8 +885,21 @@ impl InjectionModel {
             GUARD_RESULTS.with_label_values(&["truncated"]).inc();
             return Verdict::Truncated(0.0);
         }
-        self.enqueue_prepared(to_score, key, est_windows, None)
+        self.enqueue_prepared(to_score, key, est_windows, None, &Arc::from(""))
             .await
+    }
+
+    /// Whether `client`'s own backlog is in excess now: past the floor,
+    /// alone, or past its share while others wait.
+    fn client_in_excess(&self, client: &str) -> bool {
+        let mut state = self.queue.state.lock().unwrap();
+        prune_closed_jobs(&mut state.jobs);
+        let by_client = windows_by_client(&state.jobs);
+        let mine = by_client.get(client).copied().unwrap_or(0);
+        let total = by_client.values().fold(0usize, |a, w| a.saturating_add(*w));
+        let active = by_client.len() + usize::from(!by_client.contains_key(client));
+        let floor = self.config.client_floor_windows;
+        mine > floor && (active == 1 || over_share(mine, total, active, 0, floor))
     }
 
     async fn enqueue_prepared(
@@ -775,8 +908,12 @@ impl InjectionModel {
         key: [u8; 32],
         est_windows: usize,
         req_id: Option<u64>,
+        client: &Arc<str>,
     ) -> Verdict {
         let (reply, answer) = tokio::sync::oneshot::channel();
+        // This client's own queued windows ahead of the text when it was
+        // queued: past the floor, a timeout is the client's own doing.
+        let mut own_backlog = 0usize;
         {
             let mut state = self.queue.state.lock().unwrap();
             if let Some(job) = state.jobs.iter_mut().find(|job| job.key == key) {
@@ -786,19 +923,59 @@ impl InjectionModel {
                 // Prune cancelled/timed-out entries before evaluating capacity
                 // or drain time so stale jobs cannot trigger fail-open shedding.
                 prune_closed_jobs(&mut state.jobs);
-                if state.jobs.len() >= QUEUE_LIMIT {
+                let by_client = windows_by_client(&state.jobs);
+                let mine = by_client.get(&**client).copied().unwrap_or(0);
+                let total = by_client.values().fold(0usize, |a, w| a.saturating_add(*w));
+                let active = by_client.len() + usize::from(!by_client.contains_key(&**client));
+                // A client past its share while others wait is throttled:
+                // its own excess, never let through by fail_open.
+                if over_share(
+                    mine,
+                    total,
+                    active,
+                    est_windows,
+                    self.config.client_floor_windows,
+                ) {
+                    GUARD_RESULTS.with_label_values(&["throttled"]).inc();
+                    return Verdict::Throttled;
+                }
+                // Full: a client within its share still gets in while other
+                // clients hold the queue (up to twice the limit).
+                let limit = if active > 1 {
+                    2 * QUEUE_LIMIT
+                } else {
+                    QUEUE_LIMIT
+                };
+                if state.jobs.len() >= limit {
                     GUARD_RESULTS.with_label_values(&["timeout"]).inc();
                     return Verdict::Unavailable("queue full".into());
                 }
-                let other_queued_windows: usize = state
-                    .jobs
-                    .iter()
-                    .filter(|job| match req_id {
-                        Some(rid) => !job.replies.iter().all(|(owner, _)| *owner == Some(rid)),
-                        None => true,
-                    })
-                    .map(|job| job.est_windows)
-                    .fold(0usize, usize::saturating_add);
+                // What is scored before this text, round robin by client:
+                // this client's own queued texts (but this request's), and of
+                // every other client's, as many windows as this client will
+                // have queued.
+                let depth = mine.saturating_add(est_windows);
+                let mut others: HashMap<&str, usize> = HashMap::new();
+                let mut own_ahead = 0usize;
+                for job in &state.jobs {
+                    let own_request = match req_id {
+                        Some(rid) => job.replies.iter().all(|(owner, _)| *owner == Some(rid)),
+                        None => false,
+                    };
+                    if own_request {
+                        continue;
+                    }
+                    if *job.client == **client {
+                        own_ahead = own_ahead.saturating_add(job.est_windows);
+                    } else {
+                        let w = others.entry(&job.client).or_default();
+                        *w = w.saturating_add(job.est_windows);
+                    }
+                }
+                own_backlog = own_ahead;
+                let other_queued_windows = others
+                    .values()
+                    .fold(own_ahead, |a, w| a.saturating_add((*w).min(depth)));
                 let per_window =
                     effective_per_window(state.per_window, state.last_measured, Instant::now());
                 // A text that would wait longer than the timeout behind other
@@ -811,12 +988,20 @@ impl InjectionModel {
                     self.config.max_concurrency,
                     self.config.timeout_ms,
                 ) {
+                    // Held up mostly by its own backlog past the floor: the
+                    // client's excess, throttled. Held up by others: the
+                    // model is overloaded, and fail_open decides.
+                    if own_ahead > self.config.client_floor_windows {
+                        GUARD_RESULTS.with_label_values(&["throttled"]).inc();
+                        return Verdict::Throttled;
+                    }
                     GUARD_RESULTS.with_label_values(&["overloaded"]).inc();
                     return Verdict::Unavailable("overloaded".into());
                 }
                 state.jobs.push_back(Job {
                     text: to_score,
                     key,
+                    client: client.clone(),
                     est_windows,
                     replies: vec![(req_id, reply)],
                 });
@@ -851,7 +1036,15 @@ impl InjectionModel {
                 Verdict::Unavailable("scoring stopped".into())
             }
             // The receiver is dropped: the worker skips the text if it has
-            // not started on it.
+            // not started on it. A client whose own backlog kept its text
+            // waiting is throttled, not let through by fail_open.
+            Err(_)
+                if own_backlog > self.config.client_floor_windows
+                    || self.client_in_excess(client) =>
+            {
+                GUARD_RESULTS.with_label_values(&["throttled"]).inc();
+                Verdict::Throttled
+            }
             Err(_) => {
                 GUARD_RESULTS.with_label_values(&["timeout"]).inc();
                 Verdict::Unavailable("timed out".into())
@@ -937,6 +1130,140 @@ pub async fn fetch_model(dir: &Path, base: Option<&str>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn job(client: &str, windows: usize) -> Job {
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        Job {
+            text: String::new(),
+            key: [0; 32],
+            client: Arc::from(client),
+            est_windows: windows,
+            replies: vec![(None, reply)],
+        }
+    }
+
+    #[test]
+    fn workers_take_texts_round_robin_by_client() {
+        // One client: its texts in order, as before.
+        let jobs: VecDeque<Job> = (0..6).map(|_| job("a", 1)).collect();
+        assert_eq!(pick_round_robin(&jobs, 4), [0, 1, 2, 3]);
+        // A backlog from "a" does not hold up "b" and "c".
+        let jobs: VecDeque<Job> = ["a", "a", "a", "a", "b", "a", "c", "b"]
+            .into_iter()
+            .map(|c| job(c, 1))
+            .collect();
+        assert_eq!(pick_round_robin(&jobs, 4), [0, 1, 4, 6]);
+        assert_eq!(pick_round_robin(&jobs, 8).len(), 8);
+    }
+
+    #[test]
+    fn a_client_is_throttled_only_past_its_share_while_others_wait() {
+        // Alone: never over its share, however much it queues.
+        assert!(!over_share(10_000, 10_000, 1, 1, 32));
+        // Two clients: the flood (300 of 300 windows) is over, the other
+        // (0 queued) is not; both are fine under the floor.
+        assert!(over_share(300, 300, 2, 1, 32));
+        assert!(!over_share(0, 300, 2, 1, 32));
+        assert!(!over_share(20, 30, 2, 1, 32));
+        // Equal shares above the floor: 100 of 200 with one more is over.
+        assert!(over_share(101, 200, 2, 1, 32));
+        assert!(!over_share(99, 200, 2, 1, 32));
+    }
+
+    /// Scores every text safe, 10 ms a text: the model's cost, in short.
+    struct Slow;
+    impl Scorer for Slow {
+        fn score_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<wafi_guard::Score>> {
+            std::thread::sleep(Duration::from_millis(10 * texts.len() as u64));
+            Ok(texts
+                .iter()
+                .map(|_| wafi_guard::Score {
+                    probability: 0.1,
+                    tokens: 8,
+                    windows: 1,
+                    truncated: false,
+                })
+                .collect())
+        }
+        fn inspect_windows(&self, _text: &str) -> (usize, usize, bool) {
+            (1, 8, false)
+        }
+        fn max_tokens_per_text(&self) -> usize {
+            4 * 510
+        }
+    }
+
+    fn slow_model() -> Arc<InjectionModel> {
+        let config = InjectionModelConfig {
+            model_dir: PathBuf::new(),
+            action: Mode::Block,
+            threshold: 0.5,
+            latin_only: false,
+            threads: 1,
+            max_concurrency: 1,
+            max_batch: 4,
+            precision: "f16".into(),
+            timeout_ms: 400,
+            fail_open: true,
+            max_windows: 4,
+            label: "INJECTION".into(),
+            client_floor_windows: 8,
+        };
+        Arc::new(InjectionModel::with_scorer(config, Arc::new(Slow)).unwrap())
+    }
+
+    /// One key floods distinct prompts, far more than the model scores in
+    /// the timeout; another key's prompts, sent meanwhile, are all scored
+    /// (none falls to fail_open), and the flood's excess is throttled, not
+    /// let through unchecked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_flooding_client_cannot_push_another_into_fail_open() {
+        let model = slow_model();
+        let mut flood = Vec::new();
+        for i in 0..400 {
+            let model = model.clone();
+            flood.push(tokio::spawn(async move {
+                model
+                    .check_all_for(&[format!("flood text {i}")], "flood")
+                    .await
+                    .remove(0)
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut normal = Vec::new();
+        for i in 0..6 {
+            let verdict = model
+                .check_all_for(&[format!("normal text {i}")], "normal")
+                .await
+                .remove(0);
+            normal.push(verdict);
+        }
+        assert!(
+            normal.iter().all(|v| matches!(v, Verdict::Score(_))),
+            "{normal:?}"
+        );
+        let mut throttled = 0;
+        for task in flood {
+            match task.await.unwrap() {
+                Verdict::Score(_) => {}
+                Verdict::Throttled => throttled += 1,
+                other => panic!("the flood's excess must be throttled, not {other:?}"),
+            }
+        }
+        assert!(throttled > 300, "{throttled}");
+    }
+
+    /// One client alone, within the floor, is scored as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lone_client_within_the_floor_is_scored() {
+        let model = slow_model();
+        let texts: Vec<String> = (0..8).map(|i| format!("text {i}")).collect();
+        let verdicts = model.check_all_for(&texts, "alone").await;
+        assert!(
+            verdicts.iter().all(|v| matches!(v, Verdict::Score(_))),
+            "{verdicts:?}"
+        );
+    }
 
     #[test]
     fn script_filter() {
@@ -1038,6 +1365,7 @@ mod tests {
             jobs.push_back(Job {
                 text: format!("note {i}"),
                 key: [i; 32],
+                client: Arc::from(""),
                 est_windows: 1,
                 replies: vec![(req_id, tx)],
             });
@@ -1048,6 +1376,7 @@ mod tests {
         jobs.push_back(Job {
             text: "stale".into(),
             key: [0xff; 32],
+            client: Arc::from(""),
             est_windows: 4,
             replies: vec![(Some(7u64), stale_tx)],
         });
