@@ -2,9 +2,11 @@
 
 Every security finding of the testing, audits and evaluation so far: what
 it was, how it was found, the fix and its regression test, and its status.
-The lessons behind them: docs/engineering-lessons.md, issues #91, #94, #110,
-#111. The fixes are on `security/hardening` (PR #99); `main` has them once
-it merges.
+The distilled rules and test-case catalog live in
+[security-practices.md](security-practices.md); process and differential-test
+lessons live in [engineering-lessons.md](engineering-lessons.md) and issues
+#91, #94, #110, #111. The fixes are on `security/hardening` (PR #99); `main`
+has them once it merges.
 
 **Severity.** High: a crash or a wrong security decision reachable from a
 request. Medium: CPU or memory DoS, or wrong data. Low: a rare conformance
@@ -111,6 +113,13 @@ it found, with tests (the commit messages list each finding):
 | `55b213b` | 2026-12-27 | security: pass 3 hardening across unix_sys, multipart, PCRE, parser, chains, and audit sanitisation |
 | `5a954c7` | 2026-12-27 | security: fix 15 Pass-2 findings across json_schema and wafi-modsec |
 | `84ae813` | 2026-12-27 | security: fix 22 findings across wafi-common, wafi-core, and wafi-modsec |
+| `6626167` | 2026-12-28 | security: fix Pass-35 audit findings across modsec, http, http-types, and core |
+| `dd51633` | 2026-12-28 | security(modsec): harden XML/DOCTYPE, multipart CT, and JSON salvage (Pass-34) |
+| `800d9d7` | 2026-12-28 | security(modsec): fix Pass-33 multipart, XML, JSON, and audit redaction findings |
+| `a5320ee` | 2026-12-28 | security(modsec): fix Pass-32 multipart, wide-XML, DOCTYPE, and JSON audit findings |
+| `3664a6d` | 2026-12-28 | security(modsec): harden multipart/XML salvage and JSON audit redaction (Pass-31) |
+| `08336c9` | 2026-12-28 | security(modsec): harden #126 salvage boundaries, wide XML, and audit redaction (Pass-30) |
+| `9aabcac` | 2026-12-28 | wafi-modsec: restore top-level stray backslash recovery while preserving Pass-28 smuggling invariants (#128) |
 | `3b1be9b` | 2026-12-28 | security: fix Pass-29 mTLS, H2/H3 authority, LLM scheduler, audit log, and ModSec parser findings |
 | `7bfa289` | 2026-12-28 | security: fix Pass-28 guard, audit redaction, and modsec lexer/parser invariants |
 | `809f8fc` | 2026-12-28 | security: fix Pass-27 findings across http, cache, guard/llm, audit, lexer, and parser |

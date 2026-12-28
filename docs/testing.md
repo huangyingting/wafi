@@ -152,7 +152,9 @@ cd tools/compare && cargo test --release
   reached through `redis::read_replies` and `dns::parse_answer`. They exist
   only with the `test-hooks` feature of `wafi-core`, which production builds
   leave off.
-- **Limits and security tests** in the crates' `tests/`:
+- **Limits and security tests** in the crates' `tests/` (all run together by
+  `./scripts/security-audit-tests.sh`, cataloged in
+  [security-practices.md](security-practices.md) §8):
   - every depth, size and count limit;
   - truncated, oversized and deeply nested input;
   - crafted offsets in MMDB and safetensors files;
