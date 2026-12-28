@@ -95,7 +95,22 @@ pub struct CompiledRule {
     pub is_chain: bool,
     /// Index of next rule in chain (if any).
     pub chain_next: Option<usize>,
+    /// The preset the rule belongs to, numbered from 0 in the order the
+    /// presets first appear ([`PRESET_TAG`]); a chain's links belong to its
+    /// starter's. A rule of a preset runs only in a transaction of that
+    /// preset; a rule of none runs in every transaction.
+    pub(crate) preset: Option<u16>,
 }
+
+/// The tag prefix that makes a rule part of a preset: `tag:'wafi-preset/x'`
+/// puts it in preset `x`. A transaction started with a preset
+/// ([`super::ModSecurity::new_transaction_with_preset`]) runs the rules of
+/// that preset and the rules of none, in rule order; any other transaction
+/// runs only the rules of none. Each preset's leading rules of phase 1 are
+/// prepared on their own (super::transaction::InitialState), so a site's
+/// tuning written before a rule set's initialization keeps that
+/// initialization prepared.
+pub const PRESET_TAG: &str = "wafi-preset/";
 
 impl CompiledRule {
     /// The rule's `tag:` values, in the order they were written.
@@ -261,6 +276,56 @@ impl Rules {
     /// (super::values).
     ///
     /// Called once the rules' actions are final, after the action updates.
+    /// Give every rule tagged [`PRESET_TAG`]`<name>`, and the links of its
+    /// chain, the number of preset `name`, numbered in the order the presets
+    /// first appear (by phase, then rule order). Returns their names.
+    fn assign_presets(&mut self) -> Result<Box<[Box<str>]>> {
+        let mut names: Vec<Box<str>> = Vec::new();
+        for phase in Phase::ALL {
+            let Some(rules) = self.by_phase.get_mut(&phase) else {
+                continue;
+            };
+            let mut starter: Option<Option<u16>> = None;
+            for rule in rules.iter_mut() {
+                let mut own = None;
+                for name in rule
+                    .tags
+                    .iter()
+                    .filter_map(|tag| tag.strip_prefix(PRESET_TAG))
+                {
+                    let number = match names.iter().position(|known| &**known == name) {
+                        Some(number) => number,
+                        None => {
+                            names.push(name.into());
+                            names.len() - 1
+                        }
+                    };
+                    let number =
+                        u16::try_from(number).map_err(|_| Error::InvalidActionArgument {
+                            action: "tag".into(),
+                            message: "more than 65535 presets".into(),
+                        })?;
+                    if own.is_some_and(|own| own != number) || starter.is_some() {
+                        return Err(Error::InvalidActionArgument {
+                            action: "tag".into(),
+                            message: format!(
+                                "rule {} is in more than one preset, or is a chain link with a preset tag",
+                                rule.id.as_deref().unwrap_or("without an id")
+                            ),
+                        });
+                    }
+                    own = Some(number);
+                }
+                rule.preset = match starter {
+                    Some(preset) => preset,
+                    None => own,
+                };
+                starter = rule.chain_next.map(|_| rule.preset);
+            }
+        }
+        Ok(names.into_boxed_slice())
+    }
+
     fn number_chains(&mut self) {
         let mut numbers = HashMap::new();
         let mut number = |identity| {
@@ -308,8 +373,11 @@ pub struct CompiledRuleset {
     engine_mode: RuleEngineMode,
     body_config: super::body::BodyConfig,
     /// What the leading rules of phase 1 leave behind in every transaction,
-    /// when they read nothing of the request.
-    initial_state: Option<InitialState>,
+    /// when they read nothing of the request: for a transaction of no
+    /// preset first, then for each preset's.
+    initial_states: Box<[Option<InitialState>]>,
+    /// The names of the presets, by number.
+    presets: Box<[Box<str>]>,
     /// A plan for every rule, by phase and position.
     plans: HashMap<Phase, Vec<RulePlan>>,
     /// The strings the operators of each group of rules need, a group being
@@ -401,7 +469,8 @@ impl CompiledRuleset {
             rules: Rules::new(),
             engine_mode: RuleEngineMode::default(),
             body_config: super::body::BodyConfig::default(),
-            initial_state: None,
+            initial_states: Box::new([None]),
+            presets: Box::default(),
             plans: HashMap::new(),
             chain_literals: Vec::new(),
             components: Vec::new(),
@@ -705,6 +774,7 @@ impl CompiledRuleset {
                         actions: rule.actions,
                         is_chain,
                         chain_next: None,
+                        preset: None,
                     };
 
                     let rules_for_phase = ruleset.rules.by_phase.entry(phase).or_default();
@@ -805,6 +875,7 @@ impl CompiledRuleset {
                         actions: sec_action.actions,
                         is_chain: false,
                         chain_next: None,
+                        preset: None,
                     };
 
                     note_updated_rule(
@@ -869,11 +940,25 @@ impl CompiledRuleset {
         report_unresolvable_operands(&unresolvable_operands);
 
         // The rules are final now. An engine that is off runs none of them.
-        if ruleset.engine_mode != RuleEngineMode::Off {
-            ruleset.initial_state =
-                InitialState::prepare(ruleset.rules.for_phase(Phase::RequestHeaders));
-        }
-        let shared_tx = ruleset.initial_state.as_ref().map(InitialState::tx);
+        ruleset.presets = ruleset.rules.assign_presets()?;
+        let states = ruleset.presets.len() + 1;
+        ruleset.initial_states = (0..states)
+            .map(|state| {
+                (ruleset.engine_mode != RuleEngineMode::Off)
+                    .then(|| {
+                        InitialState::prepare(
+                            ruleset.rules.for_phase(Phase::RequestHeaders),
+                            preset_of_state(state),
+                        )
+                    })
+                    .flatten()
+            })
+            .collect();
+        let shared_txs: Vec<_> = ruleset
+            .initial_states
+            .iter()
+            .map(|state| state.as_ref().map(InitialState::tx))
+            .collect();
         ruleset.plans = ruleset
             .rules
             .by_phase
@@ -881,7 +966,7 @@ impl CompiledRuleset {
             .map(|(phase, rules)| {
                 let plans = rules
                     .iter()
-                    .map(|rule| RulePlan::prepare(rule, shared_tx))
+                    .map(|rule| RulePlan::prepare(rule, &shared_txs))
                     .collect();
                 (*phase, plans)
             })
@@ -999,10 +1084,25 @@ impl CompiledRuleset {
         self.rules.marker(name, phase)
     }
 
-    /// The state a transaction that starts with nothing takes over in place
-    /// of running the leading rules of phase 1, if any were prepared.
-    pub(super) fn initial_state(&self) -> Option<&InitialState> {
-        self.initial_state.as_ref()
+    /// The state a transaction of `state` (0 for no preset, else its
+    /// preset's number plus one) that starts with nothing takes over in
+    /// place of running the leading rules of phase 1, if any were prepared.
+    pub(super) fn initial_state(&self, state: usize) -> Option<&InitialState> {
+        self.initial_states.get(state)?.as_ref()
+    }
+
+    /// The number of the preset named `name` ([`PRESET_TAG`]), if a rule
+    /// belongs to it.
+    pub fn preset(&self, name: &str) -> Option<u16> {
+        self.presets
+            .iter()
+            .position(|preset| &**preset == name)
+            .map(|index| index as u16)
+    }
+
+    /// The names of the presets, by number.
+    pub fn presets(&self) -> impl Iterator<Item = &str> {
+        self.presets.iter().map(|name| &**name)
     }
 }
 
@@ -1975,6 +2075,11 @@ fn note_unresolvable_operand(spec: &OperatorSpec, seen: &mut BTreeMap<String, us
 /// Deduplicated by the macro as written, with the number of rules using it,
 /// like [`report_unsupported_controls`]: a ruleset that reads one limit from
 /// `%{env.MAX_LEN}` in many rules has one thing to fix.
+/// The preset of a transaction of `state` (see [`CompiledRuleset::initial_state`]).
+pub(super) fn preset_of_state(state: usize) -> Option<u16> {
+    state.checked_sub(1).map(|preset| preset as u16)
+}
+
 fn report_unresolvable_operands(seen: &BTreeMap<String, usize>) {
     for (operand, count) in seen {
         tracing::warn!(

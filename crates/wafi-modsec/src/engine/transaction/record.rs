@@ -165,6 +165,9 @@ impl DataRecord {
 /// owns the unfinished last record and every record produced by later rules.
 #[derive(Default)]
 pub(super) struct MatchDataLog {
+    /// The initial state the shared records come from
+    /// (CompiledRuleset::initial_state).
+    state: usize,
     prefix_len: usize,
     suffix: Mutex<MatchDataSuffix>,
     published: OnceLock<Vec<MatchedData>>,
@@ -179,16 +182,23 @@ struct MatchDataSuffix {
 }
 
 impl RuleAt {
-    fn prepared_data(self, ruleset: &CompiledRuleset) -> &MatchedData {
+    fn prepared_data(self, ruleset: &CompiledRuleset, state: usize) -> &MatchedData {
         ruleset.plans_for_phase(self.phase)[self.index]
-            .shared_comparison
-            .as_ref()
+            .shared_comparison(state)
             .and_then(|comparison| comparison.record.as_ref())
             .expect("matched shared comparison")
     }
 }
 
 impl MatchDataLog {
+    /// The log of a transaction of initial state `state`.
+    pub(super) fn of_state(state: usize) -> Self {
+        Self {
+            state,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn restore(&mut self, prepared: &[DataRecord], last_is_open: bool) {
         self.prefix_len = prepared.len() - usize::from(last_is_open);
         self.published.take();
@@ -261,7 +271,7 @@ impl MatchDataLog {
 
     pub(super) fn push_prepared(&mut self, at: RuleAt, ruleset: &CompiledRuleset) {
         if let Some(records) = self.published.get_mut() {
-            records.push(at.prepared_data(ruleset).clone());
+            records.push(at.prepared_data(ruleset, self.state).clone());
         } else {
             let suffix = self.suffix.get_mut().unwrap();
             suffix.prepared.push((suffix.owned.len(), at));
@@ -276,7 +286,9 @@ impl MatchDataLog {
             let mut records =
                 Vec::with_capacity(self.prefix_len + suffix.owned.len() + suffix.prepared.len());
             if self.prefix_len != 0 {
-                let initial = ruleset.initial_state().expect("prepared match data");
+                let initial = ruleset
+                    .initial_state(self.state)
+                    .expect("prepared match data");
                 records.extend(
                     initial.matched_data[..self.prefix_len]
                         .iter()
@@ -290,7 +302,7 @@ impl MatchDataLog {
             let mut consumed = 0;
             for (before, at) in suffix.prepared {
                 records.extend(owned.by_ref().take(before - consumed));
-                records.push(at.prepared_data(ruleset).clone());
+                records.push(at.prepared_data(ruleset, self.state).clone());
                 consumed = before;
             }
             records.extend(owned);

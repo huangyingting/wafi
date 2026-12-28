@@ -1134,6 +1134,16 @@ exclusions = [
 ]
 ```
 
+The tuning becomes rules ahead of the CRS rule files, where crs-setup's
+settings are. Each site's tuning is a preset of the engine (rules tagged
+`wafi-preset/<n>`), chosen by the request's Host header (lowercase, port
+removed; a request without one gets the global tuning alone); sites tuned
+alike share one. The engine runs the rules that only set `TX`, CRS's
+initialization among them, once per preset when the rules load rather than
+for every request, and rule removals and path exclusions leave that intact.
+`ModSecurity::prepared_rule_count_for(preset)` tells how many rules a
+preset's requests take over.
+
 ### Deep inspection (proxy sites)
 
 ```toml

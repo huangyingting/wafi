@@ -9,6 +9,7 @@
 //!
 //! `detect` mode records what would have been blocked without blocking.
 
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -73,6 +74,11 @@ pub fn matched_variable(data: &str) -> Option<String> {
 pub struct Waf {
     engine: ModSecurity,
     pub mode: WafMode,
+    /// The engine preset of each host the tuning names, lowercase (`None`:
+    /// the host runs none).
+    presets: HashMap<String, Option<u16>>,
+    /// The preset of any other host, if there is one.
+    other_preset: Option<u16>,
 }
 
 /// Phase 1 of a request whose body is inspected later
@@ -129,47 +135,6 @@ pub struct RequestHead<'a> {
     pub peer: SocketAddr,
 }
 
-/// The last rules entry, the CRS rule files, with the generated `tuning`
-/// (per-site SecLang) inserted. Right after CRS's initialization
-/// (`REQUEST-901-INITIALIZATION.conf`) when the entry is a glob that holds
-/// it: the tuning's rules match on the Host header and set TX, and placed
-/// before the initialization they ended the run of TX-only rules the
-/// engine prepares once at load, so every request ran CRS's ~55 setup
-/// rules again. After it they set the same values: 901 only defaults what
-/// is unset (methods, content types, paranoia levels, the threshold),
-/// later rules read them, and the rule removals still precede the rules
-/// they remove. Otherwise before the entry, as always.
-fn with_tuning(entry: &str, tuning: &str) -> anyhow::Result<String> {
-    let include = |path: &str| format!("Include \"{path}\"\n");
-    if tuning.trim().is_empty() || !entry.contains(['*', '?', '[']) {
-        return Ok(format!("{tuning}\n{}", include(entry)));
-    }
-    // The files as the engine's Include would read them, in its order.
-    let files: Vec<String> = wafi_common::glob::glob(entry)
-        .map_err(|e| anyhow::anyhow!("rule glob {entry}: {e:?}"))?
-        .into_iter()
-        .filter(|path| path.is_file())
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
-    let Some(init) = files.iter().position(|f| {
-        std::path::Path::new(f)
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("REQUEST-901-"))
-    }) else {
-        return Ok(format!("{tuning}\n{}", include(entry)));
-    };
-    let mut out = String::new();
-    for (i, file) in files.iter().enumerate() {
-        anyhow::ensure!(!file.contains('"'), "rule path contains a quote");
-        out.push_str(&include(file));
-        if i == init {
-            out.push_str(tuning);
-            out.push('\n');
-        }
-    }
-    Ok(out)
-}
-
 /// Real detections are CRS rules 911100–944999 (requests) and 950100–956999
 /// (responses) whose last three digits are at least 100; lower suffixes are
 /// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping. The
@@ -188,20 +153,22 @@ impl Waf {
     }
 
     /// Load the rules with `tuning` (generated SecLang) inserted before the
-    /// last rules entry, the CRS rule files.
+    /// last rules entry, the CRS rule files, where crs-setup's settings are.
+    /// The hosts of the tuning's presets are read from its comments
+    /// (`waf_tuning::PRESET_MAP`).
     pub fn load_with(config: &WafConfig, tuning: &str) -> anyhow::Result<Option<Self>> {
         if config.mode == WafMode::Off {
             return Ok(None);
         }
         let mut directives = String::new();
         for (i, path) in config.rules.iter().enumerate() {
+            if i + 1 == config.rules.len() {
+                directives.push_str(tuning);
+                directives.push('\n');
+            }
             let text = path.to_str().context("rule paths must be UTF-8")?;
             anyhow::ensure!(!text.contains('"'), "rule path contains a quote");
-            if i + 1 == config.rules.len() {
-                directives.push_str(&with_tuning(text, tuning)?);
-            } else {
-                directives.push_str(&format!("Include \"{text}\"\n"));
-            }
+            directives.push_str(&format!("Include \"{text}\"\n"));
         }
         let engine = ModSecurity::from_string(&directives)
             .map_err(|e| anyhow::anyhow!("loading WAF rules: {e}"))?;
@@ -228,9 +195,37 @@ impl Waf {
             mode = config.mode.as_str(),
             "WAF loaded"
         );
+        let mut presets = HashMap::new();
+        let mut other_preset = None;
+        for line in tuning.lines() {
+            let Some(entry) = line.strip_prefix(crate::security::waf_tuning::PRESET_MAP) else {
+                continue;
+            };
+            let mut words = entry.split_whitespace();
+            let (Some(name), Some(kind)) = (words.next(), words.next()) else {
+                anyhow::bail!("malformed preset line {line:?}");
+            };
+            let preset = match name {
+                crate::security::waf_tuning::NO_PRESET => None,
+                name => Some(
+                    engine
+                        .preset(name)
+                        .with_context(|| format!("preset {name} has no rules"))?,
+                ),
+            };
+            match (kind, words.next(), words.next()) {
+                ("host", Some(host), None) => {
+                    presets.insert(host.to_ascii_lowercase(), preset);
+                }
+                ("other", None, None) => other_preset = preset,
+                _ => anyhow::bail!("malformed preset line {line:?}"),
+            }
+        }
         let waf = Self {
             engine,
             mode: config.mode,
+            presets,
+            other_preset,
         };
         waf.warm_up();
         Ok(Some(waf))
@@ -266,11 +261,11 @@ impl Waf {
         }
     }
 
-    fn transaction(
+    pub(crate) fn transaction(
         &self,
         head: &RequestHead<'_>,
     ) -> Result<wafi_modsec::engine::Transaction, String> {
-        let mut tx = self.engine.new_transaction();
+        let mut tx = self.engine.new_transaction_with_preset(self.preset(head));
         tx.set_client_addr(&head.peer.ip().to_string(), head.peer.port());
         tx.process_uri(head.uri, head.method, head.version)
             .map_err(|e| e.to_string())?;
@@ -286,6 +281,45 @@ impl Waf {
         }
         tx.process_request_headers().map_err(|e| e.to_string())?;
         Ok(tx)
+    }
+
+    /// The engine, for tests that look into transactions.
+    #[cfg(test)]
+    pub(crate) fn engine(&self) -> &ModSecurity {
+        &self.engine
+    }
+
+    /// The preset of the request's host: its Host header (the first, which
+    /// the router reads too; HTTP/1.1 and HTTP/2 refuse a second), else its
+    /// authority, lowercase, without a port. A request with neither runs
+    /// none, as no rule matching a Host header matches it.
+    fn preset(&self, head: &RequestHead<'_>) -> Option<u16> {
+        if self.presets.is_empty() && self.other_preset.is_none() {
+            return None;
+        }
+        let host = match head.headers.get(http::header::HOST) {
+            Some(value) => value.as_bytes(),
+            None => head.authority?.as_bytes(),
+        };
+        let name = match host.iter().rposition(|&b| b == b':') {
+            Some(colon)
+                if colon + 1 < host.len() && host[colon + 1..].iter().all(u8::is_ascii_digit) =>
+            {
+                &host[..colon]
+            }
+            _ => host,
+        };
+        let found = std::str::from_utf8(name).ok().and_then(|name| {
+            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.presets.get(&name.to_ascii_lowercase())
+            } else {
+                self.presets.get(name)
+            }
+        });
+        match found {
+            Some(preset) => *preset,
+            None => self.other_preset,
+        }
     }
 
     fn verdict(tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
@@ -580,11 +614,13 @@ mod tests {
         .unwrap()
     }
 
-    /// Per-site tuning (Host-matched rules setting TX) goes after CRS's
-    /// initialization: before it, it ended the run of TX-only rules the
-    /// engine prepares once at load, and every request ran ~55 setup rules
-    /// again. Placed after, it still takes effect: one host's methods allow
-    /// PUT, which CRS's defaults refuse on every other host.
+    /// Per-site tuning is an engine preset, chosen by the request's host:
+    /// its rules stand before CRS's initialization, where crs-setup's
+    /// settings are, and that initialization stays prepared for every
+    /// preset and for requests of none (a rule matching the Host header
+    /// there made every request run ~55 setup rules again). It acts on its
+    /// hosts alone: one host's methods allow PUT, which CRS's defaults refuse
+    /// elsewhere; another host runs at paranoia level 2.
     #[test]
     fn site_tuning_keeps_crs_initialization_prepared() {
         let root = repo_root();
@@ -597,29 +633,68 @@ mod tests {
                 root.join("third_party/coreruleset/rules/*.conf"),
             ],
         };
-        let tuning = "SecRule REQUEST_HEADERS:Host \"@rx ^(?:put\\.example)(?::\\d+)?$\" \
-            \"id:9000100,phase:1,pass,nolog,t:none,t:lowercase,\
-            setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT|'\"";
+        let tuning = "SecAction \"id:9000100,phase:1,pass,nolog,t:none,tag:'wafi-preset/put',\
+            setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT|'\"\n\
+            SecRule REQUEST_FILENAME \"!@contains ;\" \"id:9000101,phase:1,pass,nolog,t:none,\
+            tag:'wafi-preset/put',chain,ctl:ruleRemoveTargetById=942100;ARGS:q\"\n\
+            \x20 SecRule REQUEST_FILENAME \"@rx ^/search(?:/|$)\" \"t:none,t:normalizePathWin\"\n\
+            SecAction \"id:9000102,phase:1,pass,nolog,t:none,tag:'wafi-preset/strict',\
+            setvar:tx.blocking_paranoia_level=2,setvar:tx.detection_paranoia_level=2,\
+            ctl:ruleRemoveById=920350\"\n\
+            # wafi-preset put host put.example\n\
+            # wafi-preset strict other\n";
         let plain = Waf::load_with(&config, "").unwrap().unwrap();
         let tuned = Waf::load_with(&config, tuning).unwrap().unwrap();
-        assert!(plain.engine.prepared_rule_count() > 20);
-        assert_eq!(
-            tuned.engine.prepared_rule_count(),
-            plain.engine.prepared_rule_count()
-        );
-        let mut on_tuned_host = headers(&[]);
-        on_tuned_host.insert("host", "put.example".parse().unwrap());
-        let elsewhere = headers(&[]);
+        let base = plain.engine.prepared_rule_count();
+        assert!(base > 20, "{base}");
+        assert_eq!(tuned.engine.prepared_rule_count(), base);
+        let put = tuned.engine.preset("put");
+        let strict = tuned.engine.preset("strict");
+        assert!(put.is_some() && strict.is_some() && put != strict);
+        assert_eq!(tuned.engine.prepared_rule_count_for(put), base + 1);
+        assert_eq!(tuned.engine.prepared_rule_count_for(strict), base + 1);
+
+        let host = |name: &str| {
+            let mut headers = headers(&[]);
+            headers.insert("host", name.parse().unwrap());
+            headers
+        };
+        let put_host = host("put.example");
+        let put_host_port = host("PUT.Example:8443");
+        let other_host = host("other.example");
+        let mut no_host = headers(&[]);
+        no_host.remove("host");
+        assert_eq!(tuned.preset(&head("GET", "/", &put_host)), put);
+        assert_eq!(tuned.preset(&head("GET", "/", &put_host_port)), put);
+        assert_eq!(tuned.preset(&head("GET", "/", &other_host)), strict);
+        assert_eq!(tuned.preset(&head("GET", "/", &no_host)), None);
         assert!(
             tuned
-                .check_body(&head("PUT", "/", &on_tuned_host), b"")
+                .check_body(&head("PUT", "/", &put_host), b"")
                 .is_none()
         );
         assert!(
             tuned
-                .check_body(&head("PUT", "/", &elsewhere), b"")
+                .check_body(&head("PUT", "/", &put_host_port), b"")
+                .is_none()
+        );
+        assert!(
+            tuned
+                .check_body(&head("PUT", "/", &other_host), b"")
                 .is_some()
         );
+        assert!(tuned.check_body(&head("PUT", "/", &no_host), b"").is_some());
+        // Paranoia level 2 on the other hosts only.
+        let level = |headers: &HeaderMap| {
+            let tx = tuned.transaction(&head("GET", "/", headers)).unwrap();
+            tx.tx()
+                .iter()
+                .find(|(key, _)| *key == "detection_paranoia_level")
+                .map(|(_, value)| value.to_string())
+        };
+        assert_eq!(level(&other_host).as_deref(), Some("2"));
+        assert_eq!(level(&put_host).as_deref(), Some("1"));
+        assert_eq!(level(&no_host).as_deref(), Some("1"));
     }
 
     fn head<'a>(method: &'a str, uri: &'a str, headers: &'a HeaderMap) -> RequestHead<'a> {

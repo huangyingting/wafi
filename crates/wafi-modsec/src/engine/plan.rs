@@ -15,16 +15,18 @@ pub(super) enum TargetPlan {
     /// From the parsed target, by the resolver.
     Resolver,
     /// `TX:key`: the key as the rule wrote it and as `TX` stores it, and
-    /// where the variables a transaction shares hold it, if they do.
+    /// where the variables a transaction shares hold it, if they do, for
+    /// each initial state (CompiledRuleset::initial_state).
     TxKey {
         key: String,
         lowered: String,
-        position: Option<usize>,
+        positions: Box<[Option<usize>]>,
     },
-    /// Shared TX keys selected by a regex. Local keys are checked at evaluation.
+    /// Shared TX keys selected by a regex, for each initial state. Local keys
+    /// are checked at evaluation.
     TxRegex {
         pattern: crate::variables::KeyRegex,
-        positions: Box<[usize]>,
+        positions: Box<[Box<[usize]>]>,
     },
     /// `REQUEST_HEADERS:key`: the key as the rule wrote it and as the
     /// headers store it.
@@ -90,7 +92,9 @@ impl SharedComparison {
 
 /// The plan of one rule.
 pub(super) struct RulePlan {
-    pub(super) shared_comparison: Option<Box<SharedComparison>>,
+    /// For each initial state, the comparison of its shared TX default;
+    /// empty when there is none in any.
+    shared_comparisons: Box<[Option<Box<SharedComparison>>]>,
     possible_sources: u64,
     pub(super) within_tx_key: Option<Box<str>>,
     /// Union of the width sources for every target. Zero if any target
@@ -227,9 +231,17 @@ const KEEP_ALPHANUMERICS: &[&str] = &[
 ];
 
 impl RulePlan {
-    /// Plan the targets of `rule`. `shared_tx` holds the `TX` variables a
-    /// transaction takes over from the ruleset, if it prepared any.
-    pub(super) fn prepare(rule: &CompiledRule, shared_tx: Option<&HashMapCollection>) -> Self {
+    /// Plan the targets of `rule`. `shared_txs` holds, for each initial
+    /// state, the `TX` variables a transaction takes over from the ruleset,
+    /// if it prepared any.
+    pub(super) fn prepare(rule: &CompiledRule, shared_txs: &[Option<&HashMapCollection>]) -> Self {
+        let mut shared_comparisons: Box<[_]> = shared_txs
+            .iter()
+            .map(|shared_tx| SharedComparison::prepare(rule, *shared_tx))
+            .collect();
+        if shared_comparisons.iter().all(Option::is_none) {
+            shared_comparisons = Box::default();
+        }
         let sources: Vec<_> = rule
             .variables
             .iter()
@@ -252,7 +264,7 @@ impl RulePlan {
                 None
             },
             all_width_sources,
-            shared_comparison: SharedComparison::prepare(rule, shared_tx),
+            shared_comparisons,
             possible_sources: if sources.is_empty() {
                 ALWAYS
             } else {
@@ -267,7 +279,7 @@ impl RulePlan {
             targets: rule
                 .variables
                 .iter()
-                .map(|spec| plan_target(spec, shared_tx))
+                .map(|spec| plan_target(spec, shared_txs))
                 .collect(),
         }
     }
@@ -302,6 +314,12 @@ impl RulePlan {
                 .all(|source| bounds.rules_out_all(widths.collections[source]))
     }
 
+    /// The comparison of the shared TX default of initial state `state`.
+    #[inline]
+    pub(super) fn shared_comparison(&self, state: usize) -> Option<&SharedComparison> {
+        self.shared_comparisons.get(state)?.as_deref()
+    }
+
     /// The plan of the target at `position` in the rule.
     pub(super) fn target(&self, position: usize) -> &TargetPlan {
         self.targets.get(position).unwrap_or(&TargetPlan::Resolver)
@@ -309,27 +327,31 @@ impl RulePlan {
 }
 
 /// Prepare unrestricted key lookups and sparse regex selections on shared TX keys.
-fn plan_target(spec: &VariableSpec, shared_tx: Option<&HashMapCollection>) -> TargetPlan {
+fn plan_target(spec: &VariableSpec, shared_txs: &[Option<&HashMapCollection>]) -> TargetPlan {
     if !spec.exclusions.is_empty() {
         return TargetPlan::Resolver;
     }
-    if let (VariableName::Tx, Some(Selection::Regex(pattern)), Some(shared)) =
-        (spec.name, &spec.selection, shared_tx)
-    {
+    if let (VariableName::Tx, Some(Selection::Regex(pattern))) = (spec.name, &spec.selection) {
         // Keep plans for sparse selections. Broad patterns can use the normal
         // scan without storing another copy of the collection's positions.
         const MAX_POSITIONS: usize = 16;
-        let positions: Vec<_> = shared
-            .entries()
-            .enumerate()
-            .filter(|(_, (key, _))| pattern.is_match(key))
-            .map(|(position, _)| position)
-            .take(MAX_POSITIONS + 1)
+        let positions: Option<Box<[Box<[usize]>]>> = shared_txs
+            .iter()
+            .map(|shared| {
+                let positions: Vec<_> = shared
+                    .iter()
+                    .flat_map(|shared| shared.entries().enumerate())
+                    .filter(|(_, (key, _))| pattern.is_match(key))
+                    .map(|(position, _)| position)
+                    .take(MAX_POSITIONS + 1)
+                    .collect();
+                (positions.len() <= MAX_POSITIONS).then(|| positions.into_boxed_slice())
+            })
             .collect();
-        if positions.len() <= MAX_POSITIONS {
+        if let Some(positions) = positions.filter(|_| shared_txs.iter().any(Option::is_some)) {
             return TargetPlan::TxRegex {
                 pattern: pattern.clone(),
-                positions: positions.into_boxed_slice(),
+                positions,
             };
         }
     }
@@ -340,13 +362,18 @@ fn plan_target(spec: &VariableSpec, shared_tx: Option<&HashMapCollection>) -> Ta
     let lowered = key.to_ascii_lowercase();
     match spec.name {
         VariableName::Tx => {
-            let position = shared_tx
-                .and_then(|tx| tx.find(&lowered))
-                .map(|(position, _)| position);
+            let positions = shared_txs
+                .iter()
+                .map(|shared| {
+                    shared
+                        .and_then(|tx| tx.find(&lowered))
+                        .map(|(position, _)| position)
+                })
+                .collect();
             TargetPlan::TxKey {
                 key,
                 lowered,
-                position,
+                positions,
             }
         }
         VariableName::RequestHeaders => TargetPlan::HeaderKey { key, lowered },
@@ -674,13 +701,13 @@ mod tests {
             .unwrap();
         (0..targets)
             .map(|position| match plan.target(position) {
-                TargetPlan::TxRegex { positions, .. } => format!("tx regex {positions:?}"),
+                TargetPlan::TxRegex { positions, .. } => format!("tx regex {:?}", positions[0]),
                 TargetPlan::Resolver => "resolver".to_string(),
                 TargetPlan::TxKey {
                     key,
                     lowered,
-                    position,
-                } => format!("tx {key} {lowered} {position:?}"),
+                    positions,
+                } => format!("tx {key} {lowered} {:?}", positions[0]),
                 TargetPlan::HeaderKey { key, lowered } => format!("header {key} {lowered}"),
             })
             .collect()

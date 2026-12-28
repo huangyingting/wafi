@@ -386,10 +386,17 @@ fn raw_request(encoded: &str) -> Option<Request> {
 
 /// Drive one corpus stage.
 fn run_stage(m: &ModSecurity, input: &Input) -> Outcome {
+    run_stage_as(m, input, None).0
+}
+
+/// Drive one corpus stage, as `site` says: with its Host header (in place
+/// of the stage's) in a transaction of its preset. Returns the outcome and
+/// the matched data, TX and intervention, the rules of `own` alone.
+fn run_stage_as(m: &ModSecurity, input: &Input, site: Option<AsSite<'_>>) -> (Outcome, String) {
     let request = match &input.encoded_request {
         Some(encoded) => match raw_request(encoded) {
             Some(request) => request,
-            None => return Outcome::default(),
+            None => return Default::default(),
         },
         None => {
             let method = input.method.clone().unwrap_or_else(|| "GET".into());
@@ -419,18 +426,52 @@ fn run_stage(m: &ModSecurity, input: &Input) -> Outcome {
         method,
         uri,
         version,
-        headers,
+        mut headers,
         body,
     } = request;
-    let mut tx = m.new_transaction();
+    let mut tx = m.new_transaction_with_preset(site.and_then(|(_, preset, _)| preset));
+    if let Some((host, _, _)) = site {
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("host"));
+        headers.insert(0, ("Host".into(), host.into()));
+    }
+    let finish = |tx: &wafi_modsec::engine::Transaction| {
+        let Some((_, _, own)) = site else {
+            return (outcome(tx), String::new());
+        };
+        let mut result = outcome(tx);
+        result.ids.retain(|id| own(id));
+        result.log = result
+            .log
+            .lines()
+            .filter(|line| {
+                !line
+                    .split_once("[id \"")
+                    .is_some_and(|(_, id)| !own(id.split('"').next().unwrap_or("")))
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let mut trace = String::new();
+        if let Some(i) = tx.intervention() {
+            trace += &format!("intervention {} {:?}\n", i.status, i.rule_ids);
+        }
+        for d in tx.matched_data() {
+            if d.rule_id.as_deref().is_none_or(own) {
+                trace += &format!("data {:?} {:?} {:?}\n", d.rule_id, d.variable, d.value);
+            }
+        }
+        let mut variables: Vec<_> = tx.tx().iter().collect();
+        variables.sort();
+        trace += &format!("tx {variables:?}\n");
+        (result, trace)
+    };
     if tx.process_uri(&uri, &method, &version).is_err() {
-        return Outcome::default();
+        return Default::default();
     }
     for (k, v) in &headers {
         let _ = tx.add_request_header(k, v);
     }
     if tx.process_request_headers().is_err() {
-        return outcome(&tx);
+        return finish(&tx);
     }
     if !body.is_empty() {
         let _ = tx.append_request_body(&body);
@@ -450,7 +491,7 @@ fn run_stage(m: &ModSecurity, input: &Input) -> Outcome {
     }
     let _ = tx.process_response_body();
     let _ = tx.process_logging();
-    outcome(&tx)
+    finish(&tx)
 }
 
 /// go-ftw's template functions the corpus uses: `{{ "x" | repeat N }}`.
@@ -1086,6 +1127,179 @@ fn stock_crs_blocks_an_attack_at_every_paranoia_level() {
 }
 
 /// Every file under `dir`, depth first, in name order.
+/// A site's host, its actions and its path exclusions (path, `ctl:`s).
+type CorpusSite = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+/// What a stage runs as: a host, its preset, and which rule ids to compare.
+type AsSite<'a> = (&'a str, Option<u16>, &'a dyn Fn(&str) -> bool);
+
+/// Sites tuned every way the gateway tunes them, written both as rules
+/// matching the Host header (the canonical per-request form) and as presets
+/// (`tag:'wafi-preset/<n>'`), between the corpus setup and the CRS rules:
+/// `(hosts, actions, path exclusions)`.
+const CORPUS_SITES: &[CorpusSite] = &[
+    (
+        "pl1.test",
+        "setvar:tx.blocking_paranoia_level=1,setvar:tx.detection_paranoia_level=1,\
+         setvar:tx.inbound_anomaly_score_threshold=3",
+        &[],
+    ),
+    (
+        "pl2.test",
+        "setvar:tx.blocking_paranoia_level=2,setvar:tx.detection_paranoia_level=2,\
+         setvar:'tx.allowed_methods=|GET| |POST|'",
+        &[("/admin", "ctl:ruleRemoveById=920100-920999")],
+    ),
+    (
+        "pl3.test",
+        "setvar:tx.blocking_paranoia_level=3,setvar:tx.detection_paranoia_level=3,\
+         setvar:'tx.allowed_request_content_type=|application/json| |text/plain|',\
+         ctl:ruleRemoveById=920420",
+        &[],
+    ),
+    (
+        "pl4.test",
+        "setvar:tx.inbound_anomaly_score_threshold=10,\
+         ctl:ruleRemoveTargetByTag=attack-sqli;ARGS:id",
+        &[("/api", "ctl:ruleRemoveTargetByTag=attack-xss;ARGS")],
+    ),
+    (
+        "excl.test",
+        "ctl:ruleRemoveById=942100-942999",
+        &[
+            ("/", "ctl:ruleRemoveTargetById=932100;ARGS:cmd"),
+            ("/get", "ctl:ruleRemoveByTag=attack-rce"),
+        ],
+    ),
+];
+
+/// [`CORPUS_SITES`] as rules matching the Host header, or as presets.
+fn corpus_sites(as_presets: bool) -> String {
+    let mut out = String::new();
+    let mut id = 9_000_100;
+    for (n, (host, actions, paths)) in CORPUS_SITES.iter().enumerate() {
+        let scope = |id: u32| {
+            if as_presets {
+                format!("SecAction \"id:{id},phase:1,pass,nolog,t:none,tag:'wafi-preset/{n}'")
+            } else {
+                format!(
+                    "SecRule REQUEST_HEADERS:Host \"@rx ^(?:{})(?::[0-9]+)?$\" \
+                     \"id:{id},phase:1,pass,nolog,t:none,t:lowercase",
+                    host.replace('.', "\\.")
+                )
+            }
+        };
+        out += &format!("{},{actions}\"\n", scope(id));
+        id += 1;
+        for (path, ctls) in *paths {
+            let rule = format!(
+                "SecRule REQUEST_FILENAME \"@beginsWith {path}\" \"t:none,t:normalizePathWin"
+            );
+            if as_presets {
+                out += &format!(
+                    "{},id:{id},phase:1,pass,nolog,tag:'wafi-preset/{n}',{ctls}\"\n",
+                    rule
+                );
+            } else {
+                out += &format!("{},chain,{ctls}\"\n  {rule}\"\n", scope(id));
+            }
+            id += 1;
+        }
+    }
+    out
+}
+
+/// The presets do what the rules matching the Host header did, on the
+/// corpus: every stage runs on one site's host or on its own, in turn, both
+/// ways, and the rules that matched, the log, the matched data, TX and any
+/// intervention are the same, the sites' own rules left out. The engine
+/// mode is set by directive, as a deployment sets it, so that the setup is
+/// prepared, for each preset with its own settings.
+#[test]
+fn site_presets_do_what_host_rules_did_on_the_corpus() {
+    let Some(dir) = crs_dir() else { return };
+    let setup = FTW_SETUP.replace("ctl:ruleEngine=DetectionOnly,\\\n    ", "");
+    assert_ne!(setup, FTW_SETUP);
+    let setup = format!("SecRuleEngine DetectionOnly\n{setup}");
+    let old = load(&dir, &format!("{setup}\n{}", corpus_sites(false)));
+    let new = load(&dir, &format!("{setup}\n{}", corpus_sites(true)));
+    let plain = load(&dir, &setup);
+    // The regression plugins' rules, loaded ahead of CRS, read the request
+    // and write TX: the corpus prepares its setup alone. The shipped
+    // configuration prepares CRS's initialization too (wafi-core's
+    // `presets_do_what_host_rules_did`).
+    let base = plain.prepared_rule_count();
+    assert!(base >= 2, "{base}");
+    assert!(old.prepared_rule_count() <= base);
+    assert_eq!(new.prepared_rule_count(), base);
+    for n in 0..CORPUS_SITES.len() {
+        assert_eq!(
+            new.prepared_rule_count_for(new.preset(&n.to_string())),
+            base + 1,
+            "preset {n}"
+        );
+    }
+    let own = |id: &str| !(id.len() == 7 && id.starts_with("90001"));
+    let root = dir.join("tests/regression/tests");
+    let (mut stages, mut differences) = (0u32, Vec::new());
+    for entry in yaml_files(&root) {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Some(parsed) = wafi_common::yaml::to_json(&text)
+            .ok()
+            .and_then(|v| wafi_common::json::from_value::<TestFile>(v).ok())
+        else {
+            continue;
+        };
+        for t in &parsed.tests {
+            for stage in &t.stages {
+                // Each site's host in turn, and a host none names.
+                let turn = stages as usize % (CORPUS_SITES.len() + 1);
+                let (host, preset) = match CORPUS_SITES.get(turn) {
+                    Some((host, _, _)) => (*host, new.preset(&turn.to_string())),
+                    None => ("localhost", None),
+                };
+                {
+                    stages += 1;
+                    let (a, a_trace) = run_stage_as(&old, &stage.input, Some((host, None, &own)));
+                    let (b, b_trace) = run_stage_as(&new, &stage.input, Some((host, preset, &own)));
+                    if a.ids != b.ids || a.log != b.log || a_trace != b_trace {
+                        differences.push(format!(
+                            "{} {:?} on {host}:\n  host rules {:?}\n{}{}  presets    {:?}\n{}{}",
+                            entry.path().display(),
+                            t.test_id.as_ref().map(scalar),
+                            a.ids,
+                            a.log,
+                            a_trace,
+                            b.ids,
+                            b.log,
+                            b_trace
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("presets against host rules: {stages} stage runs");
+    assert!(stages > 4_000, "{stages}");
+    assert!(
+        differences.is_empty(),
+        "{} differences, the first:\n{}",
+        differences.len(),
+        differences
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
 fn yaml_files(dir: &std::path::Path) -> Vec<std::fs::DirEntry> {
     let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)
         .into_iter()

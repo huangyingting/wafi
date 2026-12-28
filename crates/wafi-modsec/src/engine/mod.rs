@@ -102,6 +102,30 @@ impl ModSecurity {
         tx
     }
 
+    /// Create a new transaction of `preset` (from [`ModSecurity::preset`]):
+    /// it runs the rules of that preset and the rules of none
+    /// ([`ruleset::PRESET_TAG`]). `None` is [`new_transaction`](Self::new_transaction).
+    pub fn new_transaction_with_preset(&self, preset: Option<u16>) -> Transaction {
+        let mut tx =
+            Transaction::with_preset(Arc::clone(&self.ruleset), self.default_status, preset);
+        tx.set_collection_store(Arc::clone(&self.collections));
+        tx
+    }
+
+    /// The number of the preset named `name`, if a rule belongs to it.
+    pub fn preset(&self, name: &str) -> Option<u16> {
+        self.ruleset.preset(name)
+    }
+
+    /// How many of the leading rules of phase 1 a transaction of `preset`
+    /// takes over from the ruleset instead of running them.
+    pub fn prepared_rule_count_for(&self, preset: Option<u16>) -> usize {
+        let state = preset.map_or(0, |preset| usize::from(preset) + 1);
+        self.ruleset
+            .initial_state(state)
+            .map_or(0, transaction::InitialState::prepared_rules)
+    }
+
     /// Get the ruleset.
     pub fn ruleset(&self) -> &CompiledRuleset {
         &self.ruleset
@@ -113,12 +137,11 @@ impl ModSecurity {
     }
 
     /// How many leading phase-1 rules run once, when the rules load, rather
-    /// than for every request (CRS's TX-only initialization). A diagnostic:
-    /// a request-dependent rule that writes TX before them cuts it short.
+    /// than for every request (CRS's TX-only initialization), for a
+    /// transaction of no preset. A diagnostic: a request-dependent rule that
+    /// writes TX before them cuts it short.
     pub fn prepared_rule_count(&self) -> usize {
-        self.ruleset
-            .initial_state()
-            .map_or(0, |state| state.prepared_rules())
+        self.prepared_rule_count_for(None)
     }
 }
 

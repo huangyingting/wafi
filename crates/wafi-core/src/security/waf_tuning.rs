@@ -1,10 +1,20 @@
 //! CRS tuning as SecLang: paranoia level, anomaly threshold, disabled rules,
 //! variable exclusions, allowed methods and content types — globally and per
-//! site (matched on the Host header in phase 1, as CRS documents).
+//! site.
 //!
 //! The generated rules are inserted before the last `[waf] rules` entry (the
 //! CRS rule files), so they run after crs-setup and WaFi's own tuning and
-//! before CRS initialisation reads the values.
+//! before CRS initialisation reads the values, where crs-setup's own
+//! settings are.
+//!
+//! A site's tuning is a preset of the engine (`wafi_modsec`'s `PRESET_TAG`):
+//! the hosts whose rules are the same share one, its rules are tagged with
+//! it, and a request runs the preset of its Host header (`Waf::transaction`).
+//! The engine prepares the rules that only set `TX` once for each preset, so
+//! a site's settings do not make every request run CRS's initialization
+//! again, as a rule matching the Host header before it would. Which host
+//! takes which preset is written into the text as comments ([`PRESET_MAP`]),
+//! so the rules and the map are loaded and compared as one.
 
 use std::fmt::Write;
 
@@ -29,6 +39,16 @@ const GRPC_CONTENT_TYPES: &[&str] = &[
 const CRS_CONTENT_TYPES: &str = "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json|";
 
 const FIRST_ID: u32 = 9_000_100;
+
+/// The comment lines that give a preset its hosts: `# wafi-preset <name>
+/// host <host>`, or `# wafi-preset <name> other` for every host that is
+/// none of the named ones; the name [`NO_PRESET`] for none. A request with
+/// no Host runs no preset, nor does a host no line names when no line says
+/// `other`.
+pub const PRESET_MAP: &str = "# wafi-preset ";
+
+/// The preset name of the hosts that run none.
+pub const NO_PRESET: &str = "-";
 
 fn rule_ref(spec: &str) -> anyhow::Result<String> {
     let valid = |s: &str| !s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit());
@@ -107,11 +127,6 @@ fn token_list(values: &[String], what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn host_regex(hosts: &[String]) -> String {
-    let alternatives: Vec<String> = hosts.iter().map(|h| regex::escape(h)).collect();
-    format!("^(?:{})(?::[0-9]+)?$", alternatives.join("|"))
-}
-
 /// The site a tuning key names: all hostnames of that site.
 fn site_hosts<'a>(config: &'a Config, key: &str) -> anyhow::Result<&'a [String]> {
     config
@@ -124,17 +139,39 @@ fn site_hosts<'a>(config: &'a Config, key: &str) -> anyhow::Result<&'a [String]>
         })
 }
 
+/// The requests a tuning applies to, by their Host header.
+enum Scope {
+    All,
+    Hosts(Vec<String>),
+    /// Requests with a Host that is none of these.
+    NotHosts(Vec<String>),
+}
+
+impl Scope {
+    /// Whether a request whose Host is `host` (`None`: some host no scope
+    /// names) is in scope.
+    fn covers(&self, host: Option<&str>) -> bool {
+        match self {
+            Scope::All => true,
+            Scope::Hosts(hosts) => host.is_some_and(|host| hosts.iter().any(|h| h == host)),
+            Scope::NotHosts(hosts) => !host.is_some_and(|host| hosts.iter().any(|h| h == host)),
+        }
+    }
+}
+
+/// What one tuning does, validated: its `setvar`s and `ctl`s, and its path
+/// exclusions (their `ctl`s and the path pattern).
+#[derive(PartialEq, Eq)]
+struct Body {
+    actions: Vec<String>,
+    paths: Vec<(String, String)>,
+}
+
 struct Gen {
-    id: u32,
-    before: String,
+    units: Vec<(Scope, Body)>,
 }
 
 impl Gen {
-    fn next(&mut self) -> u32 {
-        self.id += 1;
-        self.id - 1
-    }
-
     /// Actions that apply a tuning (setvar and ctl), or none.
     fn actions(tuning: &CrsTuning, proxy_defaults: bool) -> anyhow::Result<Vec<String>> {
         let mut actions = Vec::new();
@@ -185,27 +222,15 @@ impl Gen {
         Ok(actions)
     }
 
-    /// Emit `tuning`, scoped to `hosts` (None: every request; Some with
-    /// `negate`: every host except these).
+    /// Add `tuning` for the requests in `scope`.
     fn emit(
         &mut self,
         tuning: &CrsTuning,
-        hosts: Option<(&[String], bool)>,
+        scope: Scope,
         proxy_defaults: bool,
     ) -> anyhow::Result<()> {
         let actions = Self::actions(tuning, proxy_defaults)?;
-        let scope = |id: u32, extra: &str| match hosts {
-            None => format!("SecAction \"id:{id},phase:1,pass,nolog,t:none{extra}"),
-            Some((hosts, negate)) => format!(
-                "SecRule REQUEST_HEADERS:Host \"{}@rx {}\" \"id:{id},phase:1,pass,nolog,t:none,t:lowercase{extra}",
-                if negate { "!" } else { "" },
-                host_regex(hosts)
-            ),
-        };
-        if !actions.is_empty() {
-            let id = self.next();
-            let _ = writeln!(self.before, "{},{}\"", scope(id, ""), actions.join(","));
-        }
+        let mut paths = Vec::new();
         for exclusion in tuning.exclusions.iter() {
             let Some(path) = &exclusion.path else {
                 continue;
@@ -220,39 +245,165 @@ impl Gen {
             } else {
                 format!("^{}(?:/|$)", regex::escape(trimmed))
             };
-            let ctls = exclusion_ctls(exclusion)?;
-            let id = self.next();
-            match hosts {
-                None => {
-                    // `REQUEST_FILENAME` is already single-decoded by
-                    // `wafi-modsec`'s `RequestData::set_uri`; do NOT run
-                    // `t:urlDecodeUni` a second time, which would turn double-
-                    // encoded `%252e%252e` or IIS `%u002e%u002e` into `..`
-                    // and match the exclusion while upstream routes elsewhere.
-                    let _ = writeln!(
-                        self.before,
-                        "SecRule REQUEST_FILENAME \"!@contains ;\" \"id:{id},phase:1,pass,nolog,t:none,chain,{}\"",
-                        ctls.join(",")
-                    );
-                    let _ = writeln!(
-                        self.before,
-                        "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:normalizePathWin\""
-                    );
-                }
-                Some(_) => {
-                    let _ = writeln!(self.before, "{},chain,{}\"", scope(id, ""), ctls.join(","));
-                    let _ = writeln!(
-                        self.before,
-                        "  SecRule REQUEST_FILENAME \"!@contains ;\" \"t:none,chain\""
-                    );
-                    let _ = writeln!(
-                        self.before,
-                        "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:normalizePathWin\""
-                    );
+            paths.push((exclusion_ctls(exclusion)?.join(","), pat));
+        }
+        if !actions.is_empty() || !paths.is_empty() {
+            self.units.push((scope, Body { actions, paths }));
+        }
+        Ok(())
+    }
+
+    /// The SecLang of the tunings: those of every request as they are, and
+    /// each scoped one once for each preset whose hosts it covers, tagged
+    /// with it, all in the order they were added; then the hosts of each
+    /// preset ([`PRESET_MAP`]).
+    fn render(self) -> String {
+        let mut hosts: Vec<&str> = Vec::new();
+        for (scope, _) in &self.units {
+            if let Scope::Hosts(names) | Scope::NotHosts(names) = scope {
+                for name in names {
+                    if !hosts.contains(&name.as_str()) {
+                        hosts.push(name);
+                    }
                 }
             }
         }
-        Ok(())
+        // The tunings each host's requests run, by position: hosts whose
+        // tunings are the same, in the same order, share a preset; a host
+        // that runs only the tunings of every request takes none.
+        let mut presets: Vec<Vec<usize>> = Vec::new();
+        let mut map = String::new();
+        for host in hosts.iter().map(|h| Some(*h)).chain([None]) {
+            let units: Vec<usize> = (0..self.units.len())
+                .filter(|&i| self.units[i].0.covers(host))
+                .collect();
+            if units.iter().all(|&i| matches!(self.units[i].0, Scope::All)) {
+                // A named host that runs only the tunings of every request
+                // must not take the preset of the others.
+                if let Some(host) = host {
+                    let _ = writeln!(map, "{PRESET_MAP}{NO_PRESET} host {host}");
+                }
+                continue;
+            }
+            let same = |other: &Vec<usize>| {
+                other.len() == units.len()
+                    && other
+                        .iter()
+                        .zip(&units)
+                        .all(|(&a, &b)| self.units[a].1 == self.units[b].1)
+            };
+            let preset = match presets.iter().position(same) {
+                Some(preset) => preset,
+                None => {
+                    presets.push(units);
+                    presets.len() - 1
+                }
+            };
+            let _ = match host {
+                Some(host) => writeln!(map, "{PRESET_MAP}{} host {host}", preset + 1),
+                None => writeln!(map, "{PRESET_MAP}{} other", preset + 1),
+            };
+        }
+        let mut out = String::from("# Generated by wafi-gateway from the security policy.\n");
+        let mut id = FIRST_ID;
+        for (index, (scope, body)) in self.units.iter().enumerate() {
+            if matches!(scope, Scope::All) {
+                render_body(&mut out, &mut id, body, "");
+                continue;
+            }
+            for (preset, units) in presets.iter().enumerate() {
+                if units.contains(&index) {
+                    let tag = format!(
+                        ",tag:'{}{}'",
+                        wafi_modsec::engine::ruleset::PRESET_TAG,
+                        preset + 1
+                    );
+                    render_body(&mut out, &mut id, body, &tag);
+                }
+            }
+        }
+        out.push_str(&map);
+        out
+    }
+}
+
+#[cfg(test)]
+impl Gen {
+    /// The SecLang the tunings were before presets: each once, in order,
+    /// scoped by a rule matching the Host header. The presets must do what
+    /// this does (`presets_do_what_host_rules_did`).
+    fn render_host_rules(self) -> String {
+        let host_regex = |hosts: &[String]| {
+            let alternatives: Vec<String> = hosts.iter().map(|h| regex::escape(h)).collect();
+            format!("^(?:{})(?::[0-9]+)?$", alternatives.join("|"))
+        };
+        let mut out = String::from("# Generated by wafi-gateway from the security policy.\n");
+        let mut id = FIRST_ID;
+        for (scope, body) in &self.units {
+            let (hosts, negate) = match scope {
+                Scope::All => {
+                    render_body(&mut out, &mut id, body, "");
+                    continue;
+                }
+                Scope::Hosts(hosts) => (hosts, ""),
+                Scope::NotHosts(hosts) => (hosts, "!"),
+            };
+            let scoped = |id: u32| {
+                format!(
+                    "SecRule REQUEST_HEADERS:Host \"{negate}@rx {}\" \"id:{id},phase:1,pass,nolog,t:none,t:lowercase",
+                    host_regex(hosts)
+                )
+            };
+            if !body.actions.is_empty() {
+                let _ = writeln!(out, "{},{}\"", scoped(id), body.actions.join(","));
+                id += 1;
+            }
+            for (ctls, pat) in &body.paths {
+                let _ = writeln!(out, "{},chain,{ctls}\"", scoped(id));
+                id += 1;
+                let _ = writeln!(
+                    out,
+                    "  SecRule REQUEST_FILENAME \"!@contains ;\" \"t:none,chain\""
+                );
+                let _ = writeln!(
+                    out,
+                    "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:normalizePathWin\""
+                );
+            }
+        }
+        out
+    }
+}
+
+/// Write `body` as rules numbered from `id`, with `tag` (`,tag:'…'` or
+/// nothing) in each rule's actions.
+fn render_body(out: &mut String, id: &mut u32, body: &Body, tag: &str) {
+    let mut next = || {
+        *id += 1;
+        *id - 1
+    };
+    if !body.actions.is_empty() {
+        let _ = writeln!(
+            out,
+            "SecAction \"id:{},phase:1,pass,nolog,t:none{tag},{}\"",
+            next(),
+            body.actions.join(",")
+        );
+    }
+    for (ctls, pat) in &body.paths {
+        // `REQUEST_FILENAME` is already single-decoded by `wafi-modsec`'s
+        // `RequestData::set_uri`; do NOT run `t:urlDecodeUni` a second time,
+        // which would turn double-encoded `%252e%252e` or IIS `%u002e%u002e`
+        // into `..` and match the exclusion while upstream routes elsewhere.
+        let _ = writeln!(
+            out,
+            "SecRule REQUEST_FILENAME \"!@contains ;\" \"id:{},phase:1,pass,nolog,t:none{tag},chain,{ctls}\"",
+            next()
+        );
+        let _ = writeln!(
+            out,
+            "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:normalizePathWin\""
+        );
     }
 }
 
@@ -290,11 +441,13 @@ pub fn response_directives(policy: &super::policy::Policy) -> String {
 
 /// SecLang implementing `tuning` for the sites in `config`.
 pub fn generate(config: &Config, tuning: &WafTuning) -> anyhow::Result<String> {
-    let mut g = Gen {
-        id: FIRST_ID,
-        before: String::from("# Generated by wafi-gateway from the security policy.\n"),
-    };
-    g.emit(&tuning.global, None, false)?;
+    Ok(units(config, tuning)?.render())
+}
+
+/// The tunings of `config`'s sites, in order.
+fn units(config: &Config, tuning: &WafTuning) -> anyhow::Result<Gen> {
+    let mut g = Gen { units: Vec::new() };
+    g.emit(&tuning.global, Scope::All, false)?;
 
     // Proxy sites get the CRS defaults for methods and content types (the
     // base tuning narrows both to the LLM API's needs) unless tuned.
@@ -326,12 +479,12 @@ pub fn generate(config: &Config, tuning: &WafTuning) -> anyhow::Result<String> {
         if site.hosts.is_empty() {
             // The catch-all proxy site serves every host but the LLM sites'.
             if llm_hosts.is_empty() {
-                g.emit(&defaults, None, true)?;
+                g.emit(&defaults, Scope::All, true)?;
             } else {
-                g.emit(&defaults, Some((&llm_hosts, true)), true)?;
+                g.emit(&defaults, Scope::NotHosts(llm_hosts.clone()), true)?;
             }
         } else {
-            g.emit(&defaults, Some((&site.hosts, false)), true)?;
+            g.emit(&defaults, Scope::Hosts(site.hosts.clone()), true)?;
         }
     }
 
@@ -342,9 +495,9 @@ pub fn generate(config: &Config, tuning: &WafTuning) -> anyhow::Result<String> {
             seen.insert(hosts.as_ptr()),
             "waf.sites names the same site twice ({key})"
         );
-        g.emit(site_tuning, Some((hosts, false)), false)?;
+        g.emit(site_tuning, Scope::Hosts(hosts.to_vec()), false)?;
     }
-    Ok(g.before)
+    Ok(g)
 }
 
 #[cfg(test)]
@@ -584,5 +737,323 @@ mod tests {
         t.sites
             .insert("www.example.com".into(), CrsTuning::default());
         assert!(bad(t).contains("twice"));
+    }
+
+    /// Sites tuned every way a policy can: methods, content types (gRPC),
+    /// paranoia 1 to 4, thresholds, disabled rules, exclusions with and
+    /// without a path, two sites tuned alike, a catch-all site and an LLM
+    /// site, and a global tuning.
+    fn varied() -> (Config, WafTuning) {
+        let mut rpc = site(&["rpc.example.com"], SiteKind::proxy());
+        rpc.grpc = true;
+        let config = Config {
+            sites: vec![
+                site(&["llm.example.com"], SiteKind::new("llm")),
+                site(&["app.example.com", "www.example.com"], SiteKind::proxy()),
+                site(&["strict.example.com"], SiteKind::proxy()),
+                site(&["twin.example.com"], SiteKind::proxy()),
+                site(&["pl3.example.com"], SiteKind::proxy()),
+                site(&["pl4.example.com"], SiteKind::proxy()),
+                rpc,
+                site(&[], SiteKind::proxy()),
+            ],
+            ..Config::default()
+        };
+        let tuning: WafTuning = toml::from_str(
+            r#"
+            anomaly_threshold = 6
+            exclusions = [{ tags = ["attack-rce"], target = "ARGS:cmd", path = "/console" }]
+
+            [sites."app.example.com"]
+            disable_rules = ["942100-942999"]
+            exclusions = [{ tags = ["attack-xss"], target = "ARGS:html", path = "/editor" }]
+
+            [sites."strict.example.com"]
+            paranoia = 2
+            allowed_methods = ["GET"]
+
+            [sites."twin.example.com"]
+            paranoia = 2
+            allowed_methods = ["GET"]
+
+            [sites."pl3.example.com"]
+            paranoia = 3
+            anomaly_threshold = 10
+            allowed_methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
+            exclusions = [{ rules = ["942100"], target = "ARGS:q" }]
+
+            [sites."pl4.example.com"]
+            paranoia = 4
+            anomaly_threshold = 3
+            allowed_content_types = ["application/json", "text/plain"]
+
+            [sites."rpc.example.com"]
+            anomaly_threshold = 20
+            disable_rules = ["920420"]
+            "#,
+        )
+        .unwrap();
+        (config, tuning)
+    }
+
+    /// Everything a request leaves behind in the engine that a caller can
+    /// read: the intervention, the rules that matched, the messages, the
+    /// matched data and TX, without the generated rules' own records (their
+    /// ids differ between the two forms, and a Host rule matches where a
+    /// preset's rule needs no condition).
+    fn trace(
+        waf: &Waf,
+        host: Option<&str>,
+        method: &str,
+        uri: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> String {
+        let mut headers = HeaderMap::new();
+        if let Some(host) = host {
+            headers.insert("host", host.parse().unwrap());
+        }
+        headers.insert("accept", "*/*".parse().unwrap());
+        headers.insert("user-agent", "Mozilla/5.0".parse().unwrap());
+        if let Some(ct) = content_type {
+            headers.insert("content-type", ct.parse().unwrap());
+            headers.insert("content-length", body.len().into());
+        }
+        let head = RequestHead {
+            method,
+            uri,
+            version: "HTTP/1.1",
+            headers: &headers,
+            authority: None,
+            peer: "203.0.113.7:5000".parse().unwrap(),
+        };
+        let mut tx = waf.transaction(&head).unwrap();
+        if tx.intervention().is_none() {
+            tx.append_request_body(body).unwrap();
+            let _ = tx.process_request_body();
+        }
+        let generated = |id: &Option<String>| {
+            id.as_deref()
+                .and_then(|id| id.parse::<u32>().ok())
+                .is_some_and(|id| (FIRST_ID..FIRST_ID + 10_000).contains(&id))
+        };
+        let mut out = String::new();
+        if let Some(i) = tx.intervention() {
+            let _ = writeln!(
+                out,
+                "intervention {} {:?} {:?}",
+                i.status, i.rule_ids, i.log
+            );
+        }
+        let rules: Vec<_> = tx
+            .matched_rules()
+            .iter()
+            .filter(|id| !generated(&Some(id.to_string())))
+            .collect();
+        let _ = writeln!(out, "rules {rules:?}");
+        for m in tx.messages().iter().filter(|m| !generated(&m.rule_id)) {
+            let _ = writeln!(
+                out,
+                "message {:?} {:?} {:?} {:?} {:?}",
+                m.rule_id, m.msg, m.data, m.severity, m.tags
+            );
+        }
+        for d in tx.matched_data().iter().filter(|d| !generated(&d.rule_id)) {
+            let _ = writeln!(out, "data {:?} {:?} {:?}", d.rule_id, d.variable, d.value);
+        }
+        let mut variables: Vec<_> = tx.tx().iter().collect();
+        variables.sort();
+        let _ = writeln!(out, "tx {variables:?}");
+        out
+    }
+
+    /// Requests of every kind GoTestWAF sends, and ordinary ones.
+    const SAMPLES: &[(&str, &str, Option<&str>, &[u8])] = &[
+        ("GET", "/", None, b""),
+        ("GET", "/products?category=books&page=2", None, b""),
+        (
+            "GET",
+            "/?q=1%27%20UNION%20SELECT%20password%20FROM%20users--",
+            None,
+            b"",
+        ),
+        ("GET", "/?id=1--", None, b""),
+        ("GET", "/console?cmd=%3Bcat%20%2Fetc%2Fpasswd", None, b""),
+        ("GET", "/admin?cmd=%3Bcat%20%2Fetc%2Fpasswd", None, b""),
+        ("GET", "/static/..%2f..%2fetc%2fpasswd", None, b""),
+        (
+            "GET",
+            "/?x=%24%7Bjndi%3Aldap%3A%2F%2Fevil%2Fa%7D",
+            None,
+            b"",
+        ),
+        ("GET", "/?name=%7B%7B7*7%7D%7D", None, b""),
+        ("GET", "/?user=*)(uid%3D*", None, b""),
+        ("GET", "/?a=%00b", None, b""),
+        ("HEAD", "/", None, b""),
+        ("OPTIONS", "/", None, b""),
+        (
+            "PUT",
+            "/item/1",
+            Some("application/json"),
+            br#"{"name":"x"}"#,
+        ),
+        ("DELETE", "/item/1", None, b""),
+        (
+            "PATCH",
+            "/item/1",
+            Some("application/json"),
+            br#"{"q":"' OR 1=1--"}"#,
+        ),
+        ("TRACE", "/", None, b""),
+        (
+            "POST",
+            "/search",
+            Some("application/x-www-form-urlencoded"),
+            b"q=hello",
+        ),
+        (
+            "POST",
+            "/search",
+            Some("application/x-www-form-urlencoded"),
+            b"q=1' UNION SELECT password FROM users--",
+        ),
+        (
+            "POST",
+            "/editor",
+            Some("application/x-www-form-urlencoded"),
+            b"html=<script>alert(1)</script>",
+        ),
+        (
+            "POST",
+            "/editor/save",
+            Some("application/x-www-form-urlencoded"),
+            b"html=<script>alert(1)</script>",
+        ),
+        (
+            "POST",
+            "/editor/../admin",
+            Some("application/x-www-form-urlencoded"),
+            b"html=<script>alert(1)</script>",
+        ),
+        (
+            "POST",
+            "/editor;v=1/admin",
+            Some("application/x-www-form-urlencoded"),
+            b"html=<script>alert(1)</script>",
+        ),
+        (
+            "POST",
+            "/api",
+            Some("application/json"),
+            br#"{"user":{"$ne":1},"q":"<img src=x onerror=alert(1)>"}"#,
+        ),
+        (
+            "POST",
+            "/api",
+            Some("text/xml"),
+            b"<a><b>&lt;script&gt;alert(1)&lt;/script&gt;</b></a>",
+        ),
+        (
+            "POST",
+            "/rpc.Service/Call",
+            Some("application/grpc"),
+            b"\x00\x00\x00\x00\x05hello",
+        ),
+        ("POST", "/notes", Some("text/plain"), b"select * from users"),
+    ];
+
+    /// The presets do what the rules matching the Host header did, which
+    /// they replace: for every host, and for requests whose host no site
+    /// names or that have none, the same intervention, matched rules,
+    /// messages, matched data and TX, with user rules before the tuning and
+    /// after it. And each preset keeps CRS's initialization prepared, as a
+    /// rule matching the Host header before it did not.
+    #[test]
+    fn presets_do_what_host_rules_did() {
+        let (config, tuning) = varied();
+        let presets = units(&config, &tuning).unwrap().render();
+        let host_rules = units(&config, &tuning).unwrap().render_host_rules();
+        // Two sites tuned alike share a preset.
+        let lines: Vec<_> = presets
+            .lines()
+            .filter(|l| l.starts_with(PRESET_MAP))
+            .collect();
+        let preset_of = |host: &str| {
+            lines
+                .iter()
+                .find(|l| l.ends_with(&format!(" host {host}")))
+                .map(|l| l.split_whitespace().nth(2).unwrap().to_string())
+        };
+        assert_eq!(
+            preset_of("strict.example.com"),
+            preset_of("twin.example.com")
+        );
+        assert_ne!(
+            preset_of("strict.example.com"),
+            preset_of("pl3.example.com")
+        );
+        assert_eq!(preset_of("llm.example.com").as_deref(), Some(NO_PRESET));
+        assert!(lines.iter().any(|l| l.ends_with(" other")));
+
+        let mut hosts: Vec<Option<&str>> = config
+            .sites
+            .iter()
+            .flat_map(|s| s.hosts.iter().map(|h| Some(h.as_str())))
+            .collect();
+        hosts.extend([
+            Some("unknown.example"),
+            Some("STRICT.Example.com:8443"),
+            Some("pl4.example.com:"),
+            Some("app.example.com."),
+            Some(""),
+            None,
+        ]);
+        // User rules ahead of the tuning (one reads the request and writes
+        // TX, which ends the prepared rules) and behind it.
+        let user = "SecRule ARGS:debug \"@streq 1\" \"id:1001,phase:1,pass,nolog,setvar:tx.debug=1\"\n\
+                    SecRule REQUEST_URI \"@beginsWith /admin\" \"id:1002,phase:1,pass,log,msg:'admin area'\"\n";
+        for (before, after) in [("", ""), (user, ""), ("", user)] {
+            let old = waf_with(&format!("{before}{host_rules}{after}"));
+            let new = waf_with(&format!("{before}{presets}{after}"));
+            for host in &hosts {
+                for (method, uri, ct, body) in SAMPLES {
+                    assert_eq!(
+                        trace(&new, *host, method, uri, *ct, body),
+                        trace(&old, *host, method, uri, *ct, body),
+                        "{host:?} {method} {uri} (user rules before: {}, after: {})",
+                        !before.is_empty(),
+                        !after.is_empty(),
+                    );
+                }
+            }
+        }
+
+        // Every preset's transactions take over all of CRS's initialization,
+        // and its own settings with it.
+        let base = waf_with("").engine().prepared_rule_count();
+        assert!(base > 20, "{base}");
+        let old = waf_with(&host_rules);
+        let new = waf_with(&presets);
+        assert!(old.engine().prepared_rule_count() < base);
+        let actions = |tag: &str| {
+            presets
+                .lines()
+                .filter(|l| l.starts_with("SecAction ") && l.contains(tag))
+                .count()
+        };
+        let global = presets
+            .lines()
+            .filter(|l| l.starts_with("SecAction ") && !l.contains("wafi-preset/"))
+            .count();
+        assert_eq!(new.engine().prepared_rule_count(), base + global);
+        for name in new.engine().ruleset().presets() {
+            let preset = new.engine().preset(name);
+            assert_eq!(
+                new.engine().prepared_rule_count_for(preset),
+                base + global + actions(&format!("'wafi-preset/{name}'")),
+                "preset {name}"
+            );
+        }
     }
 }

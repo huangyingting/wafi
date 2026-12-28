@@ -1,0 +1,23 @@
+# Per-site WAF tuning for `alloc_per_request waf-sites`: several sites tuned
+# differently, as a gateway in front of several applications has them.
+[waf.sites."shop.example"]
+allowed_methods = ["GET", "HEAD", "POST", "PUT", "DELETE"]
+disable_rules = ["920350"]
+exclusions = [
+  { rules = ["942100"], target = "ARGS:q" },
+  { tags = ["attack-xss"], target = "ARGS:html", path = "/editor" },
+]
+
+[waf.sites."app.example"]
+paranoia = 2
+anomaly_threshold = 7
+exclusions = [{ rules = ["932100"], target = "REQUEST_COOKIES:prefs", path = "/settings" }]
+
+[waf.sites."api.example"]
+allowed_content_types = ["application/json", "application/grpc"]
+anomaly_threshold = 10
+disable_rules = ["921100-921999"]
+
+[waf.sites."admin.example"]
+paranoia = 3
+allowed_methods = ["GET", "POST"]

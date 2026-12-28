@@ -439,6 +439,10 @@ pub struct Transaction {
     /// asked for `TX` to write to. Only then is the transaction in the state
     /// the ruleset's [`InitialState`] was prepared from.
     untouched: bool,
+    /// The transaction's initial state: 0 for no preset, else its preset's
+    /// number plus one (CompiledRuleset::initial_state). Rules of another
+    /// preset do not run.
+    state: usize,
     /// The widths of the request's collections as the current phase found them.
     widths: Widths,
 }
@@ -609,6 +613,19 @@ impl Transaction {
 
     /// Create a new transaction.
     pub fn new(ruleset: Arc<CompiledRuleset>, default_status: u16) -> Self {
+        Self::with_preset(ruleset, default_status, None)
+    }
+
+    /// Create a new transaction of `preset` (a number from
+    /// [`CompiledRuleset::preset`]): it runs the rules of that preset and
+    /// the rules of none ([`super::ruleset::PRESET_TAG`]). A number no rule
+    /// has runs only the rules of none.
+    pub fn with_preset(
+        ruleset: Arc<CompiledRuleset>,
+        default_status: u16,
+        preset: Option<u16>,
+    ) -> Self {
+        let state = preset.map_or(0, |preset| usize::from(preset) + 1);
         let mut request = RequestData::new();
         request.started = Some(Instant::now());
         request.unique_id = generate_unique_id(since_epoch());
@@ -646,10 +663,11 @@ impl Transaction {
             running_rule: None,
             expanding_rule_text: std::cell::Cell::new(false),
             controls: TransactionControls::default(),
-            matched_data: MatchDataLog::default(),
+            matched_data: MatchDataLog::of_state(state),
             setvar_effects: Vec::new(),
             record_setvar_effects: false,
             untouched: true,
+            state,
             widths: Widths::default(),
         }
     }
@@ -1373,7 +1391,7 @@ impl Transaction {
         // where those rules stand. A caller that wants the `setvar` effects
         // gets them from the rules themselves.
         let initial = ruleset
-            .initial_state()
+            .initial_state(self.state)
             .filter(|_| phase == Phase::RequestHeaders && untouched && !self.record_setvar_effects);
         let mut values = ValueCache::take();
         if let Some((generation, slots)) = ruleset.cross_cache() {
@@ -1482,15 +1500,20 @@ impl Transaction {
             // this transaction. Skip it as though it were not in the ruleset --
             // including its chain links, which cannot fire without their
             // starter. A removal selects a chain by its starter: the id or a
-            // tag of a link takes nothing out of a chain that is running.
+            // tag of a link takes nothing out of a chain that is running. A
+            // rule of another preset (super::ruleset::PRESET_TAG) is not in
+            // this transaction's rules either.
             if !chain_state.in_chain
-                && self.controls.removes_rules()
-                && self.controls.removes_rule(
-                    rule.id_number,
-                    rule.tag_bloom,
-                    rule.tags(),
-                    rule.metadata.msg.as_deref(),
-                )
+                && (rule
+                    .preset
+                    .is_some_and(|preset| usize::from(preset) + 1 != self.state)
+                    || self.controls.removes_rules()
+                        && self.controls.removes_rule(
+                            rule.id_number,
+                            rule.tag_bloom,
+                            rule.tags(),
+                            rule.metadata.msg.as_deref(),
+                        ))
             {
                 if rule.is_chain {
                     chain_state.reset();
@@ -1521,12 +1544,15 @@ impl Transaction {
             // Evaluate rule
             let plan = plans.get(idx);
             let comparison = plan
-                .and_then(|plan| plan.shared_comparison.as_deref())
+                .and_then(|plan| plan.shared_comparison(self.state))
                 .filter(|comparison| {
                     !chain_state.in_chain
-                        && self.ruleset.initial_state().is_some_and(|initial| {
-                            self.tx.uses_default(initial.tx(), comparison.position)
-                        })
+                        && self
+                            .ruleset
+                            .initial_state(self.state)
+                            .is_some_and(|initial| {
+                                self.tx.uses_default(initial.tx(), comparison.position)
+                            })
                         && !(self.controls.removes_targets()
                             && (self.controls.has_target_removals(rule.id.as_deref())
                                 || self.controls.may_remove_targets_by_tag(rule.tag_bloom)
@@ -2397,13 +2423,20 @@ impl Transaction {
                 Some(TargetPlan::TxKey {
                     key,
                     lowered,
-                    position,
-                }) => resolver.visit_tx_key(key, lowered, *position, each),
+                    positions,
+                }) => resolver.visit_tx_key(
+                    key,
+                    lowered,
+                    positions.get(self.state).copied().flatten(),
+                    each,
+                ),
                 Some(TargetPlan::TxRegex { pattern, positions }) => resolver.visit_tx_regex(
                     spec,
                     pattern,
-                    positions,
-                    self.ruleset.initial_state().map(|state| state.tx()),
+                    positions.get(self.state).map_or(&[], |positions| positions),
+                    self.ruleset
+                        .initial_state(self.state)
+                        .map(|state| state.tx()),
                     each,
                 ),
                 Some(TargetPlan::HeaderKey { key, lowered }) => {

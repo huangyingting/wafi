@@ -14,6 +14,7 @@
 //! ```text
 //! cargo run --release -p wafi-gateway --example alloc_per_request -- <mode> [requests]
 //!   mode: plain | waf-get | waf-json      (WAF: the shipped config + CRS, PL1)
+//!       | waf-sites    (waf-get with five sites, four tuned: alloc_sites.toml)
 //! ```
 //!
 //! Instructions per request, or allocations by call site: run it under
@@ -135,7 +136,7 @@ fn main() {
     let mode = args.next().unwrap_or_else(|| "waf-get".into());
     let requests: u64 = args.next().map_or(10_000, |n| n.parse().unwrap());
     let request: Vec<u8> = match mode.as_str() {
-        "plain" | "waf-get" => b"GET /products?category=books&page=2&sort=price HTTP/1.1\r\n\
+        "plain" | "waf-get" | "waf-sites" => b"GET /products?category=books&page=2&sort=price HTTP/1.1\r\n\
             Host: shop.example\r\n\
             User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n\
             Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n\
@@ -167,21 +168,33 @@ fn main() {
             repo("third_party/coreruleset/rules/*.conf"),
         ],
     });
+    let site = |host: &str| Site {
+        hosts: vec![host.into()],
+        kind: SiteKind::proxy(),
+        upstreams: vec![format!("http://127.0.0.1:{up}")],
+        waf: Some(if mode == "plain" {
+            WafMode::Off
+        } else {
+            WafMode::Block
+        }),
+        ..Default::default()
+    };
     let mut config = Config {
         waf,
-        sites: vec![Site {
-            hosts: vec!["shop.example".into()],
-            kind: SiteKind::proxy(),
-            upstreams: vec![format!("http://127.0.0.1:{up}")],
-            waf: Some(if mode == "plain" {
-                WafMode::Off
-            } else {
-                WafMode::Block
-            }),
-            ..Default::default()
-        }],
+        sites: vec![site("shop.example")],
         ..Config::default()
     };
+    if mode == "waf-sites" {
+        for host in [
+            "app.example",
+            "api.example",
+            "admin.example",
+            "static.example",
+        ] {
+            config.sites.push(site(host));
+        }
+        config.security.policy_file = Some(repo("crates/wafi-gateway/examples/alloc_sites.toml"));
+    }
     config.edge.requests_per_minute_per_ip = u32::MAX;
     config.edge.max_connections_per_ip = 1 << 20;
 
