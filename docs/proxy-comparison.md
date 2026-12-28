@@ -97,6 +97,20 @@ of verdicts). SafeLine (semantic analysis) almost never blocks legitimate
 traffic and misses much, including every Log4Shell variant. How each works
 and what WaFi takes from them: [waf-competitors.md](waf-competitors.md).
 
+**Azure Application Gateway WAF_v2** (DRS 2.1, one paid test on rig 4;
+details in [evaluation.md](evaluation.md), "Azure Application Gateway WAF"):
+
+| | WaFi CRS 4.32 | WaFi CRS 3.3.2 | App Gateway DRS 2.1 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: |
+| BlazeHTTP attacks blocked (403) | 78.1% | 73.9% | **79.0%** | 71.1% |
+| BlazeHTTP benign blocked | 15.1% | 12.7% | 26.4% | **6.0%** |
+| GoTestWAF score | **64.0** | 50.6 | 54.1 | 50.6 |
+| evasions reaching the backend (of 165) | **5** | 10 | 24 | 21 |
+| CVE PoCs stopped (of 35) | **32** | 23 | 29 | 21 |
+| attack after 136 KB of a JSON or form body | refused (400) | refused (400) | **passed (200)** | refused (400) |
+| BlazeHTTP average ms a request | **10.4** | 11.1 | 126 | 46.5 |
+| h2spec failures (of 147) | **0** | – | 26 | – |
+
 **Where WaFi does not lead in this run:**
 - Memory per idle TLS connection: 16.7–17.2 KiB against nginx's 14.9–16.1
   and HAProxy's 15.4–15.9 (Envoy 21, Caddy 44–48).

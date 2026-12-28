@@ -423,6 +423,197 @@ methods and content types CRS allows by default.
     (bisected on the start offset). Likely `t:utf8toUnicode` cutting the
     value short. 4 samples.
 
+### Azure Application Gateway WAF (2026-12-28, rig 4; a paid test, approved once)
+
+Azure's own gateway and WAF beside WaFi and nginx + ModSecurity, every
+engine of a scenario on one rig (`scripts/bench/azure-waf/`: `appgw.sh`
+creates and deletes the gateway, `engine.sh` makes it a `bench-proxy`
+engine, `run.sh` runs the scenarios, `limits.sh` probes large bodies,
+`summary.py` writes the tables below). Raw results, per-sample statuses and
+the gateway's metrics: `~/wafi-work/reports/eval/appgw-20261228/`.
+
+**Setup.**
+- **The gateway:** Application Gateway **WAF_v2**, southeastasia,
+  autoscale 2–10 instances, HTTP/2 on, an HTTPS listener (self-signed RSA
+  2048 certificate for `bench.test`) on a **private frontend** (10.0.250.10,
+  a subnet of the rigs' VNet; the public IP WAF_v2 requires had no listener
+  and its NSG admitted nothing from the internet), backend: rig 4's bench
+  nginx (`10.0.0.42:8080`), the same upstream as every engine.
+- **The WAF policy:** managed **DRS 2.1** (CRS 3.3.2-based plus Microsoft's
+  own rules), prevention, anomaly scoring, request body inspection on, body
+  limit 2,000 KB and file upload limit 4,000 MB (Azure's maxima); the body
+  *inspection* limit stayed at its default, 128 KB; bot manager off.
+- **Reaching it:** for the efficacy and protocol scenarios, `appgw-waf` is an
+  L4 passthrough (HAProxy in TCP mode) on the proxy machine, so the scripts
+  ran unchanged (TLS, HTTP/2 and the WAF are the gateway's). The capacity
+  run went straight to the private frontend (`TARGET_OVERRIDE`).
+- **The others:** wafi-gateway `b432894` (binary `03895fb6`) and nginx 1.24 +
+  libmodsecurity 3.0.12, each with CRS 4.32 (`-waf`) and with **CRS 3.3.2**
+  (`-waf33`, DRS 2.1's base), PL1, threshold 5, with the request body checks
+  200002–200004.
+- **Not run:** no flood, DoS or attack-resilience scenario (`exhaust`,
+  `slowhttp`, HTTP/2 floods): Microsoft's penetration-testing rules forbid
+  DoS testing even of your own resources
+  (learn.microsoft.com/azure/security/fundamentals/pen-testing).
+- **Cost:** the gateway ran from about 06:26 to 09:00 UTC (about 2.6 h,
+  billing from provisioning). Retail prices (southeastasia, WAF v2): fixed
+  US$0.468/h, capacity unit US$0.0144/h; autoscale's 2-instance minimum
+  reserves about 20 capacity units and the peak was 23.6, so about
+  US$1.2 fixed + US$0.8 capacity units, **about US$2** (an estimate from
+  the hours and prices; the billing export lags by a day).
+
+#### GoTestWAF
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| score | 54.1 | 63.97 | 50.59 | 63.92 | 50.56 |
+| true-positive / true-negative | 51.19 / 36.88 | 48.87 / 92.91 | 40.09 / 76.6 | 48.65 / 92.91 | 39.97 / 76.6 |
+
+#### BlazeHTTP (judged by 403)
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| attacks blocked | 79.03% | 78.12% | 73.86% | 78.12% | 71.12% |
+| benign blocked | 26.38% | 15.05% | 12.7% | 14.98% | 5.95% |
+| average ms a request | 126.33 | 10.41 | 11.05 | 57.44 | 46.54 |
+
+#### E3 production mix
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| legitimate refused (method policy apart) | 16 | 16 | 17 | 16 | 17 |
+| attacks blocked | 23 of 26 | 24 of 26 | 23 of 26 | 24 of 26 | 23 of 26 |
+
+#### E5/E6 evasion (165 attacks)
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| reached the backend | 24 | 5 | 10 | 6 | 21 |
+| detected (403) | 140 | 140 | 135 | 138 | 123 |
+
+#### Datasets
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| E9 payloads stopped | 62.5% | 59.8% | 55.1% | 58.9% | 54.5% |
+| E9 payloads in headers stopped | 22.2% | 24.2% | 21.7% | 24.0% | 21.4% |
+| CSIC 2010 anomalous stopped | 32.4% | 35.5% | 31.9% | 35.5% | 31.9% |
+| CSIC 2010 normal blocked | 0.1% | 4.8% | 0.0% | 4.8% | 0.0% |
+| E10 CVE PoCs stopped | 29 of 35 | 32 of 35 | 23 of 35 | 32 of 35 | 21 of 35 |
+| E10 benign look-alikes blocked | 2 of 6 | 1 of 6 | 1 of 6 | 1 of 6 | 1 of 6 |
+| E16 HttpParams attacks stopped | 98.4% | 98.5% | 97.7% | – | – |
+| E16 HttpParams normal blocked | 0.0% | 0.0% | 0.0% | – | – |
+
+#### E14 WAFFLED (32 bypass shapes)
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| reached a framework parsed | 0 | 0 | 0 | 4 | 13 |
+
+#### E13 nemesida waf-bypass
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| attacks let through | 2957 | 1762 | 3966 | 1772 | 4710 |
+| benign blocked | 6 | 9 | 0 | 9 | 0 |
+
+#### E15 SQLi mutation
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| autospear: bypass found | 0 of 30 | 2 of 21 | 2 of 21 | – | – |
+| wafamole: bypass found | 5 of 30 | 5 of 21 | 5 of 21 | – | – |
+
+#### Capacity (production mix, from 500 req/s up)
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| p99 ≤ 50 ms, req/s | 0 | 7266 | – | 0 | – |
+
+#### Protocol
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| h2spec failed (of 147) | 26 | 0 | – | 26 | – |
+| smuggle.py probes: verdicts | forwarded-raw 2, normalised 6, pipelined 2, rejected 34 | normalised 1, rejected 43 | – | forwarded-raw 1, normalised 3, rejected 40 | – |
+| smuggler default: potential desyncs / refused | 0 / 76 of 134 | 0 / 134 of 134 | – | 0 / 91 of 134 | – |
+| smuggler exhaustive: potential desyncs / refused | 0 / 331 of 668 | 0 / 668 of 668 | – | 0 / 340 of 668 | – |
+| testssl: high / medium / low findings | 0 / 1 / 7 | 0 / 0 / 0 | – | 0 / 1 / 2 | – |
+
+#### Large bodies (status)
+
+| | App Gateway DRS 2.1 | WaFi CRS 4.32 | WaFi CRS 3.3.2 | nginx CRS 4.32 | nginx CRS 3.3.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| form, attack after 0 KiB | 403 | 403 | – | 403 | – |
+| form, attack after 8 KiB | 403 | 403 | – | 403 | – |
+| form, attack after 64 KiB | 403 | 403 | – | 403 | – |
+| form, attack after 120 KiB | 403 | 403 | – | 403 | – |
+| form, attack after 136 KiB | 200 | 400 | – | 400 | – |
+| form, attack after 256 KiB | 200 | 400 | – | 400 | – |
+| form, attack after 1024 KiB | 200 | 400 | – | 400 | – |
+| form, attack after 1900 KiB | 200 | 400 | – | 400 | – |
+| form, attack after 2100 KiB | 403 | 400 | – | 400 | – |
+| json, attack after 0 KiB | 403 | 403 | – | 403 | – |
+| json, attack after 8 KiB | 403 | 403 | – | 403 | – |
+| json, attack after 64 KiB | 403 | 403 | – | 403 | – |
+| json, attack after 120 KiB | 403 | 403 | – | 403 | – |
+| json, attack after 136 KiB | 200 | 400 | – | 400 | – |
+| json, attack after 256 KiB | 200 | 400 | – | 400 | – |
+| json, attack after 1024 KiB | 200 | 400 | – | 400 | – |
+| json, attack after 1900 KiB | 200 | 400 | – | 400 | – |
+| json, attack after 2100 KiB | 403 | 400 | – | 400 | – |
+| multipart, attack after 1024 KiB | 403 | 403 | – | 403 | – |
+| multipart, attack after 10240 KiB | 403 | 403 | – | 403 | – |
+| multipart, attack after 102400 KiB | 403 | 413 | – | 413 | – |
+
+**Reading the tables.**
+- **Rule set against engine.** With the same CRS, WaFi and nginx +
+  ModSecurity agree within a point on detection (as everywhere in this
+  evaluation); DRS 2.1 is closest to the CRS 3.3.2 columns. Against those,
+  App Gateway detects more (BlazeHTTP 79.0% vs 73.9%, payloads 62.5% vs
+  55.1%, CVE PoCs 29 vs 23; every one of the 30 SQL injection seeds blocked
+  before mutation) and blocks far more legitimate traffic (BlazeHTTP 26.4%
+  vs 12.7% and 6.0%; GoTestWAF's benign set 36.9% passed vs 76.6%): Microsoft's
+  rules add detection and false positives alike. CRS 4.32 on WaFi comes
+  within a point of App Gateway's detection (78.1% vs 79.0%) with 15.1%
+  benign blocked against 26.4%.
+- **Evasions:** 24 of 165 reached the backend through App Gateway, 5
+  through WaFi with CRS 4.32 and 10 with CRS 3.3.2.
+- **Large bodies:** App Gateway inspects the first 128 KB of a body: an
+  attack after 136 KB of a form or JSON body **passed (200)** up to its
+  2,000 KB body limit, beyond which it refused (403). WaFi and nginx refuse
+  such bodies (400: `SecRequestBodyNoFilesLimit` 128 KiB with 200002), and
+  WaFi refuses a 100 MB upload (413, its body limit). App Gateway inspected a
+  form field after a file of up to 100 MB in a multipart body.
+- **Latency:** BlazeHTTP's average per request through App Gateway was 126
+  ms against 10 ms for WaFi and 57 ms for nginx (the same client, one rig;
+  the gateway's path adds a VNet hop and the passthrough). In the capacity
+  run App Gateway did not meet the 50 ms p99 SLO at the first step, 500
+  req/s (p50 9.6 ms, p99 221 ms; 625 req/s: p99 303 ms), so its capacity
+  reads 0 from 500 up; a lower start was not measured. WaFi held 7,266
+  req/s within the SLO; nginx + ModSecurity also missed it at 500 req/s.
+  Autoscale reached 23.6 capacity units at its peak.
+- **Protocol:** App Gateway fails the same 26 h2spec cases as nginx (WaFi
+  0), forwards 2 of the smuggling probes raw where WaFi forwards none, and
+  shows no smuggler desync; testssl finds one medium (no security headers)
+  and seven low items.
+
+**Open (for the lead; not analysed here):**
+- **BlazeHTTP's official mode** gives WaFi 1.22% detection and 0.06% false
+  positives: its calibration probe (a GET whose query holds raw `"`, `<`,
+  `>`) is answered 400 by WaFi's HTTP parser, even without the WAF, so the
+  binary counts only 400s as blocks. The block-by-403 rows above are the
+  comparable ones.
+- **Why App Gateway blocks so much legitimate traffic** (BlazeHTTP 26.4%,
+  GoTestWAF 36.9% of the benign set passed): diagnostics were off (Log
+  Analytics is paid), so the rules are unknown; the per-sample statuses are
+  kept (`blazehttp-appgw-status.txt`: 24,594 × 200, 9,282 × 403, 1 × 400).
+- **WaFi with CRS 3.3.2 blocks 12.7% of BlazeHTTP's benign set against
+  nginx's 6.0%** with the same rules (CRS 4.32: equal). A local engine replay
+  (`replay_raw`) of the same set with CRS 3.3.2 gives 8.75%, closer to nginx;
+  the gateway path adds the rest (920420 matched 3,657 times on the rig
+  against 1,438 for nginx). Not explained yet.
+
 ### WAFs without the CRS: open-appsec and SafeLine (2026-12-28, rig 7)
 
 Two free WAFs that detect without the OWASP CRS, installed on the rig's

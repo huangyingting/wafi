@@ -1,4 +1,5 @@
-//! Pure Rust port of libinjection v4.0.2 for SQLi and XSS detection.
+//! Pure Rust port of libinjection 4.0.3 (v4.0.2 plus the GHSA-r97g-xfh2-h3jj
+//! fix) for SQLi and XSS detection.
 //!
 //! `sqli` ports `libinjection_sqli.c` and `xss` ports `libinjection_xss.c` with
 //! the HTML5 tokenizer it runs on (`html5`, from `libinjection_html5.c`). The
