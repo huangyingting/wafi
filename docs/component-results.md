@@ -153,6 +153,44 @@ Prometheus buckets the API exposes and an exact `_sum`.
   stall; redis-rs hit its own timeout the same way under the same load.
 - **Rejected**: a caller-driven connection (lost write batching: much
   slower at 16 tasks); SIMD CRLF search (lines are a few bytes).
+- **Portable SHA-1 at 1 KiB and up (#127), still 1–2% behind the `sha1`
+  crate on Neoverse N1 and Ice Lake** (64 KiB: 1.017–1.024×; at 16–64 B we
+  are 10–36% faster everywhere, and on Zen 4 at every size). Quiet Spot VMs,
+  2026-12-28, best of two runs. Three attempts, all reverted:
+  - the schedule four words at a time, as the crate computes it (so LLVM
+    vectorises it): Arm unchanged (1.000×), Ice Lake and Zen 4 2–6% slower;
+  - the round constant added to four words at once: more instructions on
+    x86-64 (1.465M against 1.424M at 64 KiB);
+  - the crate's whole lane structure (`[u32; 4]` words, rounds in groups of
+    four): Arm 1.021× → 1.017×, within noise; Ice Lake 3–4% slower at
+    16–64 B.
+  The gap is not the schedule. On Arm the CPU's SHA-1 instructions are the
+  path anyway (0.32–0.46× the crate); the portable rounds run there only
+  with `WAFI_SIMD=portable`.
+
+### Byte search (`wafi_common::find`, replacing memchr)
+
+The portable path (`WAFI_SIMD=portable`; every CPU without SSE2/AVX2/NEON
+kernels) searched a word at a time with a branch a word: about 1.4
+instructions a byte. From 40 bytes it now does four words a round with
+one branch for 32 bytes, checking the first word alone so a match near the
+start costs nothing more. Needles with the top bit set (the stand-in
+check's 0xEF) skip words with no top bit on one OR and one AND a word.
+
+| Portable path, ns (old → new) | Neoverse N1 | Ice Lake | Zen 4 |
+| --- | --- | --- | --- |
+| absent byte, 1 KiB | 131.6 → 100.1 | 113.5 → 54.9 | 115.2 → 44.7 |
+| absent byte, 64 KiB | 8,220 → 6,210 | 7,250 → 3,340 | 7,230 → 2,530 |
+| `byte_iter` absent 0xEF, 4 KiB | 455.5 → 149.6 | 384.9 → 142.5 | 426.3 → 129.7 |
+| `byte_iter` absent ASCII, 4 KiB | 521.4 → 393.5 | 385.9 → 211.5 | 429.3 → 165.3 |
+| absent byte, 16 B | 5.3 → 4.7 | 3.8 → 4.1 | 3.7 → 3.9 |
+| match near the start, 64 B | 2.5 → 2.4 | 2.9 → 2.7 | 2.8 → 3.2 |
+
+Instructions (callgrind, x86-64 portable): 1 KiB absent 1,704 → 826; 4 KiB
+absent 0xEF 5,695 → 1,919 (0.47 a byte). The 16 B row pays the one length
+compare that chooses the path (66 → 69 instructions). The SIMD paths are
+unchanged; against memchr they still trail on 16–64 B absent searches and
+on `byte_iter` counting spaces (pre-existing).
 
 ## JSON Schema (`json_schema`)
 
