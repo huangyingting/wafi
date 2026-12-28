@@ -7,6 +7,13 @@ same message model, is judged by the same semantic rules and limits, and is
 served by the same router**. What differs between versions is only the
 wire: framing, header compression, multiplexing and the transport.
 
+Two crates: `wafi-http-types` holds layer L0 (the message model and the
+body traits, `body` and `body::util`), and `wafi-http` everything above it,
+re-exporting the model (`wafi_http::types`, and the common types at its
+root). Code names them by their own names; the replaced crates' names
+(`http`, `http-body`, `http-body-util`) are used only by tests and the
+comparison workspaces that need the originals (`http1`, `http-orig`).
+
 ## Layers
 
 ```
@@ -28,8 +35,8 @@ wire: framing, header compression, multiplexing and the transport.
         │ huffman (HPACK and QPACK share the code)                     │    ::huffman
         ├──────────────────────────────────────────────────────────────┤
   L0    │ message model: Request, Response, Uri, HeaderMap, HeaderName,│  wafi-http-types
-        │ HeaderValue, Method, StatusCode, Version, Extensions         │  (used as `http`)
-        │ body traits: Body, Frame, SizeHint; Full, Empty, Limited ... │  wafi-http-body(-util)
+        │ HeaderValue, Method, StatusCode, Version, Extensions         │  (re-exported by wafi-http)
+        │ body traits: Body, Frame, SizeHint; Full, Empty, Limited ... │  wafi-http-types::body
         └──────────────────────────────────────────────────────────────┘
   transport: TCP (+ rustls, ALPN h2 / http/1.1) for h1 and h2; QUIC (quinn + rustls) for h3
 ```
@@ -129,8 +136,8 @@ Behaviour that changed when h1 and h2 moved onto the shared rules
 
 ## How it is proven
 
-- L0: differential tests against the replaced `http`/`http-body` crates
-  (`crates/wafi-http-types/tests`, `crates/wafi-http-body*/tests`).
+- L0: differential tests against the replaced `http`, `http-body` and
+  `http-body-util` crates (`crates/wafi-http-types/tests`).
 - L1: fuzz targets per codec; HPACK/QPACK against their RFC examples.
 - L2: `crates/wafi-http/tests/cross_version.rs`. One table of 20
   requests goes through the h1, h2 and h3 servers, each written in that

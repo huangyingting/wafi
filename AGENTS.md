@@ -17,7 +17,8 @@ Spot GPU LLM service for Asia (README.md); the gateway grew into the product.
 | --- | --- |
 | `wafi-common` | in-house replacements: codecs, a bounded cache (S3-FIFO), metrics, YAML, Unicode (NFC/NFD/NFKC/UTS #39 skeletons/IDNA), ECMA-262 regex checker, SIMD level selection (`simd`), httpdate/glob/rand/ct_eq |
 | `wafi-core` | gateway core: proxy, static files, WAF glue, TLS/ACME, edge security, JSON + JSON Schema, Redis/DNS clients, MaxMind reader, L4 protocol inspectors (PostgreSQL, MySQL, Redis, SSH) |
-| `wafi-http` | in-house HTTP/1.1 & HTTP/2 server and client stack, router, WHATWG URL parser, SSE, headers, and body framing (replaced `hyper`, `reqwest`, `tower`, `tower-http`) |
+| `wafi-http-types` | the HTTP message model (Request, Response, Uri, headers, Method, StatusCode, Version, Extensions) and the body traits (`body`, `body::util`); replaced `http`, `http-body`, `http-body-util` |
+| `wafi-http` | in-house HTTP/1.1, HTTP/2 and HTTP/3 codecs and server/client drivers on shared semantics and limits, router, WHATWG URL parser, SSE, WebSocket (replaced `hyper`, `h2`, `h3`, `reqwest`, `tower`, `tower-http`); re-exports the model (docs/http-architecture.md) |
 | `wafi-modsec` | the WAF engine: SecLang parser, ModSecurity v3.0.19 semantics, operators, transformations, libinjection port |
 | `wafi-inspect` | the request analysis IR, stages and cascade, and the request/body parsers wafi-modsec uses (moved from wafi-modsec, `src/model`, `src/bytes.rs`, `src/xml.rs`: edit them there) |
 | `wafi-runtime` | the compute pool (priorities, per-key fairness, deadlines, admission, reserved lanes, batching), per-request arenas, the stage result cache |
