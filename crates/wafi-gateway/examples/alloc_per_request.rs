@@ -13,7 +13,8 @@
 //!
 //! ```text
 //! cargo run --release -p wafi-gateway --example alloc_per_request -- <mode> [requests]
-//!   mode: plain | waf-get | waf-json      (WAF: the shipped config + CRS, PL1)
+//!   mode: plain | waf-get | waf-json | waf-sites | waf-large (a body inspected off the core)
+//!         (WAF: the shipped config + CRS, PL1)
 //!       | waf-sites    (waf-get with five sites, four tuned: alloc_sites.toml)
 //! ```
 //!
@@ -154,6 +155,19 @@ fn main() {
             )
             .into_bytes();
             r.extend_from_slice(body);
+            r
+        }
+        "waf-large" => {
+            // A form over edge.waf_offload_bytes (16 KiB): inspected off the
+            // connection's core.
+            let body: String = (0..1200).map(|i| format!("field{i}=value{i}&")).collect();
+            let mut r = format!(
+                "POST /api/forms HTTP/1.1\r\nHost: shop.example\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64)\r\n\
+                 Accept: */*\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(body.as_bytes());
             r
         }
         other => panic!("unknown mode {other}"),

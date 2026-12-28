@@ -3313,7 +3313,7 @@ where
                         return "closed:message_rate";
                     }
                 }
-                let judged = message_violation(&inspect, &head, &message, &waf_offload(&app, ctx.ip)).await;
+                let judged = message_violation(&inspect, &head, &message, &waf_offload(app, ctx.ip)).await;
                 let Ok(violation) = judged else {
                     // The WAF's threads were busy: block mode refuses the
                     // message (try again later), detect mode lets it pass.
