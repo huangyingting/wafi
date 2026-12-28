@@ -27,7 +27,56 @@ scripts/bench/verify-vm.sh delete wafcmp
 
 ## Results
 
-2026-12-26, after the multi-literal matcher (`4a7178e`). µs per request, median of 5 rounds (range in brackets), one CPU. All three engines gave every expected verdict on every CPU.
+### 2026-12-28, AMD and Arm after the 2026-12-27 engine work (`de48ccc`)
+
+Same method and fixtures as below, on fresh Spot VMs. µs per request,
+median of 5 rounds, one CPU. Two numbers for ours:
+- **warm** (`run.sh`): the comparison repeats each request, so the
+  cross-request verdict cache (`engine/cross.rs`) serves every repetition
+  after the first, its best case;
+- **cold** (`WAF_COMPARE_COLD=1` with the `waf_compare` example): the
+  cache is emptied before each timed request, its worst case. Real traffic
+  sits between the two: headers repeat across requests, bodies mostly
+  don't.
+
+The ratios use cold, so they owe nothing to the cache. libmodsecurity and
+Coraza have no such cache. All three engines gave every expected verdict.
+`cargo test --release` for wafi-modsec, wafi-common and wafi-guard passed
+on both CPUs, SIMD and `WAFI_SIMD=portable` (133 test binaries each).
+`scripts/bench/callgrind-check.sh` passed on AMD (x86-64 only).
+
+**AMD EPYC 9V74 (Zen 4, D4as_v6)**
+
+| request | ours warm | ours cold | 2026-12-26 | libmodsecurity 3.0.19 | Coraza 3.9.0 | libmodsecurity ÷ ours cold | Coraza ÷ ours cold |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| GET | 47.4 | 69.4 | 92 | 1,262 | 1,542 | 18.2× | 22.2× |
+| form POST | 58.1 | 86.5 | 112 | 1,253 | 1,717 | 14.5× | 19.8× |
+| JSON | 48.7 | 68.3 | 85 | 1,315 | 1,658 | 19.3× | 24.3× |
+| JSON, 2 KB | 182.6 | 392.7 | 440 | 6,256 | 12,437 | 15.9× | 31.7× |
+| multipart | 66.9 | 92.1 | 115 | 997 | 1,519 | 10.8× | 16.5× |
+| SQL injection (blocked) | 54.3 | 72.4 | 96 | 952 | 1,122 | 13.2× | 15.5× |
+| XSS (blocked) | 59.6 | 84.4 | 105 | 1,109 | 1,299 | 13.1× | 15.4× |
+
+**Azure Cobalt 100 (Arm Neoverse N2, D4ps_v6)**
+
+| request | ours warm | ours cold | 2026-12-26 | libmodsecurity 3.0.19 | Coraza 3.9.0 | libmodsecurity ÷ ours cold | Coraza ÷ ours cold |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| GET | 74.8 | 112.7 | 140 | 1,555 | 1,662 | 13.8× | 14.7× |
+| form POST | 93.5 | 144.8 | 175 | 1,543 | 1,853 | 10.7× | 12.8× |
+| JSON | 75.2 | 111.0 | 130 | 1,627 | 1,892 | 14.7× | 17.0× |
+| JSON, 2 KB | 252.6 | 509.7 | 553 | 7,725 | 13,379 | 15.2× | 26.3× |
+| multipart | 112.7 | 161.7 | 187 | 1,236 | 1,702 | 7.6× | 10.5× |
+| SQL injection (blocked) | 91.8 | 132.3 | 162 | 1,183 | 1,285 | 8.9× | 9.7× |
+| XSS (blocked) | 101.2 | 152.1 | 172 | 1,360 | 1,510 | 8.9× | 9.9× |
+
+Cold, every request is faster than on 2026-12-26 on both CPUs: GET by 25%
+(AMD) and 20% (Arm); 2 KB JSON by 11% and 8%. Warm, by 40–50%, and 2 KB JSON
+2.2–2.4×. Ice Lake was not re-run here; the rig measurements
+(docs/proxy-comparison.md) cover it end to end.
+
+### 2026-12-26, after the multi-literal matcher (`4a7178e`)
+
+µs per request, median of 5 rounds (range in brackets), one CPU. All three engines gave every expected verdict on every CPU.
 
 **Intel Xeon Platinum 8370C (Ice Lake, D4s_v5)**
 

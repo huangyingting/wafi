@@ -7,6 +7,8 @@
 //!   cargo run --release -p wafi-modsec --example waf_compare -- <conf> <fixtures.json> <reps>
 //!
 //! Prints `check <fixture> <status>` and `time <fixture> <µs per request>`.
+//! With `WAF_COMPARE_COLD=1` the cross-request verdict cache is emptied
+//! before each timed request (the other engines have no such cache).
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -78,18 +80,35 @@ fn main() {
         let status = request(&waf, f).intervention().map_or(0, |i| i.status);
         println!("check {} {status}", f.name);
     }
+    // WAF_COMPARE_COLD=1: the cross-request verdict cache is emptied before
+    // every request (outside the timed part), so each request pays as if
+    // none of its values had been seen before. Repeating one request is
+    // that cache's best case; this is its worst.
+    let cold = std::env::var_os("WAF_COMPARE_COLD").is_some_and(|v| v == "1");
     for f in &fixtures {
         for _ in 0..reps / 10 + 10 {
             drop(black_box(request(&waf, f)));
         }
-        let start = Instant::now();
-        for _ in 0..reps {
-            drop(black_box(request(&waf, f)));
-        }
+        let elapsed = if cold {
+            let mut total = std::time::Duration::ZERO;
+            for _ in 0..reps {
+                wafi_modsec::engine::clear_verdict_cache();
+                let start = Instant::now();
+                drop(black_box(request(&waf, f)));
+                total += start.elapsed();
+            }
+            total
+        } else {
+            let start = Instant::now();
+            for _ in 0..reps {
+                drop(black_box(request(&waf, f)));
+            }
+            start.elapsed()
+        };
         println!(
             "time {} {:.2}",
             f.name,
-            start.elapsed().as_secs_f64() * 1e6 / f64::from(reps)
+            elapsed.as_secs_f64() * 1e6 / f64::from(reps)
         );
     }
 }
