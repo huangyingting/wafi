@@ -984,6 +984,17 @@ impl Transaction {
         self.matched_rules.as_slice(&self.ruleset)
     }
 
+    /// `ARGS` as this transaction parsed them, in order (`ARGS_GET`, then
+    /// `ARGS_POST`), before PHP-name aliases: what the inspection IR reads
+    /// from the same parsers (crates/wafi-inspect/src/model), so a test can
+    /// check that both stay wired to them.
+    pub fn arguments(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.request
+            .args_get
+            .iter()
+            .chain(self.request.args_post.iter())
+    }
+
     /// Get the anomaly score: the value of `TX:anomaly_score`, or 0 when no
     /// rule has set it.
     pub fn anomaly_score(&self) -> i32 {
