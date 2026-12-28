@@ -109,7 +109,7 @@ fn status_codes_as_http_has_them() {
     }
     for a in 0..=255u8 {
         for b in [b'0', b'4', b'9', b':', b'/', 0x80] {
-            for c in [b'0', b'1', b'9', b'a', b' '] {
+            for c in *b"019a " {
                 let s = [a, b, c];
                 assert_eq!(
                     ours::StatusCode::from_bytes(&s).ok().map(|c| c.as_u16()),
