@@ -5842,3 +5842,73 @@ fn pass27_audit_redaction_invariants() {
         "Pass-27 A3 folded CD DoS leaked P27_A3_FOLDED_DOS_SECRET"
     );
 }
+
+#[test]
+fn pass29_multipart_bare_cr_leading_ws_decoy_and_preamble_extra_tw_redaction() {
+    let dir = scratch("pass29");
+    let log = dir.join("p29-audit.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p29\" \"id:290001,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let cases: &[(&str, &str, &[u8], &str)] = &[
+        // Finding #8: leading-WS decoy CD after bare `\r` must NOT prevent
+        // a following unindented `Content-Disposition:` from opening a clean
+        // `None` span in `cd_spans_lenient`.
+        (
+            "p29_8_bare_cr_leading_ws_decoy_before_unindented_cd",
+            "multipart/form-data; boundary=b29",
+            b"--b29\r\nX-Other: foo\r Content-Disposition: form-data; name=\"decoy\"\rContent-Disposition: form-data; name=\"password\"\r\n\r\nP29_8_CR_SECRET\r\n--b29--\r\n",
+            "P29_8_CR_SECRET",
+        ),
+        (
+            "p29_8_lf_leading_ws_decoy_before_unindented_cd",
+            "multipart/form-data; boundary=b29",
+            b"--b29\r\nX-Other: foo\n\tContent-Disposition: form-data; name=\"decoy\"\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP29_8_LF_SECRET\r\n--b29--\r\n",
+            "P29_8_LF_SECRET",
+        ),
+        // Finding #9: preamble-suffix opening boundary combined with an
+        // extra-trailing-whitespace decoy `--b29 \r\n` inside a folded
+        // `Content-Disposition:` header (after an earlier decoy CD).
+        (
+            "p29_9_preamble_opening_with_extra_tw_decoy_folded_cd",
+            "multipart/form-data; boundary=b29",
+            b"Content-Disposition: form-data; name=\"decoy\"\r\npreamble--b29\r\n Content-Disposition: form-data;\r\n--b29 \r\n name=\"password\"\r\n\r\nP29_9_PREAMBLE_TW_SECRET\r\n--b29--\r\n",
+            "P29_9_PREAMBLE_TW_SECRET",
+        ),
+        (
+            "p29_9_preamble_unindented_cd_with_extra_tw_decoy",
+            "multipart/form-data; boundary=b29",
+            b"preamble--b29\r\nContent-Disposition: form-data;\r\n--b29 \r\n name=\"password\"\r\n\r\nP29_9_PREAMBLE_UNIND_SECRET\r\n--b29--\r\n",
+            "P29_9_PREAMBLE_UNIND_SECRET",
+        ),
+        // Sibling: Tomcat `\x0b`-prefixed `Content-Disposition:` with extra-TW decoy.
+        (
+            "p29_9_ctrl_cd_with_extra_tw_decoy",
+            "multipart/form-data; boundary=b29",
+            b"--b29\r\n\x0bContent-Disposition: form-data;\r\n--b29 \r\n name=\"password\"\r\n\r\nP29_9_CTRL_TW_SECRET\r\n--b29--\r\n",
+            "P29_9_CTRL_TW_SECRET",
+        ),
+    ];
+
+    for &(label, ct, body, secret) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p29", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let text = read(&log);
+        assert!(text.contains("-C--\n"), "{label}: missing -C-- section");
+        assert!(
+            !text.contains(secret),
+            "{label}: Pass-29 multipart audit redaction leaked {secret}:\n{text}"
+        );
+    }
+}

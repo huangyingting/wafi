@@ -340,6 +340,11 @@ pub(crate) struct RawActionsSummary {
     pub(crate) has_known_non_chain: bool,
     /// Whether any top-level item is an `id:` action.
     pub(crate) has_id: bool,
+    /// Whether any top-level item is a `phase:` action.
+    pub(crate) has_phase: bool,
+    /// Whether any top-level item is a disruptive action (`deny`, `block`,
+    /// `drop`, `pass`, `allow`, `redirect`, `proxy`).
+    pub(crate) has_disruptive: bool,
     /// Number of non-empty top-level comma-separated items observed.
     pub(crate) item_count: usize,
 }
@@ -565,6 +570,17 @@ pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActions
             summary.has_known_non_chain = true;
             if name.eq_ignore_ascii_case("id") {
                 summary.has_id = true;
+            } else if name.eq_ignore_ascii_case("phase") {
+                summary.has_phase = true;
+            } else if name.eq_ignore_ascii_case("deny")
+                || name.eq_ignore_ascii_case("block")
+                || name.eq_ignore_ascii_case("drop")
+                || name.eq_ignore_ascii_case("pass")
+                || name.eq_ignore_ascii_case("allow")
+                || name.eq_ignore_ascii_case("redirect")
+                || name.eq_ignore_ascii_case("proxy")
+            {
+                summary.has_disruptive = true;
             }
         }
     };

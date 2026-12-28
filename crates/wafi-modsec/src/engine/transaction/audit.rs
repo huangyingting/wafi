@@ -6076,8 +6076,14 @@ fn mask_multipart_boundaries_single_pass(
         } else if open_lenient.is_some() && line_starts_folded_ws {
             // Folded continuation inside the current part (` `, `\t`, `\x0b`, `\x0c`).
         } else if let Some(leading_ws_min) = line_cd {
+            // Never keep a leading-WS decoy span open across bare `\r`/`\n`
+            // when the current line is an unindented `Content-Disposition:`
+            // (`leading_ws_min.is_none()`), so a real unindented header always
+            // opens a clean `None` span.
             let keep_leading_ws_open = open_lenient.is_some_and(|open| {
-                cd_spans_lenient[open].2.is_some() && prev_break != BreakKind::Crlf
+                cd_spans_lenient[open].2.is_some()
+                    && prev_break != BreakKind::Crlf
+                    && leading_ws_min.is_some()
             });
             if !keep_leading_ws_open {
                 if let Some(open) = open_lenient.take() {
@@ -6118,42 +6124,45 @@ fn mask_multipart_boundaries_single_pass(
         // boundary): `preamble_fold_*` keeps open spans alive across folded
         // (including colon-bearing) and colon-less continuations, while
         // `preamble_reset_*` also resets on folded ` Content-Disposition:`.
+        // Use zero-trailing-WS line-start resets (`prev_line_was_*_no_tw`) so
+        // an extra-trailing-whitespace decoy `--B \r\n` inside a preamble
+        // part's folded `Content-Disposition:` never truncates the header.
         for (track, reset_on_folded_cd, mode_preamble, mode_line_start) in [
             (
                 &mut preamble_fold_crlf,
                 false,
                 is_preamble_crlf,
-                is_strict_crlf_line_start,
+                prev_line_was_strict_crlf_no_tw,
             ),
             (
                 &mut preamble_fold_lf,
                 false,
                 is_preamble_lf,
-                is_lf_line_start,
+                prev_line_was_lf_no_tw,
             ),
             (
                 &mut preamble_fold_lenient,
                 false,
                 is_preamble_lenient,
-                is_lenient_line_start,
+                prev_line_was_lenient_no_tw,
             ),
             (
                 &mut preamble_reset_crlf,
                 true,
                 is_preamble_crlf,
-                is_strict_crlf_line_start,
+                prev_line_was_strict_crlf_no_tw,
             ),
             (
                 &mut preamble_reset_lf,
                 true,
                 is_preamble_lf,
-                is_lf_line_start,
+                prev_line_was_lf_no_tw,
             ),
             (
                 &mut preamble_reset_lenient,
                 true,
                 is_preamble_lenient,
-                is_lenient_line_start,
+                prev_line_was_lenient_no_tw,
             ),
         ] {
             track.step_preamble(
@@ -6187,9 +6196,9 @@ fn mask_multipart_boundaries_single_pass(
             (&mut ctrl_reset_lenient, true),
         ] {
             let part_resets = match track.mode {
-                TrackMode::StrictCrlf => is_strict_crlf_line_start,
-                TrackMode::LfOrCrlf => is_lf_line_start,
-                TrackMode::Lenient => is_lenient_line_start,
+                TrackMode::StrictCrlf => prev_line_was_strict_crlf_no_tw,
+                TrackMode::LfOrCrlf => prev_line_was_lf_no_tw,
+                TrackMode::Lenient => prev_line_was_lenient_no_tw,
             };
             if part_resets {
                 track.close_at(line_start);
@@ -6436,43 +6445,43 @@ fn mask_multipart_boundaries_single_pass(
             }
             let prev_is_cr = prev_break == BreakKind::Cr;
             let cur_is_cr = cur_break == BreakKind::Cr;
-            for track in [
-                &mut preamble_fold_crlf,
-                &mut preamble_fold_lf,
-                &mut preamble_fold_lenient,
-                &mut preamble_reset_crlf,
-                &mut preamble_reset_lf,
-                &mut preamble_reset_lenient,
-            ] {
-                track.close_on_boundary(
-                    line_start,
-                    content_end,
-                    prev_is_crlf,
-                    has_crlf,
-                    prev_is_cr,
-                    cur_is_cr,
-                    true,
-                );
-            }
-            for track in [
-                &mut ctrl_crlf,
-                &mut ctrl_lf,
-                &mut ctrl_lenient,
-                &mut ctrl_reset_crlf,
-                &mut ctrl_reset_lf,
-                &mut ctrl_reset_lenient,
-            ] {
-                track.close_on_boundary(
-                    line_start,
-                    content_end,
-                    prev_is_crlf,
-                    has_crlf,
-                    prev_is_cr,
-                    cur_is_cr,
-                    false,
-                );
-            }
             if line_start_matched_no_tw {
+                for track in [
+                    &mut preamble_fold_crlf,
+                    &mut preamble_fold_lf,
+                    &mut preamble_fold_lenient,
+                    &mut preamble_reset_crlf,
+                    &mut preamble_reset_lf,
+                    &mut preamble_reset_lenient,
+                ] {
+                    track.close_on_boundary(
+                        line_start,
+                        content_end,
+                        prev_is_crlf,
+                        has_crlf,
+                        prev_is_cr,
+                        cur_is_cr,
+                        true,
+                    );
+                }
+                for track in [
+                    &mut ctrl_crlf,
+                    &mut ctrl_lf,
+                    &mut ctrl_lenient,
+                    &mut ctrl_reset_crlf,
+                    &mut ctrl_reset_lf,
+                    &mut ctrl_reset_lenient,
+                ] {
+                    track.close_on_boundary(
+                        line_start,
+                        content_end,
+                        prev_is_crlf,
+                        has_crlf,
+                        prev_is_cr,
+                        cur_is_cr,
+                        false,
+                    );
+                }
                 for track in [&mut no_tw_crlf, &mut no_tw_lf, &mut no_tw_lenient] {
                     track.close_on_boundary(
                         line_start,

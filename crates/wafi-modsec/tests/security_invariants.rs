@@ -6757,3 +6757,95 @@ fn pass28_lexer_parser_and_dos_invariants() {
         t0.elapsed()
     );
 }
+
+#[test]
+fn pass29_lexer_and_parser_chain_recovery_invariants() {
+    let decoys_35 = "tag:d ".repeat(35);
+    let p29_rules = format!(
+        concat!(
+            "SecRuleEngine On\n",
+            "SecIgnoreRuleCompilationErrors On\n",
+            // #10a: `skip_to_end_of_line` must track `/.../` regex variable keys so
+            // `,`, `:`, and `'` inside `ARGS:/a,b:'/` never open a phantom single
+            // quote that swallows the next `SecRule` across `# comment \`+LF.
+            "SecUnknownDirective ARGS:/a,b:'/ # comment \\\n",
+            "SecRule ARGS:p29_10a \"@streq 1\" \"id:29101,phase:2,deny,status:403\"\n",
+            // #10b: Escaped `\'` inside `/.../` regex key during `skip_to_end_of_line`.
+            "SecUnknownDirective ARGS:/a\\'/ # comment \\\n",
+            "SecRule ARGS:p29_10b \"@streq 1\" \"id:29102,phase:2,deny,status:403\"\n",
+            // #11a (FN): `tokenize_rule` must clear `regex_escaped` on `\'` inside `/.../`
+            // so the closing `/` ends regex mode and `ARGS:'b` is parsed cleanly.
+            "SecRule ARGS:/a\\'/|ARGS:'b @pm foo id:29111,phase:2,deny,badact,chain\n",
+            "    SecRule ARGS:p29_11a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p29_11a \"@streq 1\" \"id:29151,phase:2,deny,status:403\"\n",
+            // #11b (FP): Same regex variable key without `chain` must not swallow the next rule.
+            "SecRule ARGS:/a\\'/|ARGS:'b @pm foo id:29112,phase:2,deny,badact\n",
+            "SecRule ARGS:p29_11b \"@streq 1\" \"id:29152,phase:2,deny,status:403\"\n",
+            // #12a (FN): Incomplete unclosed `@pm` decoy `id:1,msg:'` must not suppress
+            // a complete quote-free EOL action list with `chain` in Phase 1.
+            "SecRule ARGS:x @pm word1 id:1,msg:' foo phase:2,id:29121,deny,badact,chain\n",
+            "    SecRule ARGS:p29_12a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p29_12a \"@streq 1\" \"id:29161,phase:2,deny,status:403\"\n",
+            // #12b (FP): Incomplete unclosed `@pm` decoy `id:1,chain,msg:'` must not suppress
+            // a complete quote-free EOL action list without `chain` in Phase 1.
+            "SecRule ARGS:x @pm word1 id:1,chain,msg:' foo phase:2,id:29122,deny,badact\n",
+            "SecRule ARGS:p29_12b \"@streq 1\" \"id:29162,phase:2,deny,status:403\"\n",
+            // #12c (FN): Same in `tail_probes` after retry budget exhaustion.
+            "SecRule ARGS:x @pm {decoys_35}id:1,msg:' foo phase:2,id:29123,deny,badact,chain\n",
+            "    SecRule ARGS:p29_12c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p29_12c \"@streq 1\" \"id:29163,phase:2,deny,status:403\"\n",
+            // #12d (FP): Same without `chain` in `tail_probes`.
+            "SecRule ARGS:x @pm {decoys_35}id:1,chain,msg:' foo phase:2,id:29124,deny,badact\n",
+            "SecRule ARGS:p29_12d \"@streq 1\" \"id:29164,phase:2,deny,status:403\"\n",
+            // #13a (FN): Balanced escaped inner quotes `msg:\"a',b\"` inside a standalone
+            // double-quoted action list with `chain` must not be misclassified as a closing fragment.
+            "SecRule ARGS:x @pm foo id:1,msg:'a \"id:29131,phase:2,deny,badact,msg:\\\"a',b\\\",chain\"\n",
+            "    SecRule ARGS:p29_13a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p29_13a \"@streq 1\" \"id:29171,phase:2,deny,status:403\"\n",
+            // #13b (FP): Same without `chain` after decoy `id:1,chain,msg:'a`.
+            "SecRule ARGS:x @pm foo id:1,chain,msg:'a \"id:29132,phase:2,deny,badact,msg:\\\"a',b\\\",status:403\"\n",
+            "SecRule ARGS:p29_13b \"@streq 1\" \"id:29172,phase:2,deny,status:403\"\n",
+            // #13c (FP symmetric): Single-quoted standalone list with `msg:\'a",b\'` and no `chain`
+            // after `msg:"a\",tag:"` leaves `active_q == '"'`.
+            "SecRule ARGS:x @pm foo id:1,chain,msg:\"a\\\",tag:\" 'id:29133,phase:2,deny,badact,msg:\\'a\",b\\',status:403'\n",
+            "SecRule ARGS:p29_13c \"@streq 1\" \"id:29173,phase:2,deny,status:403\"\n",
+            // #13d (FN symmetric): Single-quoted standalone list with `msg:\'a",b\'` and `chain`.
+            "SecRule ARGS:x @pm foo id:1,msg:\"a\\\",tag:\" 'id:29134,phase:2,deny,badact,msg:\\'a\",b\\',chain'\n",
+            "    SecRule ARGS:p29_13d \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p29_13d \"@streq 1\" \"id:29174,phase:2,deny,status:403\"\n",
+            // #14a (FN): Opposite inner quote `msg:'x\",b'` inside standalone `"..."` list with `badact,chain`.
+            "SecRule ARGS:x @pm foo id:1,msg: \"id:29141,phase:2,deny,badact,msg:'x\\\",b',chain\"\n",
+            "    SecRule ARGS:p29_14a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p29_14a \"@streq 1\" \"id:29181,phase:2,deny,status:403\"\n",
+            // #14b (FP): Opposite inner quote `msg:'x\",b'` inside standalone `"..."` list without `chain`.
+            "SecRule ARGS:x @pm foo id:1,chain,msg: \"id:29142,phase:2,deny,badact,msg:'x\\\",b',status:403\"\n",
+            "SecRule ARGS:p29_14b \"@streq 1\" \"id:29182,phase:2,deny,status:403\"\n",
+            // #14c (FN): Valid standalone quoted action list containing `tag:foo\"` after `id:1,msg:`.
+            "SecRule ARGS:x @pm foo id:1,msg: \"id:29143,phase:2,deny,tag:foo\\\",chain\"\n",
+            "    SecRule ARGS:p29_14c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p29_14c \"@streq 1\" \"id:29183,phase:2,deny,status:403\"\n",
+            // #14d (FP): Valid standalone quoted action list containing `tag:foo\"` without `chain` after `id:1,chain,msg:`.
+            "SecRule ARGS:x @pm foo id:1,chain,msg: \"id:29144,phase:2,deny,tag:foo\\\",status:403\"\n",
+            "SecRule ARGS:p29_14d \"@streq 1\" \"id:29184,phase:2,deny,status:403\"\n",
+        ),
+        decoys_35 = decoys_35,
+    );
+    let ms = ModSecurity::from_string(&p29_rules).unwrap();
+    for key in [
+        "p29_10a", "p29_10b", "p29_11a", "p29_11b", "p29_12a", "p29_12b", "p29_12c", "p29_12d",
+        "p29_13a", "p29_13b", "p29_13c", "p29_13d", "p29_14a", "p29_14b", "p29_14c", "p29_14d",
+    ] {
+        let mut tx = ms.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "Pass-29 lexer/parser invariant failed for `{key}`"
+        );
+    }
+}

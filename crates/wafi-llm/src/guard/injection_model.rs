@@ -17,7 +17,7 @@
 //! cannot push everyone else's prompts past the timeout into `fail_open`,
 //! and its own excess is refused, never let through unchecked.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -361,18 +361,36 @@ type Reply = tokio::sync::oneshot::Sender<Result<(f32, bool), String>>;
 struct Job {
     tokens: Vec<u32>,
     key: [u8; 32],
-    /// The client (API key) that queued it; requests of other clients that
-    /// join it wait on it too, but its place in the round robin is this
-    /// client's.
+    /// The client (API key) that queued it; deduplication is scoped per
+    /// client so one flooded client cannot trap another client's identical
+    /// prompt behind its backlog.
     client: Arc<str>,
     /// Exact number of 512-token windows (`1..=max_windows`) so short and
     /// long queued texts are weighted proportionally in drain-time estimates.
     est_windows: usize,
+    /// Exact model-token cost (used to bound each worker batch to one
+    /// `BATCH_TOKENS` forward pass so multi-window jobs cannot monopolize
+    /// workers past `timeout_ms`).
+    model_tokens: usize,
     /// `(request_id, reply)` pairs waiting on this text. Tracking `request_id`
     /// prevents a single request's own `check_all` burst from tripping
     /// `outlasts_timeout` on its own later segments (including combined
     /// transcript checks).
     replies: Vec<(Option<u64>, Reply)>,
+}
+
+/// Accounting record for a job currently executing inside a worker batch, so
+/// in-flight windows remain visible to fair-share admission and backlog checks.
+#[derive(Clone)]
+struct InFlightJob {
+    client: Arc<str>,
+    sole_req_id: Option<u64>,
+    est_windows: usize,
+}
+
+struct InFlightBatch {
+    id: u64,
+    jobs: Vec<InFlightJob>,
 }
 
 static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -414,6 +432,14 @@ impl Drop for TokenizeContentionGuard<'_> {
 #[derive(Default)]
 struct QueueState {
     jobs: VecDeque<Job>,
+    /// Currently executing worker batches, released when `ActiveWorkerGuard`
+    /// drops so in-flight windows are accounted for in fair-share checks.
+    in_flight: Vec<InFlightBatch>,
+    next_batch_id: u64,
+    /// Persistent round-robin ring of clients with queued work; served clients
+    /// rotate to the back so clients beyond position `max_batch` are never
+    /// starved across batches.
+    rr_clients: VecDeque<Arc<str>>,
     closed: bool,
     /// Seconds of scoring per 512-token window, an exponentially weighted
     /// moving average over recent uncontended, non-truncated batches (0 before
@@ -505,19 +531,28 @@ fn prune_closed_jobs(jobs: &mut VecDeque<Job>) {
     });
 }
 
-/// The windows each client has queued.
-fn windows_by_client(jobs: &VecDeque<Job>) -> HashMap<&str, usize> {
-    let mut by_client: HashMap<&str, usize> = HashMap::new();
+/// The windows each client currently holds across queued and in-flight work.
+fn windows_by_client<'a>(
+    jobs: &'a VecDeque<Job>,
+    in_flight: &'a [InFlightBatch],
+) -> HashMap<&'a str, usize> {
+    let mut by_client: HashMap<&'a str, usize> = HashMap::new();
     for job in jobs {
         let w = by_client.entry(&job.client).or_default();
         *w = w.saturating_add(job.est_windows);
     }
+    for batch in in_flight {
+        for entry in &batch.jobs {
+            let w = by_client.entry(&entry.client).or_default();
+            *w = w.saturating_add(entry.est_windows);
+        }
+    }
     by_client
 }
 
-/// Whether a client holding `mine` of `total` queued windows, among
+/// Whether a client holding `mine` of `total` queued+in-flight windows, among
 /// `active` clients (itself included), would hold more than its share by
-/// queueing `est` more: past `floor`, an equal share of the queue. A client
+/// queueing `est` more: past `floor`, an equal share of the work. A client
 /// alone is never over its share.
 fn over_share(mine: usize, total: usize, active: usize, est: usize, floor: usize) -> bool {
     if active <= 1 {
@@ -528,32 +563,76 @@ fn over_share(mine: usize, total: usize, active: usize, est: usize, floor: usize
     after > floor.max(share)
 }
 
-/// The indices of the jobs a worker takes next, at most `max`: round robin
-/// over clients, each client's jobs in queue order, so one client's backlog
-/// does not hold up the others. With one client, the first `max` jobs.
-fn pick_round_robin(jobs: &VecDeque<Job>, max: usize) -> Vec<usize> {
-    let mut picked = Vec::with_capacity(max.min(jobs.len()));
-    let mut taken: HashMap<&str, usize> = HashMap::new();
+/// The indices of the jobs a worker takes next, at most `max_jobs` jobs and
+/// at most `max_tokens` total model tokens (always picking at least one job
+/// when non-empty): persistent round-robin over clients via `rr_clients`,
+/// rotating served clients to the back so clients beyond `max_jobs` receive
+/// fair turns across batches and large multi-window jobs cannot monopolize a
+/// worker past `timeout_ms`.
+fn pick_round_robin(
+    jobs: &VecDeque<Job>,
+    rr_clients: &mut VecDeque<Arc<str>>,
+    max_jobs: usize,
+    max_tokens: usize,
+) -> Vec<usize> {
+    if jobs.is_empty() || max_jobs == 0 {
+        rr_clients.clear();
+        return Vec::new();
+    }
+    let mut present: HashSet<&str> = HashSet::new();
+    for job in jobs {
+        present.insert(&job.client);
+    }
+    rr_clients.retain(|c| present.contains(&**c));
+    let mut in_ring: HashSet<&str> = rr_clients.iter().map(|c| &**c).collect();
+    let mut newcomers: Vec<Arc<str>> = Vec::new();
+    for job in jobs {
+        if in_ring.insert(&job.client) {
+            newcomers.push(job.client.clone());
+        }
+    }
+    drop(in_ring);
+    rr_clients.extend(newcomers);
+
+    let mut picked = Vec::with_capacity(max_jobs.min(jobs.len()));
     let mut taken_job = vec![false; jobs.len()];
-    let mut round = 0;
-    while picked.len() < max {
+    let mut batch_tokens = 0usize;
+
+    while picked.len() < max_jobs {
+        let ring_len = rr_clients.len();
         let mut any = false;
-        for (i, job) in jobs.iter().enumerate() {
-            if picked.len() >= max {
+        let mut skipped: Vec<Arc<str>> = Vec::new();
+        for _ in 0..ring_len {
+            if picked.len() >= max_jobs {
                 break;
             }
-            let count = taken.entry(&job.client).or_default();
-            if !taken_job[i] && *count == round {
-                *count += 1;
+            let Some(client) = rr_clients.pop_front() else {
+                break;
+            };
+            let candidate = jobs.iter().enumerate().find(|&(i, job)| {
+                !taken_job[i]
+                    && *job.client == *client
+                    && (picked.is_empty()
+                        || batch_tokens.saturating_add(job.model_tokens) <= max_tokens)
+            });
+            if let Some((i, job)) = candidate {
                 taken_job[i] = true;
+                batch_tokens = batch_tokens.saturating_add(job.model_tokens);
                 picked.push(i);
+                rr_clients.push_back(client);
                 any = true;
+            } else {
+                skipped.push(client);
             }
+        }
+        // Preserve priority of clients skipped only because their job did not
+        // fit the remaining token budget in this batch.
+        for client in skipped.into_iter().rev() {
+            rr_clients.push_front(client);
         }
         if !any {
             break;
         }
-        round += 1;
     }
     picked.sort_unstable();
     picked
@@ -561,21 +640,23 @@ fn pick_round_robin(jobs: &VecDeque<Job>, max: usize) -> Vec<usize> {
 
 struct ActiveWorkerGuard<'a> {
     queue: &'a Queue,
+    batch_id: u64,
 }
 
 impl Drop for ActiveWorkerGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.queue.state.lock().unwrap();
         state.active_workers = state.active_workers.saturating_sub(1);
+        state.in_flight.retain(|b| b.id != self.batch_id);
     }
 }
 
-/// A scoring thread: takes everything queued (up to `max_batch` texts)
-/// and scores it in one batch. Texts whose requests stopped waiting are
-/// dropped unscored.
+/// A scoring thread: takes everything queued (up to `max_batch` texts and
+/// `wafi_guard::BATCH_TOKENS` model tokens) and scores it in one batch. Texts
+/// whose requests stopped waiting are dropped unscored.
 fn worker(queue: Arc<Queue>, classifier: Arc<dyn Scorer>, max_batch: usize, timeout_ms: u64) {
     loop {
-        let (batch, started_alone, start_epoch) = {
+        let (batch, batch_id, started_alone, start_epoch) = {
             let mut state = queue.state.lock().unwrap();
             loop {
                 prune_closed_jobs(&mut state.jobs);
@@ -587,19 +668,56 @@ fn worker(queue: Arc<Queue>, classifier: Arc<dyn Scorer>, max_batch: usize, time
                 }
                 state = queue.ready.wait(state).unwrap();
             }
-            let picked = pick_round_robin(&state.jobs, max_batch);
+            let state = &mut *state;
+            let picked = pick_round_robin(
+                &state.jobs,
+                &mut state.rr_clients,
+                max_batch,
+                wafi_guard::BATCH_TOKENS,
+            );
             let mut batch = Vec::with_capacity(picked.len());
             for &i in picked.iter().rev() {
                 batch.extend(state.jobs.remove(i));
             }
             batch.reverse();
+            let batch_id = state.next_batch_id;
+            state.next_batch_id = state.next_batch_id.wrapping_add(1);
+            let in_flight_jobs = batch
+                .iter()
+                .map(|job| {
+                    let sole_req_id = job.replies.first().and_then(|(first, _)| {
+                        let first = (*first)?;
+                        job.replies
+                            .iter()
+                            .all(|(owner, _)| *owner == Some(first))
+                            .then_some(first)
+                    });
+                    InFlightJob {
+                        client: job.client.clone(),
+                        sole_req_id,
+                        est_windows: job.est_windows,
+                    }
+                })
+                .collect();
+            state.in_flight.push(InFlightBatch {
+                id: batch_id,
+                jobs: in_flight_jobs,
+            });
             state.active_workers += 1;
             if state.active_workers > 1 {
                 state.contention_epoch = state.contention_epoch.wrapping_add(1);
             }
-            (batch, state.active_workers == 1, state.contention_epoch)
+            (
+                batch,
+                batch_id,
+                state.active_workers == 1,
+                state.contention_epoch,
+            )
         };
-        let _active_guard = ActiveWorkerGuard { queue: &queue };
+        let _active_guard = ActiveWorkerGuard {
+            queue: &queue,
+            batch_id,
+        };
         let items: Vec<(&[u32], bool)> = batch
             .iter()
             .map(|job| (job.tokens.as_slice(), false))
@@ -878,7 +996,12 @@ impl InjectionModel {
                         any_truncated = true;
                         break;
                     }
-                    meta.push((prepared.tokens, key, prepared.windows));
+                    meta.push((
+                        prepared.tokens,
+                        key,
+                        prepared.windows,
+                        prepared.model_tokens,
+                    ));
                 }
                 if !any_truncated && total_windows > 1 {
                     let per_window = {
@@ -910,11 +1033,12 @@ impl InjectionModel {
                     for chunk in meta.chunks(chunk_size) {
                         unique_verdicts.extend(
                             wafi_common::future::join_all(chunk.iter().map(
-                                |(tokens, key, windows)| {
+                                |(tokens, key, windows, model_tokens)| {
                                     self.enqueue_prepared(
                                         tokens.clone(),
                                         *key,
                                         *windows,
+                                        *model_tokens,
                                         total_windows,
                                         Some(req_id),
                                         &client,
@@ -1005,6 +1129,7 @@ impl InjectionModel {
             prepared.tokens,
             key,
             prepared.windows,
+            prepared.model_tokens,
             prepared.windows,
             None,
             &Arc::from(""),
@@ -1013,12 +1138,12 @@ impl InjectionModel {
         .await
     }
 
-    /// Whether `client`'s own backlog is in excess now: past the floor,
-    /// alone, or past its share while others wait.
+    /// Whether `client`'s own backlog (queued + in-flight) is in excess now:
+    /// past the floor, alone, or past its share while others wait.
     fn client_in_excess(&self, client: &str) -> bool {
         let mut state = self.queue.state.lock().unwrap();
         prune_closed_jobs(&mut state.jobs);
-        let by_client = windows_by_client(&state.jobs);
+        let by_client = windows_by_client(&state.jobs, &state.in_flight);
         let mine = by_client.get(client).copied().unwrap_or(0);
         let total = by_client.values().fold(0usize, |a, w| a.saturating_add(*w));
         let active = by_client.len() + usize::from(!by_client.contains_key(client));
@@ -1032,106 +1157,150 @@ impl InjectionModel {
         tokens: Vec<u32>,
         key: [u8; 32],
         est_windows: usize,
+        model_tokens: usize,
         own_request_windows: usize,
         req_id: Option<u64>,
         client: &Arc<str>,
         deadline: Instant,
     ) -> Verdict {
         let (reply, answer) = tokio::sync::oneshot::channel();
-        // This client's own queued windows ahead of the text when it was
-        // queued: past the floor, a timeout is the client's own doing.
-        let mut own_backlog = 0usize;
-        let mut external_backlog = 0usize;
+        // Separate this client's own backlog (`own_backlog`, queued + in-flight)
+        // from other clients' backlog (`external_backlog`) so a client's own
+        // flood never disguises itself as external overload under `fail_open`.
+        let own_backlog;
+        let external_backlog;
+        let own_outlasts;
         {
             let mut state = self.queue.state.lock().unwrap();
-            if let Some(job) = state.jobs.iter_mut().find(|job| job.key == key) {
-                // The same text is queued already: its verdict is ours too.
-                job.replies.push((req_id, reply));
-            } else {
-                // Prune cancelled/timed-out entries before evaluating capacity
-                // or drain time so stale jobs cannot trigger fail-open shedding.
-                prune_closed_jobs(&mut state.jobs);
-                let by_client = windows_by_client(&state.jobs);
-                let mine = by_client.get(&**client).copied().unwrap_or(0);
-                let total = by_client.values().fold(0usize, |a, w| a.saturating_add(*w));
-                let active = by_client.len() + usize::from(!by_client.contains_key(&**client));
-                // A client past its share while others wait is throttled:
-                // its own excess, never let through by fail_open.
-                if over_share(
-                    mine,
-                    total,
-                    active,
-                    est_windows,
-                    self.config.client_floor_windows,
-                ) {
-                    GUARD_RESULTS.with_label_values(&["throttled"]).inc();
-                    return Verdict::Throttled;
-                }
+            // Always prune cancelled/timed-out entries before evaluating
+            // deduplication, capacity, fair share, or drain time.
+            prune_closed_jobs(&mut state.jobs);
+            // Deduplicate per client only so a flooded client cannot trap
+            // another client's identical prompt behind its queue slot.
+            let dedup_idx = state
+                .jobs
+                .iter()
+                .position(|job| job.key == key && *job.client == **client);
+            let added_windows = if dedup_idx.is_some() { 0 } else { est_windows };
+            let by_client = windows_by_client(&state.jobs, &state.in_flight);
+            let mine = by_client.get(&**client).copied().unwrap_or(0);
+            let total = by_client.values().fold(0usize, |a, w| a.saturating_add(*w));
+            let active = by_client.len() + usize::from(!by_client.contains_key(&**client));
+            let floor = self.config.client_floor_windows;
+            // A client past its share while others wait is throttled (even on
+            // duplicate prompts): its own excess must never fall through to
+            // `fail_open`.
+            if over_share(mine, total, active, added_windows, floor) {
+                GUARD_RESULTS.with_label_values(&["throttled"]).inc();
+                return Verdict::Throttled;
+            }
+            if dedup_idx.is_none() {
                 // Full: a client within its share still gets in while other
-                // clients hold the queue (up to twice the limit).
+                // clients hold the queue (up to twice the limit). When the
+                // queue hits capacity, a client that owns the queue alone or
+                // already exceeds its floor is throttled rather than failing
+                // open as `Unavailable("queue full")`.
                 let limit = if active > 1 {
                     2 * QUEUE_LIMIT
                 } else {
                     QUEUE_LIMIT
                 };
                 if state.jobs.len() >= limit {
-                    GUARD_RESULTS.with_label_values(&["timeout"]).inc();
-                    return Verdict::Unavailable("queue full".into());
-                }
-                // What is scored before this text, round robin by client:
-                // this client's own queued texts (but this request's), and of
-                // every other client's, as many windows as this client will
-                // have queued.
-                let depth = mine.saturating_add(est_windows);
-                let mut others: HashMap<&str, usize> = HashMap::new();
-                let mut own_ahead = 0usize;
-                for job in &state.jobs {
-                    let own_request = match req_id {
-                        Some(rid) => job.replies.iter().all(|(owner, _)| *owner == Some(rid)),
-                        None => false,
-                    };
-                    if own_request {
-                        continue;
-                    }
-                    if *job.client == **client {
-                        own_ahead = own_ahead.saturating_add(job.est_windows);
-                    } else {
-                        let w = others.entry(&job.client).or_default();
-                        *w = w.saturating_add(job.est_windows);
-                    }
-                }
-                own_backlog = own_ahead;
-                let other_queued_windows = others
-                    .values()
-                    .fold(own_ahead, |a, w| a.saturating_add((*w).min(depth)));
-                external_backlog = other_queued_windows;
-                let per_window =
-                    effective_per_window(state.per_window, state.last_measured, Instant::now());
-                // A text that would wait longer than the timeout behind other
-                // requests' queued windows gets no verdict now rather than
-                // waiting out the full timeout.
-                if outlasts_timeout(
-                    other_queued_windows,
-                    est_windows,
-                    per_window,
-                    self.config.max_concurrency,
-                    self.config.timeout_ms,
-                ) {
-                    // Held up mostly by its own backlog past the floor: the
-                    // client's excess, throttled. Held up by others: the
-                    // model is overloaded, and fail_open decides.
-                    if own_ahead > self.config.client_floor_windows {
+                    if active <= 1 || mine > floor {
                         GUARD_RESULTS.with_label_values(&["throttled"]).inc();
                         return Verdict::Throttled;
                     }
-                    GUARD_RESULTS.with_label_values(&["overloaded"]).inc();
-                    return Verdict::Unavailable("overloaded".into());
+                    GUARD_RESULTS.with_label_values(&["timeout"]).inc();
+                    return Verdict::Unavailable("queue full".into());
                 }
+            }
+            // What is scored before this text, round robin by client:
+            // this client's own queued + in-flight texts (excluding this
+            // request's own parallel segments), and of every other client's,
+            // as many windows as this client will hold.
+            let depth = mine.saturating_add(added_windows).max(est_windows);
+            let mut others: HashMap<&str, usize> = HashMap::new();
+            let mut own_ahead = 0usize;
+            for (idx, job) in state.jobs.iter().enumerate() {
+                if let Some(pos) = dedup_idx
+                    && idx >= pos
+                    && *job.client == **client
+                {
+                    continue;
+                }
+                let own_request = match req_id {
+                    Some(rid) => job.replies.iter().all(|(owner, _)| *owner == Some(rid)),
+                    None => false,
+                };
+                if own_request {
+                    continue;
+                }
+                if *job.client == **client {
+                    own_ahead = own_ahead.saturating_add(job.est_windows);
+                } else {
+                    let w = others.entry(&job.client).or_default();
+                    *w = w.saturating_add(job.est_windows);
+                }
+            }
+            for batch in &state.in_flight {
+                for entry in &batch.jobs {
+                    let own_request = req_id.is_some() && entry.sole_req_id == req_id;
+                    if own_request {
+                        continue;
+                    }
+                    if *entry.client == **client {
+                        own_ahead = own_ahead.saturating_add(entry.est_windows);
+                    } else {
+                        let w = others.entry(&entry.client).or_default();
+                        *w = w.saturating_add(entry.est_windows);
+                    }
+                }
+            }
+            own_backlog = own_ahead;
+            let external_ahead = others
+                .values()
+                .fold(0usize, |a, w| a.saturating_add((*w).min(depth)));
+            external_backlog = external_ahead;
+            let total_ahead = own_ahead.saturating_add(external_ahead);
+            let per_window =
+                effective_per_window(state.per_window, state.last_measured, Instant::now());
+            own_outlasts = outlasts_timeout(
+                own_ahead,
+                est_windows,
+                per_window,
+                self.config.max_concurrency,
+                self.config.timeout_ms,
+            );
+            // A text that would wait longer than the timeout behind queued or
+            // in-flight windows gets no verdict now rather than waiting out
+            // the full timeout.
+            if outlasts_timeout(
+                total_ahead,
+                est_windows,
+                per_window,
+                self.config.max_concurrency,
+                self.config.timeout_ms,
+            ) {
+                // Throttle whenever the client's own backlog exceeds the floor,
+                // no external clients are ahead, or the client's own backlog
+                // alone exceeds timeout capacity. Only genuine external
+                // overload falls through to `Unavailable` / `fail_open`.
+                if own_ahead > floor || external_ahead == 0 || own_outlasts {
+                    GUARD_RESULTS.with_label_values(&["throttled"]).inc();
+                    return Verdict::Throttled;
+                }
+                GUARD_RESULTS.with_label_values(&["overloaded"]).inc();
+                return Verdict::Unavailable("overloaded".into());
+            }
+            if let Some(pos) = dedup_idx {
+                state.jobs[pos].replies.push((req_id, reply));
+            } else {
                 state.jobs.push_back(Job {
                     tokens,
                     key,
                     client: client.clone(),
                     est_windows,
+                    model_tokens,
                     replies: vec![(req_id, reply)],
                 });
             }
@@ -1169,6 +1338,8 @@ impl InjectionModel {
             // waiting is throttled, not let through by fail_open.
             Err(_)
                 if own_backlog > self.config.client_floor_windows
+                    || own_outlasts
+                    || (external_backlog == 0 && own_backlog > 0)
                     || self.client_in_excess(client) =>
             {
                 GUARD_RESULTS.with_label_values(&["throttled"]).inc();
@@ -1274,6 +1445,7 @@ mod tests {
             key: [0; 32],
             client: Arc::from(client),
             est_windows: windows,
+            model_tokens: 10,
             replies: vec![(None, reply)],
         }
     }
@@ -1282,14 +1454,23 @@ mod tests {
     fn workers_take_texts_round_robin_by_client() {
         // One client: its texts in order, as before.
         let jobs: VecDeque<Job> = (0..6).map(|_| job("a", 1)).collect();
-        assert_eq!(pick_round_robin(&jobs, 4), [0, 1, 2, 3]);
+        assert_eq!(
+            pick_round_robin(&jobs, &mut VecDeque::new(), 4, wafi_guard::BATCH_TOKENS),
+            [0, 1, 2, 3]
+        );
         // A backlog from "a" does not hold up "b" and "c".
         let jobs: VecDeque<Job> = ["a", "a", "a", "a", "b", "a", "c", "b"]
             .into_iter()
             .map(|c| job(c, 1))
             .collect();
-        assert_eq!(pick_round_robin(&jobs, 4), [0, 1, 4, 6]);
-        assert_eq!(pick_round_robin(&jobs, 8).len(), 8);
+        assert_eq!(
+            pick_round_robin(&jobs, &mut VecDeque::new(), 4, wafi_guard::BATCH_TOKENS),
+            [0, 1, 4, 6]
+        );
+        assert_eq!(
+            pick_round_robin(&jobs, &mut VecDeque::new(), 8, wafi_guard::BATCH_TOKENS).len(),
+            8
+        );
     }
 
     #[test]
@@ -1511,6 +1692,7 @@ mod tests {
                 key: [i; 32],
                 client: Arc::from(""),
                 est_windows: 1,
+                model_tokens: 10,
                 replies: vec![(req_id, tx)],
             });
         }
@@ -1522,6 +1704,7 @@ mod tests {
             key: [0xff; 32],
             client: Arc::from(""),
             est_windows: 4,
+            model_tokens: 2048,
             replies: vec![(Some(7u64), stale_tx)],
         });
 
@@ -1683,5 +1866,268 @@ mod tests {
             after != before,
             "overlapping tokenization must bump contention_epoch"
         );
+    }
+
+    #[test]
+    fn pass29_round_robin_persists_cursor_and_bounds_batch_tokens() {
+        let mut jobs = VecDeque::new();
+        let mut receivers = Vec::new();
+        let mut key_id = 0u8;
+        // 6 clients (beyond max_batch = 4), 2 short jobs each.
+        for c in 0..6 {
+            for _ in 0..2 {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                receivers.push(rx);
+                jobs.push_back(Job {
+                    tokens: vec![1; 16],
+                    key: [key_id; 32],
+                    client: Arc::from(format!("c{c}")),
+                    est_windows: 1,
+                    model_tokens: 100,
+                    replies: vec![(None, tx)],
+                });
+                key_id += 1;
+            }
+        }
+        let mut rr = VecDeque::new();
+        let b1 = pick_round_robin(&jobs, &mut rr, 4, wafi_guard::BATCH_TOKENS);
+        let b1_clients: Vec<String> = b1.iter().map(|&i| jobs[i].client.to_string()).collect();
+        assert_eq!(b1_clients, vec!["c0", "c1", "c2", "c3"]);
+        for &i in b1.iter().rev() {
+            jobs.remove(i);
+        }
+        // Second batch must serve c4 and c5 first instead of restarting at c0.
+        let b2 = pick_round_robin(&jobs, &mut rr, 4, wafi_guard::BATCH_TOKENS);
+        let mut b2_clients: Vec<String> = b2.iter().map(|&i| jobs[i].client.to_string()).collect();
+        b2_clients.sort();
+        assert_eq!(b2_clients, vec!["c0", "c1", "c4", "c5"]);
+
+        // Token budget caps multi-window batches to one BATCH_TOKENS pass (always
+        // admitting at least one job so large texts still make progress).
+        let mut big = VecDeque::new();
+        for i in 0..4u8 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            receivers.push(rx);
+            big.push_back(Job {
+                tokens: vec![1; 2048],
+                key: [100 + i; 32],
+                client: Arc::from(format!("big{i}")),
+                est_windows: 4,
+                model_tokens: wafi_guard::BATCH_TOKENS,
+                replies: vec![(None, tx)],
+            });
+        }
+        let mut rr_big = VecDeque::new();
+        let picked = pick_round_robin(&big, &mut rr_big, 4, wafi_guard::BATCH_TOKENS);
+        assert_eq!(
+            picked.len(),
+            1,
+            "full-BATCH_TOKENS jobs must not pack 4x into one worker pass"
+        );
+        drop(receivers);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pass29_lone_client_below_floor_and_inflight_windows_never_fail_open() {
+        struct SlowFourWindow;
+        impl Scorer for SlowFourWindow {
+            fn score_tokens_batch(
+                &self,
+                items: &[(&[u32], bool)],
+            ) -> anyhow::Result<Vec<wafi_guard::Score>> {
+                std::thread::sleep(Duration::from_millis(120 * items.len() as u64));
+                Ok(items
+                    .iter()
+                    .map(|&(tokens, truncated)| wafi_guard::Score {
+                        probability: 0.1,
+                        tokens: tokens.len(),
+                        windows: 4,
+                        truncated,
+                    })
+                    .collect())
+            }
+            fn prepare_tokens(&self, _text: &str) -> wafi_guard::PreparedTokens {
+                wafi_guard::PreparedTokens {
+                    tokens: vec![1; 512],
+                    windows: 4,
+                    model_tokens: wafi_guard::BATCH_TOKENS,
+                    truncated: false,
+                }
+            }
+            fn max_model_tokens_per_text(&self) -> usize {
+                4 * 512
+            }
+        }
+        let config = InjectionModelConfig {
+            model_dir: PathBuf::new(),
+            action: Mode::Block,
+            threshold: 0.5,
+            latin_only: false,
+            threads: 1,
+            max_concurrency: 1,
+            max_batch: 4,
+            precision: "f16".into(),
+            timeout_ms: 250,
+            fail_open: true,
+            max_windows: 4,
+            label: "INJECTION".into(),
+            // Floor (32) is intentionally ABOVE the 8*4 = 32 windows submitted
+            // by the lone client so a static-floor-only check would fail open.
+            client_floor_windows: 32,
+        };
+        let model =
+            Arc::new(InjectionModel::with_scorer(config, Arc::new(SlowFourWindow)).unwrap());
+
+        // Verify in-flight windows alone make `windows_by_client` non-zero.
+        {
+            let mut state = model.queue.state.lock().unwrap();
+            state.in_flight.push(InFlightBatch {
+                id: 999,
+                jobs: vec![InFlightJob {
+                    client: Arc::from("inflight-only"),
+                    sole_req_id: None,
+                    est_windows: 40,
+                }],
+            });
+        }
+        assert!(model.client_in_excess("inflight-only"));
+        model
+            .queue
+            .state
+            .lock()
+            .unwrap()
+            .in_flight
+            .retain(|b| b.id != 999);
+
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let m = model.clone();
+            tasks.push(tokio::spawn(async move {
+                m.check_all_for(&[format!("lone flood {i}")], "solo")
+                    .await
+                    .remove(0)
+            }));
+        }
+        let mut throttled = 0usize;
+        for t in tasks {
+            match t.await.unwrap() {
+                Verdict::Score(_) | Verdict::Truncated(_) => {}
+                Verdict::Throttled => throttled += 1,
+                other => panic!("lone self-flooding client must never fail open: {other:?}"),
+            }
+        }
+        assert!(
+            throttled > 0,
+            "expected self-flooding excess to be throttled"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pass29_dedup_is_per_client_and_queue_full_throttles_flooder() {
+        let model = slow_model();
+        // Cross-client dedup isolation: flooder queues "shared prompt" behind
+        // its own backlog; victim submitting the exact same text must still be
+        // scored promptly rather than trapped in flooder's round-robin slot.
+        let mut flood = Vec::new();
+        for i in 0..200 {
+            let m = model.clone();
+            let text = if i == 199 {
+                "shared victim prompt".to_string()
+            } else {
+                format!("dedup flood {i}")
+            };
+            flood.push(tokio::spawn(async move {
+                m.check_all_for(&[text], "flooder").await.remove(0)
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let victim = model
+            .check_all_for(&["shared victim prompt"], "victim")
+            .await
+            .remove(0);
+        assert!(
+            matches!(victim, Verdict::Score(_)),
+            "victim must not be starved behind flooder's deduplicated job: {victim:?}"
+        );
+        for t in flood {
+            match t.await.unwrap() {
+                Verdict::Score(_) | Verdict::Throttled => {}
+                other => panic!("flooder must never get fail-open verdict: {other:?}"),
+            }
+        }
+
+        // Queue-full throttling (Finding #6): a lone flooder hitting QUEUE_LIMIT
+        // gets Throttled; at 2*QUEUE_LIMIT, an over-floor flooder gets Throttled
+        // while a clean newcomer below floor gets Unavailable("queue full").
+        let mut held_rx = Vec::new();
+        {
+            let mut state = model.queue.state.lock().unwrap();
+            for i in 0..QUEUE_LIMIT {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                held_rx.push(rx);
+                let mut key = [0u8; 32];
+                key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                state.jobs.push_back(Job {
+                    tokens: vec![1],
+                    key,
+                    client: Arc::from("sole-flooder"),
+                    est_windows: 1,
+                    model_tokens: 10,
+                    replies: vec![(None, tx)],
+                });
+            }
+        }
+        let solo_full = model
+            .enqueue_prepared(
+                vec![1],
+                [0xaa; 32],
+                1,
+                10,
+                1,
+                None,
+                &Arc::from("sole-flooder"),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await;
+        assert!(
+            matches!(solo_full, Verdict::Throttled),
+            "lone client filling QUEUE_LIMIT must be Throttled, got {solo_full:?}"
+        );
+        {
+            let mut state = model.queue.state.lock().unwrap();
+            let needed = (2 * QUEUE_LIMIT).saturating_sub(state.jobs.len());
+            for i in 0..needed {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                held_rx.push(rx);
+                let mut key = [0u8; 32];
+                key[0] = 0xff;
+                key[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+                state.jobs.push_back(Job {
+                    tokens: vec![1],
+                    key,
+                    client: Arc::from("second-flooder"),
+                    est_windows: 1,
+                    model_tokens: 10,
+                    replies: vec![(None, tx)],
+                });
+            }
+        }
+        let clean_full = model
+            .enqueue_prepared(
+                vec![1],
+                [0xbb; 32],
+                1,
+                10,
+                1,
+                None,
+                &Arc::from("clean-newcomer"),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await;
+        assert!(
+            matches!(clean_full, Verdict::Unavailable(ref s) if s == "queue full"),
+            "clean client below floor at 2*QUEUE_LIMIT gets Unavailable(queue full), got {clean_full:?}"
+        );
+        drop(held_rx);
     }
 }

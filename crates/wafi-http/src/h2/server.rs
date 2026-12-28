@@ -46,7 +46,7 @@ use crate::h2::frame::{
     flags, frame_type,
 };
 use crate::h2::hpack::{self, HeaderField, HpackError};
-use crate::h2::{is_valid_header_value, is_valid_regular_header_name};
+use crate::h2::{is_valid_authority, is_valid_header_value, is_valid_regular_header_name};
 use crate::headers::{KnownHeader, is_valid_token};
 
 /// Soft write-buffer high-water mark before pausing new DATA framing.
@@ -3285,21 +3285,6 @@ fn is_valid_path(p: &[u8]) -> bool {
         }
     }
     true
-}
-
-#[inline]
-fn is_valid_authority(a: &[u8]) -> bool {
-    if a.is_empty() {
-        return false;
-    }
-    for &b in a {
-        // Reject CTLs, whitespace, userinfo '@', path/query/fragment delimiters,
-        // backslash, DEL, and non-ASCII.
-        if b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#') {
-            return false;
-        }
-    }
-    http::uri::Authority::try_from(a).is_ok()
 }
 
 #[inline]

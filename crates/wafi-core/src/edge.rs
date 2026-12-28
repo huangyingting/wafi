@@ -855,11 +855,75 @@ pub fn server_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(provider)
 }
 
+/// Lifetime for cached TLS 1.2 session IDs, matching rustls `Ticketer`'s
+/// 12-hour ticket rotation window so session IDs cannot live indefinitely.
+const TLS12_SESSION_CACHE_TTL_SECS: u64 = 12 * 3600;
+
+/// Wraps `ServerSessionMemoryCache` with a monotonic TTL so TLS 1.2 session
+/// IDs expire instead of persisting for the lifetime of the server process.
+#[derive(Debug)]
+struct ExpiringSessionCache {
+    inner: Arc<rustls::server::ServerSessionMemoryCache>,
+    epoch: std::time::Instant,
+    ttl_secs: u64,
+}
+
+impl ExpiringSessionCache {
+    fn new(size: usize, ttl_secs: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: rustls::server::ServerSessionMemoryCache::new(size),
+            epoch: std::time::Instant::now(),
+            ttl_secs,
+        })
+    }
+
+    fn unwrap_if_fresh(&self, mut value: Vec<u8>) -> Option<Vec<u8>> {
+        if value.len() < 8 {
+            return None;
+        }
+        let split = value.len() - 8;
+        let ts = u64::from_le_bytes(value[split..].try_into().ok()?);
+        if self.epoch.elapsed().as_secs().saturating_sub(ts) >= self.ttl_secs {
+            return None;
+        }
+        value.truncate(split);
+        Some(value)
+    }
+}
+
+impl rustls::server::StoresServerSessions for ExpiringSessionCache {
+    fn put(&self, key: Vec<u8>, mut value: Vec<u8>) -> bool {
+        let now = self.epoch.elapsed().as_secs();
+        value.extend_from_slice(&now.to_le_bytes());
+        self.inner.put(key, value)
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let raw = self.inner.get(key)?;
+        match self.unwrap_if_fresh(raw) {
+            Some(v) => Some(v),
+            None => {
+                let _ = self.inner.take(key);
+                None
+            }
+        }
+    }
+
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.unwrap_if_fresh(self.inner.take(key)?)
+    }
+
+    fn can_cache(&self) -> bool {
+        self.inner.can_cache()
+    }
+}
+
 fn rustls_config(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
     clients: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
     edge: &crate::config::Edge,
 ) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+    let has_client_auth = clients.is_some();
     let provider = server_provider();
     // Safe defaults: TLS 1.2 and 1.3 with AEAD suites only.
     let builder = rustls::ServerConfig::builder_with_provider(provider)
@@ -872,18 +936,28 @@ fn rustls_config(
     // `acme-tls/1` is only ever negotiated by ACME validation servers
     // (TLS-ALPN-01); ordinary clients offer h2/http1.1.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"acme-tls/1".to_vec()];
-    // Session resumption: without it a returning client paid for a full
-    // handshake (rustls's default keeps 256 sessions; at 512 returning
-    // clients 11.8% resumed, against nginx's 99%). Tickets keep no state;
-    // the cache serves TLS 1.2. No early data (0-RTT can be replayed).
-    if edge.tls_session_tickets {
-        config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()?;
-    }
-    config.session_storage = if edge.tls_session_cache > 0 {
-        rustls::server::ServerSessionMemoryCache::new(edge.tls_session_cache)
+    // Never allow session resumption on mTLS configs: rustls restores
+    // `peer_certificates` from the resumed session without re-running
+    // `ClientCertVerifier` or checking `not_after`, and re-mints tickets on
+    // every resumed handshake, letting an expired or revoked client
+    // certificate stay authorized indefinitely.
+    if has_client_auth {
+        config.send_tls13_tickets = 0;
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     } else {
-        Arc::new(rustls::server::NoServerSessionStorage {})
-    };
+        // Session resumption: without it a returning client paid for a full
+        // handshake (rustls's default keeps 256 sessions; at 512 returning
+        // clients 11.8% resumed, against nginx's 99%). Tickets keep no state;
+        // the bounded-TTL cache serves TLS 1.2. No early data (0-RTT can be replayed).
+        if edge.tls_session_tickets {
+            config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()?;
+        }
+        config.session_storage = if edge.tls_session_cache > 0 {
+            ExpiringSessionCache::new(edge.tls_session_cache, TLS12_SESSION_CACHE_TTL_SECS)
+        } else {
+            Arc::new(rustls::server::NoServerSessionStorage {})
+        };
+    }
     Ok(Arc::new(config))
 }
 
@@ -2125,6 +2199,103 @@ mod tests {
             second(&off, &rustls::version::TLS13),
             Some(HandshakeKind::Full)
         );
+    }
+
+    #[test]
+    fn mtls_never_resumes_sessions() {
+        use rustls::HandshakeKind;
+        use rustls::pki_types::PrivateKeyDer;
+
+        let server_cert = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+        let server_key =
+            PrivateKeyDer::from_pem_slice(server_cert.signing_key.serialize_pem().as_bytes())
+                .unwrap();
+        let server_certified = Arc::new(
+            rustls::sign::CertifiedKey::from_der(
+                vec![server_cert.cert.der().clone()],
+                server_key,
+                &rustls::crypto::aws_lc_rs::default_provider(),
+            )
+            .unwrap(),
+        );
+        let client_cert = rcgen::generate_simple_self_signed(vec!["c.test".to_string()]).unwrap();
+        let client_key =
+            PrivateKeyDer::from_pem_slice(client_cert.signing_key.serialize_pem().as_bytes())
+                .unwrap();
+
+        let mut server_roots = rustls::RootCertStore::empty();
+        server_roots.add(server_cert.cert.der().clone()).unwrap();
+        let mut client_roots = rustls::RootCertStore::empty();
+        client_roots.add(client_cert.cert.der().clone()).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
+
+        let on = crate::config::Edge::default();
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let server = rustls_config(
+                Arc::new(FixedCert(server_certified.clone())),
+                Some(verifier.clone()),
+                &on,
+            )
+            .unwrap();
+            let client = Arc::new(
+                rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_root_certificates(server_roots.clone())
+                .with_client_auth_cert(vec![client_cert.cert.der().clone()], client_key.clone_key())
+                .unwrap(),
+            );
+            let mut kind = None;
+            for _ in 0..2 {
+                let mut c =
+                    rustls::ClientConnection::new(client.clone(), "a.test".try_into().unwrap())
+                        .unwrap();
+                let mut s = rustls::ServerConnection::new(server.clone()).unwrap();
+                for _ in 0..16 {
+                    let mut buf = Vec::new();
+                    c.write_tls(&mut buf).unwrap();
+                    s.read_tls(&mut buf.as_slice()).unwrap();
+                    s.process_new_packets().unwrap();
+                    let mut buf = Vec::new();
+                    s.write_tls(&mut buf).unwrap();
+                    c.read_tls(&mut buf.as_slice()).unwrap();
+                    c.process_new_packets().unwrap();
+                    if !c.is_handshaking() && !s.is_handshaking() && !s.wants_write() {
+                        break;
+                    }
+                }
+                kind = c.handshake_kind();
+            }
+            assert_eq!(
+                kind,
+                Some(HandshakeKind::Full),
+                "mTLS must never resume sessions ({version:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn expiring_session_cache_enforces_ttl() {
+        use rustls::server::StoresServerSessions;
+
+        let fresh = ExpiringSessionCache::new(8, 3600);
+        assert!(fresh.can_cache());
+        assert!(fresh.put(b"k1".to_vec(), b"payload".to_vec()));
+        assert_eq!(fresh.get(b"k1"), Some(b"payload".to_vec()));
+        assert_eq!(fresh.take(b"k1"), Some(b"payload".to_vec()));
+        assert_eq!(fresh.get(b"k1"), None);
+
+        let expired = ExpiringSessionCache::new(8, 0);
+        assert!(expired.put(b"k2".to_vec(), b"stale".to_vec()));
+        assert_eq!(expired.get(b"k2"), None);
+        assert_eq!(expired.take(b"k2"), None);
     }
 
     #[tokio::test]

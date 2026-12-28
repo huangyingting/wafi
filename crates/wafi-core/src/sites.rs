@@ -1330,30 +1330,47 @@ fn prepare_cached_client_cert(site: &Site, req: &mut wafi_http::router::Request)
     }
 }
 
+/// Strip an optional numeric `:port` suffix from a `Host` / `:authority` value
+/// while preserving bracketed IPv6 literals (`[::1]:8443` -> `[::1]`).
+/// Malformed suffixes (empty `host:` or non-numeric `host:x`) are left intact
+/// so site routing, WAF per-site preset selection, and CRS Host-header regexes
+/// (`^(?:...)(?::[0-9]+)?$`) agree 100% (in addition to H1/H2/H3 wire rejection).
+#[inline]
+pub(crate) fn strip_host_port_bytes(raw: &[u8]) -> &[u8] {
+    if raw.starts_with(b"[") {
+        if let Some(end) = raw.iter().position(|&b| b == b']') {
+            let rest = &raw[end + 1..];
+            if rest.is_empty()
+                || (rest.len() > 1 && rest[0] == b':' && rest[1..].iter().all(u8::is_ascii_digit))
+            {
+                return &raw[..=end];
+            }
+        }
+        return raw;
+    }
+    match raw.iter().rposition(|&b| b == b':') {
+        Some(colon)
+            if colon + 1 < raw.len()
+                && raw[colon + 1..].iter().all(u8::is_ascii_digit)
+                && !raw[..colon].contains(&b':') =>
+        {
+            &raw[..colon]
+        }
+        _ => raw,
+    }
+}
+
 /// Host of a request (HTTP/2 authority or Host header), lower case, no port,
 /// borrowing directly from the request without allocation when already clean.
 #[inline]
 pub fn request_host_cow<B>(req: &Request<B>) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
-    let raw = req.uri().host().or_else(|| {
+    let raw = req.uri().authority().map(|a| a.as_str()).or_else(|| {
         req.headers()
             .get(header::HOST)
             .and_then(|h| h.to_str().ok())
     })?;
-    if raw.starts_with('[') {
-        return Some(match raw.find(']') {
-            Some(end) => {
-                let slice = &raw[..=end];
-                if slice.bytes().any(|b| b.is_ascii_uppercase()) {
-                    Cow::Owned(slice.to_ascii_lowercase())
-                } else {
-                    Cow::Borrowed(slice)
-                }
-            }
-            None => Cow::Owned(format!("{}]", raw.to_ascii_lowercase())),
-        });
-    }
-    let host = raw.rsplit_once(':').map_or(raw, |(h, _)| h);
+    let host = std::str::from_utf8(strip_host_port_bytes(raw.as_bytes())).unwrap_or(raw);
     if host.bytes().any(|b| b.is_ascii_uppercase()) {
         Some(Cow::Owned(host.to_ascii_lowercase()))
     } else {

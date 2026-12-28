@@ -297,18 +297,11 @@ impl Waf {
         if self.presets.is_empty() && self.other_preset.is_none() {
             return None;
         }
-        let host = match head.headers.get(http::header::HOST) {
-            Some(value) => value.as_bytes(),
-            None => head.authority?.as_bytes(),
+        let host = match head.authority.filter(|a| !a.is_empty()) {
+            Some(authority) => authority.as_bytes(),
+            None => head.headers.get(http::header::HOST)?.as_bytes(),
         };
-        let name = match host.iter().rposition(|&b| b == b':') {
-            Some(colon)
-                if colon + 1 < host.len() && host[colon + 1..].iter().all(u8::is_ascii_digit) =>
-            {
-                &host[..colon]
-            }
-            _ => host,
-        };
+        let name = crate::sites::strip_host_port_bytes(host);
         let found = std::str::from_utf8(name).ok().and_then(|name| {
             if name.bytes().any(|b| b.is_ascii_uppercase()) {
                 self.presets.get(&name.to_ascii_lowercase())
@@ -1004,5 +997,90 @@ mod tests {
             waf.check_response(&req_head, b"q=attack", 200, &resp_h, b"all good"),
             None
         );
+    }
+
+    #[test]
+    fn pass29_preset_host_canonicalization_matches_site_routing() {
+        let mut waf = test_waf();
+        waf.presets
+            .insert("strict.example.com".to_string(), Some(7));
+        waf.presets.insert("[::1]".to_string(), Some(9));
+        waf.other_preset = Some(1);
+
+        for (authority, host_hdr, expected_preset, expected_site_host) in [
+            (
+                Some("strict.example.com:8443"),
+                None,
+                Some(7),
+                "strict.example.com",
+            ),
+            (
+                Some("STRICT.EXAMPLE.COM:443"),
+                None,
+                Some(7),
+                "strict.example.com",
+            ),
+            (
+                Some("strict.example.com:"),
+                None,
+                Some(1),
+                "strict.example.com:",
+            ),
+            (
+                Some("strict.example.com:x"),
+                None,
+                Some(1),
+                "strict.example.com:x",
+            ),
+            (
+                None,
+                Some("strict.example.com:"),
+                Some(1),
+                "strict.example.com:",
+            ),
+            (
+                None,
+                Some("strict.example.com:x"),
+                Some(1),
+                "strict.example.com:x",
+            ),
+            (Some("[::1]:8443"), None, Some(9), "[::1]"),
+            (Some("[::1]"), None, Some(9), "[::1]"),
+            (None, Some("[::1]:8443"), Some(9), "[::1]"),
+            (Some("[::1]:"), None, Some(1), "[::1]:"),
+            (
+                Some("other.example.com:443"),
+                None,
+                Some(1),
+                "other.example.com",
+            ),
+        ] {
+            let mut h = http::HeaderMap::new();
+            if let Some(v) = host_hdr {
+                h.insert(http::header::HOST, v.parse().unwrap());
+            }
+            let mut req_head = head("GET", "/", &h);
+            req_head.authority = authority;
+            assert_eq!(
+                waf.preset(&req_head),
+                expected_preset,
+                "preset mismatch: authority={authority:?} host={host_hdr:?}"
+            );
+            let mut rb = http::Request::builder();
+            if let Some(auth) = authority {
+                rb = rb.uri(format!("https://{auth}/"));
+            } else {
+                rb = rb.uri("/");
+            }
+            if let Some(v) = host_hdr {
+                rb = rb.header(http::header::HOST, v);
+            }
+            let req = rb.body(()).unwrap();
+            assert_eq!(
+                crate::sites::request_host(&req).as_deref(),
+                Some(expected_site_host),
+                "request_host mismatch: authority={authority:?} host={host_hdr:?}"
+            );
+        }
     }
 }

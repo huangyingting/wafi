@@ -243,14 +243,26 @@ fn validate_h3_request_headers(req: &http::Request<()>) -> Result<Option<u64>, &
             return Err("invalid HTTP/3 TE header");
         }
     }
-    if let Some(auth) = req.uri().authority() {
-        for host in headers.get_all(http::header::HOST) {
-            if !host
+    if let Some(auth) = req.uri().authority()
+        && !wafi_http::h2::is_valid_authority(auth.as_str().as_bytes())
+    {
+        return Err("invalid HTTP/3 authority");
+    }
+    let mut host_count = 0usize;
+    for host in headers.get_all(http::header::HOST) {
+        host_count += 1;
+        if host_count > 1 {
+            return Err("multiple Host headers");
+        }
+        if !wafi_http::h2::is_valid_authority(host.as_bytes()) {
+            return Err("invalid HTTP/3 Host header");
+        }
+        if let Some(auth) = req.uri().authority()
+            && !host
                 .as_bytes()
                 .eq_ignore_ascii_case(auth.as_str().as_bytes())
-            {
-                return Err("conflicting authority and Host header");
-            }
+        {
+            return Err("conflicting authority and Host header");
         }
     }
     let mut content_length: Option<u64> = None;
@@ -534,6 +546,44 @@ mod tests {
         assert_eq!(
             validate_h3_request_headers(&request("x-test", "a \t b")),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn malformed_authority_and_host_are_refused() {
+        for bad_uri in [
+            "https://strict.example.com:/",
+            "https://strict.example.com:0/",
+            "https://[::1]:/",
+        ] {
+            let req = http::Request::builder().uri(bad_uri).body(()).unwrap();
+            assert_eq!(
+                validate_h3_request_headers(&req),
+                Err("invalid HTTP/3 authority"),
+                "{bad_uri}"
+            );
+        }
+        for bad_host in ["strict.example.com:", "strict.example.com:x", "[::1]:x"] {
+            let req = http::Request::builder()
+                .uri("/")
+                .header(http::header::HOST, bad_host)
+                .body(())
+                .unwrap();
+            assert_eq!(
+                validate_h3_request_headers(&req),
+                Err("invalid HTTP/3 Host header"),
+                "{bad_host}"
+            );
+        }
+        let dup_host = http::Request::builder()
+            .uri("/")
+            .header(http::header::HOST, "example.com")
+            .header(http::header::HOST, "example.com")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            validate_h3_request_headers(&dup_host),
+            Err("multiple Host headers")
         );
     }
 }

@@ -3530,6 +3530,9 @@ impl<'a> Lexer<'a> {
         let mut item_tracker = WordItemTracker::default();
         let mut paren_depth = 0u32;
         let mut bracket_depth = 0u32;
+        let mut regex = false;
+        let mut regex_escaped = false;
+        let mut regex_cursor = RegexCloseCursor::new(self.source, true);
         // `(quote_char, is_attached)`: attached `:`+`'` and XPath `'` spans
         // never escape `\'`, whereas double-quoted strings always use
         // `read_quoted_string` rules (`is_attached = false`).
@@ -3636,6 +3639,8 @@ impl<'a> Lexer<'a> {
                     item_tracker.reset_at(0);
                     paren_depth = 0;
                     bracket_depth = 0;
+                    regex = false;
+                    regex_escaped = false;
                     continue;
                 }
                 self.advance();
@@ -3662,6 +3667,8 @@ impl<'a> Lexer<'a> {
                         item_tracker.reset_at(0);
                         paren_depth = 0;
                         bracket_depth = 0;
+                        regex = false;
+                        regex_escaped = false;
                     }
                     continue;
                 }
@@ -3669,6 +3676,9 @@ impl<'a> Lexer<'a> {
                 after_closed_quote = false;
                 prev_was_first_colon = false;
                 push_tracked_char(&mut cur_word, &mut item_tracker, '\\');
+                if regex {
+                    regex_escaped = !regex_escaped;
+                }
                 continue;
             }
             if c == '#' {
@@ -3717,9 +3727,20 @@ impl<'a> Lexer<'a> {
                 item_tracker.reset_at(0);
                 paren_depth = 0;
                 bracket_depth = 0;
+                regex = false;
+                regex_escaped = false;
                 continue;
             }
             if c == '\'' {
+                if regex {
+                    self.advance();
+                    push_tracked_char(&mut cur_word, &mut item_tracker, '\'');
+                    regex_escaped = false;
+                    at_token_start = false;
+                    after_closed_quote = false;
+                    prev_was_first_colon = false;
+                    continue;
+                }
                 let opens_xml_quote = !at_token_start
                     && !after_closed_quote
                     && item_tracker.starts_single_quoted_span(&cur_word, WordQuoteMode::Variable);
@@ -3733,6 +3754,8 @@ impl<'a> Lexer<'a> {
                         item_tracker.reset_at(0);
                         paren_depth = 0;
                         bracket_depth = 0;
+                        regex = false;
+                        regex_escaped = false;
                     }
                     let watermark = if is_attached {
                         &mut no_close_attached_sq_until
@@ -3767,61 +3790,98 @@ impl<'a> Lexer<'a> {
                 item_tracker.reset_at(0);
                 paren_depth = 0;
                 bracket_depth = 0;
+                regex = false;
+                regex_escaped = false;
             } else {
+                let prev_len = cur_word.len();
                 push_tracked_char(&mut cur_word, &mut item_tracker, c);
-                match c {
-                    '(' => {
-                        paren_depth = paren_depth.saturating_add(1);
-                        at_token_start = false;
-                        prev_was_first_colon = false;
-                    }
-                    ')' => {
-                        paren_depth = paren_depth.saturating_sub(1);
-                        at_token_start = false;
-                        prev_was_first_colon = false;
-                    }
-                    '[' => {
-                        bracket_depth = bracket_depth.saturating_add(1);
-                        at_token_start = false;
-                        prev_was_first_colon = false;
-                    }
-                    ']' => {
-                        bracket_depth = bracket_depth.saturating_sub(1);
-                        at_token_start = false;
-                        prev_was_first_colon = false;
-                    }
-                    ',' if !(item_tracker.is_xml_xpath()
-                        && (paren_depth > 0 || bracket_depth > 0)) =>
-                    {
-                        at_token_start = false;
+                if regex {
+                    at_token_start = false;
+                    prev_was_first_colon = false;
+                    if regex_escaped {
+                        regex_escaped = false;
+                    } else if c == '/' {
+                        let next = skip_line_continuations(&self.source[self.offset..])
+                            .chars()
+                            .next();
+                        if next
+                            .is_none_or(|n| n.is_whitespace() || matches!(n, '|' | ',' | '"' | '#'))
+                        {
+                            regex = false;
+                        }
+                    } else if c == '|' {
+                        regex = false;
                         seen_colon_in_item = false;
-                        prev_was_first_colon = false;
                         item_tracker.reset_at(cur_word.len());
                         paren_depth = 0;
                         bracket_depth = 0;
                     }
-                    '|' => {
-                        let keep_xml_union = item_tracker.is_xml_xpath()
-                            && (paren_depth > 0
-                                || bracket_depth > 0
-                                || !starts_next_modsec_target(&self.source[self.offset..]));
-                        at_token_start = false;
-                        prev_was_first_colon = false;
-                        if !keep_xml_union {
+                } else {
+                    match c {
+                        '/' => {
+                            if !item_tracker.is_xml_xpath()
+                                && item_tracker.is_collection_colon_at_end(prev_len)
+                                && regex_cursor.closes_cleanly(self.offset)
+                            {
+                                regex = true;
+                                regex_escaped = false;
+                            }
+                            at_token_start = false;
+                            prev_was_first_colon = false;
+                        }
+                        '(' => {
+                            paren_depth = paren_depth.saturating_add(1);
+                            at_token_start = false;
+                            prev_was_first_colon = false;
+                        }
+                        ')' => {
+                            paren_depth = paren_depth.saturating_sub(1);
+                            at_token_start = false;
+                            prev_was_first_colon = false;
+                        }
+                        '[' => {
+                            bracket_depth = bracket_depth.saturating_add(1);
+                            at_token_start = false;
+                            prev_was_first_colon = false;
+                        }
+                        ']' => {
+                            bracket_depth = bracket_depth.saturating_sub(1);
+                            at_token_start = false;
+                            prev_was_first_colon = false;
+                        }
+                        ',' if !(item_tracker.is_xml_xpath()
+                            && (paren_depth > 0 || bracket_depth > 0)) =>
+                        {
+                            at_token_start = false;
                             seen_colon_in_item = false;
+                            prev_was_first_colon = false;
                             item_tracker.reset_at(cur_word.len());
                             paren_depth = 0;
                             bracket_depth = 0;
                         }
-                    }
-                    ':' if !seen_colon_in_item => {
-                        at_token_start = false;
-                        seen_colon_in_item = true;
-                        prev_was_first_colon = true;
-                    }
-                    _ => {
-                        at_token_start = false;
-                        prev_was_first_colon = false;
+                        '|' => {
+                            let keep_xml_union = item_tracker.is_xml_xpath()
+                                && (paren_depth > 0
+                                    || bracket_depth > 0
+                                    || !starts_next_modsec_target(&self.source[self.offset..]));
+                            at_token_start = false;
+                            prev_was_first_colon = false;
+                            if !keep_xml_union {
+                                seen_colon_in_item = false;
+                                item_tracker.reset_at(cur_word.len());
+                                paren_depth = 0;
+                                bracket_depth = 0;
+                            }
+                        }
+                        ':' if !seen_colon_in_item => {
+                            at_token_start = false;
+                            seen_colon_in_item = true;
+                            prev_was_first_colon = true;
+                        }
+                        _ => {
+                            at_token_start = false;
+                            prev_was_first_colon = false;
+                        }
                     }
                 }
             }
