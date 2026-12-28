@@ -11,6 +11,10 @@ RIG=${RIG:-7}
   || { echo "invalid RIG: $RIG" >&2; exit 2; }
 PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 BACKEND=azureuser@10.0.0.${RIG}2
 TARGET=10.0.0.${RIG}0 BACKEND_IP=10.0.0.${RIG}2
+# A managed gateway reached directly instead of through the proxy machine
+# (scripts/bench/azure-waf/: the App Gateway's private frontend).
+[ -z "${TARGET_OVERRIDE:-}" ] || TARGET=$TARGET_OVERRIDE
+[[ "$TARGET" =~ ^[0-9.]+$ ]] || { echo "invalid TARGET_OVERRIDE: $TARGET" >&2; exit 2; }
 OUT=${OUT:-$HOME/wafi-work/reports/eval/$(date -u +%Y%m%d)}
 mkdir -p "$OUT"
 
