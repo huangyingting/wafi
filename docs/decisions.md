@@ -49,6 +49,7 @@ within each area. Technical detail lives in the linked documents.
 | 2026-12-27 | Build and test VMs live in the development machine's VNet, reached by SSH on private addresses; the build VM starts on demand and deallocates after 20 idle minutes; every worker builds there (docs/build-and-rigs.md). | owner | Speed (13 min gates against 1–1.5 h) and cost. |
 | 2026-12-27/28 | Deallocate a worker's VMs as soon as it finishes; rigs are a shared, leased pool used only while measuring. | owner | Cost; three VMs are not needed to write code. |
 | 2026-12-28 | **No paid services**, even short tests (an Application Gateway WAF comparison at ~US$2–5 was declined). Free and self-hosted comparators only (open-appsec, SafeLine CE, public datasets). | owner | Cost. |
+| 2026-12-28 (later) | One exception: an Azure Application Gateway WAF_v2 (DRS 2.1) test, about US$5–10, deleted right after (it cost about US$2 over 2.6 h). Front Door was not approved; any other paid service needs the owner's word. | owner | To see where Azure's own WAF stands (evaluation.md, "Azure Application Gateway WAF"). |
 | 2026-12-28 | E8 (exploit outcomes against vulnerable applications) is not run. | owner | — |
 
 ## Working
