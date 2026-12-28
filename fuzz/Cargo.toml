@@ -22,6 +22,7 @@ wafi-guard = { path = "../crates/wafi-guard" }
 wafi-modsec = { path = "../crates/wafi-modsec" }
 wafi-http = { path = "../crates/wafi-http" }
 wafi-http-types = { path = "../crates/wafi-http-types" }
+wafi-inspect = { path = "../crates/wafi-inspect" }
 # The crate wafi-http-types replaces, for http_uri's differential check.
 http-orig = { package = "http", version = "=1.6.0" }
 # The differential comparisons, shared with tools/compare's tests.
@@ -281,6 +282,13 @@ bench = false
 [[bin]]
 name = "h3_qpack"
 path = "fuzz_targets/h3_qpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inspect_ir"
+path = "fuzz_targets/inspect_ir.rs"
 test = false
 doc = false
 bench = false

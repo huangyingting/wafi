@@ -214,3 +214,100 @@ What did not work, measured on the way:
   455 µs, ramping up one wake-up at a time.
 - **A condition variable for sleeping:** 551 µs, with wake-ups serialised on
   its mutex.
+
+## 9. `wafi-inspect` (built, 2026-12-28)
+
+`crates/wafi-inspect`, a library; nothing calls it yet (§7 step 3 makes the
+WAF read through it).
+
+**The IR** (`ir`): `Ir::new(config, &request)` borrows the request and
+parses nothing until asked.
+- `values()` lists every value: `ARGS` in the WAF's order (query, then
+  body), cookies, headers. Each value is a borrowed view (name, text,
+  source, index) over the parsed model; it copies nothing.
+- Per value and on first use: `decoded(budget)`, the decoded variants
+  (URL, double URL, HTML entities, `\u`/`\x` escapes, base64 and hex runs,
+  JSON or XML inside a value, gzip and zip), each with its decoding path,
+  within depth, size and time budgets. Also `profile()` (byte classes) and
+  128 prefilter mark bits any stage can set and read. These caches are
+  allocated for all values only when a stage first uses one.
+- The body processor is chosen and the body routed exactly as
+  wafi-modsec's transaction does: every `Content-Type` header split on
+  unquoted commas, multipart anywhere first, then XML, JSON, urlencoded,
+  NDJSON (an extra the WAF has none of). Ambiguous or malformed headers
+  are a body error (`content_type_ambiguous()`).
+- **The parsers in `src/v3` are a temporary copy** of wafi-modsec's
+  (`variables/request.rs`, `json.rs`, `multipart.rs`, `budget.rs`,
+  `collection.rs`, `xml.rs`, and the transaction's Content-Type splitting),
+  as of commit `6626167`. The plan is one copy: step 3 moves them so
+  wafi-modsec reads its arguments through this crate. Until then
+  `tests/differential.rs` keeps the two equal (below); when it fails after a
+  wafi-modsec change, port that change (src/v3/mod.rs says how).
+
+**Stages** (`stage`): `trait Stage` with `id`, `version`, `reads` (which IR
+parts), `cost(ir)`, `max_tier`, `streaming`, `inspect(ir, ctx) -> Findings`,
+and optional per-value and per-chunk methods. A `Finding` has a kind, a tier
+(High, Medium, Low), evidence (source, span, decoding path) and a
+confidence.
+
+**Cascade** (`cascade`): runs stages cheapest first by their declared cost
+on this request. A stage runs only while it can still change the outcome:
+not once the verdict is Block, and not once a finding at or above its
+`max_tier` exists. A disabled stage costs nothing. Findings combine into one
+`Verdict` under a `VerdictPolicy` (points per tier, a block score, and
+"block at this tier or above").
+
+**Streaming** (`stream`): a `Splitter` cuts a body into chunks (SSE events,
+NDJSON lines, multipart parts, raw), each passed to the streaming stages
+with bounded state. Non-streaming stages get the buffered body at the end,
+within the body limit (`Session`).
+
+**Integration points** (`sched`): `Placer` (inline or pool by cost) and
+`ResultCache` traits, with inline and simple defaults. `wafi-runtime`
+(§8) implements them through `Module::place` and its `ResultCache`, keyed
+by `StageKey`; wiring them is part of step 3.
+
+**Proof that the IR sees what the WAF sees** (`tests/differential.rs`, in
+plain `cargo test --workspace`):
+- **The request model:** argument names, values and order, cookies,
+  files, body errors, limit and multipart flags against wafi-modsec's
+  `RequestData`, under five configurations (default; JSON v2 names and XML
+  into ARGS; XML OnlyArgs with unknown bodies off; tight limits with `;`
+  as separator; partial no-files processing). On every case:
+  - 3,000 generated bodies of every type;
+  - 52 edge-case seeds and 120 rounds of mutations of each: 28,200
+    comparisons. The seeds include the scaled shapes of Pass-35's fixes:
+    32 boundary decoys, 35 non-multipart headers, 500 floats before a NUL;
+  - with `WAFI_TEST_DATA`, the CRS regression corpus (27,365 comparisons)
+    and the ModSecurity suite's requests.
+- **The whole transaction:** every request above also runs through a
+  rule-less WAF transaction with the same configuration, and its argument
+  count and body error must match.
+- **Processor choice:** 165 Content-Type shapes, compared with the
+  engine's `REQBODY_PROCESSOR` and `REQBODY_ERROR`.
+- **The alarm works:** with the pre-Pass-35 copy, the always-on mutated
+  corpus fails separately for each of the three Pass-35 changes (XML,
+  multipart, JSON), with no test data needed.
+
+**Cost** (`tools/compare/benches/inspect.rs`, callgrind on the build VM,
+portable path, instructions per request on the WAF fixtures):
+- **IR:** building the IR and listing its values.
+- **Transaction:** a rule-less wafi-modsec transaction through the body
+  phase, which is today's extraction as the WAF runs it.
+- **Bare model:** wafi-modsec's request model with no Content-Type routing.
+
+| Fixture | IR | Transaction | Bare model |
+| --- | ---: | ---: | ---: |
+| get | 17,417 | 32,431 | 18,103 |
+| form | 19,199 | 36,964 | 18,546 |
+| json | 20,982 | 38,677 | 19,693 |
+| json_2k | 86,740 | 150,093 | 89,941 |
+| multipart | 45,433 | 56,010 | 43,293 |
+| sqli | 11,363 | 18,690 | 11,149 |
+| xss | 13,329 | 29,540 | 11,756 |
+
+The IR costs 19–55% less than the transaction's extraction on every
+fixture. Against the bare model it costs up to 13% more on five fixtures
+and less on two. The difference is the Content-Type routing (splitting and
+checking every header's media type and parameters), which the transaction
+does as well.

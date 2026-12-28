@@ -1,7 +1,9 @@
 # Engineering lessons: security fixes, differential tests, shared branches
 
 Lessons from WaFi's development that are not about speed (those are in
-[performance-practices.md](performance-practices.md)). Each one comes from
+[performance-practices.md](performance-practices.md)). The full security
+rules, parser/redactor invariants, checklist, and test-case catalog are in
+[security-practices.md](security-practices.md). Each lesson below comes from
 something that went wrong or nearly did.
 
 ## 1. Security fixes

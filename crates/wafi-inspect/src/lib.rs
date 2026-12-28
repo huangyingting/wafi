@@ -1,0 +1,41 @@
+//! WaFi's inspection layer (docs/performance-architecture.md §4).
+//!
+//! - [`ir`]: the request analysis IR. A request is parsed once, lazily, into
+//!   named values (query, form, JSON, XML and multipart fields, NDJSON
+//!   lines, cookies, headers) with ModSecurity v3's names and values
+//!   ([`v3`]), and each value carries its decoded variants ([`decode`]), its
+//!   byte profile ([`profile`]) and room for prefilter marks. Every stage
+//!   reads the same parse.
+//! - [`stage`]: the interface every inspector implements, and the findings
+//!   it returns.
+//! - [`cascade`]: runs stages cheap first, skips those that cannot change
+//!   the verdict, and combines findings into one verdict.
+//! - [`stream`]: chunked inspection of bodies as they arrive (SSE events,
+//!   NDJSON lines, multipart parts), with a buffered fallback.
+//! - [`sched`]: the integration points with the compute scheduler
+//!   (`wafi-runtime`): placement by cost and a shared result cache.
+
+#![deny(unsafe_code)]
+
+pub mod cascade;
+pub mod decode;
+pub mod ir;
+pub mod profile;
+pub mod sched;
+pub mod stage;
+pub mod stream;
+pub(crate) mod text;
+pub mod v3;
+
+pub use cascade::{Cascade, Outcome, Verdict, VerdictPolicy};
+pub use decode::{DecodeBudget, Decoding, Variant};
+pub use ir::{Config, Ir, Processor, Request, Source, Value};
+pub use profile::ByteProfile;
+pub use stage::{Cost, Evidence, Finding, Findings, Reads, Stage, StageCtx, Tier};
+
+/// A value's bytes as the request carried them, from the text the v3 model
+/// keeps (bytes that are not UTF-8 travel as stand-in characters; see
+/// `text`).
+pub fn value_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
+    text::request_bytes(text)
+}

@@ -156,7 +156,8 @@ Rules of thumb:
 5. Measure the whole with `parallel.sh`; update
    [proxy-comparison.md](proxy-comparison.md) and [evaluation.md](evaluation.md).
 6. Write lessons as they happen ([engineering-lessons.md](engineering-lessons.md),
-   [performance-practices.md](performance-practices.md), issues indexed by #97).
+   [performance-practices.md](performance-practices.md),
+   [security-practices.md](security-practices.md), issues indexed by #97).
 7. At the end: everything pushed, worktrees removed, rigs and VMs deleted
    (`RIG=n scripts/bench/proxies/up.sh down`; `az group delete -n
    wafi-build-sea`; `az group delete -n wafi-cpubench-jpe`), cron entries
