@@ -193,7 +193,7 @@ def protx_tables(card, run):
     sg = collections.defaultdict(dict)
     for r in load(run, "smuggler.jsonl"):
         sg[f"{r['config']}: potential desyncs"][base(r["engine"])] = r["potential_clte"] + r["potential_tecl"]
-        sg[f"{r['config']}: mutations refused (connection closed)"][base(r["engine"])] = r["disconnected"]
+        sg[f"{r['config']}: mutations forwarded rather than refused (4xx)"][base(r["engine"])] = r["ok"] - r.get("refused_4xx", 0)
     if sg:
         card.table("3. Protocol correctness", "C8 smuggler (defparam) mutations", sorted(sg.items()),
                    "mutations", False, "smuggler.jsonl",

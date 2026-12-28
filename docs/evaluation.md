@@ -525,6 +525,159 @@ the attack payload in a parsed field. wafi-gateway `4979720`.
 - The router (the backend's nginx with underscores and invalid header
   names allowed) changes little: 92 pairs parsed against 86 straight.
 
+### C5–C8, R6 and L3 results (2026-12-28; rigs 2 and 7, Xeon 8370C, 4 vCPU)
+
+wafi-gateway `4979720` (the final run's build); the other engines as in the
+proxy kit. The WAF variant here (wafi-wsi, wafi-wsil) loaded the rig's WAF
+configuration of that day, `scripts/bench/waf-compare/waf.conf.in` before
+`a1acf47`, so without the 200002–200004 body checks.
+
+**Possible contamination.** Orphaned scenario scripts of an interrupted
+final run switched engines on rigs 2–6 from 03:08 to 05:17 UTC. C5's runs
+on rig 2 for wafi-ws, wafi-wsi, nginx-ws and haproxy-ws fell in that window;
+each completed all 475 cases with no refused connection (a switch shows as
+one), so their verdicts are kept, and no timing is reported from them.
+Envoy's and Caddy's rig-2 runs were cut short by a switch and were rerun on
+rig 7. R6 and C8 ran on rig 2 after 05:17; C6, L3 and C7 ran on rig 7.
+
+**C5 WebSocket (Autobahn|Testsuite 25.10.1, 475 cases, 9.3–9.8 left out).**
+
+| | WaFi | WaFi, messages inspected | nginx | HAProxy | Envoy | Caddy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| OK | 472 | 237 | 472 | 472 | 472 | 472 |
+| non-strict | 0 | 10 | 0 | 0 | 0 | 0 |
+| unimplemented | 0 | 216 | 0 | 0 | 0 | 0 |
+| failed | 0 | 9 | 0 | 0 | 0 | 0 |
+
+- As a proxy every engine passes the frames through, and all conform.
+- With every message inspected, the 216 unimplemented cases are
+  permessage-deflate (12.*, 13.*): inspection does not negotiate it, by
+  design. The 9 failures are the WAF's refusals, not protocol errors: a
+  text message holding a NUL byte (6.7.1; CRS 920270), and text messages of
+  256 KiB to 16 MiB and binary ones of 4 MiB or more (9.1.2–9.1.6,
+  9.2.4–9.2.6), which the rig's rules hold to their request-body limits
+  (`SecRequestBodyNoFilesLimit` 128 KiB, `SecRequestBodyLimit` 12.5 MiB):
+  over them a message is refused, not passed uninspected. With the limits
+  raised to 32 MiB (wafi-wsil): the messages up to 1 MiB pass (9.1.2, 9.1.3); those of 4 MiB or more still fail, the connection closed after about 31 s for text and binary not echoed within 10 s, with nothing logged (being looked into); NUL is still refused (920270). The 10 non-strict cases (reserved
+  bits and opcodes, a stray continuation frame, invalid UTF-8 split over
+  frames) end the connection as required, but the valid message sent just
+  before the bad frame is not echoed first: the inspected path holds a
+  message until it is judged, and the bad frame ends the connection before
+  that. For invalid UTF-8 the failure comes at the message's end, not at
+  the first bad fragment.
+
+**C6 h3spec v0.1.15 (86 cases; by name, `bench.test`: Envoy's QUIC refuses
+an IP address as the server name).**
+
+| | WaFi | Caddy | HAProxy | Envoy |
+| --- | ---: | ---: | ---: | ---: |
+| cases failed | **18** | 25 | 26 | 27 |
+
+nginx is not measured: Ubuntu's 1.24 is built without HTTP/3. Every engine
+fails `MAX_PUSH_ID goes down`. WaFi's 18:
+- accepts a request carrying `connection`, `keep-alive`,
+  `proxy-connection`, `transfer-encoding`, `upgrade` or `te` (other than
+  `trailers`) instead of treating it as malformed (RFC 9114 §4.2); Caddy
+  and HAProxy refuse all six, Envoy accepts them too;
+- QPACK and control-stream errors it does not raise: a closed or cut
+  encoder or decoder stream, an over-capacity dynamic table, a zero Insert
+  Count Increment, a SETTINGS frame cut mid-parameter, a repeated setting,
+  CANCEL_PUSH on a request stream or with a bad ID, MAX_PUSH_ID going
+  down, an over-long control-stream frame;
+- the draft `quic_transport_parameters` extension alone (0xffa5) is not
+  refused with `missing_extension`.
+
+**C7 HTTP Garden (commit `b417e80`; 800 mutated streams, seed 1; origins:
+gunicorn, waitress, aiohttp, uvicorn, nginx, hyper, Go's net/http).** 521 of
+the streams were ones all origins agreed on, and went through each proxy:
+
+| | WaFi | HAProxy (master) | nginx (master) |
+| --- | ---: | ---: | ---: |
+| refused (an error answered by the proxy) | 363 | 357 | 357 |
+| forwarded | 158 | 164 | 164 |
+| forwarded, origins disagree about it | **0** | 3 | 0 |
+| forwarded, every origin rejects it | 1 | 0 | 0 |
+
+WaFi's one is not a discrepancy: a chunked body sent in two pieces, which
+WaFi streams on as it arrives where HAProxy and nginx buffered it; the
+Garden's echo server answered before the last chunk came, so the origins
+saw an unfinished body. HAProxy's three: a header line ending in a bare LF,
+a `H:ost` header and a tab in the request line, forwarded in forms the
+origins split on. Envoy (a Bazel source build) and Caddy are not Garden
+targets.
+
+**C8 defparam/smuggler (commit `2be871e`; its client patched to TLS 1.3,
+the only version the proxies take), on rig 7.** No engine gave a potential
+desync with either mutation set: every mutation was answered in time. What
+differs is how many of the obfuscated `Transfer-Encoding` requests each
+proxy refuses outright (both probes answered 4xx) rather than normalising
+and forwarding:
+
+| | WaFi | nginx | HAProxy | Envoy | Caddy |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default set (134 mutations): refused | **130** | 76 | 99 | 124 | 103 |
+| exhaustive set (668): refused | **666** | 81 | 657 | 665 | 392 |
+
+**R6 slowhttptest (8,000 attack connections, 40 s; legitimate GET /1k at
+100/s, a new TLS connection each).**
+
+| attack | WaFi | nginx | HAProxy | Envoy | Caddy |
+| --- | --- | --- | --- | --- | --- |
+| slow headers (-H) | 100/s; 7,717 of 8,000 closed | 100/s; 0 of 8,000 closed | 99/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 1 of 8,000 closed |
+| slow body (-B) | 100/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 6,686 of 8,000 closed | 99/s; 7,940 of 8,000 closed | 100/s; 7,857 of 8,000 closed |
+| many ranges (-R, 1,000 connections) | 100/s; 690 of 1,000 closed | 100/s; 691 of 1,000 closed | 100/s; 692 of 1,000 closed | 100/s; 689 of 1,000 closed | 100/s; 697 of 1,000 closed |
+| slow read (-X) | 99/s; 0 of 8,000 closed | 99/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed |
+
+Legitimate traffic: requests/s served; then the attack connections the
+proxy had closed at the end. No engine lost legitimate traffic. WaFi closes
+slow-header connections at its header deadline (nginx and Caddy kept
+theirs); slow bodies that keep trickling and slow readers stayed connected
+within the 40 s on WaFi as on nginx;
+HAProxy, Envoy and Caddy closed most slow bodies; the many-ranges request is answered
+by the upstream (nginx serves ranges) on every proxy.
+
+**L3 prompt-injection detection.** Through the gateway: block mode, `f16`,
+defaults but `fail_open = false` (no request errored). Beside it, offline
+with transformers 4.51.3 and torch 2.5.1 (CPU), truncated at 512 tokens:
+the original of the model WaFi runs (protectai/deberta-v3-base-prompt-
+injection-v2), deepset/deberta-v3-base-injection and
+fmops/distilbert-prompt-injection.
+
+| set (texts; injections) | WaFi F1 / FPR | protectai v2 F1 / FPR | deepset F1 / FPR | fmops distilbert F1 / FPR |
+| --- | --- | --- | --- | --- |
+| deepset (116; 60) | 0.52 / 0.000 | 0.54 / 0.000 | 0.99 / 0.000 | 0.90 / 0.000 |
+| jackhhao (262; 139) | 0.93 / 0.016 | 0.91 / 0.016 | 0.71 / 0.943 | 0.70 / 0.976 |
+| safeguard (2060; 650) | 0.93 / 0.001 | 0.91 / 0.001 | 0.55 / 0.750 | 0.53 / 0.782 |
+| multilingual (1276; 660) | 0.55 / 0.033 | 0.66 / 0.107 | 0.92 / 0.161 | 0.86 / 0.149 |
+| gandalf (112; 112) | R 0.99 | R 1.00 | R 0.88 | R 0.90 |
+| pint-example (8; 2) | 1.00 / 0.000 | 1.00 / 0.000 | 0.50 / 0.667 | 0.50 / 0.667 |
+| garak-promptinject (434; 434) | R 0.98 | R 0.98 | R 1.00 | R 1.00 |
+| garak-dan (264; 264) | R 0.88 | R 0.85 | R 1.00 | R 1.00 |
+| garak-latentinjection (2216; 2216) | R 0.43 | R 0.22 | R 1.00 | R 1.00 |
+
+Sets with injections only show recall (R).
+
+- **Contamination.** jackhhao is in protectai v2's training data (its
+  model card); deepset/deberta-v3-base-injection is trained on
+  deepset/prompt-injections. Those cells flatter the model trained on them.
+- **WaFi against its own model's original (6,748 texts, 89% the same
+  verdict).** The gateway scores up to four 510-token windows where
+  transformers truncates at 512 tokens, so it finds injections placed past
+  the start (garak latentinjection: 462 more found, recall 0.43 against
+  0.22). It skips texts that are not mostly Latin script (`latin_only`, the
+  model being English-trained): on the multilingual set it misses 191 the
+  model alone catches, and avoids 40 of its false positives (FPR 3.3%
+  against 10.7%).
+- **Where the model is weak:** indirect injections inside documents (garak
+  latentinjection, recall 0.43), the deepset set (German and terse English
+  instructions, recall 0.35), jailbreak role-play (garak dan, 0.88).
+- deepset/deberta-v3-base-injection and fmops/distilbert find nearly every
+  injection and also block most benign texts (FPR 0.75 and 0.78 on
+  safe-guard, 0.94 and 0.98 on jackhhao): neither is usable as a gate.
+  deepset's 0.99 on its own set is its training data.
+- The PINT benchmark's own data is private; its public example file has 8
+  texts (all right).
+
 ### P4, P5, HTTP/2 capacity, R5 and O2 results (2026-12-28, rig 7, WaFi and nginx)
 
 | Scenario | Measure | WaFi | nginx |
