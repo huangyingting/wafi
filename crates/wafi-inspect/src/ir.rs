@@ -132,84 +132,105 @@ impl Source {
 /// Room for prefilter marks: 128 bits a value, set by any stage.
 const MARK_WORDS: usize = 2;
 
-/// One named value of the request.
-#[derive(Debug)]
-pub struct Value {
-    pub source: Source,
-    /// The name, as the WAF names it (`json.user.name`, a cookie's name, a
-    /// header's name as sent).
-    pub name: String,
-    /// The value as text; bytes that are not UTF-8 travel as stand-in
-    /// characters ([`crate::value_bytes`] gives the bytes back).
-    pub text: String,
-    /// Where the value's bytes sit in the body, when they are a slice of it
-    /// (multipart fields).
-    pub span: Option<Range<usize>>,
+/// What the IR keeps per value besides its name and text: the caches and
+/// marks stages share. Allocated for all values the first time a stage
+/// uses any of them, so a request no stage decodes or marks pays nothing.
+#[derive(Debug, Default)]
+struct Cache {
     decoded: OnceLock<Vec<Variant>>,
     profile: OnceLock<ByteProfile>,
     marks: [AtomicU64; MARK_WORDS],
 }
 
-impl Value {
-    fn new(source: Source, name: String, text: String) -> Self {
-        Value {
-            source,
-            name,
-            text,
-            span: None,
-            decoded: OnceLock::new(),
-            profile: OnceLock::new(),
-            marks: Default::default(),
-        }
+/// One named value of the request, borrowed from the [`Ir`].
+#[derive(Clone, Copy)]
+pub struct Value<'a> {
+    pub source: Source,
+    /// The name, as the WAF names it (`json.user.name`, a cookie's name, a
+    /// header's name as sent).
+    pub name: &'a str,
+    /// The value as text; bytes that are not UTF-8 travel as stand-in
+    /// characters ([`Value::bytes`] gives the bytes back).
+    pub text: &'a str,
+    /// Its position in [`Ir::values`].
+    pub index: usize,
+    ir: &'a Ir<'a>,
+}
+
+impl std::fmt::Debug for Value<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Value")
+            .field("source", &self.source)
+            .field("name", &self.name)
+            .field("text", &self.text)
+            .finish()
+    }
+}
+
+impl<'a> Value<'a> {
+    fn cache(&self) -> &'a Cache {
+        &self.ir.caches()[self.index]
+    }
+
+    /// Where the value's bytes sit in the body, when they are a slice of it
+    /// (multipart fields).
+    pub fn span(&self) -> Option<Range<usize>> {
+        self.ir.spans().get(self.index).cloned().flatten()
     }
 
     /// The value's bytes as the request carried them.
-    pub fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
-        crate::text::request_bytes(&self.text)
+    pub fn bytes(&self) -> std::borrow::Cow<'a, [u8]> {
+        crate::text::request_bytes(self.text)
     }
 
     /// The value's decoded variants (URL, HTML entities, escapes, base64 and
     /// hex runs, JSON or XML inside it, gzip and zip), each with the
-    /// decodings that produced it, within the configuration's budget.
-    /// Computed once.
-    pub fn decoded(&self, budget: &DecodeBudget) -> &[Variant] {
-        self.decoded
+    /// decodings that produced it, within the budget. Computed once per
+    /// request, whichever stage asks first.
+    pub fn decoded(&self, budget: &DecodeBudget) -> &'a [Variant] {
+        self.cache()
+            .decoded
             .get_or_init(|| decode::variants(&self.bytes(), budget))
     }
 
     /// The value's byte profile. Computed once.
     pub fn profile(&self) -> ByteProfile {
-        *self.profile.get_or_init(|| ByteProfile::of(&self.bytes()))
+        *self
+            .cache()
+            .profile
+            .get_or_init(|| ByteProfile::of(&self.bytes()))
     }
 
     /// Set prefilter mark `bit` (0..128).
     pub fn mark(&self, bit: usize) {
-        if let Some(word) = self.marks.get(bit / 64) {
+        if let Some(word) = self.cache().marks.get(bit / 64) {
             word.fetch_or(1 << (bit % 64), Ordering::Relaxed);
         }
     }
 
     /// Whether prefilter mark `bit` is set.
     pub fn marked(&self, bit: usize) -> bool {
-        self.marks
+        self.cache()
+            .marks
             .get(bit / 64)
             .is_some_and(|word| word.load(Ordering::Relaxed) & (1 << (bit % 64)) != 0)
     }
 }
 
-/// The analysis of one request.
+/// The analysis of one request, borrowing it.
 #[derive(Debug)]
-pub struct Ir {
+pub struct Ir<'r> {
     config: Arc<Config>,
-    request: Request,
+    request: &'r Request,
     processor: Processor,
     model: OnceLock<RequestData>,
-    values: OnceLock<Vec<Value>>,
+    caches: OnceLock<Box<[Cache]>>,
+    spans: OnceLock<Vec<Option<Range<usize>>>>,
 }
 
-impl Ir {
+impl<'r> Ir<'r> {
     /// The analysis of `request` under `config`. Nothing is parsed yet.
-    pub fn new(config: Arc<Config>, request: Request) -> Self {
+    pub fn new(config: Arc<Config>, request: &'r Request) -> Self {
         let processor = match request.processor {
             Processor::Auto => auto_processor(&request.headers),
             forced => forced,
@@ -219,7 +240,8 @@ impl Ir {
             request,
             processor,
             model: OnceLock::new(),
-            values: OnceLock::new(),
+            caches: OnceLock::new(),
+            spans: OnceLock::new(),
         }
     }
 
@@ -227,8 +249,8 @@ impl Ir {
         &self.config
     }
 
-    pub fn request(&self) -> &Request {
-        &self.request
+    pub fn request(&self) -> &'r Request {
+        self.request
     }
 
     /// The body, a cheap clone of the request's buffer.
@@ -247,23 +269,83 @@ impl Ir {
         self.model.get_or_init(|| self.build_model())
     }
 
+    fn body_source(&self) -> Source {
+        match self.processor {
+            Processor::Json => Source::Json,
+            Processor::Xml => Source::Xml,
+            Processor::Multipart => Source::Multipart,
+            Processor::Ndjson => Source::Ndjson,
+            _ => Source::Form,
+        }
+    }
+
     /// Every value of the request: `ARGS` (query, then body) in the WAF's
-    /// order, then cookies, then header fields.
-    pub fn values(&self) -> &[Value] {
-        self.values.get_or_init(|| self.build_values())
+    /// order, then cookies, then header fields. Borrowed: nothing is
+    /// copied or allocated to list them.
+    pub fn values<'a>(&'a self) -> impl Iterator<Item = Value<'a>> + 'a {
+        let model = self.model();
+        let body = self.body_source();
+        model
+            .args_get
+            .iter()
+            .map(|(n, t)| (Source::Query, n, t))
+            .chain(model.args_post.iter().map(move |(n, t)| (body, n, t)))
+            .chain(model.cookies.iter().map(|(n, t)| (Source::Cookie, n, t)))
+            .chain(
+                self.request
+                    .headers
+                    .iter()
+                    .map(|(n, v)| (Source::Header, n.as_str(), v.as_str())),
+            )
+            .enumerate()
+            .map(move |(index, (source, name, text))| Value {
+                source,
+                name,
+                text,
+                index,
+                ir: self,
+            })
+    }
+
+    /// How many values there are.
+    pub fn value_count(&self) -> usize {
+        let m = self.model();
+        m.args_get.count() + m.args_post.count() + m.cookies.count() + self.request.headers.len()
     }
 
     /// The values a [`Source`] gave.
-    pub fn values_from(&self, source: Source) -> impl Iterator<Item = &Value> {
-        self.values().iter().filter(move |v| v.source == source)
+    pub fn values_from<'a>(&'a self, source: Source) -> impl Iterator<Item = Value<'a>> + 'a {
+        self.values().filter(move |v| v.source == source)
     }
 
-    /// The arguments (`ARGS`), as `(name, value)` in the WAF's order.
-    pub fn arguments(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.values()
-            .iter()
-            .filter(|v| v.source.is_argument())
-            .map(|v| (v.name.as_str(), v.text.as_str()))
+    /// The arguments (`ARGS`), as `(name, value)` in the WAF's order
+    /// (NDJSON lines are values, not arguments).
+    pub fn arguments(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        let model = self.model();
+        let post = (self.processor != Processor::Ndjson).then(|| model.args_post.iter());
+        model.args_get.iter().chain(post.into_iter().flatten())
+    }
+
+    fn caches(&self) -> &[Cache] {
+        self.caches
+            .get_or_init(|| (0..self.value_count()).map(|_| Cache::default()).collect())
+    }
+
+    /// Multipart fields' spans in the body, by value position.
+    fn spans(&self) -> &[Option<Range<usize>>] {
+        self.spans.get_or_init(|| {
+            let model = self.model();
+            if self.processor != Processor::Multipart || model.multipart_value_spans.is_empty() {
+                return Vec::new();
+            }
+            let mut spans = model.multipart_value_spans.clone();
+            let mut out = vec![None; model.args_get.count()];
+            for (name, _) in model.args_post.iter() {
+                let at = spans.iter().position(|(n, _)| n == name);
+                out.push(at.map(|at| spans.remove(at).1));
+            }
+            out
+        })
     }
 
     fn build_model(&self) -> RequestData {
@@ -284,12 +366,11 @@ impl Ir {
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .map(|(_, value)| value.trim_matches([' ', '\t']).to_string())
-            .unwrap_or_default();
+            .map_or("", |(_, value)| value.trim_matches([' ', '\t']));
         match self.processor {
             Processor::Urlencoded => data.parse_form_body_with_limit(true),
             Processor::Multipart => {
-                data.parse_multipart_body(&content_type);
+                data.parse_multipart_body(content_type);
             }
             Processor::Json => {
                 let _ = data.parse_json_body(self.config.json_v2_names);
@@ -308,44 +389,11 @@ impl Ir {
         }
         data
     }
-
-    fn build_values(&self) -> Vec<Value> {
-        let model = self.model();
-        let body_source = match self.processor {
-            Processor::Json => Source::Json,
-            Processor::Xml => Source::Xml,
-            Processor::Multipart => Source::Multipart,
-            Processor::Ndjson => Source::Ndjson,
-            _ => Source::Form,
-        };
-        let mut values = Vec::with_capacity(
-            model.args_get.count() + model.args_post.count() + self.request.headers.len(),
-        );
-        for (name, value) in model.args_get.iter() {
-            values.push(Value::new(Source::Query, name.into(), value.into()));
-        }
-        let mut spans = model.multipart_value_spans.clone();
-        for (name, value) in model.args_post.iter() {
-            let mut v = Value::new(body_source, name.into(), value.into());
-            if body_source == Source::Multipart
-                && let Some(at) = spans.iter().position(|(n, _)| n == name)
-            {
-                v.span = Some(spans.remove(at).1);
-            }
-            values.push(v);
-        }
-        for (name, value) in model.cookies.iter() {
-            values.push(Value::new(Source::Cookie, name.into(), value.into()));
-        }
-        for (name, value) in &self.request.headers {
-            values.push(Value::new(Source::Header, name.clone(), value.clone()));
-        }
-        values
-    }
 }
 
 /// wafi-modsec's processor choice from `Content-Type` when no
-/// `ctl:requestBodyProcessor` forced one: the first header's media type.
+/// `ctl:requestBodyProcessor` forced one: the first header's media type
+/// (computed once; the same tests as wafi-modsec's transaction).
 fn auto_processor(headers: &[(String, String)]) -> Processor {
     let Some(ct) = headers
         .iter()
@@ -354,14 +402,25 @@ fn auto_processor(headers: &[(String, String)]) -> Processor {
     else {
         return Processor::Auto;
     };
+    let prefixed = |mime: &str| {
+        ct.trim_start()
+            .get(..mime.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(mime))
+    };
+    // The common types by prefix, with no allocation.
+    const MULTIPART: &str = "multipart/form-data";
+    const URLENCODED: &str = "application/x-www-form-urlencoded";
+    if prefixed(MULTIPART) {
+        return Processor::Multipart;
+    }
     let essence = content_type::media_type_essence(ct);
-    if content_type::is_multipart_content_type(ct) {
+    if essence == MULTIPART {
         Processor::Multipart
     } else if content_type::is_xml_content_type(&essence) {
         Processor::Xml
     } else if content_type::is_json_content_type(&essence) {
         Processor::Json
-    } else if content_type::is_urlencoded_content_type(ct) {
+    } else if prefixed(URLENCODED) || essence == URLENCODED {
         Processor::Urlencoded
     } else if essence == "application/x-ndjson" || essence == "application/jsonl" {
         Processor::Ndjson

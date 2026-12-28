@@ -18,6 +18,7 @@ wafi-guard = { path = "../../crates/wafi-guard" }
 wafi-modsec = { path = "../../crates/wafi-modsec" }
 wafi-http = { path = "../../crates/wafi-http" }
 wafi-http-types = { path = "../../crates/wafi-http-types" }
+wafi-inspect = { path = "../../crates/wafi-inspect" }
 anyhow = "1"
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
@@ -152,4 +153,8 @@ harness = false
 
 [[bench]]
 name = "http_header"
+harness = false
+
+[[bench]]
+name = "inspect"
 harness = false

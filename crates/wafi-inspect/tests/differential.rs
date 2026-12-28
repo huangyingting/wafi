@@ -93,17 +93,15 @@ struct Seen {
 }
 
 fn ours(case: &Case, config: &Config) -> (Seen, Processor) {
-    let ir = Ir::new(
-        Arc::new(config.clone()),
-        Request {
-            method: case.method.clone(),
-            target: case.uri.clone(),
-            protocol: "HTTP/1.1".into(),
-            headers: case.headers.clone(),
-            body: Bytes::copy_from_slice(&case.body),
-            processor: Processor::Auto,
-        },
-    );
+    let request = Request {
+        method: case.method.clone(),
+        target: case.uri.clone(),
+        protocol: "HTTP/1.1".into(),
+        headers: case.headers.clone(),
+        body: Bytes::copy_from_slice(&case.body),
+        processor: Processor::Auto,
+    };
+    let ir = Ir::new(Arc::new(config.clone()), &request);
     let m = ir.model();
     let seen = Seen {
         args: ir
@@ -112,7 +110,7 @@ fn ours(case: &Case, config: &Config) -> (Seen, Processor) {
             .collect(),
         cookies: ir
             .values_from(Source::Cookie)
-            .map(|v| (v.name.clone(), v.text.clone()))
+            .map(|v| (v.name.to_string(), v.text.to_string()))
             .collect(),
         files: m
             .files

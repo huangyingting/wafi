@@ -120,7 +120,7 @@ impl Cascade {
     }
 
     /// The enabled stages' total cost on `ir`.
-    pub fn cost(&self, ir: &Ir) -> Cost {
+    pub fn cost(&self, ir: &Ir<'_>) -> Cost {
         Cost(
             self.entries
                 .iter()
@@ -131,12 +131,12 @@ impl Cascade {
     }
 
     /// Where the whole cascade should run for `ir`: inline or on the pool.
-    pub fn placement(&self, ir: &Ir) -> Placement {
+    pub fn placement(&self, ir: &Ir<'_>) -> Placement {
         self.placer.place("inspect", self.cost(ir))
     }
 
     /// Run the cascade on `ir`.
-    pub fn run(&self, ir: &Ir) -> Verdict {
+    pub fn run(&self, ir: &Ir<'_>) -> Verdict {
         let mut order: Vec<(Cost, usize)> = self
             .entries
             .iter()
@@ -167,7 +167,7 @@ impl Cascade {
 
     /// A per-value stage's findings over every value, through the cache;
     /// `None` if the stage is not per-value.
-    fn per_value(&self, stage: &dyn Stage, ir: &Ir, hits: &mut usize) -> Option<Findings> {
+    fn per_value(&self, stage: &dyn Stage, ir: &Ir<'_>, hits: &mut usize) -> Option<Findings> {
         if !stage.per_value() {
             return None;
         }
@@ -193,7 +193,7 @@ impl Cascade {
             // name this one.
             all.extend(findings.into_iter().map(|mut f| {
                 f.evidence.source = Some(value.source);
-                f.evidence.name = Some(value.name.clone());
+                f.evidence.name = Some(value.name.to_string());
                 f
             }));
         }
@@ -235,12 +235,12 @@ mod tests {
                 per_value,
             })
         }
-        fn found(&self, v: &Value) -> Findings {
+        fn found(&self, v: Value<'_>) -> Findings {
             if v.text.contains(self.needle) {
                 vec![Finding {
                     kind: self.id.into(),
                     tier: self.tier,
-                    evidence: Evidence::value(v.source, &v.name),
+                    evidence: Evidence::value(v.source, v.name),
                     confidence: 1.0,
                 }]
             } else {
@@ -262,35 +262,33 @@ mod tests {
                 ..Default::default()
             }
         }
-        fn cost(&self, _ir: &Ir) -> Cost {
+        fn cost(&self, _ir: &Ir<'_>) -> Cost {
             Cost(self.cost)
         }
         fn max_tier(&self) -> Tier {
             self.tier
         }
-        fn inspect(&self, ir: &Ir, _ctx: &StageCtx) -> Findings {
+        fn inspect(&self, ir: &Ir<'_>, _ctx: &StageCtx) -> Findings {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            ir.values().iter().flat_map(|v| self.found(v)).collect()
+            ir.values().flat_map(|v| self.found(v)).collect()
         }
         fn per_value(&self) -> bool {
             self.per_value
         }
-        fn inspect_value(&self, v: &Value, _ir: &Ir) -> Findings {
+        fn inspect_value(&self, v: Value<'_>, _ir: &Ir<'_>) -> Findings {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.found(v)
         }
     }
 
-    fn ir(target: &str) -> Ir {
-        Ir::new(
-            Arc::new(Config::default()),
-            Request {
-                method: "GET".into(),
-                target: target.into(),
-                protocol: "HTTP/1.1".into(),
-                ..Default::default()
-            },
-        )
+    fn ir(target: &str) -> Ir<'static> {
+        let request: &'static Request = Box::leak(Box::new(Request {
+            method: "GET".into(),
+            target: target.into(),
+            protocol: "HTTP/1.1".into(),
+            ..Default::default()
+        }));
+        Ir::new(Arc::new(Config::default()), request)
     }
 
     #[test]
@@ -358,17 +356,16 @@ mod tests {
         assert_eq!(second.findings[0].evidence.source, Some(Source::Query));
         assert!(second.cache_hits >= 1);
         // Another snapshot never sees them.
-        let other = Ir::new(
-            Arc::new(Config {
-                snapshot: 7,
-                ..Config::default()
-            }),
-            Request {
-                method: "GET".into(),
-                target: "/?c=evil".into(),
-                ..Default::default()
-            },
-        );
+        let request = Request {
+            method: "GET".into(),
+            target: "/?c=evil".into(),
+            ..Default::default()
+        };
+        let config = Arc::new(Config {
+            snapshot: 7,
+            ..Config::default()
+        });
+        let other = Ir::new(config, &request);
         assert_eq!(cascade.run(&other).cache_hits, 0);
     }
 }

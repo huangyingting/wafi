@@ -357,7 +357,8 @@ pub fn inspect_stream<'a>(
     cascade: &Cascade,
     stages: &[Arc<dyn Stage>],
     pieces: impl IntoIterator<Item = &'a [u8]>,
-    build_ir: impl FnOnce(Bytes) -> crate::ir::Ir,
+    config: Arc<crate::ir::Config>,
+    build_request: impl FnOnce(Bytes) -> crate::ir::Request,
 ) -> Verdict {
     let mut session = Session::new(framing, limits, *cascade.policy(), stages);
     for piece in pieces {
@@ -371,7 +372,8 @@ pub fn inspect_stream<'a>(
         return verdict;
     }
     let (body, _) = session.body();
-    let rest = cascade.run(&build_ir(body));
+    let request = build_request(body);
+    let rest = cascade.run(&crate::ir::Ir::new(config, &request));
     verdict.merge(cascade.policy(), rest);
     verdict
 }

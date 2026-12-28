@@ -102,7 +102,7 @@ pub trait Stage: Send + Sync {
 
     /// What it expects to spend on `ir` (only the request's sizes should be
     /// needed: building IR parts to estimate is not free).
-    fn cost(&self, ir: &Ir) -> Cost;
+    fn cost(&self, ir: &Ir<'_>) -> Cost;
 
     /// The highest tier it can report: once the verdict holds a finding of
     /// this tier or higher, running it cannot change the decision.
@@ -116,7 +116,7 @@ pub trait Stage: Send + Sync {
     }
 
     /// Inspect the whole request.
-    fn inspect(&self, ir: &Ir, ctx: &StageCtx) -> Findings;
+    fn inspect(&self, ir: &Ir<'_>, ctx: &StageCtx) -> Findings;
 
     /// Whether it judges each value on its own ([`Stage::inspect_value`]),
     /// so its results can be cached by value (`sched::ResultCache`) and the
@@ -128,7 +128,7 @@ pub trait Stage: Send + Sync {
     /// Inspect one value (per-value stages). The findings' evidence may
     /// leave source and name empty: the cascade fills them in, as a cached
     /// result serves values of other names.
-    fn inspect_value(&self, _value: &crate::ir::Value, _ir: &Ir) -> Findings {
+    fn inspect_value(&self, _value: crate::ir::Value<'_>, _ir: &Ir<'_>) -> Findings {
         Vec::new()
     }
 

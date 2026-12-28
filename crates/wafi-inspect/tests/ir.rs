@@ -22,11 +22,11 @@ fn request(target: &str, headers: &[(&str, &str)], body: &[u8]) -> Request {
     }
 }
 
-fn ir_with(config: Config, req: Request) -> Ir {
-    Ir::new(Arc::new(config), req)
+fn ir_with(config: Config, req: Request) -> Ir<'static> {
+    Ir::new(Arc::new(config), Box::leak(Box::new(req)))
 }
 
-fn ir(target: &str, headers: &[(&str, &str)], body: &[u8]) -> Ir {
+fn ir(target: &str, headers: &[(&str, &str)], body: &[u8]) -> Ir<'static> {
     ir_with(Config::default(), request(target, headers, body))
 }
 
@@ -55,15 +55,12 @@ fn query_cookies_and_headers() {
     );
     let cookies: Vec<_> = ir
         .values_from(Source::Cookie)
-        .map(|v| (v.name.as_str(), v.text.as_str()))
+        .map(|v| (v.name, v.text))
         .collect();
     assert!(cookies.contains(&("s", "abc")));
     assert!(cookies.contains(&("t ", "v")) && cookies.contains(&("t", "v")));
     assert!(cookies.contains(&("", "lone")));
-    let headers: Vec<_> = ir
-        .values_from(Source::Header)
-        .map(|v| v.name.as_str())
-        .collect();
+    let headers: Vec<_> = ir.values_from(Source::Header).map(|v| v.name).collect();
     assert_eq!(headers, ["Host", "Cookie"]);
     assert_eq!(ir.processor(), Processor::Auto);
 }
@@ -79,7 +76,6 @@ fn every_body_type() {
     assert_eq!(args(&form), pairs(&[("x", "1"), ("y", "a b")]));
     assert!(
         form.values()
-            .iter()
             .filter(|v| v.source.is_argument())
             .all(|v| v.source == Source::Form)
     );
@@ -126,9 +122,9 @@ fn every_body_type() {
         mp,
     );
     assert_eq!(args(&multipart), pairs(&[("a", "one")]));
-    let a = multipart.values().iter().find(|v| v.name == "a").unwrap();
+    let a = multipart.values().find(|v| v.name == "a").unwrap();
     assert_eq!(a.source, Source::Multipart);
-    let span = a.span.clone().expect("a slice of the body");
+    let span = a.span().expect("a slice of the body");
     assert_eq!(&mp[span], b"one");
 
     let nd = ir(
@@ -140,7 +136,7 @@ fn every_body_type() {
     assert_eq!(args(&nd).len(), 0, "NDJSON lines are not ARGS");
     let lines: Vec<_> = nd
         .values_from(Source::Ndjson)
-        .map(|v| (v.name.as_str(), v.text.as_str()))
+        .map(|v| (v.name, v.text))
         .collect();
     assert_eq!(lines, [("ndjson.0.a", "1"), ("ndjson.1.b.0", "x")]);
 
@@ -162,14 +158,14 @@ fn every_body_type() {
 fn decoded_variants_profiles_and_marks() {
     let ir = ir("/?q=%253Cscript%253E&b=JHtqbmRpOmxkYXA6Ly94L2F9", &[], b"");
     let budget = ir.config().decode;
-    let q = ir.values().iter().find(|v| v.name == "q").unwrap();
+    let q = ir.values().find(|v| v.name == "q").unwrap();
     assert_eq!(q.text, "%3Cscript%3E");
     assert!(
         q.decoded(&budget)
             .iter()
             .any(|v| v.bytes == b"<script>" && v.path == [Decoding::Url])
     );
-    let b = ir.values().iter().find(|v| v.name == "b").unwrap();
+    let b = ir.values().find(|v| v.name == "b").unwrap();
     assert!(
         b.decoded(&budget)
             .iter()
@@ -214,7 +210,7 @@ fn hostile_bodies_stay_bounded_and_linear() {
         &[("Content-Type", "application/json")],
         deep.as_bytes(),
     );
-    assert!(ir1.values().len() < 10);
+    assert!(ir1.value_count() < 10);
     assert!(ir1.model().body_error.is_some());
     // Many values: linear in their number.
     let mut times = Vec::new();
@@ -246,7 +242,6 @@ fn hostile_bodies_stay_bounded_and_linear() {
     let budget = ir2.config().decode;
     let total: usize = ir2
         .values()
-        .iter()
         .flat_map(|v| v.decoded(&budget).iter().map(|x| x.bytes.len()))
         .sum();
     assert!(total <= 16 * (budget.max_bytes + 4 * bomb.len()), "{total}");
