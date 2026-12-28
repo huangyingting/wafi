@@ -3420,10 +3420,10 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
         if let Some(p) = group.first() {
             assemble_all(p, &mut rfc2231);
         }
-        if group.len() > 1 {
-            if let Some(p) = group.last() {
-                assemble_all(p, &mut rfc2231);
-            }
+        if group.len() > 1
+            && let Some(p) = group.last()
+        {
+            assemble_all(p, &mut rfc2231);
         }
         for p in group.iter().skip(1).take(group.len().saturating_sub(2)) {
             assemble_all(p, &mut rfc2231);

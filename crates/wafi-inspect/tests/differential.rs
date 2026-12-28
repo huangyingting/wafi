@@ -881,10 +881,10 @@ fn mutated_edge_cases_of_every_type() {
                         }
                         3 => body.truncate(at),
                         _ => {
-                            if let Some(b) = body.get_mut(at) {
-                                if b.is_ascii_alphabetic() {
-                                    *b ^= 0x20;
-                                }
+                            if let Some(b) = body.get_mut(at)
+                                && b.is_ascii_alphabetic()
+                            {
+                                *b ^= 0x20;
                             }
                         }
                     }
