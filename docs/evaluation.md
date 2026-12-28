@@ -297,6 +297,26 @@ default in-memory cache of 256 entries, and more returning clients than that
 evict each other; nginx issues stateless tickets. And an idle keep-alive
 connection costs WaFi about 1.7 KiB more than nginx.
 
+### O4 one-hour soak (2026-12-28; WaFi on rig 7, nginx on rig 3, both Xeon 8370C)
+
+The production mix over HTTP/1.1, 256 connections, each engine at 70% of its
+own SLO capacity, for 60 one-minute wrk2 runs (`soak.sh`; the two hours ran
+at the same time on two rigs).
+
+| Measure | WaFi | nginx |
+| --- | ---: | ---: |
+| rate (share held) | 40,737/s (100%) | 32,589/s (99%) |
+| p99, median of the first ten minutes / the last ten | 2.50 / 2.50 ms | 2.99 / 2.94 ms |
+| resident memory, first minute / last | 74 / 81 MiB | 165 / 166 MiB |
+| open descriptors, first minute / last | 216 / 230 | 223 / 143 |
+| errors per million requests | 148 | 206 |
+
+Neither engine drifted in latency. WaFi's memory sat at 71–74 MiB for ten
+minutes, rose to 83 MiB in minutes 11–12, then stayed between 79 and 84 MiB
+for the rest of the hour: a step, not a leak. The errors are socket
+errors and non-2xx/3xx answers together, at similar rates for both; this
+run did not tell them apart (soak.sh now records each).
+
 ### LLM gateway results (2026-12-27, rig 5: Xeon 8370C, 4 vCPU)
 
 L1, streamed completions (mock backend: 50 ms to the first token, then 200
