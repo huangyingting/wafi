@@ -570,16 +570,16 @@ impl Waf {
     /// [`check_response`](Self::check_response), on the compute pool when
     /// the request and response bodies together are long enough for
     /// `offload`, as [`check_body_after_offloaded`](Self::check_body_after_offloaded).
+    /// `response`: the status, headers and body.
     pub async fn check_response_offloaded(
         self: &Arc<Self>,
         head: &RequestHead<'_>,
         request_body: &[u8],
-        status: u16,
-        headers: &HeaderMap,
-        body: &[u8],
+        response: (u16, &HeaderMap, &[u8]),
         pending: Option<&PendingHead>,
         offload: &crate::compute::Offload,
     ) -> Result<Option<Verdict>, crate::compute::Busy> {
+        let (status, headers, body) = response;
         let len = request_body.len() + body.len();
         if offload.runs_inline(len) {
             return Ok(self.check_response(head, request_body, status, headers, body, pending));
@@ -938,7 +938,7 @@ mod tests {
             assert_eq!(kept, inline);
             let response_inline = waf.check_response(&head, body, 200, &h, b"{}", None);
             let response = waf
-                .check_response_offloaded(&head, body, 200, &h, b"{}", None, &pool)
+                .check_response_offloaded(&head, body, (200, &h, b"{}"), None, &pool)
                 .await
                 .unwrap();
             assert_eq!(response, response_inline);

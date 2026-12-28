@@ -2985,9 +2985,7 @@ async fn inspect_response(
         .check_response_offloaded(
             head,
             request_body,
-            status_code,
-            waf_headers,
-            &inspected_resp_body,
+            (status_code, waf_headers, &inspected_resp_body),
             pending,
             &waf_offload(app, ctx.ip),
         )

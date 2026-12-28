@@ -235,14 +235,14 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
     raw_gzip_h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
     raw_gzip_h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     assert_eq!(
-        waf.check_response(&head, b"q=sqli_probe", 200, &raw_gzip_h, leak_body),
+        waf.check_response(&head, b"q=sqli_probe", 200, &raw_gzip_h, leak_body, None),
         None,
         "CRS 950020 skips Phase 4 if Content-Encoding is left intact"
     );
     let mut stripped_h = raw_gzip_h.clone();
     stripped_h.remove(header::CONTENT_ENCODING);
     let verdict = waf
-        .check_response(&head, b"q=sqli_probe", 200, &stripped_h, leak_body)
+        .check_response(&head, b"q=sqli_probe", 200, &stripped_h, leak_body, None)
         .expect("Phase 4 rule 951220 must fire once Content-Encoding is stripped");
     assert_eq!(verdict.rules, vec!["951220"]);
 
@@ -331,7 +331,7 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
             "SitePolicy::inspects_headers must be true for {label}"
         );
         let v = waf
-            .check_response(&head, b"q=benign", 200, &resp_h, leak_body)
+            .check_response(&head, b"q=benign", 200, &resp_h, leak_body, None)
             .unwrap_or_else(|| panic!("Waf::check_response missed Phase 4 leak for {label}"));
         assert_eq!(v.rules, vec!["951220"], "{label}");
     }
@@ -346,7 +346,7 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
         );
         assert!(!policy.inspects_headers(&binary_h), "{non_inspectable}");
         assert_eq!(
-            waf.check_response(&head, b"q=benign", 200, &binary_h, leak_body),
+            waf.check_response(&head, b"q=benign", 200, &binary_h, leak_body, None),
             None,
             "single non-listed MIME type should not buffer RESPONSE_BODY: {non_inspectable}"
         );
