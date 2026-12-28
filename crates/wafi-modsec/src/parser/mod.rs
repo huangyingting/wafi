@@ -398,7 +398,7 @@ impl Parser {
 
         let mut lexer = Lexer::new(input);
 
-        while let Some(token) = lexer.next_token() {
+        while let Some(token) = lexer.next_top_level_token() {
             self.location.line = token.line;
             self.location.column = token.column;
 

@@ -1747,6 +1747,35 @@ fn logical_directive_is_recoverable(rest: &str) -> bool {
     logical_directive_prefix(rest).is_some_and(directive_prefix_is_recoverable)
 }
 
+/// Whether the directive starting at `rest` is safe to recover after an
+/// already-completed directive at top level in `Parser::parse_input` (never
+/// inside directive arguments, quotes, comments, or broken-rule recovery).
+///
+/// In addition to `logical_directive_is_recoverable`, this permits a
+/// non-weakening, non-state-mutating `SecAction` across a trailing `\`+newline
+/// (fixing #128 / `stray_backslashes_are_ignored`) while still refusing
+/// `SecRuleEngine Off`, `SecRuleRemoveBy*`, `Include*`, and weakening or
+/// state-mutating `SecAction` directives (`ctl`, `allow`, `setvar`, `chain`,
+/// etc.).
+fn logical_directive_is_top_level_recoverable(rest: &str) -> bool {
+    logical_directive_prefix(rest).is_some_and(|prefix| {
+        if directive_prefix_is_recoverable(prefix) {
+            return true;
+        }
+        let norm = collapse_directive_continuations(prefix);
+        let mut parts = norm.split_whitespace().filter(|&tok| tok != "\\");
+        let Some(name) = parts.next() else {
+            return false;
+        };
+        if !name.eq_ignore_ascii_case("SecAction") {
+            return false;
+        }
+        !contains_weakening_secrule_action(&norm)
+            && !contains_weakening_secrule_action(&decode_quoted_continuations(prefix))
+            && !contains_weakening_secrule_action(&decode_quoted_continuations(&norm))
+    })
+}
+
 /// Whether the text after `#` on a directive continuation line contains an
 /// unescaped `open_quote` that closes the outer wrapped string (including across
 /// `\`+newline continuations and even when additional quotes appear later on the
@@ -3152,6 +3181,17 @@ impl<'a> Lexer<'a> {
 
     /// Skip whitespace (but not newlines), including backslash-newline continuations.
     pub fn skip_whitespace(&mut self) {
+        self.skip_whitespace_inner(false);
+    }
+
+    fn skip_whitespace_inner(&mut self, top_level: bool) {
+        let can_break = |after: &str| {
+            if top_level {
+                logical_directive_is_top_level_recoverable(after)
+            } else {
+                logical_directive_is_recoverable(after)
+            }
+        };
         loop {
             match self.peek() {
                 // Every whitespace character read_word stops at, '\r' and
@@ -3172,17 +3212,19 @@ impl<'a> Lexer<'a> {
                     // continues the SAME logical line and must never allow a
                     // non-recoverable directive on the next physical line to
                     // emit `TokenKind::Directive`.
-                    // When mid-line (`!at_logical_line_start`), break before `\n`
-                    // only for recoverable standalone directives so the parser
-                    // terminates the broken line cleanly without touching the
-                    // next rule.
+                    // When mid-line (`!at_logical_line_start`):
+                    // - inside directive arguments (`!top_level`), break before
+                    //   `\n` only for recoverable standalone directives;
+                    // - at top level between completed directives (`top_level`),
+                    //   also recognize non-weakening, non-state-mutating
+                    //   `SecAction` across trailing stray backslashes (#128).
                     let mut chars = self.input.clone();
                     chars.next(); // consume the backslash
                     if chars.peek() == Some(&'\n') {
                         let after = &self.source[self.offset + 2..];
                         if !self.at_logical_line_start
                             && line_starts_with_directive(after)
-                            && logical_directive_is_recoverable(after)
+                            && can_break(after)
                         {
                             self.advance(); // consume backslash, leave \n
                             break;
@@ -3199,7 +3241,7 @@ impl<'a> Lexer<'a> {
                             let after = &self.source[self.offset + 3..];
                             if !self.at_logical_line_start
                                 && line_starts_with_directive(after)
-                                && logical_directive_is_recoverable(after)
+                                && can_break(after)
                             {
                                 self.advance(); // consume backslash
                                 self.advance(); // consume \r, leave \n
@@ -3240,18 +3282,28 @@ impl<'a> Lexer<'a> {
 
     /// Get the next token using default variable-aware unquoted word rules.
     pub fn next_token(&mut self) -> Option<Token> {
-        self.next_token_internal(WordQuoteMode::Variable)
+        self.next_token_internal(WordQuoteMode::Variable, false)
+    }
+
+    /// Get the next top-level token between directives in `Parser::parse_input`.
+    ///
+    /// Unlike `next_token` / `next_token_with_mode` (used while parsing a
+    /// directive's arguments), a trailing `\`+newline after an already-completed
+    /// directive also recognizes non-weakening `SecAction` on the next line
+    /// without allowing `SecRuleEngine Off` or weakening/mutating directives.
+    pub(super) fn next_top_level_token(&mut self) -> Option<Token> {
+        self.next_token_internal(WordQuoteMode::Variable, true)
     }
 
     /// Get the next token with explicit grammar-position single-quote rules
     /// for unquoted words in directive argument positions.
     pub(super) fn next_token_with_mode(&mut self, mode: WordQuoteMode) -> Option<Token> {
-        self.next_token_internal(mode)
+        self.next_token_internal(mode, false)
     }
 
-    fn next_token_internal(&mut self, mode: WordQuoteMode) -> Option<Token> {
+    fn next_token_internal(&mut self, mode: WordQuoteMode, top_level: bool) -> Option<Token> {
         loop {
-            self.skip_whitespace();
+            self.skip_whitespace_inner(top_level);
             if self.at_logical_line_start {
                 self.logical_line_tokens = 0;
                 self.line_directive_is_secrule = false;

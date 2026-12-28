@@ -6849,3 +6849,115 @@ fn pass29_lexer_and_parser_chain_recovery_invariants() {
         );
     }
 }
+
+/// Issue #128: trailing stray backslashes + newline after a completed directive
+/// (`SecAction "..." \\\nSecAction "..."`, CRLF, multi-backslash, indented)
+/// must still recognize the next directive while keeping Pass-28 lexer
+/// smuggling invariants intact for broken rules and non-directive garbage.
+#[test]
+fn issue128_top_level_stray_backslash_preserves_pass28_invariants() {
+    for (label, rules) in [
+        (
+            "LF double backslash",
+            "SecAction \"id:701,phase:1,pass\" \\\\\nSecAction \"id:702,phase:1,pass\"",
+        ),
+        (
+            "CRLF double backslash",
+            "SecAction \"id:701,phase:1,pass\" \\\\\r\nSecAction \"id:702,phase:1,pass\"",
+        ),
+        (
+            "quadruple backslash + indented next directive",
+            "SecAction \"id:701,phase:1,pass\" \\\\\\\\\n    SecAction \"id:702,phase:1,pass\"",
+        ),
+    ] {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri("/", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        assert_eq!(tx.matched_rules(), &["701", "702"], "{label}");
+    }
+
+    // Security invariants: broken directives followed by `\\` + `\n` + `SecRuleEngine Off`
+    // must still swallow `SecRuleEngine Off` under `SecIgnoreRuleCompilationErrors On`.
+    for (label, rules) in [
+        (
+            "broken SecAction + double backslash + SecRuleEngine Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecAction \"id:12801,phase:1,badact\" \\\\\n\
+             SecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:12811,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "missing-arg SecAction + double backslash + SecRuleEngine Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecAction \\\\\n\
+             SecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:12812,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "trailing SecRule args + double backslash + SecRuleEngine Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:x \"@rx 1\" \"id:12803,phase:1,pass\" \\\\\n\
+             SecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:12813,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "unclosed quote + SecRuleEngine On + continuation + SecRuleEngine Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"@rx 1\\\n\
+             SecRuleEngine On \\\n\
+             SecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:12814,phase:2,deny,status:403\"\n",
+        ),
+    ] {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri("/?hit=1", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: SecRuleEngine Off must not execute"
+        );
+    }
+
+    // Weakening or state-mutating directives after trailing `\\`+`\n` (even
+    // after a completed directive), non-directive garbage, and same-line
+    // adjacent directives must all be rejected rather than silently executed.
+    for (label, bad_rules) in [
+        (
+            "SecRuleEngine Off after completed SecAction + double backslash",
+            "SecAction \"id:701,phase:1,pass\" \\\\\nSecRuleEngine Off",
+        ),
+        (
+            "weakening SecAction (ctl) after completed SecAction + double backslash",
+            "SecAction \"id:701,phase:1,pass\" \\\\\nSecAction \"id:702,phase:1,pass,ctl:ruleEngine=Off\"",
+        ),
+        (
+            "state-mutating SecAction (setvar) after completed SecAction + double backslash",
+            "SecAction \"id:701,phase:1,pass\" \\\\\nSecAction \"id:702,phase:1,pass,setvar:tx.score=0\"",
+        ),
+        (
+            "SecRuleEngine Off after SecRuleEngine On + double backslash",
+            "SecRuleEngine On \\\\\nSecRuleEngine Off",
+        ),
+        (
+            "non-directive word after double backslash",
+            "SecAction \"id:701,phase:1,pass\" \\\\\nnotadirective",
+        ),
+        (
+            "two directives on one line without newline",
+            "SecAction \"id:701,phase:1,pass\" SecAction \"id:702,phase:1,pass\"",
+        ),
+    ] {
+        assert!(
+            ModSecurity::from_string(bad_rules).is_err(),
+            "{label}: must be rejected"
+        );
+    }
+}
