@@ -274,8 +274,17 @@ type Reply = tokio::sync::oneshot::Sender<Result<(f32, bool), String>>;
 struct Job {
     text: String,
     key: [u8; 32],
-    replies: Vec<Reply>,
+    /// Estimated number of 512-token windows (`1..=max_windows`) so short and
+    /// long queued texts are weighted proportionally in drain-time estimates.
+    est_windows: usize,
+    /// `(request_id, reply)` pairs waiting on this text. Tracking `request_id`
+    /// prevents a single request's own `check_all` burst from tripping
+    /// `outlasts_timeout` on its own later segments (including combined
+    /// transcript checks).
+    replies: Vec<(Option<u64>, Reply)>,
 }
+
+static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Default)]
 struct Queue {
@@ -287,9 +296,45 @@ struct Queue {
 struct QueueState {
     jobs: VecDeque<Job>,
     closed: bool,
-    /// Seconds of scoring per text, a moving average over recent batches
-    /// (0 before the first): how long the queue will take to drain.
-    per_text: f64,
+    /// Seconds of scoring per 512-token window, an exponentially weighted
+    /// moving average over recent non-truncated batches (0 before the first).
+    per_window: f64,
+    /// Wall-clock timestamp of the latest `per_window` update, used to decay
+    /// stale spikes during idle periods so the gate cannot latch off.
+    last_measured: Option<Instant>,
+}
+
+/// Half-life and full-reset window for idle decay of `per_window`.
+const PER_WINDOW_HALF_LIFE_SECS: f64 = 10.0;
+const PER_WINDOW_RESET_IDLE_SECS: f64 = 60.0;
+
+/// Approximate the number of 512-token windows `text` will span
+/// (`1..=max_windows`), matching the 448-token stride in `wafi-guard`.
+fn estimate_windows(text: &str, max_windows: usize) -> usize {
+    (text.len() / 1536 + 1).clamp(1, max_windows.max(1))
+}
+
+/// Decay `per_window` over elapsed idle time so a transient slow batch cannot
+/// keep shedding traffic after load subsides.
+fn effective_per_window(per_window: f64, last_measured: Option<Instant>, now: Instant) -> f64 {
+    if per_window <= 0.0 {
+        return 0.0;
+    }
+    let Some(last) = last_measured else {
+        return 0.0;
+    };
+    let idle = now.saturating_duration_since(last).as_secs_f64();
+    if idle >= PER_WINDOW_RESET_IDLE_SECS {
+        return 0.0;
+    }
+    per_window * 0.5_f64.powf(idle / PER_WINDOW_HALF_LIFE_SECS)
+}
+
+fn prune_closed_jobs(jobs: &mut VecDeque<Job>) {
+    jobs.retain_mut(|job| {
+        job.replies.retain(|(_, reply)| !reply.is_closed());
+        !job.replies.is_empty()
+    });
 }
 
 /// A scoring thread: takes everything queued (up to `max_batch` texts)
@@ -300,10 +345,7 @@ fn worker(queue: Arc<Queue>, classifier: Arc<wafi_guard::Classifier>, max_batch:
         let batch: Vec<Job> = {
             let mut state = queue.state.lock().unwrap();
             loop {
-                state.jobs.retain_mut(|job| {
-                    job.replies.retain(|reply| !reply.is_closed());
-                    !job.replies.is_empty()
-                });
+                prune_closed_jobs(&mut state.jobs);
                 if !state.jobs.is_empty() {
                     break;
                 }
@@ -319,26 +361,43 @@ fn worker(queue: Arc<Queue>, classifier: Arc<wafi_guard::Classifier>, max_batch:
         GUARD_BATCH.observe(texts.len() as f64);
         let started = Instant::now();
         let result = classifier.score_batch(&texts);
-        let per_text = started.elapsed().as_secs_f64() / texts.len() as f64;
+        let elapsed = started.elapsed().as_secs_f64();
+        // Update `per_window` only from non-truncated batches so oversized
+        // inputs (rejected with 400 after full-body tokenization) cannot
+        // poison the drain-time estimate for normal traffic.
+        if let Some(scores) = result
+            .as_ref()
+            .ok()
+            .filter(|scores| !scores.iter().any(|s| s.truncated))
         {
-            let mut state = queue.state.lock().unwrap();
-            state.per_text = if state.per_text == 0.0 {
-                per_text
-            } else {
-                0.8 * state.per_text + 0.2 * per_text
-            };
+            let total_windows: usize = scores
+                .iter()
+                .map(|s| s.windows.max(1))
+                .fold(0usize, usize::saturating_add);
+            if total_windows > 0 {
+                let sample = elapsed / total_windows as f64;
+                let now = Instant::now();
+                let mut state = queue.state.lock().unwrap();
+                let prev = effective_per_window(state.per_window, state.last_measured, now);
+                state.per_window = if prev == 0.0 {
+                    sample
+                } else {
+                    0.8 * prev + 0.2 * sample
+                };
+                state.last_measured = Some(now);
+            }
         }
         match result {
             Ok(scores) => {
                 for (job, score) in batch.into_iter().zip(scores) {
-                    for reply in job.replies {
+                    for (_, reply) in job.replies {
                         let _ = reply.send(Ok((score.probability, score.truncated)));
                     }
                 }
             }
             Err(e) => {
                 let message = format!("{e:#}");
-                for reply in batch.into_iter().flat_map(|job| job.replies) {
+                for (_, reply) in batch.into_iter().flat_map(|job| job.replies) {
                     let _ = reply.send(Err(message.clone()));
                 }
             }
@@ -346,11 +405,26 @@ fn worker(queue: Arc<Queue>, classifier: Arc<wafi_guard::Classifier>, max_batch:
     }
 }
 
-/// Whether a text queued behind `queued` others would wait longer than
-/// `timeout_ms`, scoring taking `per_text` seconds a text (0: not measured
-/// yet, never) on `concurrency` batches at once.
-fn outlasts_timeout(queued: usize, per_text: f64, concurrency: usize, timeout_ms: u64) -> bool {
-    (queued + 1) as f64 * per_text / concurrency as f64 * 1000.0 > timeout_ms as f64
+/// Whether a text spanning `text_windows` queued behind `other_queued_windows`
+/// from other requests would wait longer than `timeout_ms` on `concurrency`
+/// parallel workers taking `per_window` seconds per window.
+///
+/// Never rejects when `other_queued_windows == 0` (idle queue or only this
+/// request's own segments queued) or when `per_window <= 0.0` (unmeasured /
+/// decayed), preventing permanent latching lockout and single-request
+/// self-shedding bypasses under `fail_open = true`.
+fn outlasts_timeout(
+    other_queued_windows: usize,
+    text_windows: usize,
+    per_window: f64,
+    concurrency: usize,
+    timeout_ms: u64,
+) -> bool {
+    if other_queued_windows == 0 || per_window <= 0.0 {
+        return false;
+    }
+    let total_windows = other_queued_windows.saturating_add(text_windows.max(1));
+    total_windows as f64 * per_window / concurrency.max(1) as f64 * 1000.0 > timeout_ms as f64
 }
 
 impl Drop for InjectionModel {
@@ -418,10 +492,16 @@ impl InjectionModel {
     /// worker batch without saturating `QUEUE_LIMIT`), waiting at most
     /// `timeout_ms` per text.
     pub async fn check_all<S: AsRef<str>>(&self, texts: &[S]) -> Vec<Verdict> {
+        let req_id = NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(Self::MAX_CONCURRENT_PER_REQUEST) {
             out.extend(
-                wafi_common::future::join_all(chunk.iter().map(|t| self.check(t.as_ref()))).await,
+                wafi_common::future::join_all(
+                    chunk
+                        .iter()
+                        .map(|t| self.check_inner(t.as_ref(), Some(req_id))),
+                )
+                .await,
             );
         }
         out
@@ -429,6 +509,10 @@ impl InjectionModel {
 
     /// Classify one text, waiting at most `timeout_ms` (queueing included).
     pub async fn check(&self, text: &str) -> Verdict {
+        self.check_inner(text, None).await
+    }
+
+    async fn check_inner(&self, text: &str, req_id: Option<u64>) -> Verdict {
         let Some(to_score) = prepare_for_scoring(text, self.config.latin_only) else {
             GUARD_RESULTS.with_label_values(&["skipped"]).inc();
             return Verdict::Skipped;
@@ -442,25 +526,39 @@ impl InjectionModel {
                 Verdict::Score(p)
             };
         }
+        let est_windows = estimate_windows(&to_score, self.config.max_windows);
         let (reply, answer) = tokio::sync::oneshot::channel();
         {
             let mut state = self.queue.state.lock().unwrap();
             if let Some(job) = state.jobs.iter_mut().find(|job| job.key == key) {
                 // The same text is queued already: its verdict is ours too.
-                job.replies.push(reply);
+                job.replies.push((req_id, reply));
             } else {
+                // Prune cancelled/timed-out entries before evaluating capacity
+                // or drain time so stale jobs cannot trigger fail-open shedding.
+                prune_closed_jobs(&mut state.jobs);
                 if state.jobs.len() >= QUEUE_LIMIT {
                     GUARD_RESULTS.with_label_values(&["timeout"]).inc();
                     return Verdict::Unavailable("queue full".into());
                 }
-                // A text that would wait longer than the timeout in any case
-                // gets no verdict now, rather than once the timeout has run
-                // out: a request that fails open passes without the wait, one
-                // that fails closed is refused at once, and the model is not
-                // left scoring texts nobody will still be waiting for.
+                let other_queued_windows: usize = state
+                    .jobs
+                    .iter()
+                    .filter(|job| match req_id {
+                        Some(rid) => !job.replies.iter().all(|(owner, _)| *owner == Some(rid)),
+                        None => true,
+                    })
+                    .map(|job| job.est_windows)
+                    .fold(0usize, usize::saturating_add);
+                let per_window =
+                    effective_per_window(state.per_window, state.last_measured, Instant::now());
+                // A text that would wait longer than the timeout behind other
+                // requests' queued windows gets no verdict now rather than
+                // waiting out the full timeout.
                 if outlasts_timeout(
-                    state.jobs.len(),
-                    state.per_text,
+                    other_queued_windows,
+                    est_windows,
+                    per_window,
                     self.config.max_concurrency,
                     self.config.timeout_ms,
                 ) {
@@ -470,7 +568,8 @@ impl InjectionModel {
                 state.jobs.push_back(Job {
                     text: to_score,
                     key,
-                    replies: vec![reply],
+                    est_windows,
+                    replies: vec![(req_id, reply)],
                 });
             }
         }
@@ -607,12 +706,78 @@ mod tests {
     #[test]
     fn a_text_that_would_outlast_the_timeout_is_not_queued() {
         // Unmeasured: always queued.
-        assert!(!outlasts_timeout(1000, 0.0, 2, 3000));
-        // 25 ms a text on two batches at once: 239 queued texts drain in
-        // 3 s, so a 240th still makes it and a 241st would not.
-        assert!(!outlasts_timeout(239, 0.025, 2, 3000));
-        assert!(outlasts_timeout(240, 0.025, 2, 3000));
-        assert!(outlasts_timeout(0, 4.0, 1, 3000));
+        assert!(!outlasts_timeout(1000, 1, 0.0, 2, 3000));
+        // 25 ms a window on two batches at once: 239 queued windows + 1 new
+        // window drain in 3 s, so 239 queued still makes it and 240 would not.
+        assert!(!outlasts_timeout(239, 1, 0.025, 2, 3000));
+        assert!(outlasts_timeout(240, 1, 0.025, 2, 3000));
+        // Idle queue (`other_queued_windows == 0`) is NEVER rejected even if
+        // `per_window` spiked above `timeout_ms`, preventing permanent lockout.
+        assert!(!outlasts_timeout(0, 4, 10.0, 1, 3000));
+        assert!(!outlasts_timeout(0, 1, 4.0, 1, 3000));
+    }
+
+    #[test]
+    fn per_window_decays_over_idle_time_and_estimates_windows_proportionally() {
+        let now = Instant::now();
+        // Zero idle time keeps exact value.
+        assert!((effective_per_window(4.0, Some(now), now) - 4.0).abs() < 1e-9);
+        // One half-life (10 s) halves the estimate.
+        let half = effective_per_window(4.0, Some(now), now + Duration::from_secs(10));
+        assert!((half - 2.0).abs() < 1e-6, "expected ~2.0, got {half}");
+        // Past the reset threshold (60 s), stale spikes clear completely.
+        assert_eq!(
+            effective_per_window(10.0, Some(now), now + Duration::from_secs(60)),
+            0.0
+        );
+        // Short texts are weighted as 1 window, long texts bounded by max_windows.
+        assert_eq!(estimate_windows("short note 01", 4), 1);
+        assert_eq!(estimate_windows(&"word ".repeat(2000), 4), 4);
+    }
+
+    #[test]
+    fn same_request_jobs_and_closed_replies_do_not_trigger_overload_shedding() {
+        let mut jobs: VecDeque<Job> = VecDeque::new();
+        let req_id = Some(42u64);
+        let mut receivers = Vec::new();
+        for i in 0..30u8 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            receivers.push(rx);
+            jobs.push_back(Job {
+                text: format!("note {i}"),
+                key: [i; 32],
+                est_windows: 1,
+                replies: vec![(req_id, tx)],
+            });
+        }
+        // Add a stale cancelled job from another request and drop its receiver.
+        let (stale_tx, stale_rx) = tokio::sync::oneshot::channel();
+        drop(stale_rx);
+        jobs.push_back(Job {
+            text: "stale".into(),
+            key: [0xff; 32],
+            est_windows: 4,
+            replies: vec![(Some(7u64), stale_tx)],
+        });
+
+        prune_closed_jobs(&mut jobs);
+        assert_eq!(
+            jobs.len(),
+            30,
+            "closed reply must be pruned before admission"
+        );
+
+        let other_queued_windows: usize = jobs
+            .iter()
+            .filter(|job| !job.replies.iter().all(|(owner, _)| *owner == req_id))
+            .map(|job| job.est_windows)
+            .sum();
+        assert_eq!(
+            other_queued_windows, 0,
+            "same-request jobs must not count as external backlog"
+        );
+        assert!(!outlasts_timeout(other_queued_windows, 1, 1.5, 2, 3000));
+        drop(receivers);
     }
 
     #[test]

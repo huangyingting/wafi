@@ -861,11 +861,11 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
     let mut paren_depth = 0u32;
     let mut bracket_depth = 0u32;
     let mut start = 0;
+    let mut tracker = super::lexer::WordItemTracker::default();
     let mut parts = Vec::new();
     let mut regex_cursor = super::lexer::RegexCloseCursor::new(input, false);
     for (i, ch) in input.char_indices() {
-        let item = &input[start..i];
-        let is_xml = super::lexer::is_xml_xpath_item(item);
+        let is_xml = tracker.is_xml_xpath();
         let in_quote = squote || dquote;
         if regex {
             if regex_escaped {
@@ -881,18 +881,20 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
                 bracket_depth = 0;
                 parts.push(&input[start..i]);
                 start = i + 1;
+                tracker.reset_at(start);
+                continue;
             }
+            tracker.observe_char(input, i, ch);
             continue;
         }
+        let mut split_here = false;
         match ch {
             '\'' if !dquote => {
                 if squote {
                     squote = false;
-                } else if super::lexer::word_starts_single_quoted_span(
-                    &input[..i],
-                    start,
-                    super::lexer::WordQuoteMode::Variable,
-                ) {
+                } else if tracker
+                    .starts_single_quoted_span(&input[..i], super::lexer::WordQuoteMode::Variable)
+                {
                     squote = true;
                 }
             }
@@ -905,8 +907,7 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
             ']' if !in_quote => bracket_depth = bracket_depth.saturating_sub(1),
             '/' if !in_quote
                 && !is_xml
-                && item.len() > 1
-                && item.find(':') == Some(item.len() - 1)
+                && tracker.is_collection_colon_at_end(i)
                 && regex_cursor.closes_cleanly(i + 1) =>
             {
                 regex = true;
@@ -920,19 +921,22 @@ fn split_targets(input: &str) -> impl Iterator<Item = &str> {
                         || bracket_depth > 0
                         || !super::lexer::starts_next_modsec_target(&input[i + 1..]));
                 if !keep_xml_union {
-                    paren_depth = 0;
-                    bracket_depth = 0;
-                    parts.push(&input[start..i]);
-                    start = i + 1;
+                    split_here = true;
                 }
             }
             ',' if !in_quote && !(is_xml && (paren_depth > 0 || bracket_depth > 0)) => {
-                paren_depth = 0;
-                bracket_depth = 0;
-                parts.push(&input[start..i]);
-                start = i + 1;
+                split_here = true;
             }
             _ => {}
+        }
+        if split_here {
+            paren_depth = 0;
+            bracket_depth = 0;
+            parts.push(&input[start..i]);
+            start = i + 1;
+            tracker.reset_at(start);
+        } else {
+            tracker.observe_char(input, i, ch);
         }
     }
     parts.push(&input[start..]);

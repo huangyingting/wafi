@@ -6448,22 +6448,94 @@ impl Iterator for OverlappingSubIter<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MultipartBoundaryLineMode {
+    /// Accepts `\r\n`, `\n`, or bare `\r` as boundary prefix/suffix.
+    Lenient,
+    /// Accepts `\r\n` or `\n` only (rejecting bare `\r` prefix and suffix).
+    LfOrCrlf,
+    /// Accepts `\r\n` only (RFC 2046 / Go / busboy / FastAPI / Tomcat).
+    StrictCrlf,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MultipartPassFlags {
+    used_preamble_fallback: bool,
+    saw_trailing_ws: bool,
+}
+
+/// Monotonic O(N) cache for locating the first blank-line header/body split at
+/// or after `part_start` inside `raw[..part_end]`, avoiding O(R * N) rescans
+/// when many self-overlapping boundaries share the same `part_end`.
+struct MultipartSplitCache {
+    /// `(part_end, no_split_from)`: no split exists in `[no_split_from..part_end]`.
+    none_range: Option<(usize, usize)>,
+    /// `(part_end, hdr_end, body_abs)` of the most recently discovered split.
+    last_split: Option<(usize, usize, usize)>,
+}
+
+impl MultipartSplitCache {
+    fn new() -> Self {
+        Self {
+            none_range: None,
+            last_split: None,
+        }
+    }
+
+    fn find(
+        &mut self,
+        raw: &[u8],
+        part_start: usize,
+        part_end: usize,
+        finder: fn(&[u8]) -> Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        if let Some((cached_end, no_from)) = self.none_range {
+            if cached_end == part_end && part_start >= no_from {
+                return None;
+            }
+        }
+        if let Some((cached_end, hdr_end, body_abs)) = self.last_split {
+            if cached_end == part_end && part_start < hdr_end {
+                // Fast check for a blank line right at `part_start` (e.g.
+                // `part` begins with `\r\n` / `\n` / `\r`).
+                let lead = &raw[part_start..part_end.min(part_start + 2)];
+                if lead.starts_with(b"\r\n") || lead.starts_with(b"\n") || lead.starts_with(b"\r") {
+                    if let Some((hdr_len, body_rel)) = finder(&raw[part_start..part_end]) {
+                        return Some((part_start + hdr_len, part_start + body_rel));
+                    }
+                }
+                return Some((hdr_end, body_abs));
+            }
+        }
+        match finder(&raw[part_start..part_end]) {
+            Some((hdr_len, body_rel)) => {
+                let hdr_end = part_start + hdr_len;
+                let body_abs = part_start + body_rel;
+                if hdr_len > 0 {
+                    self.last_split = Some((part_end, hdr_end, body_abs));
+                }
+                Some((hdr_end, body_abs))
+            }
+            None => {
+                self.none_range = Some((part_end, part_start));
+                None
+            }
+        }
+    }
+}
+
 fn mask_multipart_for_boundary_pass(
     raw: &[u8],
     out: &mut [u8],
     delim: &[u8],
     matcher: &SanitiseArgMatcher,
-    strict_crlf: bool,
+    mode: MultipartBoundaryLineMode,
     allow_preamble_first: bool,
-) -> bool {
+    allow_trailing_ws: bool,
+) -> MultipartPassFlags {
     let mut boundaries: Vec<(usize, bool, usize)> = Vec::new();
-    let mut used_preamble_fallback = false;
+    let mut flags = MultipartPassFlags::default();
     for start in overlapping_sub_iter(raw, delim) {
-        if let Some(&(_, _, prev_part_start)) = boundaries.last() {
-            if start < prev_part_start {
-                continue;
-            }
-        }
         let mut cursor = start + delim.len();
         let is_closing = if raw.get(cursor..cursor + 2) == Some(b"--") {
             cursor += 2;
@@ -6471,30 +6543,54 @@ fn mask_multipart_for_boundary_pass(
         } else {
             false
         };
+        let ws_start = cursor;
         while matches!(raw.get(cursor), Some(b' ' | b'\t')) {
             cursor += 1;
         }
+        let has_trailing_ws = cursor > ws_start;
+        if has_trailing_ws {
+            flags.saw_trailing_ws = true;
+            if !allow_trailing_ws {
+                continue;
+            }
+        }
         let next_after = if raw.get(cursor..cursor + 2) == Some(b"\r\n") {
-            Some((cursor + 2, true))
-        } else if matches!(raw.get(cursor), Some(b'\n' | b'\r')) {
-            Some((cursor + 1, false))
+            Some((cursor + 2, MultipartBoundaryLineMode::StrictCrlf))
+        } else if raw.get(cursor) == Some(&b'\n') {
+            Some((cursor + 1, MultipartBoundaryLineMode::LfOrCrlf))
+        } else if raw.get(cursor) == Some(&b'\r') {
+            Some((cursor + 1, MultipartBoundaryLineMode::Lenient))
         } else if is_closing && cursor == raw.len() {
-            Some((cursor, true))
+            Some((cursor, MultipartBoundaryLineMode::StrictCrlf))
         } else {
             None
         };
-        let Some((part_start, has_crlf_or_eof)) = next_after else {
+        let Some((part_start, suffix_mode)) = next_after else {
             continue;
         };
-        if strict_crlf && !has_crlf_or_eof {
+        let suffix_ok = match mode {
+            MultipartBoundaryLineMode::Lenient => true,
+            MultipartBoundaryLineMode::LfOrCrlf => matches!(
+                suffix_mode,
+                MultipartBoundaryLineMode::LfOrCrlf | MultipartBoundaryLineMode::StrictCrlf
+            ),
+            MultipartBoundaryLineMode::StrictCrlf => {
+                suffix_mode == MultipartBoundaryLineMode::StrictCrlf
+            }
+        };
+        if !suffix_ok {
             continue;
         }
         let line_start_prefix = if start == 0 {
             true
-        } else if strict_crlf {
-            start >= 2 && raw[start - 2] == b'\r' && raw[start - 1] == b'\n'
         } else {
-            matches!(raw[start - 1], b'\n' | b'\r')
+            match mode {
+                MultipartBoundaryLineMode::StrictCrlf => {
+                    start >= 2 && raw[start - 2] == b'\r' && raw[start - 1] == b'\n'
+                }
+                MultipartBoundaryLineMode::LfOrCrlf => raw[start - 1] == b'\n',
+                MultipartBoundaryLineMode::Lenient => matches!(raw[start - 1], b'\n' | b'\r'),
+            }
         };
         let preamble_fallback =
             !line_start_prefix && allow_preamble_first && boundaries.is_empty() && !is_closing;
@@ -6502,65 +6598,196 @@ fn mask_multipart_for_boundary_pass(
             continue;
         }
         if preamble_fallback {
-            used_preamble_fallback = true;
+            flags.used_preamble_fallback = true;
         }
         boundaries.push((start, is_closing, part_start));
     }
     if boundaries.is_empty() {
-        return false;
+        return flags;
     }
 
-    for (idx, &(_, is_closing, part_start)) in boundaries.iter().enumerate() {
+    // Collect every non-closing boundary's `(part_start, part_end)` without
+    // letting an overlapping earlier closing or trailing-WS boundary shadow a
+    // clean opening boundary.
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    for &(_, is_closing, part_start) in &boundaries {
         if is_closing {
             continue;
         }
+        let next_idx = boundaries.partition_point(|&(next_start, _, _)| next_start < part_start);
         let next_boundary = boundaries
-            .get(idx + 1)
+            .get(next_idx)
             .map(|(pos, _, _)| *pos)
             .unwrap_or(raw.len());
         let part_end = if next_boundary >= part_start + 2
             && &raw[next_boundary - 2..next_boundary] == b"\r\n"
         {
             next_boundary - 2
-        } else if !strict_crlf
-            && next_boundary > part_start
-            && matches!(raw[next_boundary - 1], b'\n' | b'\r')
+        } else if next_boundary > part_start
+            && ((mode == MultipartBoundaryLineMode::LfOrCrlf && raw[next_boundary - 1] == b'\n')
+                || (mode == MultipartBoundaryLineMode::Lenient
+                    && matches!(raw[next_boundary - 1], b'\n' | b'\r')))
         {
             next_boundary - 1
         } else {
             next_boundary
         };
-        if part_start >= part_end {
-            continue;
+        if part_start < part_end {
+            parts.push((part_start, part_end));
         }
-        let part = &raw[part_start..part_end];
-        let mut try_split = |hdr_len: usize, body_rel: usize| {
-            if extract_multipart_field_names(&part[..hdr_len])
-                .iter()
-                .any(|name| matcher.matches(name))
-            {
-                for b in &mut out[part_start + body_rel..part_end] {
-                    *b = b'*';
-                }
+    }
+    if parts.is_empty() {
+        return flags;
+    }
+    parts.sort_unstable();
+    parts.dedup();
+
+    // Group overlapping candidates that share the same `(hdr_end, body_abs, part_end)`
+    // so each distinct header block is scanned in strict O(N) total time.
+    let mut lenient_cache = MultipartSplitCache::new();
+    let mut lf_cache = MultipartSplitCache::new();
+    let mut crlf_cache = MultipartSplitCache::new();
+    let mut split_groups: HashMap<(usize, usize, usize), Vec<usize>> = HashMap::new();
+    for &(part_start, part_end) in &parts {
+        let lenient_split =
+            lenient_cache.find(raw, part_start, part_end, find_multipart_header_body_split);
+        if let Some((hdr_end, body_abs)) = lenient_split {
+            split_groups
+                .entry((hdr_end, body_abs, part_end))
+                .or_default()
+                .push(part_start);
+        }
+        let lf_split = lf_cache.find(
+            raw,
+            part_start,
+            part_end,
+            find_multipart_lf_header_body_split,
+        );
+        if let Some((hdr_end, body_abs)) = lf_split {
+            if lenient_split != Some((hdr_end, body_abs)) {
+                split_groups
+                    .entry((hdr_end, body_abs, part_end))
+                    .or_default()
+                    .push(part_start);
             }
-        };
-        let lenient_split = find_multipart_header_body_split(part);
-        if let Some((hdr_len, body_rel)) = lenient_split {
-            try_split(hdr_len, body_rel);
         }
-        let lf_split = find_multipart_lf_header_body_split(part);
-        if let Some((hdr_len, body_rel)) = lf_split {
-            if lenient_split != Some((hdr_len, body_rel)) {
-                try_split(hdr_len, body_rel);
-            }
-        }
-        if let Some((hdr_len, body_rel)) = find_multipart_strict_crlf_header_body_split(part) {
-            if lenient_split != Some((hdr_len, body_rel)) && lf_split != Some((hdr_len, body_rel)) {
-                try_split(hdr_len, body_rel);
+        let crlf_split = crlf_cache.find(
+            raw,
+            part_start,
+            part_end,
+            find_multipart_strict_crlf_header_body_split,
+        );
+        if let Some((hdr_end, body_abs)) = crlf_split {
+            if lenient_split != Some((hdr_end, body_abs)) && lf_split != Some((hdr_end, body_abs)) {
+                split_groups
+                    .entry((hdr_end, body_abs, part_end))
+                    .or_default()
+                    .push(part_start);
             }
         }
     }
-    used_preamble_fallback
+
+    let mut mask_intervals: Vec<(usize, usize)> = Vec::new();
+    for ((hdr_end, body_abs, part_end), starts) in split_groups {
+        if body_abs >= part_end {
+            continue;
+        }
+        let min_start = starts[0];
+        if min_start >= hdr_end {
+            continue;
+        }
+        let mut matched = extract_multipart_field_names(&raw[min_start..hdr_end])
+            .iter()
+            .any(|name| matcher.matches(name));
+        if !matched && starts.len() > 1 {
+            // An overlapping later `part_start` inside `[min_start..hdr_end]`
+            // can only produce a header not already parsed from `min_start` if
+            // it begins a `Content-Disposition` line that `min_start` folded
+            // onto a preceding header (leading fold ws or colon-less line).
+            // Test pairwise-disjoint slices between such starts in O(N) total.
+            let cd_starts: Vec<usize> = starts[1..]
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    if s <= min_start || s >= hdr_end {
+                        return false;
+                    }
+                    let trimmed = raw[s..hdr_end]
+                        .iter()
+                        .position(|&b| b > b' ')
+                        .map(|off| &raw[s + off..hdr_end])
+                        .unwrap_or(&[]);
+                    trimmed.len() >= 19
+                        && trimmed[..19].eq_ignore_ascii_case(b"content-disposition")
+                })
+                .collect();
+            for (idx, &s) in cd_starts.iter().enumerate() {
+                let end = cd_starts.get(idx + 1).copied().unwrap_or(hdr_end);
+                let lead_ws = raw[s..end]
+                    .iter()
+                    .take_while(|&&b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c))
+                    .count();
+                if extract_multipart_field_names(&raw[s + lead_ws..end])
+                    .iter()
+                    .any(|name| matcher.matches(name))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            mask_intervals.push((body_abs, part_end));
+        }
+    }
+
+    // Merge and apply mask intervals so every byte in `out` is written at most once.
+    if !mask_intervals.is_empty() {
+        mask_intervals.sort_unstable();
+        let (mut cur_l, mut cur_r) = mask_intervals[0];
+        for (l, r) in mask_intervals.into_iter().skip(1) {
+            if l <= cur_r {
+                cur_r = cur_r.max(r);
+            } else {
+                out[cur_l..cur_r].fill(b'*');
+                cur_l = l;
+                cur_r = r;
+            }
+        }
+        out[cur_l..cur_r].fill(b'*');
+    }
+
+    flags
+}
+
+fn run_multipart_boundary_mode(
+    raw: &[u8],
+    out: &mut [u8],
+    delim: &[u8],
+    matcher: &SanitiseArgMatcher,
+    mode: MultipartBoundaryLineMode,
+) {
+    let flags = mask_multipart_for_boundary_pass(raw, out, delim, matcher, mode, true, true);
+    if flags.used_preamble_fallback {
+        // Also run a line-start-only pass so a self-overlapping mid-line
+        // preamble boundary cannot shadow a later line-start boundary parsed
+        // by line-start-strict multipart engines.
+        let strict_flags =
+            mask_multipart_for_boundary_pass(raw, out, delim, matcher, mode, false, true);
+        if strict_flags.saw_trailing_ws {
+            mask_multipart_for_boundary_pass(raw, out, delim, matcher, mode, false, false);
+        }
+    }
+    if flags.saw_trailing_ws {
+        // Also run a strict-suffix pass (rejecting trailing spaces/tabs after
+        // the boundary) so a trailing-WS boundary inside a field value or at
+        // line start cannot truncate or shadow redaction in strict parsers.
+        let no_ws_flags =
+            mask_multipart_for_boundary_pass(raw, out, delim, matcher, mode, true, false);
+        if no_ws_flags.used_preamble_fallback {
+            mask_multipart_for_boundary_pass(raw, out, delim, matcher, mode, false, false);
+        }
+    }
 }
 
 fn mask_multipart_for_boundary(
@@ -6573,19 +6800,36 @@ fn mask_multipart_for_boundary(
     delim.extend_from_slice(b"--");
     delim.extend_from_slice(boundary.as_bytes());
 
-    if mask_multipart_for_boundary_pass(raw, out, &delim, matcher, false, true) {
-        // Also run a line-start-only pass so a self-overlapping mid-line
-        // preamble boundary cannot shadow a later line-start boundary parsed
-        // by line-start-strict multipart engines.
-        mask_multipart_for_boundary_pass(raw, out, &delim, matcher, false, false);
+    run_multipart_boundary_mode(
+        raw,
+        out,
+        &delim,
+        matcher,
+        MultipartBoundaryLineMode::Lenient,
+    );
+    // LF-or-CRLF pass (rejecting bare `\r` prefix/suffix) so an embedded
+    // `\r--<boundary>\r` inside an LF-only multiline-boundary body cannot
+    // truncate redaction in LF-oriented parsers.
+    if raw.contains(&b'\r') && raw.contains(&b'\n') {
+        run_multipart_boundary_mode(
+            raw,
+            out,
+            &delim,
+            matcher,
+            MultipartBoundaryLineMode::LfOrCrlf,
+        );
     }
     // Strict CRLF pass so a bare `\n--<boundary>` embedded inside a field value
     // cannot truncate redaction in CRLF-strict parsers (Go, Node busboy,
     // FastAPI python-multipart, Apache Tomcat).
-    if wafi_common::find::sub(raw, b"\r\n").is_some()
-        && mask_multipart_for_boundary_pass(raw, out, &delim, matcher, true, true)
-    {
-        mask_multipart_for_boundary_pass(raw, out, &delim, matcher, true, false);
+    if wafi_common::find::sub(raw, b"\r\n").is_some() {
+        run_multipart_boundary_mode(
+            raw,
+            out,
+            &delim,
+            matcher,
+            MultipartBoundaryLineMode::StrictCrlf,
+        );
     }
 }
 

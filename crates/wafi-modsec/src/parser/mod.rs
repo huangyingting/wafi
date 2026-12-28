@@ -1820,13 +1820,21 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         }
                         i += 3;
                     } else {
-                        let starts_word = text[i..]
+                        let run = bytes[i..].iter().take_while(|&&b| b == b'\\').count();
+                        let after = &text[i + run..];
+                        let starts_word = after
                             .chars()
-                            .find(|&c| c != '\\')
+                            .next()
                             .is_some_and(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '#'));
                         if !starts_word {
                             skipped_stray_backslash = true;
-                            i += 1;
+                            i += if run > 1
+                                && (after.starts_with('\n') || after.starts_with("\r\n"))
+                            {
+                                run - 1
+                            } else {
+                                run
+                            };
                         } else {
                             break;
                         }
@@ -1929,7 +1937,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     lexer::WordQuoteMode::None
                 };
                 let mut word = String::new();
-                let mut item_start = 0usize;
+                let mut item = lexer::WordItemTracker::default();
                 let mut paren_depth = 0u32;
                 let mut bracket_depth = 0u32;
                 let mut regex = false;
@@ -1955,13 +1963,13 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     }
                     if ch == '\'' {
                         let open_pos = i;
-                        let is_xml = lexer::is_xml_xpath_item(&word[item_start..]);
+                        let is_xml = item.is_xml_xpath();
                         let is_disabled = disabled_var_quotes.contains(&open_pos)
                             || extra_disabled == Some(open_pos);
                         let opens_span = !(mode == lexer::WordQuoteMode::Variable
                             && (regex || is_disabled))
-                            && lexer::word_starts_single_quoted_span(&word, item_start, mode);
-                        word.push(ch);
+                            && item.starts_single_quoted_span(&word, mode);
+                        lexer::push_tracked_char(&mut word, &mut item, ch);
                         i += 1;
                         if opens_span {
                             let mut closed = false;
@@ -1986,7 +1994,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                                 {
                                     break;
                                 }
-                                word.push(c);
+                                lexer::push_tracked_char(&mut word, &mut item, c);
                                 i += c.len_utf8();
                                 if c == '"' {
                                     dquotes += 1;
@@ -2051,7 +2059,8 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     if ch.is_whitespace() || matches!(ch, '"' | '#') {
                         break;
                     }
-                    word.push(ch);
+                    let prev_len = word.len();
+                    lexer::push_tracked_char(&mut word, &mut item, ch);
                     i += ch.len_utf8();
                     match mode {
                         lexer::WordQuoteMode::Variable => {
@@ -2070,17 +2079,15 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                                     }
                                 } else if ch == '|' {
                                     regex = false;
-                                    item_start = word.len();
+                                    item.reset_at(word.len());
                                     paren_depth = 0;
                                     bracket_depth = 0;
                                 }
                             } else {
                                 match ch {
                                     '/' => {
-                                        let item = &word[item_start..word.len() - 1];
-                                        if !lexer::is_xml_xpath_item(item)
-                                            && item.len() > 1
-                                            && item.find(':') == Some(item.len() - 1)
+                                        if !item.is_xml_xpath()
+                                            && item.is_collection_colon_at_end(prev_len)
                                             && regex_cursor.closes_cleanly(i)
                                         {
                                             regex = true;
@@ -2091,23 +2098,20 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                                     ')' => paren_depth = paren_depth.saturating_sub(1),
                                     '[' => bracket_depth = bracket_depth.saturating_add(1),
                                     ']' => bracket_depth = bracket_depth.saturating_sub(1),
-                                    ',' if !(lexer::is_xml_xpath_item(&word[item_start..])
+                                    ',' if !(item.is_xml_xpath()
                                         && (paren_depth > 0 || bracket_depth > 0)) =>
                                     {
-                                        item_start = word.len();
+                                        item.reset_at(word.len());
                                         paren_depth = 0;
                                         bracket_depth = 0;
                                     }
                                     '|' => {
-                                        let keep_xml_union =
-                                            lexer::is_xml_xpath_item(&word[item_start..])
-                                                && (paren_depth > 0
-                                                    || bracket_depth > 0
-                                                    || !lexer::starts_next_modsec_target(
-                                                        &text[i..],
-                                                    ));
+                                        let keep_xml_union = item.is_xml_xpath()
+                                            && (paren_depth > 0
+                                                || bracket_depth > 0
+                                                || !lexer::starts_next_modsec_target(&text[i..]));
                                         if !keep_xml_union {
-                                            item_start = word.len();
+                                            item.reset_at(word.len());
                                             paren_depth = 0;
                                             bracket_depth = 0;
                                         }
@@ -2118,7 +2122,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         }
                         lexer::WordQuoteMode::ActionList => {
                             if ch == ',' {
-                                item_start = word.len();
+                                item.reset_at(word.len());
                             }
                         }
                         lexer::WordQuoteMode::None => {}
@@ -2143,13 +2147,15 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             } else {
                 std::borrow::Cow::Borrowed(raw)
             };
-            if let Ok(actions) = action::parse_actions(&lexed) {
+            if let Ok((actions, accepted_count)) = action::parse_actions_counting_accepted(&lexed) {
+                let noop_count = accepted_count.saturating_sub(actions.len());
                 let has_chain = actions
                     .iter()
                     .any(|a| matches!(a, Action::Flow(FlowAction::Chain)));
-                let has_known_non_chain = actions
-                    .iter()
-                    .any(|a| !matches!(a, Action::Flow(FlowAction::Chain)))
+                let has_known_non_chain = noop_count > 0
+                    || actions
+                        .iter()
+                        .any(|a| !matches!(a, Action::Flow(FlowAction::Chain)))
                     || (!has_chain && !lexed.trim().is_empty());
                 let has_id = actions
                     .iter()
@@ -2158,7 +2164,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     has_chain,
                     has_known_non_chain,
                     has_id,
-                    item_count: actions.len(),
+                    item_count: accepted_count,
                 };
             }
             // Single-pass outer+inner scan directly on `raw`: never re-scan
@@ -2854,9 +2860,28 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         })
                     {
                         let dq_idx = alt_op_idx + 1 + rel_idx;
-                        let res_allows_dq_span_recovery = !res_has_at_op
-                            || (res.has_unterminated_quote && !alt.has_unterminated_quote)
-                            || (res.skipped_stray_backslash && !alt.skipped_stray_backslash);
+                        // Never rip open a valid 2-token `<var> <quoted-@op>`
+                        // rule solely because of a benign stray `\` between
+                        // `<var>` and `<@op>`. Still allow recovery when `res`'s
+                        // double-quoted `@op` is directly preceded by an odd
+                        // backslash run (`\"@op...\"` escaped inside `alt`'s
+                        // `"..."` action list) or when `res` has a broken
+                        // trailing tail after its `@op`.
+                        let res_op_preceded_by_escaped_dq =
+                            res_op_is_quoted && res.tokens[res_op_idx].1 == Some(b'"') && {
+                                let pre = &text.as_bytes()[..res.tokens[res_op_idx].2];
+                                pre.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+                            };
+                        let res_is_clean_two_arg_at_op = res.tokens.len() == res_op_idx + 1
+                            && res_op_is_quoted
+                            && res_has_at_op
+                            && !res.has_unterminated_quote
+                            && !res_op_preceded_by_escaped_dq;
+                        let res_allows_dq_span_recovery = !res_is_clean_two_arg_at_op
+                            && (!res_has_at_op
+                                || (res.has_unterminated_quote && !alt.has_unterminated_quote)
+                                || (res.skipped_stray_backslash && !alt.skipped_stray_backslash)
+                                || has_broken_exact_tail(&res.tokens));
                         if res_allows_dq_span_recovery
                             && dq_idx > alt_op_idx + 1
                             && alt.tokens[dq_idx - 1].1.is_none()
@@ -3207,6 +3232,16 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             s = skipped;
         }
     }
+    fn strip_end_ws_and_conts(mut s: &str) -> &str {
+        loop {
+            s = s.trim_end_matches([' ', '\t']);
+            if let Some(rest) = s.strip_suffix("\\\r\n").or_else(|| s.strip_suffix("\\\n")) {
+                s = rest;
+            } else {
+                return s;
+            }
+        }
+    }
     let update_action_prefix_state = |ch: char,
                                       seg_has_name: &mut bool,
                                       seg_ended_ws: &mut bool,
@@ -3218,7 +3253,11 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             *seg_in_colons = false;
             *seg_bad = false;
         } else if ch == ':' {
-            *seg_in_colons = true;
+            if *seg_in_colons {
+                *seg_bad = true;
+            } else {
+                *seg_in_colons = true;
+            }
         } else if ch.is_whitespace() {
             if *seg_in_colons {
                 *seg_bad = true;
@@ -3235,6 +3274,27 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             *seg_bad = true;
         }
     };
+    let seg_name_is_known_action = |raw_name: &str| -> bool {
+        let trimmed = strip_end_ws_and_conts(strip_ws_and_conts(raw_name));
+        if trimmed.contains('\\') {
+            let mut clean = String::with_capacity(trimmed.len());
+            let mut s = trimmed;
+            while !s.is_empty() {
+                let skipped = lexer::skip_line_continuations(s);
+                if skipped.len() != s.len() {
+                    s = skipped;
+                    continue;
+                }
+                let ch = s.chars().next().unwrap();
+                clean.push(ch);
+                s = &s[ch.len_utf8()..];
+            }
+            let name = clean.trim();
+            !name.is_empty() && action::is_known_action_name(name)
+        } else {
+            !trimmed.is_empty() && action::is_known_action_name(trimmed)
+        }
+    };
     // just like `scan_raw_unquoted_actions`).
     let token_leaves_quote_open = |tok: &str, q: char| -> bool {
         let mut in_q = false;
@@ -3243,10 +3303,18 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         let mut seg_ended_ws = false;
         let mut seg_in_colons = false;
         let mut seg_bad = false;
-        let mut chars = tok.char_indices().peekable();
-        while let Some((idx, ch)) = chars.next() {
+        let mut i = 0usize;
+        while i < tok.len() {
+            let skipped = lexer::skip_line_continuations(&tok[i..]);
+            if skipped.len() != tok.len() - i {
+                i = tok.len() - skipped.len();
+                continue;
+            }
+            let ch = tok[i..].chars().next().unwrap();
+            let next_i = i + ch.len_utf8();
             if ch == q {
-                let next = chars.peek().map(|&(_, n)| n);
+                let after = lexer::skip_line_continuations(&tok[next_i..]);
+                let next = after.chars().next();
                 let is_clean_delim = next.is_none_or(|n| {
                     lexer::is_line_terminator(n) || n.is_whitespace() || matches!(n, ',' | '#')
                 });
@@ -3255,7 +3323,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     && next.is_some_and(|n| n.is_ascii_alphanumeric());
                 if !in_q {
                     let is_action_opener =
-                        idx == 0 || (prev == Some(':') && !seg_bad && seg_has_name);
+                        i == 0 || (prev == Some(':') && !seg_bad && seg_has_name);
                     if is_action_opener && !is_mid_word {
                         in_q = true;
                     }
@@ -3275,32 +3343,54 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 &mut seg_bad,
             );
             prev = Some(ch);
+            i = next_i;
         }
         in_q
     };
     // Returns the byte offset immediately after the first clean closing `q` in
     // `tok` before any `action:q` opener (e.g. `world'`, `t:none',status:403`,
-    // `b',logdata:'c`, `',status:403`).
+    // `detected:'`, `detected:',status:403`, `b',logdata:'c`, `',status:403`).
     let find_earlier_quote_close_end = |tok: &str, q: char| -> Option<usize> {
         let mut prev: Option<char> = None;
         let mut seg_has_name = false;
         let mut seg_ended_ws = false;
         let mut seg_in_colons = false;
         let mut seg_bad = false;
-        let mut chars = tok.char_indices().peekable();
-        while let Some((idx, ch)) = chars.next() {
+        let mut seg_start = 0usize;
+        let mut colon_pos: Option<usize> = None;
+        let mut i = 0usize;
+        while i < tok.len() {
+            let skipped = lexer::skip_line_continuations(&tok[i..]);
+            if skipped.len() != tok.len() - i {
+                i = tok.len() - skipped.len();
+                continue;
+            }
+            let ch = tok[i..].chars().next().unwrap();
+            let next_i = i + ch.len_utf8();
             if ch == q {
-                let next = chars.peek().map(|&(_, n)| n);
+                let after = lexer::skip_line_continuations(&tok[next_i..]);
+                let next = after.chars().next();
                 let is_clean_delim = next.is_none_or(|n| {
                     lexer::is_line_terminator(n) || n.is_whitespace() || matches!(n, ',' | '#')
                 });
-                let is_action_opener = prev == Some(':') && !seg_bad && seg_has_name;
+                let is_action_opener = prev == Some(':')
+                    && !seg_bad
+                    && seg_has_name
+                    && (!is_clean_delim
+                        || colon_pos
+                            .is_some_and(|cp| seg_name_is_known_action(&tok[seg_start..cp])));
                 if is_action_opener {
                     return None;
                 }
                 if is_clean_delim {
-                    return Some(idx + ch.len_utf8());
+                    return Some(next_i);
                 }
+            }
+            if ch == ',' {
+                seg_start = next_i;
+                colon_pos = None;
+            } else if ch == ':' && !seg_in_colons {
+                colon_pos = Some(i);
             }
             update_action_prefix_state(
                 ch,
@@ -3310,251 +3400,433 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 &mut seg_bad,
             );
             prev = Some(ch);
+            i = next_i;
         }
         None
     };
     let token_closes_earlier_quote =
         |tok: &str, q: char| -> bool { find_earlier_quote_close_end(tok, q).is_some() };
-    let closes_sq_action_fragment = |tok: &str| -> bool {
-        find_earlier_quote_close_end(tok, '\'').is_some_and(|end| {
-            let after = strip_ws_and_conts(&tok[end..]);
-            after.is_empty() || after.starts_with([',', '#'])
-        })
-    };
     let ends_with_action_colon = |tok: &str| -> bool {
-        let trimmed = tok.trim_end();
-        trimmed.ends_with(':')
-            && trimmed.rsplit(',').next().is_some_and(|prefix| {
-                let name = prefix.trim_end_matches(':').trim();
-                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            })
+        let trimmed = strip_end_ws_and_conts(tok);
+        let Some(before_colon) = trimmed.strip_suffix(':') else {
+            return false;
+        };
+        let last_seg = before_colon.rsplit(',').next().unwrap_or("");
+        let mut s = strip_ws_and_conts(last_seg);
+        let mut has_name = false;
+        let mut ended_ws = false;
+        while !s.is_empty() {
+            let skipped = lexer::skip_line_continuations(s);
+            if skipped.len() != s.len() {
+                s = skipped;
+                continue;
+            }
+            let ch = s.chars().next().unwrap();
+            s = &s[ch.len_utf8()..];
+            if matches!(ch, ' ' | '\t') {
+                if has_name {
+                    ended_ws = true;
+                }
+            } else if (ch.is_ascii_alphanumeric() || ch == '_') && !ended_ws {
+                has_name = true;
+            } else {
+                return false;
+            }
+        }
+        has_name
     };
-    // Whether `tok` (raw inner slice of a `"`-quoted token) contains an
-    // odd-backslash `\"` followed (after optional ws/continuations) by `,`,
-    // `#`, or EOL — which closes an unquoted `action:"...\"` value in
-    // `action::parse_actions` while Pass-1 `Lexer` kept reading past `\"`.
-    let has_escaped_dquote_before_delim = |tok: &str| -> bool {
+    // Whether `tok` (raw inner slice of a `q`-quoted token) contains an
+    // odd-backslash `\q` followed (after optional ws/continuations) by `,`,
+    // `#`, or EOL — which closes an unquoted `action:"...\"` or `action:'...\'`
+    // value in `action::parse_actions` while Pass-1 `Lexer` kept reading past
+    // the escaped quote.
+    let has_escaped_quote_before_delim = |tok: &str, q: char| -> bool {
         let mut bs_run = 0usize;
-        for (idx, c) in tok.char_indices() {
+        let mut i = 0usize;
+        while i < tok.len() {
+            let skipped = lexer::skip_line_continuations(&tok[i..]);
+            if skipped.len() != tok.len() - i {
+                i = tok.len() - skipped.len();
+                continue;
+            }
+            let c = tok[i..].chars().next().unwrap();
+            let next_i = i + c.len_utf8();
             if c == '\\' {
                 bs_run += 1;
             } else {
-                if c == '"' && bs_run % 2 == 1 {
-                    let after = strip_ws_and_conts(&tok[idx + 1..]);
+                if c == q && bs_run % 2 == 1 {
+                    let after = strip_ws_and_conts(&tok[next_i..]);
                     if after.is_empty() || after.starts_with([',', '#']) {
                         return true;
                     }
                 }
                 bs_run = 0;
             }
+            i = next_i;
         }
         false
     };
 
-    let scan_action_candidates = |start: usize| -> bool {
-        // Precompute earliest unquoted opener indices in O(N) so
-        // `is_closing_fragment_tok` runs in O(1) per token across Phase 2.
-        // `first_action_open_*` specifically tracks openers belonging to a
-        // comma-joined unquoted action list (e.g. `id:1,...,chain,msg:'a` or
-        // `chain, msg:'a`), distinguishing real action continuations like
-        // `',status:403,tag:users'` from standalone quoted action lists after a
-        // 1-word `@pm` decoy (`msg:'a ',id:22701,...,chain'`).
-        let mut first_open_sq: Option<usize> = None;
-        let mut first_open_dq: Option<usize> = None;
-        let mut first_known_open_sq: Option<usize> = None;
-        let mut first_action_open_sq: Option<usize> = None;
-        let mut first_action_open_dq: Option<usize> = None;
-        let mut in_action_seq = false;
-        let mut in_comma_action_list = false;
-        let mut prev_action_ended_comma = false;
-        let mut prev_action_ended_colon = false;
-        let mut prev_action_closed_val = false;
-        let mut active_action_quote: Option<char> = None;
-        for (i, t) in tokens.iter().enumerate().skip(start) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RawActState {
+        Outside,
+        Unquoted {
+            has_colon: bool,
+            non_ws_after_colon: bool,
+            seg_has_name: bool,
+            seg_ended_ws: bool,
+            seg_bad: bool,
+            ended_comma: bool,
+            ended_colon: bool,
+            in_comma_list: bool,
+            is_action_seq: bool,
+            just_closed_val: bool,
+        },
+        InQuote {
+            q: char,
+            opener_tok: usize,
+            in_comma_list: bool,
+            known_opener: bool,
+        },
+    }
+
+    // Single-pass `action::parse_actions`-compatible quote-state simulator
+    // over raw rule bytes `text[tok.2..tok.3]`, tracking arbitrary interleaved
+    // `'`/`"`, `\"`/`\'` before delimiters, mid-value literal quotes
+    // (`tag:a"b"`), apostrophes inside `"..."`, and `\`+LF continuations.
+    let advance_raw_action_state = |state: &mut RawActState,
+                                    abs_start: usize,
+                                    abs_end: usize,
+                                    tok_idx: usize,
+                                    prev_ch: &mut Option<char>| {
+        let mut abs = abs_start;
+        while abs < abs_end {
+            let skipped = lexer::skip_line_continuations(&text[abs..]);
+            let skip_len = text.len() - abs - skipped.len();
+            if skip_len > 0 {
+                abs = (abs + skip_len).min(abs_end);
+                continue;
+            }
+            let ch = text[abs..abs_end].chars().next().unwrap();
+            let next_abs = abs + ch.len_utf8();
+            match *state {
+                RawActState::InQuote {
+                    q, in_comma_list, ..
+                } => {
+                    if ch == q {
+                        let after = lexer::skip_line_continuations(&text[next_abs..]);
+                        let next = after.chars().next();
+                        let is_clean_delim = next.is_none_or(|n| {
+                            lexer::is_line_terminator(n)
+                                || n.is_whitespace()
+                                || matches!(n, ',' | '#')
+                        });
+                        let is_mid_word = q == '\''
+                            && prev_ch.is_some_and(|p| p.is_ascii_alphanumeric())
+                            && next.is_some_and(|n| n.is_ascii_alphanumeric());
+                        let keep_open =
+                            q == '\'' && !is_clean_delim && (*prev_ch == Some('\\') || is_mid_word);
+                        if !keep_open {
+                            *state = RawActState::Unquoted {
+                                has_colon: true,
+                                non_ws_after_colon: true,
+                                seg_has_name: true,
+                                seg_ended_ws: false,
+                                seg_bad: false,
+                                ended_comma: false,
+                                ended_colon: false,
+                                in_comma_list,
+                                is_action_seq: true,
+                                just_closed_val: true,
+                            };
+                        }
+                    }
+                    *prev_ch = Some(ch);
+                }
+                RawActState::Unquoted {
+                    ref mut has_colon,
+                    ref mut non_ws_after_colon,
+                    ref mut seg_has_name,
+                    ref mut seg_ended_ws,
+                    ref mut seg_bad,
+                    ref mut ended_comma,
+                    ref mut ended_colon,
+                    ref mut in_comma_list,
+                    is_action_seq,
+                    ref mut just_closed_val,
+                } => {
+                    if ch == ',' {
+                        *has_colon = false;
+                        *non_ws_after_colon = false;
+                        *seg_has_name = false;
+                        *seg_ended_ws = false;
+                        *seg_bad = false;
+                        *ended_comma = true;
+                        *ended_colon = false;
+                        *in_comma_list = true;
+                        *just_closed_val = false;
+                    } else if ch == '\'' || ch == '"' {
+                        let after = lexer::skip_line_continuations(&text[next_abs..]);
+                        let next = after.chars().next();
+                        let is_mid_word = ch == '\''
+                            && prev_ch.is_some_and(|p| p.is_ascii_alphanumeric())
+                            && next.is_some_and(|n| n.is_ascii_alphanumeric());
+                        let can_open = *has_colon
+                            && !*non_ws_after_colon
+                            && *seg_has_name
+                            && !*seg_bad
+                            && !is_mid_word;
+                        if can_open {
+                            let icl = *in_comma_list;
+                            *state = RawActState::InQuote {
+                                q: ch,
+                                opener_tok: tok_idx,
+                                in_comma_list: icl,
+                                known_opener: is_action_seq,
+                            };
+                        } else {
+                            if *has_colon {
+                                *non_ws_after_colon = true;
+                            }
+                            *seg_bad = true;
+                            *ended_comma = false;
+                            *ended_colon = false;
+                            *just_closed_val = false;
+                        }
+                    } else if ch == ':' {
+                        if *has_colon {
+                            *non_ws_after_colon = true;
+                            *seg_bad = true;
+                            *ended_colon = false;
+                        } else {
+                            *has_colon = true;
+                            *ended_colon = !*seg_bad && *seg_has_name;
+                        }
+                        *ended_comma = false;
+                        *just_closed_val = false;
+                    } else if ch.is_whitespace() {
+                        if *has_colon {
+                            if *non_ws_after_colon {
+                                *seg_bad = true;
+                            }
+                        } else if *seg_has_name {
+                            *seg_ended_ws = true;
+                        }
+                    } else if ch.is_ascii_alphanumeric() || ch == '_' {
+                        if *has_colon {
+                            *non_ws_after_colon = true;
+                            *ended_colon = false;
+                        } else if *seg_ended_ws {
+                            *seg_bad = true;
+                        } else {
+                            *seg_has_name = true;
+                        }
+                        *ended_comma = false;
+                        *just_closed_val = false;
+                    } else {
+                        if *has_colon {
+                            *non_ws_after_colon = true;
+                            *ended_colon = false;
+                        }
+                        *seg_bad = true;
+                        *ended_comma = false;
+                        *just_closed_val = false;
+                    }
+                    *prev_ch = Some(ch);
+                }
+                RawActState::Outside => {
+                    *prev_ch = Some(ch);
+                }
+            }
+            abs = next_abs;
+        }
+    };
+
+    type ActiveQuoteBefore = Option<(char, usize, bool, bool)>;
+    type SimulatedActStates = (
+        Vec<ActiveQuoteBefore>,
+        Vec<Option<usize>>,
+        Vec<Option<usize>>,
+    );
+
+    // Simulate `RawActState` across `tokens[range_start..]` in O(N) total time,
+    // recording `active_quote_before[i]` for every token and updating nearest
+    // per-quote opener indices for `tail_probes`.
+    let simulate_raw_action_states = |range_start: usize| -> SimulatedActStates {
+        let len = tokens.len().saturating_sub(range_start);
+        let mut active_before = vec![None; len];
+        let mut prev_open_sq = vec![None; len];
+        let mut prev_open_dq = vec![None; len];
+        let mut last_sq: Option<usize> = None;
+        let mut last_dq: Option<usize> = None;
+        let mut state = RawActState::Outside;
+        let mut prev_ch: Option<char> = None;
+
+        for idx in range_start..tokens.len() {
+            let rel = idx - range_start;
+            if let RawActState::InQuote {
+                q,
+                opener_tok,
+                in_comma_list,
+                known_opener,
+            } = state
+            {
+                active_before[rel] = Some((q, opener_tok, in_comma_list, known_opener));
+            }
+            prev_open_sq[rel] = last_sq;
+            prev_open_dq[rel] = last_dq;
+
+            let t = &tokens[idx];
+            let glued_or_cont = idx > range_start
+                && lexer::skip_line_continuations(&text[tokens[idx - 1].3..t.2]).is_empty();
+            if !glued_or_cont {
+                prev_ch = Some(' ');
+            }
+
             if t.1.is_some() {
-                let after_cont = strip_ws_and_conts(&t.0);
-                if prev_action_ended_colon && t.4 {
-                    prev_action_closed_val = true;
-                    prev_action_ended_colon = false;
-                    prev_action_ended_comma = false;
-                    if t.1 == Some(b'"')
-                        && has_escaped_dquote_before_delim(&t.0)
-                        && ends_with_action_colon(&t.0)
-                    {
-                        // `msg:"c:\dir\",tag:"...`: `\"` closed `msg:` in
-                        // `action::parse_actions` while Pass-1 Lexer kept the
-                        // quote open through `tag:"`, desyncing subsequent `"`
-                        // tokens.
-                        in_action_seq = true;
-                        in_comma_action_list = true;
-                        first_open_dq.get_or_insert(i);
-                        first_action_open_dq.get_or_insert(i);
-                        active_action_quote = Some('"');
-                        prev_action_closed_val = false;
-                    } else {
-                        active_action_quote = None;
+                let attached = match state {
+                    RawActState::InQuote { .. } => true,
+                    RawActState::Unquoted {
+                        ended_colon,
+                        non_ws_after_colon,
+                        ..
+                    } => {
+                        idx > range_start
+                            && (tokens[idx - 1].3 == t.2
+                                || is_colon_adjacent(text, &tokens[idx - 1], t)
+                                || (ended_colon
+                                    && !non_ws_after_colon
+                                    && first_item_is_known_action(&tokens[idx - 1].0)
+                                    && (!first_item_is_known_action(&t.0)
+                                        || ends_with_action_colon(&t.0))))
                     }
-                } else if active_action_quote == Some('\'')
-                    && t.1 == Some(b'"')
-                    && t.4
-                    && closes_sq_action_fragment(&t.0)
-                {
-                    // Odd `"` inside `msg:'a " ',...` closed `'` inside a `"`
-                    // token; if it ends with `action:`, its closing `"` opens
-                    // the next double-quoted action value.
-                    in_action_seq = true;
-                    if t.0.contains(',') {
-                        in_comma_action_list = true;
-                    }
-                    prev_action_closed_val = false;
-                    if ends_with_action_colon(&t.0) {
-                        first_open_dq.get_or_insert(i);
-                        if in_comma_action_list {
-                            first_action_open_dq.get_or_insert(i);
+                    RawActState::Outside => false,
+                };
+                if attached {
+                    advance_raw_action_state(&mut state, t.2, t.3, idx, &mut prev_ch);
+                    if let RawActState::InQuote { q, opener_tok, .. } = state {
+                        if q == '\'' {
+                            last_sq = Some(opener_tok);
+                        } else if q == '"' {
+                            last_dq = Some(opener_tok);
                         }
-                        active_action_quote = Some('"');
-                        prev_action_ended_comma = false;
-                        prev_action_ended_colon = false;
-                    } else {
-                        active_action_quote = None;
-                        prev_action_ended_comma = t.0.trim_end().ends_with(',');
-                        prev_action_ended_colon = false;
-                    }
-                } else if active_action_quote.is_some_and(|aq| t.1 == Some(aq as u8))
-                    && after_cont.starts_with(',')
-                {
-                    in_action_seq = true;
-                    in_comma_action_list = true;
-                    prev_action_closed_val = false;
-                    if t.4 && ends_with_action_colon(&t.0) {
-                        // Trailing `action:'` / `action:"` at the end of a
-                        // comma-prefixed fragment (e.g. `',phase:2,chain,logdata:'`)
-                        // opens a new quoted value of the same quote char.
-                        if t.1 == Some(b'\'') {
-                            first_open_sq.get_or_insert(i);
-                            first_action_open_sq.get_or_insert(i);
-                            active_action_quote = Some('\'');
-                        } else if t.1 == Some(b'"') {
-                            first_open_dq.get_or_insert(i);
-                            first_action_open_dq.get_or_insert(i);
-                            active_action_quote = Some('"');
-                        }
-                        prev_action_ended_comma = false;
-                        prev_action_ended_colon = false;
-                    } else {
-                        active_action_quote = None;
-                        prev_action_ended_comma = t.0.trim_end().ends_with(',');
-                        prev_action_ended_colon = t.0.trim_end().ends_with(':');
                     }
                 } else {
-                    in_action_seq = false;
-                    in_comma_action_list = false;
-                    prev_action_ended_comma = false;
-                    prev_action_ended_colon = false;
-                    prev_action_closed_val = false;
-                    active_action_quote = None;
+                    state = RawActState::Outside;
+                    prev_ch = None;
                 }
                 continue;
             }
+
+            // Unquoted token.
             let trimmed = t.0.trim();
             let s = summarize_action_slice(&t.0, None);
             let is_known_act_tok = first_item_is_known_action(&t.0)
                 || s.has_known_non_chain
                 || (in_chain && s.has_chain);
             let starts_comma = trimmed.starts_with(',');
-            let continues_prev = prev_action_ended_comma
-                || active_action_quote.is_some()
-                || (starts_comma && (in_action_seq || prev_action_closed_val));
-            let in_seq = is_known_act_tok || continues_prev;
-            let cur_comma_list = if !in_seq {
-                false
-            } else if t.0.contains(',')
-                || prev_action_ended_comma
-                || starts_comma
-                || (active_action_quote.is_some() && in_comma_action_list)
-            {
-                true
-            } else {
-                in_comma_action_list && continues_prev
-            };
             let opens_sq = token_leaves_quote_open(&t.0, '\'');
             let opens_dq = token_leaves_quote_open(&t.0, '"');
-            if opens_sq {
-                first_open_sq.get_or_insert(i);
-                if is_known_act_tok && t.0.contains(':') {
-                    first_known_open_sq.get_or_insert(i);
-                }
-                if cur_comma_list && t.0.contains(':') {
-                    first_action_open_sq.get_or_insert(i);
+
+            let mut reset_for_multi_starter = false;
+            if let RawActState::InQuote {
+                q, in_comma_list, ..
+            } = state
+            {
+                // If an earlier single-item decoy left `q` open (e.g. `msg:'a`),
+                // any multi-item action starter (`id:100,...,msg:` / `msg:'x` /
+                // `msg:"x`) that does not cleanly close `q` starts a fresh
+                // action list. When the active quote itself belongs to a
+                // multi-item comma list (`in_comma_list`), only reset on the
+                // same quote so opposite-quote decoys inside `msg:'...'` cannot
+                // hijack the enclosing quote.
+                let opens_matching = !in_comma_list || if q == '\'' { opens_sq } else { opens_dq };
+                if opens_matching
+                    && first_item_is_known_action(&t.0)
+                    && t.0.contains(',')
+                    && !token_closes_earlier_quote(&t.0, q)
+                {
+                    reset_for_multi_starter = true;
                 }
             }
-            if opens_dq {
-                first_open_dq.get_or_insert(i);
-                if cur_comma_list && t.0.contains(':') {
-                    first_action_open_dq.get_or_insert(i);
+
+            match state {
+                RawActState::InQuote { .. } if !reset_for_multi_starter => {
+                    advance_raw_action_state(&mut state, t.2, t.3, idx, &mut prev_ch);
                 }
-            }
-            in_action_seq = in_seq;
-            in_comma_action_list = cur_comma_list;
-            prev_action_closed_val = false;
-            if let Some(aq) = active_action_quote {
-                let closes_aq = token_closes_earlier_quote(&t.0, aq);
-                if closes_aq {
-                    if t.0.contains(',') {
-                        in_comma_action_list = true;
+                RawActState::Unquoted {
+                    ended_comma,
+                    ended_colon,
+                    is_action_seq,
+                    just_closed_val,
+                    in_comma_list,
+                    ..
+                } if !reset_for_multi_starter
+                    && (ended_comma
+                        || (ended_colon && is_action_seq)
+                        || (starts_comma && (is_action_seq || just_closed_val))
+                        || (idx > range_start && tokens[idx - 1].3 == t.2)) =>
+                {
+                    if let RawActState::Unquoted {
+                        is_action_seq: ref mut seq,
+                        in_comma_list: ref mut icl,
+                        ..
+                    } = state
+                    {
+                        *seq = *seq || is_known_act_tok;
+                        if starts_comma {
+                            *icl = true;
+                        }
                     }
-                    let same_opens = if aq == '\'' { opens_sq } else { opens_dq };
-                    let other_opens = if aq == '\'' { opens_dq } else { opens_sq };
-                    active_action_quote = if same_opens {
-                        if in_comma_action_list {
-                            if aq == '\'' {
-                                first_action_open_sq.get_or_insert(i);
-                            } else {
-                                first_action_open_dq.get_or_insert(i);
-                            }
-                        }
-                        Some(aq)
-                    } else if other_opens {
-                        let oq = if aq == '\'' { '"' } else { '\'' };
-                        if in_comma_action_list {
-                            if oq == '\'' {
-                                first_action_open_sq.get_or_insert(i);
-                            } else {
-                                first_action_open_dq.get_or_insert(i);
-                            }
-                        }
-                        Some(oq)
-                    } else {
-                        None
-                    };
-                    prev_action_ended_comma =
-                        active_action_quote.is_none() && trimmed.ends_with(',');
-                    prev_action_ended_colon =
-                        active_action_quote.is_none() && trimmed.ends_with(':');
-                } else {
-                    prev_action_ended_comma = false;
-                    prev_action_ended_colon = false;
+                    let _ = in_comma_list;
+                    advance_raw_action_state(&mut state, t.2, t.3, idx, &mut prev_ch);
                 }
-            } else if in_seq {
-                if opens_sq && !opens_dq {
-                    active_action_quote = Some('\'');
-                    prev_action_ended_comma = false;
-                    prev_action_ended_colon = false;
-                } else if opens_dq && !opens_sq {
-                    active_action_quote = Some('"');
-                    prev_action_ended_comma = false;
-                    prev_action_ended_colon = false;
-                } else {
-                    prev_action_ended_comma = trimmed.ends_with(',');
-                    prev_action_ended_colon = trimmed.ends_with(':');
+                _ => {
+                    state = RawActState::Unquoted {
+                        has_colon: false,
+                        non_ws_after_colon: false,
+                        seg_has_name: false,
+                        seg_ended_ws: false,
+                        seg_bad: false,
+                        ended_comma: false,
+                        ended_colon: false,
+                        in_comma_list: t.0.contains(','),
+                        is_action_seq: is_known_act_tok,
+                        just_closed_val: false,
+                    };
+                    prev_ch = None;
+                    advance_raw_action_state(&mut state, t.2, t.3, idx, &mut prev_ch);
+                }
+            }
+
+            if let RawActState::InQuote { q, opener_tok, .. } = state {
+                if q == '\'' {
+                    last_sq = Some(opener_tok);
+                    if opens_dq && first_item_is_known_action(&t.0) && t.0.contains(',') {
+                        last_dq = Some(idx);
+                    }
+                } else if q == '"' {
+                    last_dq = Some(opener_tok);
+                    if opens_sq && first_item_is_known_action(&t.0) && t.0.contains(',') {
+                        last_sq = Some(idx);
+                    }
                 }
             } else {
-                prev_action_ended_comma = false;
-                prev_action_ended_colon = false;
+                if opens_sq {
+                    last_sq = Some(idx);
+                }
+                if opens_dq {
+                    last_dq = Some(idx);
+                }
             }
         }
-        let closes_sq_action_fragment_end = |tok: &str| -> Option<usize> {
-            find_earlier_quote_close_end(tok, '\'').filter(|&end| {
+        (active_before, prev_open_sq, prev_open_dq)
+    };
+
+    let scan_action_candidates = |start: usize| -> bool {
+        let (active_before, _, _) = simulate_raw_action_states(start);
+        let closes_quote_action_fragment_end = |tok: &str, q: char| -> Option<usize> {
+            find_earlier_quote_close_end(tok, q).filter(|&end| {
                 let after = strip_ws_and_conts(&tok[end..]);
                 after.is_empty() || after.starts_with([',', '#'])
             })
@@ -3568,62 +3840,92 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             let Some(q) = *oq else {
                 return false;
             };
-            // An odd `"` inside an unquoted `msg:'a " ',...` value produces a
-            // `"`-quoted token whose content closes the earlier `'` followed by
-            // `,`, `#`, or EOL; treat it as a closing fragment (unless the
-            // uncommented portion itself carries a real `chain`) so Phase 1
-            // scans the full action list from the earlier `msg:'...` opener.
-            if q == b'"'
-                && (first_action_open_sq.is_some_and(|open_idx| open_idx < idx)
-                    || first_known_open_sq.is_some_and(|open_idx| open_idx < idx))
-            {
-                if let Some(sq_end) = closes_sq_action_fragment_end(raw) {
-                    let after_sq = strip_ws_and_conts(&raw[sq_end..]);
-                    if !*closed || !frag_has_uncommented_chain(after_sq) {
-                        return true;
-                    }
-                }
-            }
-            // A `"`-quoted token immediately after `action:` containing an
-            // odd-backslash `\"` before `,`/`#`/EOL (e.g. `msg:"c:\dir\",...`)
+            let q_char = q as char;
+            // A quoted token immediately after `action:` (or after `known:`
+            // when `raw` itself is not a standalone known action list) whose
+            // inner slice contains an odd-backslash `\"` / `\'` before
+            // `,`/`#`/EOL (e.g. `msg:"c:\dir\",...` or `msg:'c:\dir\',...)`
             // is a desynced action value rather than a standalone action list.
-            if q == b'"'
+            if matches!(q, b'"' | b'\'')
                 && idx > start
                 && tokens[idx - 1].1.is_none()
-                && tokens[idx - 1].0.trim_end().ends_with(':')
-                && has_escaped_dquote_before_delim(raw)
+                && (is_colon_adjacent(text, &tokens[idx - 1], &tokens[idx])
+                    || (ends_with_action_colon(&tokens[idx - 1].0)
+                        && first_item_is_known_action(&tokens[idx - 1].0)
+                        && (!first_item_is_known_action(raw) || ends_with_action_colon(raw))))
+                && has_escaped_quote_before_delim(raw, q_char)
             {
                 return true;
             }
-            let has_earlier_open = match q {
-                b'\'' => first_open_sq.is_some_and(|open_idx| open_idx < idx),
-                b'"' => first_open_dq.is_some_and(|open_idx| open_idx < idx),
-                _ => false,
+            let after_cont = strip_ws_and_conts(raw);
+            // A quoted token glued directly onto a colon-attached quoted action
+            // value (`msg:"... 'foo"',status:403`) whose inner slice is empty or
+            // starts with `,`/`#` is a trailing continuation fragment rather than
+            // a standalone quoted action list.
+            let glued_to_action_quoted_val = idx > start
+                && tokens[idx - 1].1.is_some()
+                && tokens[idx - 1].3 == tokens[idx].2
+                && (active_before[idx - 1 - start].is_some()
+                    || (idx >= start + 2
+                        && is_colon_adjacent(text, &tokens[idx - 2], &tokens[idx - 1])));
+            if glued_to_action_quoted_val
+                && (after_cont.is_empty()
+                    || after_cont.starts_with('#')
+                    || (after_cont.starts_with(',') && !frag_has_uncommented_chain(after_cont)))
+            {
+                return true;
+            }
+            let Some((active_q, _opener, in_comma_list, known_opener)) = active_before[idx - start]
+            else {
+                return false;
             };
-            if !has_earlier_open {
+            // An odd opposite quote inside an unquoted `msg:'a " ',...` or
+            // `msg:"a ' ",...` value produces a quoted token whose content
+            // closes the earlier `active_q` followed by `,`, `#`, or EOL.
+            // Preserve genuine standalone last double-quoted action lists after
+            // an unquoted operator (e.g. `@pm foo id:1,chain,msg:'a "id:100,...,tag:users',status:403"`).
+            if active_q != q_char {
+                if let Some(end_off) = closes_quote_action_fragment_end(raw, active_q) {
+                    let item_ending_at_q_is_known_literal_apos = {
+                        let before_q = &raw[..end_off - active_q.len_utf8()];
+                        let last_item = before_q.rsplit(',').next().unwrap_or("").trim();
+                        last_item.split_once(':').is_some_and(|(k, v)| {
+                            action::is_known_action_name(k.trim())
+                                && !v.is_empty()
+                                && !v.starts_with(active_q)
+                        })
+                    };
+                    let is_standalone_last_quoted_list = q == b'"'
+                        && idx == tokens.len() - 1
+                        && *closed
+                        && !ends_with_action_colon(raw)
+                        && idx > start
+                        && tokens[idx - 1].3 < tokens[idx].2
+                        && !raw.starts_with(char::is_whitespace)
+                        && first_item_is_known_action(raw)
+                        && item_ending_at_q_is_known_literal_apos
+                        && summarize_action_slice(raw, Some(q)).has_known_non_chain;
+                    if !is_standalone_last_quoted_list {
+                        let after_q = strip_ws_and_conts(&raw[end_off..]);
+                        if !*closed || !frag_has_uncommented_chain(after_q) {
+                            return true;
+                        }
+                    }
+                }
                 return false;
             }
-            let after_cont = strip_ws_and_conts(raw);
             if !*closed || after_cont.is_empty() || after_cont.starts_with('#') {
                 return true;
             }
             if after_cont.starts_with(',') {
-                if raw.trim_end().ends_with(':') {
+                if ends_with_action_colon(raw) {
                     return true;
                 }
                 let s = summarize_action_slice(raw, Some(q));
                 if !(s.has_known_non_chain || (in_chain && s.has_chain && s.item_count == 1)) {
                     return true;
                 }
-                let has_earlier_action_open = match q {
-                    b'\'' => {
-                        first_action_open_sq.is_some_and(|open_idx| open_idx < idx)
-                            || first_known_open_sq.is_some_and(|open_idx| open_idx < idx)
-                    }
-                    b'"' => first_action_open_dq.is_some_and(|open_idx| open_idx < idx),
-                    _ => false,
-                };
-                if has_earlier_action_open && !frag_has_uncommented_chain(after_cont) {
+                if (in_comma_list || known_opener) && !frag_has_uncommented_chain(after_cont) {
                     return true;
                 }
             }
@@ -3671,33 +3973,41 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 })
                 .collect();
             after_tokens.iter().any(|t| {
-                t.1.is_none()
-                    && (first_item_is_known_action(&t.0)
-                        || (in_chain
-                            && t.0
-                                .split(',')
-                                .next()
-                                .is_some_and(|n| n.trim().eq_ignore_ascii_case("chain"))))
-                    && quoted_spans.iter().zip(span_last_commas.iter()).any(
-                        |(&(qs, qe), &last_comma)| {
-                            let rel = t.2.saturating_sub(start_off);
-                            let span_end = (start_off + qe).min(text.len());
-                            let mut after_tok = &text[t.3.min(span_end)..span_end];
-                            loop {
-                                after_tok = after_tok.trim_start();
-                                let skipped = lexer::skip_line_continuations(after_tok);
-                                if skipped.len() == after_tok.len() {
-                                    break;
-                                }
-                                after_tok = skipped;
-                            }
-                            rel > qs
-                                && rel < qe
-                                && (t.0.contains(',')
-                                    || ((t.0.ends_with(':') || after_tok.starts_with([':', ',']))
-                                        && last_comma.is_some_and(|c| c >= t.2)))
-                        },
-                    )
+                if t.1.is_some() {
+                    return false;
+                }
+                let is_starter = first_item_is_known_action(&t.0)
+                    || (in_chain
+                        && t.0
+                            .split(',')
+                            .next()
+                            .is_some_and(|n| n.trim().eq_ignore_ascii_case("chain")));
+                if !is_starter {
+                    return false;
+                }
+                // `quoted_spans` is sorted and disjoint: binary search in O(log S).
+                let rel = t.2.saturating_sub(start_off);
+                let pos = quoted_spans.partition_point(|&(_, qe)| qe <= rel);
+                let Some(&(qs, qe)) = quoted_spans.get(pos) else {
+                    return false;
+                };
+                if !(rel > qs && rel < qe) {
+                    return false;
+                }
+                let last_comma = span_last_commas[pos];
+                let span_end = (start_off + qe).min(text.len());
+                let mut after_tok = &text[t.3.min(span_end)..span_end];
+                loop {
+                    after_tok = after_tok.trim_start();
+                    let skipped = lexer::skip_line_continuations(after_tok);
+                    if skipped.len() == after_tok.len() {
+                        break;
+                    }
+                    after_tok = skipped;
+                }
+                t.0.contains(',')
+                    || ((t.0.ends_with(':') || after_tok.starts_with([':', ',']))
+                        && last_comma.is_some_and(|c| c >= t.2))
             })
         };
         while j < tokens.len() {
@@ -3806,82 +4116,26 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         // `msg:'log pass ... t:none',status:403` values (including interior
         // contractions like `don't`) cannot mask the real EOL action list.
         if j < tokens.len() && !last_is_standalone_quoted {
-            let tail_len = tokens.len().saturating_sub(j);
-            let mut prev_open_sq = vec![None; tail_len];
-            let mut prev_open_dq = vec![None; tail_len];
-            let mut last_sq: Option<usize> = None;
-            let mut last_dq: Option<usize> = None;
-            let mut open_sq_active = false;
-            for idx in j..tokens.len() {
-                prev_open_sq[idx - j] = last_sq;
-                prev_open_dq[idx - j] = last_dq;
-                if tokens[idx].1.is_none() {
-                    if open_sq_active && token_closes_earlier_quote(&tokens[idx].0, '\'') {
-                        open_sq_active = false;
-                    }
-                    if token_leaves_quote_open(&tokens[idx].0, '\'') {
-                        last_sq = Some(idx);
-                        open_sq_active = true;
-                    }
-                    if token_leaves_quote_open(&tokens[idx].0, '"') {
-                        last_dq = Some(idx);
-                    }
-                } else if tokens[idx].1 == Some(b'"') && tokens[idx].4 {
-                    let odd_dq_in_sq = open_sq_active
-                        && ends_with_action_colon(&tokens[idx].0)
-                        && token_closes_earlier_quote(&tokens[idx].0, '\'');
-                    let chained_desync_dq = last_dq.is_some()
-                        && ends_with_action_colon(&tokens[idx].0)
-                        && strip_ws_and_conts(&tokens[idx].0).starts_with(',');
-                    let escaped_dq_desync = idx > j
-                        && tokens[idx - 1].1.is_none()
-                        && tokens[idx - 1].0.trim_end().ends_with(':')
-                        && ends_with_action_colon(&tokens[idx].0)
-                        && has_escaped_dquote_before_delim(&tokens[idx].0);
-                    if odd_dq_in_sq || chained_desync_dq || escaped_dq_desync {
-                        // An odd `"` inside `msg:'...'` or an odd-backslash
-                        // `\"` before `,` in `msg:"c:\dir\",...,tag:"` desyncs
-                        // subsequent `tag:"w1 ... wN"` tokens so the closing
-                        // `"` of `tokens[idx]` opens the next double-quoted value.
-                        if odd_dq_in_sq {
-                            open_sq_active = false;
-                        }
-                        last_dq = Some(idx);
-                    } else {
-                        if open_sq_active && token_closes_earlier_quote(&tokens[idx].0, '\'') {
-                            open_sq_active = false;
-                        }
-                        if last_dq.is_some() && strip_ws_and_conts(&tokens[idx].0).starts_with(',')
-                        {
-                            last_dq = None;
-                        }
-                    }
-                } else if tokens[idx].1 == Some(b'\'')
-                    && open_sq_active
-                    && strip_ws_and_conts(&tokens[idx].0).starts_with(',')
-                {
-                    open_sq_active = false;
-                }
-            }
+            let (tail_active_before, prev_open_sq, prev_open_dq) = simulate_raw_action_states(j);
             let mut tail_probes = 8usize;
             let mut best_tail_clean: Option<bool> = None;
             let mut k = tokens.len();
             while k > j && tail_probes > 0 {
                 k -= 1;
                 // Repeatedly bridge `,`/`:` continuations and jump backwards
-                // across multi-word quoted values (`msg:'log ... don't t:none',status:403`
-                // and trailing-space `msg:'... ',status:403` / `msg:'... '` split into
-                // an unterminated or comma-prefixed quoted token) until reaching the
-                // start of the enclosing action list.
+                // across multi-word quoted values (`msg:'log ... don't t:none',status:403`,
+                // `msg:'attack detected:',status:403`, and desynced `\"`/`\'`/odd-quote
+                // spans) until reaching the start of the enclosing action list.
                 loop {
                     let prev_k = k;
                     while k > j {
-                        if tokens[k - 1].1.is_none()
-                            && (tokens[k - 1].0.ends_with(',')
-                                || tokens[k - 1].0.ends_with(':')
-                                || (tokens[k].1.is_none()
-                                    && (tokens[k].0.starts_with(',')
-                                        || tokens[k].0.starts_with(':'))))
+                        if tokens[k - 1].3 == tokens[k].2
+                            || (tokens[k - 1].1.is_none()
+                                && (tokens[k - 1].0.ends_with(',')
+                                    || tokens[k - 1].0.ends_with(':')
+                                    || (tokens[k].1.is_none()
+                                        && (tokens[k].0.starts_with(',')
+                                            || tokens[k].0.starts_with(':')))))
                         {
                             k -= 1;
                         } else if tokens[k].1.is_none()
@@ -3890,7 +4144,8 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                             && tokens[k - 1].4
                             && k >= j + 2
                             && tokens[k - 2].1.is_none()
-                            && tokens[k - 2].0.ends_with(':')
+                            && (tokens[k - 2].0.ends_with(':')
+                                || tokens[k - 2].3 == tokens[k - 1].2)
                         {
                             k -= 2;
                         } else {
@@ -3902,19 +4157,35 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         '"' => prev_open_dq[k - j],
                         _ => None,
                     };
-                    let open_k = if let Some(oq_byte) = tokens[k].1 {
+                    let active_jump = tail_active_before[k - j].and_then(|(aq, opener, _, _)| {
+                        let closes_aq = if let Some(oq_byte) = tokens[k].1 {
+                            let oq_char = oq_byte as char;
+                            if oq_char == aq {
+                                !tokens[k].4 || {
+                                    let trimmed = strip_ws_and_conts(&tokens[k].0);
+                                    trimmed.is_empty() || trimmed.starts_with([',', '#'])
+                                }
+                            } else {
+                                token_closes_earlier_quote(&tokens[k].0, aq)
+                                    || tokens[k].0.contains(aq)
+                            }
+                        } else {
+                            // Inside an active `InQuote { q: aq }`, any clean-delim `aq`
+                            // (including `detected:'` or `msg:'` at EOL) closes `aq`.
+                            token_closes_earlier_quote(&tokens[k].0, aq)
+                                || strip_end_ws_and_conts(&tokens[k].0).ends_with(aq)
+                        };
+                        closes_aq.then_some(opener)
+                    });
+                    let fallback_jump = if let Some(oq_byte) = tokens[k].1 {
                         let other_q = if oq_byte == b'\'' { '"' } else { '\'' };
                         let cand_other =
                             token_closes_earlier_quote(&tokens[k].0, other_q).then_some(other_q);
                         let cand_same = (!tokens[k].4 || {
-                            let trimmed = tokens[k].0.trim_start();
-                            trimmed.is_empty() || trimmed.starts_with([',', '#', '\\'])
+                            let trimmed = strip_ws_and_conts(&tokens[k].0);
+                            trimmed.is_empty() || trimmed.starts_with([',', '#'])
                         })
                         .then_some(oq_byte as char);
-                        // Pick the nearest matching opener so a later desynced
-                        // `tag:"..."` chain steps back cleanly to the enclosing
-                        // `msg:'...'` without skipping past an action starter
-                        // onto an earlier `@pm` decoy.
                         [cand_other, cand_same]
                             .into_iter()
                             .flatten()
@@ -3930,8 +4201,11 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         .filter_map(lookup)
                         .max()
                     };
+                    let open_k = active_jump.or(fallback_jump);
                     if let Some(open_k) = open_k {
-                        k = open_k;
+                        if open_k < k {
+                            k = open_k;
+                        }
                     }
                     if k == prev_k {
                         break;

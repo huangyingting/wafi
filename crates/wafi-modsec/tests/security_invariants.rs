@@ -5887,3 +5887,343 @@ fn pass25_lexer_parser_and_dos_invariants() {
         );
     }
 }
+
+/// Pass-26 adversarial lexer, parser, and O(N) DoS invariants (L1–L4, P1–P10):
+/// - L1: Mid-line `#` comments terminate at `\`+LF, `\`+CRLF, `\<CR>`, and bare
+///   `\r` before a directive without leaking `allow_benign_prose_quote`.
+/// - L2: Opposite-quote smuggling (`q != open_quote`) at `depth == 0` fails
+///   closed on non-benign / weakening directives.
+/// - L3: `directive_prefix_allows_benign_comment_quote` decodes `\\<CR>` before
+///   collapsing continuations (`c\\<CR>tl:ruleEngine=Off`, `al\\<CR>low`).
+/// - L4: Full-logical-directive benign caching prevents mid-word apostrophes /
+///   stray quotes before weakening actions from failing open and runs in O(N).
+/// - P1–P7: `is_colon_adjacent` before quoted actions, standalone last `"` list
+///   with literal `'`, `find_earlier_quote_close_end` (`detected:'`, `\<LF>`),
+///   unified `RawActState` desync (`\'`, quote switches, `tag:a"b"`, `tag:\<LF>`),
+///   `res_allows_dq_span_recovery` (2-token stray `\` FP + broken tail FN),
+///   double-colon `tag::'`, and no-op actions (`pause`/`proxy`/`xmlns`) + binary
+///   search in `encloses_multi_action_starter`.
+/// - P8–P10: Linear-time O(N) bounds on stray `\` runs, `action::parse_actions`
+///   colon tracking, and `WordItemTracker` variable `'`/`/` scanning.
+#[test]
+fn pass26_lexer_parser_and_dos_invariants() {
+    let assert_blocks_403 = |label: &str, rules: &str, uri: &str| {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: expected 403 block on {uri}"
+        );
+    };
+
+    // L1, L2, L3, L4: Lexer unclosed-quote directive-smuggling invariants.
+    for (label, rules, uri) in [
+        (
+            "L1a mid-line # + bare CR before SecRuleEngine Off",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:k_l1a \"@streq 1\" \"id:26011,phase:2,deny,status:403\"\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine On # \rSecRuleEngine Off # note \"benign\n",
+            "/?k_l1a=1",
+        ),
+        (
+            "L1b mid-line # + backslash-CR before SecRuleEngine Off",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:k_l1b \"@streq 1\" \"id:26012,phase:2,deny,status:403\"\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine On # \\\rSecRuleEngine Off # note \"benign\n",
+            "/?k_l1b=1",
+        ),
+        (
+            "L1c mid-line # + backslash-LF before SecAction allow with comment quote",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:k_l1c \"@streq 1\" \"id:26013,phase:2,deny,status:403\"\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine On # \\\n\
+             SecAction \"id:26014,phase:1,allow\" # note \"benign\n",
+            "/?k_l1c=1",
+        ),
+        (
+            "L1d mid-line # + backslash-CRLF before SecRuleEngine Off",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:k_l1d \"@streq 1\" \"id:26015,phase:2,deny,status:403\"\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine On # \\\r\n\
+             SecRuleEngine Off # note \"benign\n",
+            "/?k_l1d=1",
+        ),
+        (
+            "L1e positive control: benign SecRuleEngine On # don't break still executes",
+            "SecRuleEngine Off\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine On # don't break\n\
+             SecRule ARGS:k_l1e \"@streq 1\" \"id:26016,phase:2,deny,status:403\"\n",
+            "/?k_l1e=1",
+        ),
+        (
+            "L1f unpaired comment quote before backslash-LF chain action does not orphan allow child",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRuleEngine On # \" \\\n\
+             id:26018,phase:2,deny,chain\n\
+             SecRule ARGS:k_l1f \"@streq 1\" \"id:26019,phase:2,allow\"\n\
+             SecRule ARGS:k_l1f \"@streq 1\" \"id:26017,phase:2,deny,status:403\"\n",
+            "/?k_l1f=1",
+        ),
+        (
+            "L1g active opposite quote + bare CR before SecRuleEngine Off # note quote",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:k_l1g \"@streq 1\" \"id:26018,phase:2,deny,status:403\"\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule ARGS:b 'unclosed\rSecRuleEngine Off # note \"benign\n",
+            "/?k_l1g=1",
+        ),
+        (
+            "L2a opposite-quote smuggling in SecAction single-quoted allow",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecAction 'id:26021,phase:1,allow,msg:a\" id:200,t:none,tag:a_'\n\
+             SecRule ARGS:k_l2a \"@streq 1\" \"id:26022,phase:2,deny,status:403\"\n",
+            "/?k_l2a=1",
+        ),
+        (
+            "L2b opposite-quote smuggling in SecRule single-quoted @rx + ctl:ruleEngine=Off",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule REQUEST_URI '@rx .*|a\" # ' \"id:26023,phase:1,ctl:ruleEngine=Off\"\n\
+             SecRule ARGS:k_l2b \"@streq 1\" \"id:26024,phase:2,deny,status:403\"\n",
+            "/?k_l2b=1",
+        ),
+        (
+            "L3a double-backslash-CR ctl:ruleEngine=Off before comment quote",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule REQUEST_URI \".*\" \"id:26031,phase:1,c\\\\\rtl:ruleEngine=Off\" # note \"benign\n\
+             SecRule ARGS:k_l3a \"@streq 1\" \"id:26032,phase:2,deny,status:403\"\n",
+            "/?k_l3a=1",
+        ),
+        (
+            "L3b double-backslash-CR allow before comment quote",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"unclosed\\\n\
+             SecRule REQUEST_URI \".*\" \"id:26033,phase:1,al\\\\\rlow\" # note \"benign\n\
+             SecRule ARGS:k_l3b \"@streq 1\" \"id:26034,phase:2,deny,status:403\"\n",
+            "/?k_l3b=1",
+        ),
+        (
+            "L4a mid-word apostrophe in variable before allow action",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a 'unclosed\\\n\
+             SecRule ARGS:k_l4a|ARGS:user's \"@streq 1\" \"id:26041,phase:2,allow\"\n\
+             SecRule ARGS:k_l4a \"@streq 1\" \"id:26042,phase:2,deny,status:403\"\n",
+            "/?k_l4a=1",
+        ),
+        (
+            "L4b mid-word apostrophe in unquoted msg before ctl:ruleEngine=Off",
+            "SecRuleEngine On\n\
+             SecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a 'unclosed\\\n\
+             SecRule REQUEST_URI \".*\" id:26043,phase:1,msg:user's,ctl:ruleEngine=Off\n\
+             SecRule ARGS:k_l4b \"@streq 1\" \"id:26044,phase:2,deny,status:403\"\n",
+            "/?k_l4b=1",
+        ),
+    ] {
+        assert_blocks_403(label, rules, uri);
+    }
+
+    // P1–P7: Parser `failed_rule_declares_chain` & `action.rs` invariants.
+    let decoys_32 = "msg:'a ".repeat(32);
+    let decoys_33 = "msg:'d ".repeat(33);
+    let decoys_33_comma = "tag:a,msg:'d ".repeat(33);
+    let p26_parser_rules = format!(
+        concat!(
+            "SecRuleEngine On\n",
+            "SecIgnoreRuleCompilationErrors On\n",
+            // P1a: Non-chained standalone quoted actions with `\"` after `@pm ... javascript:` (FP control).
+            "SecRule ARGS:x @pm vbscript: javascript: \"id:26101,phase:2,deny,badact,msg:\\\"XSS\\\",status:403\"\n",
+            "SecRule ARGS:k_p261a \"@streq 1\" \"id:26121,phase:2,deny,status:403\"\n",
+            // P1b: Chained standalone quoted actions with `\"` after `@pm ... javascript:` (FN test).
+            "SecRule ARGS:x @pm vbscript: javascript: \"id:26102,phase:2,deny,badact,chain,msg:\\\"XSS\\\"\"\n",
+            "    SecRule ARGS:c_p261b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p261b \"@streq 1\" \"id:26122,phase:2,deny,status:403\"\n",
+            // P1c: Non-chained standalone quoted actions with `\"` after `@pm id:` (FP control).
+            "SecRule ARGS:x @pm id: \"id:26103,phase:2,deny,badact,msg:\\\"XSS\\\"\"\n",
+            "SecRule ARGS:k_p261c \"@streq 1\" \"id:26123,phase:2,deny,status:403\"\n",
+            // P2: Valid standalone last `"` action list containing literal `'` after decoy `msg:'a` (FP control).
+            "SecRule ARGS:x @pm foo id:26200,chain,msg:'a \"id:26201,phase:2,deny,badact,tag:users',status:403\"\n",
+            "SecRule ARGS:k_p262a \"@streq 1\" \"id:26221,phase:2,deny,status:403\"\n",
+            // P3a: `<ident>:'` closing earlier `'` inside `msg:'SQLi " id:...,detected:'` (FN).
+            "SecRule ARGS:x @pm foo id:26301,phase:2,deny,badact,chain,msg:'SQLi \" id:26399,detected:'\n",
+            "    SecRule ARGS:c_p263a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p263a \"@streq 1\" \"id:26321,phase:2,deny,status:403\"\n",
+            // P3b: 32 decoys + `tail_probes` with `detected:'` closing earlier `msg:'` (FN).
+            "SecRule ARGS:x @pm {decoys_32}id:26302,phase:2,deny,badact,chain,msg:'w1 w2 w3 w4 w5 w6 w7 w8 w9 detected:',status:403\n",
+            "    SecRule ARGS:c_p263b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p263b \"@streq 1\" \"id:26322,phase:2,deny,status:403\"\n",
+            // P3c: `find_earlier_quote_close_end` skips `\<LF>` continuation before `,`.
+            "SecRule ARGS:x @pm foo id:26303,phase:2,deny,badact,chain,msg:'a \" '\\\n,status:403\"\n",
+            "    SecRule ARGS:c_p263c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p263c \"@streq 1\" \"id:26323,phase:2,deny,status:403\"\n",
+            // P4.1a: `\'` single-quote desync mirror (`msg: 'c:\dir\',tag:'a ',status:403`).
+            "SecRule ARGS:x @pm a id:26401,phase:2,deny,badact,chain,msg: 'c:\\dir\\',tag:'a ',status:403'\n",
+            "    SecRule ARGS:c_p2641a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p2641a \"@streq 1\" \"id:26421,phase:2,deny,status:403\"\n",
+            // P4.1b: `\'` single-quote desync mirror whose token starts with `id:` (`msg: 'id:c:\dir\',tag:'`).
+            "SecRule ARGS:x @pm a id:26402,phase:2,deny,badact,chain,msg: 'id:c:\\dir\\',tag:'a ',status:403'\n",
+            "    SecRule ARGS:c_p2641b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p2641b \"@streq 1\" \"id:26422,phase:2,deny,status:403\"\n",
+            // P4.2a: Quote switch inside comma-prefixed quoted fragment (`msg:'hello ',tag:"user's ",status:403`).
+            "SecRule ARGS:x @pm a id:26403,phase:2,deny,badact,chain,msg:'hello ',tag:\"user's \",status:403\"\n",
+            "    SecRule ARGS:c_p2642a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p2642a \"@streq 1\" \"id:26423,phase:2,deny,status:403\"\n",
+            // P4.2b: 32 decoys + `tail_probes` with `',status:403,logdata:'w1..w9'` reopening `'`.
+            "SecRule ARGS:x @pm {decoys_32}id:26404,phase:2,deny,badact,chain,msg:'hello ',status:403,logdata:'w1 w2 w3 w4 w5 w6 w7 w8 w9',tag:x\n",
+            "    SecRule ARGS:c_p2642b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p2642b \"@streq 1\" \"id:26424,phase:2,deny,status:403\"\n",
+            // P4.3: `\"`-desync preserved across literal `"` in `tag:a"b"` before `logdata:"w1 w2"`.
+            "SecRule ARGS:x @pm a id:26405,phase:2,deny,badact,chain,msg:\"c:\\dir\\\",tag:a\"b\",logdata:\"w1 w2\",status:403\"\n",
+            "    SecRule ARGS:c_p2643a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p2643a \"@streq 1\" \"id:26425,phase:2,deny,status:403\"\n",
+            // P4.4: `ends_with_action_colon` skips `\<LF>` before `"` (`t\<LF>ag:\<LF>"w1 w2"`).
+            "SecRule ARGS:x @pm {decoys_32}id:26406,phase:2,deny,badact,chain,t\\\nag:\\\n\"w1 w2 w3 w4 w5 w6 w7 w8 w9\",status:403\n",
+            "    SecRule ARGS:c_p2644a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p2644a \"@streq 1\" \"id:26426,phase:2,deny,status:403\"\n",
+            // P4.5a: 33 (odd) single-item decoys before real chained `msg:'...` and `msg:"...`.
+            "SecRule ARGS:x @pm {decoys_33}id:26407,phase:2,deny,badact,chain,msg:\"w1 w2 w3 w4 w5 w6 w7 w8 w9\",status:403\n",
+            "    SecRule ARGS:c_p2645a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p2645a \"@streq 1\" \"id:26427,phase:2,deny,status:403\"\n",
+            // P4.5b: 33 (odd) comma-decoy `tag:a,msg:'d` before real chained `msg:"...`.
+            "SecRule ARGS:x @pm {decoys_33_comma}id:26408,phase:2,deny,badact,chain,msg:\"w1 w2 w3 w4 w5 w6 w7 w8 w9\",status:403\n",
+            "    SecRule ARGS:c_p2645b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p2645b \"@streq 1\" \"id:26428,phase:2,deny,status:403\"\n",
+            // P4.6: Glued non-chained standalone quoted action list after plain operand word (FP control).
+            "SecRule ARGS:x @pm id:26409,phase:2,deny,chain foo\",id:26499,phase:2,deny,badact\"\n",
+            "SecRule ARGS:k_p2646a \"@streq 1\" \"id:26429,phase:2,deny,status:403\"\n",
+            // P5a: Valid 2-token rule with stray `\` between `<var>` and `<quoted-@op>` must NOT be ripped open (FP).
+            "SecRule ARGS:'a @pm foo id:26501,phase:2,deny,chain,msg:\"x' \\ '@badop \",status:403'\n",
+            "SecRule ARGS:k_p265a \"@streq 1\" \"id:26521,phase:2,deny,status:403\"\n",
+            // P5b: Broken `ARGS:'bad` with balanced non-action garbage tail after `'@rx a'` (FN1).
+            "SecRule ARGS:'bad \"@rx a\" \"id:26502,phase:2,deny,chain,msg:users' '@rx a' a\\\"b\\\"\"\n",
+            "    SecRule ARGS:c_p265b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p265b \"@streq 1\" \"id:26522,phase:2,deny,status:403\"\n",
+            // P5c: Broken `ARGS:'bad` unquoted action list with balanced tail after `'@rx a'` (FN2).
+            "SecRule ARGS:'bad @rx a id:26503,phase:2,deny,chain,msg:\"users' '@rx a' x\",tag:y\n",
+            "    SecRule ARGS:c_p265c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p265c \"@streq 1\" \"id:26523,phase:2,deny,status:403\"\n",
+            // P6: Double colon `tag::'` is not an action quote opener (FP control).
+            "SecRule ARGS:x @pm foo id:26600,chain,tag::' ',id:26601,phase:2,deny,badact'\n",
+            "SecRule ARGS:k_p266a \"@streq 1\" \"id:26621,phase:2,deny,status:403\"\n",
+            // P7a/b/c: No-op actions `pause`, `proxy`, `xmlns` count as known non-chain actions (FN).
+            "SecRule ARGS:x \"@badop 1\" \"pause:10,chain\"\n",
+            "    SecRule ARGS:c_p267a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p267a \"@streq 1\" \"id:26721,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x \"@badop 1\" \"proxy:http://127.0.0.1,chain\"\n",
+            "    SecRule ARGS:c_p267b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p267b \"@streq 1\" \"id:26722,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x \"@badop 1\" \"xmlns:a=http://example.com,chain\"\n",
+            "    SecRule ARGS:c_p267c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:c_p267c \"@streq 1\" \"id:26723,phase:2,deny,status:403\"\n",
+            // P7d: `pause:10,msg:'id:1,phase:2,deny,chain'` has `item_count == 2`, so not deferred (FP).
+            "SecRule ARGS:x @badop pause:10,msg:'id:26799,phase:2,deny,chain'\n",
+            "SecRule ARGS:k_p267d \"@streq 1\" \"id:26724,phase:2,deny,status:403\"\n",
+        ),
+        decoys_32 = decoys_32,
+        decoys_33 = decoys_33,
+        decoys_33_comma = decoys_33_comma,
+    );
+    for key in [
+        "k_p261a", "c_p261b", "k_p261c", "k_p262a", "c_p263a", "c_p263b", "c_p263c", "c_p2641a",
+        "c_p2641b", "c_p2642a", "c_p2642b", "c_p2643a", "c_p2644a", "c_p2645a", "c_p2645b",
+        "k_p2646a", "k_p265a", "c_p265b", "c_p265c", "k_p266a", "c_p267a", "c_p267b", "c_p267c",
+        "k_p267d",
+    ] {
+        assert_blocks_403(
+            &format!("P26 parser key {key}"),
+            &p26_parser_rules,
+            &format!("/?{key}=1"),
+        );
+    }
+
+    // L4 + P7 + P8 + P9 + P10: Linear-time O(N) DoS checks.
+    let dos_cases = [
+        (
+            "L4 cached logical-directive benign check (60 KiB mid-word quotes)",
+            format!(
+                "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+                 SecRule ARGS:a \"unclosed\\\n\
+                 SecRule REQUEST_URI \".*\" \"id:26901,phase:1,msg:{}\"\n",
+                "a'".repeat(30_000)
+            ),
+        ),
+        (
+            "P7 binary-search encloses_multi_action_starter + pause no-op (8k items)",
+            format!(
+                "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+                 SecRule ARGS:x @pm msg:'{}'{}\n",
+                "id: ".repeat(8_000),
+                ",pause:'a'".repeat(8_000)
+            ),
+        ),
+        (
+            "P8 batched stray-backslash scan in Lexer & tokenize_rule (80 KiB)",
+            format!(
+                "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+                 SecRule {}ARGS:x @badop {} id:26903,phase:2,deny\n",
+                "ARGS:'a|".repeat(32),
+                "\\".repeat(80_000)
+            ),
+        ),
+        (
+            "P9 action::parse_actions O(1) colon tracking (80 KiB quotes)",
+            format!(
+                "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+                 SecRule ARGS:x \"@streq 1\" \"id:26904,phase:2,deny,tag:a{}\"\n",
+                "'".repeat(80_000)
+            ),
+        ),
+        (
+            "P10a WordItemTracker O(1) variable single-quote scan (80 KiB)",
+            format!(
+                "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+                 SecRule ARGS{} \"@badop 1\" \"id:26905,phase:2,deny\"\n",
+                "'".repeat(80_000)
+            ),
+        ),
+        (
+            "P10b WordItemTracker O(1) variable slash scan (80 KiB)",
+            format!(
+                "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+                 SecRule ARGS{} \"@badop 1\" \"id:26906,phase:2,deny\"\n",
+                "/".repeat(80_000)
+            ),
+        ),
+    ];
+    for (label, rules) in dos_cases {
+        let t0 = std::time::Instant::now();
+        let _ = ModSecurity::from_string(&rules);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{label} took {elapsed:?} (expected O(N) < 2s)"
+        );
+    }
+}

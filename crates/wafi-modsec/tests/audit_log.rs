@@ -5449,3 +5449,104 @@ fn pass25_audit_self_overlapping_multipart_boundary_invariants() {
         );
     }
 }
+
+/// Pass-26 audit redaction invariants (A1 & A2):
+/// - A1: A line-start self-overlapping closing or trailing-WS boundary
+///   (`boundary="a-- \r\n--a"`, `boundary="a \r\n\r\n--a"`) must never shadow a
+///   clean opening boundary overlapping its bytes, and overlapping-boundary
+///   scanning must remain linear-time O(N).
+/// - A2: LF-only multipart bodies with embedded bare `\r--B\r...` inside a
+///   sensitive field value (`boundary="a:1\n--a:1"`) must run an LF-or-CRLF pass
+///   (rejecting bare `\r` prefix/suffix) so the secret is fully redacted.
+#[test]
+fn pass26_audit_overlapping_and_lf_multipart_invariants() {
+    let dir = scratch("pass26");
+    let log = dir.join("p26_audit.log");
+    let rules = format!(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecAuditEngine On\n\
+         SecAuditLog {}\n\
+         SecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p26\" \"id:260001,phase:2,pass,auditlog,sanitiseArg:password\"\n",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    let cases: Vec<(&str, String, Vec<u8>, Vec<&str>)> = vec![
+        (
+            "A1a line-start closing+trailing-WS boundary cannot shadow clean opening boundary",
+            "multipart/form-data; boundary=\"a-- \r\n--a\"".to_string(),
+            b"--a-- \r\n--a-- \r\n--a\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nE26_A1A_SECRET\r\n--a-- \r\n--a--\r\n".to_vec(),
+            vec!["E26_A1A_SECRET"],
+        ),
+        (
+            "A1b line-start trailing-WS opening boundary cannot shadow clean opening boundary",
+            "multipart/form-data; boundary=\"a \r\n\r\n--a\"".to_string(),
+            b"--a \r\n\r\n--a \r\n\r\n--a\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nE26_A1B_SECRET\r\n--a \r\n\r\n--a--\r\n".to_vec(),
+            vec!["E26_A1B_SECRET"],
+        ),
+        (
+            "A2 LF-only multipart body with embedded bare CR boundary decoy inside password",
+            "multipart/form-data; boundary=\"a:1\n--a:1\"".to_string(),
+            b"--a:1\n--a:1\nContent-Disposition: form-data; name=\"password\"\n\nE26_A2_HEAD\r--a:1\n--a:1\rE26_A2_LEAKED_LF_SECRET\n--a:1\n--a:1--\n".to_vec(),
+            vec!["E26_A2_HEAD", "E26_A2_LEAKED_LF_SECRET"],
+        ),
+    ];
+
+    for (label, ct, body, secrets) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p26", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", &ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-26 audit log missing section C:\n{text}"
+        );
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{label}: Pass-26 multipart audit redaction leaked {secret}:\n{text}"
+            );
+        }
+    }
+
+    // A1c O(N) DoS check: thousands of self-overlapping trailing-WS boundaries.
+    truncate_log(&log);
+    let mut dos_body = Vec::with_capacity(64 * 1024);
+    for _ in 0..4_000 {
+        dos_body.extend_from_slice(b"--a-- \r\n");
+    }
+    dos_body.extend_from_slice(
+        b"--a\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nE26_A1C_DOS_SECRET\r\n--a-- \r\n--a--\r\n",
+    );
+    let t0 = std::time::Instant::now();
+    let mut tx = waf.new_transaction();
+    tx.process_uri("/p26", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header(
+        "Content-Type",
+        "multipart/form-data; boundary=\"a-- \r\n--a\"",
+    )
+    .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(&dos_body).unwrap();
+    tx.process_request_body().unwrap();
+    tx.process_logging().unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "A1c overlapping boundary DoS took {elapsed:?} (expected O(N) < 2s)"
+    );
+    let text = read(&log);
+    assert!(text.contains("-C--\n"));
+    assert!(
+        !text.contains("E26_A1C_DOS_SECRET"),
+        "A1c overlapping boundary DoS leaked E26_A1C_DOS_SECRET"
+    );
+}

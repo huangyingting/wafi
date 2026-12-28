@@ -246,14 +246,19 @@ pub(crate) fn leaves_quote_open(input: &str) -> bool {
     quote.is_some()
 }
 
-/// Parse an action list from a string.
-pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
+/// Parse an action list from a string, also returning the total number of
+/// accepted top-level action items (including accepted no-op actions such as
+/// `proxy`, `pause`, and `xmlns` that produce no [`Action`] value).
+pub(crate) fn parse_actions_counting_accepted(input: &str) -> Result<(Vec<Action>, usize)> {
     // First, normalize line continuations (backslash followed by newline and optional whitespace)
     let normalized = normalize_line_continuations(input);
 
     let mut actions = Vec::new();
+    let mut accepted_count = 0usize;
     let chars = normalized.chars().peekable();
     let mut current = String::new();
+    let mut current_has_colon = false;
+    let mut current_has_non_ws_after_colon = false;
     let mut in_quotes = false;
     let mut quote_char = '"';
 
@@ -265,12 +270,12 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
                 // unescaped quote inside an unquoted value (e.g.
                 // `ctl:ruleRemoveTargetById=2;ARGS:foo'bar,deny`) never
                 // swallows subsequent comma-separated actions.
-                let starts_quoted_value = current
-                    .find(':')
-                    .is_some_and(|i| current[i + 1..].trim().is_empty());
-                if starts_quoted_value {
-                    in_quotes = true;
-                    quote_char = c;
+                if current_has_colon {
+                    if !current_has_non_ws_after_colon {
+                        in_quotes = true;
+                        quote_char = c;
+                    }
+                    current_has_non_ws_after_colon = true;
                 }
                 current.push(c);
             }
@@ -280,11 +285,21 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
             }
             ',' if !in_quotes => {
                 if !current.trim().is_empty() {
+                    accepted_count += 1;
                     actions.extend(parse_single_action(current.trim())?);
                 }
                 current.clear();
+                current_has_colon = false;
+                current_has_non_ws_after_colon = false;
             }
             _ => {
+                if !in_quotes {
+                    if !current_has_colon && c == ':' {
+                        current_has_colon = true;
+                    } else if current_has_colon && !c.is_whitespace() {
+                        current_has_non_ws_after_colon = true;
+                    }
+                }
                 current.push(c);
             }
         }
@@ -299,6 +314,7 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
 
     // Don't forget the last action
     if !current.trim().is_empty() {
+        accepted_count += 1;
         actions.extend(parse_single_action(current.trim())?);
     }
 
@@ -306,7 +322,12 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     // Inline virtual patches, which come from the API, are held to one
     // (`validate_inline_secrule`).
 
-    Ok(actions)
+    Ok((actions, accepted_count))
+}
+
+/// Parse an action list from a string.
+pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
+    parse_actions_counting_accepted(input).map(|(actions, _)| actions)
 }
 
 /// Summary of a raw actions slice returned by [`scan_raw_actions`].
