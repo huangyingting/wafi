@@ -29,7 +29,9 @@ Spot GPU LLM service for Asia (README.md); the gateway grew into the product.
 ## 2. Goals
 
 1. **Security first.** Hostile input must not crash the process, exhaust
-   CPU or memory, or change a WAF/security verdict.
+   CPU or memory, or change a WAF/security verdict. Read
+   [docs/security-practices.md](docs/security-practices.md) before changing
+   any parser, protocol driver, codec, redactor, or policy boundary.
    - **Fix the whole bug class, not just one spot.** Whenever you find a
      bug or security issue, search the codebase for sibling/similar
      instances of the same pattern (other protocols, parsers, codecs,
@@ -240,9 +242,11 @@ check it before trusting a comparison.
   JSON Schema, Redis, codecs/LRU/metrics, the WAF, measuring, profiling,
   replacing crates, the optimisation policy, Azure CPUs, precision), and
   durable how-tos in `docs/`.
-- The distilled rules: docs/performance-practices.md (speed) and
-  docs/engineering-lessons.md (security fixes, differential tests, working
-  on one branch from several machines). Add to them when a lesson recurs.
+- The distilled rules: docs/performance-practices.md (speed),
+  docs/security-practices.md (security invariants, parser/redactor rules,
+  review checklist, and test catalog), and docs/engineering-lessons.md
+  (workflow, differential tests, working on one branch from several
+  machines). Add to them when a lesson recurs.
 - Each component's results against the crate it replaced and the best in
   class: docs/component-results.md. Decisions, dated, with who made them:
   docs/decisions.md (add one when the owner decides something lasting).
