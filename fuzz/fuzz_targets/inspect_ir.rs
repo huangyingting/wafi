@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use wafi_inspect::v3::{BodyLimits, XmlArgsMode};
+use wafi_inspect::model::{BodyLimits, XmlArgsMode};
 use wafi_inspect::{Config, Ir, Processor, Request};
 
 const TYPES: [&str; 8] = [

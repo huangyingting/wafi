@@ -23,6 +23,8 @@ path = "src/main.rs"
 [dependencies]
 # Base64, hex, percent-decoding, globs: our own small readers.
 wafi-common = { path = "../wafi-common" }
+# The request model's parsers (one copy, shared with the inspection IR).
+wafi-inspect = { path = "../wafi-inspect" }
 # Pattern matching
 regex = "1.10"
 # Syntax validation without building the automaton, so an invalid pattern is a

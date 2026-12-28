@@ -39,7 +39,7 @@ use super::collection::HashMapCollection;
 ///
 /// The JSON reader refuses to parse beyond its own recursion limit (127
 /// levels); this lower limit is reported as a processing limit.
-pub(super) const MAX_JSON_DEPTH: usize = 64;
+pub const MAX_JSON_DEPTH: usize = 64;
 
 /// Flatten the JSON document `body` into `args`.
 ///
@@ -47,7 +47,7 @@ pub(super) const MAX_JSON_DEPTH: usize = 64;
 /// added before that point stay in `args`.
 /// At most `room` arguments are added (SecArgumentsLimit); one more stops
 /// the parse, an error, as in v3.
-pub(super) fn flatten_json_body(
+pub fn flatten_json_body(
     body: &[u8],
     args: &mut HashMapCollection,
     v2_names: bool,
@@ -139,19 +139,19 @@ struct Flattener<'a> {
 /// large key push `O(1)` refcounted pointers instead of duplicating the key
 /// string on every nesting level.
 #[derive(Default)]
-pub(crate) struct V2Names {
+pub struct V2Names {
     /// Keys of the open containers (the top-level hash is not one).
     stack: Vec<std::rc::Rc<str>>,
-    pub(crate) current: Option<std::rc::Rc<str>>,
+    pub current: Option<std::rc::Rc<str>>,
 }
 
 impl V2Names {
-    pub(crate) fn stack(&self) -> &[std::rc::Rc<str>] {
+    pub fn stack(&self) -> &[std::rc::Rc<str>] {
         &self.stack
     }
 
     /// Exact byte length of [`Self::name`] without allocating.
-    pub(crate) fn name_len(&self) -> usize {
+    pub fn name_len(&self) -> usize {
         let key_len = self.current.as_deref().map_or(0, str::len);
         if self.stack.is_empty() {
             key_len
@@ -165,7 +165,7 @@ impl V2Names {
         }
     }
 
-    pub(crate) fn name(&self) -> String {
+    pub fn name(&self) -> String {
         let key = self.current.as_deref().unwrap_or("");
         if self.stack.is_empty() {
             key.to_string()
@@ -182,7 +182,7 @@ impl V2Names {
     }
 
     /// A hash opens; returns whether it was pushed (top-level ones are not).
-    pub(crate) fn start_map(&mut self) -> bool {
+    pub fn start_map(&mut self) -> bool {
         match self.current.clone() {
             Some(key) => {
                 self.stack.push(key);
@@ -192,7 +192,7 @@ impl V2Names {
         }
     }
 
-    pub(crate) fn start_array(&mut self) {
+    pub fn start_array(&mut self) {
         let key = self
             .current
             .get_or_insert_with(|| std::rc::Rc::from("array"))
@@ -201,7 +201,7 @@ impl V2Names {
     }
 
     /// A container closes: back to its key.
-    pub(crate) fn end(&mut self) {
+    pub fn end(&mut self) {
         if let Some(key) = self.stack.pop() {
             self.current = Some(key);
         }
@@ -1103,9 +1103,11 @@ mod tests {
             "]".repeat(MAX_JSON_DEPTH)
         );
         let (args, result) = flatten(&over);
-        assert!(result
-            .unwrap_err()
-            .ends_with("Parsing depth limit exceeded"));
+        assert!(
+            result
+                .unwrap_err()
+                .ends_with("Parsing depth limit exceeded")
+        );
         assert_eq!(args, pairs(&[("json.0", "x")]));
     }
 }

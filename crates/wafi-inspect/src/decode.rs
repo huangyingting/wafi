@@ -456,7 +456,7 @@ fn json_text(value: &[u8]) -> Option<Vec<u8>> {
 
 /// An XML document's text and attribute values, one a line.
 fn xml_text(value: &[u8]) -> Option<Vec<u8>> {
-    use crate::v3::xml::{Event, Reader};
+    use crate::xml::{Event, Reader};
     let trimmed = value.trim_ascii();
     if trimmed.first() != Some(&b'<') {
         return None;

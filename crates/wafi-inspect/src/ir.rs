@@ -3,7 +3,7 @@
 //!
 //! Building an [`Ir`] costs nothing; each part is computed the first time a
 //! stage asks for it and kept:
-//! - [`Ir::model`]: ModSecurity v3's request model ([`crate::v3`]): query
+//! - [`Ir::model`]: ModSecurity v3's request model ([`crate::model`]): query
 //!   arguments, cookies, body arguments, body errors and limits, exactly as
 //!   the WAF engine names and values them;
 //! - [`Ir::values`]: every value as a [`Value`] with its [`Source`];
@@ -20,8 +20,8 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 
 use crate::decode::{self, DecodeBudget, Variant};
+use crate::model::{BodyLimits, RequestData, XmlArgsMode, content_type};
 use crate::profile::ByteProfile;
-use crate::v3::{BodyLimits, RequestData, XmlArgsMode, content_type};
 
 /// How a request is analysed: the WAF's body settings, and the decoding
 /// budget. One per configuration snapshot, shared by its requests.
@@ -180,7 +180,7 @@ impl<'a> Value<'a> {
 
     /// The value's bytes as the request carried them.
     pub fn bytes(&self) -> std::borrow::Cow<'a, [u8]> {
-        crate::text::request_bytes(self.text)
+        crate::bytes::request_bytes(self.text)
     }
 
     /// The value's decoded variants (URL, HTML entities, escapes, base64 and

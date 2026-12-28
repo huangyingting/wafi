@@ -181,7 +181,7 @@ impl AnomalyScore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::variables::{Collection, HashMapCollection};
+    use crate::variables::HashMapCollection;
 
     #[test]
     fn test_scoring_config() {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use wafi_inspect::v3::{BodyLimits, XmlArgsMode};
+use wafi_inspect::model::{BodyLimits, XmlArgsMode};
 use wafi_inspect::{Config, Decoding, Ir, Processor, Request, Source};
 
 fn request(target: &str, headers: &[(&str, &str)], body: &[u8]) -> Request {

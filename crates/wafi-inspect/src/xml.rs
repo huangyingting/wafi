@@ -88,7 +88,7 @@ impl<'a> Tag<'a> {
 
     /// Raw attribute slice as written inside the start tag, for lenient
     /// salvage after a strict attribute error.
-    pub(crate) fn raw_attributes(&self) -> &'a [u8] {
+    pub fn raw_attributes(&self) -> &'a [u8] {
         self.attributes
     }
 
@@ -339,7 +339,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Current byte offset into the input slice.
-    pub(crate) fn pos(&self) -> usize {
+    pub fn pos(&self) -> usize {
         self.pos
     }
 

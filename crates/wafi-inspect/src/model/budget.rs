@@ -17,7 +17,7 @@ const FACTOR: usize = 8;
 const FLOOR: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
-pub(super) struct ArgumentBudget {
+pub struct ArgumentBudget {
     body: usize,
     used: usize,
     exceeded: bool,
@@ -25,7 +25,7 @@ pub(super) struct ArgumentBudget {
 
 impl ArgumentBudget {
     /// The budget for a body of `body` bytes.
-    pub(super) fn new(body: usize) -> Self {
+    pub fn new(body: usize) -> Self {
         ArgumentBudget {
             body,
             used: 0,
@@ -39,7 +39,7 @@ impl ArgumentBudget {
 
     /// Count an argument of a `name` and a `value` this long. False (and
     /// nothing counted) if it does not fit; once one has not, none does.
-    pub(super) fn charge(&mut self, name: usize, value: usize) -> bool {
+    pub fn charge(&mut self, name: usize, value: usize) -> bool {
         if self.exceeded {
             return false;
         }
@@ -53,12 +53,12 @@ impl ArgumentBudget {
     }
 
     /// Whether a charge did not fit.
-    pub(super) fn exceeded(&self) -> bool {
+    pub fn exceeded(&self) -> bool {
         self.exceeded
     }
 
     /// v3.0.19's message.
-    pub(super) fn message(&self) -> String {
+    pub fn message(&self) -> String {
         format!(
             "Argument names and values exceed the limit of {} bytes for a {} byte request body",
             self.limit(),

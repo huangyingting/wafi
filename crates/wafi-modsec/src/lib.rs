@@ -46,7 +46,9 @@
 #![deny(unsafe_code)]
 
 pub mod actions;
-pub(crate) mod bytes;
+// The stand-in byte encoding and the XML reader moved to wafi-inspect with
+// the request model's parsers.
+pub(crate) use wafi_inspect::bytes;
 pub mod engine;
 pub mod error;
 pub mod libinjection;
@@ -56,7 +58,7 @@ pub mod parser;
 pub(crate) mod pcre;
 pub mod transformations;
 pub mod variables;
-pub mod xml;
+pub use wafi_inspect::xml;
 
 // Re-export main types at crate root
 pub use engine::ruleset::{CompiledRuleset, Rules};

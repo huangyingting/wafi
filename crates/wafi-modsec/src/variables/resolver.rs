@@ -1143,12 +1143,8 @@ fn visit_names<'s>(
     }
 }
 
-/// Whether PHP might file `name` under another name ([`php_name`]): it holds
-/// a byte PHP changes or cuts at.
-#[inline]
-pub(crate) fn may_have_php_name(name: &str) -> bool {
-    name.bytes().any(|b| matches!(b, b' ' | b'.' | b'[' | 0))
-}
+// `may_have_php_name` lives with the request model that counts such keys.
+pub(crate) use wafi_inspect::model::may_have_php_name;
 
 /// The name PHP files a request argument or cookie sent as `name` under
 /// (`php_register_variable_ex`): cut at a NUL, leading spaces dropped, and

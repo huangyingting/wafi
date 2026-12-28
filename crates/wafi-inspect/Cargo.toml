@@ -12,6 +12,3 @@ bytes.workspace = true
 serde.workspace = true
 flate2 = "1"
 
-[dev-dependencies]
-# The WAF engine whose request model src/v3 is, for tests/differential.rs.
-wafi-modsec = { path = "../wafi-modsec" }

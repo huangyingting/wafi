@@ -280,31 +280,8 @@ impl SecRule {
     }
 }
 
-/// `SecParseXmlIntoArgs` and `ctl:parseXmlIntoArgs`: whether, and how, the
-/// XML body processor puts the document into `ARGS`, as ModSecurity v3 does
-/// (`request_body_processor/xml.cc`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum XmlArgsMode {
-    /// The document is only in `XML:`, v3's default.
-    #[default]
-    Off,
-    /// The document is in `XML:`, and its leaf elements are in `ARGS`.
-    On,
-    /// The leaf elements are in `ARGS`, and `XML:` is empty.
-    OnlyArgs,
-}
-
-impl XmlArgsMode {
-    /// `On`, `Off` or `OnlyArgs`, compared without case as v3's scanner does.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "on" => Some(Self::On),
-            "off" => Some(Self::Off),
-            "onlyargs" => Some(Self::OnlyArgs),
-            _ => None,
-        }
-    }
-}
+// `SecParseXmlIntoArgs`'s mode lives with the request model that reads it.
+pub use wafi_inspect::model::XmlArgsMode;
 
 /// What to do with a body exceeding its configured size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

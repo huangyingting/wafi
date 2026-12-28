@@ -35,13 +35,13 @@ const BASE: u32 = 0xF700;
 
 /// The stand-in for `byte` (0x80 or above).
 #[inline]
-pub(crate) fn stand_in(byte: u8) -> char {
+pub fn stand_in(byte: u8) -> char {
     char::from_u32(BASE + u32::from(byte)).unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
 /// The byte `c` stands for, if it is a stand-in.
 #[inline]
-pub(crate) fn raw_byte(c: char) -> Option<u8> {
+pub fn raw_byte(c: char) -> Option<u8> {
     let n = u32::from(c);
     (BASE + 0x80..=BASE + 0xFF)
         .contains(&n)
@@ -51,13 +51,13 @@ pub(crate) fn raw_byte(c: char) -> Option<u8> {
 /// `bytes` as text: runs of valid UTF-8 as they are, each byte of an invalid
 /// sequence, and each byte of a code point of the stand-ins' range, as its
 /// stand-in.
-pub(crate) fn text(bytes: &[u8]) -> String {
+pub fn text(bytes: &[u8]) -> String {
     text_cow(bytes).into_owned()
 }
 
 /// `bytes` as text, without copying when they are UTF-8 holding no code
 /// point of the stand-ins' range.
-pub(crate) fn text_cow(bytes: &[u8]) -> Cow<'_, str> {
+pub fn text_cow(bytes: &[u8]) -> Cow<'_, str> {
     match std::str::from_utf8(bytes) {
         Ok(s) => text_str(s),
         Err(_) => {
@@ -81,7 +81,7 @@ pub(crate) fn text_cow(bytes: &[u8]) -> Cow<'_, str> {
 
 /// `bytes` as text, reusing the buffer when they are UTF-8 holding no code
 /// point of the stand-ins' range.
-pub(crate) fn text_from_vec(bytes: Vec<u8>) -> String {
+pub fn text_from_vec(bytes: Vec<u8>) -> String {
     match String::from_utf8(bytes) {
         Ok(s) => text_string(s),
         Err(e) => text_cow(e.as_bytes()).into_owned(),
@@ -91,7 +91,7 @@ pub(crate) fn text_from_vec(bytes: Vec<u8>) -> String {
 /// The request's own text (UTF-8 it sent, not a value made here) as a
 /// value: each code point of the stand-ins' range as the stand-ins of its
 /// three bytes, so that it reads back as those bytes.
-pub(crate) fn text_str(s: &str) -> Cow<'_, str> {
+pub fn text_str(s: &str) -> Cow<'_, str> {
     if may_hold_stand_in(s) {
         let mut out = String::with_capacity(s.len() + 6);
         push_text(&mut out, s);
@@ -102,7 +102,7 @@ pub(crate) fn text_str(s: &str) -> Cow<'_, str> {
 }
 
 /// [`text_str`] of an owned string, which is kept when nothing changes.
-pub(crate) fn text_string(s: String) -> String {
+pub fn text_string(s: String) -> String {
     if may_hold_stand_in(&s) {
         text_str(&s).into_owned()
     } else {
@@ -150,7 +150,7 @@ fn may_hold_stand_in(s: &str) -> bool {
 
 /// The bytes `s` stands for: its own UTF-8, borrowed, unless it holds a
 /// stand-in, which is then read back as its byte.
-pub(crate) fn request_bytes(s: &str) -> Cow<'_, [u8]> {
+pub fn request_bytes(s: &str) -> Cow<'_, [u8]> {
     if !may_hold_stand_in(s) {
         return Cow::Borrowed(s.as_bytes());
     }
@@ -166,10 +166,11 @@ pub(crate) fn request_bytes(s: &str) -> Cow<'_, [u8]> {
 }
 
 /// The bytes of an alphabet, as a [`Profile`] holds them.
-pub(crate) type ByteSet = [u64; 4];
+pub type ByteSet = [u64; 4];
 
 /// The [`ByteSet`] of the bytes a `const fn(u8) -> bool` accepts, as a
 /// constant.
+#[macro_export]
 macro_rules! byte_set {
     ($member:expr) => {{
         let mut set: $crate::bytes::ByteSet = [0; 4];
@@ -183,7 +184,7 @@ macro_rules! byte_set {
         set
     }};
 }
-pub(crate) use byte_set;
+pub use crate::byte_set;
 
 /// The byte values `bytes` holds. Setting their bits directly makes each
 /// byte wait for the last update of its word; a long input instead marks a
@@ -222,7 +223,7 @@ pub struct Profile {
 
 impl Profile {
     /// The profile of `s`'s bytes as [`request_bytes`] gives them.
-    pub(crate) fn of(s: &str) -> Self {
+    pub fn of(s: &str) -> Self {
         let bytes = request_bytes(s);
         Self {
             len: bytes.len(),
@@ -236,7 +237,7 @@ impl Profile {
     /// that rules this out rules out each of the values (as a match is a
     /// piece of one value), except that the values' alphabet is that of all
     /// of them together.
-    pub(crate) fn add(&mut self, other: &Profile) {
+    pub fn add(&mut self, other: &Profile) {
         self.len = self.len.max(other.len);
         for (word, other) in self.set.iter_mut().zip(other.set) {
             *word |= other;
@@ -246,19 +247,19 @@ impl Profile {
 
     /// How many bytes there are.
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.len
     }
 
     /// Whether `byte` occurs.
     #[inline]
-    pub(crate) fn has(&self, byte: u8) -> bool {
+    pub fn has(&self, byte: u8) -> bool {
         self.set[usize::from(byte >> 6)] & (1 << (byte & 63)) != 0
     }
 
     /// This profile with every ASCII upper-case letter also counted as its
     /// lower-case one: what a match that folds ASCII case can find.
-    pub(crate) fn ascii_lowercased(&self) -> Self {
+    pub fn ascii_lowercased(&self) -> Self {
         // `A`..=`Z` are bits 1..=26 of word 1; `a`..=`z` are 32 bits higher.
         const UPPER: u64 = ((1 << 26) - 1) << 1;
         let mut folded = *self;
@@ -268,7 +269,7 @@ impl Profile {
 
     /// Whether every byte of `bytes` occurs.
     #[inline]
-    pub(crate) fn holds_all(&self, bytes: &ByteSet) -> bool {
+    pub fn holds_all(&self, bytes: &ByteSet) -> bool {
         (bytes[0] & !self.set[0])
             | (bytes[1] & !self.set[1])
             | (bytes[2] & !self.set[2])
@@ -278,7 +279,7 @@ impl Profile {
 
     /// Whether some byte of `bytes` occurs.
     #[inline]
-    pub(crate) fn holds_any(&self, bytes: &ByteSet) -> bool {
+    pub fn holds_any(&self, bytes: &ByteSet) -> bool {
         (self.set[0] & bytes[0])
             | (self.set[1] & bytes[1])
             | (self.set[2] & bytes[2])
@@ -288,7 +289,7 @@ impl Profile {
 
     /// Whether every byte is in `alphabet` (also when there is none).
     #[inline]
-    pub(crate) fn within(&self, alphabet: &ByteSet) -> bool {
+    pub fn within(&self, alphabet: &ByteSet) -> bool {
         (self.set[0] & !alphabet[0])
             | (self.set[1] & !alphabet[1])
             | (self.set[2] & !alphabet[2])
@@ -298,7 +299,7 @@ impl Profile {
 
     /// The bytes of `s`, whose profile this is.
     #[inline]
-    pub(crate) fn bytes<'s>(&self, s: &'s str) -> Cow<'s, [u8]> {
+    pub fn bytes<'s>(&self, s: &'s str) -> Cow<'s, [u8]> {
         if self.stand_in {
             request_bytes(s)
         } else {

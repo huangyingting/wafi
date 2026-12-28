@@ -197,7 +197,7 @@ pub const PART_HEADERS_NAME_LIMIT: usize = 1 << 20;
 
 /// Extract the boundary token from a `multipart/form-data` Content-Type using
 /// the exact same rules as [`parse`].
-pub(crate) fn extract_boundary(content_type: &str) -> Option<String> {
+pub fn extract_boundary(content_type: &str) -> Option<String> {
     let content_type = content_type.trim_matches([' ', '\t']);
     boundary(content_type, &mut MultipartFlags::default()).ok()
 }
@@ -212,7 +212,7 @@ pub fn parse(content_type: &str, body: &[u8], no_files_limit: Option<usize>) -> 
 /// v3 validation/flags, and when `extra_cts` is non-empty (multiple or comma-folded
 /// `Content-Type` headers), also salvage boundaries from every header in `extra_cts`
 /// so first-wins and last-wins backends cannot hide parts behind an ambiguous header.
-pub(crate) fn parse_with_extra_cts(
+pub fn parse_with_extra_cts(
     content_type: &str,
     extra_cts: &[&str],
     body: &[u8],
@@ -337,10 +337,10 @@ fn boundary(ct: &str, flags: &mut MultipartFlags) -> Result<String, String> {
         // because RFC 9110 parsers treat `;` inside quotes as part of the
         // boundary; returning `Err` sets `REQBODY_ERROR` and invokes
         // `salvage_on_ct_headers` to inspect both `"real;x"` and `"real"`.
-        if !flags.boundary_quoted
-            && let Some(semicolon) = b.find(';')
-        {
-            b = &b[..semicolon];
+        if !flags.boundary_quoted {
+            if let Some(semicolon) = b.find(';') {
+                b = &b[..semicolon];
+            }
         }
         if !boundary_characters_valid(b) {
             return Err("Multipart: Invalid boundary in C-T (characters).".into());
@@ -481,10 +481,10 @@ impl Current {
 
     /// The header line read so far is complete.
     fn end_line(&mut self) {
-        if std::mem::take(&mut self.last_line_folded)
-            && let Some((name, value)) = self.last_header.map(|i| &self.headers[i])
-        {
-            self.last_line = [name.as_slice(), b": ", value.as_slice()].concat();
+        if std::mem::take(&mut self.last_line_folded) {
+            if let Some((name, value)) = self.last_header.map(|i| &self.headers[i]) {
+                self.last_line = [name.as_slice(), b": ", value.as_slice()].concat();
+            }
         }
         if !self.last_line.is_empty() {
             self.lines.push(std::mem::take(&mut self.last_line));
@@ -726,7 +726,7 @@ impl<'a> Parser<'a> {
         if !rest.is_empty() {
             self.mp.fatal(format!(
                 "Multipart: Invalid boundary: {}",
-                crate::text::text(until_nul(line))
+                crate::bytes::text(until_nul(line))
             ));
             return false;
         }
@@ -783,18 +783,18 @@ impl<'a> Parser<'a> {
             }
             self.mp
                 .part_headers
-                .push((c.name.clone(), crate::text::text(line)));
+                .push((c.name.clone(), crate::bytes::text(line)));
         }
         if c.name.is_empty() {
             self.mp.flags.invalid_part = true;
             return;
         }
-        if let Some(start) = c.raw_value_start
-            && c.raw_value_end > start
-        {
-            self.mp
-                .value_spans
-                .push((c.name.clone(), start..c.raw_value_end));
+        if let Some(start) = c.raw_value_start {
+            if c.raw_value_end > start {
+                self.mp
+                    .value_spans
+                    .push((c.name.clone(), start..c.raw_value_end));
+            }
         }
         // Only a non-empty `filename` makes a part a file (v3.0.19's
         // `process_part_header`); `FILES` then holds `filename*` and
@@ -802,10 +802,10 @@ impl<'a> Parser<'a> {
         let mut filenames = Vec::new();
         if !c.filename.is_empty() {
             if !c.filename_star.is_empty() {
-                filenames.push(crate::text::text(&c.filename_star));
+                filenames.push(crate::bytes::text(&c.filename_star));
             }
             if c.filename != c.filename_star {
-                filenames.push(crate::text::text(&c.filename));
+                filenames.push(crate::bytes::text(&c.filename));
             }
         }
         // A form field sent quoted-printable or base64 is also inspected
@@ -876,7 +876,7 @@ impl<'a> Parser<'a> {
         given.extend(c.given_filenames);
         let mut filenames: Vec<String> = Vec::new();
         for f in given.iter().filter(|f| !f.is_empty()) {
-            let f = crate::text::text(f);
+            let f = crate::bytes::text(f);
             if !filenames.contains(&f) {
                 filenames.push(f);
             }
@@ -1094,7 +1094,7 @@ impl<'a> Parser<'a> {
         let Some(colon) = wafi_common::find::byte(b':', line) else {
             return Err(format!(
                 "Multipart: Invalid part header (colon missing): {}",
-                crate::text::text(line)
+                crate::bytes::text(line)
             ));
         };
         let name = &line[..colon];
@@ -1121,7 +1121,7 @@ impl<'a> Parser<'a> {
             }
             return Err(format!(
                 "Multipart: Duplicate part header: {}.",
-                crate::text::text(name)
+                crate::bytes::text(name)
             ));
         }
         current.add_header(name, value);
@@ -1147,7 +1147,7 @@ impl<'a> Parser<'a> {
             return Err(format!(
                 "Multipart: Invalid Content-Disposition header ({rc}): {}: {}",
                 disposition_error(rc),
-                crate::text::text(&disposition)
+                crate::bytes::text(&disposition)
             ));
         }
         file_names(current, self.mp);
@@ -1332,8 +1332,10 @@ fn transfer_decoded(headers: &[(Vec<u8>, Vec<u8>)], value: &[u8]) -> Vec<Vec<u8>
                     // runs OpenSSL's `b64_read` + `EVP_DecodeUpdate`/`EVP_DecodeFinal`
                     // state machine (1024-byte `tmp` buffer, `'-'` `B64_EOF`, blank-line
                     // `start` exit, `>= 1024`-byte line remainder handling).
-                    if !url_safe && let Some(v) = openssl_mime_base64(value) {
-                        push_unique(v);
+                    if !url_safe {
+                        if let Some(v) = openssl_mime_base64(value) {
+                            push_unique(v);
+                        }
                     }
                     // Valid-line fallback for URL-safe or mid-stream-skipping
                     // line-oriented MIME Base64 decoders.
@@ -2097,12 +2099,12 @@ fn quoted_printable(value: &[u8]) -> Vec<u8> {
     let mut i = 0;
     while i < value.len() {
         if value[i] == b'=' {
-            if let (Some(&h), Some(&l)) = (value.get(i + 1), value.get(i + 2))
-                && let (Some(h), Some(l)) = (hex(h), hex(l))
-            {
-                out.push(h << 4 | l);
-                i += 3;
-                continue;
+            if let (Some(&h), Some(&l)) = (value.get(i + 1), value.get(i + 2)) {
+                if let (Some(h), Some(l)) = (hex(h), hex(l)) {
+                    out.push(h << 4 | l);
+                    i += 3;
+                    continue;
+                }
             }
             // RFC 2045 §6.7 rule 5: soft line break permits trailing SP/HTAB
             // transport padding between `=` and the line break.
@@ -2312,7 +2314,7 @@ fn content_disposition(
                     flags.duplicate_part_header = true;
                     return Err(-14);
                 }
-                let name = crate::text::text(&value);
+                let name = crate::bytes::text(&value);
                 names.push(name.clone());
                 part.has_name = true;
                 part.name = name;
@@ -2392,7 +2394,7 @@ fn file_names(part: &Current, mp: &mut Multipart) {
     if part.has_filename_star && part.has_filename && part.filename_star != part.filename {
         mp.filename_mismatch = true;
         mp.filenames
-            .push((part.name.clone(), crate::text::text(&part.filename)));
+            .push((part.name.clone(), crate::bytes::text(&part.filename)));
     }
     if (part.has_filename_star && part.filename_star.is_empty() && !part.filename.is_empty())
         || control(&part.filename)
@@ -2402,7 +2404,7 @@ fn file_names(part: &Current, mp: &mut Multipart) {
     }
     if !part.filename_star.is_empty() {
         mp.filenames
-            .push((part.name.clone(), crate::text::text(&part.filename_star)));
+            .push((part.name.clone(), crate::bytes::text(&part.filename_star)));
         if !part.filename_charset.is_empty() {
             mp.filename_charsets
                 .push((part.name.clone(), part.filename_charset.clone()));
@@ -2413,7 +2415,7 @@ fn file_names(part: &Current, mp: &mut Multipart) {
         }
     } else if !part.filename.is_empty() {
         mp.filenames
-            .push((part.name.clone(), crate::text::text(&part.filename)));
+            .push((part.name.clone(), crate::bytes::text(&part.filename)));
     }
 }
 
@@ -2438,7 +2440,7 @@ fn ext_value(
         }
         return Err(-16);
     }
-    part.filename_charset = crate::text::text(&v[start..*p]);
+    part.filename_charset = crate::bytes::text(&v[start..*p]);
     *p += 1;
     // RFC 5646 language tag or nothing: any other byte would let a parser
     // that does not know `filename*` split the header differently
@@ -2455,7 +2457,7 @@ fn ext_value(
         flags.invalid_quoting = true;
         return Err(-17);
     }
-    part.filename_language = crate::text::text(&v[start..*p]);
+    part.filename_language = crate::bytes::text(&v[start..*p]);
     *p += 1;
     while *p < v.len() && v[*p] != b';' {
         let c = v[*p];
@@ -2681,7 +2683,7 @@ impl SalvagePart {
         }
         for f in &self.given_filenames {
             if !f.is_empty() {
-                let s = crate::text::text(f);
+                let s = crate::bytes::text(f);
                 if !plain_filenames.contains(&s) {
                     plain_filenames.push(s);
                 }
@@ -2710,13 +2712,13 @@ impl SalvagePart {
         // Record raw value spans for audit redaction under EVERY distinct
         // non-empty `name` extracted from the part (not only `primary_name`)
         // so duplicate `name=` parameters cannot bypass `sanitiseArg`.
-        if let Some(start) = self.raw_value_start
-            && self.raw_value_end > start
-        {
-            for name in &names {
-                if !name.is_empty() {
-                    mp.value_spans
-                        .push((name.clone(), start..self.raw_value_end));
+        if let Some(start) = self.raw_value_start {
+            if self.raw_value_end > start {
+                for name in &names {
+                    if !name.is_empty() {
+                        mp.value_spans
+                            .push((name.clone(), start..self.raw_value_end));
+                    }
                 }
             }
         }
@@ -2823,8 +2825,10 @@ fn is_lenient_delimiter(content: &[u8], boundary: &[u8], allow_quoted_or_ws: boo
         return None;
     }
     let mut tail = &rest[boundary.len()..];
-    if quoted && let Some(t) = tail.strip_prefix(b"\"") {
-        tail = t;
+    if quoted {
+        if let Some(t) = tail.strip_prefix(b"\"") {
+            tail = t;
+        }
     }
     let is_final = if let Some(t) = tail.strip_prefix(b"--") {
         tail = t;
@@ -2972,18 +2976,18 @@ fn salvage_content_disposition(
         }
 
         if param.eq_ignore_ascii_case(b"name") {
-            let s = crate::text::text(&value);
+            let s = crate::bytes::text(&value);
             if !s.is_empty() && !names.contains(&s) {
                 names.push(s);
             }
         } else if param.eq_ignore_ascii_case(b"filename") {
-            let s = crate::text::text(&value);
+            let s = crate::bytes::text(&value);
             if !s.is_empty() && !plain_filenames.contains(&s) {
                 plain_filenames.push(s);
             }
         } else if param.eq_ignore_ascii_case(b"filename*") {
             let decoded = decode_lenient_ext_value(&value);
-            let s = crate::text::text(&decoded);
+            let s = crate::bytes::text(&decoded);
             if !s.is_empty() && !star_filenames.contains(&s) {
                 star_filenames.push(s);
             }
@@ -3111,7 +3115,7 @@ impl BoundaryPass {
             }
             let clean = trim_ascii_slice(&assembled);
             if !clean.is_empty() && clean.len() <= 256 {
-                let s = crate::text::text(clean);
+                let s = crate::bytes::text(clean);
                 if !out.contains(&s) {
                     out.push(s);
                 }
@@ -3420,10 +3424,10 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
         if let Some(p) = group.first() {
             assemble_all(p, &mut rfc2231);
         }
-        if group.len() > 1
-            && let Some(p) = group.last()
-        {
-            assemble_all(p, &mut rfc2231);
+        if group.len() > 1 {
+            if let Some(p) = group.last() {
+                assemble_all(p, &mut rfc2231);
+            }
         }
         for p in group.iter().skip(1).take(group.len().saturating_sub(2)) {
             assemble_all(p, &mut rfc2231);
@@ -3497,7 +3501,7 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
 fn push_direct_candidate(direct: &mut Vec<String>, raw: &[u8]) {
     let clean = trim_ascii_slice(raw);
     if !clean.is_empty() && clean.len() <= 256 {
-        let s = crate::text::text(clean);
+        let s = crate::bytes::text(clean);
         if !direct.contains(&s) {
             direct.push(s);
         }
@@ -3637,9 +3641,10 @@ fn collect_boundary_params(
             } else if let Some(cut) = val
                 .iter()
                 .position(|&b| is_space(b) || b == b',' || b == b'(')
-                && cut > 0
             {
-                alt_val = Some(val[..cut].to_vec());
+                if cut > 0 {
+                    alt_val = Some(val[..cut].to_vec());
+                }
             }
         }
         if p < bytes.len() && is_sep(bytes[p]) {
@@ -3674,18 +3679,20 @@ fn collect_boundary_params(
             let valid_index = !digits.is_empty()
                 && digits.iter().all(u8::is_ascii_digit)
                 && (digits.len() == 1 || digits[0] != b'0');
-            if valid_index
-                && let Ok(digits_str) = std::str::from_utf8(digits)
-                && let Ok(idx) = digits_str.parse::<usize>()
-                && idx < 64
-            {
-                let slot = if is_ext {
-                    &mut ext_sections[idx]
-                } else {
-                    &mut plain_sections[idx]
-                };
-                if slot.is_none() {
-                    *slot = Some(val);
+            if valid_index {
+                if let Ok(digits_str) = std::str::from_utf8(digits) {
+                    if let Ok(idx) = digits_str.parse::<usize>() {
+                        if idx < 64 {
+                            let slot = if is_ext {
+                                &mut ext_sections[idx]
+                            } else {
+                                &mut plain_sections[idx]
+                            };
+                            if slot.is_none() {
+                                *slot = Some(val);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3722,18 +3729,20 @@ fn record_boundary_param(
         let valid_index = !digits.is_empty()
             && digits.iter().all(u8::is_ascii_digit)
             && (digits.len() == 1 || digits[0] != b'0');
-        if valid_index
-            && let Ok(digits_str) = std::str::from_utf8(digits)
-            && let Ok(idx) = digits_str.parse::<usize>()
-            && idx < 64
-        {
-            let slot = if is_ext {
-                &mut ext_sections[idx]
-            } else {
-                &mut plain_sections[idx]
-            };
-            if slot.is_none() {
-                *slot = Some(val.to_vec());
+        if valid_index {
+            if let Ok(digits_str) = std::str::from_utf8(digits) {
+                if let Ok(idx) = digits_str.parse::<usize>() {
+                    if idx < 64 {
+                        let slot = if is_ext {
+                            &mut ext_sections[idx]
+                        } else {
+                            &mut plain_sections[idx]
+                        };
+                        if slot.is_none() {
+                            *slot = Some(val.to_vec());
+                        }
+                    }
+                }
             }
         }
     }
@@ -3876,5 +3885,635 @@ fn collect_boundary_params_quote_blind(
                 push_direct_candidate(lowercase, a);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without SecRequestBodyNoFilesLimit.
+    fn parse(content_type: &str, body: &[u8]) -> Multipart {
+        super::parse(content_type, body, None)
+    }
+
+    const CT: &str = "multipart/form-data; boundary=XyZ";
+
+    fn body(lines: &[&str], ending: &str) -> Vec<u8> {
+        lines.join(ending).into_bytes()
+    }
+
+    fn ordinary() -> Vec<u8> {
+        body(
+            &[
+                "--XyZ",
+                "Content-Disposition: form-data; name=\"field1\"",
+                "",
+                "value1",
+                "--XyZ",
+                "Content-Disposition: form-data; name=\"upload\"; filename=\"a.txt\"",
+                "Content-Type: text/plain",
+                "",
+                "line one",
+                "line two",
+                "--XyZ--",
+                "",
+            ],
+            "\r\n",
+        )
+    }
+
+    #[test]
+    fn a_browser_body_is_clean() {
+        let mp = parse(CT, &ordinary());
+        assert_eq!(mp.error, None);
+        assert!(!mp.flags.strict_error(), "{:?}", mp.flags);
+        assert_eq!(mp.parts.len(), 2);
+        assert_eq!(mp.parts[0].name, "field1");
+        assert_eq!(mp.parts[0].value, b"value1");
+        assert_eq!(mp.parts[1].filenames, ["a.txt"]);
+        assert_eq!(mp.parts[1].value, b"line one\r\nline two");
+        assert!(
+            mp.part_headers
+                .contains(&("upload".into(), "Content-Type: text/plain".into()))
+        );
+    }
+
+    #[test]
+    fn binary_content_is_kept_byte_for_byte() {
+        let mut b =
+            b"--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.bin\"\r\n\r\n"
+                .to_vec();
+        b.extend_from_slice(&[0xff, 0x00, 0xfe, b'\r', b'\n', 0x80]);
+        b.extend_from_slice(b"\r\n--XyZ--\r\n");
+        let mp = parse(CT, &b);
+        assert_eq!(mp.error, None);
+        assert_eq!(mp.parts[0].value, [0xff, 0x00, 0xfe, b'\r', b'\n', 0x80]);
+    }
+
+    #[test]
+    fn lf_line_endings_are_flagged_and_still_parsed() {
+        let mp = parse(
+            CT,
+            &body(
+                &[
+                    "--XyZ",
+                    "Content-Disposition: form-data; name=\"k\"",
+                    "",
+                    "v",
+                    "--XyZ--",
+                    "",
+                ],
+                "\n",
+            ),
+        );
+        assert!(mp.flags.lf_line && mp.flags.strict_error());
+        assert_eq!(mp.parts[0].value, b"v");
+    }
+
+    #[test]
+    fn the_boundary_checks() {
+        let mut f = MultipartFlags::default();
+        assert_eq!(
+            boundary("multipart/form-data; boundary=\"b1\"", &mut f).unwrap(),
+            "b1"
+        );
+        assert!(f.boundary_quoted);
+        let mut f = MultipartFlags::default();
+        assert_eq!(
+            boundary("multipart/form-data; boundary = b1", &mut f).unwrap(),
+            " b1"
+        );
+        assert!(f.boundary_whitespace);
+        let mut f = MultipartFlags::default();
+        assert_eq!(
+            boundary("multipart/form-data boundary=b1", &mut f).unwrap(),
+            "b1"
+        );
+        assert!(f.missing_semicolon);
+        let mut f = MultipartFlags::default();
+        assert_eq!(
+            boundary("multipart/form-data; boundary=b1; charset=utf-8", &mut f).unwrap(),
+            "b1"
+        );
+        assert!(!f.boundary_quoted && !f.boundary_whitespace && !f.missing_semicolon);
+        for bad in [
+            "multipart/form-data",
+            "multipart/form-data; boundary=",
+            "multipart/form-data; boundary=a; boundary=b",
+            "multipart/form-data; BOUNDARY=a",
+            "multipart/form-data; boundary=\"a",
+            "multipart/form-data; boundary=a<b",
+            "multipart/form-data; x=y; boundary=a",
+        ] {
+            assert!(
+                boundary(bad, &mut MultipartFlags::default()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_before_and_after_are_flagged() {
+        let mut b = b"preamble\r\n".to_vec();
+        b.extend(ordinary());
+        let mp = parse(CT, &b);
+        assert!(mp.flags.data_before && mp.flags.strict_error());
+        let mut b = ordinary();
+        b.extend_from_slice(b"trailing");
+        let mp = parse(CT, &b);
+        assert!(mp.flags.data_after && mp.flags.strict_error());
+    }
+
+    #[test]
+    fn a_missing_final_boundary_is_an_error() {
+        let b = body(
+            &[
+                "--XyZ",
+                "Content-Disposition: form-data; name=\"a\"",
+                "",
+                "b",
+                "",
+            ],
+            "\r\n",
+        );
+        let mp = parse(CT, &b);
+        assert_eq!(
+            mp.error.as_deref(),
+            Some("Multipart: Final boundary missing.")
+        );
+        assert!(!mp.flags.strict_error());
+        // ...but an unterminated final boundary at the very end is accepted
+        let mut b = ordinary();
+        b.truncate(b.len() - 2);
+        assert_eq!(parse(CT, &b).error, None);
+    }
+
+    #[test]
+    fn header_folding_and_its_invalid_form() {
+        let b = body(
+            &[
+                "--XyZ",
+                "Content-Disposition: form-data;",
+                " name=\"a\"",
+                "",
+                "b",
+                "--XyZ--",
+                "",
+            ],
+            "\r\n",
+        );
+        let mp = parse(CT, &b);
+        assert!(mp.flags.header_folding && !mp.flags.invalid_header_folding);
+        assert_eq!(mp.parts[0].name, "a");
+        let b = body(
+            &[
+                "--XyZ",
+                "Content-Disposition: form-data;",
+                "\x0bname=\"a\"",
+                "",
+                "b",
+                "--XyZ--",
+                "",
+            ],
+            "\r\n",
+        );
+        assert!(parse(CT, &b).flags.invalid_header_folding);
+    }
+
+    #[test]
+    fn content_disposition_quoting_and_parameters() {
+        let cd = |s: &str| {
+            let mut c = Current::default();
+            let mut f = MultipartFlags::default();
+            let r = content_disposition(
+                s.as_bytes(),
+                &mut c,
+                &mut f,
+                &mut Vec::new(),
+                &mut (false, false),
+            );
+            (r, c, f)
+        };
+        let (r, c, f) = cd(r#"form-data; name="a"; filename="C:\dir\x.txt""#);
+        assert_eq!(r, Ok(()));
+        assert_eq!(c.name, "a");
+        assert_eq!(c.filename, b"C:\\dir\\x.txt");
+        assert!(!f.invalid_quoting);
+        // A backslash in a quoted name is invalid quoting (v3.0.19)
+        let (r, c, f) = cd(r#"form-data; name="a\"b""#);
+        assert_eq!(r, Ok(()));
+        assert_eq!(c.name, "a\"b");
+        assert!(f.invalid_quoting);
+        let (r, _, f) = cd("form-data; name='a'");
+        assert_eq!(r, Ok(()));
+        assert!(f.invalid_quoting);
+        let (r, _, f) = cd(r#"form-data; name="a"#);
+        assert_eq!(r, Err(-10));
+        assert!(f.invalid_quoting);
+        assert_eq!(cd(r#"form-data; name="a" filename="b""#).0, Err(-12));
+        assert_eq!(cd(r#"form-data; name="a"; size=3"#).0, Err(-11));
+        let (r, _, f) = cd(r#"form-data; name="a"; name="b""#);
+        assert_eq!(r, Err(-14));
+        assert!(f.duplicate_part_header);
+        assert_eq!(cd("attachment; name=a").0, Err(-1));
+        assert_eq!(cd("form-data name=a").0, Err(-2));
+        // A trailing `;` is accepted, but is invalid quoting (v3.0.19)
+        let (r, _, f) = cd("form-data; name=a;");
+        assert_eq!(r, Ok(()));
+        assert!(f.invalid_quoting);
+        assert_eq!(cd("form-data; name=a; ").0, Err(-3));
+        let (r, c, _) = cd("form-data; name=f; filename*=UTF-8''%E2%82%AC%20rates.txt");
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            String::from_utf8(c.filename_star).unwrap(),
+            "\u{20ac} rates.txt"
+        );
+        assert_eq!(cd("form-data; name=f; filename*=UTF-8''a%zz").0, Err(-18));
+        assert_eq!(cd("form-data; name=f; filename*=UTF-8''a b").0, Err(-19));
+    }
+
+    #[test]
+    fn a_part_without_a_disposition_stops_parsing() {
+        let b = body(
+            &["--XyZ", "Content-Type: text/plain", "", "x", "--XyZ--", ""],
+            "\r\n",
+        );
+        let mp = parse(CT, &b);
+        assert!(mp.parts.is_empty());
+        assert!(mp.flags.invalid_part && mp.flags.fatal);
+        assert_eq!(
+            mp.error.as_deref(),
+            Some("Multipart: Part missing Content-Disposition header.")
+        );
+        // Parsing stopped in the part, which is not recorded (as in v3)
+        assert!(mp.part_headers.is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_part_header_sets_error_and_salvages_parts() {
+        let b = body(
+            &[
+                "--XyZ",
+                "Content-Disposition: form-data; name=\"a\"",
+                "content-disposition: form-data; name=\"b\"",
+                "",
+                "x",
+                "--XyZ--",
+                "",
+            ],
+            "\r\n",
+        );
+        let mp = parse(CT, &b);
+        assert!(mp.flags.duplicate_part_header && mp.flags.fatal && mp.flags.strict_error());
+        assert_eq!(
+            mp.error.as_deref(),
+            Some("Multipart: Duplicate part header: content-disposition.")
+        );
+        // Both candidate names are salvaged with their value so content rules
+        // still inspect whichever header an origin framework accepts.
+        assert!(mp.parts.iter().any(|p| p.name == "a" && p.value == b"x"));
+        assert!(mp.parts.iter().any(|p| p.name == "b" && p.value == b"x"));
+    }
+
+    #[test]
+    fn a_line_that_looks_like_another_boundary_is_noted() {
+        let b = body(
+            &[
+                "--XyZ",
+                "Content-Disposition: form-data; name=\"a\"",
+                "",
+                "--Other",
+                "--XyZ--",
+                "",
+            ],
+            "\r\n",
+        );
+        let mp = parse(CT, &b);
+        // 1 for the stray line, then 2 once a delimiter follows it: most
+        // likely part data
+        assert_eq!(mp.flags.unmatched_boundary, 2);
+        assert!(!mp.flags.strict_error());
+        assert_eq!(mp.parts[0].value, b"--Other");
+    }
+
+    #[test]
+    fn extra_data_after_a_boundary_stops_parsing() {
+        let b = body(
+            &[
+                "--XyZ",
+                "Content-Disposition: form-data; name=\"a\"",
+                "",
+                "x",
+                "--XyZ junk",
+                "",
+            ],
+            "\r\n",
+        );
+        let mp = parse(CT, &b);
+        assert!(mp.flags.fatal);
+        assert_eq!(
+            mp.error.as_deref(),
+            Some("Multipart: Invalid boundary: --XyZ junk\r\n")
+        );
+    }
+
+    #[test]
+    fn a_quoted_or_indented_boundary_in_the_body_stops_parsing() {
+        let b = body(
+            &[
+                "--\"XyZ\"",
+                "Content-Disposition: form-data; name=\"a\"",
+                "",
+                "x",
+                "--XyZ--",
+                "",
+            ],
+            "\r\n",
+        );
+        let mp = parse("multipart/form-data; boundary=\"XyZ\"", &b);
+        assert!(mp.flags.fatal && mp.flags.strict_error());
+        assert_eq!(
+            mp.error.as_deref(),
+            Some("Multipart: Invalid boundary (quotes).")
+        );
+        let b = body(&["-- XyZ", "", "--XyZ--", ""], "\r\n");
+        let mp = parse(CT, &b);
+        assert_eq!(
+            mp.error.as_deref(),
+            Some("Multipart: Invalid boundary (whitespace).")
+        );
+    }
+
+    #[test]
+    fn an_empty_body_is_not_an_error() {
+        let mp = parse(CT, b"");
+        assert_eq!(mp.error, None);
+        assert!(!mp.flags.strict_error());
+    }
+
+    /// One part with these header lines and this content.
+    fn one_part(headers: &[&str], content: &str) -> Vec<u8> {
+        let mut lines = vec!["--XyZ"];
+        lines.extend_from_slice(headers);
+        lines.extend(["", content, "--XyZ--", ""]);
+        body(&lines, "\r\n")
+    }
+
+    #[test]
+    fn a_valid_body_has_no_unmatched_boundary() {
+        // 0, not 2 for every delimiter after the first: a rule denying on
+        // any other value would otherwise refuse every multipart body
+        let mp = parse(CT, &ordinary());
+        assert_eq!(mp.flags.unmatched_boundary, 0);
+        // A line of part data that starts with `--` is 2: part data
+        let mp = parse(
+            CT,
+            &one_part(
+                &["Content-Disposition: form-data; name=\"m\""],
+                "Regards,\r\n-- \r\nAlice",
+            ),
+        );
+        assert_eq!(mp.flags.unmatched_boundary, 2);
+        assert!(!mp.flags.strict_error(), "{:?}", mp.flags);
+        assert_eq!(mp.parts[0].value, b"Regards,\r\n-- \r\nAlice");
+        // ...but 1 before the first delimiter, where it is not part data
+        let mut b = b"--Other\r\n".to_vec();
+        b.extend(ordinary());
+        assert_eq!(parse(CT, &b).flags.unmatched_boundary, 1);
+    }
+
+    #[test]
+    fn the_boundary_inside_a_line_is_an_invalid_part() {
+        let mp = parse(
+            CT,
+            &one_part(
+                &["Content-Disposition: form-data; name=\"a\""],
+                "x--XyZ\r\nContent-Disposition: form-data; name=\"b\"",
+            ),
+        );
+        assert!(mp.flags.invalid_part && mp.flags.strict_error());
+        assert_eq!(mp.flags.unmatched_boundary, 2);
+    }
+
+    #[test]
+    fn a_repeated_file_name_stops_parsing_and_both_names_are_kept() {
+        for headers in [
+            &["Content-Disposition: form-data; name=\"f\"; filename=\"a.jpg\"; filename=\"b.php\""]
+                [..],
+            &[
+                "Content-Disposition: form-data; name=\"f\"; filename=\"a.jpg\"",
+                "Content-Disposition: form-data; name=\"f\"; filename=\"b.php\"",
+            ],
+        ] {
+            let mp = parse(CT, &one_part(headers, "x"));
+            assert!(
+                mp.flags.fatal && mp.flags.duplicate_part_header,
+                "{headers:?}"
+            );
+            assert!(mp.error.is_some());
+            assert_eq!(mp.parts.len(), 1, "{headers:?}");
+            assert_eq!(mp.parts[0].name, "f");
+            assert_eq!(mp.parts[0].filenames, ["a.jpg", "b.php"]);
+        }
+        // An empty first value is repeated too
+        let mp = parse(
+            CT,
+            &one_part(
+                &["Content-Disposition: form-data; name=\"f\"; filename=\"\"; filename=\"b.php\""],
+                "x",
+            ),
+        );
+        assert!(mp.flags.duplicate_part_header);
+        assert_eq!(mp.parts[0].filenames, ["b.php"]);
+    }
+
+    #[test]
+    fn filename_star_alone_is_a_form_field() {
+        let mp = parse(
+            CT,
+            &one_part(
+                &["Content-Disposition: form-data; name=\"f\"; filename*=utf-8''a.php"],
+                "x",
+            ),
+        );
+        assert!(!mp.parts[0].is_file());
+        assert_eq!(mp.filenames, [("f".into(), "a.php".into())]);
+        assert!(mp.flags.invalid_part);
+        assert_eq!(mp.error, None);
+    }
+
+    #[test]
+    fn a_nested_multipart_part_is_flagged() {
+        for ct in [
+            "multipart/mixed; boundary=inner",
+            "Multipart/Related",
+            "\u{a0}multipart/alternative",
+            "multipart",
+        ] {
+            let header = format!("Content-Type: {ct}");
+            let mp = parse(
+                CT,
+                &one_part(
+                    &["Content-Disposition: form-data; name=\"f\"", &header],
+                    "--inner\r\nContent-Disposition: file; filename=\"a.php\"\r\n\r\nx\r\n--inner--",
+                ),
+            );
+            assert!(mp.flags.nested_multipart && mp.flags.invalid_part, "{ct}");
+            assert!(mp.flags.strict_error());
+        }
+        let mp = parse(
+            CT,
+            &one_part(
+                &[
+                    "Content-Disposition: form-data; name=\"f\"",
+                    "Content-Type: multiparty/x",
+                ],
+                "x",
+            ),
+        );
+        assert!(!mp.flags.nested_multipart);
+    }
+
+    #[test]
+    fn part_header_errors_set_error_and_salvage_parts() {
+        let long = format!("X-Long: {}", "a".repeat(MAX_HEADER));
+        for (headers, error, expect_file) in [
+            (
+                &["Content-Disposition: form-data; name=\"a\"", long.as_str()][..],
+                "Multipart: Part header line over 4096 bytes long",
+                false,
+            ),
+            (
+                &["Content-Disposition: form-data; name =\"a\""],
+                "Multipart: Invalid Content-Disposition header (name).",
+                false,
+            ),
+            (
+                &["Content-Disposition: form-data; filename=\"a\""],
+                "Multipart: Content-Disposition header missing name field.",
+                true,
+            ),
+            (
+                &["Content-Disposition: form-data; name=\"a\"; size=1"],
+                "Multipart: Invalid Content-Disposition header (-11): unknown parameter: \
+                 form-data; name=\"a\"; size=1",
+                false,
+            ),
+        ] {
+            let mp = parse(CT, &one_part(headers, "x"));
+            assert!(mp.flags.fatal && mp.flags.invalid_part, "{error}");
+            assert_eq!(mp.error.as_deref(), Some(error));
+            // Exact v3 error and flags are kept while the part's value / file
+            // name is still salvaged for defense-in-depth inspection.
+            assert_eq!(mp.parts.len(), 1, "{error}");
+            assert_eq!(mp.parts[0].is_file(), expect_file, "{error}");
+            assert_eq!(mp.parts[0].value, b"x", "{error}");
+        }
+    }
+
+    #[test]
+    fn a_bare_cr_in_a_part_header_is_an_invalid_part() {
+        let mp = parse(
+            CT,
+            &one_part(
+                &["Content-Disposition: form-data; name=\"a\"", "X-Y: a\rb"],
+                "x",
+            ),
+        );
+        assert!(mp.flags.invalid_part && !mp.flags.fatal);
+    }
+
+    #[test]
+    fn an_unquoted_boundary_with_a_tspecial_is_invalid_quoting() {
+        let mut f = MultipartFlags::default();
+        assert_eq!(
+            boundary("multipart/form-data; boundary=----=_Part_1", &mut f).unwrap(),
+            "----=_Part_1"
+        );
+        assert!(f.invalid_quoting);
+        let mut f = MultipartFlags::default();
+        boundary("multipart/form-data; boundary=\"----=_Part_1\"", &mut f).unwrap();
+        assert!(!f.invalid_quoting && f.boundary_quoted);
+    }
+
+    #[test]
+    fn content_disposition_quoting_v3_0_19() {
+        let flags = |s: &str| {
+            let mut f = MultipartFlags::default();
+            let r = content_disposition(
+                s.as_bytes(),
+                &mut Current::default(),
+                &mut f,
+                &mut Vec::new(),
+                &mut (false, false),
+            );
+            (r, f.invalid_quoting, f.invalid_part)
+        };
+        // Unquoted values with characters some backends end the value at
+        assert_eq!(flags("form-data; name=a{b}"), (Ok(()), true, false));
+        // A filename not followed by `; `
+        assert_eq!(
+            flags("form-data; filename=\"b\";name=\"a\""),
+            (Ok(()), true, false)
+        );
+        // An RFC 2047 encoded-word in a quoted name
+        assert_eq!(
+            flags("form-data; name=\"=?utf-8?B?YQ==?=\""),
+            (Ok(()), true, false)
+        );
+        // `filename*` language with a quote, and a charset not allowed
+        assert_eq!(
+            flags("form-data; name=a; filename*=utf-8'e\"n'a"),
+            (Err(-17), true, false)
+        );
+        assert_eq!(
+            flags("form-data; name=a; filename*=utf-16''a"),
+            (Ok(()), false, true)
+        );
+        assert_eq!(
+            flags("form-data; name=a; filename*=iso-8859-1''%9f"),
+            (Ok(()), false, true)
+        );
+        assert_eq!(
+            flags("form-data; name=a; filename*=iso-8859-1''%e9"),
+            (Ok(()), false, false)
+        );
+    }
+
+    #[test]
+    fn many_part_headers_are_checked_for_repeats() {
+        let headers: Vec<String> = (0..20_000).map(|i| format!("X-H{i}: v")).collect();
+        let mut lines = vec!["Content-Disposition: form-data; name=\"a\""];
+        lines.extend(headers.iter().map(String::as_str));
+        lines.push("x-h7: again");
+        let started = std::time::Instant::now();
+        let mp = parse(CT, &one_part(&lines, "x"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(mp.flags.duplicate_part_header);
+        assert_eq!(
+            mp.error.as_deref(),
+            Some("Multipart: Duplicate part header: x-h7.")
+        );
+    }
+
+    #[test]
+    fn part_header_name_copies_are_bounded() {
+        // Each header line repeats the part name in MULTIPART_PART_HEADERS
+        let name = "n".repeat(3000);
+        let disposition = format!("Content-Disposition: form-data; name=\"{name}\"");
+        let headers: Vec<String> = (0..200).map(|i| format!("X-H{i}: v")).collect();
+        let mut lines = vec![disposition.as_str()];
+        lines.extend(headers.iter().map(String::as_str));
+        let mut b = Vec::new();
+        for _ in 0..3 {
+            b.extend(one_part(&lines, "x"));
+            b.truncate(b.len() - "--XyZ--\r\n".len());
+        }
+        b.extend_from_slice(b"--XyZ--\r\n");
+        let mp = parse(CT, &b);
+        assert!(mp.part_headers_limit_exceeded);
+        assert!(mp.part_headers.len() * name.len() <= PART_HEADERS_NAME_LIMIT);
+        assert_eq!(mp.error, None);
     }
 }

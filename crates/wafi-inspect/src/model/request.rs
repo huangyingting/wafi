@@ -32,6 +32,9 @@ pub struct RequestData {
     /// `GEO`: what the last `@geoLookup` found, boxed (most transactions
     /// look nothing up).
     pub geo: Option<Box<HashMapCollection>>,
+    /// The uploaded files written to disk (`FILES_TMPNAMES`,
+    /// `FILES_TMP_CONTENT`), when the upload directives ask for it.
+    pub uploads: Option<Box<super::uploads::Uploads>>,
     /// Arguments were dropped because SecArgumentsLimit was reached
     /// (Coraza's `ARGUMENTS_LIMIT_REACHED`).
     pub arguments_limit_reached: bool,
@@ -77,12 +80,12 @@ pub struct RequestData {
     /// Exact `(field_name, value_byte_range)` spans inside `body` recorded by
     /// `variables/multipart.rs` so audit-log redaction masks the exact parsed
     /// part values with zero parser differential.
-    pub(crate) multipart_value_spans: Vec<(String, std::ops::Range<usize>)>,
+    pub multipart_value_spans: Vec<(String, std::ops::Range<usize>)>,
     /// Identifier unique to this transaction. Backs `UNIQUE_ID`.
     pub unique_id: String,
     /// When the transaction was created. `DURATION` counts from here, on
     /// the monotonic clock so that a wall-clock step cannot skew it.
-    pub(crate) started: Option<std::time::Instant>,
+    pub started: Option<std::time::Instant>,
     /// Name of the body processor that handled the request body
     /// (`MULTIPART`, `URLENCODED`, `JSON`, or empty when none ran). Backs
     /// `REQBODY_PROCESSOR`.
@@ -105,7 +108,7 @@ pub struct RequestData {
     pub body: Vec<u8>,
     /// Phase 2 has begun: `Some(whether the body is part of FULL_REQUEST)`
     /// (it is when body access is on, as v3 keeps no body otherwise).
-    pub(crate) full_request: Option<bool>,
+    pub full_request: Option<bool>,
     /// An argument of the query string or a urlencoded body has a `%` not
     /// followed by two hex digits (`URLENCODED_ERROR`).
     pub urlencoded_error: bool,
@@ -293,7 +296,7 @@ impl RequestData {
     }
 
     /// [`request_line`](Self::request_line), built once and borrowed.
-    pub(crate) fn request_line_ref(&self) -> &str {
+    pub fn request_line_ref(&self) -> &str {
         self.request_line.get_or_init(|| {
             let uri = if self.uri_raw.is_empty() {
                 &self.uri
@@ -352,10 +355,10 @@ impl RequestData {
                 continue;
             }
             let encoded = rest.trim_matches([' ', '\t']);
-            if let Ok(decoded) = wafi_common::base64::decode(encoded.as_bytes())
-                && let Some(colon) = decoded.iter().position(|&b| b == b':')
-            {
-                return Some(crate::text::text_from_vec(decoded[..colon].to_vec()));
+            if let Ok(decoded) = wafi_common::base64::decode(encoded.as_bytes()) {
+                if let Some(colon) = decoded.iter().position(|&b| b == b':') {
+                    return Some(crate::bytes::text_from_vec(decoded[..colon].to_vec()));
+                }
             }
         }
         None
@@ -418,14 +421,14 @@ impl RequestData {
 
     /// Whether a PHP backend reads `ARGS_POST` under its own names
     /// (`resolver::php_name`): a form, not a JSON or XML body.
-    pub(crate) fn php_post_names(&self) -> bool {
+    pub fn php_post_names(&self) -> bool {
         !matches!(self.body_processor.as_str(), "JSON" | "XML")
     }
 
     /// Get body as string.
     pub fn body_str(&self) -> String {
         // Bytes that are not UTF-8 kept as themselves (crate::bytes)
-        crate::text::text(&self.body)
+        crate::bytes::text(&self.body)
     }
 
     /// Get body length.
@@ -468,7 +471,7 @@ impl RequestData {
     /// themselves, as Coraza counts each source apart; one over it is
     /// dropped and sets [`arguments_limit_reached`](Self::arguments_limit_reached).
     /// Whether it was added.
-    pub(crate) fn add_path_argument(&mut self, key: &str, value: &str) -> bool {
+    pub fn add_path_argument(&mut self, key: &str, value: &str) -> bool {
         if self.args_path.values(key).iter().any(|v| v == value) {
             return false;
         }
@@ -543,7 +546,7 @@ impl RequestData {
         self.parse_multipart_body_with_extra_cts(content_type, &[])
     }
 
-    pub(crate) fn parse_multipart_body_with_extra_cts(
+    pub fn parse_multipart_body_with_extra_cts(
         &mut self,
         content_type: &str,
         extra_cts: &[&str],
@@ -573,13 +576,35 @@ impl RequestData {
         }
         let mut room = self.argument_room();
         let mut arguments_skipped = false;
-        let flags = mp.flags;
-        let upload_error: Option<String> = None;
+        let mut flags = mp.flags;
+        let mut upload_error = None;
         for part in mp.parts {
             if part.is_file() {
                 let size = part.value.len() as u64;
                 self.files_sizes.add(part.name.clone(), size.to_string());
                 self.files_combined_size += size;
+                // Written to disk when the upload directives ask (v3): past
+                // SecUploadFileLimit nothing more is written, an error.
+                if let Some(uploads) = self.uploads.as_deref_mut() {
+                    match uploads.store(&part.name, &part.value, &self.unique_id) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if !flags.file_limit_exceeded {
+                                flags.file_limit_exceeded = true;
+                                upload_error.get_or_insert_with(|| {
+                                    format!(
+                                        "Multipart: Upload file limit exceeded {}. Use \
+                                         SecUploadFileLimit to change the limit.",
+                                        uploads.count()
+                                    )
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            upload_error.get_or_insert(e);
+                        }
+                    }
+                }
                 for filename in part.filenames {
                     self.files.add(part.name.clone(), filename);
                 }
@@ -590,7 +615,7 @@ impl RequestData {
             } else {
                 room -= 1;
                 self.args_post
-                    .add(part.name, crate::text::text_from_vec(part.value));
+                    .add(part.name, crate::bytes::text_from_vec(part.value));
             }
         }
         self.body_processor = "MULTIPART".to_string();
@@ -626,12 +651,12 @@ impl RequestData {
         // applies the limit to urlencoded ones only.
         let urlencoded = self.headers.get("content-type").is_some_and(|v| {
             v.first()
-                .is_some_and(|ct| super::content_type::is_urlencoded_content_type(ct))
+                .is_some_and(|ct| crate::model::content_type::is_urlencoded_content_type(ct))
         });
         self.parse_form_body_with_limit(urlencoded);
     }
 
-    pub(crate) fn parse_form_body_with_limit(&mut self, enforce_no_files_limit: bool) {
+    pub fn parse_form_body_with_limit(&mut self, enforce_no_files_limit: bool) {
         if enforce_no_files_limit && self.over_no_files_limit() {
             return;
         }
@@ -783,8 +808,8 @@ impl RequestData {
     /// literal element text and attributes (including UTF-16/UCS-4 decoded to
     /// UTF-8 and malformed tails) are still salvaged into `XML` and `ARGS` for
     /// defense in depth so content rules inspect them even without rule 200002.
-    pub fn parse_xml_body(&mut self, mode: super::XmlArgsMode) -> Result<(), String> {
-        use super::xml::{Event, Reader, ValueError};
+    pub fn parse_xml_body(&mut self, mode: crate::model::XmlArgsMode) -> Result<(), String> {
+        use crate::xml::{Event, Reader, ValueError};
 
         self.body_processor = "XML".to_string();
 
@@ -878,8 +903,8 @@ impl RequestData {
         // closed like any other element; end tags are checked against it.
         let mut reader = Reader::new(body);
 
-        let into_xml = mode != super::XmlArgsMode::OnlyArgs;
-        let into_args = mode != super::XmlArgsMode::Off;
+        let into_xml = mode != crate::model::XmlArgsMode::OnlyArgs;
+        let into_args = mode != crate::model::XmlArgsMode::Off;
 
         let mut path: Vec<String> = Vec::new();
         // The local names of `path`, for the argument names.
@@ -1011,10 +1036,10 @@ impl RequestData {
                         // text consistently with `Event::Text`.
                         let value = match attr.normalized_value() {
                             // The document's own text (crate::bytes)
-                            Ok(value) => crate::text::text_str(&value).into_owned(),
+                            Ok(value) => crate::bytes::text_str(&value).into_owned(),
                             Err(ValueError::NotUtf8) => {
-                                let standin = crate::text::text_cow(attr.value);
-                                match super::xml::normalize_attr_str(&standin) {
+                                let standin = crate::bytes::text_cow(attr.value);
+                                match crate::xml::normalize_attr_str(&standin) {
                                     Ok(v) => v.into_owned(),
                                     Err(ValueError::UnknownEntity(name)) => {
                                         unresolved_entity.get_or_insert(name);
@@ -1032,11 +1057,11 @@ impl RequestData {
                             // hid it from every rule.
                             Err(ValueError::UnknownEntity(name)) => {
                                 unresolved_entity.get_or_insert(name);
-                                crate::text::text(attr.value)
+                                crate::bytes::text(attr.value)
                             }
                             Err(error) => {
                                 record_parse_error!(format!("{error:?}"));
-                                let raw = crate::text::text_cow(attr.value);
+                                let raw = crate::bytes::text_cow(attr.value);
                                 normalize_xml_text_lenient(&raw)
                             }
                         };
@@ -1094,16 +1119,16 @@ impl RequestData {
                 Ok(Event::Text(e)) => {
                     if let Some(current) = text.last_mut() {
                         match std::str::from_utf8(e) {
-                            Ok(t) => current.push_str(&crate::text::text_str(t)),
+                            Ok(t) => current.push_str(&crate::bytes::text_str(t)),
                             // Preserve non-UTF-8 bytes (e.g. ISO-8859-1 /
                             // Windows-1252 declared in the XML prolog) using
                             // stand-in characters rather than silently dropping
                             // the text node from XML:/* and ARGS.
-                            Err(_) => current.push_str(&crate::text::text_cow(e)),
+                            Err(_) => current.push_str(&crate::bytes::text_cow(e)),
                         }
                     } else if !e.iter().all(u8::is_ascii_whitespace) {
                         record_parse_error!("character data outside root element");
-                        let val = crate::text::text(e);
+                        let val = crate::bytes::text(e);
                         let trimmed = val.trim();
                         if into_xml && !trimmed.is_empty() {
                             let _ = salvage_add(
@@ -1131,10 +1156,10 @@ impl RequestData {
                     // CDATA is text that is deliberately not markup, and a
                     // classic place to hide a payload.
                     if let Some(current) = text.last_mut() {
-                        current.push_str(&crate::text::text_cow(e));
+                        current.push_str(&crate::bytes::text_cow(e));
                     } else {
                         record_parse_error!("CDATA section outside root element");
-                        let val = crate::text::text(e);
+                        let val = crate::bytes::text(e);
                         let trimmed = val.trim();
                         if into_xml && !trimmed.is_empty() {
                             let _ = salvage_add(
@@ -1167,7 +1192,7 @@ impl RequestData {
                     match resolve_entity(&name) {
                         Some(resolved) => {
                             if let Some(current) = text.last_mut() {
-                                current.push_str(&crate::text::text_str(&resolved));
+                                current.push_str(&crate::bytes::text_str(&resolved));
                             }
                         }
                         None => {
@@ -1947,16 +1972,13 @@ fn detect_xml_wide_encoding(body: &[u8], content_types: &[String]) -> Option<Xml
 }
 
 /// Decoded UTF-8 bytes of a UTF-16/UTF-32 XML body plus per-byte raw spans.
-pub(crate) type WideXmlDecoded = (Vec<u8>, Vec<(usize, usize)>);
+pub type WideXmlDecoded = (Vec<u8>, Vec<(usize, usize)>);
 
 /// Decode a UTF-16 or UCS-4/UTF-32 XML body into UTF-8 along with the raw byte
 /// range `(start, end)` for every output UTF-8 byte so both `parse_xml_body`
 /// and audit redaction (`mask_xml_args` / `sanitiseMatched`) share the exact
 /// same wide-encoding detection and decoding logic. Single-pass `O(N)`.
-pub(crate) fn decode_xml_wide_with_spans(
-    body: &[u8],
-    content_types: &[String],
-) -> Option<WideXmlDecoded> {
+pub fn decode_xml_wide_with_spans(body: &[u8], content_types: &[String]) -> Option<WideXmlDecoded> {
     let mode = detect_xml_wide_encoding(body, content_types)?;
     let mut decoded = Vec::with_capacity(body.len());
     let mut spans = Vec::with_capacity(body.len());
@@ -2190,7 +2212,7 @@ fn salvage_xml_attributes(
         if is_namespace_declaration(&key) {
             continue;
         }
-        let raw_val = crate::text::text_cow(val_bytes);
+        let raw_val = crate::bytes::text_cow(val_bytes);
         let value = normalize_xml_text_lenient(&raw_val);
         let name = format!("{element_prefix}.@{key}");
         if !salvage_add(xml, xml_budget, name, value) {
@@ -2233,7 +2255,7 @@ fn skip_xml_pe_ref(bytes: &[u8], i: usize) -> Option<usize> {
 }
 
 /// Single-pass `O(N)` lenient XML tail scanner invoked only after
-/// `super::xml::Reader` stops on a mid-document syntax error. Extracts
+/// `crate::xml::Reader` stops on a mid-document syntax error. Extracts
 /// remaining CDATA, element text, and tag attributes within `xml_budget`,
 /// `args_budget`, and `room` without ever expanding custom DTD entities.
 #[allow(clippy::too_many_arguments)]
@@ -2270,7 +2292,7 @@ fn salvage_xml_tail(
                         tail.len()
                     }
                 };
-                let val = crate::text::text(&tail[start..end]);
+                let val = crate::bytes::text(&tail[start..end]);
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     if into_xml {
@@ -2534,20 +2556,20 @@ fn salvage_xml_tail(
                             // the embedded range `[gt + 1..np]` with
                             // `in_prolog = false` (non-recursive, O(N)) before
                             // continuing at `np`.
-                            if let Some(gt) = first_quoted_gt
-                                && gt + 1 < np
-                            {
-                                salvage_xml_tail(
-                                    &tail[gt + 1..np],
-                                    false,
-                                    into_xml,
-                                    into_args,
-                                    xml,
-                                    args_post,
-                                    xml_budget,
-                                    args_budget,
-                                    room,
-                                );
+                            if let Some(gt) = first_quoted_gt {
+                                if gt + 1 < np {
+                                    salvage_xml_tail(
+                                        &tail[gt + 1..np],
+                                        false,
+                                        into_xml,
+                                        into_args,
+                                        xml,
+                                        args_post,
+                                        xml_budget,
+                                        args_budget,
+                                        room,
+                                    );
+                                }
                             }
                             pos = np;
                         }
@@ -2653,7 +2675,7 @@ fn salvage_xml_tail(
                 None => pos = tail.len(),
             }
         }
-        let raw = crate::text::text_cow(&tail[start..pos]);
+        let raw = crate::bytes::text_cow(&tail[start..pos]);
         let val = normalize_xml_text_lenient(&raw);
         let trimmed = val.trim();
         if !trimmed.is_empty() {
@@ -2700,20 +2722,20 @@ const MAX_XML_DEPTH: usize = 64;
 /// billion-laughs, and no amount of care makes expanding attacker-supplied
 /// entity definitions safe.
 fn resolve_entity(name: &str) -> Option<String> {
-    if let Some(predefined) = super::xml::predefined(name) {
+    if let Some(predefined) = crate::xml::predefined(name) {
         return Some(predefined.to_string());
     }
     // Numeric character references, as XML 1.0 writes them (CharRef):
     // `&#65;` and `&#x41;`, digits only (no sign, which libxml2 refuses;
     // `&#X41;` is not XML), to characters XML allows (not `&#0;`).
-    super::xml::character(name).map(|c| c.to_string())
+    crate::xml::character(name).map(|c| c.to_string())
 }
 
 /// Element and attribute names are ASCII in practice; a malformed name is kept
 /// (its bytes that are not UTF-8 as themselves, crate::bytes) rather than
 /// rejecting a document over it when the payload is elsewhere.
 fn decode_name(raw: &[u8]) -> String {
-    crate::text::text(raw)
+    crate::bytes::text(raw)
 }
 
 /// Whether an attribute's qualified name declares a namespace: `xmlns` itself
@@ -2731,23 +2753,22 @@ fn uri_decode(s: &str) -> String {
     }
     let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     // The request's bytes (crate::bytes)
-    let raw = crate::text::request_bytes(s);
+    let raw = crate::bytes::request_bytes(s);
     let b = &*raw;
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
-        {
-            out.push(h * 16 + l);
-            i += 3;
-            continue;
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
         }
         out.push(b[i]);
         i += 1;
     }
-    crate::text::text_from_vec(out)
+    crate::bytes::text_from_vec(out)
 }
 
 /// The path and query of a request target that starts with a scheme
@@ -2819,6 +2840,342 @@ fn form_decode(component: &str) -> String {
     };
     // Decoded on the request's bytes, and bytes that are not UTF-8 kept as
     // themselves (crate::bytes)
-    let raw = crate::text::request_bytes(&plus_decoded);
-    crate::text::text_from_vec(wafi_common::percent::decode(&raw).into_owned())
+    let raw = crate::bytes::request_bytes(&plus_decoded);
+    crate::bytes::text_from_vec(wafi_common::percent::decode(&raw).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// REQUEST_LINE is built once and kept; the setters forget it.
+    #[test]
+    fn the_request_line_follows_its_parts() {
+        let mut req = RequestData::new();
+        req.set_method("GET");
+        req.set_uri("/a?x=1");
+        req.set_protocol("HTTP/1.1");
+        assert_eq!(req.request_line(), "GET /a?x=1 HTTP/1.1");
+        req.set_uri("/b");
+        assert_eq!(req.request_line(), "GET /b HTTP/1.1");
+        req.set_method("POST");
+        req.set_protocol("HTTP/2.0");
+        assert_eq!(req.request_line_ref(), "POST /b HTTP/2.0");
+    }
+
+    #[test]
+    fn test_parse_cookie_header() {
+        let mut req = RequestData::new();
+        req.add_header("Cookie", "session=abc123; theme=dark; bare");
+        assert_eq!(req.cookies.get("session"), Some(vec!["abc123"]));
+        assert_eq!(req.cookies.get("theme"), Some(vec!["dark"]));
+        assert_eq!(req.cookies.get("bare"), Some(vec![""]));
+    }
+
+    #[test]
+    fn test_parse_multipart_body_fields_and_headers() {
+        let mut req = RequestData::new();
+        let body = "--XyZ\r\n\
+                    Content-Disposition: form-data; name=\"field1\"\r\n\
+                    \r\n\
+                    value1\r\n\
+                    --XyZ\r\n\
+                    Content-Disposition: form-data; name=\"upload\"; filename=\"a.txt\"\r\n\
+                    Content-Type: text/plain\r\n\
+                    \r\n\
+                    file contents\r\n\
+                    --XyZ--\r\n";
+        req.append_body(body.as_bytes());
+        assert!(req.parse_multipart_body("multipart/form-data; boundary=XyZ"));
+
+        // Form field lands in ARGS_POST.
+        assert_eq!(req.args_post.get("field1"), Some(vec!["value1"]));
+        // File part does NOT land in ARGS_POST but in FILES.
+        assert_eq!(req.args_post.get("upload"), None);
+        assert_eq!(req.files.get("upload"), Some(vec!["a.txt"]));
+
+        // Every part header line is recorded under the part name.
+        let field1_headers = req.multipart_part_headers.get("field1").unwrap();
+        assert_eq!(
+            field1_headers,
+            vec!["Content-Disposition: form-data; name=\"field1\""]
+        );
+        let upload_headers = req.multipart_part_headers.get("upload").unwrap();
+        assert!(upload_headers.contains(&"Content-Type: text/plain"));
+        assert_eq!(req.body_processor, "MULTIPART");
+    }
+
+    #[test]
+    fn test_parse_multipart_body_quoted_boundary_and_lf_only() {
+        let mut req = RequestData::new();
+        let body = "--b1\nContent-Disposition: form-data; name=\"k\"\n\nv\n--b1--\n";
+        req.append_body(body.as_bytes());
+        assert!(req.parse_multipart_body("multipart/form-data; boundary=\"b1\""));
+        assert_eq!(req.args_post.get("k"), Some(vec!["v"]));
+        let flags = req.multipart.as_ref().unwrap();
+        assert!(flags.boundary_quoted && flags.lf_line && flags.strict_error());
+    }
+
+    #[test]
+    fn test_parse_multipart_body_missing_boundary() {
+        let mut req = RequestData::new();
+        req.append_body(b"irrelevant");
+        assert!(!req.parse_multipart_body("multipart/form-data"));
+        assert_eq!(req.body_processor, "MULTIPART");
+        assert_eq!(
+            req.body_error.as_deref(),
+            Some("Multipart parsing error: Multipart: Boundary not found in C-T.")
+        );
+        assert!(req.multipart.as_ref().is_some_and(|f| f.strict_error()));
+    }
+
+    fn limited(arguments: Option<usize>, no_files: Option<usize>, body: &[u8]) -> RequestData {
+        let mut req = RequestData::new();
+        req.limits = BodyLimits {
+            arguments,
+            no_files,
+            ..BodyLimits::default()
+        };
+        req.append_body(body);
+        req
+    }
+
+    #[test]
+    fn sec_arguments_limit_counts_query_and_body_arguments() {
+        // The query's arguments come first; the rest of the urlencoded body
+        // is skipped, an error (as Coraza; v3 reports nothing) and the flag
+        let mut req = limited(Some(3), None, b"c=3&d=4&e=5");
+        req.add_header("Content-Type", "application/x-www-form-urlencoded");
+        req.set_uri("/?a=1&b=2");
+        req.parse_form_body();
+        assert_eq!(req.args_get.count() + req.args_post.count(), 3);
+        assert_eq!(req.args_post.get("c"), Some(vec!["3"]));
+        assert_eq!(
+            req.body_error.as_deref(),
+            Some("URLENCODED: SecArgumentsLimit exceeded")
+        );
+        assert!(req.arguments_limit_reached);
+
+        // Multipart: form fields over it are skipped, files do not count,
+        // and the skip is an error
+        let body =
+            b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n\
+            --b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n\
+            --b\r\nContent-Disposition: form-data; name=\"y\"\r\n\r\n2\r\n--b--\r\n";
+        let mut req = limited(Some(1), None, body);
+        req.parse_multipart_body("multipart/form-data; boundary=b");
+        assert_eq!(req.files.get("f"), Some(vec!["a.txt"]));
+        assert_eq!(req.args_post.get("x"), Some(vec!["1"]));
+        assert_eq!(req.args_post.get("y"), None);
+        assert_eq!(
+            req.body_error.as_deref(),
+            Some("SecArgumentsLimit exceeded")
+        );
+
+        // JSON and XML (as ARGS): the parse stops, an error
+        let mut req = limited(Some(2), None, br#"{"a":1,"b":2,"c":3}"#);
+        let err = req.parse_json_body(false).unwrap_err();
+        assert_eq!(err, "JSON parsing error: SecArgumentsLimit exceeded");
+        assert_eq!(req.args_post.count(), 2);
+        let mut req = limited(Some(2), None, b"<r><a>1</a><b>2</b><c>3</c></r>");
+        let err = req
+            .parse_xml_body(crate::model::XmlArgsMode::OnlyArgs)
+            .unwrap_err();
+        assert_eq!(err, "XML parsing error: XML: SecArgumentsLimit exceeded");
+        assert_eq!(req.args_post.count(), 2);
+    }
+
+    #[test]
+    fn sec_request_body_no_files_limit() {
+        let over = "Request body excluding files is bigger than the maximum expected.";
+        // A urlencoded, JSON or XML body over it is not parsed
+        let mut req = limited(None, Some(10), b"param1=value1&param2=value2");
+        req.add_header("Content-Type", "application/x-www-form-urlencoded");
+        req.parse_form_body();
+        assert_eq!(req.body_error.as_deref(), Some(over));
+        assert!(req.inbound_data_error && req.args_post.count() == 0);
+        let mut req = limited(None, Some(10), br#"{"param1":"value1"}"#);
+        assert_eq!(req.parse_json_body(false).unwrap_err(), over);
+        let mut req = limited(None, Some(10), b"<a><b>value</b></a>");
+        assert_eq!(
+            req.parse_xml_body(crate::model::XmlArgsMode::Off)
+                .unwrap_err(),
+            over
+        );
+        // At it, parsed
+        let mut req = limited(None, Some(19), br#"{"param1":"value1"}"#);
+        assert_eq!(req.parse_json_body(false), Ok(()));
+
+        // Multipart: header lines and form fields count, file content not
+        let body = b"--0000\nContent-Disposition: form-data; name=\"a\"\n\n1\n\
+            --0000\nContent-Disposition: form-data; name=\"b\"; filename=\"c.txt\"\n\n\
+            2222222222222222222222222222222222222222222222222222222222222222222222\n--0000--\n";
+        for (limit, error) in [(80, Some(over)), (120, None)] {
+            let mut req = limited(None, Some(limit), body);
+            req.parse_multipart_body("multipart/form-data; boundary=0000");
+            assert_eq!(req.body_error.as_deref(), error, "{limit}");
+        }
+    }
+
+    #[test]
+    fn numeric_character_references_are_digits_only() {
+        for (name, resolved) in [
+            ("#65", Some("A")),
+            ("#x41", Some("A")),
+            ("#x1F600", Some("\u{1f600}")),
+            ("#0065", Some("A")),
+            ("#+65", None),
+            ("#x+41", None),
+            ("#-65", None),
+            ("#X41", None),
+            ("#x", None),
+            ("#", None),
+            ("# 65", None),
+            ("#0", None),
+            ("#xD800", None),
+            ("#xFFFE", None),
+            ("#x110000", None),
+            ("#99999999999", None),
+        ] {
+            assert_eq!(resolve_entity(name).as_deref(), resolved, "&{name};");
+        }
+        // Refused, a reference is an unresolved entity, and the body an error
+        let (r, _) = xml(b"<a>&#+65;</a>");
+        assert!(
+            r.unwrap_err()
+                .contains("Unresolved entity reference '#+65'")
+        );
+    }
+
+    fn xml(body: &[u8]) -> (Result<(), String>, RequestData) {
+        let mut req = RequestData::new();
+        req.append_body(body);
+        let r = req.parse_xml_body(crate::model::XmlArgsMode::On);
+        (r, req)
+    }
+
+    #[test]
+    fn an_xml_internal_subset_sets_reqbody_error_and_salvages_literal_content() {
+        for body in [
+            r#"<!DOCTYPE r [<!ATTLIST a n CDATA "attack">]><r><a/></r>"#,
+            r#"<!DOCTYPE r [<!ENTITY e "attack">]><r><a>&e;</a></r>"#,
+            "<!DOCTYPE r []><r><a>attack</a></r>",
+            "<!DOCTYPE r \n\t [ ]><r><a>attack</a></r>",
+            r#"<!DOCTYPE r SYSTEM "r.dtd" [<!ENTITY e "x">]><r/>"#,
+            r#"<?xml version="1.1" encoding="KOI-7"?><!DOCTYPE r []><r/>"#,
+        ] {
+            let (r, req) = xml(body.as_bytes());
+            assert_eq!(
+                r.unwrap_err(),
+                "XML parsing error: XML: DTD internal subset is not allowed.",
+                "{body}"
+            );
+            // Custom entities in the internal subset must NEVER be expanded.
+            if body.contains("&e;") || body.contains("ATTLIST") {
+                assert!(
+                    !req.xml.all().iter().any(|(_, v)| v.contains("attack")),
+                    "custom entity / ATTLIST default must not expand: {body}"
+                );
+                assert!(
+                    !req.args_post
+                        .all()
+                        .iter()
+                        .any(|(_, v)| v.contains("attack")),
+                    "custom entity / ATTLIST default must not expand into ARGS: {body}"
+                );
+            }
+            // Literal element content IS salvaged for defense-in-depth rules.
+            if body.contains("<a>attack</a>") {
+                assert_eq!(req.args_post.get("xml.r.a"), Some(vec!["attack"]));
+                assert_eq!(req.xml.get("xml.r.a"), Some(vec!["attack"]));
+            }
+        }
+        // An external identifier only (never loaded), with `[` in a literal
+        for body in [
+            r#"<!DOCTYPE r SYSTEM "x[1].dtd"><r><a>attack</a></r>"#,
+            "<!DOCTYPE r><r><a>attack</a></r>",
+        ] {
+            let (r, req) = xml(body.as_bytes());
+            assert_eq!(r, Ok(()), "{body}");
+            assert_eq!(req.args_post.get("xml.r.a"), Some(vec!["attack"]));
+        }
+    }
+
+    #[test]
+    fn xml_versions_other_than_1_0_are_refused() {
+        for body in [
+            "<?xml version=\"1.1\"?><job><id>x</id></job>",
+            "<?xml version='1.5'?><job/>",
+        ] {
+            let (r, req) = xml(body.as_bytes());
+            assert_eq!(
+                r.unwrap_err(),
+                "XML parsing error: XML: Unsupported XML version (only 1.0 is accepted)."
+            );
+            if body.contains("<id>x</id>") {
+                assert_eq!(req.xml.get("xml.job.id"), Some(vec!["x"]));
+            }
+        }
+        for body in ["<?xml version=\"1.0\"?><job>x</job>", "<job>x</job>"] {
+            assert_eq!(xml(body.as_bytes()).0, Ok(()), "{body}");
+        }
+    }
+
+    #[test]
+    fn xml_in_an_ascii_incompatible_encoding_is_refused() {
+        let refused = "XML parsing error: XML: Unsupported character encoding.";
+        for body in [
+            &b"<?xml version=\"1.0\" encoding=\"KOI-7\"?><a>x</a>"[..],
+            b"<?xml version=\"1.0\" encoding=\"ISO646-DE\"?><a>x</a>",
+            b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><a>x</a>",
+            b"<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a>x</a>",
+            b"\xff\xfe<\0a\0>\0x\0<\0/\0a\0>\0",
+            b"\0<\0?\0x\0m\0l\0",
+            b"\x4c\x6f\xa7\x94\x93\x40",
+        ] {
+            let (r, req) = xml(body);
+            assert_eq!(r.unwrap_err(), refused, "{body:?}");
+            // Literal ASCII and decoded UTF-16 bodies are still salvaged for
+            // content-rule inspection while EBCDIC stays refused empty.
+            if body.ends_with(b"<a>x</a>") || body.starts_with(b"\xff\xfe") {
+                assert_eq!(req.xml.get("xml.a"), Some(vec!["x"]), "{body:?}");
+            }
+        }
+        for encoding in [
+            "utf8",
+            "UTF-8",
+            "windows-1252",
+            "ISO-8859-2",
+            "EUC-JP",
+            "TIS-620",
+        ] {
+            let body = format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?><a>x</a>");
+            assert_eq!(xml(body.as_bytes()).0, Ok(()), "{encoding}");
+        }
+    }
+
+    #[test]
+    fn xml_non_utf8_text_nodes_are_preserved_not_dropped() {
+        // ISO-8859-1 byte 0xE9 ('é') in element text must NOT silently drop
+        // the text node from XML:/* or ARGS_POST.
+        let mut body = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><req><q>".to_vec();
+        body.push(0xE9);
+        body.extend_from_slice(b"' OR 1=1 UNION SELECT password FROM users--</q></req>");
+        let (res, req) = xml(&body);
+        assert_eq!(res, Ok(()));
+        let xml_vals: Vec<&str> = req.xml.all().into_iter().map(|(_, v)| v).collect();
+        assert!(
+            xml_vals
+                .iter()
+                .any(|v| v.contains("UNION SELECT password FROM users")),
+            "XML:/* must preserve non-UTF-8 Event::Text payload; got {xml_vals:?}"
+        );
+        let arg_vals: Vec<&str> = req.args_post.all().into_iter().map(|(_, v)| v).collect();
+        assert!(
+            arg_vals
+                .iter()
+                .any(|v| v.contains("UNION SELECT password FROM users")),
+            "ARGS_POST must preserve non-UTF-8 Event::Text payload; got {arg_vals:?}"
+        );
+    }
 }
