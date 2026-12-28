@@ -41,7 +41,11 @@ Headline rows:
 | legitimate requests served during body attacks (of 100/s; worst of 6) | **99** | 0 | – | 0 | 36 |
 | cost per billion requests at SLO, Spot (US$) | **0.21** | 0.27 | 0.27 | 0.65 | 1.01 |
 
-WAF efficacy, the same CRS 4.32 at PL1 (Envoy's Coraza filter: CRS 4.14):
+WAF efficacy, the same CRS 4.32 at PL1 (Envoy's Coraza filter: CRS 4.14).
+Caveat found afterwards (E14): the bench rules of WaFi, nginx and Caddy
+lacked modsecurity.conf-recommended's request body checks (200002–200004),
+which Envoy's filter loads; `waf.conf.in` has them since, and the next run
+(issue #123) measures every engine with them:
 
 | | WaFi | nginx + ModSecurity | Envoy + Coraza | Caddy + Coraza |
 | --- | ---: | ---: | ---: | ---: |

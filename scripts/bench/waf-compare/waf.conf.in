@@ -1,6 +1,9 @@
 # The configuration all three engines load: the engine settings of
 # ModSecurity's modsecurity.conf-recommended that matter for a request
-# (bodies on, the XML/JSON body processor rules, logs off), then the CRS.
+# (bodies on, the XML/JSON body processor rules, the request body checks
+# 200002-200004, logs off), then the CRS. The body checks were missing
+# before 2026-12-28 while Envoy's Coraza filter (@demo-conf) had them
+# (E14 found it); results before that date ran without them.
 SecRuleEngine On
 SecRequestBodyAccess On
 SecResponseBodyAccess Off
@@ -10,5 +13,8 @@ SecRequestBodyLimitAction Reject
 SecAuditEngine Off
 SecRule REQUEST_HEADERS:Content-Type "^(?:application(?:/soap\+|/)|text/)xml" "id:'200000',phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=XML"
 SecRule REQUEST_HEADERS:Content-Type "^application/json" "id:'200001',phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQBODY_ERROR "!@eq 0" "id:'200002',phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:'200003',phase:2,t:none,log,deny,status:400,msg:'Multipart request body failed strict validation'"
+SecRule MULTIPART_UNMATCHED_BOUNDARY "@eq 1" "id:'200004',phase:2,t:none,log,deny,msg:'Multipart parser detected a possible unmatched boundary.'"
 Include @CRS@/crs-setup.conf.example
 Include @CRS@/rules/*.conf
