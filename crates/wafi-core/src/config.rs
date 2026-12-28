@@ -1778,8 +1778,8 @@ impl Config {
             );
             for (name, value) in &tracing.headers {
                 ensure!(
-                    http::HeaderName::from_bytes(name.as_bytes()).is_ok()
-                        && http::HeaderValue::from_str(value).is_ok(),
+                    wafi_http_types::HeaderName::from_bytes(name.as_bytes()).is_ok()
+                        && wafi_http_types::HeaderValue::from_str(value).is_ok(),
                     "tracing.headers: {name}"
                 );
             }
@@ -1878,7 +1878,7 @@ impl Config {
                 );
                 for name in &auth.copy_headers {
                     ensure!(
-                        http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                        wafi_http_types::HeaderName::from_bytes(name.as_bytes()).is_ok(),
                         "forward_auth.copy_headers: {name} is not a header name"
                     );
                 }
@@ -2250,13 +2250,13 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         );
         for method in &cors.allow_methods {
             ensure!(
-                http::Method::from_bytes(method.as_bytes()).is_ok(),
+                wafi_http_types::Method::from_bytes(method.as_bytes()).is_ok(),
                 "cors.allow_methods: {method}"
             );
         }
         for name in cors.allow_headers.iter().chain(&cors.expose_headers) {
             ensure!(
-                name == "*" || http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                name == "*" || wafi_http_types::HeaderName::from_bytes(name.as_bytes()).is_ok(),
                 "cors: {name} is not a header name"
             );
         }
@@ -2327,7 +2327,7 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         );
         if let Some(header) = &lb.header {
             ensure!(
-                http::HeaderName::from_bytes(header.as_bytes()).is_ok(),
+                wafi_http_types::HeaderName::from_bytes(header.as_bytes()).is_ok(),
                 "lb.header: {header}"
             );
         }
@@ -2396,7 +2396,7 @@ fn check_header_ops(ops: &HeaderOps, protected: &[&str]) -> anyhow::Result<()> {
         .chain(&ops.remove);
     for name in names {
         ensure!(
-            http::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+            wafi_http_types::HeaderName::from_bytes(name.as_bytes()).is_ok(),
             "{name} is not a header name"
         );
         let lower = name.to_ascii_lowercase();
@@ -2452,7 +2452,7 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
                 header,
                 scheme,
             } => {
-                let parsed = http::HeaderName::from_bytes(header.as_bytes());
+                let parsed = wafi_http_types::HeaderName::from_bytes(header.as_bytes());
                 ensure!(
                     parsed.is_ok(),
                     "upstream_auth.header: {header} is not a header name"
@@ -2527,7 +2527,7 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
                         );
                     }
                 }
-                let url: http::Uri = token_url
+                let url: wafi_http_types::Uri = token_url
                     .parse()
                     .with_context(|| format!("upstream_auth.token_url {token_url}"))?;
                 // The client secret goes there: TLS, except on this machine.

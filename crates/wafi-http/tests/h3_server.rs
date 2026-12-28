@@ -60,11 +60,11 @@ async fn server() -> Server {
                     ..h3::Limits::default()
                 });
                 let (_tx, drain) = tokio::sync::watch::channel(false);
-                let handler = move |req: http::Request<wafi_http::Body>| {
+                let handler = move |req: wafi_http_types::Request<wafi_http::Body>| {
                     count.fetch_add(1, Ordering::SeqCst);
                     async move {
                         let path = req.uri().path().to_string();
-                        http::Response::builder()
+                        wafi_http_types::Response::builder()
                             .status(200)
                             .header("x-path", path)
                             .body(wafi_http::Body::from("hello"))
@@ -461,8 +461,8 @@ async fn custom_server<F, Fut>(
     tokio::sync::watch::Sender<bool>,
 )
 where
-    F: Fn(http::Request<wafi_http::Body>) -> Fut + Clone + Send + Sync + 'static,
-    Fut: std::future::Future<Output = http::Response<wafi_http::Body>> + Send + 'static,
+    F: Fn(wafi_http_types::Request<wafi_http::Body>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = wafi_http_types::Response<wafi_http::Body>> + Send + 'static,
 {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert = generated.cert.der().clone();
@@ -533,7 +533,7 @@ async fn pass35_alert7_control_stream_open_timeout_closes_stalled_client() {
             idle_timeout: Duration::from_secs(30),
             ..h3::Limits::default()
         },
-        |_req| async move { http::Response::new(wafi_http::Body::empty()) },
+        |_req| async move { wafi_http_types::Response::new(wafi_http::Body::empty()) },
     )
     .await;
 
@@ -611,7 +611,7 @@ async fn pass35_alert9_stop_sending_cancels_inflight_handler() {
                 let _guard = DropNotify(dropped);
                 started.notify_one();
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                http::Response::new(wafi_http::Body::empty())
+                wafi_http_types::Response::new(wafi_http::Body::empty())
             }
         },
     )
@@ -648,7 +648,7 @@ async fn pass35_alert10_streaming_post_dispatches_without_blocking_on_first_chun
             ..h3::Limits::default()
         },
         |_req| async move {
-            http::Response::builder()
+            wafi_http_types::Response::builder()
                 .status(401)
                 .body(wafi_http::Body::from("denied"))
                 .unwrap()
@@ -704,11 +704,11 @@ async fn pass35_alert11_options_asterisk_preserves_authority_in_host() {
         |req| async move {
             let host = req
                 .headers()
-                .get(http::header::HOST)
+                .get(wafi_http_types::header::HOST)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            http::Response::builder()
+            wafi_http_types::Response::builder()
                 .status(200)
                 .body(wafi_http::Body::from(host))
                 .unwrap()

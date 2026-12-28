@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
-use http::{HeaderMap, HeaderName};
 use regex::Regex;
 use serde::Deserialize;
+use wafi_http_types::{HeaderMap, HeaderName};
 
 use super::antivirus::AntivirusConfig;
 use super::bots::{Bot, BotConfig, Lookups, compile_bots};
@@ -405,7 +405,7 @@ pub struct Facts<'a> {
 impl Facts<'_> {
     pub fn user_agent(&self) -> Option<&str> {
         self.headers
-            .get(http::header::USER_AGENT)
+            .get(wafi_http_types::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
     }
 }
@@ -605,7 +605,7 @@ impl Matcher {
                 || self.method.iter().any(|m| m.eq_ignore_ascii_case(f.method)))
             && self.user_agent.as_ref().is_none_or(|r| {
                 f.headers
-                    .get(http::header::USER_AGENT)
+                    .get(wafi_http_types::header::USER_AGENT)
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|ua| r.is_match(ua))
             })
@@ -775,11 +775,13 @@ impl SitePolicy {
     /// `Content-Type` header value and treats duplicate, comma-folded, or
     /// non-UTF-8 `Content-Type` headers as inspectable when response inspection
     /// is on.
-    pub fn inspects_headers(&self, headers: &http::HeaderMap) -> bool {
+    pub fn inspects_headers(&self, headers: &wafi_http_types::HeaderMap) -> bool {
         if !self.inspect_responses {
             return false;
         }
-        let mut cts = headers.get_all(http::header::CONTENT_TYPE).iter();
+        let mut cts = headers
+            .get_all(wafi_http_types::header::CONTENT_TYPE)
+            .iter();
         let Some(first) = cts.next() else {
             return self.inspects(None);
         };
@@ -1782,21 +1784,21 @@ mod tests {
             scan_uploads: false,
             websocket: None,
         };
-        let mut single_safe = http::HeaderMap::new();
+        let mut single_safe = wafi_http_types::HeaderMap::new();
         single_safe.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("image/png"),
+            wafi_http_types::header::CONTENT_TYPE,
+            wafi_http_types::HeaderValue::from_static("image/png"),
         );
         assert!(!insp.inspects_headers(&single_safe));
 
-        let mut dup = http::HeaderMap::new();
+        let mut dup = wafi_http_types::HeaderMap::new();
         dup.append(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("image/png"),
+            wafi_http_types::header::CONTENT_TYPE,
+            wafi_http_types::HeaderValue::from_static("image/png"),
         );
         dup.append(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("text/html"),
+            wafi_http_types::header::CONTENT_TYPE,
+            wafi_http_types::HeaderValue::from_static("text/html"),
         );
         assert!(insp.inspects_headers(&dup));
     }

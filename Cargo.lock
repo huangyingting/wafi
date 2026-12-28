@@ -2954,8 +2954,6 @@ dependencies = [
  "tracing",
  "wafi-common",
  "wafi-http",
- "wafi-http-body",
- "wafi-http-body-util",
  "wafi-http-types",
  "wafi-inspect",
  "wafi-modsec",
@@ -3010,7 +3008,6 @@ dependencies = [
  "wafi-common",
  "wafi-core",
  "wafi-http",
- "wafi-http-body-util",
  "wafi-http-types",
  "wafi-llm",
  "wafi-mock-llm",
@@ -3046,30 +3043,6 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "wafi-common",
- "wafi-http-body",
- "wafi-http-body-util",
- "wafi-http-types",
-]
-
-[[package]]
-name = "wafi-http-body"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "wafi-http-types",
-]
-
-[[package]]
-name = "wafi-http-body-util"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-core",
- "http",
- "http-body",
- "http-body-util",
- "pin-project-lite",
- "wafi-http-body",
  "wafi-http-types",
 ]
 
@@ -3078,7 +3051,11 @@ name = "wafi-http-types"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-core",
  "http",
+ "http-body",
+ "http-body-util",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -3108,8 +3085,6 @@ dependencies = [
  "wafi-core",
  "wafi-guard",
  "wafi-http",
- "wafi-http-body",
- "wafi-http-body-util",
  "wafi-http-types",
  "wafi-runtime",
 ]
@@ -3184,8 +3159,6 @@ dependencies = [
  "wafi-common",
  "wafi-core",
  "wafi-http",
- "wafi-http-body",
- "wafi-http-body-util",
  "wafi-http-types",
  "wasmtime",
  "wat",

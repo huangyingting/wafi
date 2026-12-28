@@ -375,10 +375,10 @@ async fn slot_upstream() -> SocketAddr {
                 }
             }
         });
-        http::Response::builder()
-            .status(http::StatusCode::SWITCHING_PROTOCOLS)
-            .header(http::header::CONNECTION, "upgrade")
-            .header(http::header::UPGRADE, "websocket")
+        wafi_http_types::Response::builder()
+            .status(wafi_http_types::StatusCode::SWITCHING_PROTOCOLS)
+            .header(wafi_http_types::header::CONNECTION, "upgrade")
+            .header(wafi_http_types::header::UPGRADE, "websocket")
             .header("sec-websocket-accept", accept)
             .body(wafi_http::Body::empty())
             .unwrap()

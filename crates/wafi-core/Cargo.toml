@@ -13,7 +13,7 @@ wafi-common.workspace = true
 wafi-runtime = { path = "../wafi-runtime" }
 wafi-inspect = { path = "../wafi-inspect" }
 wafi-http.workspace = true
-http.workspace = true
+wafi-http-types.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
@@ -36,8 +36,6 @@ libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 # HTTP/3 (QUIC).
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
-http-body.workspace = true
-http-body-util.workspace = true
 # Static files (ServeDir) and response compression.
 regex = "1"
 # The response cache (cache.rs): size-bounded, per-entry expiry.

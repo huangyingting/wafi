@@ -12,13 +12,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use wafi_common::future::BoxFuture;
 use wafi_common::sha256::Sha256;
 use wafi_core::App;
 use wafi_core::admin_auth::{AdminAuthenticator, COOKIE, Operator, Role};
 use wafi_http::router::{IntoResponse, Query, Response, Router, State, get, post};
+use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, header};
 
 use crate::oauth::{Provider, Validator};
 

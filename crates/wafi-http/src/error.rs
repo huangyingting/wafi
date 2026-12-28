@@ -5,7 +5,7 @@
 //! and logs and metrics use [`Kind::as_str`], so a refusal counts the same
 //! whichever version brought it.
 
-use http::StatusCode;
+use wafi_http_types::StatusCode;
 
 /// What a limit bounded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

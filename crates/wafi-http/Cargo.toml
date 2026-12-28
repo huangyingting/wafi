@@ -12,9 +12,7 @@ publish.workspace = true
 wafi-common.workspace = true
 bytes.workspace = true
 futures-core = "0.3"
-http.workspace = true
-http-body.workspace = true
-http-body-util.workspace = true
+wafi-http-types.workspace = true
 serde.workspace = true
 tokio = { workspace = true }
 socket2 = "0.6"

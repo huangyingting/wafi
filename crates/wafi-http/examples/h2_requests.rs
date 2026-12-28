@@ -40,8 +40,8 @@ fn main() {
             ..Default::default()
         };
         tokio::spawn(async move {
-            let handler = |_req: http::Request<wafi_http::server::h2::H2RecvBody>| async {
-                http::Response::builder()
+            let handler = |_req: wafi_http_types::Request<wafi_http::server::h2::H2RecvBody>| async {
+                wafi_http_types::Response::builder()
                     .status(200)
                     .body(wafi_http::Body::from("ok"))
                     .unwrap()

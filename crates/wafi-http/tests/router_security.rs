@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, Method, StatusCode, Uri, header};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -16,9 +15,10 @@ use wafi_http::router::{
     serve_with_graceful_shutdown,
 };
 use wafi_http::sse::{Event, KeepAlive, Sse};
+use wafi_http_types::{HeaderMap, Method, StatusCode, Uri, header};
 
 fn make_req(method: Method, uri: &str, body: Body) -> Request {
-    http::Request::builder()
+    wafi_http_types::Request::builder()
         .method(method)
         .uri(uri)
         .body(body)
@@ -228,7 +228,7 @@ async fn middleware_scoping_prevents_auth_bypass_and_route_oracle() {
     let mut authed_bad = make_req(Method::PUT, "/admin/v1/bans/..", Body::empty());
     authed_bad.headers_mut().insert(
         header::AUTHORIZATION,
-        http::HeaderValue::from_static("Bearer secret"),
+        wafi_http_types::HeaderValue::from_static("Bearer secret"),
     );
     let resp = app.call(authed_bad).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -237,7 +237,7 @@ async fn middleware_scoping_prevents_auth_bypass_and_route_oracle() {
     let mut authed_ok = make_req(Method::PUT, "/admin/v1/bans/198.51.100.1", Body::empty());
     authed_ok.headers_mut().insert(
         header::AUTHORIZATION,
-        http::HeaderValue::from_static("Bearer secret"),
+        wafi_http_types::HeaderValue::from_static("Bearer secret"),
     );
     let resp = app.call(authed_ok).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -331,15 +331,17 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
         )
         .layer(middleware::from_fn_with_state(outer.clone(), add_ext))
         .layer(middleware::map_response(|mut resp: Response| async move {
-            resp.headers_mut()
-                .insert("x-layered", http::HeaderValue::from_static("yes"));
+            resp.headers_mut().insert(
+                "x-layered",
+                wafi_http_types::HeaderValue::from_static("yes"),
+            );
             resp
         }))
         .with_state(outer.clone());
 
     let mut req = make_req(Method::GET, "/info?limit=25&tag=waf", Body::empty());
     req.headers_mut()
-        .insert("x-test", http::HeaderValue::from_static("ok"));
+        .insert("x-test", wafi_http_types::HeaderValue::from_static("ok"));
     let resp = app.call(req).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("x-layered").unwrap(), "yes");
@@ -375,7 +377,7 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
         let mut req = make_req(Method::POST, "/strict", Body::from(r#"{"ttl_secs":60}"#));
         req.headers_mut().insert(
             header::CONTENT_TYPE,
-            http::HeaderValue::from_str(bad_ct).unwrap(),
+            wafi_http_types::HeaderValue::from_str(bad_ct).unwrap(),
         );
         let resp = app.call(req).await;
         assert_eq!(
@@ -394,7 +396,7 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
         let mut req = make_req(Method::POST, "/strict", Body::from(r#"{"ttl_secs":60}"#));
         req.headers_mut().insert(
             header::CONTENT_TYPE,
-            http::HeaderValue::from_str(good_ct).unwrap(),
+            wafi_http_types::HeaderValue::from_str(good_ct).unwrap(),
         );
         let resp = app.call(req).await;
         assert_eq!(
@@ -408,7 +410,7 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
     let mut syntax_err = make_req(Method::POST, "/strict", Body::from("{bad"));
     syntax_err.headers_mut().insert(
         header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
+        wafi_http_types::HeaderValue::from_static("application/json"),
     );
     assert_eq!(app.call(syntax_err).await.status(), StatusCode::BAD_REQUEST);
 
@@ -419,7 +421,7 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
     );
     type_err.headers_mut().insert(
         header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
+        wafi_http_types::HeaderValue::from_static("application/json"),
     );
     assert_eq!(
         app.call(type_err).await.status(),
@@ -431,7 +433,7 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
     let mut huge_req = make_req(Method::POST, "/strict", Body::from(huge));
     huge_req.headers_mut().insert(
         header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
+        wafi_http_types::HeaderValue::from_static("application/json"),
     );
     assert_eq!(
         app.call(huge_req).await.status(),
@@ -457,7 +459,7 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
     let mut bad_opt = make_req(Method::PUT, "/opt", Body::from("{broken"));
     bad_opt.headers_mut().insert(
         header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
+        wafi_http_types::HeaderValue::from_static("application/json"),
     );
     assert_eq!(app.call(bad_opt).await.status(), StatusCode::BAD_REQUEST);
 
@@ -465,7 +467,7 @@ async fn extractors_state_from_ref_query_extension_and_json_hardening() {
     let mut ok_opt = make_req(Method::PUT, "/opt", Body::from(r#"{"ttl_secs":99}"#));
     ok_opt.headers_mut().insert(
         header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
+        wafi_http_types::HeaderValue::from_static("application/json"),
     );
     let resp = app.call(ok_opt).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -623,8 +625,10 @@ async fn router_merge_preserves_independent_layers_and_fallback() {
     let protected = Router::new()
         .route("/secret", get(|| async { "top-secret" }))
         .layer(middleware::map_response(|mut r: Response| async move {
-            r.headers_mut()
-                .insert("x-scope", http::HeaderValue::from_static("protected"));
+            r.headers_mut().insert(
+                "x-scope",
+                wafi_http_types::HeaderValue::from_static("protected"),
+            );
             r
         }));
 
@@ -718,7 +722,7 @@ async fn router_specificity_catchall_disjoint_merge_head_cl_and_empty_json() {
     let mut empty_json = make_req(Method::PUT, "/opt-json", Body::empty());
     empty_json.headers_mut().insert(
         header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
+        wafi_http_types::HeaderValue::from_static("application/json"),
     );
     assert_eq!(app.call(empty_json).await.status(), StatusCode::BAD_REQUEST);
 }

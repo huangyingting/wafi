@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use http::{HeaderMap, HeaderName, HeaderValue, header};
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, header};
 
 use crate::config::{LbPolicy, LoadBalancing};
 use crate::sites::Upstream;

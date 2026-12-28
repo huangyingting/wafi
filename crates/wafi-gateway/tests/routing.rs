@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::rsa::KeySize;
 use aws_lc_rs::signature::{KeyPair, RsaKeyPair};
-use http::{HeaderMap, StatusCode};
 use wafi_auth::config::{AuthConfig, Entra, OAuth};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::json;
@@ -15,6 +14,7 @@ use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
 use wafi_http::router::IntoResponse;
 use wafi_http::router::Json;
+use wafi_http_types::{HeaderMap, StatusCode};
 use wafi_llm::config::{
     LlmConfig, ModelRoute, Provider, ProviderAuth, StaticPool, Strategy, Target,
 };

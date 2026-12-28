@@ -82,12 +82,17 @@ impl ClientCert {
 
     /// `Client-Cert` and `Client-Cert-Chain` (RFC 9440): DER as byte
     /// sequences (`:base64:`).
-    pub fn rfc9440(&self) -> (http::HeaderValue, Option<http::HeaderValue>) {
+    pub fn rfc9440(
+        &self,
+    ) -> (
+        wafi_http_types::HeaderValue,
+        Option<wafi_http_types::HeaderValue>,
+    ) {
         let item = |c: &CertificateDer| format!(":{}:", wafi_common::base64::encode(c));
-        let leaf = http::HeaderValue::from_str(&item(&self.chain[0])).expect("base64");
+        let leaf = wafi_http_types::HeaderValue::from_str(&item(&self.chain[0])).expect("base64");
         let chain = (self.chain.len() > 1).then(|| {
             let list: Vec<String> = self.chain[1..].iter().map(item).collect();
-            http::HeaderValue::from_str(&list.join(", ")).expect("base64")
+            wafi_http_types::HeaderValue::from_str(&list.join(", ")).expect("base64")
         });
         (leaf, chain)
     }
@@ -1120,8 +1125,8 @@ async fn serve_redirect_inner(
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     use bytes::Bytes;
-    use http::{Response, StatusCode, header};
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
+    use wafi_http_types::{Response, StatusCode, header};
 
     let listener = tokio::net::TcpListener::from_std(listener)?;
     tracing::info!(listen = %listener.local_addr()?, "redirecting HTTP to HTTPS");
@@ -1812,7 +1817,7 @@ pub(crate) async fn until_set(mut flag: tokio::sync::watch::Receiver<bool>) {
 /// Pre-format and promote the canonical peer IP once per TCP connection so
 /// per-request `X-Forwarded-For` / `X-Real-IP` insertion clones a shared
 /// refcounted `HeaderValue` with zero formatting or heap allocation.
-fn peer_ip_header(peer: SocketAddr) -> Option<http::HeaderValue> {
+fn peer_ip_header(peer: SocketAddr) -> Option<wafi_http_types::HeaderValue> {
     let mut buf = [0u8; 64];
     let len = {
         use std::io::Write;
@@ -1820,7 +1825,7 @@ fn peer_ip_header(peer: SocketAddr) -> Option<http::HeaderValue> {
         let _ = write!(cursor, "{}", peer.ip().to_canonical());
         cursor.position() as usize
     };
-    let val = http::HeaderValue::from_bytes(&buf[..len]).ok()?;
+    let val = wafi_http_types::HeaderValue::from_bytes(&buf[..len]).ok()?;
     let _promoted = val.clone();
     Some(val)
 }
@@ -1862,7 +1867,7 @@ where
                 wafi_http::server::h1::ServerBody::Full(None) => wafi_http::Body::empty(),
                 stream => wafi_http::Body::new(stream),
             };
-            let mut req = http::Request::from_parts(parts, body);
+            let mut req = wafi_http_types::Request::from_parts(parts, body);
             if let Some(tls) = tls {
                 req.extensions_mut().insert(tls);
             }
@@ -1907,12 +1912,12 @@ where
         let peer_ip = peer_ip.clone();
         async move {
             let (parts, body) = req.into_parts();
-            let body = if http_body::Body::is_end_stream(&body) {
+            let body = if wafi_http_types::body::Body::is_end_stream(&body) {
                 wafi_http::Body::empty()
             } else {
                 wafi_http::Body::new(body)
             };
-            let mut req = http::Request::from_parts(parts, body);
+            let mut req = wafi_http_types::Request::from_parts(parts, body);
             if let Some(tls) = tls {
                 req.extensions_mut().insert(tls);
             }

@@ -1,35 +1,34 @@
-//! Helpers around WaFi's body trait ([`http_body::Body`]): ready-made bodies
+//! Helpers around the body trait ([`crate::body::Body`]): ready-made bodies
 //! ([`Full`], [`Empty`], [`StreamBody`], [`Limited`]), the [`BodyExt`]
 //! combinators, and [`Collected`] for reading a body whole.
 //!
-//! It replaces the `http-body-util` crate (0.1), which is tied to the
-//! `http` crate's `HeaderMap` through `http-body`'s frames (issue #136).
-//! The API is the original's, so the workspace depends on this crate under
-//! the name `http-body-util` and call sites do not change; behaviour is the
-//! same, checked against the original in `tests/`. Left out: the
-//! `channel` feature's `Channel` and the `Either` body, which nothing in
-//! WaFi uses.
+//! It replaced the `http-body-util` crate (0.1), tied to the `http` crate's
+//! `HeaderMap` through `http-body`'s frames (issue #136); first as the crate
+//! `wafi-http-body-util`, now a module of the message model. The API is the
+//! original's and the behaviour the same, checked against it in
+//! `tests/body_differential.rs`. Left out: the `channel` feature's
+//! `Channel` and the `Either` body, which nothing in WaFi uses.
 
+mod buf_list;
 mod collected;
 pub mod combinators;
 mod empty;
 mod full;
 mod limited;
 mod stream;
-mod util;
 
 use std::future::Future;
 
-use http::HeaderMap;
-use http_body::Body;
+use crate::HeaderMap;
+use crate::body::Body;
 
-pub use crate::collected::Collected;
-pub use crate::empty::Empty;
-pub use crate::full::Full;
-pub use crate::limited::{LengthLimitError, Limited};
-pub use crate::stream::{BodyDataStream, BodyStream, StreamBody};
+pub use crate::body::util::collected::Collected;
+pub use crate::body::util::empty::Empty;
+pub use crate::body::util::full::Full;
+pub use crate::body::util::limited::{LengthLimitError, Limited};
+pub use crate::body::util::stream::{BodyDataStream, BodyStream, StreamBody};
 
-use crate::combinators::{BoxBody, MapErr, MapFrame, UnsyncBoxBody};
+use crate::body::util::combinators::{BoxBody, MapErr, MapFrame, UnsyncBoxBody};
 
 /// Combinators of every [`Body`].
 pub trait BodyExt: Body {
@@ -45,7 +44,7 @@ pub trait BodyExt: Body {
     fn map_frame<F, B>(self, f: F) -> MapFrame<Self, F>
     where
         Self: Sized,
-        F: FnMut(http_body::Frame<Self::Data>) -> http_body::Frame<B>,
+        F: FnMut(crate::body::Frame<Self::Data>) -> crate::body::Frame<B>,
         B: bytes::Buf,
     {
         MapFrame::new(self, f)
@@ -55,7 +54,7 @@ pub trait BodyExt: Body {
     fn inspect_frame<F>(self, f: F) -> combinators::InspectFrame<Self, F>
     where
         Self: Sized,
-        F: FnMut(&http_body::Frame<Self::Data>),
+        F: FnMut(&crate::body::Frame<Self::Data>),
     {
         combinators::InspectFrame::new(self, f)
     }

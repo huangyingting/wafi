@@ -321,7 +321,7 @@ pub async fn serve_request(
 pub(crate) async fn serve_request_direct(
     gw: Arc<Gateway>,
     peer: std::net::SocketAddr,
-    peer_ip: Option<http::HeaderValue>,
+    peer_ip: Option<wafi_http_types::HeaderValue>,
     req: wafi_http::router::Request,
 ) -> wafi_http::router::Response {
     let mut response = guard::guarded_direct(gw, peer, peer_ip, req).await;
@@ -352,9 +352,11 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
     if app.config.http3 {
         // HTTP/3 offered on the same port, for a day; not for sites with
         // client certificates (HTTP/3 does not ask for them).
-        let alt_svc =
-            http::HeaderValue::from_str(&format!("h3=\":{}\"; ma=86400", app.config.listen.port()))
-                .ok();
+        let alt_svc = wafi_http_types::HeaderValue::from_str(&format!(
+            "h3=\":{}\"; ma=86400",
+            app.config.listen.port()
+        ))
+        .ok();
         let app = app.clone();
         router = router.layer(wafi_http::router::middleware::from_fn(
             move |req: wafi_http::router::Request, next: wafi_http::router::middleware::Next| {
@@ -367,7 +369,9 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
                 async move {
                     let mut response = next.run(req).await;
                     if let Some(value) = alt_svc {
-                        response.headers_mut().insert(http::header::ALT_SVC, value);
+                        response
+                            .headers_mut()
+                            .insert(wafi_http_types::header::ALT_SVC, value);
                     }
                     response
                 }
@@ -382,10 +386,10 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
             |req: wafi_http::router::Request, next: wafi_http::router::Next| async move {
                 let accept = req
                     .headers()
-                    .get_all(http::header::ACCEPT_ENCODING)
+                    .get_all(wafi_http_types::header::ACCEPT_ENCODING)
                     .iter()
-                    .fold(http::HeaderMap::new(), |mut h, v| {
-                        h.append(http::header::ACCEPT_ENCODING, v.clone());
+                    .fold(wafi_http_types::HeaderMap::new(), |mut h, v| {
+                        h.append(wafi_http_types::header::ACCEPT_ENCODING, v.clone());
                         h
                     });
                 let response = next.run(req).await;
@@ -406,8 +410,8 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
 }
 
 /// Every response: HSTS and no MIME sniffing.
-pub(crate) fn security_headers(headers: &mut http::HeaderMap) {
-    use http::{HeaderValue, header};
+pub(crate) fn security_headers(headers: &mut wafi_http_types::HeaderMap) {
+    use wafi_http_types::{HeaderValue, header};
     headers.insert(
         header::STRICT_TRANSPORT_SECURITY,
         HeaderValue::from_static("max-age=31536000; includeSubDomains"),

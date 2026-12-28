@@ -18,7 +18,6 @@ pub mod validate;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use http::StatusCode;
 use wafi_common::cli::{Arg, Command, Matches};
 use wafi_common::future::BoxFuture;
 use wafi_common::gateway::NodeTable;
@@ -32,6 +31,7 @@ use wafi_core::sites::Site;
 use wafi_http::router::{
     FromRef, IntoResponse, Json, Request, Response, Router, State, get, post, put,
 };
+use wafi_http_types::StatusCode;
 
 use crate::config::{CONFIG_KEYS, LlmConfig};
 use crate::limits::Limiter;
@@ -264,7 +264,7 @@ async fn not_found() -> Response {
 
 /// The JSON API is never rendered or framed by browsers.
 async fn api_headers(mut response: Response) -> Response {
-    use http::{HeaderValue, header};
+    use wafi_http_types::{HeaderValue, header};
     let headers = response.headers_mut();
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(

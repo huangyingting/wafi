@@ -5,8 +5,8 @@ use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::body::{Body, Frame, SizeHint};
 use bytes::{Buf, Bytes};
-use http_body::{Body, Frame, SizeHint};
 
 /// A body holding one chunk, given whole on the first poll. An empty chunk
 /// makes an empty body (no frame at all).

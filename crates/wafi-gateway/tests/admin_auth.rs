@@ -83,11 +83,11 @@ impl Idp {
                         let expected = challenge.lock().unwrap().clone().unwrap();
                         let computed = wafi_common::base64::encode_url(wafi_common::sha256::Sha256::digest(verifier.as_bytes()));
                         if get("code").as_deref() != Some("good") || computed != expected {
-                            return (http::StatusCode::BAD_REQUEST, wafi_http::router::Json(json!({"error": "invalid_grant"})));
+                            return (wafi_http_types::StatusCode::BAD_REQUEST, wafi_http::router::Json(json!({"error": "invalid_grant"})));
                         }
                         let roles = roles.lock().unwrap().clone();
                         let token = signer(json!({"aud": CLIENT, "sub": "u-7", "preferred_username": "ann@example.com", "roles": roles}));
-                        (http::StatusCode::OK, wafi_http::router::Json(json!({"id_token": token, "access_token": "opaque"})))
+                        (wafi_http_types::StatusCode::OK, wafi_http::router::Json(json!({"id_token": token, "access_token": "opaque"})))
                     }
                 }),
             );

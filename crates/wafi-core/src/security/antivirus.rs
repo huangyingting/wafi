@@ -235,8 +235,10 @@ pub fn scannable(content_type: Option<&str>) -> bool {
 /// `Content-Type` headers or an invalid (non-UTF-8) `Content-Type`, always
 /// scan so an attacker cannot hide a multipart/binary upload behind a first
 /// `Content-Type: text/plain` header.
-pub fn scannable_headers(headers: &http::HeaderMap) -> bool {
-    let mut iter = headers.get_all(http::header::CONTENT_TYPE).iter();
+pub fn scannable_headers(headers: &wafi_http_types::HeaderMap) -> bool {
+    let mut iter = headers
+        .get_all(wafi_http_types::header::CONTENT_TYPE)
+        .iter();
     let Some(first) = iter.next() else {
         return true;
     };
@@ -490,14 +492,14 @@ mod tests {
         assert!(!scannable(Some("text/plain")));
 
         // Multiple Content-Type headers where one is scannable must trigger scanning.
-        let mut multi_ct = http::HeaderMap::new();
+        let mut multi_ct = wafi_http_types::HeaderMap::new();
         multi_ct.append(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("text/plain"),
+            wafi_http_types::header::CONTENT_TYPE,
+            wafi_http_types::HeaderValue::from_static("text/plain"),
         );
         multi_ct.append(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("multipart/form-data; boundary=XyZ"),
+            wafi_http_types::header::CONTENT_TYPE,
+            wafi_http_types::HeaderValue::from_static("multipart/form-data; boundary=XyZ"),
         );
         assert!(scannable_headers(&multi_ct));
 

@@ -1,26 +1,25 @@
-//! `BodyExt::map_frame`.
+//! `BodyExt::map_err`.
 
 use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::Buf;
-use http_body::{Body, Frame};
+use crate::body::{Body, Frame, SizeHint};
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// A body with each frame mapped by a function.
+    /// A body with its errors mapped by a function.
     #[derive(Clone, Copy)]
-    pub struct MapFrame<B, F> {
+    pub struct MapErr<B, F> {
         #[pin]
         inner: B,
         f: F,
     }
 }
 
-impl<B, F> MapFrame<B, F> {
+impl<B, F> MapErr<B, F> {
     pub(crate) fn new(inner: B, f: F) -> Self {
-        MapFrame { inner, f }
+        MapErr { inner, f }
     }
 
     /// The inner body.
@@ -44,36 +43,39 @@ impl<B, F> MapFrame<B, F> {
     }
 }
 
-impl<B, F, D> Body for MapFrame<B, F>
+impl<B, F, E> Body for MapErr<B, F>
 where
     B: Body,
-    F: FnMut(Frame<B::Data>) -> Frame<D>,
-    D: Buf,
+    F: FnMut(B::Error) -> E,
 {
-    type Data = D;
-    type Error = B::Error;
+    type Data = B::Data;
+    type Error = E;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<D>, B::Error>>> {
+    ) -> Poll<Option<Result<Frame<B::Data>, E>>> {
         let this = self.project();
         match this.inner.poll_frame(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok((this.f)(frame)))),
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err((this.f)(err)))),
         }
     }
 
     fn is_end_stream(&self) -> bool {
         self.inner.is_end_stream()
     }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
 }
 
-impl<B: fmt::Debug, F> fmt::Debug for MapFrame<B, F> {
+impl<B: fmt::Debug, F> fmt::Debug for MapErr<B, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MapFrame")
+        f.debug_struct("MapErr")
             .field("inner", &self.inner)
             .field("f", &std::any::type_name::<F>())
             .finish()

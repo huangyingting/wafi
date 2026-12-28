@@ -834,7 +834,8 @@ impl Dns {
             .timeout(Duration::from_secs(30))
             .send()
             .await?;
-        let mut values: Vec<String> = if current.status() == http::StatusCode::NOT_FOUND {
+        let mut values: Vec<String> = if current.status() == wafi_http_types::StatusCode::NOT_FOUND
+        {
             Vec::new()
         } else {
             let body: wafi_common::json::Value = current.error_for_status()?.json().await?;
@@ -1109,11 +1110,11 @@ mod dns_tests {
                 get(
                     |State(r): State<Records>,
                      UrlPath(name): UrlPath<String>,
-                     headers: http::HeaderMap| async move {
+                     headers: wafi_http_types::HeaderMap| async move {
                         assert_eq!(headers["authorization"], "Bearer t0ken");
                         match r.lock().unwrap().get(&name) {
                             Some(v) => wafi_http::router::Json(v.clone()).into_response(),
-                            None => http::StatusCode::NOT_FOUND.into_response(),
+                            None => wafi_http_types::StatusCode::NOT_FOUND.into_response(),
                         }
                     },
                 )
@@ -1179,7 +1180,7 @@ mod dns_tests {
                 "/zones/z1/dns_records",
                 post(
                     |State(r): State<Records>,
-                     headers: http::HeaderMap,
+                     headers: wafi_http_types::HeaderMap,
                      wafi_http::router::Json(body): wafi_http::router::Json<
                         wafi_common::json::Value,
                     >| async move {
@@ -1279,13 +1280,13 @@ mod issuance_tests {
         .is_ok()
     }
 
-    type Reply = http::Response<wafi_http::Body>;
+    type Reply = wafi_http_types::Response<wafi_http::Body>;
 
     fn reply(ca: &mut Ca, status: u16, extra: &[(&str, String)], body: String) -> Reply {
         ca.next_nonce += 1;
         let nonce = format!("nonce-{}", ca.next_nonce);
         ca.nonces.insert(nonce.clone());
-        let mut response = http::Response::builder()
+        let mut response = wafi_http_types::Response::builder()
             .status(status)
             .header("replay-nonce", nonce);
         for (k, v) in extra {
@@ -1313,14 +1314,14 @@ mod issuance_tests {
         // Boulder refuse one without (found by scripts/acme-pebble-check.sh).
         let agent = req
             .headers()
-            .get(http::header::USER_AGENT)
+            .get(wafi_http_types::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(
             agent.starts_with("wafi-gateway/"),
             "User-Agent {agent:?} on {path}"
         );
-        let body = http_body_util::BodyExt::collect(req.into_body())
+        let body = wafi_http_types::body::util::BodyExt::collect(req.into_body())
             .await
             .unwrap()
             .to_bytes();
@@ -1336,7 +1337,7 @@ mod issuance_tests {
         if path == "/nonce" {
             return reply(ca_state, 200, &[], String::new());
         }
-        assert_eq!(method, http::Method::POST, "{path}");
+        assert_eq!(method, wafi_http_types::Method::POST, "{path}");
         // The JWS.
         let jws: Value = wafi_common::json::from_slice(&body).unwrap();
         let protected_b64 = jws["protected"].as_str().unwrap();

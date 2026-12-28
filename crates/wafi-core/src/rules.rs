@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use wafi_http::router::middleware::Next;
 use wafi_http::router::{ConnectInfo, Request, State};
 use wafi_http::router::{IntoResponse, Response};
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 
 use crate::config::{Cors, HeaderOps, HeaderRules, Redirect, Rewrite};
 use crate::ext::Gateway;
@@ -828,10 +828,10 @@ async fn apply_site_rules(
 }
 
 /// `uri` with a new path and query.
-fn rewrite_uri(uri: &http::Uri, target: &str) -> Option<http::Uri> {
+fn rewrite_uri(uri: &wafi_http_types::Uri, target: &str) -> Option<wafi_http_types::Uri> {
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = Some(target.parse().ok()?);
-    http::Uri::from_parts(parts).ok()
+    wafi_http_types::Uri::from_parts(parts).ok()
 }
 
 /// The request header changes of a site and route, for a request going to

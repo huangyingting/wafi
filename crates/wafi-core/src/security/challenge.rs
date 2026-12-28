@@ -173,9 +173,9 @@ impl Challenger {
 }
 
 /// The clearance cookie's value in a request, if present.
-pub fn cookie_value(headers: &http::HeaderMap) -> Option<&str> {
+pub fn cookie_value(headers: &wafi_http_types::HeaderMap) -> Option<&str> {
     headers
-        .get_all(http::header::COOKIE)
+        .get_all(wafi_http_types::header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn helpers() {
-        let mut h = http::HeaderMap::new();
+        let mut h = wafi_http_types::HeaderMap::new();
         h.insert(
             "cookie",
             "a=1; wafi_clearance=123.abc; b=2".parse().unwrap(),

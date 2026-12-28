@@ -3,7 +3,7 @@
 //! [`serve_connection`] runs one QUIC connection: it opens WaFi's control
 //! stream (SETTINGS first), reads the peer's control, QPACK encoder and
 //! decoder streams, and turns each request stream into an
-//! `http::Request<Body>` for `handler`, writing the response back as
+//! `wafi_http_types::Request<Body>` for `handler`, writing the response back as
 //! HEADERS, DATA and trailing HEADERS frames. The codecs are
 //! `crate::proto::h3`; the field rules every HTTP version shares are
 //! `crate::semantics`.
@@ -35,10 +35,10 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
-use http::{HeaderMap, Method, Request, Response, StatusCode};
-use http_body::Body as HttpBody;
-use http_body_util::BodyExt;
 use tokio::sync::watch;
+use wafi_http_types::body::Body as HttpBody;
+use wafi_http_types::body::util::BodyExt;
+use wafi_http_types::{HeaderMap, Method, Request, Response, StatusCode};
 
 use crate::Body;
 use crate::proto::h3::code::*;
@@ -1108,7 +1108,7 @@ async fn request<F, Fut, B>(
     let mut req = Request::new(body);
     *req.method_mut() = head.method;
     *req.uri_mut() = head.uri;
-    *req.version_mut() = http::Version::HTTP_3;
+    *req.version_mut() = wafi_http_types::Version::HTTP_3;
     *req.headers_mut() = head.headers;
     let response = tokio::select! {
         biased;
@@ -1217,12 +1217,12 @@ async fn send_error(
 ) -> Result<(), String> {
     let mut headers = HeaderMap::new();
     headers.insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("text/plain; charset=utf-8"),
+        wafi_http_types::header::CONTENT_TYPE,
+        wafi_http_types::HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     headers.insert(
-        http::header::CONTENT_LENGTH,
-        http::HeaderValue::from(msg.len()),
+        wafi_http_types::header::CONTENT_LENGTH,
+        wafi_http_types::HeaderValue::from(msg.len()),
     );
     let mut out = Vec::new();
     encode_headers_frame(Some(status), &headers, false, &mut out);
@@ -1239,8 +1239,11 @@ mod tests {
     #[test]
     fn response_headers_drop_connection_specific_fields() {
         let mut h = HeaderMap::new();
-        h.insert("connection", http::HeaderValue::from_static("close"));
-        h.insert("x-kept", http::HeaderValue::from_static("1"));
+        h.insert(
+            "connection",
+            wafi_http_types::HeaderValue::from_static("close"),
+        );
+        h.insert("x-kept", wafi_http_types::HeaderValue::from_static("1"));
         let mut out = Vec::new();
         encode_headers_frame(Some(StatusCode::OK), &h, false, &mut out);
         let fh = frame::decode_header(&out).unwrap();
@@ -1261,8 +1264,14 @@ mod tests {
     #[test]
     fn trailers_drop_forbidden_fields() {
         let mut h = HeaderMap::new();
-        h.insert("content-length", http::HeaderValue::from_static("5"));
-        h.insert("x-checksum", http::HeaderValue::from_static("abc"));
+        h.insert(
+            "content-length",
+            wafi_http_types::HeaderValue::from_static("5"),
+        );
+        h.insert(
+            "x-checksum",
+            wafi_http_types::HeaderValue::from_static("abc"),
+        );
         let mut out = Vec::new();
         encode_headers_frame(None, &h, true, &mut out);
         let fh = frame::decode_header(&out).unwrap();

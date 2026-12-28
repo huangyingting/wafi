@@ -17,10 +17,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_core::Stream;
-use http::header::{HeaderName, HeaderValue};
-use http::{HeaderMap, Method, StatusCode, Uri, header};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use wafi_http_types::header::{HeaderName, HeaderValue};
+use wafi_http_types::{HeaderMap, Method, StatusCode, Uri, header};
 
 use crate::body::{Body, to_bytes};
 use crate::buf::ConnBuf;
@@ -29,10 +29,10 @@ use crate::server::h2::{H2ServerConfig, NoopH2Hooks};
 use crate::sse::{Event, Sse};
 
 /// HTTP request with WaFi's zero-boxing [`Body`].
-pub type Request<T = Body> = http::Request<T>;
+pub type Request<T = Body> = wafi_http_types::Request<T>;
 
 /// HTTP response with WaFi's zero-boxing [`Body`].
-pub type Response<T = Body> = http::Response<T>;
+pub type Response<T = Body> = wafi_http_types::Response<T>;
 
 /// Heap-allocated `Send` future returned by type-erased route endpoints.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -77,14 +77,14 @@ impl IntoResponse for Response {
 impl IntoResponse for Body {
     #[inline]
     fn into_response(self) -> Response {
-        http::Response::new(self)
+        wafi_http_types::Response::new(self)
     }
 }
 
 impl IntoResponse for () {
     #[inline]
     fn into_response(self) -> Response {
-        http::Response::new(Body::empty())
+        wafi_http_types::Response::new(Body::empty())
     }
 }
 
@@ -98,7 +98,7 @@ impl IntoResponse for Infallible {
 impl IntoResponse for StatusCode {
     #[inline]
     fn into_response(self) -> Response {
-        let mut resp = http::Response::new(Body::empty());
+        let mut resp = wafi_http_types::Response::new(Body::empty());
         *resp.status_mut() = self;
         resp
     }
@@ -107,7 +107,7 @@ impl IntoResponse for StatusCode {
 impl IntoResponse for &'static str {
     #[inline]
     fn into_response(self) -> Response {
-        let mut resp = http::Response::new(Body::from(self));
+        let mut resp = wafi_http_types::Response::new(Body::from(self));
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -119,7 +119,7 @@ impl IntoResponse for &'static str {
 impl IntoResponse for String {
     #[inline]
     fn into_response(self) -> Response {
-        let mut resp = http::Response::new(Body::from(self));
+        let mut resp = wafi_http_types::Response::new(Body::from(self));
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -131,7 +131,7 @@ impl IntoResponse for String {
 impl IntoResponse for &'static [u8] {
     #[inline]
     fn into_response(self) -> Response {
-        let mut resp = http::Response::new(Body::from(self));
+        let mut resp = wafi_http_types::Response::new(Body::from(self));
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
@@ -143,7 +143,7 @@ impl IntoResponse for &'static [u8] {
 impl IntoResponse for Vec<u8> {
     #[inline]
     fn into_response(self) -> Response {
-        let mut resp = http::Response::new(Body::from(self));
+        let mut resp = wafi_http_types::Response::new(Body::from(self));
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
@@ -155,7 +155,7 @@ impl IntoResponse for Vec<u8> {
 impl IntoResponse for Bytes {
     #[inline]
     fn into_response(self) -> Response {
-        let mut resp = http::Response::new(Body::from(self));
+        let mut resp = wafi_http_types::Response::new(Body::from(self));
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
@@ -278,7 +278,7 @@ impl<T: Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
         match wafi_common::json::to_vec(&self.0) {
             Ok(bytes) => {
-                let mut resp = http::Response::new(Body::from(bytes));
+                let mut resp = wafi_http_types::Response::new(Body::from(bytes));
                 resp.headers_mut().insert(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),
@@ -338,7 +338,10 @@ struct InvalidPathParam;
 
 /// Extract a value from request head parts without consuming the body.
 pub trait FromRequestParts<S>: Sized {
-    fn from_request_parts(parts: &mut http::request::Parts, state: &S) -> Result<Self, Response>;
+    fn from_request_parts(
+        parts: &mut wafi_http_types::request::Parts,
+        state: &S,
+    ) -> Result<Self, Response>;
 }
 
 /// Extract a value from the full [`Request`] (including the body).
@@ -359,7 +362,10 @@ where
     Inner: FromRef<S>,
 {
     #[inline]
-    fn from_request_parts(_parts: &mut http::request::Parts, state: &S) -> Result<Self, Response> {
+    fn from_request_parts(
+        _parts: &mut wafi_http_types::request::Parts,
+        state: &S,
+    ) -> Result<Self, Response> {
         Ok(State(Inner::from_ref(state)))
     }
 }
@@ -369,7 +375,10 @@ where
     T: Clone + Send + Sync + 'static,
 {
     #[inline]
-    fn from_request_parts(parts: &mut http::request::Parts, _state: &S) -> Result<Self, Response> {
+    fn from_request_parts(
+        parts: &mut wafi_http_types::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Response> {
         parts
             .extensions
             .get::<ConnectInfo<T>>()
@@ -385,7 +394,10 @@ where
     T: Clone + Send + Sync + 'static,
 {
     #[inline]
-    fn from_request_parts(parts: &mut http::request::Parts, _state: &S) -> Result<Self, Response> {
+    fn from_request_parts(
+        parts: &mut wafi_http_types::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Response> {
         parts
             .extensions
             .get::<T>()
@@ -397,21 +409,30 @@ where
 
 impl<S> FromRequestParts<S> for HeaderMap {
     #[inline]
-    fn from_request_parts(parts: &mut http::request::Parts, _state: &S) -> Result<Self, Response> {
+    fn from_request_parts(
+        parts: &mut wafi_http_types::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Response> {
         Ok(parts.headers.clone())
     }
 }
 
 impl<S> FromRequestParts<S> for Method {
     #[inline]
-    fn from_request_parts(parts: &mut http::request::Parts, _state: &S) -> Result<Self, Response> {
+    fn from_request_parts(
+        parts: &mut wafi_http_types::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Response> {
         Ok(parts.method.clone())
     }
 }
 
 impl<S> FromRequestParts<S> for Uri {
     #[inline]
-    fn from_request_parts(parts: &mut http::request::Parts, _state: &S) -> Result<Self, Response> {
+    fn from_request_parts(
+        parts: &mut wafi_http_types::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Response> {
         Ok(parts.uri.clone())
     }
 }
@@ -420,7 +441,10 @@ impl<S, T> FromRequestParts<S> for Path<T>
 where
     T: FromStr,
 {
-    fn from_request_parts(parts: &mut http::request::Parts, _state: &S) -> Result<Self, Response> {
+    fn from_request_parts(
+        parts: &mut wafi_http_types::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Response> {
         let Some(params) = parts.extensions.get::<PathParams>() else {
             return Err((StatusCode::BAD_REQUEST, "missing path parameter").into_response());
         };
@@ -437,7 +461,10 @@ impl<S, T> FromRequestParts<S> for Query<T>
 where
     T: DeserializeOwned,
 {
-    fn from_request_parts(parts: &mut http::request::Parts, _state: &S) -> Result<Self, Response> {
+    fn from_request_parts(
+        parts: &mut wafi_http_types::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Response> {
         let query = parts.uri.query().unwrap_or("");
         wafi_common::form::from_str(query)
             .map(Query)
@@ -642,7 +669,7 @@ macro_rules! impl_handler {
                             Err(resp) => return resp,
                         };
                     )*
-                    let req = http::Request::from_parts(parts, body);
+                    let req = wafi_http_types::Request::from_parts(parts, body);
                     let $last = match $last::from_request(req, &state).await {
                         Ok(v) => v,
                         Err(resp) => return resp,
@@ -1010,7 +1037,7 @@ pub mod middleware {
                                 Err(resp) => return resp,
                             };
                         )+
-                        let req = http::Request::from_parts(parts, body);
+                        let req = wafi_http_types::Request::from_parts(parts, body);
                         self($($ty,)+ req, next).await.into_response()
                     })
                 }
@@ -1391,13 +1418,13 @@ type LayerWrapFn = Arc<dyn Fn(Endpoint) -> Endpoint + Send + Sync>;
 fn strip_head_body(resp: Response) -> Response {
     let (mut parts, body) = resp.into_parts();
     if !parts.headers.contains_key(header::CONTENT_LENGTH)
-        && let Some(len) = http_body::Body::size_hint(&body).exact()
+        && let Some(len) = wafi_http_types::body::Body::size_hint(&body).exact()
     {
         parts
             .headers
             .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     }
-    http::Response::from_parts(parts, Body::empty())
+    wafi_http_types::Response::from_parts(parts, Body::empty())
 }
 
 /// Either an already-stateless pre-compiled [`Endpoint`] (zero per-request
@@ -1906,12 +1933,12 @@ where
                                 let router = router.clone();
                                 async move {
                                     let (parts, h2_body) = req.into_parts();
-                                    let body = if http_body::Body::is_end_stream(&h2_body) {
+                                    let body = if wafi_http_types::body::Body::is_end_stream(&h2_body) {
                                         Body::empty()
                                     } else {
                                         Body::new(h2_body)
                                     };
-                                    let mut req = http::Request::from_parts(parts, body);
+                                    let mut req = wafi_http_types::Request::from_parts(parts, body);
                                     req.extensions_mut().insert(ConnectInfo(peer));
                                     router.call(req).await
                                 }
@@ -1930,7 +1957,7 @@ where
                                 async move {
                                     let (parts, server_body) = req.into_parts();
                                     let mut req =
-                                        http::Request::from_parts(parts, Body::from(server_body));
+                                        wafi_http_types::Request::from_parts(parts, Body::from(server_body));
                                     req.extensions_mut().insert(ConnectInfo(peer));
                                     router.call(req).await
                                 }

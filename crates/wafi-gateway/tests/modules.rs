@@ -6,13 +6,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use http::HeaderMap;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_core::config::Config;
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build_parts};
+use wafi_http_types::HeaderMap;
 
 async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -23,7 +23,7 @@ async fn serve(router: wafi_http::router::Router) -> SocketAddr {
 
 /// Echoes the request it got.
 async fn upstream() -> SocketAddr {
-    let echo = |uri: http::Uri, headers: HeaderMap| async move {
+    let echo = |uri: wafi_http_types::Uri, headers: HeaderMap| async move {
         let h: wafi_common::json::Map = headers
             .iter()
             .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))

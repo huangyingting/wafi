@@ -23,6 +23,6 @@ mimalloc = { version = "0.1", default-features = false }
 [dev-dependencies]
 wafi-common.workspace = true
 wafi-http.workspace = true
-http.workspace = true
+wafi-http-types.workspace = true
 reqwest.workspace = true
 tokio.workspace = true

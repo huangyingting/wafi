@@ -31,3 +31,12 @@ pub mod verifier;
 pub mod ws;
 
 pub use body::{Body, Error};
+
+/// The HTTP message model (crate `wafi-http-types`: request, response, URI,
+/// headers, method, status, version, extensions, and the body traits under
+/// `types::body`), re-exported so most crates need only `wafi-http`.
+pub use wafi_http_types as types;
+pub use wafi_http_types::{
+    Extensions, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
+    Version, header, uri,
+};

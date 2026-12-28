@@ -8,11 +8,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use http::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header};
 use tokio::time::timeout;
 use wafi_http::router::middleware::Next;
 use wafi_http::router::{ConnectInfo, Request, State};
 use wafi_http::router::{IntoResponse, Response};
+use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header};
 
 use crate::App;
 use crate::ext::{
@@ -292,7 +292,7 @@ async fn solve_challenge(app: &App, ctx: &RequestContext, req: Request) -> Respo
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let body = if parts.method == http::Method::POST {
+    let body = if parts.method == wafi_http_types::Method::POST {
         timeout(
             std::time::Duration::from_secs(10),
             wafi_http::body::to_bytes(body, 4096),
@@ -460,10 +460,10 @@ where
     response
 }
 
-const X_WAFI_PRINCIPAL: http::header::HeaderName =
-    http::header::HeaderName::from_static(PRINCIPAL_HEADER);
-const X_WAFI_PRINCIPAL_NAME: http::header::HeaderName =
-    http::header::HeaderName::from_static(PRINCIPAL_NAME_HEADER);
+const X_WAFI_PRINCIPAL: wafi_http_types::header::HeaderName =
+    wafi_http_types::header::HeaderName::from_static(PRINCIPAL_HEADER);
+const X_WAFI_PRINCIPAL_NAME: wafi_http_types::header::HeaderName =
+    wafi_http_types::header::HeaderName::from_static(PRINCIPAL_NAME_HEADER);
 
 enum FastGuard {
     Pass {
@@ -707,7 +707,7 @@ fn record_post_response(
     discover: &Option<Arc<crate::api::SiteApi>>,
     seen: &Option<(String, Option<String>)>,
     observe: bool,
-    method: &http::Method,
+    method: &wafi_http_types::Method,
     path: &str,
     status: u16,
 ) {
@@ -1372,7 +1372,7 @@ fn refused(
 /// The edge guard, filters, and handlers must agree on this, or a request
 /// could fall between their WAF/filter phases.
 pub fn declares_body(headers: &HeaderMap, body: &wafi_http::Body) -> bool {
-    if !http_body::Body::is_end_stream(body) {
+    if !wafi_http_types::body::Body::is_end_stream(body) {
         return true;
     }
     if headers.contains_key(header::TRANSFER_ENCODING) {

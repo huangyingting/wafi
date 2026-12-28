@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use http::header::HeaderValue;
 use wafi_common::actuator::{ActuatorError, DesiredRequest, StatesResponse};
+use wafi_http_types::header::HeaderValue;
 
 use crate::config::validate_service_url;
 
@@ -102,7 +102,7 @@ impl ActuatorClient {
             .await
             .map_err(|e| PushError::Other(e.into()))?;
         let status = resp.status();
-        if status == http::StatusCode::CONFLICT {
+        if status == wafi_http_types::StatusCode::CONFLICT {
             let body = resp
                 .json::<ActuatorError>()
                 .await

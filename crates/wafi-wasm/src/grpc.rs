@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use http_body_util::BodyExt;
 use tokio::sync::mpsc;
+use wafi_http_types::body::util::BodyExt;
 
 use crate::abi::Pairs;
 
@@ -108,19 +108,19 @@ async fn run(
         .map_err(|e| (code::INTERNAL, format!("upstream URL: {e}")))?;
     let path = format!("/{}/{}", request.service, request.method);
     let origin = base_url.origin();
-    let base: http::Uri = origin
+    let base: wafi_http_types::Uri = origin
         .parse()
         .map_err(|e| (code::INTERNAL, format!("upstream URL: {e}")))?;
     let authority = base
         .authority()
         .ok_or_else(|| (code::INTERNAL, "upstream URL missing authority".into()))?;
-    let uri = http::Uri::builder()
+    let uri = wafi_http_types::Uri::builder()
         .scheme(base_url.scheme())
         .authority(authority.as_str())
         .path_and_query(path.as_str())
         .build()
         .map_err(|e| (code::INTERNAL, format!("method path: {e}")))?;
-    let mut builder = http::Request::post(uri)
+    let mut builder = wafi_http_types::Request::post(uri)
         .header("content-type", "application/grpc")
         .header("te", "trailers");
     if let Some(timeout) = request.timeout {
@@ -128,10 +128,10 @@ async fn run(
     }
     for (k, v) in request.metadata.iter().filter(|(k, _)| !k.starts_with(':')) {
         if let (Ok(name), Ok(value)) = (
-            http::HeaderName::from_bytes(k.as_bytes()),
-            http::HeaderValue::from_bytes(v),
+            wafi_http_types::HeaderName::from_bytes(k.as_bytes()),
+            wafi_http_types::HeaderValue::from_bytes(v),
         ) && !crate::is_forbidden_plugin_call_header(&name)
-            && name != http::header::CONTENT_TYPE
+            && name != wafi_http_types::header::CONTENT_TYPE
         {
             builder = builder.header(name, value);
         }
@@ -252,7 +252,7 @@ async fn run(
             .await
             .map_err(|e| unavailable(anyhow!(e)))?;
         let (parts, mut body) = response.into_parts();
-        if parts.status != http::StatusCode::OK {
+        if parts.status != wafi_http_types::StatusCode::OK {
             return Err((
                 code::UNAVAILABLE,
                 format!("HTTP status {} from the upstream", parts.status),
@@ -264,7 +264,7 @@ async fn run(
         }
         events(GrpcEvent::InitialMetadata(pairs(&parts.headers)));
         let mut buffer = BytesMut::new();
-        let mut trailers = http::HeaderMap::new();
+        let mut trailers = wafi_http_types::HeaderMap::new();
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| unavailable(anyhow!(e)))?;
             match frame.into_data() {
@@ -329,7 +329,7 @@ fn unframe(buffer: &mut BytesMut) -> Result<Option<Vec<u8>>, Status> {
     Ok(Some(buffer.split_to(len).to_vec()))
 }
 
-fn status_of(headers: &http::HeaderMap) -> Option<Status> {
+fn status_of(headers: &wafi_http_types::HeaderMap) -> Option<Status> {
     let code = headers.get("grpc-status")?.to_str().ok()?.parse().ok()?;
     let message = headers
         .get("grpc-message")
@@ -339,7 +339,7 @@ fn status_of(headers: &http::HeaderMap) -> Option<Status> {
     Some((code, message))
 }
 
-fn pairs(headers: &http::HeaderMap) -> Pairs {
+fn pairs(headers: &wafi_http_types::HeaderMap) -> Pairs {
     headers
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))

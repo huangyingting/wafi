@@ -16,11 +16,11 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use bytes::Bytes;
-use http::header::{self, HeaderMap, HeaderValue};
-use http::{Method, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use wafi_common::tools::http_date;
 use wafi_http::router::Response;
+use wafi_http_types::header::{self, HeaderMap, HeaderValue};
+use wafi_http_types::{Method, StatusCode};
 
 /// Files up to this size are read at once; larger ones are streamed in
 /// pieces of it.
@@ -194,7 +194,7 @@ async fn respond(method: &Method, headers: &HeaderMap, mut found: Found) -> Resp
     let not_modified = !headers.contains_key(header::IF_NONE_MATCH)
         && matches!((modified, date(header::IF_MODIFIED_SINCE)), (Some(m), Some(since)) if m <= since);
 
-    let mut response = http::Response::new(wafi_http::Body::empty());
+    let mut response = wafi_http_types::Response::new(wafi_http::Body::empty());
     let out = response.headers_mut();
     out.insert(
         header::CONTENT_TYPE,
@@ -412,7 +412,7 @@ pub(crate) fn quality(headers: &HeaderMap, coding: &str) -> f32 {
 }
 
 fn status(code: StatusCode) -> Response {
-    let mut response = http::Response::new(wafi_http::Body::empty());
+    let mut response = wafi_http_types::Response::new(wafi_http::Body::empty());
     *response.status_mut() = code;
     response
 }
@@ -541,7 +541,7 @@ mod tests {
                     .serve(&Method::GET, path, None, &HeaderMap::new())
                     .await;
                 let status = r.status();
-                let body = http_body_util::BodyExt::collect(r.into_body())
+                let body = wafi_http_types::body::util::BodyExt::collect(r.into_body())
                     .await
                     .unwrap()
                     .to_bytes();
@@ -587,7 +587,7 @@ mod tests {
             .await;
         assert_eq!(r.headers()[header::CONTENT_LENGTH], "300000");
         let last_modified = r.headers()[header::LAST_MODIFIED].clone();
-        let body = http_body_util::BodyExt::collect(r.into_body())
+        let body = wafi_http_types::body::util::BodyExt::collect(r.into_body())
             .await
             .unwrap()
             .to_bytes();
@@ -604,7 +604,7 @@ mod tests {
             r.headers()[header::CONTENT_RANGE],
             "bytes 100000-200001/300000"
         );
-        let body = http_body_util::BodyExt::collect(r.into_body())
+        let body = wafi_http_types::body::util::BodyExt::collect(r.into_body())
             .await
             .unwrap()
             .to_bytes();

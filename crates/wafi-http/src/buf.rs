@@ -353,7 +353,7 @@ impl ConnBuf {
         polled
     }
 
-    /// Poll-based version of [`Self::read_more`] for `http_body::Body::poll_frame`
+    /// Poll-based version of [`Self::read_more`] for `wafi_http_types::body::Body::poll_frame`
     /// and custom connection state machines (zero stack buffer zeroing, zero unsafe).
     #[inline]
     pub fn poll_read_more<R: AsyncRead + Unpin>(

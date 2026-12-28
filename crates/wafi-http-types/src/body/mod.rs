@@ -1,14 +1,15 @@
-//! The HTTP body trait of WaFi: [`Body`], its [`Frame`]s and [`SizeHint`].
+//! The HTTP body trait of WaFi: [`Body`], its [`Frame`]s and [`SizeHint`],
+//! with the ready-made bodies and combinators in [`util`].
 //!
-//! It replaces the `http-body` crate (1.x), whose `Frame::trailers` carries
-//! the `http` crate's `HeaderMap`, which WaFi replaced with its own
-//! (`wafi-http-types`; issue #136). The API is `http-body`'s, so the
-//! workspace depends on this crate under the name `http-body` and call
-//! sites do not change; behaviour is the same, checked against the original
-//! in `tests/`.
+//! It replaced the `http-body` crate (1.x), whose `Frame::trailers` carries
+//! the `http` crate's `HeaderMap` (issue #136); first as the crate
+//! `wafi-http-body`, now a module of the message model. The API is
+//! `http-body`'s and the behaviour the same, checked against the original
+//! in `tests/body_differential.rs`.
 
 mod frame;
 mod size_hint;
+pub mod util;
 
 use std::convert::Infallible;
 use std::ops::DerefMut;
@@ -17,8 +18,8 @@ use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes};
 
-pub use crate::frame::Frame;
-pub use crate::size_hint::SizeHint;
+pub use self::frame::Frame;
+pub use self::size_hint::SizeHint;
 
 /// A body: a stream of [`Frame`]s (data chunks, then possibly trailers),
 /// polled one at a time.
@@ -112,7 +113,7 @@ impl<T: Body + Unpin + ?Sized> Body for Box<T> {
     }
 }
 
-impl<B: Body> Body for http::Request<B> {
+impl<B: Body> Body for crate::Request<B> {
     type Data = B::Data;
     type Error = B::Error;
 
@@ -124,7 +125,7 @@ impl<B: Body> Body for http::Request<B> {
         // never moved, and `body_mut` returns the field in place, so the
         // body stays pinned for as long as the request does.
         #[allow(unsafe_code)]
-        let body = unsafe { self.map_unchecked_mut(http::Request::body_mut) };
+        let body = unsafe { self.map_unchecked_mut(crate::Request::body_mut) };
         body.poll_frame(cx)
     }
 
@@ -137,7 +138,7 @@ impl<B: Body> Body for http::Request<B> {
     }
 }
 
-impl<B: Body> Body for http::Response<B> {
+impl<B: Body> Body for crate::Response<B> {
     type Data = B::Data;
     type Error = B::Error;
 
@@ -147,7 +148,7 @@ impl<B: Body> Body for http::Response<B> {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         // SAFETY: as for `Request`: the body field projected in place.
         #[allow(unsafe_code)]
-        let body = unsafe { self.map_unchecked_mut(http::Response::body_mut) };
+        let body = unsafe { self.map_unchecked_mut(crate::Response::body_mut) };
         body.poll_frame(cx)
     }
 
@@ -231,12 +232,12 @@ mod tests {
 
     #[test]
     fn requests_and_responses_forward_to_their_body() {
-        let req = http::Request::new(String::from("xyz"));
+        let req = crate::Request::new(String::from("xyz"));
         assert_eq!(req.size_hint().exact(), Some(3));
         let mut req = Box::pin(req);
         assert!(matches!(poll(&mut req), Poll::Ready(Some(Ok(_)))));
         assert!(req.is_end_stream());
-        let mut resp = Box::pin(http::Response::new(String::new()));
+        let mut resp = Box::pin(crate::Response::new(String::new()));
         assert!(resp.is_end_stream());
         assert!(matches!(poll(&mut resp), Poll::Ready(None)));
     }

@@ -4,11 +4,11 @@ use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::HeaderMap;
+use crate::body::{Body, Frame};
 use bytes::{Buf, Bytes};
-use http::HeaderMap;
-use http_body::{Body, Frame};
 
-use crate::util::BufList;
+use crate::body::util::buf_list::BufList;
 
 /// The data and trailers of a body that has ended. It is a body itself,
 /// which gives its data back frame by frame, then the trailers.

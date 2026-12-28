@@ -1,6 +1,6 @@
 //! Zero-allocation offset-based HTTP headers and O(1) known-header lookup.
 //!
-//! Instead of hashing every header name into `http::HeaderMap` on the wire
+//! Instead of hashing every header name into `wafi_http_types::HeaderMap` on the wire
 //! path, headers are recorded as `(name_off, name_len, val_off, val_len)`
 //! spans into the connection's read buffer, together with a pre-resolved
 //! `KnownHeader` tag and an O(1) index array for hot headers.
@@ -216,11 +216,11 @@ impl KnownHeader {
         )
     }
 
-    /// Pre-built `http::HeaderName` for known headers, avoiding redundant
+    /// Pre-built `wafi_http_types::HeaderName` for known headers, avoiding redundant
     /// `HeaderName::from_bytes` lowercasing/parsing on the hot path.
     #[inline]
-    pub fn to_header_name(self) -> Option<http::header::HeaderName> {
-        use http::header::{self, HeaderName};
+    pub fn to_header_name(self) -> Option<wafi_http_types::header::HeaderName> {
+        use wafi_http_types::header::{self, HeaderName};
         Some(match self {
             Self::Host => header::HOST,
             Self::ContentLength => header::CONTENT_LENGTH,
@@ -381,32 +381,42 @@ impl ParsedHeaders {
         block: &bytes::Bytes,
         base: usize,
         h: &RawHeader,
-    ) -> Result<http::header::HeaderValue, http::header::InvalidHeaderValue> {
+    ) -> Result<wafi_http_types::header::HeaderValue, wafi_http_types::header::InvalidHeaderValue>
+    {
         let start = h.val_off as usize - base;
-        http::header::HeaderValue::from_maybe_shared(block.slice(start..start + h.val_len as usize))
+        wafi_http_types::header::HeaderValue::from_maybe_shared(
+            block.slice(start..start + h.val_len as usize),
+        )
     }
 
-    /// Convert parsed wire headers into an `http::HeaderMap` (used at the
+    /// Convert parsed wire headers into an `wafi_http_types::HeaderMap` (used at the
     /// adapter boundary for `axum`/WAF layers that still expect `HeaderMap`).
-    pub fn to_header_map(&self, buf: &[u8]) -> Result<http::HeaderMap, http::Error> {
+    pub fn to_header_map(
+        &self,
+        buf: &[u8],
+    ) -> Result<wafi_http_types::HeaderMap, wafi_http_types::Error> {
         // Pre-size past the 16-slot threshold so downstream `X-Forwarded-*`
         // insertions never trigger the `HeaderMap` 4->8->16->32 resize cascade.
-        let mut map = http::HeaderMap::with_capacity(self.headers.len().saturating_add(6).max(12));
+        let mut map =
+            wafi_http_types::HeaderMap::with_capacity(self.headers.len().saturating_add(6).max(12));
         let (block, base) = self.values_block(buf);
         for h in &self.headers {
             let name = match h.known.to_header_name() {
                 Some(n) => n,
-                None => http::header::HeaderName::from_bytes(h.name(buf))?,
+                None => wafi_http_types::header::HeaderName::from_bytes(h.name(buf))?,
             };
             map.append(name, Self::shared_value(&block, base, h)?);
         }
         Ok(map)
     }
 
-    /// Convert parsed wire headers into an `http::HeaderMap`, omitting RFC 9110
+    /// Convert parsed wire headers into an `wafi_http_types::HeaderMap`, omitting RFC 9110
     /// §7.6.1 hop-by-hop headers and any header nominated by `Connection` in a
     /// single pass (no post-insert `strip_hop_by_hop` hash probes).
-    pub fn to_header_map_stripped(&self, buf: &[u8]) -> Result<http::HeaderMap, http::Error> {
+    pub fn to_header_map_stripped(
+        &self,
+        buf: &[u8],
+    ) -> Result<wafi_http_types::HeaderMap, wafi_http_types::Error> {
         // Check O(1) whether `Connection` nominated any non-hop-by-hop headers
         // (`close` is a connection option, RFC 9112 §9.6, not a header name).
         let has_connection_extras = self.first[KnownHeader::Connection as usize] != u16::MAX
@@ -451,14 +461,15 @@ impl ParsedHeaders {
         let block = bytes::Bytes::from(packed);
 
         // Leave headroom for gateway response security headers without resizing.
-        let mut map = http::HeaderMap::with_capacity(kept.len().saturating_add(4).max(12));
+        let mut map =
+            wafi_http_types::HeaderMap::with_capacity(kept.len().saturating_add(4).max(12));
         for &(idx, off) in &kept {
             let h = &self.headers[idx];
             let name = match h.known.to_header_name() {
                 Some(n) => n,
-                None => http::header::HeaderName::from_bytes(h.name(buf))?,
+                None => wafi_http_types::header::HeaderName::from_bytes(h.name(buf))?,
             };
-            let val = http::header::HeaderValue::from_maybe_shared(
+            let val = wafi_http_types::header::HeaderValue::from_maybe_shared(
                 block.slice(off..off + h.val_len as usize),
             )?;
             map.append(name, val);

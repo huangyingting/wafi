@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
-use http::StatusCode;
 use serde::Deserialize;
 use tokio::sync::Notify;
 use wafi_common::agent::{EvictionNotice, Heartbeat, HeartbeatAck};
 use wafi_common::cli::{Arg, Command};
 use wafi_http::router::{IntoResponse, Json, Response, Router, State, get};
+use wafi_http_types::StatusCode;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

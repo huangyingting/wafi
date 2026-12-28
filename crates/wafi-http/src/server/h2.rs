@@ -31,10 +31,10 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
-use http_body::{Body as HttpBody, Frame as BodyFrame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc, watch};
+use wafi_http_types::body::{Body as HttpBody, Frame as BodyFrame, SizeHint};
+use wafi_http_types::{HeaderMap, Method, Request, Response, StatusCode, Version};
 
 use crate::body::Error as BodyError;
 use crate::buf::{ConnBuf, PooledBuf};

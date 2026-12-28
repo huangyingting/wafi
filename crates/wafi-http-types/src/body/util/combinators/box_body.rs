@@ -4,10 +4,10 @@ use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::body::{Body, Frame, SizeHint};
 use bytes::Buf;
-use http_body::{Body, Frame, SizeHint};
 
-use crate::BodyExt as _;
+use crate::body::util::BodyExt as _;
 
 /// Any `Send + Sync` body, boxed.
 pub struct BoxBody<D, E> {
@@ -99,12 +99,12 @@ impl<D: Buf, E> Body for UnsyncBoxBody<D, E> {
 
 impl<D: Buf + 'static, E> Default for BoxBody<D, E> {
     fn default() -> Self {
-        BoxBody::new(crate::Empty::new().map_err(|never| match never {}))
+        BoxBody::new(crate::body::util::Empty::new().map_err(|never| match never {}))
     }
 }
 
 impl<D: Buf + 'static, E> Default for UnsyncBoxBody<D, E> {
     fn default() -> Self {
-        UnsyncBoxBody::new(crate::Empty::new().map_err(|never| match never {}))
+        UnsyncBoxBody::new(crate::body::util::Empty::new().map_err(|never| match never {}))
     }
 }

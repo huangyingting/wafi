@@ -24,11 +24,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use wafi_common::sharded::ShardedMap;
 use wafi_http::Body;
 use wafi_http::router::Request;
 use wafi_http::router::Response;
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 
 const MAX_VARIANTS: usize = 8;
 /// Stale entries with validators are kept this long for revalidation.
@@ -254,7 +254,7 @@ impl Cache {
         self.bytes.set(self.entries.weight() as i64);
     }
 
-    fn cache_key(host: &str, uri: &http::Uri) -> String {
+    fn cache_key(host: &str, uri: &wafi_http_types::Uri) -> String {
         // Re-encode URI-reserved delimiters (`?`, `#`, `%`, spaces, etc.) after
         // path normalization and separate host/path/query with `\0` so `%3F` in
         // a path can never collide with a real `?` query string and cache keys
@@ -826,7 +826,7 @@ impl FillBody {
     /// The whole body went through: store it.
     /// Everything came: by the stream's end, or by the declared length.
     fn whole(&self) -> bool {
-        http_body::Body::is_end_stream(&self.inner) || self.expected == Some(self.size)
+        wafi_http_types::body::Body::is_end_stream(&self.inner) || self.expected == Some(self.size)
     }
 
     fn complete(&mut self) {
@@ -859,14 +859,15 @@ impl Drop for FillBody {
     }
 }
 
-impl http_body::Body for FillBody {
+impl wafi_http_types::body::Body for FillBody {
     type Data = Bytes;
     type Error = wafi_http::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, wafi_http::Error>>> {
+    ) -> std::task::Poll<Option<Result<wafi_http_types::body::Frame<Bytes>, wafi_http::Error>>>
+    {
         use std::task::Poll;
         let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         match &polled {
@@ -900,7 +901,7 @@ impl http_body::Body for FillBody {
         self.inner.is_end_stream()
     }
 
-    fn size_hint(&self) -> http_body::SizeHint {
+    fn size_hint(&self) -> wafi_http_types::body::SizeHint {
         self.inner.size_hint()
     }
 }
@@ -971,7 +972,7 @@ mod tests {
     }
 
     fn make_req(uri: &str, headers: &[(&str, &str)]) -> Request {
-        let mut b = http::Request::builder()
+        let mut b = wafi_http_types::Request::builder()
             .method(Method::GET)
             .uri(uri)
             .header(header::HOST, "example.test");
@@ -987,14 +988,14 @@ mod tests {
         for uri in ["/a/../secret", "/%73ecret?x=1", "//secret"] {
             let resp = cache
                 .serve(make_req(uri, &[]), false, |_| async {
-                    http::Response::builder()
+                    wafi_http_types::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CACHE_CONTROL, "public, max-age=60")
                         .body(Body::from("secret-data"))
                         .unwrap()
                 })
                 .await;
-            let _ = http_body_util::BodyExt::collect(resp.into_body()).await;
+            let _ = wafi_http_types::body::util::BodyExt::collect(resp.into_body()).await;
         }
         // Canonical path hits immediately before purge.
         let hit = cache
@@ -1013,7 +1014,7 @@ mod tests {
         for uri in ["/secret", "/a/../secret", "/%73ecret?x=1"] {
             let miss = cache
                 .serve(make_req(uri, &[]), false, |_| async {
-                    http::Response::builder()
+                    wafi_http_types::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CACHE_CONTROL, "no-store")
                         .body(Body::from("fresh"))
@@ -1036,7 +1037,7 @@ mod tests {
         // Prime an immediately stale entry (max-age=0 with ETag).
         let first = cache
             .serve(make_req("/doc", &[("x-tenant", "a")]), false, |_| async {
-                http::Response::builder()
+                wafi_http_types::Response::builder()
                     .status(StatusCode::OK)
                     .header(header::ETAG, "\"v1\"")
                     .header(header::CACHE_CONTROL, "public, max-age=0")
@@ -1044,12 +1045,12 @@ mod tests {
                     .unwrap()
             })
             .await;
-        let _ = http_body_util::BodyExt::collect(first.into_body()).await;
+        let _ = wafi_http_types::body::util::BodyExt::collect(first.into_body()).await;
 
         // 304 adds Vary: X-Tenant and extends TTL.
         let reval = cache
             .serve(make_req("/doc", &[("x-tenant", "a")]), false, |_| async {
-                http::Response::builder()
+                wafi_http_types::Response::builder()
                     .status(StatusCode::NOT_MODIFIED)
                     .header(header::CACHE_CONTROL, "public, max-age=60")
                     .header(header::VARY, "X-Tenant")
@@ -1062,7 +1063,7 @@ mod tests {
         // Tenant B must NOT hit Tenant A's refreshed entry after Vary updated.
         let tenant_b = cache
             .serve(make_req("/doc", &[("x-tenant", "b")]), false, |_| async {
-                http::Response::builder()
+                wafi_http_types::Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CACHE_CONTROL, "no-store")
                     .body(Body::from("body-b"))
@@ -1079,7 +1080,7 @@ mod tests {
         // Now prime a stale entry and revalidate with multi-header Cache-Control: private.
         let stale = cache
             .serve(make_req("/priv", &[]), false, |_| async {
-                http::Response::builder()
+                wafi_http_types::Response::builder()
                     .status(StatusCode::OK)
                     .header(header::ETAG, "\"p1\"")
                     .header(header::CACHE_CONTROL, "public, max-age=0")
@@ -1087,11 +1088,11 @@ mod tests {
                     .unwrap()
             })
             .await;
-        let _ = http_body_util::BodyExt::collect(stale.into_body()).await;
+        let _ = wafi_http_types::body::util::BodyExt::collect(stale.into_body()).await;
 
         let reval_priv = cache
             .serve(make_req("/priv", &[]), false, |_| async {
-                http::Response::builder()
+                wafi_http_types::Response::builder()
                     .status(StatusCode::NOT_MODIFIED)
                     .header(header::CACHE_CONTROL, "max-age=60")
                     .header(header::CACHE_CONTROL, "private")
@@ -1104,7 +1105,7 @@ mod tests {
         // Entry must have been evicted so the next caller misses.
         let after = cache
             .serve(make_req("/priv", &[]), false, |_| async {
-                http::Response::builder()
+                wafi_http_types::Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CACHE_CONTROL, "no-store")
                     .body(Body::from("now-private"))
@@ -1121,21 +1122,33 @@ mod tests {
 
     #[tokio::test]
     async fn pass7_wave7a2_7a3_cache_key_encoding_purge_and_upgrade_bypass() {
-        let k_encoded_q = Cache::cache_key("example.test", &"/a%3Fb".parse::<http::Uri>().unwrap());
-        let k_real_q = Cache::cache_key("example.test", &"/a?b".parse::<http::Uri>().unwrap());
+        let k_encoded_q = Cache::cache_key(
+            "example.test",
+            &"/a%3Fb".parse::<wafi_http_types::Uri>().unwrap(),
+        );
+        let k_real_q = Cache::cache_key(
+            "example.test",
+            &"/a?b".parse::<wafi_http_types::Uri>().unwrap(),
+        );
         assert_ne!(
             k_encoded_q, k_real_q,
             "percent-encoded '?' in path must not collide with real query string"
         );
-        let k_pct = Cache::cache_key("example.test", &"/a%252Fb".parse::<http::Uri>().unwrap());
-        let k_slash = Cache::cache_key("example.test", &"/a%2Fb".parse::<http::Uri>().unwrap());
+        let k_pct = Cache::cache_key(
+            "example.test",
+            &"/a%252Fb".parse::<wafi_http_types::Uri>().unwrap(),
+        );
+        let k_slash = Cache::cache_key(
+            "example.test",
+            &"/a%2Fb".parse::<wafi_http_types::Uri>().unwrap(),
+        );
         assert_ne!(k_pct, k_slash, "double-encoded percent must stay distinct");
 
         let cache = test_cache();
 
         // Populate /a and /b; drain bodies so tee stream commits entries.
         for path in ["/a", "/b"] {
-            let req = http::Request::builder()
+            let req = wafi_http_types::Request::builder()
                 .method(Method::GET)
                 .uri(path)
                 .header(header::HOST, "site.test")
@@ -1143,7 +1156,7 @@ mod tests {
                 .unwrap();
             let resp = cache
                 .serve(req, false, |_| async {
-                    http::Response::builder()
+                    wafi_http_types::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CACHE_CONTROL, "public, max-age=60")
                         .body(Body::from(path))
@@ -1157,7 +1170,7 @@ mod tests {
         cache.purge(Some("/a"));
         let check_a = cache
             .serve(
-                http::Request::builder()
+                wafi_http_types::Request::builder()
                     .method(Method::GET)
                     .uri("/a")
                     .header(header::HOST, "site.test")
@@ -1165,7 +1178,7 @@ mod tests {
                     .unwrap(),
                 false,
                 |_| async {
-                    http::Response::builder()
+                    wafi_http_types::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CACHE_CONTROL, "no-store")
                         .body(Body::from("fresh-a"))
@@ -1181,7 +1194,7 @@ mod tests {
         );
         let check_b = cache
             .serve(
-                http::Request::builder()
+                wafi_http_types::Request::builder()
                     .method(Method::GET)
                     .uri("/b")
                     .header(header::HOST, "site.test")
@@ -1189,7 +1202,7 @@ mod tests {
                     .unwrap(),
                 false,
                 |_| async {
-                    http::Response::builder()
+                    wafi_http_types::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CACHE_CONTROL, "no-store")
                         .body(Body::from("should-not-be-called"))
@@ -1206,7 +1219,7 @@ mod tests {
 
         // Upgrade requests must never hit or populate the cache.
         let ws_req = || {
-            http::Request::builder()
+            wafi_http_types::Request::builder()
                 .method(Method::GET)
                 .uri("/ws")
                 .header(header::HOST, "site.test")
@@ -1216,7 +1229,7 @@ mod tests {
         };
         let r1 = cache
             .serve(ws_req(), false, |_| async {
-                http::Response::builder()
+                wafi_http_types::Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CACHE_CONTROL, "public, max-age=60")
                     .body(Body::from("v1"))
@@ -1233,7 +1246,7 @@ mod tests {
         );
         let r2 = cache
             .serve(ws_req(), false, |_| async {
-                http::Response::builder()
+                wafi_http_types::Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CACHE_CONTROL, "public, max-age=60")
                     .body(Body::from("v2"))
@@ -1250,7 +1263,7 @@ mod tests {
         );
         let normal_ws = cache
             .serve(
-                http::Request::builder()
+                wafi_http_types::Request::builder()
                     .method(Method::GET)
                     .uri("/ws")
                     .header(header::HOST, "site.test")
@@ -1258,7 +1271,7 @@ mod tests {
                     .unwrap(),
                 false,
                 |_| async {
-                    http::Response::builder()
+                    wafi_http_types::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CACHE_CONTROL, "no-store")
                         .body(Body::from("v3"))
@@ -1295,7 +1308,7 @@ mod tests {
 
         let c1 = cache.clone();
         let h1 = tokio::spawn(async move {
-            let req = http::Request::builder()
+            let req = wafi_http_types::Request::builder()
                 .method(Method::GET)
                 .uri("/slow")
                 .header(header::HOST, "site.test")
@@ -1304,7 +1317,7 @@ mod tests {
             let resp = c1
                 .serve(req, false, |_| async move {
                     let _ = rx.await;
-                    http::Response::builder()
+                    wafi_http_types::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CACHE_CONTROL, "no-store")
                         .body(Body::from("done"))
@@ -1318,7 +1331,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         let c2 = cache.clone();
         let h2 = tokio::spawn(async move {
-            let req = http::Request::builder()
+            let req = wafi_http_types::Request::builder()
                 .method(Method::GET)
                 .uri("/slow")
                 .header(header::HOST, "site.test")
@@ -1326,7 +1339,7 @@ mod tests {
                 .unwrap();
             let resp = c2
                 .serve(req, false, |_| async {
-                    http::Response::builder()
+                    wafi_http_types::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CACHE_CONTROL, "no-store")
                         .body(Body::from("waiter"))

@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, StatusCode, header};
 use tokio::sync::Semaphore;
 use wafi_common::cli::{Arg, Command, Matches};
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_http::Body;
 use wafi_http::router::{IntoResponse, Json, Response, Router, State, get, post};
+use wafi_http_types::{HeaderMap, StatusCode, header};
 
 #[derive(Debug, Clone)]
 pub struct Args {

@@ -74,7 +74,7 @@ async fn releases(assets: Vec<(String, Vec<u8>)>) -> String {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let assets = Arc::new(assets);
     let b = base.clone();
-    let app = wafi_http::router::Router::new().fallback(move |uri: http::Uri| {
+    let app = wafi_http::router::Router::new().fallback(move |uri: wafi_http_types::Uri| {
         let assets = assets.clone();
         let base = b.clone();
         async move {
@@ -91,7 +91,7 @@ async fn releases(assets: Vec<(String, Vec<u8>)>) -> String {
                 p => p.trim_start_matches("/releases/tags/v").to_string(),
             };
             let Some((_, bytes)) = assets.iter().find(|(v, _)| *v == version) else {
-                return http::StatusCode::NOT_FOUND.into_response();
+                return wafi_http_types::StatusCode::NOT_FOUND.into_response();
             };
             let name = format!("coreruleset-{version}-minimal.tar.gz");
             wafi_http::router::Json(json!({

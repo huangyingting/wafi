@@ -4,10 +4,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use http_body::Body;
+use crate::body::Body;
 use pin_project_lite::pin_project;
 
-use crate::Collected;
+use crate::body::util::Collected;
 
 pin_project! {
     /// The future of `BodyExt::collect`.

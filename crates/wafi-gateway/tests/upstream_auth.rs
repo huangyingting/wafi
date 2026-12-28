@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use http::{HeaderMap, StatusCode, Uri};
 use tokio::net::TcpListener;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::json;
@@ -20,6 +19,7 @@ use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
 use wafi_http::router::{Json, Router};
 use wafi_http::router::{any, post};
+use wafi_http_types::{HeaderMap, StatusCode, Uri};
 
 async fn serve(router: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -459,8 +459,10 @@ async fn mtls_upstream(pki: &Pki, router: Router) -> SocketAddr {
                             let router = router.clone();
                             async move {
                                 let (parts, body) = req.into_parts();
-                                let req =
-                                    http::Request::from_parts(parts, wafi_http::Body::new(body));
+                                let req = wafi_http_types::Request::from_parts(
+                                    parts,
+                                    wafi_http::Body::new(body),
+                                );
                                 router.call(req).await
                             }
                         },
@@ -477,8 +479,10 @@ async fn mtls_upstream(pki: &Pki, router: Router) -> SocketAddr {
                             let router = router.clone();
                             async move {
                                 let (parts, body) = req.into_parts();
-                                let req =
-                                    http::Request::from_parts(parts, wafi_http::Body::from(body));
+                                let req = wafi_http_types::Request::from_parts(
+                                    parts,
+                                    wafi_http::Body::from(body),
+                                );
                                 router.call(req).await
                             }
                         },
@@ -727,8 +731,8 @@ async fn binds_tokens_with_dpop() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let up = {
         let (bound_to, attempts) = (bound_to.clone(), attempts.clone());
-        serve(
-            Router::new().fallback(move |method: http::Method, uri: Uri, headers: HeaderMap| {
+        serve(Router::new().fallback(
+            move |method: wafi_http_types::Method, uri: Uri, headers: HeaderMap| {
                 let (bound_to, attempts) = (bound_to.clone(), attempts.clone());
                 async move {
                     attempts.fetch_add(1, Ordering::SeqCst);
@@ -759,8 +763,8 @@ async fn binds_tokens_with_dpop() {
                     }
                     (StatusCode::OK, [("x-ok", "1"), ("x-ok2", "1")], "ok")
                 }
-            }),
-        )
+            },
+        ))
         .await
     };
     let dir = temp_dir();

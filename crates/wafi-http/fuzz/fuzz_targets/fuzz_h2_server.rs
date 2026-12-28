@@ -3,8 +3,8 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use http::Response;
-use http_body_util::BodyExt;
+use wafi_http_types::Response;
+use wafi_http_types::body::util::BodyExt;
 use libfuzzer_sys::fuzz_target;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;

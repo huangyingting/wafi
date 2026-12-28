@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_core::Stream;
-use http::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use wafi_http::client::{Client, Redirect};
+use wafi_http_types::StatusCode;
 
 /// A request as the server read it.
 #[derive(Clone, Debug)]

@@ -1,19 +1,22 @@
-//! WaFi's own HTTP types, replacing the `http` crate (1.x) on the request
-//! path (docs/decisions.md, 2026-12-26 replacement list; issue #136).
+//! WaFi's HTTP message model and body traits, replacing the `http` (1.x),
+//! `http-body` (1.x) and `http-body-util` (0.1) crates on the request path
+//! (docs/decisions.md, 2026-12-28; issue #136; docs/http-architecture.md,
+//! layer L0).
 //!
-//! The public API mirrors the parts of `http` 1.x the workspace uses, with
-//! the same paths and signatures, so the workspace depends on this crate
-//! under the name `http` (`http = { package = "wafi-http-types", ... }`) and
-//! call sites do not change. Behaviour is `http`'s, proven by differential
-//! tests against it (`tests/`), with one deliberate difference: a request
-//! target may hold raw `"`, `<` and `>`, which are percent-encoded (as
-//! browsers do) instead of refused (issue #135; uri module).
+//! The API mirrors the parts of those crates WaFi uses, with the same
+//! signatures, and is reached by this crate's own name, mostly through
+//! `wafi_http`'s re-exports. Behaviour is the originals', proven by
+//! differential tests against them (`tests/`), with one deliberate
+//! difference: a request target may hold raw `"`, `<` and `>`, which are
+//! percent-encoded (as browsers do) instead of refused (issue #135; `uri`).
 //!
 //! Modules: `header` (names, values, the map), `uri`, `method`, `status`,
-//! `version`, `extensions`, `request`, `response`, `error`.
+//! `version`, `extensions`, `request`, `response`, `error`, `body` (the
+//! `Body` trait, frames, and `body::util`'s bodies and combinators).
 
 #![deny(unsafe_code)]
 
+pub mod body;
 pub mod error;
 pub mod extensions;
 pub mod header;

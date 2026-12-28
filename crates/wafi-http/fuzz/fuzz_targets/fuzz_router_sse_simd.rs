@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use http::{Request, Response, StatusCode};
+use wafi_http_types::{Request, Response, StatusCode};
 use libfuzzer_sys::fuzz_target;
 use tokio::runtime::Runtime;
 use wafi_http::Body;
@@ -131,7 +131,7 @@ fuzz_target!(|data: &[u8]| {
         .collect();
     if !raw_seg.is_empty() {
         let protected_uri = format!("/admin/bans/{raw_seg}");
-        if let Ok(uri) = protected_uri.parse::<http::Uri>() {
+        if let Ok(uri) = protected_uri.parse::<wafi_http_types::Uri>() {
             rt().block_on(async {
                 // Without auth: matched protected route MUST return 401 (never 400 or 200).
                 let req = Request::builder().uri(uri.clone()).body(Body::empty()).unwrap();
@@ -165,7 +165,7 @@ fuzz_target!(|data: &[u8]| {
         }
 
         let pub_uri = format!("/public/{raw_seg}");
-        if let Ok(uri) = pub_uri.parse::<http::Uri>() {
+        if let Ok(uri) = pub_uri.parse::<wafi_http_types::Uri>() {
             rt().block_on(async {
                 let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
                 let _ = router.call(req).await;

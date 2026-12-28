@@ -505,8 +505,8 @@ mod tests {
     use super::*;
     use crate::config::Site;
     use crate::waf::{RequestHead, Waf, WafConfig, WafMode};
-    use http::HeaderMap;
     use std::path::PathBuf;
+    use wafi_http_types::HeaderMap;
 
     fn site(hosts: &[&str], kind: SiteKind) -> Site {
         Site {

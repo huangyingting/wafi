@@ -17,12 +17,7 @@ anyhow = "1"
 bytes = "1"
 futures-util = "0.3"
 getrandom = "0.3"
-# WaFi's own HTTP types and body traits under the names of the crates they
-# replace, so call sites read `http::`, `http_body::`, `http_body_util::`
-# (docs/http-architecture.md; issue #136).
-http = { path = "crates/wafi-http-types", package = "wafi-http-types" }
-http-body = { path = "crates/wafi-http-body", package = "wafi-http-body" }
-http-body-util = { path = "crates/wafi-http-body-util", package = "wafi-http-body-util" }
+wafi-http-types = { path = "crates/wafi-http-types" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal", "sync", "fs", "io-util"] }

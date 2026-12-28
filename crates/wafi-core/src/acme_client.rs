@@ -19,9 +19,9 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-use http::{HeaderValue, Method, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use wafi_common::codec::base64;
+use wafi_http_types::{HeaderValue, Method, StatusCode, header};
 
 /// Let's Encrypt's directories.
 pub const LETS_ENCRYPT_PRODUCTION: &str = "https://acme-v02.api.letsencrypt.org/directory";

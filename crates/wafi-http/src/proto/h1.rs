@@ -39,10 +39,10 @@ pub enum Version {
 
 impl Version {
     #[inline]
-    pub fn to_http(self) -> http::Version {
+    pub fn to_http(self) -> wafi_http_types::Version {
         match self {
-            Self::Http10 => http::Version::HTTP_10,
-            Self::Http11 => http::Version::HTTP_11,
+            Self::Http10 => wafi_http_types::Version::HTTP_10,
+            Self::Http11 => wafi_http_types::Version::HTTP_11,
         }
     }
 }

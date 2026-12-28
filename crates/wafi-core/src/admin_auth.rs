@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use aws_lc_rs::hmac;
-use http::Method;
 use serde::{Deserialize, Serialize};
 use wafi_common::future::BoxFuture;
+use wafi_http_types::Method;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -249,9 +249,9 @@ impl Sessions {
 }
 
 /// A cookie's value from the request headers.
-pub fn cookie<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
+pub fn cookie<'a>(headers: &'a wafi_http_types::HeaderMap, name: &str) -> Option<&'a str> {
     headers
-        .get_all(http::header::COOKIE)
+        .get_all(wafi_http_types::header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
@@ -359,8 +359,11 @@ mod tests {
 
     #[test]
     fn cookies_from_headers() {
-        let mut h = http::HeaderMap::new();
-        h.append(http::header::COOKIE, "a=1; wafi_admin=xyz".parse().unwrap());
+        let mut h = wafi_http_types::HeaderMap::new();
+        h.append(
+            wafi_http_types::header::COOKIE,
+            "a=1; wafi_admin=xyz".parse().unwrap(),
+        );
         assert_eq!(cookie(&h, COOKIE), Some("xyz"));
         assert_eq!(cookie(&h, "b"), None);
     }

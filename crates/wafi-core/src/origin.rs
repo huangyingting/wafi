@@ -16,8 +16,8 @@
 use std::path::PathBuf;
 
 use aws_lc_rs::hmac;
-use http::{HeaderName, HeaderValue};
 use serde::Deserialize;
+use wafi_http_types::{HeaderName, HeaderValue};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

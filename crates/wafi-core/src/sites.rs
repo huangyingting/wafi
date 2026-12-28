@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use http::{Request, StatusCode, header};
 use wafi_http::router::{IntoResponse, Response};
+use wafi_http_types::{Request, StatusCode, header};
 
 use crate::config::{Config, SiteKind};
 use crate::ext::Gateway;
@@ -562,7 +562,7 @@ pub struct Site {
     pub name: String,
     /// Pre-promoted `HeaderValue` for `name` when `name` is an explicit host,
     /// avoiding per-request `HeaderValue::from_str` + `promotable_even_clone`.
-    pub(crate) host_header: Option<http::HeaderValue>,
+    pub(crate) host_header: Option<wafi_http_types::HeaderValue>,
     /// Pre-resolved `site_requests` counters for common status codes.
     pub(crate) request_counters: Option<SiteRequestCounters>,
     pub kind: SiteKind,
@@ -852,7 +852,7 @@ impl Sites {
             let host_header = site
                 .hosts
                 .first()
-                .and_then(|h| http::HeaderValue::from_str(h).ok())
+                .and_then(|h| wafi_http_types::HeaderValue::from_str(h).ok())
                 .inspect(|v| {
                     // Promote once so per-request clones never hit `promotable_even_clone`.
                     let _promoted = v.clone();
@@ -1112,7 +1112,7 @@ pub async fn dispatch(
 pub(crate) async fn dispatch_fast(
     gw: Arc<Gateway>,
     peer: std::net::SocketAddr,
-    peer_ip: Option<http::HeaderValue>,
+    peer_ip: Option<wafi_http_types::HeaderValue>,
     site: Arc<Site>,
     ip: std::net::IpAddr,
     policy: Arc<crate::security::policy::Policy>,
@@ -1160,7 +1160,7 @@ pub(crate) async fn dispatch_fast(
 pub(crate) async fn dispatch_direct(
     gw: Arc<Gateway>,
     peer: std::net::SocketAddr,
-    peer_ip: Option<http::HeaderValue>,
+    peer_ip: Option<wafi_http_types::HeaderValue>,
     site: Option<Arc<Site>>,
     mut ctx: crate::security::RequestContext,
     policy: Arc<crate::security::policy::Policy>,
@@ -1323,9 +1323,15 @@ fn prepare_cached_client_cert(site: &Site, req: &mut wafi_http::router::Request)
     headers.remove("client-cert");
     headers.remove("client-cert-chain");
     if let Some((leaf, chain)) = cert {
-        headers.insert(http::HeaderName::from_static("client-cert"), leaf);
+        headers.insert(
+            wafi_http_types::HeaderName::from_static("client-cert"),
+            leaf,
+        );
         if let Some(chain) = chain {
-            headers.insert(http::HeaderName::from_static("client-cert-chain"), chain);
+            headers.insert(
+                wafi_http_types::HeaderName::from_static("client-cert-chain"),
+                chain,
+            );
         }
     }
 }

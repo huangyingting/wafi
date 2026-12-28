@@ -30,14 +30,14 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use http::header::{HeaderName, HeaderValue};
-use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
-use http_body::{Body as HttpBody, Frame as BodyFrame, SizeHint};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
+use wafi_http_types::body::{Body as HttpBody, Frame as BodyFrame, SizeHint};
+use wafi_http_types::header::{HeaderName, HeaderValue};
+use wafi_http_types::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
 
 use crate::body::{Body, Error as BodyError};
 use crate::proto::h2::frame::{
@@ -1132,7 +1132,7 @@ fn extract_conn_request_target(
 
     let scheme = if default_https { "https" } else { "http" }.to_string();
     let authority = headers
-        .get(http::header::HOST)
+        .get(wafi_http_types::header::HOST)
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty())
         .unwrap_or("localhost")

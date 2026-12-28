@@ -26,7 +26,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use serde::Deserialize;
 use wafi_common::future::BoxFuture;
 use wafi_common::metrics::{
@@ -43,6 +42,7 @@ use wafi_core::security::policy::Policy;
 use wafi_core::sites::Site;
 use wafi_http::Body;
 use wafi_http::router::Response;
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use wasmtime::{Engine, InstancePre};
 
 use crate::abi::Pairs;
@@ -801,7 +801,7 @@ impl WasmStream {
 impl FilterStream for WasmStream {
     fn request<'a>(
         &'a mut self,
-        parts: &'a mut http::request::Parts,
+        parts: &'a mut wafi_http_types::request::Parts,
         body: Option<&'a mut Bytes>,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>> {
         Box::pin(async move {
@@ -817,7 +817,7 @@ impl FilterStream for WasmStream {
 
     fn response<'a>(
         &'a mut self,
-        parts: &'a mut http::response::Parts,
+        parts: &'a mut wafi_http_types::response::Parts,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>> {
         Box::pin(async move {
             if self.failed {
@@ -855,7 +855,7 @@ impl FilterStream for WasmStream {
 impl WasmStream {
     async fn request_phases(
         &mut self,
-        parts: &mut http::request::Parts,
+        parts: &mut wafi_http_types::request::Parts,
         body: Option<&mut Bytes>,
     ) -> anyhow::Result<Option<Response>> {
         let pairs = request_pairs(parts, self.scheme);
@@ -915,7 +915,7 @@ impl WasmStream {
 
     async fn response_headers(
         &mut self,
-        parts: &mut http::response::Parts,
+        parts: &mut wafi_http_types::response::Parts,
     ) -> anyhow::Result<Option<Response>> {
         let mut pairs: Pairs = vec![(":status".into(), parts.status.as_str().as_bytes().to_vec())];
         pairs.extend(header_pairs(&parts.headers));
@@ -924,7 +924,7 @@ impl WasmStream {
         let end_of_stream = !self.d.plugin.config.response_body
             && parts
                 .headers
-                .get(http::header::CONTENT_LENGTH)
+                .get(wafi_http_types::header::CONTENT_LENGTH)
                 .is_some_and(|v| v.as_bytes() == b"0");
         self.d.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
@@ -1341,9 +1341,9 @@ fn deliver(vm: &mut Vm, ctx: u32, event: Event) -> anyhow::Result<()> {
 }
 
 fn declares_body(headers: &HeaderMap) -> bool {
-    headers.contains_key(http::header::TRANSFER_ENCODING)
+    headers.contains_key(wafi_http_types::header::TRANSFER_ENCODING)
         || headers
-            .get(http::header::CONTENT_LENGTH)
+            .get(wafi_http_types::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .is_some_and(|n| n > 0)
@@ -1357,7 +1357,7 @@ fn header_pairs(headers: &HeaderMap) -> Pairs {
 }
 
 /// Headers as plugins expect them: pseudo-headers first.
-fn request_pairs(parts: &http::request::Parts, scheme: &str) -> Pairs {
+fn request_pairs(parts: &wafi_http_types::request::Parts, scheme: &str) -> Pairs {
     let path = parts
         .uri
         .path_and_query()
@@ -1371,7 +1371,7 @@ fn request_pairs(parts: &http::request::Parts, scheme: &str) -> Pairs {
         .or_else(|| {
             parts
                 .headers
-                .get(http::header::HOST)
+                .get(wafi_http_types::header::HOST)
                 .map(|h| h.as_bytes().to_vec())
         })
         .unwrap_or_default();
@@ -1404,7 +1404,7 @@ fn pseudo<'a>(pairs: &'a Pairs, name: &str) -> Option<&'a [u8]> {
         .map(|(_, v)| v.as_slice())
 }
 
-fn apply_request(parts: &mut http::request::Parts, pairs: &Pairs) -> anyhow::Result<()> {
+fn apply_request(parts: &mut wafi_http_types::request::Parts, pairs: &Pairs) -> anyhow::Result<()> {
     if let Some(method) = pseudo(pairs, ":method") {
         parts.method = Method::from_bytes(method).context("the plugin set an invalid :method")?;
     }
@@ -1420,10 +1420,10 @@ fn apply_request(parts: &mut http::request::Parts, pairs: &Pairs) -> anyhow::Res
     let mut headers = build_headers(pairs)?;
     if let Some(authority) = pseudo(pairs, ":authority")
         && !authority.is_empty()
-        && !headers.contains_key(http::header::HOST)
+        && !headers.contains_key(wafi_http_types::header::HOST)
     {
         headers.insert(
-            http::header::HOST,
+            wafi_http_types::header::HOST,
             HeaderValue::from_bytes(authority).context(":authority")?,
         );
     }
@@ -1438,7 +1438,10 @@ fn bail_if_not_origin_form(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn apply_response(parts: &mut http::response::Parts, pairs: &Pairs) -> anyhow::Result<()> {
+fn apply_response(
+    parts: &mut wafi_http_types::response::Parts,
+    pairs: &Pairs,
+) -> anyhow::Result<()> {
     if let Some(code) = pseudo(pairs, ":status") {
         let code: u16 = std::str::from_utf8(code)
             .ok()
@@ -1560,15 +1563,15 @@ fn has_unsafe_path_segments(path: &str) -> bool {
 }
 
 fn is_forbidden_plugin_call_header(name: &HeaderName) -> bool {
-    *name == http::header::HOST
-        || *name == http::header::CONTENT_LENGTH
-        || *name == http::header::TRANSFER_ENCODING
-        || *name == http::header::CONNECTION
-        || *name == http::header::TE
-        || *name == http::header::TRAILER
-        || *name == http::header::UPGRADE
-        || *name == http::header::PROXY_AUTHENTICATE
-        || *name == http::header::PROXY_AUTHORIZATION
+    *name == wafi_http_types::header::HOST
+        || *name == wafi_http_types::header::CONTENT_LENGTH
+        || *name == wafi_http_types::header::TRANSFER_ENCODING
+        || *name == wafi_http_types::header::CONNECTION
+        || *name == wafi_http_types::header::TE
+        || *name == wafi_http_types::header::TRAILER
+        || *name == wafi_http_types::header::UPGRADE
+        || *name == wafi_http_types::header::PROXY_AUTHENTICATE
+        || *name == wafi_http_types::header::PROXY_AUTHORIZATION
         || name.as_str().eq_ignore_ascii_case("keep-alive")
         || name.as_str().eq_ignore_ascii_case("proxy-connection")
 }

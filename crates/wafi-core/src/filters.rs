@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderValue, StatusCode, header};
 use wafi_http::Body;
 use wafi_http::router::Request;
 use wafi_http::router::{IntoResponse, Response};
+use wafi_http_types::{HeaderValue, StatusCode, header};
 
 use crate::App;
 use crate::ext::{Filter, FilterContext, Principal};
@@ -182,7 +182,7 @@ async fn next_chunk(mut st: BodyState) -> Option<(Result<Bytes, std::io::Error>,
         }
     }
 }
-fn set_length(headers: &mut http::HeaderMap, len: usize) {
+fn set_length(headers: &mut wafi_http_types::HeaderMap, len: usize) {
     headers.remove(header::TRANSFER_ENCODING);
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
 }

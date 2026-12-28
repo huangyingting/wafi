@@ -9,7 +9,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use http::{HeaderMap, Method, StatusCode, Uri};
 use tokio::net::TcpListener;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::json;
@@ -21,6 +20,7 @@ use wafi_http::router::IntoResponse;
 use wafi_http::router::Path as UrlPath;
 use wafi_http::router::{Json, Router};
 use wafi_http::router::{any, post};
+use wafi_http_types::{HeaderMap, Method, StatusCode, Uri};
 
 async fn serve(router: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1069,7 +1069,7 @@ async fn pass6_response_header_rules_apply_before_cache_and_mtls_not_shared() {
         async move {
             let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
             (
-                [(http::header::CACHE_CONTROL, "public, max-age=60")],
+                [(wafi_http_types::header::CACHE_CONTROL, "public, max-age=60")],
                 format!("resp-{n}"),
             )
         }
@@ -1126,8 +1126,8 @@ fn ours(map: &reqwest::header::HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in map {
         out.append(
-            http::HeaderName::from_bytes(name.as_str().as_bytes()).unwrap(),
-            http::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+            wafi_http_types::HeaderName::from_bytes(name.as_str().as_bytes()).unwrap(),
+            wafi_http_types::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
         );
     }
     out

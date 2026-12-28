@@ -1,6 +1,6 @@
 //! One frame of a body: a chunk of data or the trailers.
 
-use http::HeaderMap;
+use crate::HeaderMap;
 
 /// A frame of a body: data, or the trailing header fields.
 #[derive(Debug)]
@@ -102,7 +102,7 @@ impl<T> Frame<T> {
 #[cfg(test)]
 mod tests {
     use super::Frame;
-    use http::HeaderMap;
+    use crate::HeaderMap;
 
     #[test]
     fn data_frames() {

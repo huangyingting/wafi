@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use http::{HeaderValue, StatusCode, header};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use wafi_auth::keys::KeyEntry;
@@ -23,6 +22,7 @@ use wafi_core::security::audit::SecurityEvent;
 use wafi_core::waf::{PendingHead, RequestHead, WafMode};
 use wafi_http::Body;
 use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, State};
+use wafi_http_types::{HeaderValue, StatusCode, header};
 
 use crate::Llm;
 use crate::error::{openai_error, with_retry_after};
@@ -875,7 +875,7 @@ async fn attempt(
         .header("x-request-id", fin.record.request_id.as_str())
         .body(payload);
     if let Some(trace) = &fin.trace {
-        let mut headers = http::HeaderMap::new();
+        let mut headers = wafi_http_types::HeaderMap::new();
         trace.propagate(&mut headers, None);
         builder = builder.headers(headers);
     }
@@ -1369,14 +1369,14 @@ impl Drop for LlmStream {
     }
 }
 
-impl http_body::Body for LlmStream {
+impl wafi_http_types::body::Body for LlmStream {
     type Data = Bytes;
     type Error = std::io::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, std::io::Error>>> {
+    ) -> std::task::Poll<Option<Result<wafi_http_types::body::Frame<Bytes>, std::io::Error>>> {
         use std::task::Poll;
         let this = &mut *self;
         if !this.done && this.deadline.as_mut().poll(cx).is_ready() {
@@ -1418,10 +1418,12 @@ impl http_body::Body for LlmStream {
             }
         }
         if let Some(whole) = this.whole.take() {
-            return Poll::Ready(Some(Ok(http_body::Frame::data(whole))));
+            return Poll::Ready(Some(Ok(wafi_http_types::body::Frame::data(whole))));
         }
         if !this.out.is_empty() {
-            return Poll::Ready(Some(Ok(http_body::Frame::data(this.out.split().freeze()))));
+            return Poll::Ready(Some(Ok(wafi_http_types::body::Frame::data(
+                this.out.split().freeze(),
+            ))));
         }
         if this.done {
             return Poll::Ready(None);
@@ -1495,7 +1497,9 @@ enum UpstreamStreamContentType {
     Other,
 }
 
-fn classify_upstream_stream_content_type(headers: &http::HeaderMap) -> UpstreamStreamContentType {
+fn classify_upstream_stream_content_type(
+    headers: &wafi_http_types::HeaderMap,
+) -> UpstreamStreamContentType {
     let mut iter = headers.get_all(header::CONTENT_TYPE).iter();
     let Some(first) = iter.next() else {
         return UpstreamStreamContentType::Other;
@@ -1548,8 +1552,8 @@ fn has_unquoted_comma(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::HeaderValue;
     use wafi_common::json;
+    use wafi_http_types::HeaderValue;
 
     #[test]
     fn estimate_prompt_tokens_counts_token_id_arrays() {
@@ -1565,7 +1569,7 @@ mod tests {
 
     #[test]
     fn upstream_stream_content_type_rejects_ambiguous_or_non_sse_headers() {
-        let mut h = http::HeaderMap::new();
+        let mut h = wafi_http_types::HeaderMap::new();
         assert_eq!(
             classify_upstream_stream_content_type(&h),
             UpstreamStreamContentType::Other

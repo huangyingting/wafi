@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
-use http_body::{Body as HttpBody, Frame, SizeHint};
+use wafi_http_types::body::{Body as HttpBody, Frame, SizeHint};
 
 /// Type-erased body error (drop-in replacement for `axum::Error`).
 pub struct Error {
@@ -86,7 +86,7 @@ impl Body {
         Self { repr: Repr::Empty }
     }
 
-    /// Wrap any `http_body::Body` with `Data = Bytes`.
+    /// Wrap any `wafi_http_types::body::Body` with `Data = Bytes`.
     pub fn new<B>(body: B) -> Self
     where
         B: HttpBody<Data = Bytes> + Send + 'static,
@@ -99,7 +99,7 @@ impl Body {
         }
     }
 
-    /// Construct a body from an already-`Error`-typed `http_body::Body` without
+    /// Construct a body from an already-`Error`-typed `wafi_http_types::body::Body` without
     /// adding a `MapErrBody` wrapper.
     pub fn from_body<B>(body: B) -> Self
     where

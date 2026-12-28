@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::HeaderMap;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::json::Value;
 use wafi_core::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind};
 use wafi_core::waf::{WafConfig, WafMode};
 use wafi_core::{App, admin_router, public_router};
 use wafi_gateway::{Settings, build};
+use wafi_http_types::HeaderMap;
 
 async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -23,7 +23,7 @@ async fn serve(router: wafi_http::router::Router) -> SocketAddr {
 }
 
 async fn upstream() -> SocketAddr {
-    let echo = |uri: http::Uri, headers: HeaderMap, body: bytes::Bytes| async move {
+    let echo = |uri: wafi_http_types::Uri, headers: HeaderMap, body: bytes::Bytes| async move {
         let encoding = headers
             .get("accept-encoding")
             .and_then(|v| v.to_str().ok())
@@ -68,10 +68,10 @@ async fn upstream() -> SocketAddr {
                 }
             }
         });
-        http::Response::builder()
-            .status(http::StatusCode::SWITCHING_PROTOCOLS)
-            .header(http::header::CONNECTION, "upgrade")
-            .header(http::header::UPGRADE, "websocket")
+        wafi_http_types::Response::builder()
+            .status(wafi_http_types::StatusCode::SWITCHING_PROTOCOLS)
+            .header(wafi_http_types::header::CONNECTION, "upgrade")
+            .header(wafi_http_types::header::UPGRADE, "websocket")
             .header("sec-websocket-accept", accept)
             .body(wafi_http::Body::empty())
             .unwrap()

@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use http_body_util::BodyExt;
 use tokio::time::timeout;
 use wafi_http::Body;
 use wafi_http::router::Request;
 use wafi_http::router::{IntoResponse, Response};
+use wafi_http_types::body::util::BodyExt;
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 
 use crate::App;
 use crate::reqlog::RequestRecord;
@@ -90,8 +90,11 @@ fn shed_503(retry_after_secs: u64, text: &'static str) -> Response {
 }
 
 #[inline]
-fn is_rss_shed_exempt(method: &http::Method, site: &Site, path: &str) -> bool {
-    if !matches!(*method, http::Method::GET | http::Method::HEAD) {
+fn is_rss_shed_exempt(method: &wafi_http_types::Method, site: &Site, path: &str) -> bool {
+    if !matches!(
+        *method,
+        wafi_http_types::Method::GET | wafi_http_types::Method::HEAD
+    ) {
         return false;
     }
     matches!(
@@ -518,7 +521,7 @@ fn extract_websocket_key(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn is_websocket(req: &Request) -> bool {
-    req.method() == http::Method::GET
+    req.method() == wafi_http_types::Method::GET
         && has_connection_upgrade(req.headers())
         && is_strict_websocket_upgrade(req.headers())
         && extract_websocket_key(req.headers()).is_some()
@@ -627,7 +630,7 @@ fn prepare(
     route: &ProxyRoute,
     ctx: &RequestContext,
     host: &str,
-    parts: &http::request::Parts,
+    parts: &wafi_http_types::request::Parts,
     headers: &mut HeaderMap,
 ) {
     if site.forward_client_cert
@@ -717,8 +720,8 @@ fn sign_origin(site: &Site, headers: &mut HeaderMap, method: &str, target: &str)
 fn origin_form(
     origin: &crate::upstream_pool::Origin,
     target: &str,
-    client: &http::Uri,
-) -> Option<http::Uri> {
+    client: &wafi_http_types::Uri,
+) -> Option<wafi_http_types::Uri> {
     if !origin.path.is_empty() {
         return format!("{}{}", origin.path, target).parse().ok();
     }
@@ -734,9 +737,9 @@ struct Held<B, T> {
     _held: T,
 }
 
-impl<B, T> http_body::Body for Held<B, T>
+impl<B, T> wafi_http_types::body::Body for Held<B, T>
 where
-    B: http_body::Body<Data = Bytes> + Unpin,
+    B: wafi_http_types::body::Body<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     T: Unpin,
 {
@@ -746,7 +749,8 @@ where
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, wafi_http::Error>>> {
+    ) -> std::task::Poll<Option<Result<wafi_http_types::body::Frame<Bytes>, wafi_http::Error>>>
+    {
         std::pin::Pin::new(&mut self.inner)
             .poll_frame(cx)
             .map_err(wafi_http::Error::new)
@@ -756,7 +760,7 @@ where
         self.inner.is_end_stream()
     }
 
-    fn size_hint(&self) -> http_body::SizeHint {
+    fn size_hint(&self) -> wafi_http_types::body::SizeHint {
         self.inner.size_hint()
     }
 }
@@ -1084,7 +1088,7 @@ pub(crate) async fn handle_fast(
             first_byte: Duration,
             idle_timeout: Option<Duration>,
             total_timeout: Option<Duration>,
-            request: http::Request<Body>,
+            request: wafi_http_types::Request<Body>,
         },
         Immediate(Response),
         Slow(Request),
@@ -1191,7 +1195,7 @@ pub(crate) async fn handle_fast(
                                     ))
                                 }
                                 Some(uri) => {
-                                    let mut request = http::Request::new(Body::empty());
+                                    let mut request = wafi_http_types::Request::new(Body::empty());
                                     *request.method_mut() = parts.method;
                                     *request.uri_mut() = uri;
                                     *request.headers_mut() = parts.headers;
@@ -1415,7 +1419,9 @@ async fn handle_inner(
                 "gRPC is not enabled for this site",
             );
         }
-        if req.method() != http::Method::POST || req.version() != http::Version::HTTP_2 {
+        if req.method() != wafi_http_types::Method::POST
+            || req.version() != wafi_http_types::Version::HTTP_2
+        {
             log.finish(&app, &site, 200, None, "rejected:grpc_protocol");
             return crate::grpc::error(
                 crate::grpc::code::INVALID_ARGUMENT,
@@ -1846,7 +1852,8 @@ async fn handle_inner(
     }
     let mut streaming = match (&buffered, body.take()) {
         (None, Some(body)) => Some(Body::new(
-            http_body_util::Limited::new(body, site.max_body_bytes).map_err(wafi_http::Error::new),
+            wafi_http_types::body::util::Limited::new(body, site.max_body_bytes)
+                .map_err(wafi_http::Error::new),
         )),
         _ => None,
     };
@@ -1861,12 +1868,12 @@ async fn handle_inner(
     let resend_allowed = retries.non_idempotent
         || matches!(
             parts.method,
-            http::Method::GET
-                | http::Method::HEAD
-                | http::Method::OPTIONS
-                | http::Method::PUT
-                | http::Method::DELETE
-                | http::Method::TRACE
+            wafi_http_types::Method::GET
+                | wafi_http_types::Method::HEAD
+                | wafi_http_types::Method::OPTIONS
+                | wafi_http_types::Method::PUT
+                | wafi_http_types::Method::DELETE
+                | wafi_http_types::Method::TRACE
         );
     let retry_on = |on: crate::config::RetryOn| retries.on.contains(&on);
     let may_retry = buffered.is_some()
@@ -2124,7 +2131,7 @@ async fn handle_inner(
                 parts.method.as_str(),
                 uri.path_and_query().map_or("/", |p| p.as_str()),
             );
-            let mut request = http::Request::new(body);
+            let mut request = wafi_http_types::Request::new(body);
             *request.method_mut() = parts.method.clone();
             *request.uri_mut() = uri;
             *request.headers_mut() = headers;
@@ -2382,12 +2389,16 @@ async fn serve_files(
     req: Request,
     log: Logged,
 ) -> Response {
-    if !matches!(*req.method(), http::Method::GET | http::Method::HEAD) {
+    if !matches!(
+        *req.method(),
+        wafi_http_types::Method::GET | wafi_http_types::Method::HEAD
+    ) {
         log.finish(app, site, 405, None, "rejected:method");
         let mut response = status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-        response
-            .headers_mut()
-            .insert(header::ALLOW, http::HeaderValue::from_static("GET, HEAD"));
+        response.headers_mut().insert(
+            header::ALLOW,
+            wafi_http_types::HeaderValue::from_static("GET, HEAD"),
+        );
         return response;
     }
     let (mut parts, body) = req.into_parts();
@@ -2434,7 +2445,7 @@ async fn body_phase(
     ctx: &crate::security::RequestContext,
     waf: &Arc<crate::waf::Waf>,
     mode: WafMode,
-    parts: &http::request::Parts,
+    parts: &wafi_http_types::request::Parts,
     peer: SocketAddr,
     bytes: &[u8],
 ) -> Option<(String, crate::security::Denial)> {
@@ -2534,7 +2545,7 @@ enum BodyCheck {
 struct BodyChecks<'a> {
     app: &'a Arc<App>,
     site: &'a Arc<Site>,
-    parts: &'a http::request::Parts,
+    parts: &'a wafi_http_types::request::Parts,
     peer: SocketAddr,
     ip: std::net::IpAddr,
     waf: Option<&'a Arc<crate::waf::Waf>>,
@@ -2892,7 +2903,7 @@ async fn inspect_response(
         &RequestContext,
         &RequestHead<'_>,
         &Bytes,
-        &http::Uri,
+        &wafi_http_types::Uri,
         Option<&crate::waf::PendingHead>,
     ),
     status_code: u16,
@@ -3636,7 +3647,7 @@ enum ClientSide {
 async fn relay_messages<C, U>(
     app: &App,
     ctx: &RequestContext,
-    request: (&http::Uri, &HeaderMap),
+    request: (&wafi_http_types::Uri, &HeaderMap),
     inspect: MessageInspection,
     deflate: Option<Deflate>,
     client: C,
@@ -3928,7 +3939,7 @@ where
 async fn audit_message(
     app: &App,
     ctx: &RequestContext,
-    uri: &http::Uri,
+    uri: &wafi_http_types::Uri,
     headers: &HeaderMap,
     reason: &str,
     strike: bool,
@@ -4449,7 +4460,7 @@ mod ws_relay_tests {
         let (relay_upstream, upstream_end) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(async move {
             let ctx = RequestContext::default();
-            let uri: http::Uri = "/ws".parse().unwrap();
+            let uri: wafi_http_types::Uri = "/ws".parse().unwrap();
             let headers = HeaderMap::new();
             relay_messages(
                 &app,

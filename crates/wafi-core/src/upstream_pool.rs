@@ -6,8 +6,8 @@
 //! connection from this thread's idle deque, writes and parses inline, and
 //! returns it immediately on completion (or closes it on early drop / error).
 
-use http::{Request, Response};
 use wafi_http::Body;
+use wafi_http_types::{Request, Response};
 
 pub use wafi_http::client::h1::{
     ClientConfig as Connector, Error, Origin, PoolPolicy, ResponseBody, UpgradeOutcome,
@@ -62,8 +62,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use http::header;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wafi_http_types::header;
 
     /// An upstream answering "hello" (closing after each response with
     /// `close`); counts its connections.

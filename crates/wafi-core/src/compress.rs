@@ -13,10 +13,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http::header::{self, HeaderMap, HeaderValue};
-use http_body::{Body as HttpBody, Frame, SizeHint};
 use std::io::Write;
 use wafi_http::router::Response;
+use wafi_http_types::body::{Body as HttpBody, Frame, SizeHint};
+use wafi_http_types::header::{self, HeaderMap, HeaderValue};
 
 /// Bodies known to be smaller than this are sent as they are.
 const MIN_SIZE: u64 = 32;
@@ -116,7 +116,7 @@ pub fn response(request: &HeaderMap, mut response: Response) -> Response {
             unflushed: false,
         }),
     };
-    http::Response::from_parts(parts, body)
+    wafi_http_types::Response::from_parts(parts, body)
 }
 
 enum Encoder {
@@ -323,10 +323,10 @@ mod tests {
     async fn whole_and_streamed_bodies_round_trip() {
         let text: Vec<u8> = (0..200_000).map(|i| b"abcdefgh "[i % 9]).collect();
         for (accepts, coding) in [("gzip", "gzip"), ("br", "br"), ("zstd", "zstd")] {
-            let whole = http::Response::new(wafi_http::Body::from(text.clone()));
+            let whole = wafi_http_types::Response::new(wafi_http::Body::from(text.clone()));
             let r = response(&accept(accepts), whole);
             assert_eq!(r.headers()[header::CONTENT_ENCODING], coding);
-            let bytes = http_body_util::BodyExt::collect(r.into_body())
+            let bytes = wafi_http_types::body::util::BodyExt::collect(r.into_body())
                 .await
                 .unwrap()
                 .to_bytes();
@@ -337,11 +337,11 @@ mod tests {
                 .chunks(7000)
                 .map(|c| Ok(Bytes::copy_from_slice(c)))
                 .collect();
-            let streamed = http::Response::new(wafi_http::Body::from_stream(
+            let streamed = wafi_http_types::Response::new(wafi_http::Body::from_stream(
                 wafi_common::future::stream::iter(pieces),
             ));
             let r = response(&accept(accepts), streamed);
-            let bytes = http_body_util::BodyExt::collect(r.into_body())
+            let bytes = wafi_http_types::body::util::BodyExt::collect(r.into_body())
                 .await
                 .unwrap()
                 .to_bytes();
@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn what_is_left_alone() {
         let with = |name: header::HeaderName, value: &'static str| {
-            let mut r = http::Response::new(wafi_http::Body::from(vec![b'x'; 100]));
+            let mut r = wafi_http_types::Response::new(wafi_http::Body::from(vec![b'x'; 100]));
             r.headers_mut()
                 .insert(name, HeaderValue::from_static(value));
             response(&accept("gzip"), r)
@@ -378,7 +378,7 @@ mod tests {
         );
         let tiny = response(
             &accept("gzip"),
-            http::Response::new(wafi_http::Body::from("tiny")),
+            wafi_http_types::Response::new(wafi_http::Body::from("tiny")),
         );
         assert!(!tiny.headers().contains_key(header::CONTENT_ENCODING));
     }

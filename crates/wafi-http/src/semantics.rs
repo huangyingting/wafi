@@ -17,7 +17,7 @@
 //! ([`content_length_value`]), and which request-target form a method may
 //! use ([`check_target_form`]).
 
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 
 /// A request the field rules refused, and why: a malformed message
 /// (HTTP/2 PROTOCOL_ERROR, HTTP/3 H3_MESSAGE_ERROR).
@@ -106,7 +106,7 @@ pub fn is_valid_authority(a: &[u8]) -> bool {
             return false;
         }
     }
-    http::uri::Authority::try_from(a).is_ok()
+    wafi_http_types::uri::Authority::try_from(a).is_ok()
 }
 
 /// A `:scheme` value (RFC 3986 §3.1).
@@ -176,8 +176,8 @@ fn trim_ows(mut b: &[u8]) -> &[u8] {
 /// empty `Host` (RFC 9112 §3.2), while HTTP/2 and HTTP/3 forbid it (RFC 9113
 /// §8.3.1, RFC 9114 §4.3.1).
 #[inline]
-pub fn is_valid_host(version: http::Version, v: &[u8]) -> bool {
-    (v.is_empty() && version <= http::Version::HTTP_11) || is_valid_authority(v)
+pub fn is_valid_host(version: wafi_http_types::Version, v: &[u8]) -> bool {
+    (v.is_empty() && version <= wafi_http_types::Version::HTTP_11) || is_valid_authority(v)
 }
 
 /// Whether a `Host` value names the same authority as the request target's
@@ -314,7 +314,7 @@ pub fn request_from_fields<'a>(
         0 => {}
         1 => {
             let v = HeaderValue::from_bytes(cookies[0]).map_err(|_| Malformed("invalid Cookie"))?;
-            headers.append(http::header::COOKIE, v);
+            headers.append(wafi_http_types::header::COOKIE, v);
         }
         n => {
             let total = cookies.iter().map(|c| c.len()).sum::<usize>() + (n - 1) * 2;
@@ -326,7 +326,7 @@ pub fn request_from_fields<'a>(
                 joined.extend_from_slice(part);
             }
             let v = HeaderValue::from_bytes(&joined).map_err(|_| Malformed("invalid Cookie"))?;
-            headers.append(http::header::COOKIE, v);
+            headers.append(wafi_http_types::header::COOKIE, v);
         }
     }
     let method = Method::from_bytes(method.ok_or(Malformed(":method missing"))?)
@@ -377,7 +377,7 @@ pub fn request_from_fields<'a>(
             // fallback to the default site.
             if let (Some(a), None) = (authority, host) {
                 let v = HeaderValue::from_bytes(a).map_err(|_| Malformed("invalid :authority"))?;
-                headers.insert(http::header::HOST, v);
+                headers.insert(wafi_http_types::header::HOST, v);
             }
             Uri::builder()
                 .path_and_query("*")
@@ -539,7 +539,7 @@ mod tests {
         .unwrap();
         assert_eq!(opt.uri.path(), "*");
         assert_eq!(
-            opt.headers.get(http::header::HOST).unwrap(),
+            opt.headers.get(wafi_http_types::header::HOST).unwrap(),
             "tenant.example.com:8443"
         );
     }

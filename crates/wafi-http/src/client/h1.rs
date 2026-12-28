@@ -20,16 +20,16 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{self, HeaderName, HeaderValue};
-use http::uri::Authority;
-use http::{Method, Request, Response, StatusCode, Uri};
-use http_body::{Body as HttpBody, Frame, SizeHint};
-use http_body_util::BodyExt;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+use wafi_http_types::body::util::BodyExt;
+use wafi_http_types::body::{Body as HttpBody, Frame, SizeHint};
+use wafi_http_types::header::{self, HeaderName, HeaderValue};
+use wafi_http_types::uri::Authority;
+use wafi_http_types::{Method, Request, Response, StatusCode, Uri};
 
 use crate::buf::{ConnBuf, PooledBuf, write_all_slices};
 use crate::headers::ParsedHeaders;
@@ -266,7 +266,7 @@ impl Origin {
             Some(p) => format!("{host}:{p}"),
             None => host.clone(),
         };
-        let authority: http::uri::Authority = clean_authority.parse().ok()?;
+        let authority: wafi_http_types::uri::Authority = clean_authority.parse().ok()?;
         let port = raw_authority
             .port_u16()
             .unwrap_or(if https { 443 } else { 80 });
@@ -1209,7 +1209,7 @@ async fn dial_and_send<B>(
     client: &ClientConfig,
     origin: &Origin,
     pool_key: PoolKey,
-    parts: http::request::Parts,
+    parts: wafi_http_types::request::Parts,
     replay_body: Option<Bytes>,
     mut body: B,
     is_head: bool,
@@ -1379,7 +1379,7 @@ where
 
 struct ParsedUpstreamResponse {
     status: StatusCode,
-    headers: http::HeaderMap,
+    headers: wafi_http_types::HeaderMap,
     framing: BodyFraming,
     keep_alive: bool,
 }
@@ -1402,7 +1402,7 @@ impl SendConnError {
 async fn send_on_conn<B>(
     conn: &mut UpstreamConn,
     origin: &Origin,
-    parts: &http::request::Parts,
+    parts: &wafi_http_types::request::Parts,
     buffered_body: Option<&[u8]>,
     mut streaming_body: Option<&mut B>,
     limits: Limits,
@@ -1653,7 +1653,7 @@ fn finish_response(
 fn write_request_head(
     out: &mut Vec<u8>,
     origin: &Origin,
-    parts: &http::request::Parts,
+    parts: &wafi_http_types::request::Parts,
     body_len: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let method = parts.method.as_str().as_bytes();
@@ -1830,7 +1830,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UpgradedStream<S> {
 pub enum UpgradeOutcome {
     /// Upstream accepted with `101 Switching Protocols`.
     Upgraded {
-        headers: http::HeaderMap,
+        headers: wafi_http_types::HeaderMap,
         stream: UpgradedStream<UpstreamStream>,
     },
     /// Upstream refused the upgrade with a non-101 HTTP response.
@@ -1843,12 +1843,14 @@ pub async fn upgrade(
     client: &ClientConfig,
     origin: &Origin,
     target: &str,
-    headers: &http::HeaderMap,
+    headers: &wafi_http_types::HeaderMap,
 ) -> Result<UpgradeOutcome, Error> {
     let mut conn = UpstreamConn::connect(client, origin).await?;
-    let uri: Uri = target.parse().map_err(|e: http::uri::InvalidUri| {
-        Error::Failed(io::Error::new(io::ErrorKind::InvalidInput, e).into())
-    })?;
+    let uri: Uri = target
+        .parse()
+        .map_err(|e: wafi_http_types::uri::InvalidUri| {
+            Error::Failed(io::Error::new(io::ErrorKind::InvalidInput, e).into())
+        })?;
     let mut builder = Request::builder().method(Method::GET).uri(uri);
     for (k, v) in headers {
         builder = builder.header(k, v);
@@ -1886,8 +1888,8 @@ pub async fn upgrade(
                     conn.read_buf.consume(head.head_len);
 
                     if status == StatusCode::SWITCHING_PROTOCOLS {
-                        if header_map.contains_key(http::header::CONTENT_LENGTH)
-                            || header_map.contains_key(http::header::TRANSFER_ENCODING)
+                        if header_map.contains_key(wafi_http_types::header::CONTENT_LENGTH)
+                            || header_map.contains_key(wafi_http_types::header::TRANSFER_ENCODING)
                         {
                             return Err(Error::Failed(
                                 io::Error::new(
@@ -1954,7 +1956,7 @@ pub fn write_header(out: &mut Vec<u8>, name: &HeaderName, value: &HeaderValue) -
 
 /// Strip standard hop-by-hop headers AND any headers nominated by the
 /// `Connection` header (RFC 9110 §7.6.1).
-pub fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
+pub fn strip_hop_by_hop(headers: &mut wafi_http_types::HeaderMap) {
     // Collect any Connection-nominated header names first.
     let mut extra: Vec<HeaderName> = Vec::new();
     for val in headers.get_all(header::CONNECTION) {

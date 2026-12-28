@@ -876,21 +876,23 @@ mod tests {
             )
             .route(
                 "/introspect",
-                wafi_http::router::post(move |headers: http::HeaderMap, body: String| {
-                    let calls = calls.clone();
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        // client_secret_basic: "client:secret".
-                        assert_eq!(headers["authorization"], "Basic Y2xpZW50OnNlY3JldA==");
-                        let now = wafi_common::util::unix_now() as i64;
-                        wafi_http::router::Json(if body.contains("token=good&") {
-                            json!({"active": true, "sub": "u-1", "username": "ann", "aud": AUD,
+                wafi_http::router::post(
+                    move |headers: wafi_http_types::HeaderMap, body: String| {
+                        let calls = calls.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            // client_secret_basic: "client:secret".
+                            assert_eq!(headers["authorization"], "Basic Y2xpZW50OnNlY3JldA==");
+                            let now = wafi_common::util::unix_now() as i64;
+                            wafi_http::router::Json(if body.contains("token=good&") {
+                                json!({"active": true, "sub": "u-1", "username": "ann", "aud": AUD,
                                    "scope": "openid wafi.invoke", "exp": now + 600})
-                        } else {
-                            json!({"active": false})
-                        })
-                    }
-                }),
+                            } else {
+                                json!({"active": false})
+                            })
+                        }
+                    },
+                ),
             );
         tokio::spawn(async move { wafi_http::router::serve(listener, app).await.unwrap() });
         Idp {

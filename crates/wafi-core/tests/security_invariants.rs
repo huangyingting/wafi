@@ -14,12 +14,12 @@
 
 use std::io::Write;
 
-use http::{HeaderMap, HeaderValue, header};
 use wafi_core::bulkhead::MemoryBudget;
 use wafi_core::coding::{self, CodingError};
 use wafi_core::paths;
 use wafi_core::security::policy::SitePolicy;
 use wafi_core::waf::{RequestHead, Waf, WafConfig, WafMode};
+use wafi_http_types::{HeaderMap, HeaderValue, header};
 
 fn compress_gzip(data: &[u8]) -> Vec<u8> {
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());

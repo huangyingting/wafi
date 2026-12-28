@@ -8,10 +8,12 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::{Buf, Bytes};
 use futures_core::Stream;
-use http::{HeaderMap, HeaderName, HeaderValue};
-use http_body::{Body, Frame, SizeHint};
-use wafi_http_body_util::combinators::{BoxBody, UnsyncBoxBody};
-use wafi_http_body_util::{BodyExt, Collected, Empty, Full, LengthLimitError, Limited, StreamBody};
+use wafi_http_types::body::util::combinators::{BoxBody, UnsyncBoxBody};
+use wafi_http_types::body::util::{
+    BodyExt, Collected, Empty, Full, LengthLimitError, Limited, StreamBody,
+};
+use wafi_http_types::body::{Body, Frame, SizeHint};
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue};
 
 /// Polls `fut` until it is ready (the test bodies never need a real wake).
 fn block_on<F: Future>(fut: F) -> F::Output {

@@ -410,11 +410,11 @@ mod tests {
                 async move {
                     if ok {
                         (
-                            http::StatusCode::OK,
+                            wafi_http_types::StatusCode::OK,
                             "; Spamhaus DROP\n192.0.2.0/24 ; SBL1\n",
                         )
                     } else {
-                        (http::StatusCode::SERVICE_UNAVAILABLE, "")
+                        (wafi_http_types::StatusCode::SERVICE_UNAVAILABLE, "")
                     }
                 }
             }),

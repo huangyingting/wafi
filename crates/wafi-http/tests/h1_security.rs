@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Method, Request, header};
-use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use wafi_http_types::body::util::BodyExt;
+use wafi_http_types::{Method, Request, header};
 
 use wafi_http::client::h1::{ClientConfig, Origin, UpgradeOutcome, send, upgrade};
 use wafi_http::headers::ParsedHeaders;
@@ -393,7 +393,7 @@ async fn inline_client_reuses_connections_handles_chunked_head_and_early_drop() 
             .method(Method::GET)
             .uri(path)
             .header(header::HOST, "a.test")
-            .body(http_body_util::Empty::<Bytes>::new())
+            .body(wafi_http_types::body::util::Empty::<Bytes>::new())
             .unwrap();
         let resp = send(&client, &origin, req).await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -408,7 +408,7 @@ async fn inline_client_reuses_connections_handles_chunked_head_and_early_drop() 
         .method(Method::HEAD)
         .uri("/")
         .header(header::HOST, "a.test")
-        .body(http_body_util::Empty::<Bytes>::new())
+        .body(wafi_http_types::body::util::Empty::<Bytes>::new())
         .unwrap();
     let head_resp = send(&client, &origin, head_req).await.unwrap();
     assert_eq!(head_resp.status(), 200);
@@ -428,7 +428,7 @@ async fn inline_client_reuses_connections_handles_chunked_head_and_early_drop() 
         .method(Method::GET)
         .uri("/slow")
         .header(header::HOST, "a.test")
-        .body(http_body_util::Empty::<Bytes>::new())
+        .body(wafi_http_types::body::util::Empty::<Bytes>::new())
         .unwrap();
     let slow_resp = send(&client, &origin, slow_req).await.unwrap();
     drop(slow_resp);
@@ -438,7 +438,7 @@ async fn inline_client_reuses_connections_handles_chunked_head_and_early_drop() 
         .method(Method::GET)
         .uri("/")
         .header(header::HOST, "a.test")
-        .body(http_body_util::Empty::<Bytes>::new())
+        .body(wafi_http_types::body::util::Empty::<Bytes>::new())
         .unwrap();
     let body2 = send(&client, &origin, req2)
         .await
@@ -456,7 +456,7 @@ async fn inline_client_reuses_connections_handles_chunked_head_and_early_drop() 
         .method(Method::GET)
         .uri("/close")
         .header(header::HOST, "a.test")
-        .body(http_body_util::Empty::<Bytes>::new())
+        .body(wafi_http_types::body::util::Empty::<Bytes>::new())
         .unwrap();
     let bye = send(&client, &origin, close_req)
         .await
@@ -471,7 +471,7 @@ async fn inline_client_reuses_connections_handles_chunked_head_and_early_drop() 
         .method(Method::GET)
         .uri("/")
         .header(header::HOST, "a.test")
-        .body(http_body_util::Empty::<Bytes>::new())
+        .body(wafi_http_types::body::util::Empty::<Bytes>::new())
         .unwrap();
     let _ = send(&client, &origin, req3)
         .await
@@ -504,7 +504,7 @@ async fn inline_client_upgrade_preserves_pipelined_frames_after_101() {
 
     let origin = Origin::parse(&format!("http://{addr}")).unwrap();
     let client = test_client();
-    let mut headers = http::HeaderMap::new();
+    let mut headers = wafi_http_types::HeaderMap::new();
     headers.insert(header::UPGRADE, "websocket".parse().unwrap());
     headers.insert(header::CONNECTION, "Upgrade".parse().unwrap());
 
@@ -531,8 +531,14 @@ async fn spawn_test_server<F, Fut>(
     handler: F,
 ) -> std::net::SocketAddr
 where
-    F: Fn(http::Request<wafi_http::server::h1::ServerBody>) -> Fut + Clone + Send + 'static,
-    Fut: std::future::Future<Output = http::Response<http_body_util::Full<Bytes>>> + Send + 'static,
+    F: Fn(wafi_http_types::Request<wafi_http::server::h1::ServerBody>) -> Fut
+        + Clone
+        + Send
+        + 'static,
+    Fut: std::future::Future<
+            Output = wafi_http_types::Response<wafi_http_types::body::util::Full<Bytes>>,
+        > + Send
+        + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -562,7 +568,7 @@ where
 
 #[tokio::test]
 async fn server_rejects_smuggling_and_closes_socket_immediately() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = hits.clone();
     let (_tx, rx) = tokio::sync::watch::channel(false);
@@ -579,7 +585,7 @@ async fn server_rejects_smuggling_and_closes_socket_immediately() {
             let h = hits_clone.clone();
             async move {
                 h.fetch_add(1, Ordering::SeqCst);
-                http::Response::new(Full::new(Bytes::from_static(b"ok")))
+                wafi_http_types::Response::new(Full::new(Bytes::from_static(b"ok")))
             }
         },
     )
@@ -634,7 +640,7 @@ async fn server_rejects_smuggling_and_closes_socket_immediately() {
 
 #[tokio::test]
 async fn server_slowloris_header_timeout_returns_408_and_closes() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(
         wafi_http::server::h1::ServerConfig {
@@ -642,7 +648,7 @@ async fn server_slowloris_header_timeout_returns_408_and_closes() {
             ..Default::default()
         },
         rx,
-        |_req| async { http::Response::new(Full::new(Bytes::from_static(b"ok"))) },
+        |_req| async { wafi_http_types::Response::new(Full::new(Bytes::from_static(b"ok"))) },
     )
     .await;
 
@@ -659,7 +665,7 @@ async fn server_slowloris_header_timeout_returns_408_and_closes() {
 
 #[tokio::test]
 async fn server_early_rejection_of_unread_body_forces_connection_close() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = hits.clone();
     let (_tx, rx) = tokio::sync::watch::channel(false);
@@ -667,7 +673,7 @@ async fn server_early_rejection_of_unread_body_forces_connection_close() {
         let h = hits_clone.clone();
         async move {
             h.fetch_add(1, Ordering::SeqCst);
-            http::Response::builder()
+            wafi_http_types::Response::builder()
                 .status(403)
                 .body(Full::new(Bytes::from_static(b"denied")))
                 .unwrap()
@@ -689,17 +695,17 @@ async fn server_early_rejection_of_unread_body_forces_connection_close() {
 
 #[tokio::test]
 async fn server_expect_100_continue_on_demand_and_early_rejection() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(Default::default(), rx, |req| async move {
         if req.uri().path() == "/deny" {
-            return http::Response::builder()
+            return wafi_http_types::Response::builder()
                 .status(403)
                 .body(Full::new(Bytes::from_static(b"no")))
                 .unwrap();
         }
         let body = req.into_body().collect().await.unwrap().to_bytes();
-        http::Response::new(Full::new(body))
+        wafi_http_types::Response::new(Full::new(body))
     })
     .await;
 
@@ -735,30 +741,30 @@ async fn server_expect_100_continue_on_demand_and_early_rejection() {
 
 #[tokio::test]
 async fn server_handles_pipelining_chunked_head_204_http10_and_drain() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(Default::default(), drain_rx, |req| async move {
         let path = req.uri().path().to_string();
         let method = req.method().clone();
         let body = req.into_body().collect().await.unwrap().to_bytes();
         if path == "/204" {
-            return http::Response::builder()
+            return wafi_http_types::Response::builder()
                 .status(204)
                 .header("content-length", "99")
                 .body(Full::new(Bytes::from_static(b"must-not-send")))
                 .unwrap();
         }
-        if method == http::Method::HEAD {
-            return http::Response::builder()
+        if method == wafi_http_types::Method::HEAD {
+            return wafi_http_types::Response::builder()
                 .status(200)
                 .header("content-length", "5")
                 .body(Full::new(Bytes::from_static(b"hello")))
                 .unwrap();
         }
         if path == "/echo" {
-            return http::Response::new(Full::new(body));
+            return wafi_http_types::Response::new(Full::new(body));
         }
-        http::Response::new(Full::new(Bytes::from(format!("path={path}"))))
+        wafi_http_types::Response::new(Full::new(Bytes::from(format!("path={path}"))))
     })
     .await;
 
@@ -814,7 +820,7 @@ async fn server_handles_pipelining_chunked_head_204_http10_and_drain() {
 
 #[tokio::test]
 async fn server_upgrade_101_preserves_pipelined_client_frames() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(Default::default(), rx, |mut req| async move {
         let on_upgrade = req
@@ -829,7 +835,7 @@ async fn server_upgrade_101_preserves_pipelined_client_frames() {
             io.write_all(b"WORLD-WS").await.unwrap();
             let _ = io.shutdown().await;
         });
-        http::Response::builder()
+        wafi_http_types::Response::builder()
             .status(101)
             .header("upgrade", "websocket")
             .header("connection", "upgrade")
@@ -875,7 +881,7 @@ fn http10_transfer_encoding_and_response_non_chunked_te_are_rejected() {
 
 #[tokio::test]
 async fn server_rejects_upgrade_without_connection_token_or_with_body() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(Default::default(), rx, |mut req| async move {
         let has_upgrade = req
@@ -885,14 +891,14 @@ async fn server_rejects_upgrade_without_connection_token_or_with_body() {
         if req.uri().path() == "/force101" {
             // Even if a buggy handler emits 101 when preconditions weren't met,
             // server must NOT hand off raw socket bytes.
-            return http::Response::builder()
+            return wafi_http_types::Response::builder()
                 .status(101)
                 .header("upgrade", "websocket")
                 .header("connection", "upgrade")
                 .body(Full::new(Bytes::new()))
                 .unwrap();
         }
-        http::Response::new(Full::new(Bytes::from(format!("upgrade={has_upgrade}"))))
+        wafi_http_types::Response::new(Full::new(Bytes::from(format!("upgrade={has_upgrade}"))))
     })
     .await;
 
@@ -939,14 +945,14 @@ async fn server_rejects_upgrade_without_connection_token_or_with_body() {
 
 #[tokio::test]
 async fn server_closes_silent_zero_byte_connection_on_idle_timeout() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let cfg = wafi_http::server::h1::ServerConfig {
         idle_timeout: Some(Duration::from_millis(80)),
         ..Default::default()
     };
     let addr = spawn_test_server(cfg, rx, |_req| async move {
-        http::Response::new(Full::new(Bytes::from_static(b"ok")))
+        wafi_http_types::Response::new(Full::new(Bytes::from_static(b"ok")))
     })
     .await;
 
@@ -965,25 +971,29 @@ async fn to_bytes_caps_preallocation_for_inflated_size_hint() {
     use std::task::{Context, Poll};
 
     struct LyingBody(u8);
-    impl http_body::Body for LyingBody {
+    impl wafi_http_types::body::Body for LyingBody {
         type Data = Bytes;
         type Error = std::convert::Infallible;
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
-        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        ) -> Poll<Option<Result<wafi_http_types::body::Frame<Self::Data>, Self::Error>>> {
             let step = self.0;
             self.0 += 1;
             match step {
-                0 => Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_static(b"a"))))),
-                1 => Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_static(b"b"))))),
+                0 => Poll::Ready(Some(Ok(wafi_http_types::body::Frame::data(
+                    Bytes::from_static(b"a"),
+                )))),
+                1 => Poll::Ready(Some(Ok(wafi_http_types::body::Frame::data(
+                    Bytes::from_static(b"b"),
+                )))),
                 _ => Poll::Ready(None),
             }
         }
-        fn size_hint(&self) -> http_body::SizeHint {
+        fn size_hint(&self) -> wafi_http_types::body::SizeHint {
             // Untrusted enormous exact Content-Length hint that would OOM if
             // passed straight to BytesMut::with_capacity.
-            http_body::SizeHint::with_exact((usize::MAX / 2) as u64)
+            wafi_http_types::body::SizeHint::with_exact((usize::MAX / 2) as u64)
         }
     }
 
@@ -1035,8 +1045,8 @@ async fn h1_client_does_not_replay_non_idempotent_post_on_stale_keepalive() {
     let origin = wafi_http::client::h1::Origin::parse(&format!("http://{addr}")).unwrap();
 
     // Prime pooled keep-alive connection with GET.
-    let req1 = http::Request::builder()
-        .method(http::Method::GET)
+    let req1 = wafi_http_types::Request::builder()
+        .method(wafi_http_types::Method::GET)
         .uri("/prime")
         .body(wafi_http::Body::empty())
         .unwrap();
@@ -1047,8 +1057,8 @@ async fn h1_client_does_not_replay_non_idempotent_post_on_stale_keepalive() {
     drop(r1);
 
     // Non-idempotent POST on the stale keep-alive socket MUST NOT auto-replay!
-    let req2 = http::Request::builder()
-        .method(http::Method::POST)
+    let req2 = wafi_http_types::Request::builder()
+        .method(wafi_http_types::Method::POST)
         .uri("/charge")
         .body(wafi_http::Body::from(Bytes::from_static(b"amount=100")))
         .unwrap();
@@ -1067,7 +1077,7 @@ async fn h1_client_does_not_replay_non_idempotent_post_on_stale_keepalive() {
 
 #[tokio::test]
 async fn server_rejects_mismatched_absolute_form_and_authority_form_targets() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = hits.clone();
     let (_tx, rx) = tokio::sync::watch::channel(false);
@@ -1075,7 +1085,7 @@ async fn server_rejects_mismatched_absolute_form_and_authority_form_targets() {
         let h = hits_srv.clone();
         async move {
             h.fetch_add(1, Ordering::SeqCst);
-            http::Response::new(Full::new(Bytes::from_static(b"ok")))
+            wafi_http_types::Response::new(Full::new(Bytes::from_static(b"ok")))
         }
     })
     .await;
@@ -1125,7 +1135,7 @@ async fn server_rejects_mismatched_absolute_form_and_authority_form_targets() {
 
 #[tokio::test]
 async fn upgrade_101_forbids_framing_headers_in_parser_and_server() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
 
     // Parser rejects 101 Switching Protocols carrying Content-Length or Transfer-Encoding
     assert_eq!(
@@ -1155,7 +1165,7 @@ async fn upgrade_101_forbids_framing_headers_in_parser_and_server() {
             let _ = io.write_all(b"OK").await;
             let _ = io.shutdown().await;
         });
-        http::Response::builder()
+        wafi_http_types::Response::builder()
             .status(101)
             .header("upgrade", "websocket")
             .header("connection", "upgrade")
@@ -1228,7 +1238,7 @@ fn request_host_rejects_non_numeric_and_invalid_ports() {
 
 #[tokio::test]
 async fn pass6_slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
 
     // 1. Slow-POST streaming body (Fixed & Chunked) must time out via body_read_idle_timeout.
     let (_tx, rx) = tokio::sync::watch::channel(false);
@@ -1240,8 +1250,8 @@ async fn pass6_slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
     };
     let addr = spawn_test_server(cfg, rx, |req| async move {
         match req.into_body().collect().await {
-            Ok(_) => http::Response::new(Full::new(Bytes::from_static(b"ok"))),
-            Err(_) => http::Response::builder()
+            Ok(_) => wafi_http_types::Response::new(Full::new(Bytes::from_static(b"ok"))),
+            Err(_) => wafi_http_types::Response::builder()
                 .status(408)
                 .body(Full::new(Bytes::from_static(b"timeout")))
                 .unwrap(),
@@ -1298,13 +1308,13 @@ async fn pass6_slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
 
 #[tokio::test]
 async fn pass35_rejects_malformed_http10_absolute_form_and_connect_targets() {
-    use http_body_util::Full;
+    use wafi_http_types::body::util::Full;
 
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(
         wafi_http::server::h1::ServerConfig::default(),
         rx,
-        |_req| async move { http::Response::new(Full::new(Bytes::from_static(b"ok"))) },
+        |_req| async move { wafi_http_types::Response::new(Full::new(Bytes::from_static(b"ok"))) },
     )
     .await;
 

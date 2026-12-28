@@ -29,10 +29,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use http::{HeaderValue, StatusCode, header};
 use wafi_common::future::BoxFuture;
 use wafi_http::router::Request;
 use wafi_http::router::{IntoResponse, Response};
+use wafi_http_types::{HeaderValue, StatusCode, header};
 
 use crate::App;
 use crate::config::Config;
@@ -304,14 +304,14 @@ pub trait FilterStream: Send {
     /// Before the site: may change the request, or answer it.
     fn request<'a>(
         &'a mut self,
-        parts: &'a mut http::request::Parts,
+        parts: &'a mut wafi_http_types::request::Parts,
         body: Option<&'a mut Bytes>,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>>;
     /// After the site, its status and headers: may change them, or
     /// replace the response.
     fn response<'a>(
         &'a mut self,
-        parts: &'a mut http::response::Parts,
+        parts: &'a mut wafi_http_types::response::Parts,
     ) -> BoxFuture<'a, anyhow::Result<Option<Response>>>;
     /// The response body as it streams (filters that want it): a chunk in,
     /// what to send on now out. A filter holding data back returns nothing

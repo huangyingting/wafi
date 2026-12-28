@@ -29,13 +29,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use http::header::{self, HeaderMap, HeaderName, HeaderValue};
-use http::{Method, StatusCode, Uri};
-use http_body::Body as HttpBody;
-use http_body_util::Full;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
+use wafi_http_types::body::Body as HttpBody;
+use wafi_http_types::body::util::Full;
+use wafi_http_types::header::{self, HeaderMap, HeaderName, HeaderValue};
+use wafi_http_types::{Method, StatusCode, Uri};
 
 use self::h1::{ClientConfig, Origin, PoolPolicy, ProxyRoute, ResponseBody};
 
@@ -156,12 +156,12 @@ impl ClientBuilder {
     pub fn user_agent<V>(mut self, value: V) -> Self
     where
         V: TryInto<HeaderValue>,
-        V::Error: Into<http::Error>,
+        V::Error: Into<wafi_http_types::Error>,
     {
         match value.try_into() {
             Ok(v) => self.user_agent = Some(v),
             Err(e) => {
-                let e: http::Error = e.into();
+                let e: wafi_http_types::Error = e.into();
                 self.error = Some(Error::builder(Box::new(e)));
             }
         }
@@ -373,7 +373,7 @@ impl Client {
         let mut redirects = 0;
         loop {
             let origin = self.origin(&url)?;
-            let mut request = http::Request::new(Full::new(body.clone()));
+            let mut request = wafi_http_types::Request::new(Full::new(body.clone()));
             *request.method_mut() = method.clone();
             *request.uri_mut() = url.clone();
             *request.headers_mut() = headers.clone();
@@ -471,35 +471,35 @@ fn join(base: &Uri, location: &str) -> Option<Uri> {
 
 /// What a request can be sent to: a URL string, or a parsed [`Uri`].
 pub trait IntoUrl {
-    fn into_url(self) -> Result<Uri, http::uri::InvalidUri>;
+    fn into_url(self) -> Result<Uri, wafi_http_types::uri::InvalidUri>;
 }
 
 impl IntoUrl for &str {
-    fn into_url(self) -> Result<Uri, http::uri::InvalidUri> {
+    fn into_url(self) -> Result<Uri, wafi_http_types::uri::InvalidUri> {
         self.parse()
     }
 }
 
 impl IntoUrl for String {
-    fn into_url(self) -> Result<Uri, http::uri::InvalidUri> {
+    fn into_url(self) -> Result<Uri, wafi_http_types::uri::InvalidUri> {
         self.parse()
     }
 }
 
 impl IntoUrl for &String {
-    fn into_url(self) -> Result<Uri, http::uri::InvalidUri> {
+    fn into_url(self) -> Result<Uri, wafi_http_types::uri::InvalidUri> {
         self.parse()
     }
 }
 
 impl IntoUrl for Uri {
-    fn into_url(self) -> Result<Uri, http::uri::InvalidUri> {
+    fn into_url(self) -> Result<Uri, wafi_http_types::uri::InvalidUri> {
         Ok(self)
     }
 }
 
 impl IntoUrl for &Uri {
-    fn into_url(self) -> Result<Uri, http::uri::InvalidUri> {
+    fn into_url(self) -> Result<Uri, wafi_http_types::uri::InvalidUri> {
         Ok(self.clone())
     }
 }
@@ -527,9 +527,9 @@ impl RequestBuilder {
     pub fn header<K, V>(mut self, name: K, value: V) -> Self
     where
         K: TryInto<HeaderName>,
-        K::Error: Into<http::Error>,
+        K::Error: Into<wafi_http_types::Error>,
         V: TryInto<HeaderValue>,
-        V::Error: Into<http::Error>,
+        V::Error: Into<wafi_http_types::Error>,
     {
         match (name.try_into(), value.try_into()) {
             (Ok(name), Ok(value)) => {

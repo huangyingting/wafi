@@ -218,7 +218,15 @@ macro_rules! side {
     };
 }
 
-side!(ours, http, http_body, wafi_http_body_util);
+/// Our side under the same three names the originals have.
+mod ours_body {
+    pub use wafi_http_types::body::*;
+}
+mod ours_util {
+    pub use wafi_http_types::body::util::*;
+}
+
+side!(ours, wafi_http_types, ours_body, ours_util);
 side!(orig, http_orig, http_body_orig, http_body_util_orig);
 
 #[test]
@@ -248,7 +256,7 @@ fn size_hint_arithmetic_is_the_same() {
     let mut rng = Lcg(7);
     for _ in 0..10_000 {
         let (a, b, c) = (rng.next(1 << 20), rng.next(1 << 20), rng.next(4));
-        let mut ours = http_body::SizeHint::new();
+        let mut ours = wafi_http_types::body::SizeHint::new();
         let mut orig = http_body_orig::SizeHint::new();
         if c > 0 {
             ours.set_upper(a + b);
@@ -256,7 +264,7 @@ fn size_hint_arithmetic_is_the_same() {
         }
         ours.set_lower(a);
         orig.set_lower(a);
-        let o2 = http_body::SizeHint::with_exact(b);
+        let o2 = wafi_http_types::body::SizeHint::with_exact(b);
         let r2 = http_body_orig::SizeHint::with_exact(b);
         let (o, r) = (ours + o2, orig + r2);
         assert_eq!(

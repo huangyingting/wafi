@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_core::Stream;
-use http::{HeaderValue, Response, StatusCode, header};
+use wafi_http_types::{HeaderValue, Response, StatusCode, header};
 
 use crate::body::{Body, Error};
 

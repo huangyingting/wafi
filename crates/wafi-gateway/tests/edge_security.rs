@@ -25,7 +25,7 @@ async fn serve(router: wafi_http::router::Router) -> SocketAddr {
 
 /// An upstream: a login that always fails, missing pages, and `ok`.
 async fn upstream() -> SocketAddr {
-    use http::StatusCode;
+    use wafi_http_types::StatusCode;
     serve(
         wafi_http::router::Router::new()
             .route(
@@ -38,20 +38,22 @@ async fn upstream() -> SocketAddr {
             )
             .route(
                 "/echo-origin",
-                wafi_http::router::get(|uri: http::Uri, headers: http::HeaderMap| async move {
-                    let h = |n: &str| {
-                        headers
-                            .get(n)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_string()
-                    };
-                    wafi_http::router::Json(json!({
-                        "origin": h("x-wafi-origin"),
-                        "host": h("host"),
-                        "path": uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"),
-                    }))
-                }),
+                wafi_http::router::get(
+                    |uri: wafi_http_types::Uri, headers: wafi_http_types::HeaderMap| async move {
+                        let h = |n: &str| {
+                            headers
+                                .get(n)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string()
+                        };
+                        wafi_http::router::Json(json!({
+                            "origin": h("x-wafi-origin"),
+                            "host": h("host"),
+                            "path": uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"),
+                        }))
+                    },
+                ),
             )
             .fallback(|| async { "ok" }),
     )

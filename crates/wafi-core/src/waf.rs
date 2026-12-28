@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Context;
-use http::HeaderMap;
 use serde::Deserialize;
+use wafi_http_types::HeaderMap;
 use wafi_modsec::ModSecurity;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -104,7 +104,10 @@ pub struct WafWireHeaders(pub HeaderMap);
 
 /// Return the preserved pre-strip wire headers when present in `extensions`,
 /// falling back to `headers`.
-pub fn wire_headers<'a>(headers: &'a HeaderMap, extensions: &'a http::Extensions) -> &'a HeaderMap {
+pub fn wire_headers<'a>(
+    headers: &'a HeaderMap,
+    extensions: &'a wafi_http_types::Extensions,
+) -> &'a HeaderMap {
     extensions.get::<WafWireHeaders>().map_or(headers, |w| &w.0)
 }
 
@@ -279,7 +282,7 @@ impl Waf {
             tx.add_request_header_bytes(name.as_str().as_bytes(), value.as_bytes())
                 .map_err(|e| e.to_string())?;
         }
-        if !head.headers.contains_key(http::header::HOST)
+        if !head.headers.contains_key(wafi_http_types::header::HOST)
             && let Some(authority) = head.authority
         {
             tx.add_request_header("Host", authority)
@@ -306,7 +309,7 @@ impl Waf {
         let name = match head.authority.filter(|a| !a.is_empty()) {
             Some(authority) => crate::sites::strip_authority_host_port_bytes(authority.as_bytes()),
             None => crate::sites::strip_host_port_bytes(
-                head.headers.get(http::header::HOST)?.as_bytes(),
+                head.headers.get(wafi_http_types::header::HOST)?.as_bytes(),
             ),
         };
         let found = std::str::from_utf8(name).ok().and_then(|name| {
@@ -1223,9 +1226,9 @@ mod tests {
                 "other.example.com",
             ),
         ] {
-            let mut h = http::HeaderMap::new();
+            let mut h = wafi_http_types::HeaderMap::new();
             if let Some(v) = host_hdr {
-                h.insert(http::header::HOST, v.parse().unwrap());
+                h.insert(wafi_http_types::header::HOST, v.parse().unwrap());
             }
             let mut req_head = head("GET", "/", &h);
             req_head.authority = authority;
@@ -1234,14 +1237,14 @@ mod tests {
                 expected_preset,
                 "preset mismatch: authority={authority:?} host={host_hdr:?}"
             );
-            let mut rb = http::Request::builder();
+            let mut rb = wafi_http_types::Request::builder();
             if let Some(auth) = authority {
                 rb = rb.uri(format!("https://{auth}/"));
             } else {
                 rb = rb.uri("/");
             }
             if let Some(v) = host_hdr {
-                rb = rb.header(http::header::HOST, v);
+                rb = rb.header(wafi_http_types::header::HOST, v);
             }
             match rb.body(()) {
                 Ok(req) => assert_eq!(

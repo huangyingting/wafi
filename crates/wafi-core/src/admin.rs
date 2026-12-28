@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use http::{StatusCode, header};
 use wafi_common::json;
 use wafi_http::router::Json;
 use wafi_http::router::middleware::Next;
 use wafi_http::router::{IntoResponse, Response};
 use wafi_http::router::{Path, Request, State};
+use wafi_http_types::{StatusCode, header};
 
 use crate::App;
 use crate::ext::Gateway;
@@ -77,7 +77,7 @@ pub async fn require_admin(
         )
             .into_response();
     }
-    let writes = method != http::Method::GET && method != http::Method::HEAD;
+    let writes = method != wafi_http_types::Method::GET && method != wafi_http_types::Method::HEAD;
     if writes && by_cookie && !req.headers().contains_key(CSRF_HEADER) {
         return (
             StatusCode::FORBIDDEN,

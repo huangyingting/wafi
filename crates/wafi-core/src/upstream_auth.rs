@@ -24,9 +24,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, bail, ensure};
 use aws_lc_rs::digest;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use wafi_common::json;
 use wafi_common::json::Value;
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 
 use crate::App;
 use crate::config::{ClientAuth, UpstreamAuth};
@@ -408,7 +408,7 @@ impl Dpop {
     /// The URL without query and fragment (`htu`), and its origin.
     fn target(url: &str) -> anyhow::Result<(String, String)> {
         let url = url.split('#').next().unwrap_or_default();
-        let uri: http::Uri = url.parse().context("DPoP target")?;
+        let uri: wafi_http_types::Uri = url.parse().context("DPoP target")?;
         let scheme = uri
             .scheme_str()
             .context("DPoP target without a scheme")?

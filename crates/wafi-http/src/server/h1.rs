@@ -25,11 +25,13 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version};
-use http_body::{Body as HttpBody, Frame, SizeHint};
-use http_body_util::BodyExt;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
+use wafi_http_types::body::util::BodyExt;
+use wafi_http_types::body::{Body as HttpBody, Frame, SizeHint};
+use wafi_http_types::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
+};
 
 use crate::buf::{ConnBuf, PooledBuf, write_all_slices};
 use crate::client::h1::UpgradedStream;
@@ -303,7 +305,7 @@ where
             }
         };
 
-        // 2. Build `http::Request<ServerBody>` from zero-copy parsed spans.
+        // 2. Build `wafi_http_types::Request<ServerBody>` from zero-copy parsed spans.
         let filled = read_buf.filled();
         let method = match Method::from_bytes(head.method(filled)) {
             Ok(m) => m,
@@ -316,7 +318,7 @@ where
             }
         };
         let raw_target = head.target(filled);
-        let uri: http::Uri = match raw_target.try_into() {
+        let uri: wafi_http_types::Uri = match raw_target.try_into() {
             Ok(u) => u,
             Err(_) => {
                 hooks.on_refused(crate::error::Kind::Malformed);
@@ -362,7 +364,10 @@ where
                 && uri
                     .authority()
                     .is_none_or(|a| crate::semantics::is_valid_authority(a.as_str().as_bytes()))
-                && match (uri.authority(), header_map.get(http::header::HOST)) {
+                && match (
+                    uri.authority(),
+                    header_map.get(wafi_http_types::header::HOST),
+                ) {
                     (Some(auth), Some(host)) => crate::semantics::host_matches_authority(
                         host.as_bytes(),
                         auth.as_str().as_bytes(),
@@ -1010,9 +1015,12 @@ where
 
     // Inspect handler headers for Date, Content-Length, and Connection: close
     // via direct HeaderMap lookups (avoiding a full header-table walk).
-    let has_date = parts.headers.contains_key(http::header::DATE);
-    if parts.headers.contains_key(http::header::CONNECTION) {
-        for val in parts.headers.get_all(http::header::CONNECTION) {
+    let has_date = parts.headers.contains_key(wafi_http_types::header::DATE);
+    if parts
+        .headers
+        .contains_key(wafi_http_types::header::CONNECTION)
+    {
+        for val in parts.headers.get_all(wafi_http_types::header::CONNECTION) {
             if val
                 .as_bytes()
                 .split(|&b| b == b',')
@@ -1024,7 +1032,10 @@ where
         }
     }
     let mut header_cl: Option<u64> = None;
-    for val in parts.headers.get_all(http::header::CONTENT_LENGTH) {
+    for val in parts
+        .headers
+        .get_all(wafi_http_types::header::CONTENT_LENGTH)
+    {
         if let Ok(s) = std::str::from_utf8(val.as_bytes())
             && let Ok(n) = s.trim().parse::<u64>()
         {
@@ -1126,10 +1137,12 @@ where
         if !is_valid_header_value(vb) {
             continue;
         }
-        if *name == http::header::TRANSFER_ENCODING || *name == http::header::CONNECTION {
+        if *name == wafi_http_types::header::TRANSFER_ENCODING
+            || *name == wafi_http_types::header::CONNECTION
+        {
             continue;
         }
-        if *name == http::header::CONTENT_LENGTH {
+        if *name == wafi_http_types::header::CONTENT_LENGTH {
             if omit_cl_header || use_chunked {
                 continue;
             }

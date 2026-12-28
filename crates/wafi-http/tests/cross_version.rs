@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use wafi_http_types::body::util::BodyExt;
 
 use wafi_http::limits::Limits;
 use wafi_http::proto::h2::frame::{self, FRAME_HEADER_LEN, Frame, FrameHeader, flags, frame_type};
@@ -40,9 +40,9 @@ struct Seen {
 
 type Record = Arc<Mutex<Option<Seen>>>;
 
-async fn record<B>(req: http::Request<B>, rec: &Record)
+async fn record<B>(req: wafi_http_types::Request<B>, rec: &Record)
 where
-    B: http_body::Body<Data = Bytes>,
+    B: wafi_http_types::body::Body<Data = Bytes>,
     B::Error: std::fmt::Debug,
 {
     let (parts, body) = req.into_parts();
@@ -96,8 +96,8 @@ fn limits() -> Limits {
     }
 }
 
-fn ok() -> http::Response<wafi_http::Body> {
-    http::Response::builder()
+fn ok() -> wafi_http_types::Response<wafi_http::Body> {
+    wafi_http_types::Response::builder()
         .status(200)
         .body(wafi_http::Body::from("ok"))
         .unwrap()
@@ -301,13 +301,14 @@ async fn h1_server(rec: Record) -> SocketAddr {
             tokio::spawn(async move {
                 let (_tx, drain) = tokio::sync::watch::channel(false);
                 let cfg = wafi_http::server::h1::ServerConfig::from_limits(&limits());
-                let handler = move |req: http::Request<wafi_http::server::h1::ServerBody>| {
-                    let rec = rec.clone();
-                    async move {
-                        record(req, &rec).await;
-                        ok()
-                    }
-                };
+                let handler =
+                    move |req: wafi_http_types::Request<wafi_http::server::h1::ServerBody>| {
+                        let rec = rec.clone();
+                        async move {
+                            record(req, &rec).await;
+                            ok()
+                        }
+                    };
                 let _ = wafi_http::server::h1::serve(
                     tcp,
                     wafi_http::buf::ConnBuf::new(),
@@ -414,7 +415,7 @@ async fn h2_send(rec: Record, case: &Case) -> u16 {
     let (mut client, server_io) = tokio::io::duplex(1 << 20);
     let (_tx, drain) = tokio::sync::watch::channel(false);
     let cfg = wafi_http::server::h2::H2ServerConfig::from_limits(&limits());
-    let handler = move |req: http::Request<wafi_http::server::h2::H2RecvBody>| {
+    let handler = move |req: wafi_http_types::Request<wafi_http::server::h2::H2RecvBody>| {
         let rec = rec.clone();
         async move {
             record(req, &rec).await;
@@ -533,7 +534,7 @@ async fn h3_server(rec: Record) -> H3 {
                 let Ok(conn) = incoming.await else { return };
                 let lim: wafi_http::server::h3::LimitsFn = Arc::new(limits);
                 let (_tx, drain) = tokio::sync::watch::channel(false);
-                let handler = move |req: http::Request<wafi_http::Body>| {
+                let handler = move |req: wafi_http_types::Request<wafi_http::Body>| {
                     let rec = rec.clone();
                     async move {
                         record(req, &rec).await;

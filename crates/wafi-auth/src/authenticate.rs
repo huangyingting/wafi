@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use http::{HeaderMap, header};
+use wafi_http_types::{HeaderMap, header};
 
 use crate::Auth;
 use crate::keys::{KEY_PREFIX, KeyEntry};

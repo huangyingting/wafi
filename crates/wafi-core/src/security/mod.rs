@@ -33,8 +33,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
-use http::{HeaderMap, HeaderName};
 use wafi_common::current::{Current, CurrentOption};
+use wafi_http_types::{HeaderMap, HeaderName};
 
 use self::audit::{AuditLog, SecurityEvent};
 use self::bots::{Dns, DnsChecks};
@@ -161,7 +161,8 @@ impl ClientIp {
         if !self.trusted.contains(peer_ip) {
             return peer_ip;
         }
-        let values: Vec<&http::HeaderValue> = headers.get_all(&self.header).iter().collect();
+        let values: Vec<&wafi_http_types::HeaderValue> =
+            headers.get_all(&self.header).iter().collect();
         let mut last_valid: Option<IpAddr> = None;
         'walk: for value in values.into_iter().rev() {
             let Ok(text) = value.to_str() else {
@@ -1576,7 +1577,7 @@ impl Security {
         let cleared = || {
             challenge::cookie_value(headers).is_some_and(|cookie| {
                 let ua = headers
-                    .get(http::header::USER_AGENT)
+                    .get(wafi_http_types::header::USER_AGENT)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
                 self.challenger.cleared(cookie, ip, ua, state::now())
@@ -1856,11 +1857,11 @@ mod tests {
         let mut multi = HeaderMap::new();
         multi.append(
             HeaderName::from_static("x-forwarded-for"),
-            http::HeaderValue::from_bytes(b"\xff\xfe, spoof").unwrap(),
+            wafi_http_types::HeaderValue::from_bytes(b"\xff\xfe, spoof").unwrap(),
         );
         multi.append(
             HeaderName::from_static("x-forwarded-for"),
-            http::HeaderValue::from_static("203.0.113.55, 10.9.9.9"),
+            wafi_http_types::HeaderValue::from_static("203.0.113.55, 10.9.9.9"),
         );
         assert_eq!(
             r.resolve(proxy, &multi),

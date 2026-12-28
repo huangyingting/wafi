@@ -3,9 +3,9 @@
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use crate::body::{Body, Frame};
 use bytes::Buf;
 use futures_core::Stream;
-use http_body::{Body, Frame};
 use pin_project_lite::pin_project;
 
 pin_project! {

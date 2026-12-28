@@ -11,9 +11,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Version};
-use http_body::{Body as HttpBody, Frame as BodyFrame};
-use http_body_util::BodyExt;
 use rcgen::{CertificateParams, KeyPair};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -22,6 +19,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
+use wafi_http_types::body::util::BodyExt;
+use wafi_http_types::body::{Body as HttpBody, Frame as BodyFrame};
+use wafi_http_types::{HeaderMap, HeaderValue, Method, Request, StatusCode, Version};
 
 use wafi_http::body::{Body, Error as BodyError};
 use wafi_http::client::h2::{H2Client, H2ClientBody, H2ClientConfig, H2ClientError, connect_io};

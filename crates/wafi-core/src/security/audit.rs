@@ -6,10 +6,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use http::{HeaderMap, Uri};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
+use wafi_http_types::{HeaderMap, Uri};
 
 use super::RequestContext;
 
@@ -117,7 +117,7 @@ impl SecurityEvent {
             path: clip(uri.path()),
             query: uri.query().map(clip),
             user_agent: headers
-                .get(http::header::USER_AGENT)
+                .get(wafi_http_types::header::USER_AGENT)
                 .map(|v| clip(&String::from_utf8_lossy(v.as_bytes()))),
             headers: redacted,
             ja4: ctx.ja4.as_deref().map(str::to_string),
@@ -256,7 +256,7 @@ mod tests {
         headers.insert("cookie", "session=secret".parse().unwrap());
         headers.insert(
             "x-long",
-            http::HeaderValue::from_bytes("é".repeat(400).as_bytes()).unwrap(),
+            wafi_http_types::HeaderValue::from_bytes("é".repeat(400).as_bytes()).unwrap(),
         );
         headers.append("x-multi", "a".parse().unwrap());
         headers.append("x-multi", "b".parse().unwrap());

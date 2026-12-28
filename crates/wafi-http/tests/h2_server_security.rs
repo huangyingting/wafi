@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
-use http_body::Frame as BodyFrame;
-use http_body_util::BodyExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, watch};
+use wafi_http_types::body::Frame as BodyFrame;
+use wafi_http_types::body::util::BodyExt;
+use wafi_http_types::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 
 use wafi_http::body::{Body, Error as BodyError};
 use wafi_http::proto::h2::frame::{
@@ -467,7 +467,7 @@ fn spawn_server<F, Fut, B>(
 where
     F: Fn(Request<H2RecvBody>) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = Response<B>> + Send + 'static,
-    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B: wafi_http_types::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -769,7 +769,7 @@ async fn head_204_304_connect_and_options_star() {
                 .header(
                     "x-options-host",
                     req.headers()
-                        .get(http::header::HOST)
+                        .get(wafi_http_types::header::HOST)
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or(""),
                 )
@@ -1254,7 +1254,7 @@ struct DataThenTrailersBody {
     trailers: Option<HeaderMap>,
 }
 
-impl http_body::Body for DataThenTrailersBody {
+impl wafi_http_types::body::Body for DataThenTrailersBody {
     type Data = Bytes;
     type Error = Infallible;
 

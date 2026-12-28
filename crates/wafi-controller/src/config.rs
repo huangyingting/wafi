@@ -147,7 +147,7 @@ pub fn is_valid_boot_id(boot_id: &str) -> bool {
 /// Rejects embedded credentials and requires `https://` for any non-loopback
 /// host. Returns `Ok(is_loopback)` so callers can enforce `.https_only(!is_loopback)`.
 pub fn validate_service_url(label: &str, raw: &str) -> anyhow::Result<bool> {
-    let url: http::Uri = raw
+    let url: wafi_http_types::Uri = raw
         .parse()
         .with_context(|| format!("invalid {label} url"))?;
     ensure!(

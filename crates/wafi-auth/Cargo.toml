@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 wafi-core = { path = "../wafi-core" }
 wafi-http.workspace = true
-http.workspace = true
+wafi-http-types.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 wafi-common.workspace = true

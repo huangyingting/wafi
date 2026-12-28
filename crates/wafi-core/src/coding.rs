@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::io::Read;
 
-use http::{HeaderMap, StatusCode, header};
+use wafi_http_types::{HeaderMap, StatusCode, header};
 
 /// Codings applied on top of each other at most (`gzip, br`, ...).
 const MAX_LAYERS: usize = 4;
@@ -575,7 +575,7 @@ fn read_all(
 mod tests {
     use std::io::Write;
 
-    use http::HeaderValue;
+    use wafi_http_types::HeaderValue;
 
     use super::*;
 

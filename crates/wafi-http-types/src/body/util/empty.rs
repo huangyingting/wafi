@@ -6,8 +6,8 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::body::{Body, Frame, SizeHint};
 use bytes::Buf;
-use http_body::{Body, Frame, SizeHint};
 
 /// A body with no frames.
 pub struct Empty<D> {

@@ -3,7 +3,7 @@
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use http_body::{Body, Frame, SizeHint};
+use crate::body::{Body, Frame, SizeHint};
 
 /// A body that drops its inner body once that ends (or fails), and from
 /// then on reports the end.

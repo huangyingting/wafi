@@ -3,12 +3,12 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use http::{StatusCode, header};
 use wafi_common::agent::{Heartbeat, HeartbeatAck};
 use wafi_http::Body;
 use wafi_http::router::{
     ConnectInfo, IntoResponse, Json, Path, Response, Router, State, get, post,
 };
+use wafi_http_types::{StatusCode, header};
 
 use crate::Shared;
 use crate::planner::ReceivedHeartbeat;

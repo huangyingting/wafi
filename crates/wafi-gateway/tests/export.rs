@@ -7,13 +7,13 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use http::HeaderMap;
 use wafi_auth::keys::KeyStore;
 use wafi_common::json::Value;
 use wafi_core::config::{Config, Edge, SecurityConfig, Site, SiteKind};
 use wafi_core::public_router;
 use wafi_core::security::export::{ExporterConfig, HttpFormat};
 use wafi_gateway::{Settings, build};
+use wafi_http_types::HeaderMap;
 
 type Seen = Arc<Mutex<Vec<(String, HeaderMap, String)>>>;
 
@@ -26,7 +26,7 @@ async fn serve(router: wafi_http::router::Router) -> SocketAddr {
 
 /// Records (path and query, headers, decompressed body).
 async fn collector(seen: Seen) -> SocketAddr {
-    let record = move |uri: http::Uri, headers: HeaderMap, body: bytes::Bytes| {
+    let record = move |uri: wafi_http_types::Uri, headers: HeaderMap, body: bytes::Bytes| {
         let seen = seen.clone();
         async move {
             let text = if headers.get("content-encoding").is_some_and(|v| v == "gzip") {
@@ -39,7 +39,7 @@ async fn collector(seen: Seen) -> SocketAddr {
                 String::from_utf8_lossy(&body).to_string()
             };
             seen.lock().unwrap().push((uri.to_string(), headers, text));
-            http::StatusCode::NO_CONTENT
+            wafi_http_types::StatusCode::NO_CONTENT
         }
     };
     serve(wafi_http::router::Router::new().fallback(record)).await
@@ -185,7 +185,7 @@ async fn azure_monitor_logs_ingestion() {
     let tokens: Seen = Arc::default();
     let token_log = tokens.clone();
     let imds = serve(wafi_http::router::Router::new().fallback(
-        move |uri: http::Uri, headers: HeaderMap| {
+        move |uri: wafi_http_types::Uri, headers: HeaderMap| {
             let token_log = token_log.clone();
             async move {
                 token_log

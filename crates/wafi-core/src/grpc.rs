@@ -15,13 +15,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, StatusCode, header};
-use http_body::Frame;
-use http_body_util::BodyExt;
 use wafi_http::Body;
 use wafi_http::client::h2::{H2Client, H2ClientConfig};
 use wafi_http::router::Request;
 use wafi_http::router::Response;
+use wafi_http_types::body::Frame;
+use wafi_http_types::body::util::BodyExt;
+use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, header};
 
 /// gRPC status codes the gateway answers with.
 pub mod code {
@@ -159,10 +159,10 @@ pub async fn forward(
         header_len: 0,
         oversized: oversized.clone(),
     });
-    let mut upstream = http::Request::builder()
-        .method(http::Method::POST)
+    let mut upstream = wafi_http_types::Request::builder()
+        .method(wafi_http_types::Method::POST)
         .uri(url)
-        .version(http::Version::HTTP_2)
+        .version(wafi_http_types::Version::HTTP_2)
         .body(body)
         .map_err(|e| (code::INTERNAL, e.to_string()))?;
     *upstream.headers_mut() = headers;
@@ -196,7 +196,7 @@ pub async fn forward(
     let (parts, body) = response.into_parts();
     let mut out = Response::from_parts(parts, Body::new(body.map_err(wafi_http::Error::new)));
     // The client's protocol, not the upstream's.
-    *out.version_mut() = http::Version::default();
+    *out.version_mut() = wafi_http_types::Version::default();
     Ok(out)
 }
 
@@ -249,7 +249,7 @@ impl MessageLimit {
     }
 }
 
-impl http_body::Body for MessageLimit {
+impl wafi_http_types::body::Body for MessageLimit {
     type Data = Bytes;
     type Error = wafi_http::Error;
 

@@ -4,8 +4,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Request, Response, StatusCode};
-use http_body_util::BodyExt;
+use wafi_http_types::{Request, Response, StatusCode};
+use wafi_http_types::body::util::BodyExt;
 use libfuzzer_sys::fuzz_target;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
@@ -60,8 +60,8 @@ fuzz_target!(|data: &[u8]| {
                 drain_rx,
                 NoopHooks,
                 |req: Request<ServerBody>| async move {
-                    let is_head = req.method() == http::Method::HEAD;
-                    let is_upgrade = req.headers().contains_key(http::header::UPGRADE)
+                    let is_head = req.method() == wafi_http_types::Method::HEAD;
+                    let is_upgrade = req.headers().contains_key(wafi_http_types::header::UPGRADE)
                         && req.uri().path() == "/ws";
                     // Drain up to 4096 bytes of request body.
                     let mut body_len = 0usize;

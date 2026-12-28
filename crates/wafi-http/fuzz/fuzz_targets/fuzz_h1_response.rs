@@ -30,8 +30,8 @@ fuzz_target!(|data: &[u8]| {
                 let name = h.name(data);
                 let val = h.value(data);
                 assert!(!name.is_empty());
-                assert!(http::header::HeaderName::from_bytes(name).is_ok());
-                assert!(http::header::HeaderValue::from_bytes(val).is_ok());
+                assert!(wafi_http_types::header::HeaderName::from_bytes(name).is_ok());
+                assert!(wafi_http_types::header::HeaderValue::from_bytes(val).is_ok());
                 for &b in val {
                     assert!(b != b'\r' && b != b'\n' && b != 0);
                 }

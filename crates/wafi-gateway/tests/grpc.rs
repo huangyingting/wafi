@@ -612,21 +612,22 @@ upstream_auth = {{ kind = "oauth", token_url = "http://{dead}/token", client_id 
 
 #[tokio::test]
 async fn refuses_in_grpc_form_for_forward_auth() {
-    use http::StatusCode;
+    use wafi_http_types::StatusCode;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let up = grpc_server(seen.clone()).await;
     // Signed in: "Bearer ok"; others are sent to a login page, "Bearer
     // nope" is forbidden.
     let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let auth_addr = auth.local_addr().unwrap();
-    let service =
-        wafi_http::router::Router::new().fallback(|headers: http::HeaderMap| async move {
+    let service = wafi_http::router::Router::new().fallback(
+        |headers: wafi_http_types::HeaderMap| async move {
             match headers.get("authorization").and_then(|v| v.to_str().ok()) {
                 Some("Bearer ok") => StatusCode::OK.into_response(),
                 Some("Bearer nope") => StatusCode::FORBIDDEN.into_response(),
                 _ => (StatusCode::FOUND, [("location", "https://login.test/")]).into_response(),
             }
-        });
+        },
+    );
     use wafi_http::router::IntoResponse;
     tokio::spawn(async move { wafi_http::router::serve(auth, service).await.unwrap() });
     let dead = std::net::TcpListener::bind("127.0.0.1:0")

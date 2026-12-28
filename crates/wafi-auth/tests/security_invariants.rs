@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use http::{HeaderMap, HeaderValue, header};
 use wafi_auth::Auth;
 use wafi_auth::authenticate::{AuthError, Methods, authenticate, strip_credentials};
 use wafi_auth::config::{AuthConfig, AuthLockout, Entra, Introspection, OAuth};
@@ -22,6 +21,7 @@ use wafi_auth::keys::{KEY_PREFIX, KeyEntry, KeyStore, new_key};
 use wafi_auth::lockout::AuthLockoutTracker;
 use wafi_core::App;
 use wafi_core::config::Config;
+use wafi_http_types::{HeaderMap, HeaderValue, header};
 
 fn test_auth(entries: Vec<KeyEntry>) -> Arc<Auth> {
     let config: Config =
@@ -178,7 +178,9 @@ async fn authenticate_and_strip_credentials_differential_matrix() {
     ] {
         let mut h = HeaderMap::new();
         h.insert(
-            hdr_name.parse::<http::header::HeaderName>().unwrap(),
+            hdr_name
+                .parse::<wafi_http_types::header::HeaderName>()
+                .unwrap(),
             HeaderValue::from_str(hdr_val).unwrap(),
         );
         assert_eq!(

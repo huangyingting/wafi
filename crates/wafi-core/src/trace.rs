@@ -13,12 +13,12 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use http::{HeaderMap, HeaderValue};
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_http::router::Response;
 use wafi_http::router::middleware::Next;
 use wafi_http::router::{ConnectInfo, Request, State};
+use wafi_http_types::{HeaderMap, HeaderValue};
 
 use crate::App;
 use crate::config::Tracing;
@@ -254,7 +254,7 @@ impl Tracer {
             ("http.request.method", Value::from(span.method.as_str())),
             ("url.full", Value::from(span.url.as_str())),
         ];
-        if let Ok(url) = span.url.parse::<http::Uri>() {
+        if let Ok(url) = span.url.parse::<wafi_http_types::Uri>() {
             if let Some(host) = url.host() {
                 let host = host.trim_start_matches('[').trim_end_matches(']');
                 attributes.push(("server.address", Value::from(host)));
@@ -416,9 +416,9 @@ pub async fn trace_requests(
         (
             "network.protocol.version",
             Value::from(match req.version() {
-                http::Version::HTTP_2 => "2",
-                http::Version::HTTP_3 => "3",
-                http::Version::HTTP_10 => "1.0",
+                wafi_http_types::Version::HTTP_2 => "2",
+                wafi_http_types::Version::HTTP_3 => "3",
+                wafi_http_types::Version::HTTP_10 => "1.0",
                 _ => "1.1",
             }),
         ),
@@ -481,14 +481,15 @@ struct EndWith {
     end: SpanEnd,
 }
 
-impl http_body::Body for EndWith {
+impl wafi_http_types::body::Body for EndWith {
     type Data = bytes::Bytes;
     type Error = wafi_http::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+    ) -> std::task::Poll<Option<Result<wafi_http_types::body::Frame<Self::Data>, Self::Error>>>
+    {
         let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         if let std::task::Poll::Ready(None) = &polled {
             drop(self.end.0.take().map(|e| SpanEnd(Some(e))));
@@ -500,7 +501,7 @@ impl http_body::Body for EndWith {
         self.inner.is_end_stream()
     }
 
-    fn size_hint(&self) -> http_body::SizeHint {
+    fn size_hint(&self) -> wafi_http_types::body::SizeHint {
         self.inner.size_hint()
     }
 }
