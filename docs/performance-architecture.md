@@ -381,3 +381,99 @@ fixture. Against the bare model it costs up to 13% more on five fixtures
 and less on two. The difference is the Content-Type routing (splitting and
 checking every header's media type and parameters), which the transaction
 does as well.
+
+## 10. The framework in the gateway (2026-12-28)
+
+### Scheduler adapters
+
+`crates/wafi-core/src/inspect.rs` implements wafi-inspect's integration
+traits on wafi-runtime. wafi-core is the one crate that depends on both, so
+wafi-inspect stays free of the gateway:
+
+- **`RuntimePlacer`** (`sched::Placer`): work of `edge.waf_offload_bytes` or
+  more goes to the compute pool, smaller work runs inline, and 0 keeps
+  everything inline. This is the rule `compute::Offload` applies to the
+  WAF, decoding and the body checks. A module may have its own threshold.
+- **`RuntimeCache`** (`sched::ResultCache`): wafi-runtime's bounded,
+  snapshot-scoped result cache. Stage ids map to numbers in order of first
+  use, so two stages never share entries. The trait's `get`/`put` now
+  receive the value bytes, because the runtime cache keys by the whole
+  value: a hash collision can never answer for another value.
+
+### The request-body checks as one pipeline
+
+`site_proxy.rs` ran four request-body checks as two hand-written
+sequences, one for a read body and one for none. They are now one
+`BodyChecks` pipeline:
+
+| Order | Check | Runs when | Refusal |
+| --- | --- | --- | --- |
+| 1 | WAF body phase | the site's WAF is on (with no body read: only if the edge guard left the body phase pending) | the WAF's denial, `rejected:waf` |
+| 2 | JSON Schema (`[sites.schemas]`) | a schema matches the operation | 400, `rejected:schema` |
+| 3 | antivirus (`scan_uploads`) | a body was read and is scannable | 403 `rejected:malware`, or 503 when unavailable and not failing open |
+| 4 | API description | the operation has a body description | after the rest: 4xx `rejected:api` in block mode, recorded in detect mode |
+
+- **Behaviour:** only configured checks run. The first refusal answers and
+  the rest do not run. Each check keeps its response, audit event, log
+  outcome and compute-pool placement.
+- **Proof:** an old and a new gateway ran side by side on the full CRS
+  4.32 (with the body checks) and a schema-checked site. Results:
+  - 33,900 requests: BlazeHTTP's 33,877 samples, the WAF fixtures, and
+    schema, empty, no-body, large and offloaded bodies. Every one gave the
+    same status line and body.
+  - 44,637 request-log lines, including the CRS regression corpus through
+    go-ftw (5,408 stages): same status, outcome and WAF tag (the matched
+    rule).
+  - The gateway's own log lines: the same, once ids and timings are
+    removed.
+- **Gates:** all workspace tests, the ModSecurity suites (no new failures)
+  and CRS 5463/5463 pass.
+
+Instructions per request (callgrind, build VM, `alloc_per_request`), before
+(af100e9) and after:
+
+| Mode | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| plain | 48,894 | 48,816 | −0.16% |
+| waf-get | 544,688 | 542,147 | −0.47% |
+| waf-sites | 571,776 | 569,064 | −0.47% |
+| waf-large (19 KB form, offloaded) | 18,049,807 | 18,041,790 | −0.04% |
+
+**Why a fixed order, not wafi-inspect's cost-ordered `Cascade`:**
+1. **Precedence is behaviour.** When two checks would refuse, the order
+   decides which status, audit kind and log outcome the client and the
+   operator see. Today's order (WAF first) is kept. Moving to
+   cheapest-first is a product decision: the owner's.
+2. **The checks are async and answer in their own way.** The antivirus
+   talks to clamd over the network. Each check builds its own response and
+   audit event, and has its own overload answer. `Stage::inspect` is
+   synchronous and returns findings scored by a `VerdictPolicy`.
+3. **The WAF still parses for itself.** Until wafi-modsec reads its
+   arguments through the IR (the deduplication step), a WAF stage on the IR
+   would parse every body twice.
+
+To host these checks, wafi-inspect needs an async stage, or a stage that
+returns a typed decision (response, audit, outcome) beside its findings.
+It also needs precedence classes the cost order respects, and the WAF
+reading the IR. With those, `BodyChecks` becomes a `Cascade`
+configuration.
+
+### Streaming
+
+- **No streaming check was moved onto `Splitter`/`Session`.** The existing
+  ones are already framed differently:
+  - WebSocket inspection works per message; the WebSocket layer frames
+    the messages.
+  - wafi-llm's `SseProcessor` forwards whole events zero-copy, strips the
+    BOM, filters or redacts output, and counts tokens. Putting the
+    `Splitter` underneath it would add copies and change nothing it
+    checks.
+- **Splitter bug found and fixed in the comparison.** The `Splitter`'s SSE
+  framing knew only `\r\n\r\n`, `\n\n` and `\r\r` as the end of an event,
+  so mixed terminators (`\r\n\n`, `\n\r\n`), which WHATWG and
+  `SseProcessor` accept, merged events. It also rescanned its pending
+  bytes on every push.
+  - It now follows WHATWG (CRLF, LF or CR), and its search resumes where
+    it stopped.
+  - Tests: every pair of terminators, cut at every byte, gives the same
+    events; a 10,000-line event is scanned once.
