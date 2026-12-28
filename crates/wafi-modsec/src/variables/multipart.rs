@@ -3062,6 +3062,7 @@ fn body_has_delimiter(body: &[u8], boundary: &[u8]) -> bool {
 
 struct BoundaryPass {
     direct: Vec<String>,
+    quoted: Vec<String>,
     plain_sections: [Option<Vec<u8>>; 64],
     ext_sections: [Option<Vec<u8>>; 64],
 }
@@ -3070,6 +3071,7 @@ impl BoundaryPass {
     fn new() -> Self {
         Self {
             direct: Vec::new(),
+            quoted: Vec::new(),
             plain_sections: std::array::from_fn(|_| None),
             ext_sections: std::array::from_fn(|_| None),
         }
@@ -3142,7 +3144,14 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
         header_indices.extend(content_types.len() - 16..content_types.len());
     }
 
-    let mut passes: Vec<(BoundaryPass, BoundaryPass)> = Vec::with_capacity(header_indices.len());
+    struct HeaderBoundaryPasses {
+        semi: BoundaryPass,
+        comma: BoundaryPass,
+        qb_semi: BoundaryPass,
+        qb_comma: BoundaryPass,
+    }
+
+    let mut passes: Vec<HeaderBoundaryPasses> = Vec::with_capacity(header_indices.len());
     for idx in header_indices {
         let ct = content_types[idx].as_ref();
         let bytes = &ct.as_bytes()[..ct.len().min(8192)];
@@ -3186,27 +3195,37 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
             );
         }
 
-        // Quote-blind passes when quotes appear: an unclosed `"` / `'` before a
-        // later quoted `boundary="real"` (or `y=""`) would otherwise pair with
-        // the later opening quote and swallow `; boundary=` / `, ...; boundary=`.
+        // Dedicated quote-blind passes when quotes appear: kept separate from
+        // `semi_pass`/`comma_pass` so decoy `boundary=` params can never evict
+        // first/last quote-blind or cross-separator quoted boundaries from
+        // `MAX_PROBES`.
+        let mut qb_semi = BoundaryPass::new();
+        let mut qb_comma = BoundaryPass::new();
         if bytes.contains(&b'"') || bytes.contains(&b'\'') {
             collect_boundary_params_quote_blind(
                 bytes,
                 false,
-                &mut semi_pass.direct,
-                &mut semi_pass.plain_sections,
-                &mut semi_pass.ext_sections,
+                &mut qb_semi.direct,
+                &mut qb_semi.quoted,
+                &mut qb_semi.plain_sections,
+                &mut qb_semi.ext_sections,
             );
             collect_boundary_params_quote_blind(
                 bytes,
                 true,
-                &mut comma_pass.direct,
-                &mut comma_pass.plain_sections,
-                &mut comma_pass.ext_sections,
+                &mut qb_comma.direct,
+                &mut qb_comma.quoted,
+                &mut qb_comma.plain_sections,
+                &mut qb_comma.ext_sections,
             );
         }
 
-        passes.push((semi_pass, comma_pass));
+        passes.push(HeaderBoundaryPasses {
+            semi: semi_pass,
+            comma: comma_pass,
+            qb_semi,
+            qb_comma,
+        });
     }
 
     const MAX_PROBES: usize = 32;
@@ -3220,50 +3239,121 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
         }
     };
 
-    // 1. First-wins across headers (searching forward for first non-empty pass).
-    if let Some(first) = passes.iter().find_map(|(s, _)| s.direct.first()) {
+    // 1. First-wins across headers (quote-aware, quote-blind, shadowed-only,
+    //    and cross-separator quoted candidates).
+    if let Some(first) = passes.iter().find_map(|p| p.semi.direct.first()) {
         push_probe(&mut probes, first);
     }
-    if let Some(first) = passes.iter().find_map(|(_, c)| c.direct.first()) {
+    if let Some(first) = passes.iter().find_map(|p| p.comma.direct.first()) {
+        push_probe(&mut probes, first);
+    }
+    if let Some(first) = passes.iter().find_map(|p| p.qb_semi.direct.first()) {
+        push_probe(&mut probes, first);
+    }
+    if let Some(first) = passes.iter().find_map(|p| p.qb_comma.direct.first()) {
+        push_probe(&mut probes, first);
+    }
+    if let Some(first) = passes.iter().find_map(|p| p.qb_semi.quoted.first()) {
+        push_probe(&mut probes, first);
+    }
+    if let Some(first) = passes.iter().find_map(|p| p.qb_comma.quoted.first()) {
+        push_probe(&mut probes, first);
+    }
+    if let Some(first) = passes
+        .iter()
+        .find_map(|p| p.qb_semi.direct.iter().find(|c| !p.semi.direct.contains(c)))
+    {
+        push_probe(&mut probes, first);
+    }
+    if let Some(first) = passes.iter().find_map(|p| {
+        p.qb_comma
+            .direct
+            .iter()
+            .find(|c| !p.comma.direct.contains(c))
+    }) {
         push_probe(&mut probes, first);
     }
 
-    // 2. Last-wins across headers (searching backward for last non-empty pass).
-    if let Some(last) = passes.iter().rev().find_map(|(s, _)| s.direct.last()) {
+    // 2. Last-wins across headers (quote-aware, quote-blind, shadowed-only,
+    //    and cross-separator quoted candidates).
+    if let Some(last) = passes.iter().rev().find_map(|p| p.semi.direct.last()) {
         push_probe(&mut probes, last);
     }
-    if let Some(last) = passes.iter().rev().find_map(|(_, c)| c.direct.last()) {
+    if let Some(last) = passes.iter().rev().find_map(|p| p.comma.direct.last()) {
+        push_probe(&mut probes, last);
+    }
+    if let Some(last) = passes.iter().rev().find_map(|p| p.qb_semi.direct.last()) {
+        push_probe(&mut probes, last);
+    }
+    if let Some(last) = passes.iter().rev().find_map(|p| p.qb_comma.direct.last()) {
+        push_probe(&mut probes, last);
+    }
+    if let Some(last) = passes.iter().rev().find_map(|p| p.qb_semi.quoted.last()) {
+        push_probe(&mut probes, last);
+    }
+    if let Some(last) = passes.iter().rev().find_map(|p| p.qb_comma.quoted.last()) {
+        push_probe(&mut probes, last);
+    }
+    if let Some(last) = passes.iter().rev().find_map(|p| {
+        p.qb_semi
+            .direct
+            .iter()
+            .rev()
+            .find(|c| !p.semi.direct.contains(c))
+    }) {
+        push_probe(&mut probes, last);
+    }
+    if let Some(last) = passes.iter().rev().find_map(|p| {
+        p.qb_comma
+            .direct
+            .iter()
+            .rev()
+            .find(|c| !p.comma.direct.contains(c))
+    }) {
         push_probe(&mut probes, last);
     }
 
     // 3. RFC 2231 assembled boundaries (first and last headers prioritized).
     let mut rfc2231 = Vec::new();
-    if let Some((s, c)) = passes.first() {
-        s.assemble_rfc2231(&mut rfc2231);
-        c.assemble_rfc2231(&mut rfc2231);
+    let assemble_all = |p: &HeaderBoundaryPasses, out: &mut Vec<String>| {
+        p.semi.assemble_rfc2231(out);
+        p.comma.assemble_rfc2231(out);
+        p.qb_semi.assemble_rfc2231(out);
+        p.qb_comma.assemble_rfc2231(out);
+    };
+    if let Some(p) = passes.first() {
+        assemble_all(p, &mut rfc2231);
     }
     if passes.len() > 1 {
-        if let Some((s, c)) = passes.last() {
-            s.assemble_rfc2231(&mut rfc2231);
-            c.assemble_rfc2231(&mut rfc2231);
+        if let Some(p) = passes.last() {
+            assemble_all(p, &mut rfc2231);
         }
     }
-    for (s, c) in passes.iter().skip(1).take(passes.len().saturating_sub(2)) {
-        s.assemble_rfc2231(&mut rfc2231);
-        c.assemble_rfc2231(&mut rfc2231);
+    for p in passes.iter().skip(1).take(passes.len().saturating_sub(2)) {
+        assemble_all(p, &mut rfc2231);
     }
     for cand in &rfc2231 {
         push_probe(&mut probes, cand);
     }
 
-    // 4. Remaining direct candidates from all headers.
-    for (_, c) in &passes {
-        for cand in &c.direct {
+    // 4. Remaining candidates from all headers.
+    for p in &passes {
+        for cand in &p.qb_comma.quoted {
             push_probe(&mut probes, cand);
         }
-    }
-    for (s, _) in &passes {
-        for cand in &s.direct {
+        for cand in &p.qb_semi.quoted {
+            push_probe(&mut probes, cand);
+        }
+        for cand in &p.comma.direct {
+            push_probe(&mut probes, cand);
+        }
+        for cand in &p.semi.direct {
+            push_probe(&mut probes, cand);
+        }
+        for cand in &p.qb_comma.direct {
+            push_probe(&mut probes, cand);
+        }
+        for cand in &p.qb_semi.direct {
             push_probe(&mut probes, cand);
         }
     }
@@ -3537,6 +3627,7 @@ fn collect_boundary_params_quote_blind(
     bytes: &[u8],
     split_commas: bool,
     direct: &mut Vec<String>,
+    quoted: &mut Vec<String>,
     plain_sections: &mut [Option<Vec<u8>>; 64],
     ext_sections: &mut [Option<Vec<u8>>; 64],
 ) {
@@ -3636,7 +3727,7 @@ fn collect_boundary_params_quote_blind(
                     name,
                     &unescaped,
                     has_rfc_qpair.then_some(literal_bs.as_slice()),
-                    direct,
+                    quoted,
                     plain_sections,
                     ext_sections,
                 );

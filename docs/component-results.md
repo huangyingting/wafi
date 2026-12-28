@@ -169,6 +169,52 @@ matcher for the usual `^…$` patterns, and no per-segment path strings.
 Ours goes further on cyclic `$ref`s (marked by a Tarjan SCC at compile
 time) and exact decimal `multipleOf`.
 
+## HTTP types (`wafi-http-types`)
+
+Against the `http` crate 1.6.0 it replaced (issue #136), callgrind
+instructions per iteration on the build VM, portable path
+(`tools/compare/benches/http_{header,uri,misc}.rs`):
+
+| Case | ours | http |
+| --- | ---: | ---: |
+| `Uri` origin-form `/` (copied / shared) | 258 / 94 | 260 / 96 |
+| `Uri` origin-form 30 B | 507 / 345 | 572 / 410 |
+| `Uri` origin-form 200 B | 960 / 779 | 1,875 / 1,694 |
+| `Uri` absolute-form `https://host:port/path?q` | 902 / 551 | 913 / 562 |
+| `Uri` authority-form `host:port` | 423 / 259 | 535 / 371 |
+| `Uri` path + query + authority read | 29 | 29 |
+| `HeaderMap` build (14 request headers) | 7,169 | 8,355 |
+| 8 lookups / iterate / 7 response inserts / clone | 1,263 / 249 / 2,049 / 2,014 | 1,711 / 298 / 3,680 / 2,531 |
+| `HeaderName::from_bytes`, 14 names (10 standard) / 14 never-repeated | 3,012 / 5,194 | 3,019 / 5,265 |
+| `Method::from_bytes` | 283 | 315 |
+| `StatusCode::from_u16` + a digit of `as_str`, 500 codes | 7,507 | 7,507 |
+| `Request` / `Response` builder, 10 headers | 9,703 / 8,382 | 10,545 / 9,891 |
+
+Where the last losses came from, and what closed them (2026-12-28):
+- **Header names:** the folded copy went to a zeroed 64-byte stack buffer
+  for every name (`http`'s scratch buffer is uninitialised). The buffer
+  is now sized to the name (16, 32 or 64 bytes): most names zero 16 bytes.
+- **Authority-form targets:** `http` (and our port of its logic) scans for
+  a `scheme://` byte by byte and then scans the authority again. Scheme
+  characters are plain authority characters, so one authority scan now
+  answers both: a `scheme://` prefix stops it just after its `:`
+  (`Scheme::other_prefix`).
+- **Absolute-form targets:** the case-insensitive `http://`/`https://`
+  test was two byte loops (about 60 instructions). It is now one 8-byte
+  load and two masked compares (OR 0x20 lowercases a letter and maps no
+  other byte onto `h`, `t`, `p` or `s`).
+- **Ties left:** reading the three parts of a parsed `Uri` (three field
+  reads), and `StatusCode` (a range check and one table load, which is
+  as short as it gets). Both are the same minimal machine code on both
+  sides, with no instruction left to remove. The status bench used to
+  measure `as_str().len()`, which is the constant 3, so the lookup was
+  optimised away; it now reads a digit.
+- **Tried and dropped:** skipping the 8-byte chunked scan for runs under
+  16 bytes (origin-form +6%), and an iterator skip in the authority
+  validator's inner loop (absolute-form +1.5%). Worker H1's earlier tries
+  for names (a perfect hash, a first/last-letter filter, inline short
+  names, a per-thread cache) each lost elsewhere.
+
 ## The WAF engine (per request)
 
 First round (#91; engine only, CRS 4.32 as the gateway loads it): GET

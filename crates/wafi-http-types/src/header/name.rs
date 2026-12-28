@@ -85,8 +85,10 @@ const TOKEN_LOWER: [u8; 256] = {
 };
 
 /// Names up to this long are folded on the stack (all standard names are
-/// shorter).
+/// shorter: the longest has 35 bytes).
 const STACK: usize = 64;
+/// The shortest name folded on the heap.
+const LONG_FROM: usize = STACK + 1;
 
 impl HeaderName {
     pub(super) const fn from_standard(std: StandardHeader) -> HeaderName {
@@ -113,32 +115,47 @@ impl HeaderName {
     }
 
     fn parse<const FOLD: bool>(src: &[u8]) -> Result<HeaderName, InvalidHeaderName> {
-        if src.is_empty() || src.len() > MAX_LEN {
+        // The folded copy goes to a stack buffer sized to the name: zeroing
+        // it is the one cost `http`'s uninitialised scratch buffer avoids,
+        // and most names fit in 16 bytes (every standard name in 40).
+        match src.len() {
+            0 => Err(InvalidHeaderName::new()),
+            1..=16 => Self::parse_short::<FOLD, 16>(src),
+            17..=32 => Self::parse_short::<FOLD, 32>(src),
+            33..=STACK => Self::parse_short::<FOLD, STACK>(src),
+            LONG_FROM..=MAX_LEN => Self::parse_long::<FOLD>(src),
+            _ => Err(InvalidHeaderName::new()),
+        }
+    }
+
+    #[inline(always)]
+    fn parse_short<const FOLD: bool, const N: usize>(
+        src: &[u8],
+    ) -> Result<HeaderName, InvalidHeaderName> {
+        let mut buf = [0u8; N];
+        let lower = &mut buf[..src.len()];
+        // Fold through the table (internal iteration, no checks), then
+        // test the result in bulk: a 0 is a byte not allowed.
+        lower
+            .iter_mut()
+            .zip(src)
+            .for_each(|(out, &b)| *out = TOKEN_LOWER[b as usize]);
+        // Without folding, any change was an uppercase letter.
+        if !FOLD && *lower != *src {
             return Err(InvalidHeaderName::new());
         }
-        if src.len() <= STACK {
-            let mut buf = [0u8; STACK];
-            let lower = &mut buf[..src.len()];
-            // Fold through the table (internal iteration, no checks), then
-            // test the result in bulk: a 0 is a byte not allowed.
-            lower
-                .iter_mut()
-                .zip(src)
-                .for_each(|(out, &b)| *out = TOKEN_LOWER[b as usize]);
-            // Without folding, any change was an uppercase letter.
-            if !FOLD && *lower != *src {
-                return Err(InvalidHeaderName::new());
-            }
-            let lower = &*lower;
-            // A standard name holds only allowed bytes: no further check.
-            if let Some(std) = StandardHeader::from_lowercase(lower) {
-                return Ok(HeaderName::from_standard(std));
-            }
-            if lower.contains(&0) {
-                return Err(InvalidHeaderName::new());
-            }
-            return Ok(Self::custom_from_lower(lower));
+        let lower = &*lower;
+        // A standard name holds only allowed bytes: no further check.
+        if let Some(std) = StandardHeader::from_lowercase(lower) {
+            return Ok(HeaderName::from_standard(std));
         }
+        if lower.contains(&0) {
+            return Err(InvalidHeaderName::new());
+        }
+        Ok(Self::custom_from_lower(lower))
+    }
+
+    fn parse_long<const FOLD: bool>(src: &[u8]) -> Result<HeaderName, InvalidHeaderName> {
         let valid = |b: u8| {
             let l = TOKEN_LOWER[b as usize];
             l != 0 && (FOLD || l == b)

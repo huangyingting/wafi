@@ -970,9 +970,11 @@ impl RequestData {
                     // `<!DOCTYPE r [<!-- ><q>...</q>-->]>` or
                     // `<!DOCTYPE r SYSTEM "><q>...</q>">`), HTML5/lenient
                     // parsers close `<!DOCTYPE` at that first `>` and parse
-                    // everything after it. Salvage the embedded slice with
-                    // `in_prolog = false` while strict parsing continues.
+                    // everything after it. Record a refusal (unencoded `>` is
+                    // illegal in RFC 3986 URIs and XML 1.0 PubidLiteral) AND
+                    // salvage the embedded slice with `in_prolog = false`.
                     if let Some(gt) = doctype_embedded_gt(doctype) {
+                        record_refusal(&mut refusal, XML_DOCTYPE_EMBEDDED_GT);
                         salvage_xml_tail(
                             &doctype[gt + 1..],
                             false,
@@ -1309,6 +1311,7 @@ const XML_ENCODING_REFUSED: &str = "XML: Unsupported character encoding.";
 const JSON_ENCODING_REFUSED: &str =
     "JSON: Unsupported character encoding or malformed Content-Type.";
 const XML_VERSION_REFUSED: &str = "XML: Unsupported XML version (only 1.0 is accepted).";
+const XML_DOCTYPE_EMBEDDED_GT: &str = "XML: DOCTYPE declaration contains embedded '>'.";
 
 /// Validate `charset` parameters in an HTTP `Content-Type` header using an
 /// RFC 9110 quote-aware parameter scanner.
@@ -2233,6 +2236,27 @@ fn is_dtd_markup_decl(slice: &[u8]) -> bool {
     })
 }
 
+/// Skip a valid W3C XML 1.0 §2.8 parameter entity reference (`%Name;`) at `i`.
+fn skip_xml_pe_ref(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'%') {
+        return None;
+    }
+    let mut j = i + 1;
+    let &first = bytes.get(j)?;
+    if !(first.is_ascii_alphabetic() || matches!(first, b'_' | b':') || first >= 0x80) {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len()
+        && (bytes[j].is_ascii_alphanumeric()
+            || matches!(bytes[j], b'_' | b':' | b'-' | b'.')
+            || bytes[j] >= 0x80)
+    {
+        j += 1;
+    }
+    (bytes.get(j) == Some(&b';')).then_some(j + 1)
+}
+
 /// Single-pass `O(N)` lenient XML tail scanner invoked only after
 /// `crate::xml::Reader` stops on a mid-document syntax error. Extracts
 /// remaining CDATA, element text, and tag attributes within `xml_budget`,
@@ -2252,7 +2276,8 @@ fn salvage_xml_tail(
     let mut pos = 0usize;
     let mut no_more_gt = false;
     let mut no_more_comment_end = false;
-    let mut no_more_pi_end = false;
+    let mut no_more_pi_gt = false;
+    let mut cached_pi_gt: Option<usize> = None;
     let mut no_more_decl_gt = false;
     let mut doctype_scanned_up_to = 0usize;
     while pos < tail.len() {
@@ -2307,15 +2332,29 @@ fn salvage_xml_tail(
                 continue;
             }
             if tail[pos..].starts_with(b"<?") {
-                // XML 1.0 §2.6: Processing instructions end at `?>`, regardless
-                // of `[` or `"` / `'` characters inside the PI data. Never
-                // jump to EOF on an unclosed `<?` so subsequent elements remain
-                // salvaged, and guard against O(N^2) scans via `no_more_pi_end`.
+                // Close valid XML PIs (`<?...?>`) at `?>`, close HTML5 bogus
+                // comments (`<?x>`) at their first `>` so `<?x><q>...</q>?>`
+                // cannot swallow `<q>`, and stop at `<` before a non-`?>` `>`
+                // so unclosed `<?pi <q>...</q>` never skips `<q>`. Monotonic
+                // `cached_pi_gt` keeps total scanning strictly O(N).
                 pos += 2;
-                if !no_more_pi_end {
-                    match find_subslice(&tail[pos..], b"?>") {
-                        Some(rel) => pos += rel + 2,
-                        None => no_more_pi_end = true,
+                if !no_more_pi_gt {
+                    if cached_pi_gt.is_none_or(|g| g < pos) {
+                        cached_pi_gt =
+                            wafi_common::find::byte(b'>', &tail[pos..]).map(|rel| pos + rel);
+                    }
+                    match cached_pi_gt {
+                        Some(gt) => {
+                            if gt > pos && tail[gt - 1] == b'?' {
+                                pos = gt + 1;
+                            } else if let Some(rel) = wafi_common::find::byte(b'<', &tail[pos..gt])
+                            {
+                                pos += rel;
+                            } else {
+                                pos = gt + 1;
+                            }
+                        }
+                        None => no_more_pi_gt = true,
                     }
                 }
                 continue;
@@ -2337,6 +2376,10 @@ fn salvage_xml_tail(
                     let mut quote: Option<u8> = None;
                     let mut bracket_depth = 0usize;
                     let mut in_dtd_decl = false;
+                    // W3C XML 1.0 §2.8 ExternalID quote budget at `bracket_depth == 0`:
+                    // 0 = before ExternalID/intSubset, 1 = 1 quote left, 2 = 2 quotes left,
+                    // 3 = done.
+                    let mut ext_mode: u8 = 0;
                     let mut first_quoted_gt: Option<usize> = None;
                     let mut next_pos = None;
                     while i < tail.len() {
@@ -2344,9 +2387,10 @@ fn salvage_xml_tail(
                             if !in_dtd_decl && quote.is_none() {
                                 if tail[i..].starts_with(b"<!--") {
                                     // Require the very first `>` after `<!--`
-                                    // to be a real `-->` close; a malformed
-                                    // `<!-- >` bails out at `gt + 1` so markup
-                                    // between `>` and a later `-->` is salvaged.
+                                    // to be a real `-->` close; otherwise stop
+                                    // at the first `<` before `gt` (preserving
+                                    // opening tags like `<q a="...">`) or at
+                                    // `gt + 1`.
                                     match wafi_common::find::byte(b'>', &tail[i + 4..]) {
                                         Some(rel) => {
                                             let gt = i + 4 + rel;
@@ -2354,7 +2398,10 @@ fn salvage_xml_tail(
                                                 i = gt + 1;
                                                 continue;
                                             }
-                                            next_pos = Some(gt + 1);
+                                            next_pos = Some(
+                                                wafi_common::find::byte(b'<', &tail[i + 4..gt])
+                                                    .map_or(gt + 1, |lt| i + 4 + lt),
+                                            );
                                             break;
                                         }
                                         None => {
@@ -2371,11 +2418,14 @@ fn salvage_xml_tail(
                                                 i = gt + 1;
                                                 continue;
                                             }
-                                            next_pos = Some(gt + 1);
+                                            next_pos = Some(
+                                                wafi_common::find::byte(b'<', &tail[i + 2..gt])
+                                                    .map_or(gt + 1, |lt| i + 2 + lt),
+                                            );
                                             break;
                                         }
                                         None => {
-                                            no_more_pi_end = true;
+                                            no_more_pi_gt = true;
                                             break;
                                         }
                                     }
@@ -2385,46 +2435,44 @@ fn salvage_xml_tail(
                                     i += 2;
                                     continue;
                                 }
-                                // Bare `>` at top level of `[...]` (`<!DOCTYPE r [>`)
-                                // is malformed XML 1.0 and terminates the bogus
-                                // declaration in HTML5/lenient parsers: resume
-                                // right after `>` so direct text and CDATA are
-                                // salvaged.
-                                if tail[i] == b'>' {
-                                    next_pos = Some(i + 1);
-                                    break;
-                                }
-                                // Any `<` other than a DTD markup declaration,
-                                // comment, or PI (including `<![CDATA[` and
-                                // normal element tags `<q>`) ends the bogus
-                                // subset immediately at `<`.
-                                if tail[i] == b'<' {
-                                    next_pos = Some(i);
-                                    break;
-                                }
-                                // Bare quotes outside a DTD markup declaration
-                                // inside `[...]` (`<!DOCTYPE r ["><q>...</q>"`)
-                                // are invalid XML 1.0; bail immediately to the
-                                // first `>` or non-comment/PI `<` so subsequent
-                                // markup is never swallowed by quote state.
-                                if tail[i] == b'"' || tail[i] == b'\'' {
-                                    let mut j = i + 1;
-                                    while j < tail.len() {
-                                        if tail[j] == b'>' {
-                                            next_pos = Some(j + 1);
-                                            break;
-                                        }
-                                        if tail[j] == b'<'
-                                            && !tail[j..].starts_with(b"<!--")
-                                            && !tail[j..].starts_with(b"<?")
-                                        {
-                                            next_pos = Some(j);
-                                            break;
-                                        }
-                                        j += 1;
+                                // W3C XML 1.0 §2.8 `intSubset ::= (markupdecl | DeclSep)*`:
+                                // only whitespace, `[`, `]`, `%PEReference;`,
+                                // comments, PIs, and DTD markup declarations
+                                // are valid here. Bare `>` resumes at `i + 1`;
+                                // any other byte (`<`, `"`, `'`, or stray text
+                                // such as `1 UNION SELECT ...`) bails at `i` so
+                                // subsequent text/elements are salvaged.
+                                match tail[i] {
+                                    b' ' | b'\t' | b'\r' | b'\n' => {
+                                        i += 1;
+                                        continue;
                                     }
-                                    i = j;
-                                    break;
+                                    b'[' => {
+                                        bracket_depth += 1;
+                                        i += 1;
+                                        continue;
+                                    }
+                                    b']' => {
+                                        bracket_depth -= 1;
+                                        i += 1;
+                                        continue;
+                                    }
+                                    b'%' => {
+                                        if let Some(next) = skip_xml_pe_ref(tail, i) {
+                                            i = next;
+                                            continue;
+                                        }
+                                        next_pos = Some(i);
+                                        break;
+                                    }
+                                    b'>' => {
+                                        next_pos = Some(i + 1);
+                                        break;
+                                    }
+                                    _ => {
+                                        next_pos = Some(i);
+                                        break;
+                                    }
                                 }
                             } else if in_dtd_decl {
                                 if let Some(q) = quote {
@@ -2458,9 +2506,31 @@ fn salvage_xml_tail(
                             }
                         }
                         let b = tail[i];
-                        if bracket_depth == 0 && quote.is_none() && b == b'>' {
-                            next_pos = Some(i + 1);
-                            break;
+                        if bracket_depth == 0 && quote.is_none() {
+                            if ext_mode == 0
+                                && i > pos + 9
+                                && tail[i - 1].is_ascii_whitespace()
+                                && tail.get(i + 6).is_some_and(|c| c.is_ascii_whitespace())
+                            {
+                                if tail[i..].starts_with(b"SYSTEM") {
+                                    ext_mode = 1;
+                                    i += 6;
+                                    continue;
+                                }
+                                if tail[i..].starts_with(b"PUBLIC") {
+                                    ext_mode = 2;
+                                    i += 6;
+                                    continue;
+                                }
+                            }
+                            if b == b'>' {
+                                next_pos = Some(i + 1);
+                                break;
+                            }
+                            if b == b'<' {
+                                next_pos = Some(first_quoted_gt.map_or(i, |gt| gt + 1));
+                                break;
+                            }
                         }
                         if let Some(q) = quote {
                             if b == b'>' && first_quoted_gt.is_none() {
@@ -2468,10 +2538,12 @@ fn salvage_xml_tail(
                             }
                             if b == q {
                                 quote = None;
+                                ext_mode = if ext_mode == 2 { 1 } else { 3 };
                             }
-                        } else if b == b'"' || b == b'\'' {
+                        } else if (b == b'"' || b == b'\'') && matches!(ext_mode, 1 | 2) {
                             quote = Some(b);
                         } else if b == b'[' {
+                            ext_mode = 3;
                             bracket_depth += 1;
                         } else if b == b']' && bracket_depth > 0 {
                             bracket_depth -= 1;
@@ -2546,8 +2618,12 @@ fn salvage_xml_tail(
                 continue;
             }
             // Start or end tag: locate closing `>` (single forward scan).
+            // Only enter quote mode immediately after `=` (plus optional
+            // whitespace) so bare quotes in attribute-name position (`<a '>`)
+            // close at `>` per HTML5 §13.2.5.33 instead of swallowing markup.
             let mut i = pos + 1;
             let mut quote: Option<u8> = None;
+            let mut expect_attr_val = false;
             let mut found = None;
             while i < tail.len() {
                 let b = tail[i];
@@ -2555,11 +2631,16 @@ fn salvage_xml_tail(
                     if b == q {
                         quote = None;
                     }
-                } else if b == b'"' || b == b'\'' {
-                    quote = Some(b);
                 } else if b == b'>' {
                     found = Some(i);
                     break;
+                } else if b == b'=' {
+                    expect_attr_val = true;
+                } else if expect_attr_val && (b == b'"' || b == b'\'') {
+                    quote = Some(b);
+                    expect_attr_val = false;
+                } else if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0) {
+                    expect_attr_val = false;
                 }
                 i += 1;
             }

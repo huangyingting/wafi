@@ -168,24 +168,23 @@ impl Uri {
     }
 
     fn from_shared(s: Bytes) -> Result<Uri, InvalidUri> {
-        if s.len() > MAX_LEN {
-            return Err(ErrorKind::TooLong.into());
-        }
+        // One match on the length for every check that depends on it.
         match s.len() {
-            0 => return Err(ErrorKind::Empty.into()),
-            1 => {
-                return Ok(match s[0] {
-                    b'/' => PathAndQuery::slash().into(),
-                    b'*' => PathAndQuery::star().into(),
-                    _ => Authority::from_shared(s)?.into(),
-                });
+            0 => Err(ErrorKind::Empty.into()),
+            1 => Ok(match s[0] {
+                b'/' => PathAndQuery::slash().into(),
+                b'*' => PathAndQuery::star().into(),
+                _ => Authority::from_shared(s)?.into(),
+            }),
+            2..=MAX_LEN => {
+                if s[0] == b'/' {
+                    Ok(PathAndQuery::from_shared(s)?.into())
+                } else {
+                    parse_full(s)
+                }
             }
-            _ => {}
+            _ => Err(ErrorKind::TooLong.into()),
         }
-        if s[0] == b'/' {
-            return Ok(PathAndQuery::from_shared(s)?.into());
-        }
-        parse_full(s)
     }
 
     /// A URI from a static string; panics if it is not one.
@@ -278,8 +277,7 @@ impl Uri {
 
 /// An absolute-form or authority-form URI.
 fn parse_full(mut s: Bytes) -> Result<Uri, InvalidUri> {
-    let scheme = match Scheme::parse_prefix(&s)? {
-        Prefix::None => Scheme::empty(),
+    let scheme = match Scheme::known_prefix(&s) {
         Prefix::Http => {
             s.advance(7);
             Scheme::HTTP
@@ -288,22 +286,31 @@ fn parse_full(mut s: Bytes) -> Result<Uri, InvalidUri> {
             s.advance(8);
             Scheme::HTTPS
         }
-        Prefix::Other(n) => {
-            let mut name = s.split_to(n + 3);
-            name.truncate(n);
-            Scheme::other(name)
+        _ => {
+            // One authority scan of the whole target: it is the authority
+            // of an authority-form target, or it stops just after another
+            // scheme's `:` (Scheme::other_prefix). `http` scans for a
+            // scheme first and the authority again.
+            let end = Authority::parse(&s)?;
+            match Scheme::other_prefix(&s, end)? {
+                None => {
+                    if end != s.len() {
+                        return Err(ErrorKind::InvalidFormat.into());
+                    }
+                    return Ok(Authority {
+                        data: ByteStr::from_checked(s),
+                    }
+                    .into());
+                }
+                Some(n) => {
+                    let mut name = s.split_to(n + 3);
+                    name.truncate(n);
+                    Scheme::other(name)
+                }
+            }
         }
     };
     let end = Authority::parse(&s)?;
-    if scheme.is_none() {
-        if end != s.len() {
-            return Err(ErrorKind::InvalidFormat.into());
-        }
-        return Ok(Authority {
-            data: ByteStr::from_checked(s),
-        }
-        .into());
-    }
     if end == 0 {
         return Err(ErrorKind::InvalidFormat.into());
     }
