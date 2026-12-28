@@ -16,11 +16,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail, ensure};
-use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
-    NewAccount, NewOrder, OrderStatus, RetryPolicy,
+use crate::acme_client::{
+    Account, AuthorizationStatus, Credentials, LETS_ENCRYPT_PRODUCTION, LETS_ENCRYPT_STAGING,
+    OrderStatus,
 };
+use anyhow::{Context, bail, ensure};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -150,9 +150,9 @@ impl Acme {
         };
         let directory = directory_url.clone().unwrap_or_else(|| {
             if *production {
-                LetsEncrypt::Production.url().into()
+                LETS_ENCRYPT_PRODUCTION.into()
             } else {
-                LetsEncrypt::Staging.url().into()
+                LETS_ENCRYPT_STAGING.into()
             }
         });
         std::fs::create_dir_all(cache_dir.join("certs"))
@@ -277,29 +277,19 @@ impl Acme {
     async fn account(&self) -> anyhow::Result<&Account> {
         self.account
             .get_or_try_init(|| async {
-                let builder =
-                    Account::builder_with_http(Box::new(AcmeHttp::new(self.ca_file.as_deref())?));
+                let http = acme_http(self.ca_file.as_deref())?;
                 let digest = wafi_common::hex::encode(
                     &wafi_common::sha256::Sha256::digest(self.directory.as_bytes())[..8],
                 );
                 let file = self.cache_dir.join(format!("account-{digest}.json"));
                 if let Ok(text) = std::fs::read_to_string(&file) {
-                    let credentials: AccountCredentials =
+                    let credentials: Credentials =
                         wafi_common::json::from_str(&text).context("cached ACME account")?;
-                    return Ok(builder.from_credentials(credentials).await?);
+                    return Account::from_credentials(http, credentials).await;
                 }
-                let contact = self.contact.as_ref().map(|c| format!("mailto:{c}"));
-                let contacts: Vec<&str> = contact.iter().map(String::as_str).collect();
-                let (account, credentials) = builder
-                    .create(
-                        &NewAccount {
-                            contact: &contacts,
-                            terms_of_service_agreed: true,
-                            only_return_existing: false,
-                        },
-                        self.directory.clone(),
-                        None,
-                    )
+                let contacts: Vec<String> =
+                    self.contact.iter().map(|c| format!("mailto:{c}")).collect();
+                let (account, credentials) = Account::create(http, &self.directory, &contacts)
                     .await
                     .with_context(|| format!("creating an ACME account at {}", self.directory))?;
                 wafi_common::util::atomic_write(
@@ -316,36 +306,29 @@ impl Acme {
     /// Order, validate and install one certificate for `names`.
     pub async fn issue(&self, names: &[String]) -> anyhow::Result<()> {
         let account = self.account().await?;
-        let identifiers: Vec<Identifier> =
-            names.iter().map(|n| Identifier::Dns(n.clone())).collect();
-        let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
+        let mut order = account.new_order(names).await?;
         let mut cleanup = Cleanup::default();
         // The answers stay up until the CA has checked them.
-        let outcome = match self.validate(&mut order, &mut cleanup).await {
-            Ok(()) => order
-                .poll_ready(&RetryPolicy::new().timeout(Duration::from_secs(180)))
-                .await
-                .map_err(anyhow::Error::from),
+        let outcome = match self.validate(account, &order, &mut cleanup).await {
+            Ok(()) => order.poll_ready(Duration::from_secs(180)).await,
             Err(e) => Err(e),
         };
         cleanup.run(self).await;
         let status = outcome?;
         if status != OrderStatus::Ready {
-            let mut reasons = Vec::new();
-            let mut authorizations = order.authorizations();
-            while let Some(Ok(authz)) = authorizations.next().await {
+            let mut reasons: Vec<String> =
+                order.error().map(|p| p.to_string()).into_iter().collect();
+            for authz in order.authorizations().await.unwrap_or_default() {
                 for challenge in &authz.challenges {
                     if let Some(problem) = &challenge.error {
-                        reasons.push(format!("{}: {problem}", authz.identifier()));
+                        reasons.push(format!("{}: {problem}", authz.identifier));
                     }
                 }
             }
             bail!("order {status:?}: {}", reasons.join("; "));
         }
         let key = order.finalize().await?;
-        let chain = order
-            .poll_certificate(&RetryPolicy::new().timeout(Duration::from_secs(120)))
-            .await?;
+        let chain = order.poll_certificate(Duration::from_secs(120)).await?;
         let pem = format!("{key}\n{chain}");
         self.install(pem.as_bytes())?;
         wafi_common::util::atomic_write(&self.cache_file(names), pem.as_bytes(), 0o600)?;
@@ -356,39 +339,38 @@ impl Acme {
     /// Answer every pending authorization's challenge.
     async fn validate(
         &self,
-        order: &mut instant_acme::Order,
+        account: &Account,
+        order: &crate::acme_client::Order<'_>,
         cleanup: &mut Cleanup,
     ) -> anyhow::Result<()> {
-        let mut authorizations = order.authorizations();
-        while let Some(authz) = authorizations.next().await {
-            let mut authz = authz?;
+        for authz in order.authorizations().await? {
             match authz.status {
                 AuthorizationStatus::Pending => {}
                 AuthorizationStatus::Valid => continue,
-                other => bail!("authorization for {} is {other:?}", authz.identifier()),
+                other => bail!("authorization for {} is {other:?}", authz.identifier),
             }
             let wildcard = authz.wildcard;
-            let Identifier::Dns(domain) = authz.identifier().identifier.clone() else {
+            if authz.identifier.kind != "dns" {
                 bail!("only DNS names are supported");
-            };
+            }
+            let domain = authz.identifier.value.clone();
             let kind = if wildcard {
                 AcmeChallenge::Dns01
             } else {
                 self.challenge
             };
             let challenge_type = match kind {
-                AcmeChallenge::TlsAlpn01 => ChallengeType::TlsAlpn01,
-                AcmeChallenge::Http01 => ChallengeType::Http01,
-                AcmeChallenge::Dns01 => ChallengeType::Dns01,
+                AcmeChallenge::TlsAlpn01 => "tls-alpn-01",
+                AcmeChallenge::Http01 => "http-01",
+                AcmeChallenge::Dns01 => "dns-01",
             };
-            let mut challenge = authz.challenge(challenge_type.clone()).with_context(|| {
-                format!("the CA offers no {challenge_type:?} challenge for {domain}")
+            let challenge = authz.challenge(challenge_type).with_context(|| {
+                format!("the CA offers no {challenge_type} challenge for {domain}")
             })?;
-            let key_authorization = challenge.key_authorization();
+            let key_authorization = account.key_authorization(challenge);
             match kind {
                 AcmeChallenge::TlsAlpn01 => {
-                    let cert =
-                        self.alpn_certificate(&domain, key_authorization.digest().as_ref())?;
+                    let cert = self.alpn_certificate(&domain, &key_authorization.digest())?;
                     self.alpn.insert(domain.clone(), cert);
                     cleanup.alpn.push(domain.clone());
                 }
@@ -410,7 +392,7 @@ impl Acme {
                     self.wait_for_txt(&fqdn, &value).await?;
                 }
             }
-            challenge.set_ready().await?;
+            order.set_ready(challenge).await?;
         }
         Ok(())
     }
@@ -631,76 +613,31 @@ impl Acme {
     }
 }
 
-/// instant-acme's requests, through wafi-http's client: the platform's
+/// The HTTP client of ACME requests (crate::acme_client): the platform's
 /// roots, or only the CA in `ca_file` (a test CA such as Pebble's); no
-/// redirects, as the ACME protocol has none.
-struct AcmeHttp(wafi_http::client::Client);
-
-impl AcmeHttp {
-    fn new(ca_file: Option<&std::path::Path>) -> anyhow::Result<Self> {
-        let builder = wafi_http::client::Client::builder()
-            .redirect(wafi_http::client::Redirect::none())
-            .timeout(Duration::from_secs(30));
-        let builder = match ca_file {
-            Some(ca) => {
-                let mut roots = rustls::RootCertStore::empty();
-                for cert in CertificateDer::pem_file_iter(ca)
-                    .with_context(|| format!("ACME CA {}", ca.display()))?
-                {
-                    roots.add(cert.with_context(|| format!("ACME CA {}", ca.display()))?)?;
-                }
-                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-                let tls = rustls::ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()?
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                builder.use_preconfigured_tls(tls)
+/// redirects, as the ACME protocol has none; a timeout.
+fn acme_http(ca_file: Option<&std::path::Path>) -> anyhow::Result<wafi_http::client::Client> {
+    let builder = wafi_http::client::Client::builder()
+        .redirect(wafi_http::client::Redirect::none())
+        .timeout(Duration::from_secs(30));
+    let builder = match ca_file {
+        Some(ca) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in CertificateDer::pem_file_iter(ca)
+                .with_context(|| format!("ACME CA {}", ca.display()))?
+            {
+                roots.add(cert.with_context(|| format!("ACME CA {}", ca.display()))?)?;
             }
-            None => builder,
-        };
-        Ok(Self(builder.build()?))
-    }
-}
-
-impl instant_acme::HttpClient for AcmeHttp {
-    fn request(
-        &self,
-        request: http1::Request<instant_acme::BodyWrapper<bytes::Bytes>>,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<instant_acme::BytesResponse, instant_acme::Error>> + Send>,
-    > {
-        // instant-acme speaks the `http` crate; WaFi's client our own types
-        // (crate::http_compat).
-        use crate::http_compat as compat;
-        let client = self.0.clone();
-        Box::pin(async move {
-            let other = |e: Box<dyn std::error::Error + Send + Sync>| instant_acme::Error::Other(e);
-            let (parts, body) = request.into_parts();
-            let Ok(body) = http_body_util1::BodyExt::collect(body).await;
-            let body = body.to_bytes();
-            let method =
-                compat::method_from_http1(&parts.method).map_err(|e| other(Box::new(e)))?;
-            let uri = compat::uri_from_http1(&parts.uri).map_err(|e| other(Box::new(e)))?;
-            let headers =
-                compat::headers_from_http1(&parts.headers).map_err(|e| other(Box::new(e)))?;
-            let response = client
-                .request(method, uri)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(|e| other(Box::new(e)))?;
-            let (mut head, ()) = http::Response::new(()).into_parts();
-            head.status = response.status();
-            head.headers = response.headers().clone();
-            let head = compat::response_parts_to_http1(&head).map_err(|e| other(Box::new(e)))?;
-            let body = response.bytes().await.map_err(|e| other(Box::new(e)))?;
-            Ok(instant_acme::BytesResponse {
-                parts: head,
-                body: Box::new(body),
-            })
-        })
-    }
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let tls = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            builder.use_preconfigured_tls(tls)
+        }
+        None => builder,
+    };
+    Ok(builder.build()?)
 }
 
 impl rustls::server::ResolvesServerCert for Acme {
@@ -1276,5 +1213,367 @@ mod dns_tests {
         dns.cleanup(fqdn, "one").await.unwrap();
         dns.cleanup(fqdn, "two").await.unwrap();
         assert!(records.lock().unwrap().is_empty());
+    }
+}
+
+/// A whole issuance through `acme_client` against a fake ACME CA in this
+/// process: every request's JWS is verified (ES256 with the account's JWK,
+/// `kid` after the account exists, the `url` and a one-time nonce), one
+/// `badNonce` is answered and must be retried, the order is polled through
+/// a `Retry-After`, the HTTP-01 answer is checked against the key
+/// authorization the CA computes itself, and the CSR is signed by a test
+/// CA; the certificate must then serve. A second `Acme` loads the stored
+/// account and issues again with it.
+#[cfg(test)]
+mod issuance_tests {
+    use super::*;
+    use wafi_common::codec::base64;
+    use wafi_common::json::Value;
+
+    #[derive(Default)]
+    struct Ca {
+        base: String,
+        jwk: Option<Value>,
+        nonces: std::collections::HashSet<String>,
+        next_nonce: u64,
+        bad_nonce_sent: bool,
+        accounts: usize,
+        orders: Vec<(Vec<String>, &'static str)>,
+        polls: usize,
+        retry_after_sent: bool,
+        answer_ok: Option<bool>,
+        certificate: Option<String>,
+        acme: Option<Arc<Acme>>,
+    }
+
+    fn thumbprint(jwk: &Value) -> String {
+        let s = |k: &str| jwk[k].as_str().unwrap().to_string();
+        let canonical = format!(
+            r#"{{"crv":"{}","kty":"{}","x":"{}","y":"{}"}}"#,
+            s("crv"),
+            s("kty"),
+            s("x"),
+            s("y")
+        );
+        base64::encode_url(wafi_common::sha256::Sha256::digest(canonical.as_bytes()))
+    }
+
+    fn verify(jwk: &Value, signed: &[u8], signature: &[u8]) -> bool {
+        let x = base64::decode_url(jwk["x"].as_str().unwrap()).unwrap();
+        let y = base64::decode_url(jwk["y"].as_str().unwrap()).unwrap();
+        let mut point = vec![4u8];
+        point.extend_from_slice(&x);
+        point.extend_from_slice(&y);
+        aws_lc_rs::signature::UnparsedPublicKey::new(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED,
+            &point,
+        )
+        .verify(signed, signature)
+        .is_ok()
+    }
+
+    type Reply = http::Response<wafi_http::Body>;
+
+    fn reply(ca: &mut Ca, status: u16, extra: &[(&str, String)], body: String) -> Reply {
+        ca.next_nonce += 1;
+        let nonce = format!("nonce-{}", ca.next_nonce);
+        ca.nonces.insert(nonce.clone());
+        let mut response = http::Response::builder()
+            .status(status)
+            .header("replay-nonce", nonce);
+        for (k, v) in extra {
+            response = response.header(*k, v.as_str());
+        }
+        response.body(wafi_http::Body::from(body)).unwrap()
+    }
+
+    fn problem(ca: &mut Ca, status: u16, kind: &str, detail: &str) -> Reply {
+        let body = format!(
+            r#"{{"type":"urn:ietf:params:acme:error:{kind}","detail":"{detail}","status":{status}}}"#
+        );
+        reply(
+            ca,
+            status,
+            &[("content-type", "application/problem+json".into())],
+            body,
+        )
+    }
+
+    async fn handle(ca: Arc<Mutex<Ca>>, req: wafi_http::router::Request) -> Reply {
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let body = http_body_util::BodyExt::collect(req.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let mut guard = ca.lock().unwrap();
+        let ca_state = &mut *guard;
+        let base = ca_state.base.clone();
+        if path == "/dir" {
+            let dir = format!(
+                r#"{{"newNonce":"{base}/nonce","newAccount":"{base}/acct","newOrder":"{base}/order","revokeCert":"{base}/revoke"}}"#
+            );
+            return reply(ca_state, 200, &[], dir);
+        }
+        if path == "/nonce" {
+            return reply(ca_state, 200, &[], String::new());
+        }
+        assert_eq!(method, http::Method::POST, "{path}");
+        // The JWS.
+        let jws: Value = wafi_common::json::from_slice(&body).unwrap();
+        let protected_b64 = jws["protected"].as_str().unwrap();
+        let payload_b64 = jws["payload"].as_str().unwrap();
+        let signature = base64::decode_url(jws["signature"].as_str().unwrap()).unwrap();
+        let protected: Value =
+            wafi_common::json::from_slice(&base64::decode_url(protected_b64).unwrap()).unwrap();
+        assert_eq!(protected["alg"].as_str(), Some("ES256"));
+        assert_eq!(protected["url"].as_str().unwrap(), format!("{base}{path}"));
+        let nonce = protected["nonce"].as_str().unwrap().to_string();
+        assert!(
+            ca_state.nonces.remove(&nonce),
+            "a nonce is used once: {nonce}"
+        );
+        let signed = format!("{protected_b64}.{payload_b64}");
+        let jwk = if path == "/acct" {
+            assert!(protected["kid"].is_null());
+            let jwk = protected["jwk"].clone();
+            ca_state.jwk = Some(jwk.clone());
+            jwk
+        } else {
+            assert!(protected["jwk"].is_null(), "kid after the account exists");
+            assert_eq!(protected["kid"].as_str().unwrap(), format!("{base}/acct/1"));
+            ca_state.jwk.clone().expect("account first")
+        };
+        assert!(verify(&jwk, signed.as_bytes(), &signature), "JWS signature");
+        let payload: Value = if payload_b64.is_empty() {
+            Value::Null
+        } else {
+            wafi_common::json::from_slice(&base64::decode_url(payload_b64).unwrap()).unwrap()
+        };
+        match path.as_str() {
+            "/acct" => {
+                assert_eq!(payload["termsOfServiceAgreed"], Value::Bool(true));
+                ca_state.accounts += 1;
+                reply(
+                    ca_state,
+                    201,
+                    &[("location", format!("{base}/acct/1"))],
+                    r#"{"status":"valid"}"#.into(),
+                )
+            }
+            "/order" => {
+                // One badNonce, which the client must retry.
+                if !ca_state.bad_nonce_sent {
+                    ca_state.bad_nonce_sent = true;
+                    return problem(ca_state, 400, "badNonce", "stale");
+                }
+                let names: Vec<String> = payload["identifiers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i["value"].as_str().unwrap().to_string())
+                    .collect();
+                ca_state.orders.push((names, "pending"));
+                ca_state.polls = 0;
+                ca_state.retry_after_sent = false;
+                ca_state.answer_ok = None;
+                let order = order_json(ca_state);
+                reply(ca_state, 201, &[("location", format!("{base}/o/1"))], order)
+            }
+            "/authz/1" => {
+                let status = match ca_state.answer_ok {
+                    None => "pending",
+                    Some(true) => "valid",
+                    Some(false) => "invalid",
+                };
+                let name = ca_state.orders.last().unwrap().0[0].clone();
+                let error = if ca_state.answer_ok == Some(false) {
+                    r#","error":{"type":"urn:ietf:params:acme:error:unauthorized","detail":"wrong key authorization"}"#
+                } else {
+                    ""
+                };
+                let body = format!(
+                    r#"{{"identifier":{{"type":"dns","value":"{name}"}},"status":"{status}","challenges":[{{"type":"http-01","url":"{base}/chall/1","token":"tok-1","status":"pending"{error}}},{{"type":"tls-alpn-01","url":"{base}/chall/2","token":"tok-2","status":"pending"}}]}}"#
+                );
+                reply(ca_state, 200, &[], body)
+            }
+            "/chall/1" => {
+                // The CA's own key authorization against what WaFi serves.
+                let expected = format!("tok-1.{}", thumbprint(&jwk));
+                let served = ca_state.acme.as_ref().unwrap().http01("tok-1");
+                ca_state.answer_ok = Some(served.as_deref() == Some(expected.as_str()));
+                // A wrong answer fails the authorization and the order.
+                ca_state.orders.last_mut().unwrap().1 = if ca_state.answer_ok == Some(true) {
+                    "ready"
+                } else {
+                    "invalid"
+                };
+                reply(
+                    ca_state,
+                    200,
+                    &[],
+                    r#"{"type":"http-01","status":"processing"}"#.into(),
+                )
+            }
+            "/o/1" => {
+                ca_state.polls += 1;
+                // The first poll of a good order: still pending, come back
+                // in a second.
+                if !ca_state.retry_after_sent && ca_state.answer_ok == Some(true) {
+                    ca_state.retry_after_sent = true;
+                    let mut order = order_json(ca_state);
+                    order = order.replace(r#""status":"ready""#, r#""status":"pending""#);
+                    return reply(ca_state, 200, &[("retry-after", "1".into())], order);
+                }
+                let order = order_json(ca_state);
+                reply(ca_state, 200, &[], order)
+            }
+            "/fin/1" => {
+                let csr = base64::decode_url(payload["csr"].as_str().unwrap()).unwrap();
+                let csr = rcgen::CertificateSigningRequestParams::from_der(
+                    &rustls::pki_types::CertificateSigningRequestDer::from(csr),
+                )
+                .unwrap();
+                let names: Vec<String> = csr
+                    .params
+                    .subject_alt_names
+                    .iter()
+                    .map(|s| match s {
+                        rcgen::SanType::DnsName(n) => n.to_string(),
+                        other => panic!("unexpected SAN {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(names, ca_state.orders.last().unwrap().0);
+                let ca_key = rcgen::KeyPair::generate().unwrap();
+                let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+                params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+                let ca_cert = params.self_signed(&ca_key).unwrap();
+                let issuer = rcgen::Issuer::new(params, &ca_key);
+                let leaf = csr.signed_by(&issuer).unwrap();
+                ca_state.certificate = Some(format!("{}{}", leaf.pem(), ca_cert.pem()));
+                ca_state.orders.last_mut().unwrap().1 = "valid";
+                let order = order_json(ca_state);
+                reply(ca_state, 200, &[], order)
+            }
+            "/cert/1" => {
+                let chain = ca_state.certificate.clone().unwrap();
+                reply(
+                    ca_state,
+                    200,
+                    &[("content-type", "application/pem-certificate-chain".into())],
+                    chain,
+                )
+            }
+            other => problem(ca_state, 404, "malformed", &format!("no {other}")),
+        }
+    }
+
+    fn order_json(ca: &Ca) -> String {
+        let base = &ca.base;
+        let (names, status) = ca.orders.last().unwrap();
+        let ids: Vec<String> = names
+            .iter()
+            .map(|n| format!(r#"{{"type":"dns","value":"{n}"}}"#))
+            .collect();
+        let certificate = if *status == "valid" {
+            format!(r#","certificate":"{base}/cert/1""#)
+        } else {
+            String::new()
+        };
+        format!(
+            r#"{{"status":"{status}","identifiers":[{}],"authorizations":["{base}/authz/1"],"finalize":"{base}/fin/1"{certificate}}}"#,
+            ids.join(",")
+        )
+    }
+
+    async fn fake_ca() -> (Arc<Mutex<Ca>>, String) {
+        let ca = Arc::new(Mutex::new(Ca::default()));
+        let state = ca.clone();
+        let router =
+            wafi_http::router::Router::new().fallback(move |req: wafi_http::router::Request| {
+                let state = state.clone();
+                async move { handle(state, req).await }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { wafi_http::router::serve(listener, router).await });
+        ca.lock().unwrap().base = base.clone();
+        (ca, format!("{base}/dir"))
+    }
+
+    fn acme(dir: &std::path::Path, directory: &str) -> Arc<Acme> {
+        let tls: Tls = toml::from_str(&format!(
+            "mode = \"acme\"\ncache_dir = \"{}\"\ndirectory_url = \"{directory}\"\nchallenge = \"http-01\"\ncontact = \"ops@example.com\"\n",
+            dir.display()
+        ))
+        .unwrap();
+        Acme::new(
+            &tls,
+            vec![vec!["a.example.com".into()]],
+            wafi_http::client::Client::new(),
+            wafi_http::client::Client::new(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_certificate_is_issued_end_to_end() {
+        let (ca, directory) = fake_ca().await;
+        let dir = wafi_common::scratch::Scratch::dir("wafi-acme-issue");
+        let names = vec!["a.example.com".to_string()];
+
+        let first = acme(&dir, &directory);
+        ca.lock().unwrap().acme = Some(first.clone());
+        first.issue(&names).await.unwrap();
+        assert!(
+            first.lookup("a.example.com").is_some(),
+            "the certificate serves"
+        );
+        assert!(
+            first.http01("tok-1").is_none(),
+            "the challenge answer is withdrawn"
+        );
+        {
+            let ca = ca.lock().unwrap();
+            assert_eq!(ca.accounts, 1);
+            assert!(ca.bad_nonce_sent && ca.retry_after_sent);
+            assert!(ca.polls >= 2);
+        }
+        let stored = std::fs::read_dir(&*dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().starts_with("account-"))
+            .expect("the account is stored");
+        let credentials: crate::acme_client::Credentials =
+            wafi_common::json::from_str(&std::fs::read_to_string(stored.path()).unwrap()).unwrap();
+        assert_eq!(credentials.directory.as_deref(), Some(directory.as_str()));
+
+        // A new process: the stored account is used, none is created.
+        let second = acme(&dir, &directory);
+        ca.lock().unwrap().acme = Some(second.clone());
+        second.issue(&names).await.unwrap();
+        assert_eq!(ca.lock().unwrap().accounts, 1);
+        assert!(second.lookup("a.example.com").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_wrong_answer_fails_the_order_with_the_ca_reasons() {
+        let (ca, directory) = fake_ca().await;
+        let dir = wafi_common::scratch::Scratch::dir("wafi-acme-refused");
+        let refused = acme(&dir, &directory);
+        // The CA checks against another Acme, which serves no answer.
+        let other_dir = wafi_common::scratch::Scratch::dir("wafi-acme-other");
+        ca.lock().unwrap().acme = Some(acme(&other_dir, &directory));
+        let error = refused
+            .issue(&["a.example.com".to_string()])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Invalid"), "{error}");
+        assert!(
+            error.contains("a.example.com"),
+            "the CA's reasons are named: {error}"
+        );
+        assert!(refused.lookup("a.example.com").is_none());
     }
 }

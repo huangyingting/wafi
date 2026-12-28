@@ -19,9 +19,8 @@ serde.workspace = true
 tokio = { workspace = true, features = ["process"] }
 toml.workspace = true
 tracing.workspace = true
-# Certificates (acme.rs): the ACME protocol; challenge certificates;
+# Certificates (acme.rs, acme_client.rs: our own ACME client): challenge certificates, CSRs;
 # certificate validity; TLS handshakes that wait for an on-demand certificate.
-instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "rcgen"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -35,10 +34,6 @@ libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 # HTTP/3 (QUIC).
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
-# The http crate itself, for the boundary with crates still on it
-# (instant-acme): src/http_compat.rs.
-http1 = { package = "http", version = "1" }
-http-body-util1 = { package = "http-body-util", version = "0.1" }
 http-body.workspace = true
 http-body-util.workspace = true
 # Static files (ServeDir) and response compression.
@@ -61,7 +56,8 @@ aya = { version = "0.16", default-features = false }
 test-hooks = []
 
 [dev-dependencies]
-rcgen = "0.14"
+# x509-parser: the fake ACME CA of the issuance test reads CSRs.
+rcgen = { version = "0.14", features = ["x509-parser"] }
 # Builds test archives for the CRS updater (which reads them with
 # wafi_common::tar).
 tar = "0.4"

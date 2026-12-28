@@ -83,6 +83,24 @@ an ACL user, and one over TLS. Point them at the servers with:
 
 CI sets only `WAFI_TEST_REDIS_URL` today.
 
+### ACME
+
+WaFi's own ACME client (`wafi-core/src/acme_client.rs`, RFC 8555; it
+replaced `instant-acme`) is tested without a network:
+- unit tests: ES256 signatures verified with aws-lc, RFC 7638 thumbprints,
+  key authorizations, problem documents, `Retry-After`, and stored accounts
+  in `instant-acme`'s format (both forms it wrote) loading unchanged;
+- `acme::issuance_tests`: a fake ACME CA in the test process. It verifies
+  every request's JWS (the `jwk` of a new account, `kid` after, the `url`,
+  one-time nonces), answers one `badNonce` (retried), makes the order poll
+  through a `Retry-After`, checks the HTTP-01 answer against the key
+  authorization it computes itself, signs the CSR with a test CA and serves
+  the chain; the certificate must then serve, and a second instance must
+  reuse the stored account. A wrong answer must fail with the CA's reasons.
+
+Against a real CA, point `[tls] directory_url` (and `directory_ca_file`)
+at Pebble, Let's Encrypt's test CA; that run is manual today.
+
 ### Known bugs and deliberate deviations
 
 Some runners carry a list of cases they expect to fail. For the ModSecurity

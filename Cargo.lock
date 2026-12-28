@@ -114,17 +114,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b34d609dfbaf33d6889b2b7106d3ca345eacad44200913df5ba02bfd31d2ba9"
 
 [[package]]
-name = "async-trait"
-version = "0.1.92"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -188,12 +177,6 @@ dependencies = [
  "object",
  "thiserror 2.0.21",
 ]
-
-[[package]]
-name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "base64"
@@ -1164,8 +1147,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
- "rustls-native-certs",
- "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -1177,7 +1158,7 @@ version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -1310,29 +1291,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "instant-acme"
-version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6960de33c1f8e1e4915a6fdf070c5c31d3befda6524a8f518b6e9a478e2f76e"
-dependencies = [
- "async-trait",
- "aws-lc-rs",
- "base64 0.22.1",
- "bytes",
- "http",
- "http-body",
- "http-body-util",
- "httpdate",
- "hyper-rustls",
- "rcgen",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -1666,7 +1624,7 @@ version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "serde_core",
 ]
 
@@ -2012,7 +1970,7 @@ version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "futures-core",
  "futures-util",
@@ -2930,7 +2888,6 @@ dependencies = [
  "aws-lc-rs",
  "bytes",
  "getrandom 0.3.4",
- "http",
  "serde",
  "tokio",
  "toml",
@@ -2938,6 +2895,7 @@ dependencies = [
  "wafi-common",
  "wafi-core",
  "wafi-http",
+ "wafi-http-types",
 ]
 
 [[package]]
@@ -2959,13 +2917,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
- "http",
  "serde",
  "tokio",
  "toml",
  "tracing",
  "wafi-common",
  "wafi-http",
+ "wafi-http-types",
 ]
 
 [[package]]
@@ -2980,12 +2938,6 @@ dependencies = [
  "bytes",
  "flate2",
  "getrandom 0.3.4",
- "h3",
- "h3-quinn",
- "http",
- "http-body",
- "http-body-util",
- "instant-acme",
  "libc",
  "quinn",
  "rcgen",
@@ -3001,6 +2953,9 @@ dependencies = [
  "tracing",
  "wafi-common",
  "wafi-http",
+ "wafi-http-body",
+ "wafi-http-body-util",
+ "wafi-http-types",
  "wafi-modsec",
  "zstd",
 ]
@@ -3010,7 +2965,6 @@ name = "wafi-edge"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "http",
  "mimalloc",
  "reqwest",
  "tokio",
@@ -3018,6 +2972,7 @@ dependencies = [
  "wafi-common",
  "wafi-core",
  "wafi-http",
+ "wafi-http-types",
  "wafi-wasm",
 ]
 
@@ -3052,6 +3007,8 @@ dependencies = [
  "wafi-common",
  "wafi-core",
  "wafi-http",
+ "wafi-http-body-util",
+ "wafi-http-types",
  "wafi-llm",
  "wafi-mock-llm",
  "wafi-wasm",
@@ -3076,9 +3033,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-core",
- "http",
- "http-body",
- "http-body-util",
+ "quinn",
  "rcgen",
  "rustls",
  "rustls-platform-verifier",
@@ -3088,6 +3043,39 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "wafi-common",
+ "wafi-http-body",
+ "wafi-http-body-util",
+ "wafi-http-types",
+]
+
+[[package]]
+name = "wafi-http-body"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "wafi-http-types",
+]
+
+[[package]]
+name = "wafi-http-body-util"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "http-body-util",
+ "pin-project-lite",
+ "wafi-http-body",
+ "wafi-http-types",
+]
+
+[[package]]
+name = "wafi-http-types"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
 ]
 
 [[package]]
@@ -3097,9 +3085,6 @@ dependencies = [
  "anyhow",
  "bytes",
  "getrandom 0.3.4",
- "http",
- "http-body",
- "http-body-util",
  "regex",
  "serde",
  "tokio",
@@ -3110,6 +3095,9 @@ dependencies = [
  "wafi-core",
  "wafi-guard",
  "wafi-http",
+ "wafi-http-body",
+ "wafi-http-body-util",
+ "wafi-http-types",
 ]
 
 [[package]]
@@ -3118,12 +3106,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
- "http",
  "serde",
  "tokio",
  "tracing",
  "wafi-common",
  "wafi-http",
+ "wafi-http-types",
 ]
 
 [[package]]
@@ -3146,13 +3134,13 @@ name = "wafi-node-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "http",
  "serde",
  "tokio",
  "toml",
  "tracing",
  "wafi-common",
  "wafi-http",
+ "wafi-http-types",
 ]
 
 [[package]]
@@ -3162,9 +3150,6 @@ dependencies = [
  "anyhow",
  "bytes",
  "getrandom 0.3.4",
- "http",
- "http-body",
- "http-body-util",
  "reqwest",
  "rustls",
  "rustls-platform-verifier",
@@ -3175,6 +3160,9 @@ dependencies = [
  "wafi-common",
  "wafi-core",
  "wafi-http",
+ "wafi-http-body",
+ "wafi-http-body-util",
+ "wafi-http-types",
  "wasmtime",
  "wat",
 ]
