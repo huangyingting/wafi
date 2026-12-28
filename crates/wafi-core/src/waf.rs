@@ -509,7 +509,7 @@ impl Waf {
 }
 
 /// A [`RequestHead`] owned, to take to the WAF's threads.
-struct OwnedHead {
+pub(crate) struct OwnedHead {
     method: String,
     uri: String,
     version: String,
@@ -519,7 +519,7 @@ struct OwnedHead {
 }
 
 impl OwnedHead {
-    fn of(head: &RequestHead<'_>) -> Self {
+    pub(crate) fn of(head: &RequestHead<'_>) -> Self {
         Self {
             method: head.method.to_owned(),
             uri: head.uri.to_owned(),
@@ -530,7 +530,7 @@ impl OwnedHead {
         }
     }
 
-    fn head(&self) -> RequestHead<'_> {
+    pub(crate) fn head(&self) -> RequestHead<'_> {
         RequestHead {
             method: &self.method,
             uri: &self.uri,

@@ -1427,6 +1427,17 @@ max_decompression_ratio = 64       # a compressed request body past 1 MiB may de
   * Smaller inspections stay inline: a handoff would cost more than they do.
   * When the threads' queue is full, a request is refused with 503 in block
     mode (it cannot go on uninspected) and goes on in detect mode.
+  * The same holds for the other checks that read a whole body or message:
+    - a WebSocket text message of `waf_offload_bytes` or more is judged on
+      these threads, its JSON parse included; a full queue closes the
+      connection with 1013 (try again later) in block mode, and lets the
+      message pass in detect mode;
+    - a site's JSON Schema check (`schemas`) and its API description's body
+      check run there too for a long body; a full queue sheds the request
+      (503, `rejected:check_busy`), since its body could not be checked.
+  * Not offloaded: gRPC messages, which the WAF does not inspect; streamed
+    LLM output filtering, which works on bounded windows
+    (`output_window_chars`); bodyless requests.
 
 * **WAF sites on the fast path.** A request with no body to a WAF-enabled
   site is judged by the WAF in the edge guard's fast path and, when nothing

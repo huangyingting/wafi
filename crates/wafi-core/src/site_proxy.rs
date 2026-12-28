@@ -1759,9 +1759,31 @@ async fn handle_inner(
             log.finish(&app, &site, denial.status, None, "rejected:waf");
             return crate::guard::denial_response(&denial, None);
         }
-        if let Some(schema) = schema
-            && let Err(errors) = check_schema(schema, content_type.as_deref(), &inspected)
-        {
+        // The JSON Schema and API-description checks parse and walk the
+        // whole body: a long one on the WAF's threads, as its WAF inspection.
+        let schema_errors = match schema {
+            None => None,
+            Some(_) => {
+                let (inspection, method, path) = (
+                    inspection.clone(),
+                    parts.method.as_str().to_owned(),
+                    parts.uri.path().to_owned(),
+                );
+                let (content_type, body) = (content_type.clone(), inspected.clone());
+                match offloaded(app.config.edge.waf_offload_bytes, body.len(), move || {
+                    let schema = inspection
+                        .as_ref()
+                        .and_then(|i| i.schema_for(&method, &path))?;
+                    check_schema(schema, content_type.as_deref(), &body).err()
+                })
+                .await
+                {
+                    Ok(errors) => errors,
+                    Err(crate::waf_pool::Busy) => return body_checks_busy(&app, &site, log),
+                }
+            }
+        };
+        if let (Some(schema), Some(errors)) = (schema, schema_errors) {
             let event = SecurityEvent::new(
                 &ctx,
                 parts.method.as_str(),
@@ -1825,10 +1847,20 @@ async fn handle_inner(
                 }
             }
         }
-        if let Some(operation) = &api_operation
-            && let Err(violation) = operation.0.check_body(content_type.as_deref(), &inspected)
-        {
-            api_violation = Some(violation);
+        if let Some(operation) = &api_operation {
+            let (operation, content_type, body) = (
+                Arc::clone(&operation.0),
+                content_type.clone(),
+                inspected.clone(),
+            );
+            match offloaded(app.config.edge.waf_offload_bytes, body.len(), move || {
+                operation.check_body(content_type.as_deref(), &body).err()
+            })
+            .await
+            {
+                Ok(violation) => api_violation = violation,
+                Err(crate::waf_pool::Busy) => return body_checks_busy(&app, &site, log),
+            }
         }
         if keep_waf_decoded {
             waf_request_body = Some(inspected);
@@ -2551,6 +2583,32 @@ fn decode_body(
     )
 }
 
+/// `check` run inline, or on the WAF's threads ([`crate::waf_pool`]) when
+/// the body it reads holds `len` bytes or more (`offload`,
+/// `edge.waf_offload_bytes`; 0: always inline), so that a long check does not
+/// hold up the other connections of this core.
+async fn offloaded<R, F>(offload: usize, len: usize, check: F) -> Result<R, crate::waf_pool::Busy>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    if offload == 0 || len < offload {
+        return Ok(check());
+    }
+    crate::waf_pool::run(check).await
+}
+
+/// The WAF's threads were busy, so a body's schema or API-description check
+/// did not run: the request is shed, as one whose body could not be decoded.
+fn body_checks_busy(app: &App, site: &Site, log: Logged) -> Response {
+    app.metrics
+        .bulkhead_rejected
+        .with_label_values(&[site.name.as_str(), "check_pool"])
+        .inc();
+    log.finish(app, site, 503, None, "rejected:check_busy");
+    shed_503(1, "gateway busy")
+}
+
 fn waf_busy(app: &App, mode: WafMode) -> Option<(String, crate::security::Denial)> {
     app.metrics
         .bulkhead_rejected
@@ -3088,22 +3146,60 @@ struct MessageInspection {
     mode: WafMode,
 }
 
-/// A client message the site's rules refuse: close code and reason.
-fn message_violation(
+/// A client message the site's rules refuse: close code and reason, and the
+/// WAF's verdict when the WAF refused it. A text message of
+/// `edge.waf_offload_bytes` or more is judged on the WAF's threads
+/// ([`crate::waf_pool`]), as request bodies are: inline, a long message (its
+/// JSON parse and the CRS rules) held up every connection of the core.
+/// `Err(Busy)`: the threads' queue was full and the message was not judged.
+async fn message_violation(
     inspect: &MessageInspection,
     head: &RequestHead<'_>,
     message: &wafi_http::ws::Message,
-) -> Option<(u16, String, Option<crate::waf::Verdict>)> {
+    offload: usize,
+) -> Result<Option<(u16, String, Option<crate::waf::Verdict>)>, crate::waf_pool::Busy> {
     use wafi_http::ws::Message;
     let text = match message {
-        Message::Text(text) => text.as_str(),
+        Message::Text(text) => text,
         Message::Binary(_) if !inspect.rules.allow_binary => {
-            return Some((1003, "binary messages are not accepted".into(), None));
+            return Ok(Some((
+                1003,
+                "binary messages are not accepted".into(),
+                None,
+            )));
         }
-        _ => return None,
+        _ => return Ok(None),
     };
-    let waf = inspect.waf.as_ref()?;
-    // JSON messages are inspected as JSON; other text as one JSON string.
+    let Some(waf) = inspect.waf.as_ref() else {
+        return Ok(None);
+    };
+    let verdict = if offload == 0 || text.len() < offload {
+        message_verdict(waf, head, text)
+    } else {
+        let (waf, head, text) = (
+            Arc::clone(waf),
+            crate::waf::OwnedHead::of(head),
+            text.clone(),
+        );
+        crate::waf_pool::run(move || message_verdict(&waf, &head.head(), &text)).await?
+    };
+    Ok(verdict.map(|verdict| {
+        (
+            1008,
+            format!("WAF rules {}", verdict.rules.join(",")),
+            Some(verdict),
+        )
+    }))
+}
+
+/// The WAF's verdict on a text message, judged as a JSON request body to the
+/// upgrade URL: a JSON object or array as it is, other text as one JSON
+/// string.
+fn message_verdict(
+    waf: &crate::waf::Waf,
+    head: &RequestHead<'_>,
+    text: &str,
+) -> Option<crate::waf::Verdict> {
     let body = match wafi_common::json::from_str::<wafi_common::json::Value>(text) {
         Ok(wafi_common::json::Value::Object(_) | wafi_common::json::Value::Array(_)) => {
             text.to_string()
@@ -3116,12 +3212,7 @@ fn message_violation(
         headers: &headers,
         ..*head
     };
-    let verdict = waf.check_body(&head, body.as_bytes())?;
-    Some((
-        1008,
-        format!("WAF rules {}", verdict.rules.join(",")),
-        Some(verdict),
-    ))
+    waf.check_body(&head, body.as_bytes())
 }
 
 /// Relay WebSocket messages, inspecting what the client sends. Returns the
@@ -3205,7 +3296,23 @@ where
                         return "closed:message_rate";
                     }
                 }
-                if let Some((code, reason, verdict)) = message_violation(&inspect, &head, &message) {
+                let judged = message_violation(&inspect, &head, &message, app.config.edge.waf_offload_bytes).await;
+                let Ok(violation) = judged else {
+                    // The WAF's threads were busy: block mode refuses the
+                    // message (try again later), detect mode lets it pass.
+                    if waf_busy(app, inspect.mode).is_some() {
+                        let _ = client.send(close(1013, "try again later")).await;
+                        let _ = upstream.close(None).await;
+                        audit_message(app, ctx, uri, upgrade_headers, "WAF threads busy", false).await;
+                        return "closed:waf_busy";
+                    }
+                    if upstream.send(message).await.is_err() {
+                        let _ = client.close(None).await;
+                        return "completed";
+                    }
+                    continue;
+                };
+                if let Some((code, reason, verdict)) = violation {
                     let blocking = verdict.is_none() || inspect.mode == WafMode::Block;
                     if let Some(verdict) = &verdict {
                         app.metrics.waf.with_label_values(&[inspect.mode.as_str()]).inc();
@@ -3259,6 +3366,154 @@ async fn audit_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message_inspection() -> MessageInspection {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let waf = crate::waf::Waf::load(&crate::waf::WafConfig {
+            mode: WafMode::Block,
+            rules: vec![
+                root.join("deploy/gateway/waf/wafi-engine.conf"),
+                root.join("third_party/coreruleset/crs-setup.conf.example"),
+                root.join("third_party/coreruleset/rules/*.conf"),
+            ],
+        })
+        .unwrap()
+        .unwrap();
+        MessageInspection {
+            rules: crate::security::policy::WebSocketInspection {
+                waf: true,
+                max_message_bytes: 16 << 20,
+                max_messages_per_minute: 0,
+                allow_binary: true,
+            },
+            waf: Some(Arc::new(waf)),
+            mode: WafMode::Block,
+        }
+    }
+
+    fn message_head(headers: &HeaderMap) -> RequestHead<'_> {
+        RequestHead {
+            method: "POST",
+            uri: "/ws",
+            version: "HTTP/1.1",
+            headers,
+            authority: None,
+            peer: "203.0.113.7:0".parse().unwrap(),
+        }
+    }
+
+    fn message_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "ws.example".parse().unwrap());
+        h.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        h.insert(header::USER_AGENT, "Mozilla/5.0".parse().unwrap());
+        h.insert(header::ACCEPT, "*/*".parse().unwrap());
+        h
+    }
+
+    /// A body check runs inline under the threshold, on another thread at or
+    /// over it, and always inline with a threshold of 0.
+    #[tokio::test(flavor = "current_thread")]
+    async fn body_checks_run_off_the_core_when_long() {
+        let here = std::thread::current().id();
+        let ran = |offload, len| offloaded(offload, len, || std::thread::current().id());
+        assert_eq!(ran(16 << 10, 100).await.unwrap(), here);
+        assert_ne!(ran(16 << 10, 16 << 10).await.unwrap(), here);
+        assert_eq!(ran(0, 1 << 30).await.unwrap(), here);
+    }
+
+    /// A long WebSocket message is judged on the WAF's threads, with the
+    /// same verdict as inline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_messages_judged_on_the_waf_threads_as_inline() {
+        use wafi_http::ws::Message;
+        let inspect = message_inspection();
+        let headers = message_headers();
+        let head = message_head(&headers);
+        let pad = "p".repeat(32 << 10);
+        for text in [
+            format!(r#"{{"q":"hello","pad":"{pad}"}}"#),
+            format!(r#"{{"q":"1' UNION SELECT password FROM users--","pad":"{pad}"}}"#),
+            format!("plain <script>alert(1)</script> {pad}"),
+        ] {
+            let message = Message::Text(text);
+            let inline = message_violation(&inspect, &head, &message, 0)
+                .await
+                .unwrap();
+            let offloaded = message_violation(&inspect, &head, &message, 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                inline
+                    .as_ref()
+                    .map(|(code, reason, _)| (*code, reason.clone())),
+                offloaded
+                    .as_ref()
+                    .map(|(code, reason, _)| (*code, reason.clone()))
+            );
+        }
+        // The attack is refused either way.
+        let attack = Message::Text(format!(
+            r#"{{"q":"1' UNION SELECT password FROM users--","pad":"{pad}"}}"#
+        ));
+        assert!(
+            message_violation(&inspect, &head, &attack, 1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// While a long message is judged, the core goes on serving its other
+    /// connections: a task ticking on the same single-threaded runtime keeps
+    /// running. Inline, it waited for the whole inspection.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_long_websocket_message_does_not_hold_up_the_core() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wafi_http::ws::Message;
+        let inspect = message_inspection();
+        let headers = message_headers();
+        let head = message_head(&headers);
+        let words = "alpha order delivery customer note please call before the weekend ";
+        let message = Message::Text(format!(r#"{{"q":"{}"}}"#, words.repeat(60_000)));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        tokio::task::yield_now().await;
+        // Inline (0: no offload) the ticker cannot run until it is over.
+        let started = std::time::Instant::now();
+        let before = ticks.load(Ordering::Relaxed);
+        message_violation(&inspect, &head, &message, 0)
+            .await
+            .unwrap();
+        let inline_time = started.elapsed();
+        let inline_ticks = ticks.load(Ordering::Relaxed) - before;
+        assert_eq!(inline_ticks, 0, "inline took {inline_time:?}");
+        assert!(
+            inline_time >= Duration::from_millis(5),
+            "inspection too quick to tell: {inline_time:?}"
+        );
+        // On the WAF's threads it runs meanwhile.
+        let started = std::time::Instant::now();
+        let before = ticks.load(Ordering::Relaxed);
+        message_violation(&inspect, &head, &message, 16 << 10)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        let during = ticks.load(Ordering::Relaxed) - before;
+        ticker.abort();
+        assert!(
+            during >= 2,
+            "the core was held: {during} ticks in {elapsed:?}"
+        );
+    }
 
     #[test]
     fn connection_lists_matches_case_insensitively() {
