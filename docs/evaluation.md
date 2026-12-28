@@ -330,6 +330,43 @@ does not fit that application untuned.
   (CVE-2022-1388). Azure's DRS covers them with dedicated rules; no CRS rule
   matched them at PL1.
 
+### E11 results: CRS as shipped against tuned (2026-12-28, rig 7)
+
+`tuned.sh` adds a `-tuned` variant of WaFi's and nginx's benchmark WAF: one
+`SecAction` before `crs-setup.conf` that allows `PUT`, `PATCH` and `DELETE`
+and, besides CRS's default content types (which already take every
+`application/*+json`), `text/plain`, `application/x-ndjson` and
+`application/graphql`. The profile was fixed from CRS's documented
+settings before the run, not fitted to the test sets' false positives;
+`application/octet-stream` stays refused, since its bodies go unparsed.
+
+| BlazeHTTP | WaFi default | WaFi tuned | nginx default | nginx tuned |
+| --- | ---: | ---: | ---: | ---: |
+| attacks blocked | 78.42% | 74.47% | 78.42% | 74.32% |
+| benign blocked | 15.09% | 11.18% | 14.99% | 8.29% |
+| accuracy | 84.78% | 88.54% | 84.88% | 91.37% |
+
+GoTestWAF scores do not move (WaFi 63.96, nginx 63.88): its sets use the
+methods and content types CRS allows by default.
+
+- About 4 points of the default detection came from refusing the method or
+  content type (911100, 920420), not from recognising the attack: tuning
+  removes it on both engines alike.
+- **Where WaFi trails:** tuned, WaFi blocks 971 benign requests that nginx
+  passes (nginx blocks 11 that WaFi passes). 926 of them are bodies of a
+  type with no body processor (918 `text/plain`, 8 `application/x-ndjson`):
+  browser beacons and telemetry (analytics, Sentry envelopes, Bing). For
+  such a body WaFi still parses it into `ARGS`
+  (`parse_form_body_with_limit(false)` in `wafi-modsec`'s
+  `process_request_body`): a fail-closed choice, so an attack in it is
+  inspected, where libmodsecurity leaves `ARGS` empty and only the rules
+  that read `REQUEST_BODY` see it. The cost shows once those types are
+  allowed: 921150 (CR or LF in an argument name) matched 1,737 times on
+  WaFi and never on nginx. With CRS as shipped, 920420 refuses those
+  bodies first on both engines, so the default numbers agree. The other 45
+  (30 JSON bodies, 15 GET or HEAD requests) are smaller differences, such as
+  942550 (JSON-based SQL injection: 749 matches against 479).
+
 ### P4, P5, HTTP/2 capacity, R5 and O2 results (2026-12-28, rig 7, WaFi and nginx)
 
 | Scenario | Measure | WaFi | nginx |
