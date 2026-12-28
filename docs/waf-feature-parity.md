@@ -4,7 +4,10 @@ What wafi-modsec supports of the SecLang features that ModSecurity v3.0.19
 (libmodsecurity, the reference) and Coraza v3.9.0 implement, what is
 missing, and what differs on purpose. Status as of 2026-12-26 (`a941ccc`);
 the work is tracked in #109, one issue per gap below.
-Speed against the two is in [waf-comparison.md](waf-comparison.md).
+Speed against the two is in [waf-comparison.md](waf-comparison.md); the
+request-body processors and the strictness rules the gateway loads in
+[waf-request-bodies.md](waf-request-bodies.md); Azure Application Gateway's
+rules in [azure-waf-coverage.md](azure-waf-coverage.md).
 
 ## How it is measured
 

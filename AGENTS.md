@@ -238,3 +238,6 @@ check it before trusting a comparison.
 - The distilled rules: docs/performance-practices.md (speed) and
   docs/engineering-lessons.md (security fixes, differential tests, working
   on one branch from several machines). Add to them when a lesson recurs.
+- Each component's results against the crate it replaced and the best in
+  class: docs/component-results.md. Decisions, dated, with who made them:
+  docs/decisions.md (add one when the owner decides something lasting).

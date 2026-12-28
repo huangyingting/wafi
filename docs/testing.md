@@ -15,8 +15,7 @@ Each replacement has to show three things, continuously and not just once:
 3. **Fast.** It beats the code it replaced, on the portable path alone and at
    the CPU's best level.
 
-This page describes the tools for each. Parts are still being built. They
-are marked *in progress*.
+This page describes the tools for each, and (§7) what they found.
 
 ## 1. Conformance suites
 
@@ -119,10 +118,12 @@ cd tools/compare && cargo test --release
 
 ## 3. Fuzzing, limits and hostile input
 
-*In progress:*
-- **`fuzz/`:** cargo-fuzz targets for every parser and decoder that sees
+- **`fuzz/`:** 33 cargo-fuzz targets for every parser and decoder that sees
   untrusted input, plus differential targets against the original crates.
-  Each target checks that nothing panics and that limits hold.
+  Each target checks that nothing panics and that limits hold. CI fuzzes
+  them nightly (`nightly.yml`, corpora kept between nights); long campaigns
+  run on a big Spot VM (`fuzz/vm.sh`; the first, 2026-12-25: every target
+  1 h × 8 processes on a D48s_v5).
 - **Private parsers:** the RESP reply reader and the DNS answer parser are
   reached through `redis::read_replies` and `dns::parse_answer`. They exist
   only with the `test-hooks` feature of `wafi-core`, which production builds
@@ -156,7 +157,10 @@ transformations, multipart, the URL and form decoders, the tokenizer, YAML
 and glob.
 
 Punycode decoding was quadratic: 3 s for a 50 KB label, reachable from a
-request body (fixed in `d1df19a`). *In progress:* the sweep itself.
+request body (fixed in `d1df19a`). The sweep lives in the crates' tests
+(`hostile_bodies.rs` `transformations_and_detectors_grow_linearly`,
+`bodies_grow_linearly`, `many_args.rs`, the limits tests); what it covered
+and found is in §7.
 
 ## 4. Oracles
 
@@ -207,15 +211,62 @@ The rules (the checklist in [performance tuning](performance-tuning.md)):
 
 ## 6. CI
 
-`.github/workflows/ci.yml` runs:
-- the unit and integration tests;
-- the CRS conformance script;
-- the shared-state tests against a Redis service.
+- `.github/workflows/ci.yml`: unit and integration tests, clippy and fmt;
+  `waf-conformance` (the CRS corpus, exact count) and
+  `waf-modsecurity-suites` (the ModSecurity v3 suites against their
+  `.known` ratchets) gate every push; XDP, ACME, actuator, end-to-end and
+  Bicep jobs.
+- `.github/workflows/conformance.yml`: the gated suites with their data
+  (fetched at pinned versions, SHA-256 checked, cached), Redis with AUTH,
+  an ACL user and TLS (`scripts/ci/redis-servers.sh`), the guard model at
+  every instruction-set level, the codecs at every SIMD level; the
+  `tools/compare` differential tests; a benchmark smoke run with the
+  callgrind instruction gate (`scripts/bench/callgrind-check.sh`).
+- `.github/workflows/nightly.yml`: fuzzing in shards, the `ct_eq` timing
+  test (dudect), and the differential tests at twenty times the inputs
+  with a new seed each night.
 
-*In progress:*
-- a job that runs `scripts/testdata/fetch.sh`, caches the data and runs the
-  `ext_*` runners and the variable-gated suites, with a Redis that has AUTH,
-  ACL and TLS;
-- the `tools/compare` differential tests;
-- a nightly, time-bounded fuzzing job;
-- an instruction-count regression check on a few key benches.
+Local runs of the same gates on the build VM: docs/build-and-rigs.md.
+
+## 7. What the tests found (2026-12-25 → 28)
+
+Bugs, by the method that found them. Every one has a regression test and a
+fix unless marked; security write-ups are in the commit messages.
+
+| Found by | Bug | Severity | Fix |
+| --- | --- | --- | --- |
+| recursion on a 2 MiB stack | `ecma_regex` checker: `(`×10,000 overflowed the stack and aborted the process (JSON Schema `format: regex` on request strings) | high | `7fbdb3d`, 256 levels |
+| super-linear sweep | IDNA: quadratic Punycode decoding before any length check (50 KB label 3.1 s) | medium | `d1df19a` |
+| super-linear sweep | `uniqueItems` quadratic: 100k strings 58.6 s against jsonschema's 30 ms | high | `0731f65` |
+| super-linear sweep | cyclic `$ref`s looped forever or overflowed the stack | medium | `dcc3b9d` |
+| differential (unicode) | Punycode accepted a leading delimiter: two names normalised to one | low–medium | fixed with `d1df19a`'s round |
+| crafted files | MaxMind: an offset underflow (panic), and `networks()` enumerating every path of a tree with shared children (OOM) | low (operator files) | `1a9de9f`, `b509e5f` |
+| yaml-test-suite, fuzzing | YAML: ten conformance points (tabs after indentation broke OpenAPI files with tab-indented code), then four more from the VM campaign | low | `2538ee9`, `da59070`, `5a4f186` |
+| VM fuzz campaign | `time`/`date-time` formats panicked on a non-ASCII value (a panic per request) | medium | `34b53b2` |
+| VM fuzz campaign | httpdate trimmed Unicode white space (HTTP's OWS is SP and HTAB) | low | `46e00ef` |
+| libinjection differential (253,872 verdicts against C 4.0.2) | `@detectSQLi`/`@detectXSS` read the engine's stand-in for non-UTF-8 bytes: `?q=1%a0OR%a01%3d1` passed CRS PL1 | high | `f347b7d` |
+| ModSecurity v3.0.19 suites | JSON (and XML) argument names repeating a long parent key, no byte budget: a 54 KB body cost 9 s of CPU | medium-high | v3.0.19's argument budget (docs/waf-request-bodies.md) |
+| upstream advisory GHSA-r97g-xfh2-h3jj | libinjection 4.0.2: TAB/CR/LF in URL schemes (`ja&Tab;vascript:`) | medium | `f347b7d`, libinjection 4.0.3 |
+| ModSecurity v3.0.19 suites | `t:utf8toUnicode` leaked stand-ins (`\xc0\xbc` → `%uf7c0%uf7bc`, not `%u003c`); `t:base64Decode` too strict; `t:htmlEntityDecode` without `;`; `t:normalisePath` cases v3.0.19 fixed | medium–low | `4b72d51` and earlier |
+| ModSecurity v3.0.19 suites | multipart: `filename*` hid `filename`, repeated Content-Disposition, nested multipart; XML DTD internal subsets and non-1.0 versions | high–medium | `5fbb631` and the v3.0.19 port (docs/waf-request-bodies.md) |
+
+What the external suites cover (pinned in `scripts/testdata/fetch.sh`):
+
+| Suite | Cases | Result (2026-12-25) |
+| --- | ---: | --- |
+| JSONTestSuite | 318 + nesting | all y_/n_; i_ no panic |
+| ModSecurity unit (secrules-language-tests + v3.0.19) | 4,565 | 4,418 then, 4,527 now; the rest refused at load or unsupported, ratcheted |
+| ModSecurity regression v3.0.19 / v3.0.14 | 1,736 / 641 | ratcheted (`*.known`), counts only go down |
+| libinjection tests and corpora (v4.0.2) | 85,802 SQLi, 81,420 XSS, 423 FP lines | within upstream thresholds, equal to C |
+| test262 RegExp syntax (u flag) | 3,952 patterns | all |
+| WPT toascii, urltestdata hosts, forgiving-base64, urlencoded-parser | 87 / 313 / 80 / 35 | all but documented deviations |
+| RFC 3492, RFC 1321, NIST CAVP SHA-1 | 38 / 7 / 129 + Monte Carlo | all |
+| MaxMind-DB test and bad data | 10,974 + 102 hostile files | no panic, no hang |
+| yaml-test-suite | 402 | 253 + 43 correctly refused; YAML 1.2 differences documented |
+| CPython fnmatch, Go `net/http` dates, safetensors, hiredis reader, DNS RFCs | 647 / 18 / 31 / 32 / 15 | all but documented deviations |
+
+Deliberate differences from the replaced crates and the suites, each with
+its reason: tools/compare/README.md and the `.known` files. Not covered yet:
+libinjection's tokenizer cases (the port exposes no tokenizer API), test262
+v-flag and non-u patterns, fuzz coverage measurement (`cargo fuzz
+coverage`).
