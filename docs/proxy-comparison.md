@@ -271,6 +271,8 @@ not move.
 
 ### Plain proxying: at nginx's level, because the kernel dominates
 
+Flame graphs of every workload: [flamegraphs/](flamegraphs/README.md).
+
 A WaFi profile of HTTP/1.1 at 97k requests/s puts 63% of the CPU in the
 kernel (TCP, network softirq) and about 25% in WaFi's own code (HTTP 8%,
 proxy 6%, tokio 4%, TLS 4%). Neither nginx nor WaFi can go much below the
