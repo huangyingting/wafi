@@ -202,6 +202,29 @@ fn extract_latin_for_scoring(text: &str) -> Option<String> {
     extract_latin_from_canonical(&canonicalize_for_guards(text))
 }
 
+/// Collapse runs of whitespace into a single ASCII space and trim surrounding
+/// whitespace, matching SentencePiece/DeBERTa normalization so repeated space
+/// padding cannot inflate byte-length heuristics or bypass the verdict cache.
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(4096));
+    let mut in_ws = true;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(c);
+            in_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 /// Prepare text for classification: always apply Unicode NFKC, invisible/tag/
 /// combining-mark stripping, and UTS #39 confusable folding BEFORE the
 /// `latin_only` check and tokenization so styled Latin, zero-width obfuscation,
@@ -214,7 +237,8 @@ pub(crate) fn prepare_for_scoring(text: &str, latin_only: bool) -> Option<String
     if latin_only && !mostly_latin(&canonical) {
         extract_latin_from_canonical(&canonical)
     } else {
-        Some(canonical)
+        let collapsed = collapse_whitespace(&canonical);
+        (!collapsed.is_empty()).then_some(collapsed)
     }
 }
 
@@ -259,6 +283,7 @@ pub enum Verdict {
 
 pub struct InjectionModel {
     pub config: InjectionModelConfig,
+    classifier: Arc<wafi_guard::Classifier>,
     queue: Arc<Queue>,
     cache: Mutex<Cache>,
 }
@@ -297,11 +322,18 @@ struct QueueState {
     jobs: VecDeque<Job>,
     closed: bool,
     /// Seconds of scoring per 512-token window, an exponentially weighted
-    /// moving average over recent non-truncated batches (0 before the first).
+    /// moving average over recent uncontended, non-truncated batches (0 before
+    /// the first).
     per_window: f64,
     /// Wall-clock timestamp of the latest `per_window` update, used to decay
     /// stale spikes during idle periods so the gate cannot latch off.
     last_measured: Option<Instant>,
+    /// Number of worker threads currently inside `classifier.score_batch`.
+    active_workers: usize,
+    /// Monotonically incremented whenever multiple workers overlap on the
+    /// shared `rayon::ThreadPool`, so contended wall-clock timings never
+    /// poison `per_window`.
+    contention_epoch: u64,
 }
 
 /// Half-life and full-reset window for idle decay of `per_window`.
@@ -309,9 +341,24 @@ const PER_WINDOW_HALF_LIFE_SECS: f64 = 10.0;
 const PER_WINDOW_RESET_IDLE_SECS: f64 = 60.0;
 
 /// Approximate the number of 512-token windows `text` will span
-/// (`1..=max_windows`), matching the 448-token stride in `wafi-guard`.
+/// (`1..=max_windows`), collapsing runs of whitespace so space-padded short
+/// inputs cannot inflate drain-time estimates.
+#[cfg(test)]
 fn estimate_windows(text: &str, max_windows: usize) -> usize {
-    (text.len() / 1536 + 1).clamp(1, max_windows.max(1))
+    let mut collapsed = 0usize;
+    let mut in_ws = true;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !in_ws {
+                collapsed += 1;
+                in_ws = true;
+            }
+        } else {
+            collapsed += c.len_utf8();
+            in_ws = false;
+        }
+    }
+    (collapsed / 1536 + 1).clamp(1, max_windows.max(1))
 }
 
 /// Decay `per_window` over elapsed idle time so a transient slow batch cannot
@@ -330,6 +377,33 @@ fn effective_per_window(per_window: f64, last_measured: Option<Instant>, now: In
     per_window * 0.5_f64.powf(idle / PER_WINDOW_HALF_LIFE_SECS)
 }
 
+/// Update `state.per_window` only from uncontended, non-truncated batches and
+/// clamp single-sample outliers relative to `timeout_ms` so cross-worker
+/// `rayon::ThreadPool` contention or transient OS stalls cannot poison the
+/// overload gate.
+fn update_per_window_sample(
+    state: &mut QueueState,
+    elapsed: f64,
+    total_windows: usize,
+    uncontended: bool,
+    any_truncated: bool,
+    timeout_ms: u64,
+    now: Instant,
+) {
+    if !uncontended || any_truncated || total_windows == 0 || elapsed <= 0.0 {
+        return;
+    }
+    let max_sample = ((timeout_ms as f64 / 1000.0) * 0.5).max(0.05);
+    let sample = (elapsed / total_windows as f64).min(max_sample);
+    let prev = effective_per_window(state.per_window, state.last_measured, now);
+    state.per_window = if prev == 0.0 {
+        sample
+    } else {
+        0.8 * prev + 0.2 * sample
+    };
+    state.last_measured = Some(now);
+}
+
 fn prune_closed_jobs(jobs: &mut VecDeque<Job>) {
     jobs.retain_mut(|job| {
         job.replies.retain(|(_, reply)| !reply.is_closed());
@@ -337,12 +411,28 @@ fn prune_closed_jobs(jobs: &mut VecDeque<Job>) {
     });
 }
 
+struct ActiveWorkerGuard<'a> {
+    queue: &'a Queue,
+}
+
+impl Drop for ActiveWorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock().unwrap();
+        state.active_workers = state.active_workers.saturating_sub(1);
+    }
+}
+
 /// A scoring thread: takes everything queued (up to `max_batch` texts)
 /// and scores it in one batch. Texts whose requests stopped waiting are
 /// dropped unscored.
-fn worker(queue: Arc<Queue>, classifier: Arc<wafi_guard::Classifier>, max_batch: usize) {
+fn worker(
+    queue: Arc<Queue>,
+    classifier: Arc<wafi_guard::Classifier>,
+    max_batch: usize,
+    timeout_ms: u64,
+) {
     loop {
-        let batch: Vec<Job> = {
+        let (batch, started_alone, start_epoch) = {
             let mut state = queue.state.lock().unwrap();
             loop {
                 prune_closed_jobs(&mut state.jobs);
@@ -355,38 +445,40 @@ fn worker(queue: Arc<Queue>, classifier: Arc<wafi_guard::Classifier>, max_batch:
                 state = queue.ready.wait(state).unwrap();
             }
             let n = state.jobs.len().min(max_batch);
-            state.jobs.drain(..n).collect()
+            let batch: Vec<Job> = state.jobs.drain(..n).collect();
+            state.active_workers += 1;
+            if state.active_workers > 1 {
+                state.contention_epoch = state.contention_epoch.wrapping_add(1);
+            }
+            (batch, state.active_workers == 1, state.contention_epoch)
         };
+        let _active_guard = ActiveWorkerGuard { queue: &queue };
         let texts: Vec<&str> = batch.iter().map(|job| job.text.as_str()).collect();
         GUARD_BATCH.observe(texts.len() as f64);
         let started = Instant::now();
         let result = classifier.score_batch(&texts);
         let elapsed = started.elapsed().as_secs_f64();
-        // Update `per_window` only from non-truncated batches so oversized
-        // inputs (rejected with 400 after full-body tokenization) cannot
-        // poison the drain-time estimate for normal traffic.
-        if let Some(scores) = result
-            .as_ref()
-            .ok()
-            .filter(|scores| !scores.iter().any(|s| s.truncated))
-        {
+        if let Ok(scores) = result.as_ref() {
+            let any_truncated = scores.iter().any(|s| s.truncated);
             let total_windows: usize = scores
                 .iter()
                 .map(|s| s.windows.max(1))
                 .fold(0usize, usize::saturating_add);
-            if total_windows > 0 {
-                let sample = elapsed / total_windows as f64;
-                let now = Instant::now();
-                let mut state = queue.state.lock().unwrap();
-                let prev = effective_per_window(state.per_window, state.last_measured, now);
-                state.per_window = if prev == 0.0 {
-                    sample
-                } else {
-                    0.8 * prev + 0.2 * sample
-                };
-                state.last_measured = Some(now);
-            }
+            let now = Instant::now();
+            let mut state = queue.state.lock().unwrap();
+            let uncontended =
+                started_alone && state.active_workers == 1 && state.contention_epoch == start_epoch;
+            update_per_window_sample(
+                &mut state,
+                elapsed,
+                total_windows,
+                uncontended,
+                any_truncated,
+                timeout_ms,
+                now,
+            );
         }
+        drop(_active_guard);
         match result {
             Ok(scores) => {
                 for (job, score) in batch.into_iter().zip(scores) {
@@ -459,13 +551,18 @@ impl InjectionModel {
         let classifier = load_shared(&config)?;
         let queue = Arc::new(Queue::default());
         for i in 0..config.max_concurrency {
-            let (queue, classifier, max_batch) =
-                (queue.clone(), classifier.clone(), config.max_batch);
+            let (queue, classifier, max_batch, timeout_ms) = (
+                queue.clone(),
+                classifier.clone(),
+                config.max_batch,
+                config.timeout_ms,
+            );
             std::thread::Builder::new()
                 .name(format!("wafi-guard-batch-{i}"))
-                .spawn(move || worker(queue, classifier, max_batch))?;
+                .spawn(move || worker(queue, classifier, max_batch, timeout_ms))?;
         }
         Ok(Self {
+            classifier,
             queue,
             cache: Mutex::new(Cache {
                 scores: HashMap::new(),
@@ -485,34 +582,159 @@ impl InjectionModel {
     /// `Verdict::Truncated`) so a single crafted request cannot overflow
     /// `QUEUE_LIMIT` and bypass inspection under `fail_open = true`.
     pub const MAX_TEXTS_PER_REQUEST: usize = 256;
-    /// Maximum jobs one request may enqueue concurrently into the shared queue.
-    const MAX_CONCURRENT_PER_REQUEST: usize = 32;
+
+    /// Multiplier over one text's `max_windows` token capacity capping total
+    /// deduplicated uncached tokens inspected per request. Exceeding this fails
+    /// closed with `Verdict::Truncated` before queueing so a single multi-part
+    /// request cannot self-timeout into `Verdict::Unavailable` under
+    /// `fail_open = true`.
+    const MAX_TOKEN_BUDGET_MULTIPLIER: usize = 4;
+
+    fn max_concurrent_per_request(&self) -> usize {
+        self.config.max_batch.clamp(1, 16)
+    }
 
     /// Classify several texts in bounded batches (so one request can share a
-    /// worker batch without saturating `QUEUE_LIMIT`), waiting at most
-    /// `timeout_ms` per text.
+    /// worker batch without saturating `QUEUE_LIMIT` or leaving unstarted
+    /// backlog behind workers), failing closed on any individual text or
+    /// aggregate request budget that exceeds the model's inspection window.
     pub async fn check_all<S: AsRef<str>>(&self, texts: &[S]) -> Vec<Verdict> {
-        let req_id = NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut out = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(Self::MAX_CONCURRENT_PER_REQUEST) {
-            out.extend(
-                wafi_common::future::join_all(
-                    chunk
-                        .iter()
-                        .map(|t| self.check_inner(t.as_ref(), Some(req_id))),
-                )
-                .await,
-            );
+        if texts.is_empty() {
+            return Vec::new();
         }
-        out
+        let latin_only = self.config.latin_only;
+        let max_tokens_per_request = self
+            .classifier
+            .max_tokens_per_text()
+            .saturating_mul(Self::MAX_TOKEN_BUDGET_MULTIPLIER);
+        let prepared: Vec<Option<(String, [u8; 32])>> = texts
+            .iter()
+            .map(|t| {
+                prepare_for_scoring(t.as_ref(), latin_only).map(|to_score| {
+                    let key: [u8; 32] = Sha256::digest(to_score.as_bytes());
+                    (to_score, key)
+                })
+            })
+            .collect();
+
+        // Check skipped/cached entries first and collect unique uncached texts
+        // for fast pre-queue window/truncation inspection.
+        let mut results: Vec<Option<Verdict>> = Vec::with_capacity(texts.len());
+        let mut unique_indices: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut unique_texts: Vec<(String, [u8; 32])> = Vec::new();
+        let mut pending_slots: Vec<(usize, usize)> = Vec::new();
+        {
+            let cache = self.cache.lock().unwrap();
+            for (slot, item) in prepared.into_iter().enumerate() {
+                let Some((to_score, key)) = item else {
+                    GUARD_RESULTS.with_label_values(&["skipped"]).inc();
+                    results.push(Some(Verdict::Skipped));
+                    continue;
+                };
+                if let Some((p, truncated)) = cache.get(&key) {
+                    GUARD_RESULTS.with_label_values(&["cached"]).inc();
+                    results.push(Some(if truncated && !self.is_injection(p) {
+                        Verdict::Truncated(p)
+                    } else {
+                        Verdict::Score(p)
+                    }));
+                    continue;
+                }
+                results.push(None);
+                let u_idx = match unique_indices.get(&key) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = unique_texts.len();
+                        unique_indices.insert(key, idx);
+                        unique_texts.push((to_score, key));
+                        idx
+                    }
+                };
+                pending_slots.push((slot, u_idx));
+            }
+        }
+
+        if !unique_texts.is_empty() {
+            // Inspect exact window counts and truncation off the async runtime
+            // BEFORE overload shedding or worker queueing so oversized payloads
+            // always fail closed with `Verdict::Truncated` instead of failing
+            // open as `Verdict::Unavailable`.
+            let classifier = self.classifier.clone();
+            let inspected = tokio::task::spawn_blocking(move || {
+                let mut meta = Vec::with_capacity(unique_texts.len());
+                let mut total_tokens = 0usize;
+                let mut any_truncated = false;
+                for (text, key) in unique_texts {
+                    let (windows, tokens, truncated) = classifier.inspect_windows(&text);
+                    if truncated {
+                        any_truncated = true;
+                        meta.push((text, key, windows, true));
+                        break;
+                    }
+                    total_tokens = total_tokens.saturating_add(tokens);
+                    if total_tokens > max_tokens_per_request {
+                        any_truncated = true;
+                        meta.push((text, key, windows, true));
+                        break;
+                    }
+                    meta.push((text, key, windows, false));
+                }
+                (meta, any_truncated)
+            })
+            .await;
+
+            match inspected {
+                Ok((_, true)) => {
+                    for (slot, _) in pending_slots {
+                        GUARD_RESULTS.with_label_values(&["truncated"]).inc();
+                        results[slot] = Some(Verdict::Truncated(0.0));
+                    }
+                }
+                Ok((meta, false)) => {
+                    let req_id = NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let chunk_size = self.max_concurrent_per_request();
+                    let mut unique_verdicts: Vec<Verdict> = Vec::with_capacity(meta.len());
+                    for chunk in meta.chunks(chunk_size) {
+                        unique_verdicts.extend(
+                            wafi_common::future::join_all(chunk.iter().map(
+                                |(to_score, key, windows, _)| {
+                                    self.enqueue_prepared(
+                                        to_score.clone(),
+                                        *key,
+                                        *windows,
+                                        Some(req_id),
+                                    )
+                                },
+                            ))
+                            .await,
+                        );
+                    }
+                    for (slot, u_idx) in pending_slots {
+                        results[slot] = Some(match &unique_verdicts[u_idx] {
+                            Verdict::Score(p) => Verdict::Score(*p),
+                            Verdict::Truncated(p) => Verdict::Truncated(*p),
+                            Verdict::Skipped => Verdict::Skipped,
+                            Verdict::Unavailable(s) => Verdict::Unavailable(s.clone()),
+                        });
+                    }
+                }
+                Err(_) => {
+                    for (slot, _) in pending_slots {
+                        GUARD_RESULTS.with_label_values(&["error"]).inc();
+                        results[slot] = Some(Verdict::Unavailable("scoring stopped".into()));
+                    }
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|v| v.unwrap_or(Verdict::Skipped))
+            .collect()
     }
 
     /// Classify one text, waiting at most `timeout_ms` (queueing included).
     pub async fn check(&self, text: &str) -> Verdict {
-        self.check_inner(text, None).await
-    }
-
-    async fn check_inner(&self, text: &str, req_id: Option<u64>) -> Verdict {
         let Some(to_score) = prepare_for_scoring(text, self.config.latin_only) else {
             GUARD_RESULTS.with_label_values(&["skipped"]).inc();
             return Verdict::Skipped;
@@ -526,7 +748,34 @@ impl InjectionModel {
                 Verdict::Score(p)
             };
         }
-        let est_windows = estimate_windows(&to_score, self.config.max_windows);
+        let classifier = self.classifier.clone();
+        let inspected = tokio::task::spawn_blocking(move || {
+            let (windows, _, truncated) = classifier.inspect_windows(&to_score);
+            (to_score, windows, truncated)
+        })
+        .await;
+        let (to_score, est_windows, truncated) = match inspected {
+            Ok(v) => v,
+            Err(_) => {
+                GUARD_RESULTS.with_label_values(&["error"]).inc();
+                return Verdict::Unavailable("scoring stopped".into());
+            }
+        };
+        if truncated {
+            GUARD_RESULTS.with_label_values(&["truncated"]).inc();
+            return Verdict::Truncated(0.0);
+        }
+        self.enqueue_prepared(to_score, key, est_windows, None)
+            .await
+    }
+
+    async fn enqueue_prepared(
+        &self,
+        to_score: String,
+        key: [u8; 32],
+        est_windows: usize,
+        req_id: Option<u64>,
+    ) -> Verdict {
         let (reply, answer) = tokio::sync::oneshot::channel();
         {
             let mut state = self.queue.state.lock().unwrap();
@@ -733,6 +982,49 @@ mod tests {
         // Short texts are weighted as 1 window, long texts bounded by max_windows.
         assert_eq!(estimate_windows("short note 01", 4), 1);
         assert_eq!(estimate_windows(&"word ".repeat(2000), 4), 4);
+        // Space-padded 1-token inputs must collapse to 1 window (Alert 1a).
+        let space_padded = format!("x{}", " ".repeat(4608));
+        assert_eq!(estimate_windows(&space_padded, 4), 1);
+        assert_eq!(
+            prepare_for_scoring(&space_padded, true).as_deref(),
+            Some("x")
+        );
+    }
+
+    #[test]
+    fn contended_and_truncated_batches_do_not_poison_per_window_ema() {
+        let now = Instant::now();
+        let mut state = QueueState::default();
+
+        // Contended batch on cold start (`prev == 0.0`) must be ignored completely.
+        update_per_window_sample(&mut state, 5.0, 1, false, false, 3000, now);
+        assert_eq!(state.per_window, 0.0);
+        assert!(state.last_measured.is_none());
+
+        // Truncated batch even when uncontended must be ignored completely.
+        update_per_window_sample(&mut state, 4.0, 4, true, true, 3000, now);
+        assert_eq!(state.per_window, 0.0);
+
+        // Normal uncontended sample calibrates `per_window`.
+        update_per_window_sample(&mut state, 0.10, 4, true, false, 3000, now);
+        assert!((state.per_window - 0.025).abs() < 1e-9);
+
+        // Subsequent contended outlier must not perturb `per_window`.
+        update_per_window_sample(
+            &mut state,
+            8.0,
+            1,
+            false,
+            false,
+            3000,
+            now + Duration::from_secs(1),
+        );
+        assert!((state.per_window - 0.025).abs() < 1e-9);
+
+        // Uncontended single-sample outlier is clamped to 0.5 * timeout_ms (1.5s).
+        let mut cold = QueueState::default();
+        update_per_window_sample(&mut cold, 20.0, 1, true, false, 3000, now);
+        assert!((cold.per_window - 1.5).abs() < 1e-9);
     }
 
     #[test]

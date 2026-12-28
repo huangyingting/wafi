@@ -158,6 +158,43 @@ impl Classifier {
         &self.model.config
     }
 
+    /// Maximum token count that fits inside `options.max_windows` without
+    /// truncation.
+    pub fn max_tokens_per_text(&self) -> usize {
+        let Options {
+            window,
+            overlap,
+            max_windows,
+            ..
+        } = self.options;
+        let step = window - overlap;
+        window.saturating_add(max_windows.saturating_sub(1).saturating_mul(step))
+    }
+
+    /// Count `(windows, tokens, truncated)` for `text` using early-exit
+    /// tokenization without running a model forward pass.
+    pub fn inspect_windows(&self, text: &str) -> (usize, usize, bool) {
+        let Options {
+            window,
+            overlap,
+            max_windows,
+            ..
+        } = self.options;
+        let step = window - overlap;
+        let max_tokens = self.max_tokens_per_text();
+        let (tokens, truncated) = self.tokenizer.encode_truncated(text, max_tokens);
+        if truncated {
+            return (max_windows.max(1), tokens.len(), true);
+        }
+        let mut windows = 1usize;
+        let mut start = 0usize;
+        while start + window < tokens.len() {
+            start += step;
+            windows += 1;
+        }
+        (windows.min(max_windows.max(1)), tokens.len(), false)
+    }
+
     /// Probability of each label for exactly these token ids.
     pub fn probabilities(&self, ids: &[u32]) -> anyhow::Result<Vec<f32>> {
         let mut logits = self.pool.install(|| self.model.forward(ids))?;

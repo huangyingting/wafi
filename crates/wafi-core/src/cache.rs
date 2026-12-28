@@ -80,22 +80,58 @@ impl Entry {
             .iter()
             .map(|(k, v)| k.as_str().len() + v.len())
             .sum();
-        (self.body.len() + headers + 256) as u64
+        let vary: usize = self
+            .vary
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.as_ref().map_or(0, HeaderValue::len))
+            .sum();
+        (self.body.len() + headers + vary + 256) as u64
     }
 
     fn matches(&self, request: &HeaderMap) -> bool {
         self.vary
             .iter()
-            .all(|(name, value)| joined(request, name).as_ref() == value.as_ref())
+            .all(|(name, value)| matches_header(request, name, value.as_ref()))
     }
 }
 
-/// A header's values as one (comma-joined).
-fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
+/// Copy a `HeaderValue` into an independent allocation so long-lived cache
+/// entries never pin a shared wire-header `Bytes` slab (which could retain
+/// stripped request/response padding or client credentials such as
+/// `Authorization` / `Cookie` past the request lifetime).
+fn detach_header_value(value: &HeaderValue) -> HeaderValue {
+    let mut out = HeaderValue::from_bytes(value.as_bytes()).expect("valid HeaderValue");
+    if value.is_sensitive() {
+        out.set_sensitive(true);
+    }
+    out
+}
+
+fn matches_header(headers: &HeaderMap, name: &HeaderName, expected: Option<&HeaderValue>) -> bool {
+    let mut iter = headers.get_all(name).iter();
+    match (iter.next(), iter.next()) {
+        (None, _) => expected.is_none(),
+        (Some(v), None) => expected == Some(v),
+        (Some(first), Some(second)) => {
+            let mut buf = Vec::with_capacity(first.len() + second.len() + 2);
+            buf.extend_from_slice(first.as_bytes());
+            buf.extend_from_slice(b", ");
+            buf.extend_from_slice(second.as_bytes());
+            for v in iter {
+                buf.extend_from_slice(b", ");
+                buf.extend_from_slice(v.as_bytes());
+            }
+            expected.is_some_and(|e| e.as_bytes() == buf.as_slice())
+        }
+    }
+}
+
+/// A header's values as one detached `HeaderValue` (comma-joined).
+fn joined_detached(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
     let values: Vec<&[u8]> = headers.get_all(name).iter().map(|v| v.as_bytes()).collect();
     match values.len() {
         0 => None,
-        1 => headers.get(name).cloned(),
+        1 => headers.get(name).map(detach_header_value),
         _ => HeaderValue::from_bytes(&values.join(&b", "[..])).ok(),
     }
 }
@@ -380,7 +416,7 @@ impl Cache {
                         if refreshed.vary != entry.vary {
                             self.evict_variant(&key, &entry.vary);
                         }
-                        self.put(&key, refreshed.clone(), &vary_snapshot);
+                        self.put(&key, refreshed.clone());
                         self.count("revalidated");
                         return self.respond(
                             &refreshed,
@@ -436,6 +472,11 @@ impl Cache {
                 self.count("miss");
                 mark(&mut response, "fwd=miss; stored");
                 let (parts, body) = response.into_parts();
+                let vary = policy
+                    .vary
+                    .iter()
+                    .map(|name| (name.clone(), joined_detached(&vary_snapshot, name)))
+                    .collect();
                 let fill_body = FillBody {
                     inner: body,
                     buffer: Vec::new(),
@@ -450,7 +491,7 @@ impl Cache {
                         key,
                         status: parts.status,
                         headers: stored_headers(&parts.headers),
-                        request: vary_snapshot,
+                        vary,
                         policy,
                         _fill: fill,
                     }),
@@ -526,7 +567,7 @@ impl Cache {
         })
     }
 
-    fn put(&self, key: &str, entry: Arc<Entry>, _request: &HeaderMap) {
+    fn put(&self, key: &str, entry: Arc<Entry>) {
         let mut variants: Vec<Arc<Entry>> = self
             .entries
             .get(key)
@@ -612,7 +653,7 @@ impl Cache {
         let vary = vary_list
             .into_iter()
             .map(|name| {
-                let value = joined(request_headers, &name);
+                let value = joined_detached(request_headers, &name);
                 (name, value)
             })
             .collect();
@@ -728,14 +769,19 @@ fn vary_names(headers: &HeaderMap) -> Option<Vec<HeaderName>> {
     Some(names)
 }
 
-/// The headers kept with an entry (not hop-by-hop ones).
+/// The headers kept with an entry (not hop-by-hop ones), detached from any
+/// shared wire-header `Bytes` slab.
 fn stored_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut out = headers.clone();
-    crate::upstream_pool::strip_hop_by_hop(&mut out);
+    let mut filtered = headers.clone();
+    crate::upstream_pool::strip_hop_by_hop(&mut filtered);
     for name in ["cache-status", "age"] {
-        out.remove(name);
+        filtered.remove(name);
     }
-    out
+    let mut detached = HeaderMap::with_capacity(filtered.len());
+    for (name, value) in &filtered {
+        detached.append(name.clone(), detach_header_value(value));
+    }
+    detached
 }
 
 fn mark(response: &mut Response, status: &str) {
@@ -758,7 +804,7 @@ struct Pending {
     key: String,
     status: StatusCode,
     headers: HeaderMap,
-    request: HeaderMap,
+    vary: Vec<(HeaderName, Option<HeaderValue>)>,
     policy: Policy,
     _fill: Option<Fill>,
 }
@@ -788,24 +834,18 @@ impl FillBody {
             return;
         };
         let body: Bytes = std::mem::take(&mut self.buffer).concat().into();
-        let vary = pending
-            .policy
-            .vary
-            .iter()
-            .map(|name| (name.clone(), joined(&pending.request, name)))
-            .collect();
         let entry = Arc::new(Entry {
             status: pending.status,
             headers: pending.headers,
             body,
-            vary,
+            vary: pending.vary,
             stored: Instant::now(),
             initial_age: pending.policy.initial_age,
             fresh_for: pending.policy.fresh_for,
             stale_if_error: pending.policy.stale_if_error,
             shared_with_auth: pending.policy.shared_with_auth,
         });
-        pending.cache.put(&pending.key, entry, &pending.request);
+        pending.cache.put(&pending.key, entry);
     }
 }
 
@@ -1303,6 +1343,83 @@ mod tests {
             cache.locks.len(),
             0,
             "collapsing lock ShardedMap must not leak entries after timeout/completion"
+        );
+    }
+
+    #[test]
+    fn stored_headers_and_vary_detach_shared_bytes_slab_and_account_weight() {
+        // Simulate a 32 KiB wire-header slab containing client credentials +
+        // padding + a 4-byte Vary value (`gzip`) and a small response header.
+        let mut slab_vec = Vec::with_capacity(32 * 1024);
+        slab_vec.extend_from_slice(b"Bearer TOP_SECRET_TOKEN_XYZ ");
+        slab_vec.extend_from_slice(b"gzip");
+        let gzip_off = b"Bearer TOP_SECRET_TOKEN_XYZ ".len();
+        let pad_len = 32 * 1024 - slab_vec.len() - 10;
+        slab_vec.resize(slab_vec.len() + pad_len, b'P');
+        let ct_off = slab_vec.len();
+        slab_vec.extend_from_slice(b"text/plain");
+        let slab = Bytes::from(slab_vec);
+        let slab_start = slab.as_ptr() as usize;
+        let slab_end = slab_start + slab.len();
+
+        let shared_gzip =
+            HeaderValue::from_maybe_shared(slab.slice(gzip_off..gzip_off + 4)).unwrap();
+        let shared_ct = HeaderValue::from_maybe_shared(slab.slice(ct_off..ct_off + 10)).unwrap();
+
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(header::ACCEPT_ENCODING, shared_gzip);
+        let detached_vary = joined_detached(&req_headers, &header::ACCEPT_ENCODING).unwrap();
+        assert_eq!(detached_vary, "gzip");
+        let vary_ptr = detached_vary.as_bytes().as_ptr() as usize;
+        assert!(
+            !(vary_ptr >= slab_start && vary_ptr < slab_end),
+            "Entry.vary HeaderValue must be detached from the shared request Bytes slab"
+        );
+
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(header::CONTENT_TYPE, shared_ct);
+        let stored = stored_headers(&resp_headers);
+        let stored_ct = stored.get(header::CONTENT_TYPE).unwrap();
+        assert_eq!(stored_ct, "text/plain");
+        let ct_ptr = stored_ct.as_bytes().as_ptr() as usize;
+        assert!(
+            !(ct_ptr >= slab_start && ct_ptr < slab_end),
+            "Entry.headers HeaderValue must be detached from the shared response Bytes slab"
+        );
+
+        // Entry::weight must include `vary` key+value bytes.
+        let empty_vary_entry = Entry {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            vary: Vec::new(),
+            stored: Instant::now(),
+            initial_age: Duration::ZERO,
+            fresh_for: Duration::from_secs(60),
+            stale_if_error: Duration::ZERO,
+            shared_with_auth: false,
+        };
+        let large_vary_val = HeaderValue::from_bytes(&vec![b'x'; 2048]).unwrap();
+        let with_vary_entry = Entry {
+            vary: vec![(
+                HeaderName::from_static("x-custom-vary"),
+                Some(large_vary_val),
+            )],
+            ..Entry {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+                vary: Vec::new(),
+                stored: Instant::now(),
+                initial_age: Duration::ZERO,
+                fresh_for: Duration::from_secs(60),
+                stale_if_error: Duration::ZERO,
+                shared_with_auth: false,
+            }
+        };
+        assert_eq!(
+            with_vary_entry.weight() - empty_vary_entry.weight(),
+            ("x-custom-vary".len() + 2048) as u64
         );
     }
 }

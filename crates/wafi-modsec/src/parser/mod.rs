@@ -2155,8 +2155,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 let has_known_non_chain = noop_count > 0
                     || actions
                         .iter()
-                        .any(|a| !matches!(a, Action::Flow(FlowAction::Chain)))
-                    || (!has_chain && !lexed.trim().is_empty());
+                        .any(|a| !matches!(a, Action::Flow(FlowAction::Chain)));
                 let has_id = actions
                     .iter()
                     .any(|a| matches!(a, Action::Metadata(action::MetadataAction::Id(_))));
@@ -2870,7 +2869,27 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         let res_op_preceded_by_escaped_dq =
                             res_op_is_quoted && res.tokens[res_op_idx].1 == Some(b'"') && {
                                 let pre = &text.as_bytes()[..res.tokens[res_op_idx].2];
-                                pre.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+                                let odd_pre_bs =
+                                    pre.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1;
+                                let has_interior_escaped_dq = {
+                                    let mut bs = 0usize;
+                                    let mut found = false;
+                                    for b in res.tokens[res_op_idx].0.bytes() {
+                                        if b == b'\\' {
+                                            bs += 1;
+                                        } else {
+                                            if b == b'"' && bs % 2 == 1 {
+                                                found = true;
+                                                break;
+                                            }
+                                            bs = 0;
+                                        }
+                                    }
+                                    found
+                                };
+                                odd_pre_bs
+                                    && (has_interior_escaped_dq
+                                        || variable::parse_variables(&res.tokens[0].0).is_err())
                             };
                         let res_is_clean_two_arg_at_op = res.tokens.len() == res_op_idx + 1
                             && res_op_is_quoted
@@ -3119,11 +3138,55 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         return false;
     }
 
-    // Strict adjacency between a `:`-ending unquoted word and a following
-    // quoted token (`msg:"foo"` yes, `@pm javascript: "id:100,..."` no).
+    fn ends_with_known_action_colon(tok: &str) -> bool {
+        let mut s = tok;
+        loop {
+            s = s.trim_end_matches([' ', '\t']);
+            if let Some(rest) = s.strip_suffix("\\\r\n").or_else(|| s.strip_suffix("\\\n")) {
+                s = rest;
+            } else {
+                break;
+            }
+        }
+        let Some(before_colon) = s.strip_suffix(':') else {
+            return false;
+        };
+        let last_seg = before_colon.rsplit(',').next().unwrap_or("");
+        let mut clean = String::new();
+        let mut rem = last_seg;
+        let mut has_name = false;
+        let mut ended_ws = false;
+        while !rem.is_empty() {
+            let skipped = lexer::skip_line_continuations(rem);
+            if skipped.len() != rem.len() {
+                rem = skipped;
+                continue;
+            }
+            let ch = rem.chars().next().unwrap();
+            rem = &rem[ch.len_utf8()..];
+            if ch.is_whitespace() {
+                if has_name {
+                    ended_ws = true;
+                }
+            } else if ch.is_ascii_alphanumeric() || ch == '_' {
+                if ended_ws {
+                    return false;
+                }
+                has_name = true;
+                clean.push(ch);
+            } else {
+                return false;
+            }
+        }
+        has_name && action::is_known_action_name(&clean)
+    }
+
+    // Strict adjacency between a known `action:`-ending unquoted word and a
+    // following quoted token (`msg:"foo"` yes, `tag::"..."` and
+    // `@pm javascript:"id:100,..."` no).
     fn is_colon_adjacent(text: &str, prev: &RawTok, cur: &RawTok) -> bool {
         prev.1.is_none()
-            && prev.0.ends_with(':')
+            && ends_with_known_action_colon(&prev.0)
             && cur.1.is_some()
             && lexer::skip_line_continuations(&text[prev.3..cur.2]).is_empty()
     }
@@ -3132,6 +3195,8 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         text: &str,
         toks: &'a [RawTok],
         idx: usize,
+        attached_before: &[bool],
+        range_start: usize,
     ) -> Option<(std::borrow::Cow<'a, str>, Option<u8>, usize)> {
         let (raw, outer_quote, _, _, _) = toks.get(idx)?;
         if outer_quote.is_some() {
@@ -3145,19 +3210,32 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         let mut joined: Option<String> = None;
         while next < toks.len() {
             let cur = joined.as_deref().unwrap_or(raw.as_str());
+            let glued = toks[next].2 == toks[next - 1].3;
             if toks[next].1.is_none()
-                && (cur.ends_with(',') || cur.ends_with(':') || toks[next].0.starts_with(','))
+                && (glued
+                    || cur.ends_with(',')
+                    || cur.ends_with(':')
+                    || toks[next].0.starts_with(','))
             {
                 let buf = joined.get_or_insert_with(|| raw.clone());
-                buf.push(' ');
+                if !glued {
+                    buf.push(' ');
+                }
                 buf.push_str(&toks[next].0);
                 next += 1;
             } else if let Some(q) = toks[next].1 {
-                if is_colon_adjacent(text, &toks[next - 1], &toks[next]) {
+                let attached = next >= range_start
+                    && attached_before
+                        .get(next - range_start)
+                        .copied()
+                        .unwrap_or(false);
+                if glued || attached || is_colon_adjacent(text, &toks[next - 1], &toks[next]) {
                     let buf = joined.get_or_insert_with(|| raw.clone());
                     buf.push(q as char);
                     buf.push_str(&toks[next].0);
-                    buf.push(q as char);
+                    if toks[next].4 {
+                        buf.push(q as char);
+                    }
                     next += 1;
                 } else {
                     break;
@@ -3246,31 +3324,42 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                                       seg_has_name: &mut bool,
                                       seg_ended_ws: &mut bool,
                                       seg_in_colons: &mut bool,
+                                      seg_non_ws_after_colon: &mut bool,
                                       seg_bad: &mut bool| {
         if ch == ',' {
             *seg_has_name = false;
             *seg_ended_ws = false;
             *seg_in_colons = false;
+            *seg_non_ws_after_colon = false;
             *seg_bad = false;
         } else if ch == ':' {
             if *seg_in_colons {
+                *seg_non_ws_after_colon = true;
                 *seg_bad = true;
             } else {
                 *seg_in_colons = true;
             }
         } else if ch.is_whitespace() {
             if *seg_in_colons {
-                *seg_bad = true;
+                if *seg_non_ws_after_colon {
+                    *seg_bad = true;
+                }
             } else if *seg_has_name {
                 *seg_ended_ws = true;
             }
         } else if ch.is_ascii_alphanumeric() || ch == '_' {
-            if *seg_ended_ws || *seg_in_colons {
+            if *seg_in_colons {
+                *seg_non_ws_after_colon = true;
+                *seg_bad = true;
+            } else if *seg_ended_ws {
                 *seg_bad = true;
             } else {
                 *seg_has_name = true;
             }
         } else {
+            if *seg_in_colons {
+                *seg_non_ws_after_colon = true;
+            }
             *seg_bad = true;
         }
     };
@@ -3302,6 +3391,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         let mut seg_has_name = false;
         let mut seg_ended_ws = false;
         let mut seg_in_colons = false;
+        let mut seg_non_ws_after_colon = false;
         let mut seg_bad = false;
         let mut i = 0usize;
         while i < tok.len() {
@@ -3322,8 +3412,8 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     && prev.is_some_and(|p| p.is_ascii_alphanumeric())
                     && next.is_some_and(|n| n.is_ascii_alphanumeric());
                 if !in_q {
-                    let is_action_opener =
-                        i == 0 || (prev == Some(':') && !seg_bad && seg_has_name);
+                    let is_action_opener = i == 0
+                        || (seg_in_colons && !seg_non_ws_after_colon && !seg_bad && seg_has_name);
                     if is_action_opener && !is_mid_word {
                         in_q = true;
                     }
@@ -3340,6 +3430,7 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 &mut seg_has_name,
                 &mut seg_ended_ws,
                 &mut seg_in_colons,
+                &mut seg_non_ws_after_colon,
                 &mut seg_bad,
             );
             prev = Some(ch);
@@ -3351,10 +3442,10 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
     // `tok` before any `action:q` opener (e.g. `world'`, `t:none',status:403`,
     // `detected:'`, `detected:',status:403`, `b',logdata:'c`, `',status:403`).
     let find_earlier_quote_close_end = |tok: &str, q: char| -> Option<usize> {
-        let mut prev: Option<char> = None;
         let mut seg_has_name = false;
         let mut seg_ended_ws = false;
         let mut seg_in_colons = false;
+        let mut seg_non_ws_after_colon = false;
         let mut seg_bad = false;
         let mut seg_start = 0usize;
         let mut colon_pos: Option<usize> = None;
@@ -3373,7 +3464,8 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 let is_clean_delim = next.is_none_or(|n| {
                     lexer::is_line_terminator(n) || n.is_whitespace() || matches!(n, ',' | '#')
                 });
-                let is_action_opener = prev == Some(':')
+                let is_action_opener = seg_in_colons
+                    && !seg_non_ws_after_colon
                     && !seg_bad
                     && seg_has_name
                     && (!is_clean_delim
@@ -3397,9 +3489,9 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 &mut seg_has_name,
                 &mut seg_ended_ws,
                 &mut seg_in_colons,
+                &mut seg_non_ws_after_colon,
                 &mut seg_bad,
             );
-            prev = Some(ch);
             i = next_i;
         }
         None
@@ -3645,16 +3737,18 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
     type ActiveQuoteBefore = Option<(char, usize, bool, bool)>;
     type SimulatedActStates = (
         Vec<ActiveQuoteBefore>,
+        Vec<bool>,
         Vec<Option<usize>>,
         Vec<Option<usize>>,
     );
 
     // Simulate `RawActState` across `tokens[range_start..]` in O(N) total time,
-    // recording `active_quote_before[i]` for every token and updating nearest
-    // per-quote opener indices for `tail_probes`.
+    // recording `active_quote_before[i]` and `attached_before[i]` for every
+    // token and updating nearest per-quote opener indices for `tail_probes`.
     let simulate_raw_action_states = |range_start: usize| -> SimulatedActStates {
         let len = tokens.len().saturating_sub(range_start);
         let mut active_before = vec![None; len];
+        let mut attached_before = vec![false; len];
         let mut prev_open_sq = vec![None; len];
         let mut prev_open_dq = vec![None; len];
         let mut last_sq: Option<usize> = None;
@@ -3683,7 +3777,8 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 prev_ch = Some(' ');
             }
 
-            if t.1.is_some() {
+            if let Some(q_byte) = t.1 {
+                let q_char = q_byte as char;
                 let attached = match state {
                     RawActState::InQuote { .. } => true,
                     RawActState::Unquoted {
@@ -3691,14 +3786,23 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         non_ws_after_colon,
                         ..
                     } => {
-                        idx > range_start
+                        let unquoted_attached = idx > range_start
                             && (tokens[idx - 1].3 == t.2
                                 || is_colon_adjacent(text, &tokens[idx - 1], t)
                                 || (ended_colon
                                     && !non_ws_after_colon
-                                    && first_item_is_known_action(&tokens[idx - 1].0)
+                                    && ends_with_known_action_colon(&tokens[idx - 1].0)
                                     && (!first_item_is_known_action(&t.0)
-                                        || ends_with_action_colon(&t.0))))
+                                        || ends_with_action_colon(&t.0)
+                                        || tokens.get(idx + 1).is_some_and(|next| next.2 == t.3)
+                                        || (has_escaped_quote_before_delim(&t.0, q_char)
+                                            && (tokens[idx - 1].0.contains(',')
+                                                || action::parse_actions(
+                                                    &unescape_quoted_like_lexer(&t.0),
+                                                )
+                                                .is_err())))));
+                        attached_before[rel] = unquoted_attached;
+                        unquoted_attached
                     }
                     RawActState::Outside => false,
                 };
@@ -3820,11 +3924,11 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 }
             }
         }
-        (active_before, prev_open_sq, prev_open_dq)
+        (active_before, attached_before, prev_open_sq, prev_open_dq)
     };
 
     let scan_action_candidates = |start: usize| -> bool {
-        let (active_before, _, _) = simulate_raw_action_states(start);
+        let (active_before, attached_before, _, _) = simulate_raw_action_states(start);
         let closes_quote_action_fragment_end = |tok: &str, q: char| -> Option<usize> {
             find_earlier_quote_close_end(tok, q).filter(|&end| {
                 let after = strip_ws_and_conts(&tok[end..]);
@@ -3841,31 +3945,34 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 return false;
             };
             let q_char = q as char;
-            // A quoted token immediately after `action:` (or after `known:`
-            // when `raw` itself is not a standalone known action list) whose
-            // inner slice contains an odd-backslash `\"` / `\'` before
-            // `,`/`#`/EOL (e.g. `msg:"c:\dir\",...` or `msg:'c:\dir\',...)`
+            // A quoted token immediately after `action:` (or spaced after a
+            // known `action:` when `raw` is not a standalone known action list)
+            // whose inner slice contains an odd-backslash `\"` / `\'` before
+            // `,`/`#`/EOL (e.g. `msg:"c:\dir\",...` or `msg: 'id:c:\dir\',...)`
             // is a desynced action value rather than a standalone action list.
             if matches!(q, b'"' | b'\'')
                 && idx > start
                 && tokens[idx - 1].1.is_none()
                 && (is_colon_adjacent(text, &tokens[idx - 1], &tokens[idx])
-                    || (ends_with_action_colon(&tokens[idx - 1].0)
-                        && first_item_is_known_action(&tokens[idx - 1].0)
-                        && (!first_item_is_known_action(raw) || ends_with_action_colon(raw))))
+                    || (ends_with_known_action_colon(&tokens[idx - 1].0)
+                        && (!first_item_is_known_action(raw)
+                            || ends_with_action_colon(raw)
+                            || tokens[idx - 1].0.contains(',')
+                            || action::parse_actions(&unescape_quoted_like_lexer(raw)).is_err())))
                 && has_escaped_quote_before_delim(raw, q_char)
             {
                 return true;
             }
             let after_cont = strip_ws_and_conts(raw);
-            // A quoted token glued directly onto a colon-attached quoted action
-            // value (`msg:"... 'foo"',status:403`) whose inner slice is empty or
-            // starts with `,`/`#` is a trailing continuation fragment rather than
-            // a standalone quoted action list.
+            // A quoted token glued directly onto an attached quoted action
+            // value (`msg:"... 'foo"',status:403` or `msg: "hello 'world"',tag:'x'`)
+            // whose inner slice is empty or starts with `,`/`#` is a trailing
+            // continuation fragment rather than a standalone quoted action list.
             let glued_to_action_quoted_val = idx > start
                 && tokens[idx - 1].1.is_some()
                 && tokens[idx - 1].3 == tokens[idx].2
                 && (active_before[idx - 1 - start].is_some()
+                    || attached_before[idx - 1 - start]
                     || (idx >= start + 2
                         && is_colon_adjacent(text, &tokens[idx - 2], &tokens[idx - 1])));
             if glued_to_action_quoted_val
@@ -3879,12 +3986,14 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             else {
                 return false;
             };
-            // An odd opposite quote inside an unquoted `msg:'a " ',...` or
-            // `msg:"a ' ",...` value produces a quoted token whose content
-            // closes the earlier `active_q` followed by `,`, `#`, or EOL.
-            // Preserve genuine standalone last double-quoted action lists after
+            // An opposite-quote token inside an unquoted `msg:'...'` or
+            // `msg:"..."` value is either an embedded interior quote (e.g.
+            // `msg:'see "block" here'`, `msg:'see "id:999,chain"'`) or an odd
+            // quote closing the earlier `active_q` followed by `,`, `#`, or
+            // EOL. Preserve genuine standalone last quoted action lists after
             // an unquoted operator (e.g. `@pm foo id:1,chain,msg:'a "id:100,...,tag:users',status:403"`).
             if active_q != q_char {
+                let s = summarize_action_slice(raw, Some(q));
                 if let Some(end_off) = closes_quote_action_fragment_end(raw, active_q) {
                     let item_ending_at_q_is_known_literal_apos = {
                         let before_q = &raw[..end_off - active_q.len_utf8()];
@@ -3898,21 +4007,29 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     let is_standalone_last_quoted_list = q == b'"'
                         && idx == tokens.len() - 1
                         && *closed
-                        && !ends_with_action_colon(raw)
+                        && (!ends_with_action_colon(raw) || s.has_id || s.item_count >= 2)
                         && idx > start
                         && tokens[idx - 1].3 < tokens[idx].2
-                        && !raw.starts_with(char::is_whitespace)
                         && first_item_is_known_action(raw)
                         && item_ending_at_q_is_known_literal_apos
-                        && summarize_action_slice(raw, Some(q)).has_known_non_chain;
+                        && s.has_known_non_chain;
                     if !is_standalone_last_quoted_list {
                         let after_q = strip_ws_and_conts(&raw[end_off..]);
                         if !*closed || !frag_has_uncommented_chain(after_q) {
                             return true;
                         }
                     }
+                    return false;
                 }
-                return false;
+                let is_standalone_last_quoted_list = idx == tokens.len() - 1
+                    && *closed
+                    && (!ends_with_action_colon(raw) || s.has_id || s.item_count >= 2)
+                    && idx > start
+                    && tokens[idx - 1].3 < tokens[idx].2
+                    && first_item_is_known_action(raw)
+                    && s.has_known_non_chain
+                    && (!in_comma_list || s.has_id || s.item_count >= 2);
+                return !is_standalone_last_quoted_list;
             }
             if !*closed || after_cont.is_empty() || after_cont.starts_with('#') {
                 return true;
@@ -3936,7 +4053,8 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
             && tokens[tokens.len() - 1].4
             && !is_closing_fragment_tok(tokens.len() - 1)
             && !(tokens.len() > start + 1
-                && is_colon_adjacent(text, &tokens[tokens.len() - 2], &tokens[tokens.len() - 1]))
+                && (is_colon_adjacent(text, &tokens[tokens.len() - 2], &tokens[tokens.len() - 1])
+                    || attached_before[tokens.len() - 1 - start]))
             && {
                 let (raw, oq, _, _, _) = &tokens[tokens.len() - 1];
                 let s = summarize_action_slice(raw, *oq);
@@ -4116,42 +4234,18 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
         // `msg:'log pass ... t:none',status:403` values (including interior
         // contractions like `don't`) cannot mask the real EOL action list.
         if j < tokens.len() && !last_is_standalone_quoted {
-            let (tail_active_before, prev_open_sq, prev_open_dq) = simulate_raw_action_states(j);
+            let (tail_active_before, _, prev_open_sq, prev_open_dq) = simulate_raw_action_states(j);
             let mut tail_probes = 8usize;
             let mut best_tail_clean: Option<bool> = None;
             let mut k = tokens.len();
             while k > j && tail_probes > 0 {
                 k -= 1;
-                // Repeatedly bridge `,`/`:` continuations and jump backwards
-                // across multi-word quoted values (`msg:'log ... don't t:none',status:403`,
-                // `msg:'attack detected:',status:403`, and desynced `\"`/`\'`/odd-quote
-                // spans) until reaching the start of the enclosing action list.
+                // Repeatedly evaluate quote-opener jumps BEFORE stepping across
+                // glued / `,` / `:` boundaries (one step per iteration) so a
+                // glued closing token like `',status:403` after `"world"` never
+                // steps past its own jump back to the enclosing action list.
                 loop {
                     let prev_k = k;
-                    while k > j {
-                        if tokens[k - 1].3 == tokens[k].2
-                            || (tokens[k - 1].1.is_none()
-                                && (tokens[k - 1].0.ends_with(',')
-                                    || tokens[k - 1].0.ends_with(':')
-                                    || (tokens[k].1.is_none()
-                                        && (tokens[k].0.starts_with(',')
-                                            || tokens[k].0.starts_with(':')))))
-                        {
-                            k -= 1;
-                        } else if tokens[k].1.is_none()
-                            && tokens[k].0.starts_with(',')
-                            && tokens[k - 1].1.is_some()
-                            && tokens[k - 1].4
-                            && k >= j + 2
-                            && tokens[k - 2].1.is_none()
-                            && (tokens[k - 2].0.ends_with(':')
-                                || tokens[k - 2].3 == tokens[k - 1].2)
-                        {
-                            k -= 2;
-                        } else {
-                            break;
-                        }
-                    }
                     let lookup = |q: char| match q {
                         '\'' => prev_open_sq[k - j],
                         '"' => prev_open_dq[k - j],
@@ -4201,10 +4295,32 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                         .filter_map(lookup)
                         .max()
                     };
-                    let open_k = active_jump.or(fallback_jump);
-                    if let Some(open_k) = open_k {
+                    if let Some(open_k) = active_jump.or(fallback_jump) {
                         if open_k < k {
                             k = open_k;
+                            continue;
+                        }
+                    }
+                    if k > j {
+                        if tokens[k - 1].3 == tokens[k].2
+                            || (tokens[k - 1].1.is_none()
+                                && (tokens[k - 1].0.ends_with(',')
+                                    || tokens[k - 1].0.ends_with(':')
+                                    || (tokens[k].1.is_none()
+                                        && (tokens[k].0.starts_with(',')
+                                            || tokens[k].0.starts_with(':')))))
+                        {
+                            k -= 1;
+                        } else if tokens[k].1.is_none()
+                            && tokens[k].0.starts_with(',')
+                            && tokens[k - 1].1.is_some()
+                            && tokens[k - 1].4
+                            && k >= j + 2
+                            && tokens[k - 2].1.is_none()
+                            && (tokens[k - 2].0.ends_with(':')
+                                || tokens[k - 2].3 == tokens[k - 1].2)
+                        {
+                            k -= 2;
                         }
                     }
                     if k == prev_k {
@@ -4293,8 +4409,9 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 if is_closing_fragment_tok(idx) {
                     continue;
                 }
-                let attached_to_colon =
-                    idx > start && is_colon_adjacent(text, &tokens[idx - 1], &tokens[idx]);
+                let attached_to_colon = idx > start
+                    && (is_colon_adjacent(text, &tokens[idx - 1], &tokens[idx])
+                        || attached_before[idx - start]);
                 if !attached_to_colon {
                     let s = summarize_action_slice(raw, *outer_quote);
                     if s.has_known_non_chain {
@@ -4315,9 +4432,10 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                     prev.0.ends_with(',') || prev.0.ends_with(':') || cur.0.starts_with(',')
                 } else if prev.1.is_some() && cur.1.is_none() && cur.0.starts_with(',') {
                     group_start >= start + 2
-                        && is_colon_adjacent(text, &tokens[group_start - 2], prev)
+                        && (is_colon_adjacent(text, &tokens[group_start - 2], prev)
+                            || attached_before[group_start - 1 - start])
                 } else {
-                    is_colon_adjacent(text, prev, cur)
+                    is_colon_adjacent(text, prev, cur) || attached_before[group_start - start]
                 };
                 if !joins {
                     break;
@@ -4325,7 +4443,9 @@ fn failed_rule_declares_chain(text: &str, is_sec_action: bool, in_chain: bool) -
                 group_start -= 1;
             }
 
-            if let Some((cand_raw, cand_quote, _)) = extract_candidate(text, &tokens, group_start) {
+            if let Some((cand_raw, cand_quote, _)) =
+                extract_candidate(text, &tokens, group_start, &attached_before, start)
+            {
                 let s = summarize_action_slice(&cand_raw, cand_quote);
                 if s.has_known_non_chain {
                     let odd_quote = cand_quote.is_none()

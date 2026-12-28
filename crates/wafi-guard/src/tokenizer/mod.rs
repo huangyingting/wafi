@@ -199,23 +199,51 @@ impl Tokenizer {
 
     /// The token ids of `text` (no special tokens added).
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        let mut ids = Vec::with_capacity(text.len() / 4);
+        self.encode_inner(text, None).0
+    }
+
+    /// Encode at most `max_tokens + 1` tokens of `text`, returning
+    /// `(ids, truncated)` where `truncated` is `true` iff `text` yields more
+    /// than `max_tokens` tokens. Stops early so oversized inputs do not burn
+    /// CPU tokenizing suffixes that will be rejected as truncated.
+    pub fn encode_truncated(&self, text: &str, max_tokens: usize) -> (Vec<u32>, bool) {
+        self.encode_inner(text, Some(max_tokens))
+    }
+
+    fn encode_inner(&self, text: &str, max_tokens: Option<usize>) -> (Vec<u32>, bool) {
+        let cap = match max_tokens {
+            Some(limit) => (text.len() / 4).min(limit.saturating_add(16)),
+            None => text.len() / 4,
+        };
+        let mut ids = Vec::with_capacity(cap);
         let mut scratch = Scratch::default();
         for (piece, token) in split_tokens(text, &self.raw_tokens) {
             if let Some(id) = token {
                 ids.push(id);
+                if max_tokens.is_some_and(|limit| ids.len() > limit) {
+                    return (ids, true);
+                }
                 continue;
             }
             let normalized = self.normalize(piece);
             for (piece, token) in split_tokens(&normalized, &self.normalized_tokens) {
                 match token {
-                    Some(id) => ids.push(id),
+                    Some(id) => {
+                        ids.push(id);
+                        if max_tokens.is_some_and(|limit| ids.len() > limit) {
+                            return (ids, true);
+                        }
+                    }
                     None if piece.is_empty() => {}
-                    None => self.words(piece, &mut ids, &mut scratch),
+                    None => {
+                        if self.words(piece, &mut ids, &mut scratch, max_tokens) {
+                            return (ids, true);
+                        }
+                    }
                 }
             }
         }
-        ids
+        (ids, false)
     }
 
     fn normalize<'t>(&self, text: &'t str) -> Cow<'t, str> {
@@ -254,11 +282,18 @@ impl Tokenizer {
     /// Metaspace, then the model, for one normalised piece: a word starts
     /// at every space or replacement character (which it begins with, as
     /// the replacement), the first one also where the piece starts.
-    fn words(&self, piece: &str, ids: &mut Vec<u32>, scratch: &mut Scratch) {
+    /// Returns `true` if `ids.len()` exceeded `max_tokens`.
+    fn words(
+        &self,
+        piece: &str,
+        ids: &mut Vec<u32>,
+        scratch: &mut Scratch,
+        max_tokens: Option<usize>,
+    ) -> bool {
         let mut buf = [0; 4];
         let replacement = self.replacement.encode_utf8(&mut buf).as_bytes();
         let bytes = piece.as_bytes();
-        let mut word = |raw: &str, scratch: &mut Scratch| {
+        let mut word = |raw: &str, scratch: &mut Scratch| -> bool {
             let rest = match raw.as_bytes()[0] {
                 b' ' => &raw[1..],
                 _ if raw.as_bytes().starts_with(replacement) => &raw[replacement.len()..],
@@ -268,6 +303,7 @@ impl Tokenizer {
             scratch.word.push(self.replacement);
             scratch.word.push_str(rest);
             self.unigram.encode(&scratch.word, ids, &mut scratch.best);
+            max_tokens.is_some_and(|limit| ids.len() > limit)
         };
         let mut start = 0;
         let mut from = 1;
@@ -277,12 +313,14 @@ impl Tokenizer {
         {
             let i = from + found;
             if bytes[i] == b' ' || bytes[i..].starts_with(replacement) {
-                word(&piece[start..i], scratch);
+                if word(&piece[start..i], scratch) {
+                    return true;
+                }
                 start = i;
             }
             from = i + 1;
         }
-        word(&piece[start..], scratch);
+        word(&piece[start..], scratch)
     }
 }
 

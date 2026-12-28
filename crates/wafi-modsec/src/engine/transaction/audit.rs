@@ -5133,6 +5133,39 @@ impl ReversedBoundaryTrie {
     }
 }
 
+fn extend_cd_header_span(raw: &[u8], start: usize, hdr_end: usize) -> usize {
+    let mut pos = start;
+    let mut first = true;
+    while pos < hdr_end {
+        let line_end = raw[pos..hdr_end]
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+            .map(|off| pos + off)
+            .unwrap_or(hdr_end);
+        let line = &raw[pos..line_end];
+        if !first {
+            let starts_fold = line
+                .first()
+                .is_some_and(|&b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c));
+            let has_colon = wafi_common::find::byte(b':', line).is_some();
+            if !starts_fold && has_colon {
+                return pos;
+            }
+        }
+        first = false;
+        pos = line_end;
+        if pos < hdr_end && raw[pos] == b'\r' {
+            pos += 1;
+            if pos < hdr_end && raw[pos] == b'\n' {
+                pos += 1;
+            }
+        } else if pos < hdr_end && raw[pos] == b'\n' {
+            pos += 1;
+        }
+    }
+    hdr_end
+}
+
 fn line_starts_content_disposition(line: &[u8]) -> Option<bool> {
     let name = match wafi_common::find::byte(b':', line) {
         Some(colon) => &line[..colon],
@@ -6606,6 +6639,22 @@ fn mask_multipart_for_boundary_pass(
         return flags;
     }
 
+    // Exact RFC 2046 left-to-right non-overlapping boundary walk: a standard
+    // parser consumes each boundary line through `part_start` and skips any
+    // self-overlapping phantom match starting before `part_start`.
+    let mut greedy_part_starts: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut greedy_cursor = 0usize;
+    for &(start, is_closing, part_start) in &boundaries {
+        if start < greedy_cursor {
+            continue;
+        }
+        greedy_cursor = part_start;
+        if is_closing {
+            break;
+        }
+        greedy_part_starts.insert(part_start);
+    }
+
     // Collect every non-closing boundary's `(part_start, part_end)` without
     // letting an overlapping earlier closing or trailing-WS boundary shadow a
     // clean opening boundary.
@@ -6700,39 +6749,77 @@ fn mask_multipart_for_boundary_pass(
             .iter()
             .any(|name| matcher.matches(name));
         if !matched && starts.len() > 1 {
-            // An overlapping later `part_start` inside `[min_start..hdr_end]`
-            // can only produce a header not already parsed from `min_start` if
-            // it begins a `Content-Disposition` line that `min_start` folded
-            // onto a preceding header (leading fold ws or colon-less line).
-            // Test pairwise-disjoint slices between such starts in O(N) total.
-            let cd_starts: Vec<usize> = starts[1..]
-                .iter()
-                .copied()
-                .filter(|&s| {
-                    if s <= min_start || s >= hdr_end {
-                        return false;
-                    }
-                    let trimmed = raw[s..hdr_end]
+            // First evaluate any true RFC 2046 left-to-right non-overlapping
+            // `part_start` in this group (at most one per non-overlapping part,
+            // strictly O(N) total) so phantom earlier matches never shadow it.
+            let mut tested_greedy = None;
+            for &s in &starts[1..] {
+                if s > min_start && s < hdr_end && greedy_part_starts.contains(&s) {
+                    tested_greedy = Some(s);
+                    if extract_multipart_field_names(&raw[s..hdr_end])
                         .iter()
-                        .position(|&b| b > b' ')
-                        .map(|off| &raw[s + off..hdr_end])
-                        .unwrap_or(&[]);
-                    trimmed.len() >= 19
-                        && trimmed[..19].eq_ignore_ascii_case(b"content-disposition")
-                })
-                .collect();
-            for (idx, &s) in cd_starts.iter().enumerate() {
-                let end = cd_starts.get(idx + 1).copied().unwrap_or(hdr_end);
-                let lead_ws = raw[s..end]
-                    .iter()
-                    .take_while(|&&b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c))
-                    .count();
-                if extract_multipart_field_names(&raw[s + lead_ws..end])
-                    .iter()
-                    .any(|name| matcher.matches(name))
-                {
-                    matched = true;
-                    break;
+                        .any(|name| matcher.matches(name))
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            // Also evaluate any overlapping `starts[1..]` that begins a genuine
+            // `Content-Disposition` header (Unicode whitespace aware, exact
+            // header-name match) extended through all folded/colon-less
+            // continuation lines up to the next non-folded header line.
+            if !matched {
+                let mut cd_spans: Vec<(usize, usize)> = Vec::new();
+                let mut last_span_end = 0usize;
+                for &s in &starts[1..] {
+                    if s <= min_start || s >= hdr_end || Some(s) == tested_greedy {
+                        continue;
+                    }
+                    let first_line_end = raw[s..hdr_end]
+                        .iter()
+                        .position(|&b| b == b'\r' || b == b'\n')
+                        .map(|off| s + off)
+                        .unwrap_or(hdr_end);
+                    if line_starts_content_disposition(&raw[s..first_line_end]).is_none() {
+                        continue;
+                    }
+                    let span_end = if s < last_span_end {
+                        last_span_end
+                    } else {
+                        let end = extend_cd_header_span(raw, s, hdr_end);
+                        last_span_end = end;
+                        end
+                    };
+                    cd_spans.push((s, span_end));
+                }
+                // Distinct `span_end` groups are pairwise disjoint; within any
+                // folded run sharing one `span_end`, cap evaluations to at most
+                // 8 candidates (first 4 + last 4) so total work remains O(N).
+                let mut g = 0usize;
+                while g < cd_spans.len() && !matched {
+                    let span_end = cd_spans[g].1;
+                    let mut g_end = g + 1;
+                    while g_end < cd_spans.len() && cd_spans[g_end].1 == span_end {
+                        g_end += 1;
+                    }
+                    let group = &cd_spans[g..g_end];
+                    let iter_indices: Vec<usize> = if group.len() <= 8 {
+                        (0..group.len()).collect()
+                    } else {
+                        (0..4).chain(group.len() - 4..group.len()).collect()
+                    };
+                    for idx in iter_indices {
+                        let (s, end) = group[idx];
+                        if extract_multipart_field_names(&raw[s..end])
+                            .iter()
+                            .any(|name| matcher.matches(name))
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    g = g_end;
                 }
             }
         }

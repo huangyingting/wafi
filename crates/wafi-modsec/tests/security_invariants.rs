@@ -6227,3 +6227,280 @@ fn pass26_lexer_parser_and_dos_invariants() {
         );
     }
 }
+
+/// Pass-27 adversarial lexer & parser security invariants (L1–L5, P1–P8):
+/// - L1: `logical_directive_is_benign` handles `\<CR>` inside quotes, literal
+///   non-delimiter `'` (`ARGS:a'`), adjacent standalone `'...'` (`'@rx .*''...'`
+///   preserving `\'`), and unclosed quotes (failing closed on `ctl:ruleEngine=Off`).
+/// - L2: `comment_tail_closes_open_quote` fails closed when ANY unescaped
+///   `open_quote` (paired `# "benign"` or mid-word `# don't`) precedes a
+///   `\`+newline continuation or bare `\r`+directive.
+/// - L3: `quote_closes_on_logical_line_until` (exploitable even with default
+///   `SecIgnoreRuleCompilationErrors Off`) verifies `line_is_standalone_directive`
+///   on bare `\r` and `\<CR>` instead of smuggling `SecRuleEngine Off`.
+/// - L4: `read_word_with_mode` attached `'` spans (default `SecIgnoreRuleCompilationErrors Off`)
+///   never break on `\`+newline when the continuation line is not standalone.
+/// - L5: `tail_follows_closing_outer_quote_depth` treats bare `\r` (not before
+///   `\n` or a directive) as horizontal whitespace so balanced ModSec v3 rules
+///   are not split into orphaned directives.
+/// - P1: Comma-only quoted values (`","`, `",,,"`) do not set `has_known_non_chain`.
+/// - P2: `tail_probes` evaluates opener jumps before stepping across glued
+///   boundaries (`"world"',status:403`) across 35+ decoys.
+/// - P3: Embedded opposite-quote tokens (`"block"`, `"id:999,phase:2,deny"`)
+///   inside `msg:'...'` are skipped as closing fragments.
+/// - P4: `update_action_prefix_state`/`find_earlier_quote_close_end` allow
+///   whitespace after `:` (`msg: 'XSS, attack'`) and `is_standalone_last_quoted_list`
+///   accepts leading whitespace and multi-item lists ending in `msg:`.
+/// - P5: Glued fragments after spaced `msg: "hello 'world"',tag:'x'` (including
+///   when the spaced value begins with a known action name) are skipped.
+/// - P6: `is_colon_adjacent` requires a valid known `action:` (`tag::"..."` and
+///   `@pm javascript:"..."` stay standalone).
+/// - P7: Spaced `msg: 'id:c:\dir\',status:403 # users'` is skipped as a
+///   desynced escaped-quote fragment.
+/// - P8: `res_op_preceded_by_escaped_dq` requires an interior escaped `\"` or
+///   invalid variable token so a stray `\` before `"@badop 1"` never falsely chains.
+#[test]
+fn pass27_lexer_and_parser_invariants() {
+    let assert_blocks_403 = |label: &str, rules: &str, uri: &str| {
+        let ms = ModSecurity::from_string(rules)
+            .unwrap_or_else(|e| panic!("{label}: failed to parse: {e}"));
+        let mut tx = ms.new_transaction();
+        tx.process_uri(uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "{label}: expected 403 block on {uri}"
+        );
+    };
+
+    // L1: `logical_directive_is_benign` desyncs must fail closed on `ctl:ruleEngine=Off`.
+    let l1_cases = [
+        (
+            "L1a \\<CR> inside quoted action hiding ctl:ruleEngine=Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"@rx 1\\\n\
+             SecRule ARGS:hit \"@rx 1\" \"id:27101,phase:2,pass,c\\\rtl:ruleEngine=Off\" # \"foo\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:27111,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "L1b literal non-delimiter apostrophe in ARGS:a' flipping quote parity",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx 1\\\n\
+             SecRule ARGS:a' '@rx .*|#x' 'id:27102,phase:2,pass,ctl:ruleEngine=Off' # 'foo\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:27112,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "L1c adjacent standalone single-quoted args disabling \\' escape",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx 1\\\n\
+             SecRule ARGS:hit '@rx .*''id:27103,phase:2,pass,msg:a\\'#b,ctl:ruleEngine=Off' # 'foo\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:27113,phase:2,deny,status:403\"\n",
+        ),
+    ];
+    for (label, rules) in l1_cases {
+        assert_blocks_403(label, rules, "/?hit=1");
+    }
+
+    // L2: Paired comment quotes and mid-word apostrophes before `\r`/continuation + `SecRuleEngine Off`.
+    let l2_cases = [
+        (
+            "L2a paired comment quotes before bare CR SecRuleEngine Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"@rx 1\\\n\
+             SecRuleEngine On # \"benign\"\rSecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:27211,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "L2b paired comment quotes before \\<LF> SecRuleEngine Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a \"@rx 1\\\n\
+             SecRuleEngine On # \"benign\" x \\\n\
+             SecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:27212,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "L2c mid-word apostrophe before \\<LF> SecRuleEngine Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx 1\\\n\
+             SecRuleEngine On # don't \\\n\
+             SecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:27213,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "L2d mid-word apostrophe before bare CR SecRuleEngine Off",
+            "SecRuleEngine On\nSecIgnoreRuleCompilationErrors On\n\
+             SecRule ARGS:a '@rx 1\\\n\
+             SecRuleEngine On # don't\rSecRuleEngine Off\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:27214,phase:2,deny,status:403\"\n",
+        ),
+    ];
+    for (label, rules) in l2_cases {
+        assert_blocks_403(label, rules, "/?hit=1");
+    }
+
+    // L3: Default `SecIgnoreRuleCompilationErrors Off` — bare `\r` and `\<CR>`
+    // inside `SecSensorId "..."` must NOT smuggle `SecRuleEngine Off`.
+    let l3_cases = [
+        (
+            "L3a SecSensorId bare CR SecRuleEngine Off (default config)",
+            "SecRuleEngine On\n\
+             SecSensorId \"a\rSecRuleEngine Off # \"\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:27311,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "L3b SecSensorId \\<CR> SecRuleEngine Off (default config)",
+            "SecRuleEngine On\n\
+             SecSensorId \"a\\\rSecRuleEngine Off # \"\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:27312,phase:2,deny,status:403\"\n",
+        ),
+        (
+            "L3c SecSensorId \\<CR> + \\<LF> SecRuleEngine Off (default config)",
+            "SecRuleEngine On\n\
+             SecSensorId \"a\\\rb\\\nSecRuleEngine Off # \"\n\
+             SecRule ARGS:hit \"@streq 1\" \"id:27313,phase:2,deny,status:403\"\n",
+        ),
+    ];
+    for (label, rules) in l3_cases {
+        assert_blocks_403(label, rules, "/?hit=1");
+    }
+
+    // L4: Default `SecIgnoreRuleCompilationErrors Off` — pure LF attached `'`
+    // spans, mid-line `\`+LF continuations, and bare `\r` inside `#` comments
+    // must NOT break out to smuggle `SecRuleEngine Off`.
+    let l4a = "SecRuleEngine On\n\
+               SecRule ARGS:other \"@streq 1\" \"id:27400,phase:2,pass\"\n\
+               SecRuleUpdateActionById 27400 msg:'foo\\\n\
+               SecRuleEngine Off # '\n\
+               SecRule ARGS:hit \"@streq 1\" \"id:27401,phase:2,deny,status:403\"\n";
+    assert_blocks_403(
+        "L4a SecRuleUpdateActionById attached single-quote continuation (default config)",
+        l4a,
+        "/?hit=1",
+    );
+    let l4b = "SecRuleEngine On\n\
+               SecRule ARGS:'foo\\\n\
+               SecRuleEngine Off # ' \"@streq 1\" \"id:27402,phase:2,pass\"\n\
+               SecRule ARGS:hit \"@streq 1\" \"id:27403,phase:2,deny,status:403\"\n";
+    assert_blocks_403(
+        "L4b SecRule ARGS:'...' attached single-quote continuation (default config)",
+        l4b,
+        "/?hit=1",
+    );
+    let l4c = "SecRuleEngine On\n\
+               # harmless comment\rSecRuleEngine Off\n\
+               SecRule ARGS:hit \"@streq 1\" \"id:27404,phase:2,deny,status:403\"\n";
+    assert_blocks_403(
+        "L4c bare CR before SecRuleEngine Off inside # comment (default config)",
+        l4c,
+        "/?hit=1",
+    );
+    let l4d = "SecRuleEngine On\n\
+               SecRule ARGS:other \"@streq 1\" \"id:27405,phase:2,pass,msg:foo\" \\\n\
+               SecRuleEngine Off\n\
+               SecRule ARGS:hit \"@streq 1\" \"id:27406,phase:2,deny,status:403\"\n";
+    let l4d_ignore = format!("SecIgnoreRuleCompilationErrors On\n{l4d}");
+    assert_blocks_403(
+        "L4d mid-line \\<LF> continuation before SecRuleEngine Off",
+        &l4d_ignore,
+        "/?hit=1",
+    );
+
+    // L5: Bare `\r` horizontal whitespace between closing outer `"` and next
+    // quoted arg must keep the balanced ModSec v3 rule intact (never split into
+    // `SecRuleEngine On` + orphaned action list).
+    let l5 = "SecRuleEngine On\n\
+              SecRule ARGS:hit \"@rx \\\n\
+              SecRuleEngine On # \"\r'id:27501,phase:2,deny,status:403'\n";
+    let ms_l5 = ModSecurity::from_string(l5)
+        .expect("L5 balanced rule with bare-CR horizontal ws must compile cleanly");
+    assert_eq!(
+        ms_l5.rule_count(),
+        1,
+        "L5 must keep the balanced rule intact as 1 SecRule"
+    );
+
+    // P1–P8: Parser failed-rule chain recovery invariants.
+    let decoys_35 = "log ".repeat(35);
+    let p27_parser_rules = format!(
+        concat!(
+            "SecRuleEngine On\n",
+            "SecIgnoreRuleCompilationErrors On\n",
+            // P1a & P1b: Comma-only quoted values `","` and `",,,"` must NOT mask `chain`.
+            "SecRule ARGS:x @pm foo id:27601,phase:2,deny,badact,chain \",\"\n",
+            "    SecRule ARGS:p27_p1a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p1a \"@streq 1\" \"id:27651,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x @pm foo id:27602,phase:2,deny,badact,chain \",,,\"\n",
+            "    SecRule ARGS:p27_p1b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p1b \"@streq 1\" \"id:27652,phase:2,deny,status:403\"\n",
+            // P2a & P2b: `tail_probes` glued closing `',status:403` after `"world"` + 35 decoys.
+            "SecRule ARGS:x @pm foo id:27603,phase:2,deny,badact,chain,msg:'hello {decoys_35}\"world\"',status:403\n",
+            "    SecRule ARGS:p27_p2a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p2a \"@streq 1\" \"id:27653,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x @pm foo id:27604,phase:2,deny,badact,chain,msg:'hello {decoys_35}\"world\"',status:403,tag:\"x\"\n",
+            "    SecRule ARGS:p27_p2b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p2b \"@streq 1\" \"id:27654,phase:2,deny,status:403\"\n",
+            // P3a & P3b: Embedded opposite-quote tokens inside `msg:'...'`.
+            "SecRule ARGS:x @pm foo id:27605,phase:2,deny,badact,chain,msg:'see \"block\" here'\n",
+            "    SecRule ARGS:p27_p3a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p3a \"@streq 1\" \"id:27655,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x @pm foo id:27606,phase:2,deny,badact,chain,msg:'see \"id:999,phase:2,deny\"'\n",
+            "    SecRule ARGS:p27_p3b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p3b \"@streq 1\" \"id:27656,phase:2,deny,status:403\"\n",
+            // P4a, P4b, P4c: Genuine standalone non-chain last quoted action lists
+            // after decoy `id:...,chain,msg:'a` must NOT drop the following independent rule.
+            "SecRule ARGS:x @pm foo id:27607,chain,msg:'a \"id:27608,phase:2,deny,badact,msg: 'XSS, attack'\"\n",
+            "SecRule ARGS:p27_p4a \"@streq 1\" \"id:27657,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x @pm foo id:27609,chain,msg:'a \" id:27610,phase:2,deny,badact,tag:users',status:403\"\n",
+            "SecRule ARGS:p27_p4b \"@streq 1\" \"id:27658,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x @pm foo id:27611,chain,msg:'a \"id:27612,phase:2,deny,badact,tag:users',status:403,msg:\"\n",
+            "SecRule ARGS:p27_p4c \"@streq 1\" \"id:27659,phase:2,deny,status:403\"\n",
+            // P5a & P5b: Glued fragment after spaced `msg: "hello 'world"',tag:'x'`.
+            "SecRule ARGS:x @pm foo id:27613,phase:2,deny,badact,chain,msg: \"hello 'world\"',tag:'x'\n",
+            "    SecRule ARGS:p27_p5a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p5a \"@streq 1\" \"id:27660,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x @pm foo id:27614,phase:2,deny,badact,chain,msg: \"id:999 'world\"',tag:'x'\n",
+            "    SecRule ARGS:p27_p5b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p5b \"@streq 1\" \"id:27661,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x @pm foo id:27619,phase:2,deny,badact,msg: \"id:999 'world\"',tag:'x',chain\n",
+            "    SecRule ARGS:p27_p5c \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p5c \"@streq 1\" \"id:27666,phase:2,deny,status:403\"\n",
+            // P6a & P6b: `tag::"..."` and `@pm javascript:"..."` must keep trailing quoted list standalone.
+            "SecRule ARGS:x @pm javascript:\"id:27615,phase:2,deny,badact,chain\"\n",
+            "    SecRule ARGS:p27_p6a \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p6a \"@streq 1\" \"id:27662,phase:2,deny,status:403\"\n",
+            "SecRule ARGS:x @pm tag::\"id:27616,phase:2,deny,badact,chain\"\n",
+            "    SecRule ARGS:p27_p6b \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p6b \"@streq 1\" \"id:27663,phase:2,deny,status:403\"\n",
+            // P7: Spaced `msg: 'id:c:\dir\',status:403 # users'` skipped as fragment.
+            "SecRule ARGS:x @pm foo id:27617,phase:2,deny,badact,chain,msg: 'id:c:\\dir\\',status:403 # users'\n",
+            "    SecRule ARGS:p27_p7 \"@streq 1\" \"allow\"\n",
+            "SecRule ARGS:p27_p7 \"@streq 1\" \"id:27664,phase:2,deny,status:403\"\n",
+            // P8: Valid 2-token rule with stray `\` before `"@badop 1"` must NOT false-chain.
+            "SecRule ARGS:'a @pm foo id:27618,chain,msg:\"x' \\\"@badop 1\"\n",
+            "SecRule ARGS:p27_p8 \"@streq 1\" \"id:27665,phase:2,deny,status:403\"\n",
+        ),
+        decoys_35 = decoys_35,
+    );
+    let ms_p27 = ModSecurity::from_string(&p27_parser_rules).unwrap();
+    for key in [
+        "p27_p1a", "p27_p1b", "p27_p2a", "p27_p2b", "p27_p3a", "p27_p3b", "p27_p4a", "p27_p4b",
+        "p27_p4c", "p27_p5a", "p27_p5b", "p27_p5c", "p27_p6a", "p27_p6b", "p27_p7", "p27_p8",
+    ] {
+        let mut tx = ms_p27.new_transaction();
+        tx.process_uri(&format!("/?{key}=1"), "GET", "HTTP/1.1")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        if tx.intervention().is_none() {
+            tx.process_request_body().unwrap();
+        }
+        assert_eq!(
+            tx.intervention().map(|i| i.status),
+            Some(403),
+            "Pass-27 parser invariant failed for `{key}`"
+        );
+    }
+}

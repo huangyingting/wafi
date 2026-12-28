@@ -419,10 +419,9 @@ impl ParsedHeaders {
                 })
             });
 
-        // Leave headroom for gateway response security headers without resizing.
-        let mut map = http::HeaderMap::with_capacity(self.headers.len().saturating_add(4).max(12));
-        let (block, base) = self.values_block(buf);
-        for h in &self.headers {
+        let mut kept: Vec<(usize, usize)> = Vec::with_capacity(self.headers.len());
+        let mut kept_bytes = 0usize;
+        for (idx, h) in self.headers.iter().enumerate() {
             if h.known.is_hop_by_hop() {
                 continue;
             }
@@ -437,11 +436,32 @@ impl ParsedHeaders {
                     continue;
                 }
             }
+            let off = kept_bytes;
+            kept_bytes = kept_bytes.saturating_add(h.val_len as usize);
+            kept.push((idx, off));
+        }
+
+        // Pack only the kept values contiguously into one `Bytes` buffer so
+        // stripped hop-by-hop and `Connection`-nominated headers (which may
+        // carry tens of KiB of padding) are never retained by surviving slices.
+        let mut packed = Vec::with_capacity(kept_bytes);
+        for &(idx, _) in &kept {
+            packed.extend_from_slice(self.headers[idx].value(buf));
+        }
+        let block = bytes::Bytes::from(packed);
+
+        // Leave headroom for gateway response security headers without resizing.
+        let mut map = http::HeaderMap::with_capacity(kept.len().saturating_add(4).max(12));
+        for &(idx, off) in &kept {
+            let h = &self.headers[idx];
             let name = match h.known.to_header_name() {
                 Some(n) => n,
                 None => http::header::HeaderName::from_bytes(h.name(buf))?,
             };
-            map.append(name, Self::shared_value(&block, base, h)?);
+            let val = http::header::HeaderValue::from_maybe_shared(
+                block.slice(off..off + h.val_len as usize),
+            )?;
+            map.append(name, val);
         }
         Ok(map)
     }
@@ -555,5 +575,47 @@ mod tests {
         assert!(!is_valid_token(b"Host:val"));
         assert!(!is_valid_token(b"Bad\rHeader"));
         assert!(!is_valid_token(b"Bad\0Header"));
+    }
+
+    #[test]
+    fn to_header_map_stripped_packs_only_kept_values_without_stripped_padding() {
+        let pad = "A".repeat(32 * 1024);
+        let entries = [
+            ("Content-Type", "text/plain"),
+            ("Connection", "X-Bulk"),
+            ("X-Bulk", pad.as_str()),
+            ("ETag", "\"v1\""),
+        ];
+        let mut raw = Vec::new();
+        let mut parsed = ParsedHeaders::with_capacity(entries.len());
+        for (name, val) in entries {
+            let name_off = raw.len() as u32;
+            raw.extend_from_slice(name.as_bytes());
+            raw.extend_from_slice(b": ");
+            let val_off = raw.len() as u32;
+            raw.extend_from_slice(val.as_bytes());
+            raw.extend_from_slice(b"\r\n");
+            parsed.push(RawHeader {
+                name_off,
+                name_len: name.len() as u16,
+                val_off,
+                val_len: val.len() as u16,
+                known: KnownHeader::from_bytes(name.as_bytes()),
+            });
+        }
+        let map = parsed.to_header_map_stripped(&raw).unwrap();
+        assert!(map.get("connection").is_none());
+        assert!(map.get("x-bulk").is_none());
+        let ct = map.get("content-type").unwrap();
+        let etag = map.get("etag").unwrap();
+        assert_eq!(ct, "text/plain");
+        assert_eq!(etag, "\"v1\"");
+        // Kept values must be packed contiguously with zero stripped-padding gap.
+        let ct_end = ct.as_bytes().as_ptr() as usize + ct.len();
+        let etag_start = etag.as_bytes().as_ptr() as usize;
+        assert_eq!(
+            etag_start, ct_end,
+            "stripped 32 KiB X-Bulk header must not remain in the shared Bytes slab"
+        );
     }
 }

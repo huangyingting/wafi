@@ -409,12 +409,39 @@ fn has_unclosed_open_quote_on_line(seg: &str, open_quote: char) -> bool {
 /// Skip horizontal whitespace, stray `\` runs, and up to 8 `\`+LF / `\`+CRLF
 /// line continuations (stopping before any standalone directive line). Returns
 /// `(remaining, skipped_any)`.
+/// Trims horizontal whitespace, including bare `\r` when it is not part of
+/// `\r\n` and does not precede a standalone directive (matching
+/// `Lexer::skip_whitespace`).
+fn trim_horizontal_ws(mut s: &str) -> &str {
+    loop {
+        s = s
+            .trim_start_matches(|c: char| c.is_whitespace() && !is_line_terminator(c) && c != '\r');
+        if s.starts_with('\r')
+            && !s.starts_with("\r\n")
+            && !(line_starts_with_directive(&s[1..]) && logical_directive_is_recoverable(&s[1..]))
+        {
+            s = &s[1..];
+            continue;
+        }
+        return s;
+    }
+}
+
+fn trim_horizontal_ws_and_commas(mut s: &str) -> &str {
+    loop {
+        let next = trim_horizontal_ws(s).trim_start_matches(',');
+        if next.len() == s.len() {
+            return next;
+        }
+        s = next;
+    }
+}
+
 fn skip_ws_stray_bs_and_conts(mut s: &str) -> (&str, bool) {
     let mut skipped = false;
     let mut conts = 0usize;
     loop {
-        let t = s
-            .trim_start_matches(|c: char| c.is_whitespace() && !is_line_terminator(c) && c != '\r');
+        let t = trim_horizontal_ws(s);
         if t.len() < s.len() {
             skipped = true;
             s = t;
@@ -461,8 +488,7 @@ fn skip_ws_stray_bs_and_conts(mut s: &str) -> (&str, bool) {
 fn is_clean_tail_end(s: &str) -> bool {
     let mut rem = s;
     loop {
-        rem = rem
-            .trim_start_matches(|c: char| c.is_whitespace() && !is_line_terminator(c) && c != '\r');
+        rem = trim_horizontal_ws(rem);
         if rem.starts_with("\\\n") || rem.starts_with("\\\r\n") {
             return true;
         }
@@ -532,8 +558,7 @@ fn tail_follows_closing_outer_quote_depth(
     let mut rest = tail;
     let mut has_ws = false;
     loop {
-        let trimmed = rest
-            .trim_start_matches(|c: char| c.is_whitespace() && !is_line_terminator(c) && c != '\r');
+        let trimmed = trim_horizontal_ws(rest);
         if trimmed.len() < rest.len() {
             has_ws = true;
             rest = trimmed;
@@ -635,9 +660,7 @@ fn tail_follows_closing_outer_quote_depth(
                 return i >= MAX_ARG_SCAN_BYTES;
             }
             let after_arg = &cur[i..];
-            let trimmed = after_arg.trim_start_matches(|c: char| {
-                c.is_whitespace() && !is_line_terminator(c) && c != '\r'
-            });
+            let trimmed = trim_horizontal_ws(after_arg);
             if trimmed.is_empty() {
                 return true;
             }
@@ -726,9 +749,7 @@ fn tail_follows_closing_outer_quote_depth(
     if first == ',' {
         // One or more leading commas before an action list (`" ,chain # "`,
         // `",id:100,chain"`, `",,id:100,chain"`).
-        let after_comma = rest.trim_start_matches(|c: char| {
-            c == ',' || (c.is_whitespace() && !is_line_terminator(c) && c != '\r')
-        });
+        let after_comma = trim_horizontal_ws_and_commas(rest);
         let name_end = after_comma
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(after_comma.len());
@@ -874,9 +895,7 @@ fn tail_follows_closing_outer_quote_depth(
                     if allow_adjacent_bare_op {
                         return true;
                     }
-                    let inner_trimmed = inner.trim_start_matches(|c: char| {
-                        c == ',' || (c.is_whitespace() && !is_line_terminator(c) && c != '\r')
-                    });
+                    let inner_trimmed = trim_horizontal_ws_and_commas(inner);
                     if inner_trimmed.is_empty() {
                         return true;
                     }
@@ -904,9 +923,7 @@ fn tail_follows_closing_outer_quote_depth(
                     && !matches!(c, '\r' | '#' | '"' | '\'')
             }) && !has_unclosed_open_quote_on_line(rem, open_quote)
             {
-                let rem_after_commas = rem.trim_start_matches(|c: char| {
-                    c == ',' || (c.is_whitespace() && !is_line_terminator(c) && c != '\r')
-                });
+                let rem_after_commas = trim_horizontal_ws_and_commas(rem);
                 let had_leading_comma = rem.starts_with(',');
                 let name_end = rem_after_commas
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -1129,10 +1146,7 @@ fn remaining_quote_count_on_line(
                         .unwrap_or(rem.len());
                     let after_hash = &rem[..line_end];
                     if let Some(q_pos) = after_hash.find(q) {
-                        let after_q =
-                            after_hash[q_pos + q.len_utf8()..].trim_start_matches(|ch: char| {
-                                ch.is_whitespace() && !is_line_terminator(ch) && ch != '\r'
-                            });
+                        let after_q = trim_horizontal_ws(&after_hash[q_pos + q.len_utf8()..]);
                         if after_q.starts_with(other)
                             && scan_balanced_quoted_arg(after_q, other, depth + 1, budget, false)
                                 .is_some()
@@ -1260,6 +1274,24 @@ fn decode_quoted_continuations(input: &str) -> String {
     collapse_directive_continuations(&unescaped)
 }
 
+fn contains_enforcement_weakening_action(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| {
+            matches!(
+                tok.to_ascii_lowercase().as_str(),
+                "allow"
+                    | "ctl"
+                    | "skip"
+                    | "skipafter"
+                    | "noauditlog"
+                    | "proxy"
+                    | "redirect"
+                    | "exec"
+                    | "pause"
+            )
+        })
+}
+
 fn contains_weakening_secrule_action(text: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|tok| {
@@ -1288,6 +1320,68 @@ fn contains_weakening_secrule_action(text: &str) -> bool {
                     | "nolog"
             )
         })
+}
+
+fn strip_matching_quotes(tok: &str) -> &str {
+    ['"', '\'']
+        .into_iter()
+        .find_map(|q| tok.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(tok)
+}
+
+/// Whether a directive prefix may be recovered across a ModSecurity-v3 line
+/// continuation (`\`+LF / `\`+CRLF / `\`+CR) or bare `\r`.
+///
+/// Only non-weakening enforcement directives (`SecRuleEngine On`,
+/// `SecRequestBodyAccess On`, `SecResponseBodyAccess On`, `SecAuditEngine On`/
+/// `RelevantOnly`, `SecMarker`, and `SecRule`/`SecAction`/`SecDefaultAction`
+/// without `allow`/`ctl`/`skip`/`skipafter`/`noauditlog`/`proxy`/`redirect`/
+/// `exec`/`pause`) may break out of a continuation or bare `\r`; WAF-weakening
+/// directives (`SecRuleEngine Off`, `DetectionOnly`, `SecRuleRemoveBy*`,
+/// `SecRuleUpdate*`, `Include*`, `allow`, `ctl`, etc.) stay swallowed as in
+/// ModSecurity v3 so broken rules, quotes, or `#` comments can never smuggle a
+/// WAF kill-switch.
+fn directive_prefix_is_recoverable(prefix: &str) -> bool {
+    let norm = collapse_directive_continuations(prefix);
+    let mut parts = norm.split_whitespace().filter(|&tok| tok != "\\");
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("SecRuleEngine")
+        || name.eq_ignore_ascii_case("SecRequestBodyAccess")
+        || name.eq_ignore_ascii_case("SecResponseBodyAccess")
+    {
+        return matches!(
+            (parts.next(), parts.next()),
+            (Some(v), None) if strip_matching_quotes(v).eq_ignore_ascii_case("On")
+        );
+    }
+    if name.eq_ignore_ascii_case("SecAuditEngine") {
+        return matches!(
+            (parts.next(), parts.next()),
+            (Some(v), None)
+                if strip_matching_quotes(v).eq_ignore_ascii_case("On")
+                    || strip_matching_quotes(v).eq_ignore_ascii_case("RelevantOnly")
+        );
+    }
+    if name.eq_ignore_ascii_case("SecMarker") {
+        return true;
+    }
+    if name.eq_ignore_ascii_case("SecRule")
+        || name.eq_ignore_ascii_case("SecAction")
+        || name.eq_ignore_ascii_case("SecDefaultAction")
+    {
+        if contains_enforcement_weakening_action(&norm) {
+            return false;
+        }
+        let decoded_raw = decode_quoted_continuations(prefix);
+        if contains_enforcement_weakening_action(&decoded_raw) {
+            return false;
+        }
+        let decoded_norm = decode_quoted_continuations(&norm);
+        return !contains_enforcement_weakening_action(&decoded_norm);
+    }
+    false
 }
 
 /// Whether a directive prefix before `#` is provably non-weakening so an
@@ -1333,10 +1427,11 @@ fn directive_prefix_allows_benign_comment_quote(prefix: &str) -> bool {
     false
 }
 
-/// Evaluates `directive_prefix_allows_benign_comment_quote` once over the full
-/// logical directive starting at `rest` (up to any unquoted `#` comment,
-/// physical line terminator, or directive continuation boundary).
-fn logical_directive_is_benign(rest: &str) -> bool {
+/// Extracts the logical directive prefix starting at `rest` (up to any unquoted
+/// `#` comment, physical line terminator, or directive continuation boundary),
+/// returning `None` (fail closed) on unclosed quotes, continuation-into-directive
+/// inside an open quote, or scan-budget exhaustion.
+fn logical_directive_prefix(rest: &str) -> Option<&str> {
     const MAX_SCAN_BYTES: usize = 64 * 1024;
     const MAX_CONTINUATIONS: usize = 128;
     let bytes = rest.as_bytes();
@@ -1344,7 +1439,14 @@ fn logical_directive_is_benign(rest: &str) -> bool {
     let mut i = 0usize;
     let mut continuations = 0usize;
     let mut active_q: Option<(char, bool)> = None;
-    let mut prev: Option<char> = None;
+    let mut at_token_start = true;
+    let mut after_closed_quote = false;
+    let mut seen_colon_in_token = false;
+    let mut prev_was_colon = false;
+    let mut cur_word = String::new();
+    let mut item_tracker = WordItemTracker::default();
+    let mut paren_depth = 0u32;
+    let mut bracket_depth = 0u32;
 
     while i < limit {
         let c = rest[i..].chars().next().unwrap();
@@ -1354,40 +1456,43 @@ fn logical_directive_is_benign(rest: &str) -> bool {
                 if bytes.get(i + 1) == Some(&b'\n') {
                     continuations += 1;
                     if continuations > MAX_CONTINUATIONS {
-                        return false;
+                        return None;
                     }
                     if line_starts_with_directive(&rest[i + 2..]) {
-                        break;
+                        return None;
                     }
                     i += 2;
-                    prev = Some('\n');
                     continue;
                 }
                 if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
                     continuations += 1;
                     if continuations > MAX_CONTINUATIONS {
-                        return false;
+                        return None;
                     }
                     if line_starts_with_directive(&rest[i + 3..]) {
-                        break;
+                        return None;
                     }
                     i += 3;
-                    prev = Some('\n');
                     continue;
                 }
                 if !is_attached {
                     if let Some(next_ch) = rest[i + 1..].chars().next() {
-                        if is_line_terminator(next_ch) || next_ch == '\r' {
-                            break;
+                        if is_line_terminator(next_ch) {
+                            return None;
+                        }
+                        if next_ch == '\r'
+                            && (bytes.get(i + 2) == Some(&b'\n')
+                                || line_starts_with_directive(&rest[i + 2..]))
+                        {
+                            return None;
                         }
                         i += 1 + next_ch.len_utf8();
-                        prev = Some(next_ch);
                         continue;
                     }
-                    break;
+                    return None;
                 }
                 i += 1;
-                prev = Some('\\');
+                push_tracked_char(&mut cur_word, &mut item_tracker, '\\');
                 continue;
             }
             if is_line_terminator(c)
@@ -1395,13 +1500,18 @@ fn logical_directive_is_benign(rest: &str) -> bool {
                     && (bytes.get(i + 1) == Some(&b'\n')
                         || line_starts_with_directive(&rest[i + 1..])))
             {
-                break;
+                return None;
             }
             i += clen;
+            if is_attached {
+                push_tracked_char(&mut cur_word, &mut item_tracker, c);
+            }
             if c == q {
                 active_q = None;
+                at_token_start = false;
+                after_closed_quote = !is_attached;
+                prev_was_colon = false;
             }
-            prev = Some(c);
             continue;
         }
 
@@ -1409,29 +1519,46 @@ fn logical_directive_is_benign(rest: &str) -> bool {
             if bytes.get(i + 1) == Some(&b'\n') {
                 continuations += 1;
                 if continuations > MAX_CONTINUATIONS {
-                    return false;
+                    return None;
                 }
                 if line_starts_with_directive(&rest[i + 2..]) {
                     break;
                 }
                 i += 2;
-                prev = Some('\n');
+                at_token_start = true;
+                after_closed_quote = false;
+                seen_colon_in_token = false;
+                prev_was_colon = false;
+                cur_word.clear();
+                item_tracker.reset_at(0);
+                paren_depth = 0;
+                bracket_depth = 0;
                 continue;
             }
             if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
                 continuations += 1;
                 if continuations > MAX_CONTINUATIONS {
-                    return false;
+                    return None;
                 }
                 if line_starts_with_directive(&rest[i + 3..]) {
                     break;
                 }
                 i += 3;
-                prev = Some('\n');
+                at_token_start = true;
+                after_closed_quote = false;
+                seen_colon_in_token = false;
+                prev_was_colon = false;
+                cur_word.clear();
+                item_tracker.reset_at(0);
+                paren_depth = 0;
+                bracket_depth = 0;
                 continue;
             }
             i += 1;
-            prev = Some('\\');
+            at_token_start = false;
+            after_closed_quote = false;
+            prev_was_colon = false;
+            push_tracked_char(&mut cur_word, &mut item_tracker, '\\');
             continue;
         }
         if is_line_terminator(c)
@@ -1443,22 +1570,131 @@ fn logical_directive_is_benign(rest: &str) -> bool {
         }
         if c == '"' {
             active_q = Some(('"', false));
-        } else if c == '\'' {
-            let next = rest[i + clen..].chars().next();
-            let mid_word = prev.is_some_and(|p| p.is_ascii_alphanumeric())
-                && next.is_some_and(|n| n.is_ascii_alphanumeric());
-            if !mid_word {
-                let is_attached = prev.is_some_and(|p| !p.is_whitespace());
+            i += 1;
+            at_token_start = false;
+            after_closed_quote = false;
+            seen_colon_in_token = false;
+            prev_was_colon = false;
+            cur_word.clear();
+            item_tracker.reset_at(0);
+            paren_depth = 0;
+            bracket_depth = 0;
+            continue;
+        }
+        if c == '\'' {
+            let opens_xml_quote = !at_token_start
+                && !after_closed_quote
+                && item_tracker.starts_single_quoted_span(&cur_word, WordQuoteMode::Variable);
+            if at_token_start || after_closed_quote || prev_was_colon || opens_xml_quote {
+                let is_attached = !at_token_start && !after_closed_quote;
                 active_q = Some(('\'', is_attached));
+                i += 1;
+                if is_attached {
+                    push_tracked_char(&mut cur_word, &mut item_tracker, '\'');
+                } else {
+                    cur_word.clear();
+                    item_tracker.reset_at(0);
+                    paren_depth = 0;
+                    bracket_depth = 0;
+                    seen_colon_in_token = false;
+                }
+                at_token_start = false;
+                after_closed_quote = false;
+                prev_was_colon = false;
+                continue;
             }
+            // Literal mid-token apostrophe (e.g. `ARGS:a'`, `tag:don't`) never
+            // opens a quoted span.
+            i += 1;
+            at_token_start = false;
+            after_closed_quote = false;
+            prev_was_colon = false;
+            push_tracked_char(&mut cur_word, &mut item_tracker, '\'');
+            continue;
         }
         i += clen;
-        prev = Some(c);
+        after_closed_quote = false;
+        if c.is_whitespace() {
+            at_token_start = true;
+            seen_colon_in_token = false;
+            prev_was_colon = false;
+            cur_word.clear();
+            item_tracker.reset_at(0);
+            paren_depth = 0;
+            bracket_depth = 0;
+        } else {
+            push_tracked_char(&mut cur_word, &mut item_tracker, c);
+            match c {
+                '(' => {
+                    paren_depth = paren_depth.saturating_add(1);
+                    at_token_start = false;
+                    prev_was_colon = false;
+                }
+                ')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    at_token_start = false;
+                    prev_was_colon = false;
+                }
+                '[' => {
+                    bracket_depth = bracket_depth.saturating_add(1);
+                    at_token_start = false;
+                    prev_was_colon = false;
+                }
+                ']' => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    at_token_start = false;
+                    prev_was_colon = false;
+                }
+                ',' if !(item_tracker.is_xml_xpath() && (paren_depth > 0 || bracket_depth > 0)) => {
+                    at_token_start = false;
+                    seen_colon_in_token = false;
+                    prev_was_colon = false;
+                    item_tracker.reset_at(cur_word.len());
+                    paren_depth = 0;
+                    bracket_depth = 0;
+                }
+                '|' => {
+                    let keep_xml_union = item_tracker.is_xml_xpath()
+                        && (paren_depth > 0
+                            || bracket_depth > 0
+                            || !starts_next_modsec_target(&rest[i..]));
+                    at_token_start = false;
+                    prev_was_colon = false;
+                    if !keep_xml_union {
+                        seen_colon_in_token = false;
+                        item_tracker.reset_at(cur_word.len());
+                        paren_depth = 0;
+                        bracket_depth = 0;
+                    }
+                }
+                ':' if !seen_colon_in_token => {
+                    at_token_start = false;
+                    seen_colon_in_token = true;
+                    prev_was_colon = true;
+                }
+                _ => {
+                    at_token_start = false;
+                    prev_was_colon = false;
+                }
+            }
+        }
     }
-    if i >= MAX_SCAN_BYTES {
-        return false;
+    if i >= MAX_SCAN_BYTES || active_q.is_some() {
+        return None;
     }
-    directive_prefix_allows_benign_comment_quote(&rest[..i])
+    Some(&rest[..i])
+}
+
+/// Evaluates `directive_prefix_allows_benign_comment_quote` once over the full
+/// logical directive starting at `rest`.
+fn logical_directive_is_benign(rest: &str) -> bool {
+    logical_directive_prefix(rest).is_some_and(directive_prefix_allows_benign_comment_quote)
+}
+
+/// Whether the directive starting at `rest` is safe to recover across a
+/// ModSecurity-v3 line continuation (`\`+newline) or bare `\r`.
+fn logical_directive_is_recoverable(rest: &str) -> bool {
+    logical_directive_prefix(rest).is_some_and(directive_prefix_is_recoverable)
 }
 
 /// Whether the text after `#` on a directive continuation line contains an
@@ -1484,6 +1720,11 @@ fn comment_tail_closes_open_quote(
     let mut chars = after_hash.char_indices().peekable();
     let mut prev: Option<char> = None;
     let mut in_comment_quote = false;
+    // Any unescaped `open_quote` seen anywhere in this comment (including
+    // paired prose quotes like `# "benign"` or mid-word apostrophes like
+    // `# don't`) would close an active outer wrapped string in ModSecurity v3;
+    // fail closed if a line continuation or bare-CR directive follows.
+    let mut saw_any_open_quote = false;
     let mut continuations = 0usize;
     while let Some((idx, c)) = chars.next() {
         if idx >= MAX_SCAN_BYTES {
@@ -1492,7 +1733,7 @@ fn comment_tail_closes_open_quote(
         if c == '\\' {
             match chars.next() {
                 Some((_, '\n')) => {
-                    if in_comment_quote {
+                    if in_comment_quote || saw_any_open_quote {
                         return true;
                     }
                     continuations += 1;
@@ -1519,7 +1760,7 @@ fn comment_tail_closes_open_quote(
                 }
                 Some((_, '\r')) => {
                     if matches!(chars.peek(), Some((_, '\n'))) {
-                        if in_comment_quote {
+                        if in_comment_quote || saw_any_open_quote {
                             return true;
                         }
                         chars.next();
@@ -1543,7 +1784,7 @@ fn comment_tail_closes_open_quote(
                     } else {
                         let next_line = &after_hash[idx + 2..];
                         if line_starts_with_directive(next_line) {
-                            if in_comment_quote {
+                            if in_comment_quote || saw_any_open_quote {
                                 return true;
                             }
                             return !line_is_standalone_directive_inner(
@@ -1573,7 +1814,7 @@ fn comment_tail_closes_open_quote(
         if c == '\r' {
             let next_line = &after_hash[idx + 1..];
             if line_starts_with_directive(next_line) {
-                if in_comment_quote {
+                if in_comment_quote || saw_any_open_quote {
                     return true;
                 }
                 return !line_is_standalone_directive_inner(
@@ -1586,6 +1827,7 @@ fn comment_tail_closes_open_quote(
             }
         }
         if c == open_quote {
+            saw_any_open_quote = true;
             if !allow_benign_prose_quote {
                 return true;
             }
@@ -1610,18 +1852,15 @@ fn comment_tail_closes_open_quote(
                     in_comment_quote = true;
                 } else {
                     // Only treat this closing partner as benign paired prose
-                    // (`# note "foo"`, `# ""`) when followed by EOL or ordinary
-                    // prose; a non-EOL valid outer closing tail (`"id:1,..."`,
-                    // `id:1,...`, `@op`, `#`, `\<LF>`) still closes `open_quote`.
-                    let tail_trimmed = tail.trim_start_matches(|ch: char| {
-                        ch.is_whitespace() && !is_line_terminator(ch) && ch != '\r'
-                    });
+                    // (`# note "foo"`, `# ""`) when followed by true EOL or
+                    // ordinary prose; a non-EOL valid outer closing tail
+                    // (`"id:1,..."`, `id:1,...`, `@op`, `#`, `\<LF>`, or bare
+                    // `\r` before a directive) still closes `open_quote`.
+                    let tail_trimmed = trim_horizontal_ws(tail);
                     let tail_is_eol = tail_trimmed.is_empty()
                         || tail_trimmed.starts_with(|ch: char| {
                             is_line_terminator(ch)
-                                || (ch == '\r'
-                                    && (tail_trimmed.as_bytes().get(1) == Some(&b'\n')
-                                        || line_starts_with_directive(&tail_trimmed[1..])))
+                                || (ch == '\r' && tail_trimmed.as_bytes().get(1) == Some(&b'\n'))
                         });
                     if !tail_is_eol
                         && tail_follows_closing_outer_quote_depth(
@@ -1681,7 +1920,11 @@ fn line_is_standalone_directive_inner(
     const MAX_SCAN_BYTES: usize = 64 * 1024;
     const MAX_CONTINUATIONS: usize = 128;
 
-    if depth >= MAX_DIRECTIVE_CHAIN_DEPTH || *budget == 0 || !line_starts_with_directive(rest) {
+    if depth >= MAX_DIRECTIVE_CHAIN_DEPTH
+        || *budget == 0
+        || !line_starts_with_directive(rest)
+        || !logical_directive_is_recoverable(rest)
+    {
         return false;
     }
     *budget -= 1;
@@ -2528,8 +2771,16 @@ fn quote_closes_on_logical_line_until(
                     prev = Some('\n');
                     continue;
                 }
-                // Bare `\r` is never a line continuation.
-                return Some(idx);
+                // Bare `\r` is never a line continuation, but it only breaks
+                // the quoted string when followed by a genuinely standalone
+                // directive (matching `read_quoted_string`).
+                if line_starts_with_directive(&ahead[idx + 1..])
+                    && line_is_standalone_directive(&ahead[idx + 1..], quote)
+                {
+                    return Some(idx);
+                }
+                prev = Some('\r');
+                continue;
             }
             if is_line_terminator(c) {
                 // Unicode line terminators (`U+0085`, `U+2028`, `U+2029`) are
@@ -2551,7 +2802,8 @@ fn quote_closes_on_logical_line_until(
         if is_line_terminator(c)
             || (c == '\r'
                 && (ahead[idx + 1..].starts_with('\n')
-                    || line_starts_with_directive(&ahead[idx + 1..])))
+                    || (line_starts_with_directive(&ahead[idx + 1..])
+                        && line_is_standalone_directive(&ahead[idx + 1..], quote))))
         {
             return Some(idx);
         }
@@ -2665,7 +2917,8 @@ impl<'a> Lexer<'a> {
                     // a valid line continuation, and never cross into a
                     // standalone ModSecurity directive on the next line.
                     if self.peek() == Some('\n')
-                        && !line_starts_with_directive(&self.source[self.offset + 1..])
+                        && !(line_starts_with_directive(&self.source[self.offset + 1..])
+                            && logical_directive_is_recoverable(&self.source[self.offset + 1..]))
                     {
                         text.push_str(prefix);
                         continued = true;
@@ -2678,7 +2931,8 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             } else if self.peek() != Some('\n')
-                || line_starts_with_directive(&self.source[self.offset + 1..])
+                || (line_starts_with_directive(&self.source[self.offset + 1..])
+                    && logical_directive_is_recoverable(&self.source[self.offset + 1..]))
             {
                 break;
             }
@@ -2765,12 +3019,13 @@ impl<'a> Lexer<'a> {
     }
 
     /// Whether the lexer is currently positioned at a bare `\r` (not `\r\n`)
-    /// immediately followed by a standalone ModSecurity directive keyword.
+    /// immediately followed by a recoverable standalone ModSecurity directive.
     #[inline]
     fn is_bare_cr_before_directive(&self) -> bool {
         self.source.as_bytes().get(self.offset) == Some(&b'\r')
             && self.source.as_bytes().get(self.offset + 1) != Some(&b'\n')
             && line_starts_with_directive(&self.source[self.offset + 1..])
+            && logical_directive_is_recoverable(&self.source[self.offset + 1..])
     }
 
     /// Consume the next character.
@@ -2843,7 +3098,10 @@ impl<'a> Lexer<'a> {
                     chars.next(); // consume the backslash
                     if chars.peek() == Some(&'\n') {
                         let after = &self.source[self.offset + 2..];
-                        if !self.at_logical_line_start && line_starts_with_directive(after) {
+                        if !self.at_logical_line_start
+                            && line_starts_with_directive(after)
+                            && logical_directive_is_recoverable(after)
+                        {
                             self.advance(); // consume backslash, leave \n
                             break;
                         }
@@ -2855,7 +3113,10 @@ impl<'a> Lexer<'a> {
                         chars.next();
                         if chars.peek() == Some(&'\n') {
                             let after = &self.source[self.offset + 3..];
-                            if !self.at_logical_line_start && line_starts_with_directive(after) {
+                            if !self.at_logical_line_start
+                                && line_starts_with_directive(after)
+                                && logical_directive_is_recoverable(after)
+                            {
                                 self.advance(); // consume backslash
                                 self.advance(); // consume \r, leave \n
                                 break;
@@ -2962,10 +3223,7 @@ impl<'a> Lexer<'a> {
                             self.advance();
                             continue;
                         }
-                        if c == '\r'
-                            && !self.source[self.offset + 1..].starts_with('\n')
-                            && line_starts_with_directive(&self.source[self.offset + 1..])
-                        {
+                        if self.is_bare_cr_before_directive() {
                             self.advance_separator();
                             self.at_line_start = true;
                             self.at_logical_line_start = true;
@@ -3287,8 +3545,10 @@ impl<'a> Lexer<'a> {
                     let saved_logical = self.at_logical_line_start;
                     self.advance();
                     // Never follow a broken line's trailing `\`+newline into a
-                    // standalone `Sec*` / `Include` directive on the next line.
-                    if line_starts_with_directive(&self.source[self.offset..]) {
+                    // recoverable standalone `Sec*` directive on the next line.
+                    if line_starts_with_directive(&self.source[self.offset..])
+                        && logical_directive_is_recoverable(&self.source[self.offset..])
+                    {
                         break;
                     }
                     self.at_logical_line_start = saved_logical;
@@ -3492,9 +3752,11 @@ impl<'a> Lexer<'a> {
                 self.advance();
                 self.skip_cr_before_lf();
                 if self.peek() == Some('\n') {
-                    if line_starts_with_directive(&self.source[self.offset + 1..]) {
-                        // Leave `\n` unconsumed so the following directive starts
-                        // cleanly on its own logical line.
+                    if line_starts_with_directive(&self.source[self.offset + 1..])
+                        && logical_directive_is_recoverable(&self.source[self.offset + 1..])
+                    {
+                        // Leave `\n` unconsumed so the following recoverable
+                        // directive starts cleanly on its own logical line.
                         break;
                     }
                     self.advance();
@@ -3534,15 +3796,32 @@ impl<'a> Lexer<'a> {
                         {
                             break;
                         }
-                        if c == '\\'
-                            && self.source[self.offset..]
-                                .strip_prefix('\\')
-                                .is_some_and(|rest| {
-                                    rest.starts_with('\n') || rest.starts_with("\r\n")
-                                })
-                        {
-                            broke_on_cont = true;
-                            break;
+                        if c == '\\' {
+                            let rest = &self.source[self.offset + 1..];
+                            let cont_len = if rest.starts_with('\n') {
+                                Some(2)
+                            } else if rest.starts_with("\r\n") {
+                                Some(3)
+                            } else {
+                                None
+                            };
+                            if let Some(clen) = cont_len {
+                                let after_cont = &self.source[self.offset + clen..];
+                                if line_starts_with_directive(after_cont)
+                                    && line_is_standalone_directive(after_cont, '\'')
+                                {
+                                    broke_on_cont = true;
+                                    break;
+                                }
+                                let saved = self.at_line_start;
+                                let saved_logical = self.at_logical_line_start;
+                                self.advance(); // consume `\`
+                                self.skip_cr_before_lf();
+                                self.advance(); // consume `\n`
+                                self.at_line_start = saved;
+                                self.at_logical_line_start = saved_logical;
+                                continue;
+                            }
                         }
                         push_tracked_char(&mut s, &mut item_tracker, c);
                         self.advance();

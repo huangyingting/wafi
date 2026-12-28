@@ -5550,3 +5550,158 @@ fn pass26_audit_overlapping_and_lf_multipart_invariants() {
         "A1c overlapping boundary DoS leaked E26_A1C_DOS_SECRET"
     );
 }
+
+/// Pass-27 adversarial multipart audit-redaction & O(N) invariants:
+/// - A1a: Folded `Content-Disposition` continuations (SP/HTAB and PHP colon-less)
+///   with RFC 2231 `name*0`/`name*1` in overlapping-boundary parts redact secrets.
+/// - A1b: Greedy RFC 2046 part start with a leading non-`Content-Disposition`
+///   header followed by a folded `Content-Disposition` redacts secrets.
+/// - A2: Unicode whitespace (NBSP `\u{00A0}`, ideographic space `\u{3000}`)
+///   before `Content-Disposition:` in overlapping-boundary parts redacts secrets.
+/// - A3: Strict `O(N)` runtime on 2,000 folded `Content-Disposition` lines
+///   inside a single overlapping-boundary header block.
+#[test]
+fn pass27_audit_redaction_invariants() {
+    let dir = scratch("pass27");
+    let log = dir.join("p27-audit.log");
+    let rules = format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecAuditEngine On\nSecAuditLog {}\nSecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p27\" \"id:270000,phase:2,pass,auditlog,sanitiseArg:password\"",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    // A1a-1: Overlapping boundary with >8 duplicate `Content-Disposition` lines
+    // where the real RFC 2231 `name*0`/`name*1` is on folded continuation lines.
+    let mut a1a_body = Vec::new();
+    for _ in 0..10 {
+        a1a_body.extend_from_slice(b"--a\r\n");
+    }
+    a1a_body.extend_from_slice(
+        b"Content-Disposition: form-data;\r\n name*0=\"pass\";\r\n\tname*1=\"word\"\r\n\r\nP27_A1A_SP_SECRET\r\n--a\r\n--a--\r\n",
+    );
+
+    // A1a-2: PHP colon-less continuation line under `Content-Disposition:` in
+    // an overlapping-boundary part.
+    let mut a1a_colonless = Vec::new();
+    for _ in 0..6 {
+        a1a_colonless.extend_from_slice(b"--a\r\n");
+    }
+    a1a_colonless.extend_from_slice(
+        b"Content-Disposition: form-data;\r\nname=\"password\"\r\n\r\nP27_A1A_COLONLESS_SECRET\r\n--a\r\n--a--\r\n",
+    );
+
+    // A1b: Greedy RFC 2046 part start begins with `X-First: 1` before folded
+    // `Content-Disposition`.
+    let a1b_body = b"--a\r\n--a\r\nX-First: 1\r\nContent-Disposition: form-data;\r\n name=\"password\"\r\n\r\nP27_A1B_GREEDY_SECRET\r\n--a\r\n--a--\r\n".to_vec();
+
+    // A2: Unicode NBSP (`\u{00A0}`) and ideographic space (`\u{3000}`) before
+    // `Content-Disposition:` in overlapping-boundary parts.
+    let mut a2_nbsp = Vec::new();
+    for _ in 0..6 {
+        a2_nbsp.extend_from_slice(b"--a\r\n");
+    }
+    a2_nbsp.extend_from_slice(
+        "\u{00A0}Content-Disposition: form-data; name=\"password\"\r\n\r\nP27_A2_NBSP_SECRET\r\n--a\r\n--a--\r\n"
+            .as_bytes(),
+    );
+
+    let mut a2_ideo = Vec::new();
+    for _ in 0..6 {
+        a2_ideo.extend_from_slice(b"--a\r\n");
+    }
+    a2_ideo.extend_from_slice(
+        "\u{3000}Content-Disposition: form-data; name=\"password\"\r\n\r\nP27_A2_IDEO_SECRET\r\n--a\r\n--a--\r\n"
+            .as_bytes(),
+    );
+
+    let cases: Vec<(&str, &str, Vec<u8>, &str)> = vec![
+        (
+            "A1a-1 overlapping boundary folded RFC 2231 name*0/name*1",
+            "multipart/form-data; boundary=\"a\r\n--a\"",
+            a1a_body,
+            "P27_A1A_SP_SECRET",
+        ),
+        (
+            "A1a-2 overlapping boundary colon-less folded Content-Disposition",
+            "multipart/form-data; boundary=\"a\r\n--a\"",
+            a1a_colonless,
+            "P27_A1A_COLONLESS_SECRET",
+        ),
+        (
+            "A1b greedy RFC 2046 part start with leading non-CD header + folded CD",
+            "multipart/form-data; boundary=\"a\r\n--a\"",
+            a1b_body,
+            "P27_A1B_GREEDY_SECRET",
+        ),
+        (
+            "A2a NBSP-prefixed Content-Disposition in overlapping boundary part",
+            "multipart/form-data; boundary=\"a\r\n--a\"",
+            a2_nbsp,
+            "P27_A2_NBSP_SECRET",
+        ),
+        (
+            "A2b ideographic-space-prefixed Content-Disposition in overlapping boundary part",
+            "multipart/form-data; boundary=\"a\r\n--a\"",
+            a2_ideo,
+            "P27_A2_IDEO_SECRET",
+        ),
+    ];
+
+    for (label, ct, body, secret) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p27", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let text = read(&log);
+        assert!(
+            text.contains("-C--\n"),
+            "{label}: Pass-27 audit log missing section C:\n{text}"
+        );
+        assert!(
+            !text.contains(secret),
+            "{label}: Pass-27 multipart audit redaction leaked {secret}:\n{text}"
+        );
+    }
+
+    // A3 O(N) DoS check: 2,000 folded Content-Disposition lines inside a single
+    // overlapping-boundary header block.
+    truncate_log(&log);
+    let mut dos_body = Vec::with_capacity(96 * 1024);
+    for _ in 0..8 {
+        dos_body.extend_from_slice(b"--a\r\n");
+    }
+    dos_body.extend_from_slice(b"Content-Disposition: form-data;\r\n");
+    for _ in 0..2_000 {
+        dos_body.extend_from_slice(b" Content-Disposition: form-data;\r\n");
+    }
+    dos_body.extend_from_slice(
+        b" name=\"password\"\r\n\r\nP27_A3_FOLDED_DOS_SECRET\r\n--a\r\n--a--\r\n",
+    );
+    let t0 = std::time::Instant::now();
+    let mut tx = waf.new_transaction();
+    tx.process_uri("/p27", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "multipart/form-data; boundary=\"a\r\n--a\"")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(&dos_body).unwrap();
+    tx.process_request_body().unwrap();
+    tx.process_logging().unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "Pass-27 A3 folded CD DoS took {elapsed:?} (expected O(N) < 2s)"
+    );
+    let text = read(&log);
+    assert!(text.contains("-C--\n"));
+    assert!(
+        !text.contains("P27_A3_FOLDED_DOS_SECRET"),
+        "Pass-27 A3 folded CD DoS leaked P27_A3_FOLDED_DOS_SECRET"
+    );
+}
