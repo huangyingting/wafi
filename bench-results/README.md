@@ -5,6 +5,9 @@ commit c87a00b (merged to `main` as 9170159;
 `dist/wafi-gateway-0.1.0-linux-x86_64.tar.gz`, sha256 of the binary
 `2487e5c6…`).
 
+A snapshot of that build, when the gateway still used hyper; current
+results: docs/proxy-comparison.md.
+
 * Raw data: `proxies.json` (every run, with its `round`) and `xdp.json`
   (floods).
 * Scripts: `scripts/bench/`, with `run.py proxies` and `xdp.py`.

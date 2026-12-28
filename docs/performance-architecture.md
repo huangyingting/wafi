@@ -4,8 +4,8 @@ Where WaFi's performance comes from today, what breaks when CPU-heavy
 modules arrive (API gateway, LLM gateway, the semantic engine, an AI WAF),
 and the two framework layers that make every module fast in the same way.
 Measured basis: docs/proxy-comparison.md (2026-12-28) and
-docs/flamegraphs/README.md. Tracking: the issue "Performance framework:
-wafi-runtime and wafi-inspect".
+docs/flamegraphs/README.md. Tracking: #138 (steps 1–4 of §7, done and closed 2026-12-28) and #140
+(the platform follow-ups).
 
 ## 1. What is already right
 
@@ -13,7 +13,7 @@ wafi-runtime and wafi-inspect".
 | --- | --- | --- |
 | execution | one single-threaded runtime per core, SO_REUSEPORT sockets, a connection never leaves its core | plain proxying is 53–67% kernel; WaFi's own code 6–12% |
 | protocols | own HTTP/1.1, /2, /3 (docs/http-architecture.md): zero-copy fields, pooled buffers, one rule set | ahead of nginx; h2spec 0 failures |
-| WAF | prepared rule states, literal prefilter, byte profiles, a cross-request verdict cache, linear-time automata, large bodies on a WAF pool | 5–15× libmodsecurity's throughput |
+| WAF | prepared rule states, literal prefilter, byte profiles, a cross-request verdict cache, linear-time automata, large bodies on the compute pool (§8) | 5–15× libmodsecurity's throughput |
 | TLS | rustls + aws-lc, session resumption | half of nginx's CPU a handshake |
 | configuration | compiled into immutable snapshots, swapped atomically | 0 failed requests across reloads |
 
@@ -149,14 +149,17 @@ and the modules.
    transforms.
 7. The network items of section 6.
 
+**Status (2026-12-28):** steps 1–4 are done (§8–§10). Steps 5–7 have
+not started; the owner deferred the AI WAF and the LLM gateway additions
+(#140).
+
 Every step lands with its tests, its fuzz targets where it parses input,
 and before/after numbers on the build VM and the rig.
 
 ## 8. `wafi-runtime` (built, 2026-12-28)
 
-`crates/wafi-runtime`, steps 1–2 of §7. No caller uses it yet: the WAF
-pool, the classifier's queue and decompression move onto it in a separate
-step.
+`crates/wafi-runtime`, steps 1–2 of §7. The WAF, the classifier's queue,
+decompression and the body checks run on it (§8.1, §8.2).
 
 ```rust
 let pool = ComputePool::new(PoolConfig::default());        // half the cores
@@ -385,7 +388,7 @@ within the body limit (`Session`).
 **Integration points** (`sched`): `Placer` (inline or pool by cost) and
 `ResultCache` traits, with inline and simple defaults. `wafi-runtime`
 (§8) implements them through `Module::place` and its `ResultCache`, keyed
-by `StageKey`; wiring them is part of step 3.
+by `StageKey`; the gateway wires them (§10).
 
 **Proof that the IR sees what the WAF sees.** Until the move,
 `tests/differential.rs` compared the copy with wafi-modsec's own parsers

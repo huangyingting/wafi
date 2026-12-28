@@ -84,7 +84,7 @@ something that went wrong or nearly did.
 ## 3. Several machines, one branch
 
 1. **Fetch before starting and before committing.** Another machine pushes
-   to `security/hardening` while this one works. Overlapping files are the
+   to the shared branch while this one works. Overlapping files are the
    norm, not the exception.
 2. **Gate a snapshot, not the working tree.** A full gate run takes about
    an hour, and the tree keeps changing in that time. Make a worktree from

@@ -15,7 +15,7 @@ scripts/crs-conformance.sh v4.32.0                    # the corpus of another CR
 
 The conformance suite runs every case of the CRS regression corpus
 (`tests/regression`, ~5,000 cases) through the engine. Against the pinned
-release it must pass an exact count (`EXPECTED_PASSES` in
+release it must pass an exact count (`MIN_PASSING` in
 `tests/crs_conformance.rs`): raise it with the fix that earns it, never lower
 it without naming the rules that regressed. Against other releases the script
 reports the count and the failing cases, which is where to start when a new
@@ -23,7 +23,16 @@ CRS release needs engine work; then check the release in the gateway with
 `wafi-gateway waf update-crs --file ...` or the smoke test in
 `crates/wafi-gateway/tests/crs_update.rs`.
 
+`README.md` beside this file is upstream's, describing 0.20.0: its
+benchmark numbers (CRS 4.25.0, an Apple M4) and its libinjection version
+(4.0.2) are upstream's. This copy ports libinjection 4.0.3, and its own
+measurements are in docs/waf-comparison.md and docs/component-results.md.
+What it supports against ModSecurity v3 and Coraza:
+`docs/v3-compatibility.md`, docs/waf-feature-parity.md.
+
 ## Changes from upstream 0.20.0
+
+The main ones (the full list is the git history; `CHANGELOG.md` is upstream's):
 
 | Change | Why |
 | --- | --- |
@@ -35,6 +44,8 @@ CRS release needs engine work; then check the release in the gateway with
 | `SecRequestBodyVariable Always\|Processor` (default `Always`); `ctl:forceRequestBodyVariable` honoured | `Processor` is ModSecurity v2's `REQUEST_BODY` (form bodies, or forced for unknown types), which CRS assumes; `REQBODY_PROCESSOR` is then empty rather than absent without a processor, so CRS 901340 can force it |
 | `SecRequestBodyUnknownArgs On\|Off` (default `On`) | `On` parses a body no processor takes (`text/plain`, no Content-Type) as a form into `ARGS`, fail-closed; `Off` leaves `ARGS` empty, as v3 |
 | `SecJsonArgNames V3\|V2` (default `V3`) | `V2` names JSON arguments as ModSecurity v2 (`a.b`, `list.list`), which CRS assumes |
+| The request model and body parsers (`model/`, `bytes.rs`, `xml.rs`) moved to `crates/wafi-inspect` (2026-12-28), re-exported at their old paths | One parse shared by the WAF and the gateway's other checks (docs/performance-architecture.md §9) |
+| libinjection 4.0.3, operators v3 has and upstream lacked (`@rbl`, `@geoLookup`, `@inspectFile`, `@fuzzyHash`), PCRE-only patterns, the audit log, ModSecurity v3.0.19 body-parser semantics | docs/waf-feature-parity.md |
 
 ## Conformance
 

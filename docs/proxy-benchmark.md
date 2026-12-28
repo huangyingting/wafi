@@ -5,6 +5,11 @@ Azure Spot VMs. The scripts are in `scripts/bench/proxies/`; its README
 describes the rig. This page lists every test case so a run can be repeated
 and compared with an earlier one.
 
+This is the first kit (one rig per engine, `all.sh`). The wider evaluation
+built on it (more scenarios, every engine on every rig, leased rigs from the
+pool) is run with `scripts/bench/eval/parallel.sh` (docs/evaluation.md,
+docs/build-and-rigs.md); the latest results are in docs/proxy-comparison.md.
+
 ## Running it
 
 ```bash

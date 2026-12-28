@@ -1575,7 +1575,7 @@ tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the cli
   refused. Absolute-form targets set `Host`, so routing, the WAF and the
   upstream all see the same host.
 
-The HTTP/1 and HTTP/2 parsers (hyper, h2) close off request smuggling:
+The HTTP/1.1, HTTP/2 and HTTP/3 parsers (WaFi's own, `wafi-http`, on one set of message rules: docs/http-architecture.md) close off request smuggling:
 
 * conflicting `Content-Length` values, invalid lengths, a final encoding
   other than chunked, `Transfer-Encoding` on HTTP/1.0, obs-fold, bare CR and

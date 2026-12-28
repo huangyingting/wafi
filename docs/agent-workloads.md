@@ -6,17 +6,14 @@ throwaway quiet VMs, all Azure Spot. Written so another agent can take over
 with the same method. The machinery itself: [build-and-rigs.md](build-and-rigs.md).
 Why things are the way they are: [decisions.md](decisions.md).
 
-**State at hand-over (2026-12-28).** All Azure test resources were
-**deleted**: the build VM, every rig, the quiet CPU VMs and the bench
-storage account. The cron jobs that stop idle VMs were removed. Everything
-is recreated by the scripts below in about 30 minutes. The Fleet deployment
-(`rg-fleet-p1-gw`, `-jpe`, `-act`: gateway VM, GPU node, actuator
-function) was deleted too; `scripts/deploy.py
-deploy/environments/phase1.local.json up` recreates it from `infra/*.bicep`
-(docs/operations.md). The environment file and `.secrets/` are not in the
-repository: they are on the development machine (and a copy in
-`~/wafi-work/secrets/deploy/`). Open work is in the
-GitHub issues labelled `follow-up` (index: the hand-over issue).
+**What exists.** Test machines come and go; check before relying on one
+(`az vm list -d -o table`, `scripts/ci/rig-lease.sh list`). Whatever is
+missing is recreated by the scripts below in about 30 minutes (§3). The
+Fleet deployment (gateway VM, GPU node, actuator function) is recreated
+from `infra/*.bicep` by `scripts/deploy.py <environment file> up`
+(docs/operations.md); environment files and `.secrets/` are not in the
+repository. Open work is in the GitHub issues labelled `follow-up`
+(platform: #140; evaluation and gateway: #108, #120–#122, #130–#134).
 
 ## 1. Roles
 
@@ -28,10 +25,11 @@ GitHub issues labelled `follow-up` (index: the hand-over issue).
   irreversible or outward-facing and not already authorised.
 - **Workers** (forks or fresh agents): one bounded task each, in their own
   git worktree and branch, touching only the files the brief names.
-- **The second machine** fixes security issues only; performance and
-  evaluation work is this side's. Findings for it go to
-  `~/wafi-work/reports/findings.md` (a minimal reproducer each) and, once
-  fixed, to [security-findings.md](security-findings.md).
+- **Other machines** (owner, 2026-12-28): the performance machine works on
+  `main` and merges; the security machine fixes security issues on its own
+  branches and sends pull requests (decisions.md). Findings for it carry a
+  minimal reproducer each and, once fixed, go to
+  [security-findings.md](security-findings.md).
 
 ## 2. A worker's brief
 

@@ -9,7 +9,7 @@ Work of 2026-12-25/26 (`5fbb631` and the commits after it).
 
 ## Multipart
 
-`crates/wafi-modsec/src/variables/multipart.rs` follows v3.0.19's
+`crates/wafi-inspect/src/model/multipart.rs` follows v3.0.19's
 `multipart.cc` throughout:
 - **`filename` and `filename*`** (GHSA-2c7f-4p3h-5444, GHSA-qgrh-jpmm-4gjv,
   GHSA-6vc5-6jv2-23c5). A part is a file only with a non-empty `filename`;
@@ -95,7 +95,7 @@ What remains bounded only by the body limit (cachegrind, release, CRS PL1):
 
 The engine spends 15–80k instructions an argument, so a 1 MiB JSON body of
 short distinct values costs seconds of one core. Large bodies are
-inspected on the WAF's own threads (`edge.waf_offload_bytes`), and on LLM
+inspected on the compute pool (`edge.waf_offload_bytes`), and on LLM
 sites the body phase runs after authentication.
 
 ## The strictness rules the gateway loads

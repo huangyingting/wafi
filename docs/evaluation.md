@@ -19,6 +19,10 @@ the rigs, the per-engine configurations, saturation throughput, CRS corpus
 accuracy and the attack runs. This suite adds the scenarios below in
 `scripts/bench/eval/`.
 
+The results sections are dated and name their rig. All were measured on
+builds before WaFi's own HTTP types and HTTP/3 replaced the crates
+(2026-12-28); see the note in proxy-comparison.md.
+
 ## Principles
 
 1. **SLO capacity, not saturation.** The headline throughput is the highest

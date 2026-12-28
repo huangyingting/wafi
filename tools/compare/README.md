@@ -25,7 +25,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_modsec` `t:md5`, `t:sha1`, `t:htmlEntityDecode` | md-5 0.10.6, sha1 0.10.7, html-escape 0.2.15 | `modsec.rs` | `modsec` |
 | `wafi_http::client` (outbound HTTP/1.1) | reqwest 0.13.5 | `crates/wafi-http/tests/client.rs` | `http_client` |
 | `wafi_http::url` (WHATWG http(s) URLs, for SSRF checks) | url 2.5.9 | `url.rs` | (none) |
-| `wafi_modsec::xml` (the WAF's XML body reader) | quick-xml 0.41.0 | `xml.rs` | `modsec` |
+| `wafi_inspect::xml` (the WAF's XML body reader, re-exported as `wafi_modsec::xml`) | quick-xml 0.41.0 | `xml.rs` | `modsec` |
 | `wafi_http::ws` (WebSocket frames, the relay's) | tungstenite / tokio-tungstenite 0.28.0 | `websocket.rs` | `websocket` |
 | `wafi_core::x509` (certificate subject, SANs, validity) | x509-parser 0.18.1 | `x509.rs` | `io` |
 | `wafi_common::form` (query strings and form bodies, serde) | serde_urlencoded 0.7.1 | `form.rs` | `tools` |
@@ -41,6 +41,8 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::future` (`join_all`, stream helpers, `AtomicWaker`) | futures-util 0.3.34 | (behaviour: unit tests) | (none: glue) |
 | `wafi_common::find` (the WAF's byte and byte-string searches; AVX2/SSE2/NEON kernels) | memchr 2.8.4 | `find.rs` | `find` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
+| `wafi_http_types` (Request, Response, Uri, headers, Method, StatusCode; `body`, `body::util`) | http 1.6.0, http-body 1.0, http-body-util 0.1 | `crates/wafi-http-types/tests/*_differential.rs`, `header_diff.rs` | `http_uri`, `http_header`, `http_misc` |
+| `wafi_http` servers and clients (HTTP/1.1, HTTP/2, HTTP/3) | hyper, h2, h3, h3-quinn | `crates/wafi-http/tests` (`cross_version.rs`, the security suites); h2spec, h3spec and the rig (docs/evaluation.md) | the rig (docs/proxy-comparison.md) |
 | `wafi_common::zstd` (`Content-Encoding: zstd` request bodies; the crate still encodes responses) | zstd 0.14.4 (libzstd 1.5.7) | `zstd.rs` (generated, edited, cut and random frames; the zstd project's corpus) | `zstd` |
 
 ## Running the differential tests

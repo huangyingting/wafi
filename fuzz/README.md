@@ -46,6 +46,16 @@ nothing hangs or exhausts memory). Each also checks:
 | `waf_transformations` | chains of the WAF's transformations (chosen by the first bytes) on a value | each keeps its `leaves_unchanged` promise; the pipeline gives what they give one after another |
 | `multi_literal` | string sets and a text (NUL-separated; the first byte picks case folding and DFA, NFA or a hybrid) | all strings found and the first one found are what a naive search finds |
 | `waf_request` | whole requests (request line, headers, body) through the gateway's rules (OWASP CRS, `third_party/coreruleset`, the gateway's tuning) | an intervention's status is a status |
+| `form` | query strings and form bodies through serde (`wafi_common::form`) | pairs written and read back are the same |
+| `xml` | the WAF's XML body reader (`wafi_inspect::xml`, re-exported by wafi-modsec) | each event takes input forward; attribute values normalise or fail cleanly |
+| `inspect_ir` | whole requests through wafi-inspect's IR | every part within its budgets |
+| `h3_frame` | HTTP/3 frames as the server reads a stream (`wafi_http::proto::h3::frame`) | a decoded SETTINGS re-encodes to what decodes alike |
+| `h3_qpack` | QPACK field sections (`wafi_http::proto::h3::qpack`) | within the size limit; what decodes re-encodes to the same fields |
+| `websocket` | WebSocket frames, server and client side, with and without permessage-deflate (`wafi_http::ws`) | under small limits, so the limit paths run |
+| `zstd` | zstd frames (`wafi_common::zstd`) | output within the bound asked for; agrees with libzstd |
+| `tar` | the tar reader (`wafi_common::tar`, for CRS releases) | an entry's data never exceeds its size |
+| `x509` | DER certificates (`wafi_core::x509`, ACME renewals and client certificates) | a parsed certificate answers every question |
+| `http_uri` | request targets: wafi-http-types' `Uri` against the `http` crate | equal parts and text, but for the one deliberate difference (`"<>` percent-encoded) |
 | `diff_codecs` | against hex, base64, percent-encoding, form_urlencoded | |
 | `diff_json` | against serde_json | |
 | `diff_yaml` | against serde_yaml | |
@@ -53,6 +63,16 @@ nothing hangs or exhausts memory). Each also checks:
 | `diff_nfc` | against icu_normalizer and unicode-normalization | |
 | `diff_httpdate` | against httpdate | |
 | `diff_tokenizer` | against tokenizers, on `data/tokenizer-mini.json` | |
+| `diff_find` | against memchr | |
+| `diff_ipnet` | against ipnet | |
+| `diff_json_value` | `wafi_common::json` (the LLM API's values) against serde_json | |
+| `diff_sha256` | against sha2, whole and in pieces | |
+
+The HTTP/1.1 and HTTP/2 codecs and drivers have their own cargo-fuzz
+workspace, `crates/wafi-http/fuzz` (`fuzz_h1_request`, `fuzz_h1_response`,
+`fuzz_h1_chunked`, `fuzz_h1_server`, `fuzz_h2_frame`, `fuzz_hpack`,
+`fuzz_h2_server`, `fuzz_h2_client`, `fuzz_router_sse_simd`): run them
+there with `cargo +nightly fuzz run <target>`.
 
 The differential targets use the comparisons of `tools/compare`'s tests
 (`tools/compare/src/diff`). The deliberate differences are listed there and in

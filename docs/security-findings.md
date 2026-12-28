@@ -5,15 +5,14 @@ it was, how it was found, the fix and its regression test, and its status.
 The distilled rules and test-case catalog live in
 [security-practices.md](security-practices.md); process and differential-test
 lessons live in [engineering-lessons.md](engineering-lessons.md) and issues
-#91, #94, #110, #111. The fixes are on `security/hardening` (PR #99); `main`
-has them once it merges.
+#91, #94, #110, #111. The fixes are on `main` (`security/hardening` merged in PR #99).
 
 **Severity.** High: a crash or a wrong security decision reachable from a
 request. Medium: CPU or memory DoS, or wrong data. Low: a rare conformance
 gap or a hardening item. **Owner of open items:** the security machine (the
 other VM fixes security issues; performance work is this one's).
 
-**Status at 2026-12-28 (origin/security/hardening `7bfa289` and later):**
+**Status at 2026-12-28 (`main`):**
 every finding below is **fixed**, but for the low-severity ModSecurity
 conformance gaps listed under "Open".
 

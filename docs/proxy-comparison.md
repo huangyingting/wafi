@@ -5,6 +5,10 @@ WAF comparison of 2026-12-27, and why the numbers come out as they do. The
 evaluation's design and every scenario: [evaluation.md](evaluation.md). How to repeat every test: [proxy-benchmark.md](proxy-benchmark.md).
 The WAF engine on its own, against libmodsecurity and Coraza: [waf-comparison.md](waf-comparison.md).
 
+The builds measured here (`b432894` and earlier) predate WaFi's own HTTP
+types and HTTP/3, the compute pool and wafi-inspect, and the security
+fixes merged since; a re-run from `main` replaces these tables.
+
 ## The evaluation of 2026-12-28 (scripts/bench/eval/parallel.sh)
 
 wafi-gateway built from `b432894` (per-site presets, DNS, digests, TLS

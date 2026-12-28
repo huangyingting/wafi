@@ -300,7 +300,7 @@ crate it replaced in every measured case (AGENTS.md §2).
 2. **Emulate a numeric scheme in the existing code before writing kernels
    for it.** It took minutes, and settled which of seven schemes could ever
    be a default (#98).
-3. **Keep a numeric oracle in the loop** (`scripts/reference.py` →
+3. **Keep a numeric oracle in the loop** (`crates/wafi-guard/scripts/reference.py` →
    `tests/reference.rs`), so every speed change is also an accuracy check
    (#84).
 

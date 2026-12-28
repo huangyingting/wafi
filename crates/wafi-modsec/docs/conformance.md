@@ -1,5 +1,15 @@
 # CRS conformance
 
+> **In WaFi** this document is upstream's (zentinel-modsec 0.20.0); its
+> figures, commit and CI job names are upstream's. Here:
+> `scripts/crs-conformance.sh` pins CRS **v4.32.0** (`8721d76`); every one of
+> the 5463 judgeable stages passes, none is skipped (`EXPECTED_SKIPS_MAX` is
+> 0), and the harness runs all five phases (response rules and the logging
+> phase included). CI job: `waf-conformance`. To bump the release, change
+> `PINNED` in the script and `MIN_PASSING` in `tests/crs_conformance.rs`
+> together (`scripts/crs-conformance.sh <tag>` reports first). The rules for
+> reading a count change below still apply.
+
 The OWASP CRS ships a regression corpus: YAML files under
 `tests/regression/tests/`, one per rule, each stage pairing a request with the
 rule IDs that must (`expect_ids`) or must not (`no_expect_ids`) appear in the

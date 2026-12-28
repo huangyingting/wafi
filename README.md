@@ -1,9 +1,16 @@
 # WaFi
 
-WaFi serves open-source LLMs from Azure Spot GPU VMs spread across several
-Asian regions and several Microsoft Entra tenants. A fixed, non-Spot gateway VM
-terminates client traffic, routes requests to healthy nodes, records usage, and
-keeps capacity available by restarting or replacing evicted Spot VMs.
+WaFi is a self-built gateway in Rust: a reverse proxy with a
+ModSecurity-compatible WAF running the OWASP CRS, automatic TLS, edge
+protection (rate limits, bots, an XDP packet filter), auth, an
+OpenAI-compatible LLM API with a prompt-injection classifier, and
+proxy-wasm plugins. Its HTTP/1.1, HTTP/2 and HTTP/3 stack, WAF engine and
+the parsers on the request path are its own code.
+
+It began as Fleet, which serves open-source LLMs from Azure Spot GPU VMs
+across several Asian regions and Microsoft Entra tenants: a fixed gateway VM
+terminates client traffic, routes requests to healthy nodes, records usage,
+and restarts or replaces evicted Spot VMs. That deployment:
 
 ```
 clients ── HTTPS ──▶ gateway VM (on-demand)
@@ -19,8 +26,11 @@ clients ── HTTPS ──▶ gateway VM (on-demand)
 
 | Path | Contents |
 | --- | --- |
-| `crates/wafi-common` | Shared protocol types between gateway, controller, and node agent |
-| `crates/wafi-core` | Gateway core: reverse proxy and WAF, TLS and certificates, edge protection, XDP, extension API |
+| `crates/wafi-common` | In-house replacements of third-party crates (codecs, cache, metrics, YAML, Unicode, SIMD selection) and the types shared by gateway, controller and node agent |
+| `crates/wafi-core` | Gateway core: reverse proxy and WAF glue, TLS and certificates, edge protection, XDP, extension API |
+| `crates/wafi-http-types`, `crates/wafi-http` | The HTTP message model; HTTP/1.1, HTTP/2 and HTTP/3 codecs, servers and clients, router, URL parser, WebSocket, SSE |
+| `crates/wafi-modsec` | The WAF engine: SecLang, ModSecurity v3 semantics, libinjection port |
+| `crates/wafi-inspect`, `crates/wafi-runtime` | Request analysis (parse once, inspect in stages); the compute scheduler for CPU-heavy checks |
 | `crates/wafi-auth` | Gateway module: API keys, OAuth / OpenID Connect, Entra ID |
 | `crates/wafi-llm` | Gateway module: OpenAI-compatible LLM API, model routing, quotas, prompt protection |
 | `crates/wafi-wasm` | Gateway module: proxy-wasm plugins (Envoy / Istio ABI) in a WebAssembly sandbox |
@@ -30,6 +40,7 @@ clients ── HTTPS ──▶ gateway VM (on-demand)
 | `crates/wafi-node-agent` | Eviction notices, readiness, heartbeats |
 | `crates/wafi-guard` | Pure-Rust DeBERTa inference for the gateway's prompt-injection classifier |
 | `crates/wafi-mock-llm` | OpenAI-compatible simulator used until vLLM is deployed |
+| `tools/compare`, `fuzz/` | Differential tests and benchmarks against the replaced crates; fuzz targets |
 | `actuator/` | Per-tenant Azure Function (Python) that owns all VM power actions |
 | `infra/` | Bicep for the gateway, actuators, and Spot node groups |
 | `deploy/` | WAF tuning, systemd units, node cloud-init, environments |
@@ -47,7 +58,8 @@ against nginx and Caddy: [performance tuning](docs/performance-tuning.md).
 Which Azure VM sizes to run on, and the CPU instructions each gives WaFi:
 [choosing Azure VM sizes](docs/azure-vm-sizes.md). How the in-house code is
 proved correct, safe and fast (conformance suites, differential tests,
-fuzzing, quiet-VM benchmarks): [testing](docs/testing.md).
+fuzzing, quiet-VM benchmarks): [testing](docs/testing.md). Guidelines for
+working on it and an index of the other documents: [AGENTS.md](AGENTS.md).
 
 Development:
 

@@ -23,7 +23,7 @@ The core fixes the order, so a module cannot skip a security stage:
 | 4 | WAF on the request line and headers | core |
 | 5 | `forward_auth` (an external service, so after the WAF) | core |
 | 6 | Request filters, in order | [`Filter`](../crates/wafi-core/src/ext.rs)s (plugins) |
-| 7 | The site: proxy or files (WAF on the body), or a module's [`SiteHandler`](../crates/wafi-core/src/ext.rs) | core or module |
+| 7 | The site: proxy or files (the body checks: WAF, JSON Schema, antivirus, API description), or a module's [`SiteHandler`](../crates/wafi-core/src/ext.rs) | core or module |
 | 8 | Response filters, in reverse order | `Filter`s |
 
 Refusals at stages 2–3 are audited, counted toward automatic bans when they

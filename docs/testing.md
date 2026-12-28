@@ -131,7 +131,7 @@ main `Cargo.lock`.
   input, edited valid input, and edge cases.
 - **Agreement:** results and errors must agree, apart from deliberate
   differences. Those are listed with their reasons in each test file's
-  module documentation. A README collecting them is *in progress*.
+  module documentation, and are collected in tools/compare/README.md.
 - **SIMD levels:** tests of SIMD code run at every level the CPU has.
 
 The benchmarks in `tools/compare/benches/` compare speed. *In progress:* more
@@ -253,7 +253,7 @@ The rules (the checklist in [performance tuning](performance-tuning.md)):
   test (dudect), and the differential tests at twenty times the inputs
   with a new seed each night.
 
-Local runs of the same gates on the build VM: docs/build-and-rigs.md.
+Local runs of the same gates on the build VM: docs/build-and-rigs.md. Since the repository became private (2026-12-28) the workflows do not start until the account's Actions billing is fixed; until then the build VM's gates are the gate.
 
 ## 7. What the tests found (2026-12-25 → 28)
 

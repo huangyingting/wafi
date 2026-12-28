@@ -1,4 +1,8 @@
-# Architecture
+# Architecture of the Fleet LLM service
+
+How the Fleet deployment (gateway VM, controller, actuators, Spot GPU
+nodes) fits together. The gateway's internals: [http-architecture.md](http-architecture.md),
+[performance-architecture.md](performance-architecture.md), [extensions.md](extensions.md).
 
 WaFi serves OpenAI-compatible LLM APIs from Azure Spot VMs in several Asian
 regions and several Microsoft Entra tenants. Spot capacity disappears without

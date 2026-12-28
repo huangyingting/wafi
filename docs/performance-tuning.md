@@ -10,6 +10,11 @@ and teach as much.
 
 Results and raw data: `bench-results/`. Scripts: `scripts/bench/`.
 
+Written 2026-12-24, when the gateway still used hyper, h2, reqwest and the
+`http` crate; the lessons name the code as it was then. The HTTP stack has
+since been replaced by WaFi's own (docs/http-architecture.md), and the
+current measurements are in docs/proxy-comparison.md.
+
 ## 0. The bench
 
 | Machine | Role | Size |
@@ -434,7 +439,7 @@ All numbers below were measured on the same Linux x86_64 host with strict
 CPU pinning (`taskset`):
 
 * **Cores 6–7:** `bench_backend` (fixed 1 KB / 16 KB HTTP/1.1 origin)
-* **Cores 2–3:** proxy under test (`WAFI_WORKERS=2`, `per_core_runtime = true`
+* **Cores 2–3:** proxy under test (pinned with `taskset` to two cores, so `per_core_runtime = true` starts two runtimes
   vs `nginx 1.24.0` with `worker_processes 2; worker_cpu_affinity 00000100 00001000; reuseport`)
 * **Cores 0, 1, 4, 5:** load generator (`wrk` / `h2load`)
 * **Symbols without bias:** `Cargo.toml` sets `strip = true` in release;

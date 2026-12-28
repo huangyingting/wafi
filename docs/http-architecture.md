@@ -19,7 +19,7 @@ comparison workspaces that need the originals (`http1`, `http-orig`).
 ```
         ┌──────────────────────────────────────────────────────────────┐
   L4    │ router (Router, handlers, extractors, layers)                │  wafi-http::router
-        │   one Service: http::Request<Body> -> http::Response<Body>   │
+        │   one Service: Request<Body> -> Response<Body>              │
         ├──────────────────────────────────────────────────────────────┤
   L3    │ server drivers          │ client drivers + pool              │  wafi-http::server::{h1,h2,h3}
         │ h1   h2   h3            │ h1   h2                            │  wafi-http::client::{h1,h2}
@@ -51,8 +51,8 @@ comparison workspaces that need the originals (`http1`, `http-orig`).
 
 ## The rules that make it coherent
 
-1. **One message model.** h1, h2 and h3 produce `http::Request<Body>` and
-   consume `http::Response<Body>` (L0). The router, the WAF
+1. **One message model.** h1, h2 and h3 produce `Request<Body>` and
+   consume `Response<Body>` (L0). The router, the WAF
    (`wafi-core/src/waf.rs`), the proxy and the plugins never branch on the
    wire version for semantics.
 2. **One set of semantic checks (L2).** Field-name and field-value rules,

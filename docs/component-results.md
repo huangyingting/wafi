@@ -4,7 +4,7 @@ What each replacement of AGENTS.md §2 measured, why the reference was
 faster where it was, and what was taken from it. The stories with every
 step are GitHub issues #84–#100 (index #97); the reproducible benchmarks
 are in `tools/compare` (instruction gate: `scripts/bench/callgrind-check.sh`).
-Numbers are from 2026-12-25/26, interleaved runs on quiet Azure Spot VMs
+Numbers are from 2026-12-25 to 28, interleaved runs on quiet Azure Spot VMs
 unless noted (method: performance-practices.md §2).
 
 ## wafi-common: codecs, LRU cache, metrics, tools

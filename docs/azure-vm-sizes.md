@@ -170,7 +170,7 @@ Start-up, including the calibration that picks these paths (model load,
 
 The extra calibration for these paths made start-up slower on Arm (from
 0.42 s on Cobalt and 0.62 s on Altra) and on Emerald Rapids (from 1.42 s).
-Reducing it is in progress.
+Start-up time is open in #120.
 
 Still to measure: Granite Rapids (Dsv7), Cobalt 200 (Dpsv7), Ice Lake on a
 quiet VM, and throughput per dollar from these figures and current Spot and
