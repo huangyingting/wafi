@@ -378,6 +378,24 @@ pub struct Product {
 
 static PRODUCT: OnceLock<Product> = OnceLock::new();
 
+static RELEASE_MEMORY: OnceLock<fn()> = OnceLock::new();
+
+/// Register how to hand freed memory back to the system: the binary owns the
+/// global allocator, the core does not. Later calls are ignored.
+pub fn set_memory_release(release: fn()) {
+    let _ = RELEASE_MEMORY.set(release);
+}
+
+/// Hand freed memory back to the system, after work that freed much of it on
+/// threads now gone (loading WAF rules prepares them on several threads,
+/// whose freed scratch memory the allocator otherwise keeps). Does nothing
+/// unless the binary registered a way ([`set_memory_release`]).
+pub fn release_memory() {
+    if let Some(release) = RELEASE_MEMORY.get() {
+        release();
+    }
+}
+
 /// Register the product's modules (once, before loading configuration).
 /// Later calls are ignored.
 pub fn install(product: Product) {

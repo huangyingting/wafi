@@ -507,6 +507,16 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
 
 async fn serve(path: PathBuf) -> anyhow::Result<()> {
     use crate::handoff;
+    // aws-lc seeds its random number generator on first use, from CPU
+    // jitter entropy: about 40 ms of hashing, which the first TLS handshake
+    // paid (its key share and nonces), so the gateway answered its first
+    // client 40 ms late. Seed it now, on a thread of its own, while the
+    // configuration and the rules load; a handshake that comes sooner
+    // waits for the same seeding, never longer than before.
+    std::thread::spawn(|| {
+        let mut seed = [0u8; 32];
+        let _ = aws_lc_rs::rand::fill(&mut seed);
+    });
     wafi_common::util::init_logging();
     let config = Config::load(&path)?;
     let admin_token = wafi_common::util::read_secret(&config.admin_token_file)?;
@@ -572,6 +582,9 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         }
     };
 
+    // Start-up is done: what it freed goes back to the system now, before
+    // the listeners take traffic (crate::ext::release_memory).
+    crate::ext::release_memory();
     tracing::info!(listen = %config.listen, admin = %config.admin_listen, "gateway started");
     let admin_listener = tokio::net::TcpListener::from_std(admin)?;
     let admin_app = admin_router(gw.clone());

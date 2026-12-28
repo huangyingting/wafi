@@ -164,6 +164,10 @@ impl Waf {
         }
         let engine = ModSecurity::from_string(&directives)
             .map_err(|e| anyhow::anyhow!("loading WAF rules: {e}"))?;
+        // The rules were prepared on several threads; what they freed stays
+        // with the allocator until handed back (16 MiB of resident memory
+        // with CRS).
+        crate::ext::release_memory();
         // The persistent collections (IP, SESSION, ...) outlive a rule
         // reload: every engine this process loads keeps them in one store,
         // made with the first rule set's SecCollectionTimeout.
