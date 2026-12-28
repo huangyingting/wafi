@@ -61,11 +61,11 @@ pub fn default_connector_with_policy(
     write_timeout: Option<Duration>,
 ) -> anyhow::Result<crate::upstream_pool::Connector> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;
+    let verifier = wafi_http::verifier::platform()?;
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     Ok(connector(tls, connect_timeout)
         .with_pool_policy(pool)
@@ -219,10 +219,10 @@ fn build(
         );
         builder.with_root_certificates(roots)
     } else {
-        let verifier = rustls_platform_verifier::Verifier::new(provider)?;
+        let verifier = wafi_http::verifier::platform()?;
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_custom_certificate_verifier(verifier)
     };
     let tls = if settings.cert_file.is_some() {
         let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)

@@ -355,11 +355,11 @@ fn h2_client() -> anyhow::Result<wafi_http::h2::client::H2Client> {
         return Ok(client.clone());
     }
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;
+    let verifier = wafi_http::verifier::platform()?;
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let cfg = wafi_http::h2::client::H2ClientConfig {
