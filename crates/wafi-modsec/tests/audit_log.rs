@@ -6540,7 +6540,9 @@ fn pass33_audit_redaction_regressions() {
     );
     let waf = ModSecurity::from_string(&rules).unwrap();
 
-    let cases: Vec<(&str, Vec<&str>, Vec<u8>, Vec<u8>)> = vec![
+    // (name, headers, body, what the audit log must not contain)
+    type Case<'a> = (&'a str, Vec<&'a str>, Vec<u8>, Vec<u8>);
+    let cases: Vec<Case> = vec![
         // Alert 2: unclosed quote shadowing quoted boundary / folded JSON CT
         (
             "A33-2-mp: unclosed quote before quoted boundary in audit redaction",
