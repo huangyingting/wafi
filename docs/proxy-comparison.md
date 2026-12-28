@@ -7,75 +7,76 @@ The WAF engine on its own, against libmodsecurity and Coraza: [waf-comparison.md
 
 ## The evaluation of 2026-12-28 (scripts/bench/eval/parallel.sh)
 
-**Possibly contaminated: being re-run.** A first attempt of this run was
-killed at 03:09 UTC; its scenario scripts survived their parent and kept
-driving rigs 2–6 (a second load and engine switches) until 05:17, through
-the whole of the run below (03:20–04:20). Throughput, latency and CPU rows
-are suspect; verdict counts less so. parallel.sh now runs each rig's group
-in its own process group, kills it on exit and refuses a busy rig; the
-clean re-run replaces this section.
-
-wafi-gateway built from `4979720` (before the per-site presets `b96b40e`, a
-0.5–3.7% instruction change on WAF requests); 21 scenarios over 5 leased
-rigs (Xeon 8370C; proxy D4s_v5), each scenario running every engine on one
-rig. Rig calibration spread: 88–100%. Scorecard tally (WaFi within 5% of the
-best counts as a tie):
+wafi-gateway built from `b432894` (per-site presets, DNS, digests, TLS
+resumption); 25 scenarios on 4 leased rigs (Xeon 8370C, proxy D4s_v5),
+06:01–07:25 UTC, each scenario running every engine on one rig;
+calibration spread 85–101k req/s. h2mix and waffled were re-run on a fifth
+rig (07:28–08:10): h2mix because a misdirected profiling load hit its rig,
+waffled because of a runner bug. The rules of every CRS engine include
+modsecurity.conf-recommended's body checks 200002–200004 (an earlier run
+lacked them for WaFi, nginx and Caddy while Envoy had them; a run before
+that was spoilt by orphaned scenario scripts, see engineering-lessons.md
+§3 item 17). Results: `~/wafi-work/reports/eval/clean-20261228/`.
+Scorecard tally (WaFi within 5% of the best counts as a tie):
 
 | axis | WaFi leads | ties | trails |
 | --- | ---: | ---: | ---: |
-| performance | 21 | 7 | 4 |
-| WAF efficacy (same CRS everywhere) | 2 | 46 | 7 |
-| protocol correctness | 1 | 5 | 0 |
-| operations | 5 | 2 | 3 |
-| resilience | 9 | 9 | 5 |
+| performance | 19 | 8 | 5 |
+| WAF efficacy (same CRS everywhere) | 2 | 50 | 5 |
+| protocol correctness | 4 | 9 | 0 |
+| operations | 4 | 2 | 4 |
+| resilience | 8 | 12 | 11 |
 
 Headline rows:
 
 | | WaFi | nginx | HAProxy | Envoy | Caddy |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| SLO capacity, production mix, p99 ≤ 10 ms (req/s) | **58,196** | 46,557 | 46,557 | 19,071 | 12,206 |
+| SLO capacity, production mix, p99 ≤ 10 ms (req/s) | **58,196** | 46,557 | **58,196** | 19,071 | 12,206 |
 | same with the WAF, CRS PL1, p99 ≤ 50 ms | **6,163** | 0 | – | 0 | 0 |
-| HTTP/2 mix, p99 ≤ 10 ms | **90,931** | 58,196 | **90,931** | 23,838 | 6,250 |
-| HTTP/2 mix with the WAF, p99 ≤ 50 ms | **22,171** | 976 | – | 0 | 781 |
-| small requests' p99 beside large bodies, WAF (ms) | **2.7** | 593 | – | 11,592 | 56 |
-| full TLS handshakes/s, 512 clients | **10,754** | 5,746 | 4,792 | 7,618 | 4,082 |
+| HTTP/2 mix, p99 ≤ 10 ms | **72,745** | 46,557 | **72,745** | 19,071 | 6,250 |
+| HTTP/2 mix with the WAF, p99 ≤ 50 ms | **17,737** | 500 | – | 0 | 781 |
+| HTTP/1.1 1 KiB on one core (req/s) | **42,395** | 38,458 | 38,289 | 13,145 | 5,932 |
+| small requests' p99 beside large bodies, WAF (ms) | **3.2** | 10,281 | – | 1,827 | 52 |
+| full TLS handshakes/s, 512 clients | **11,060** | 5,746 | 4,818 | 7,737 | 4,058 |
 | sessions resumed | **99.7%** | 99.6% | 99.5% | 99.6% | 99.4% |
-| proxy CPU a full handshake (µs) | **352** | 675 | 795 | 502 | 964 |
+| proxy CPU a full handshake (µs) | **343** | 663 | 798 | 495 | 974 |
 | h2spec strict, cases failed (of 147) | **0** | 26 | **0** | 12 | 4 |
 | smuggling probes refused (of 44); desyncs | **42**; 0 | 36; 0 | 31; 0 | 40; 0 | 30; 0 |
-| failed requests across two reloads under load | **0** | 277 | 278 | n/a | n/a |
-| failed requests across a rule update | **0** | 63 | – | – | – |
-| idle memory with the full CRS (MiB) | **98** | 334 | – | 387 | **98** |
-| legitimate requests served during body attacks (of 100/s; worst of 6) | **99** | 0 | – | 0 | 36 |
-| cost per billion requests at SLO, Spot (US$) | **0.21** | 0.27 | 0.27 | 0.65 | 1.01 |
+| smuggler (exhaustive): mutations forwarded; desyncs | **2**; 0 | 587; 0 | 11; 0 | 3; 0 | 276; 0 |
+| h3spec, cases failed (of 86) | **18** | no HTTP/3 | 26 | 27 | 25 |
+| WebSocket (Autobahn, 475 cases), failed | **0** | **0** | **0** | **0** | **0** |
+| failed requests across two reloads under load | **0** | 316 | 276 | n/a | n/a |
+| failed requests across a rule update | **0** | 62 | – | – | – |
+| idle memory with the full CRS (MiB) | 103 | 335 | – | 386 | **98** |
+| legitimate requests served during body attacks (of 100/s; worst of 6) | **100** | 0 | – | 0 | 33 |
+| cost per billion requests at SLO, Spot (US$) | **0.21** | 0.27 | **0.21** | 0.65 | 1.01 |
 
-WAF efficacy, the same CRS 4.32 at PL1 (Envoy's Coraza filter: CRS 4.14).
-Caveat found afterwards (E14): the bench rules of WaFi, nginx and Caddy
-lacked modsecurity.conf-recommended's request body checks (200002–200004),
-which Envoy's filter loads; `waf.conf.in` has them since, and the next run
-(issue #123) measures every engine with them:
+WAF efficacy, the same CRS 4.32 at PL1 with the body checks (Envoy's Coraza
+filter: CRS 4.14):
 
 | | WaFi | nginx + ModSecurity | Envoy + Coraza | Caddy + Coraza |
 | --- | ---: | ---: | ---: | ---: |
-| BlazeHTTP attacks blocked | 78.42% | 78.42% | 77.51% | **80.70%** |
-| BlazeHTTP benign blocked | 15.09% | **14.99%** | 16.57% | 15.11% |
-| BlazeHTTP average ms a request | **10.9** | 59.8 | 83.5 | 169 |
-| evasions reaching the backend (of 165) | **5** | 21 | 12 | **5** |
-| PayloadsAllTheThings/SecLists payloads stopped | **58.3%** | 57.9% | 53.4% | **58.3%** |
+| BlazeHTTP attacks blocked | 78.12% | 78.12% | 77.51% | **80.55%** |
+| BlazeHTTP benign blocked | 15.05% | **14.98%** | 16.58% | 15.11% |
+| BlazeHTTP average ms a request | **10.1** | 57.2 | 75.9 | 164 |
+| evasions reaching the backend (of 165) | **5** | 6 | 11 | **5** |
+| WAFFLED parsing-discrepancy requests parsed with the payload (of 32) | **0** | 4 | **0** | **0** |
+| PayloadsAllTheThings/SecLists payloads stopped | **59.8%** | 58.9% | 53.4% | **59.8%** |
+| XML payloads stopped | **89.2%** | 63.7% | 61.8% | **89.2%** |
 | CVE PoCs stopped (of 35) | **32** | **32** | 28 | **32** |
 | CSIC 2010 anomalous stopped / normal blocked | **35.5%** / 4.8% | **35.5%** / 4.8% | 28.8% / **0%** | **35.5%** / 4.8% |
+| nemesida waf-bypass tests let through (of 6,810) | **1,762** | 1,772 | 2,726 | 1,766 |
+| HttpParamsDataset attacks stopped / normal blocked | **98.5%** / 0 | **98.5%** / 0 | 98.4% / 2 | **98.5%** / 0 |
 
 With the same rules, detection is the rule set's: the engines tie within a
-point. WaFi's lead is everything around the rules: the same verdicts at 5–15×
-the throughput, no head-of-line blocking, and fewer evasions (body formats
-and encodings the others leave uninspected).
+point or two. WaFi's lead is everything around the rules: the same verdicts
+at 5–15× the throughput, no head-of-line blocking, and body formats and
+encodings parsed where the others leave them uninspected.
 
-CRS tuned for APIs (E11: PUT, PATCH, DELETE, text/plain, x-ndjson, graphql
-allowed): WaFi blocks 74.47% of attacks against nginx's 74.32%; benign
-blocked 11.18% with WaFi's default (bodies of no processor's type parsed into
-ARGS, fail-closed), **8.40% with `SecRequestBodyUnknownArgs Off`** (v3's
-handling), nginx 8.29%. What remains of the gap is explained sample by sample
-in [evaluation.md](evaluation.md) (E11 follow-up).
+CRS tuned for APIs (E11): WaFi blocks 74.16% of attacks against nginx's
+74.01%; benign blocked 11.14% with WaFi's default (bodies of no processor's
+type parsed into ARGS, fail-closed), **8.36% with `SecRequestBodyUnknownArgs
+Off`**, nginx 8.29% (sample by sample in [evaluation.md](evaluation.md)).
 
 **Beyond CRS** (rig 7, 2026-12-28; WaFi and nginx at CRS PL1 as above):
 
@@ -97,22 +98,23 @@ traffic and misses much, including every Log4Shell variant. How each works
 and what WaFi takes from them: [waf-competitors.md](waf-competitors.md).
 
 **Where WaFi does not lead in this run:**
-- Memory per idle TLS connection: 16.6–17.2 KiB against nginx's 14.9–16.1 and
-  HAProxy's 15.4–15.9 (Envoy 21, Caddy 42–49).
-- Hyperthreading gain: 1.34 against nginx's 1.64, as WaFi's single core
-  already does more (39,104 against 32,285 requests/s on one core).
-- Start-up (48 ms against nginx's 36 ms) and reload command time (0.90 s
-  against 0.74 s), though no request fails across WaFi's reloads.
-- An upstream that stops answering (blackhole): 2.6% of requests failed
-  against nginx's 0.9%; when it flaps, every engine but HAProxy (which
-  retries on another connection) fails the requests sent to it.
+- Memory per idle TLS connection: 16.7–17.2 KiB against nginx's 14.9–16.1
+  and HAProxy's 15.4–15.9 (Envoy 21, Caddy 44–48).
+- Hyperthreading gain and 2-core scaling: WaFi's single core already does
+  more (42,395 against 38,458 req/s), so the ratios are lower.
+- Start-up (48 ms against nginx's 37 ms) and reload command time (0.89 s
+  against 0.70 s), though no request fails across WaFi's reloads.
+- An upstream that stops answering (blackhole): 3.5% of requests failed
+  against nginx's 0%; when it flaps, every engine but HAProxy (which
+  retries on another connection) fails the requests sent to it; errors p99
+  5.9 ms against 1.8–2.9 (issue #120).
+- During slowhttptest attacks legitimate p99 is 2.4–3.1 ms against the best
+  2.2–2.4 (all engines keep 99–100% of the traffic).
 - BlazeHTTP at PL4: Caddy + Coraza blocks fewer benign requests (45.6%
-  against WaFi's 49.2% and nginx's 49.3%), detecting 94.4% against 95.1%.
-- XML payloads (E9): 9.8% on every CRS engine; Envoy's older CRS 4.14 stops
-  61.8%. A rule-set difference to look into.
-- LLM streams: 1,000 concurrent streams add 28 ms to TTFT p99 at 3.7 cores;
+  against WaFi's 49.1%), detecting 94.2% against 94.4%.
+- LLM streams: 1,000 concurrent streams add 24 ms to TTFT p99 at 3.6 cores;
   at 4,000 the mock upstream and clients fail even without the gateway, so
-  that row measures the rig.
+  that row measures the rig (issue #121).
 
 ## The comparison of 2026-12-27
 
