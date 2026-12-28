@@ -36,6 +36,11 @@ sed "s|@CRS@|/opt/bench/coreruleset|" "$HERE/waf.conf.in" > /etc/bench/waf.conf
 # 900005) and an inbound anomaly threshold of 1, so any matching rule blocks.
 ACC='SecAction "id:900005,phase:1,nolog,pass,ctl:ruleRemoveById=910000,setvar:tx.blocking_paranoia_level=4,setvar:tx.crs_validate_utf8_encoding=1,setvar:tx.arg_name_length=100,setvar:tx.arg_length=400,setvar:tx.total_arg_length=64000,setvar:tx.max_num_args=255,setvar:tx.max_file_size=64100,setvar:tx.combined_file_sizes=65535,setvar:tx.inbound_anomaly_score_threshold=1"'
 awk -v acc="$ACC" '/^Include .*crs-setup/ { print acc } { print }' /etc/bench/waf.conf > /etc/bench/waf-acc.conf
+# The paranoia level 4 variants (*-pl4, eval/blazehttp.sh): the same rules at
+# paranoia level 4 with CRS's default anomaly threshold (5), as a deployment
+# would run them, and as BlazeHTTP's published "ModSecurity PARANOIA 4".
+PL4='SecAction "id:900006,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=4"'
+awk -v pl4="$PL4" '/^Include .*crs-setup/ { print pl4 } { print }' /etc/bench/waf.conf > /etc/bench/waf-pl4.conf
 
 # --- wafi-gateway ----------------------------------------------------------
 install -m 0755 "$HERE/wafi-gateway" /usr/local/bin/wafi-gateway
@@ -64,7 +69,8 @@ CONF
 { base; printf '[waf]\nmode = "block"\nrules = ["/etc/bench/waf.conf"]\n[[sites]]\nkind = "proxy"\nupstreams = ["http://%s"]\n' $UP; } \
   > /etc/bench/wafi-waf.toml
 sed 's|/etc/bench/waf.conf|/etc/bench/waf-acc.conf|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-acc.toml
-for f in wafi wafi-waf wafi-acc; do wafi-gateway check --config /etc/bench/$f.toml > /dev/null; done
+sed 's|/etc/bench/waf.conf|/etc/bench/waf-pl4.conf|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-pl4.toml
+for f in wafi wafi-waf wafi-acc wafi-pl4; do wafi-gateway check --config /etc/bench/$f.toml > /dev/null; done
 
 # --- nginx (+ ModSecurity v3) ----------------------------------------------
 nginx_conf() { # the WAF lines, or nothing
@@ -100,6 +106,7 @@ CONF
 nginx_conf "" > /etc/bench/nginx.conf
 nginx_conf "modsecurity on; modsecurity_rules_file /etc/bench/waf.conf;" > /etc/bench/nginx-waf.conf
 nginx_conf "modsecurity on; modsecurity_rules_file /etc/bench/waf-acc.conf;" > /etc/bench/nginx-acc.conf
+nginx_conf "modsecurity on; modsecurity_rules_file /etc/bench/waf-pl4.conf;" > /etc/bench/nginx-pl4.conf
 nginx -t -c /etc/bench/nginx-waf.conf 2>&1 | tail -1
 
 # --- HAProxy -----------------------------------------------------------------
@@ -210,6 +217,7 @@ WASM
 }
 envoy_conf "$(coraza_filter)" > /etc/bench/envoy-waf.yaml
 envoy_conf "$(coraza_filter "\"${ACC//\"/\\\"}\",")" > /etc/bench/envoy-acc.yaml
+envoy_conf "$(coraza_filter "\"${PL4//\"/\\\"}\",")" > /etc/bench/envoy-pl4.yaml
 
 # --- Caddy built with coraza-caddy -------------------------------------------
 if [ ! -x /usr/local/bin/caddy ]; then
@@ -251,6 +259,7 @@ cat > /etc/bench/Caddyfile-waf <<CONF
 CONF
 
 sed 's|/etc/bench/waf.conf|/etc/bench/waf-acc.conf|' /etc/bench/Caddyfile-waf > /etc/bench/Caddyfile-acc
+sed 's|/etc/bench/waf.conf|/etc/bench/waf-pl4.conf|' /etc/bench/Caddyfile-waf > /etc/bench/Caddyfile-pl4
 
 # CRS 3.3, the base of Azure's DRS 2.1 (accuracy.sh VARIANT=acc33): when
 # setup.sh copied a CRS 3 release here (CRS3=<release dir>), the accuracy

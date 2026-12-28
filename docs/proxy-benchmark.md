@@ -35,7 +35,7 @@ repeat any close result with both engines on one rig.
 | --- | --- |
 | proxy | Standard_D4s_v5 (4 vCPU, Xeon 8370C Ice Lake), Ubuntu 24.04 |
 | client | Standard_D16s_v5: wrk, wrk2, h2load, slowhttptest, h2attack, go-ftw |
-| backend | Standard_D8s_v5: nginx serving fixed bodies; `slow.go` for `/slow` and `/upload` |
+| backend | Standard_D8s_v5: nginx serving fixed bodies; `slow.go` for `/slow`, `/upload`, `/flaky?pct=` (503 for that share of requests) and `/count` (requests `/flaky` saw since the last call) |
 | TLS | TLS 1.3 only, ECDSA P-256, the same certificate for every proxy |
 | engines | wafi-gateway (this repo); nginx 1.24 and HAProxy 2.8 (Ubuntu); Envoy 1.40 (release); Caddy 2.11 (xcaddy) |
 | WAFs | wafi-modsec; nginx + libmodsecurity 3.0.12 (Ubuntu); Caddy + coraza-caddy 2.7 (Coraza 3.8); Envoy + coraza-proxy-wasm (Coraza 3.3, its own CRS 4.14) |
@@ -119,6 +119,11 @@ Each WAF runs its `-acc` variant:
 - an inbound anomaly threshold of 1, so any matching rule blocks.
 
 Each WAF is tested against the corpus of the CRS version it loads.
+
+Besides `-waf` (paranoia level 1) and `-acc`, every WAF has a `-pl4`
+variant: the benchmark's rules at paranoia level 4 with CRS's default
+anomaly threshold (5), as a deployment would run them at that level (used
+by the evaluation suite's BlazeHTTP scenario, docs/evaluation.md E7).
 
 | Result | Meaning |
 | --- | --- |

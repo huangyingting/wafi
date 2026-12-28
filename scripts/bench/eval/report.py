@@ -164,6 +164,40 @@ def main():
         card.table("1. Performance", "P3 head-of-line isolation: small requests' p99 through the WAF",
                    [("alone", hol.get("alone", {})), ("beside large bodies", hol.get("loaded", {}))], "ms", False, "hol.jsonl")
 
+    h2cap = {base(r["engine"]) + ("+WAF" if r["engine"].endswith("-waf") else ""): r["capacity_rps"]
+             for r in load(run, "h2mix.jsonl") if r.get("kind") == "capacity"}
+    if h2cap:
+        rows = [("plain proxy (p99 ≤ 10 ms)", {e: h2cap[e] for e in ORDER if e in h2cap})]
+        if any(k.endswith("+WAF") for k in h2cap):
+            rows.append(("with WAF (p99 ≤ 50 ms)", {e: h2cap[e + "+WAF"] for e in ORDER if e + "+WAF" in h2cap}))
+        card.table("1. Performance", "P1/P2 SLO capacity over HTTP/2 (the mix's GET requests)", rows,
+                   "requests/s", True, "h2mix.jsonl")
+    res = collections.defaultdict(dict)
+    for r in load(run, "resume.jsonl"):
+        e, n = base(r["engine"]), r["clients"]
+        res[f"{n} clients: full handshakes a second"][e] = r.get("full_per_s")
+        res[f"{n} clients: resumed connections a second"][e] = r.get("resumed_per_s")
+        res[f"{n} clients: sessions resumed %"][e] = round(100 * r["resumed_share"], 1) if r.get("resumed_share") is not None else None
+        res[f"{n} clients: proxy CPU µs a full handshake"][e] = r.get("cpu_us_full")
+        res[f"{n} clients: proxy CPU µs a resumed one"][e] = r.get("cpu_us_resumed")
+    if res:
+        lower = lambda label: "CPU" in label
+        card.table("1. Performance", "P4 connection churn and TLS 1.3 resumption",
+                   [(k, v) for k, v in sorted(res.items()) if not lower(k)], "as labelled", True, "resume.jsonl")
+        card.table("1. Performance", "P4 proxy CPU a new connection",
+                   [(k, v) for k, v in sorted(res.items()) if lower(k)], "µs", False, "resume.jsonl")
+    cn = collections.defaultdict(dict)
+    for r in load(run, "conns.jsonl"):
+        if r.get("kib_per_conn") is None:
+            continue
+        e, n = base(r["engine"]), f"{r['n']:,}"
+        cn[f"{n} connections: KiB a connection"][e] = r["kib_per_conn"]
+        cn[f"{n} connections: handshake p99 ms"][e] = r["handshake_p99_ms"]
+        cn[f"{n} connections: first response p99 ms"][e] = r["first_response_p99_ms"]
+    if cn:
+        card.table("1. Performance", "P5 many idle keep-alive connections (TLS)", sorted(cn.items()),
+                   "as labelled", False, "conns.jsonl")
+
     # 2. WAF efficacy
     # (Only the benchmark variants: paranoia.sh adds its levels' runs here too.)
     gtw = {base(r["engine"]): r for r in load(run, "gotestwaf.jsonl") if r["engine"].endswith("-waf")}
@@ -203,6 +237,26 @@ def main():
         ], "of 165", True, "evasion-summary.jsonl",
             "Carriers refused outright (benign 403) are detections only in name: " +
             ", ".join(f"{e} {c['carrier']}" for e, c in ev.items()))
+
+    bz = [r for r in load(run, "blazehttp.jsonl") if r.get("kind") == "blazehttp" and r.get("mode") == "block403"]
+    if bz:
+        rows = []
+        for level, tag in (("PL1", "-waf"), ("PL4", "-pl4")):
+            got = {base(r["engine"]): r for r in bz if r["engine"].endswith(tag)}
+            if got:
+                rows += [(f"{level} attacks blocked %", {e: r["detection_pct"] for e, r in got.items()}),
+                         (f"{level} benign passed %", {e: round(100 - r["fp_pct"], 2) for e, r in got.items()}),
+                         (f"{level} accuracy %", {e: r["accuracy_pct"] for e, r in got.items()})]
+        card.table("2. WAF efficacy", "E7 BlazeHTTP (658 attacks, 33,219 benign requests; judged by 403)", rows,
+                   "%", True, "blazehttp.jsonl",
+                   "Host: bench.test; the official binary's probe-calibrated results are in the file too")
+        fp = []
+        for level, tag in (("PL1", "-waf"), ("PL4", "-pl4")):
+            got = {base(r["engine"]): r for r in bz if r["engine"].endswith(tag)}
+            if got:
+                fp.append((f"{level} false positives a 10,000 benign requests", {e: r["fp_per_10k"] for e, r in got.items()}))
+                fp.append((f"{level} average ms a request", {e: r["avg_ms"] for e, r in got.items()}))
+        card.table("2. WAF efficacy", "E7 BlazeHTTP false positives and time", fp, "as labelled", False, "blazehttp.jsonl")
 
     # 3. Protocol correctness
     h2 = {base(r["engine"]): r for r in load(run, "h2spec.jsonl")}
@@ -247,6 +301,23 @@ def main():
             ("failed requests, with the WAF", {e: rl[e + "+WAF"].get("failed", rl[e + "+WAF"].get("result")) for e in ORDER if e + "+WAF" in rl}),
         ], "requests", False, "ops.jsonl")
 
+    ru = {base(r["engine"]): r for r in load(run, "ruleupdate.jsonl") if r.get("seconds_to_effect") is not None or r.get("failed") is not None}
+    if ru:
+        card.table("5. Operations", "O2 rule update under load (500 requests/s)", [
+            ("seconds until the new rule is in force", {e: r.get("seconds_to_effect") for e, r in ru.items()}),
+            ("requests failed across the change", {e: r.get("failed") for e, r in ru.items()}),
+        ], "as labelled", False, "ruleupdate.jsonl")
+    so = {base(r["engine"]): r for r in load(run, "soak.jsonl") if r.get("kind") == "soak"}
+    if so:
+        card.table("5. Operations", "O4 one-hour soak at 70% of SLO capacity", [
+            ("p99, first ten minutes (ms)", {e: r["p99_first10_ms"] for e, r in so.items()}),
+            ("p99, last ten minutes (ms)", {e: r["p99_last10_ms"] for e, r in so.items()}),
+            ("memory at the end (MiB)", {e: r["rss_last_mib"] for e, r in so.items()}),
+            ("memory growth (MiB)", {e: r["rss_last_mib"] - r["rss_first_mib"] for e, r in so.items()}),
+            ("open descriptors growth", {e: r["fds_last"] - r["fds_first"] for e, r in so.items()}),
+            ("errors", {e: r["errors"] for e, r in so.items()}),
+        ], "as labelled", False, "soak.jsonl", "Rates held: " + ", ".join(f"{e} {r['rate']}/s ({r['held_pct']}%)" for e, r in so.items()))
+
     # 4. Resilience
     ex = collections.defaultdict(dict)
     exp99 = collections.defaultdict(dict)
@@ -258,6 +329,18 @@ def main():
                    sorted(ex.items()), "of 100/s wanted", True, "exhaust.jsonl")
         card.table("4. Resilience", "R2/R4 legitimate p99 during the attack",
                    sorted(exp99.items()), "ms", False, "exhaust.jsonl")
+    be = collections.defaultdict(dict)
+    for r in load(run, "backend.jsonl"):
+        e, c = base(r["engine"]), r["case"]
+        be[f"{c}: failed during the trouble %"][e] = r.get("failed_during_pct")
+        if r.get("recovery_s") is not None:
+            be[f"{c}: seconds to recover"][e] = r["recovery_s"]
+        if r.get("longest_wait_during_ms") is not None:
+            be[f"{c}: p99 during the trouble ms"][e] = r["longest_wait_during_ms"]
+        if r.get("backend_per_client_request") is not None:
+            be[f"{c}: upstream requests a client request"][e] = r["backend_per_client_request"]
+    if be:
+        card.table("4. Resilience", "R5 an upstream in trouble", sorted(be.items()), "as labelled", False, "backend.jsonl")
     att = collections.defaultdict(dict)
     for r in load(run, "attack.jsonl"):
         att[r["attack"]][base(r["proxy"])] = r["legit"].get("rps")

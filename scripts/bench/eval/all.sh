@@ -4,20 +4,31 @@
 #
 #   [RIG=7] [OUT=dir] [STOP=1] all.sh [scenario...]
 #
-# Scenarios, in order (the default: all): slo scale hol verdicts gotestwaf
-# paranoia evasion h2spec tls smuggle exhaust ops llm (MOCK: the
-# wafi-mock-llm binary; default ~/wafi-work/verify/build-sea/bin/eval/). PLAIN and WAF override the engine lists
-# ("wafi nginx" ...). STOP=1 deallocates the rig at the end (up.sh stop).
-# A full run takes about two hours.
+# Scenarios, in order (the default: all but soak): slo h2mix scale hol
+# conns resume verdicts blazehttp gotestwaf paranoia evasion h2spec tls smuggle
+# exhaust backend ops ruleupdate llm, and soak (O4, an hour an engine: ask
+# for it by name; SOAK_ENGINES, "wafi nginx" by default). MOCK: the
+# wafi-mock-llm binary (default ~/wafi-work/verify/build-sea/bin/eval/).
+# PLAIN and WAF override the engine lists ("wafi nginx" ...).
+#
+# Each scenario's exit code and the result lines it wrote are recorded in
+# $OUT/status.jsonl: "ok" (exit 0), "partial" (a non-zero exit, but results
+# written: the scorecard uses them, the log says what went wrong), "failed"
+# (no results). The run exits non-zero only when a scenario failed.
+# STOP=1 deallocates the rig at the end (up.sh stop); DOWN=1 deletes it, but
+# only when every scenario was ok, and otherwise deallocates it.
+# A full run takes about three hours.
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
-SCENARIOS=("$@"); [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo scale hol verdicts gotestwaf paranoia evasion h2spec tls smuggle exhaust ops llm)
+SCENARIOS=("$@")
+[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo h2mix scale hol conns resume verdicts blazehttp gotestwaf paranoia evasion
+  h2spec tls smuggle exhaust backend ops ruleupdate llm)
 read -r -a PLAIN <<< "${PLAIN:-${PLAIN_ENGINES[*]}}"
 read -r -a WAF <<< "${WAF:-${WAF_ENGINES[*]}}"
 for engine in "${PLAIN[@]}" "${WAF[@]}"; do validate_name "$engine" engine; done
 for s in "${SCENARIOS[@]}"; do
   case $s in
-    slo|scale|hol|verdicts|gotestwaf|paranoia|evasion|h2spec|tls|smuggle|exhaust|ops|llm) ;;
+    slo|h2mix|scale|hol|conns|resume|verdicts|blazehttp|gotestwaf|paranoia|evasion|h2spec|tls|smuggle|exhaust|backend|ops|ruleupdate|llm|soak) ;;
     *) echo "unknown scenario: $s" >&2; exit 2 ;;
   esac
 done
@@ -28,10 +39,30 @@ done
 export OUT RIG
 rig_up
 ssh -n "$PROXY" 'wafi-gateway version | head -1' > "$OUT/wafi-version.txt"
+# The file a scenario writes its results to.
+results_of() {
+  case $1 in
+    evasion) echo evasion-summary.jsonl ;;
+    *) echo "$1.jsonl" ;;
+  esac
+}
+lines() { [ -f "$1" ] && wc -l < "$1" || echo 0; }
+read -r -a SOAK <<< "${SOAK_ENGINES:-wafi nginx}"
+for engine in "${SOAK[@]}"; do validate_name "$engine" engine; done
+failed=0 partial=0
 for s in "${SCENARIOS[@]}"; do
   echo "== $s $(date -u +%T)"
+  results="$OUT/$(results_of "$s")"
+  before=$(lines "$results")
   case $s in
     slo) "$EVAL/slo.sh" "${PLAIN[@]}" "${WAF[@]}" ;;
+    h2mix) "$EVAL/h2mix.sh" "${PLAIN[@]}" "${WAF[@]}" ;;
+    conns) "$EVAL/conns.sh" "${PLAIN[@]}" ;;
+    resume) "$EVAL/resume.sh" "${PLAIN[@]}" ;;
+    blazehttp) "$EVAL/blazehttp.sh" $(printf '%s\n' "${WAF[@]}" | sed 's/-waf$//' | sort -u) ;;
+    backend) "$EVAL/backend.sh" "${PLAIN[@]}" ;;
+    ruleupdate) "$EVAL/ruleupdate.sh" "${WAF[@]}" ;;
+    soak) "$EVAL/soak.sh" "${SOAK[@]}" ;;
     scale) "$EVAL/scale.sh" "${PLAIN[@]}" ;;
     hol) "$EVAL/hol.sh" "${WAF[@]}" ;;
     verdicts) "$EVAL/verdicts.sh" "${WAF[@]}" ;;
@@ -45,7 +76,24 @@ for s in "${SCENARIOS[@]}"; do
     smuggle) "$EVAL/smuggle.sh" "${PLAIN[@]}" ;;
     exhaust) "$EVAL/exhaust.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
   esac > "$OUT/$s.log" 2>&1
+  code=$?
+  added=$(( $(lines "$results") - before ))
+  if [ "$code" -eq 0 ] && [ "$added" -gt 0 ]; then status=ok
+  elif [ "$added" -gt 0 ]; then status=partial partial=$((partial + 1))
+  else status=failed failed=$((failed + 1))
+  fi
+  jq -cn --arg s "$s" --argjson code "$code" --argjson added "$added" --arg status "$status" \
+    --arg log "$OUT/$s.log" '{scenario: $s, exit: $code, results_added: $added, status: $status, log: $log}' \
+    | tee -a "$OUT/status.jsonl"
+  [ "$status" = ok ] || { echo "   $s: $status (exit $code); last lines of its log:"; tail -3 "$OUT/$s.log" | sed 's/^/     /'; }
 done
 python3 -I "$EVAL/report.py" "$OUT" > "$OUT/scorecard.md"
-echo "scorecard: $OUT/scorecard.md"
-[ "${STOP:-}" = 1 ] && RIG=$RIG "$PROXIES_DIR/up.sh" stop > /dev/null
+echo "scorecard: $OUT/scorecard.md ($failed failed, $partial partial)"
+if [ "${DOWN:-}" = 1 ] && [ "$failed" -eq 0 ] && [ "$partial" -eq 0 ]; then
+  RIG=$RIG "$PROXIES_DIR/up.sh" down > /dev/null
+  echo "rig $RIG deleted: every scenario was ok"
+elif [ "${DOWN:-}" = 1 ] || [ "${STOP:-}" = 1 ]; then
+  RIG=$RIG "$PROXIES_DIR/up.sh" stop > /dev/null
+  echo "rig $RIG deallocated"
+fi
+[ "$failed" -eq 0 ]

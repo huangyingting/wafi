@@ -65,7 +65,10 @@ sample_start() {
 }
 sample_stats() { # samples file, first and last second to average
   wait "$SAMPLER" 2>/dev/null
+  # (Only well-formed lines: five numbers, idle at most 100. A short mpstat
+  # line once put the memory column in the idle one.)
   awk -v from="${2:-3}" -v to="${3:-1000000}" '
+    NF != 5 || $4 > 100 || $4 < 0 { next }
     NR >= from && NR <= to { u += $1; s += $2; q += $3; i += $4; n++ }
     { if ($5 > peak) peak = $5 }
     END { if (!n) n = 1; printf "{\"usr_pct\":%.1f,\"sys_pct\":%.1f,\"soft_pct\":%.1f,\"cpu_pct\":%.1f,\"rss_peak_kib\":%d}",

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The upstream: nginx on :8080 serving fixed bodies (/1k, /16k, /1m, /16m),
-# /slow (answered after ?ms=, 1000 by default, by slow.go behind it), and a
+# /slow (answered after ?ms=, 1000 by default, by slow.go behind it), /flaky
+# (503 for ?pct= of requests) and /count (requests /flaky saw), and a
 # small 200 for any other path and method (the WAF requests and uploads,
 # their bodies read and dropped), fast enough not to be what is measured.
 set -euo pipefail
@@ -55,9 +56,9 @@ http {
     location = /16k { add_header Cache-Control "no-store"; }
     location = /1m { add_header Cache-Control "no-store"; }
     location = /16m { add_header Cache-Control "no-store"; }
-    # /slow and /upload (which answers only once it has the whole body) are
-    # slow.go's.
-    location ~ ^/(slow|upload)$ {
+    # /slow, /upload (which answers only once it has the whole body), /flaky
+    # and /count are slow.go's.
+    location ~ ^/(slow|upload|flaky|count)$ {
       client_body_buffer_size 2m;
       proxy_pass http://slow;
       proxy_http_version 1.1;

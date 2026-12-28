@@ -78,6 +78,7 @@ HTTP/2, so engines see identical sequences.
 | E4 | Detection against false-positive curve: PL1 to PL4, thresholds 5 to 20 | ROC-style points: where each engine can be tuned |
 | E5 | Evasion and parser discrepancy (the WAFFLED class): the same payloads through multipart variants (boundaries, charsets, duplicate fields, quoted-printable), JSON variants (unicode escapes, duplicate keys, deep nesting, numbers as strings), encodings (double URL, overlong UTF-8, mixed case), parameter pollution, gzip request bodies, chunked bodies | detection rate per technique |
 | E6 | Body-size coverage: attacks placed at 1 KiB, 64 KiB, 1 MiB and 8 MiB into a body | detected or not; what each engine's limits do (inspect, skip, reject) |
+| E7 | BlazeHTTP (Chaitin): 658 recorded attacks and 33,219 recorded benign requests from real traffic, replayed raw; also the large benign corpus for E3 | detection %, false positives (a 10,000 benign requests), accuracy, and the rules behind false positives |
 
 ### 3. Protocol correctness and smuggling
 
@@ -146,7 +147,8 @@ go to `$OUT` (default `~/wafi-work/reports/eval/<date>`), one JSON-lines
 file per scenario.
 
 ```bash
-scripts/bench/eval/all.sh                         # everything, then $OUT/scorecard.md (about 2.5 hours)
+scripts/bench/eval/all.sh                         # everything but the soak, then $OUT/scorecard.md (about 3 hours)
+scripts/bench/eval/all.sh soak                    # the one-hour soak, wafi and nginx (SOAK_ENGINES)
 scripts/bench/eval/all.sh gotestwaf evasion       # some scenarios
 PLAIN="wafi nginx" WAF="wafi-waf nginx-waf" scripts/bench/eval/all.sh slo
 python3 scripts/bench/eval/report.py "$OUT"       # the scorecard again
@@ -155,26 +157,122 @@ python3 scripts/bench/eval/report.py "$OUT"       # the scorecard again
 | Scenario | Script | Status |
 | --- | --- | --- |
 | production mix | `mix.py` (seeded; wrk2 script, h2load URI list, labelled request list), `mixcheck.py` | done |
-| P1/P2 SLO capacity | `slo.sh` | done (HTTP/1.1; the HTTP/2 mix replay is the next step) |
+| P1/P2 SLO capacity, HTTP/1.1 | `slo.sh` | done |
+| P1/P2 SLO capacity, HTTP/2 | `h2mix.sh`, `h2stat.py` (h2load at fixed rates; percentiles from its per-request log) | done |
 | P3 head-of-line isolation | `hol.sh` | done |
-| P4, P5, P8 handshakes, many connections, large objects | `scripts/bench/proxies/run.sh` (plain, extreme) | covered by the proxy kit |
+| P4 connection churn, TLS 1.3 resumption | `resume.sh`, `connhold/` (`-churn full\|resume`: each client keeps its own tickets) | done |
+| P5 many connections (10k–100k) | `conns.sh`, `connhold/` (half from the client, half from the backend machine: one address has about 64,000 ports) | done |
 | P6 scale-up | `scale.sh` | done: one vCPU, one vCPU on each physical core, then every vCPU, from the proxy's topology. Efficiency is over physical cores; hyperthreading is reported as its own gain. On a D4s_v5 (2 cores, 2 threads each) WaFi and nginx scale 0.95–0.98 over cores and gain 1.31× from hyperthreading. A first version counted vCPUs 0-1, one shared core, as "2 cores", and read hyperthreading's yield as poor scaling. |
 | P7 cost | `report.py` | done: the scorecard prices SLO capacity at the run's Azure Spot and list prices |
+| P8 large objects | `scripts/bench/proxies/run.sh` (extreme) | covered by the proxy kit |
 | E1 CRS corpus | `scripts/bench/proxies/accuracy.sh` | covered by the proxy kit |
 | E2 GoTestWAF | `gotestwaf.sh` | done |
-| E3 real benign traffic | `verdicts.sh` (the mix) | done; a larger technical/multilingual corpus is to do |
+| E3 real benign traffic | `verdicts.sh` (the mix); the large corpus is E7's 33,219 benign samples | done |
 | E4 paranoia-level curves | `paranoia.sh` | done |
 | E5/E6 evasion and body coverage | `evasion.py`, `evasion.sh` | done |
+| E7 BlazeHTTP | `blazehttp.sh`, `blazehttp-eval.patch` | done |
 | C1 h2spec | `h2spec.sh` | done |
 | C2/C3 smuggling and edge cases | `recorder.py`, `smuggle.py`, `smuggle.sh` | done |
-| C4 TLS | — | to do (testssl.sh) |
+| C4 TLS | `tls.sh` (testssl.sh) | done |
 | R1/R3 floods, HTTP/2 abuse | `scripts/bench/proxies/attack.sh` | covered by the proxy kit |
 | R2 slow read, R4 WAF exhaustion | `exhaust.py`, `exhaust.sh` | done |
-| R5 backend trouble | — | to do |
+| R5 backend trouble | `backend.sh`, `probe.py` (per-second timeline); `/flaky` and `/count` in `proxies/slow.go` | done |
 | O1 reload under load, O3 start-up | `ops.sh` | done (Envoy and Caddy: no reload path in the bench setup) |
-| O2 rule update, O4 soak | — | to do |
+| O2 rule update under load | `ruleupdate.sh` (wafi and nginx; a rule added and the engine reloaded) | done |
+| O4 one-hour soak | `soak.sh` (asked for by name: `all.sh soak`; wafi and nginx) | done |
 | L1 LLM streaming | `llm.sh`, `llm.py` (`UNIQUE=1`: a different prompt each time) | done |
 | L2 prompt classifier | `classifier.sh` (wafi-guard's `latency` example, then `llm.sh` with the classifier on) | done |
+
+**Run status.** `all.sh` records each scenario in `$OUT/status.jsonl`: `ok`
+(exit 0, results written), `partial` (a non-zero exit, but results written:
+they are in the scorecard, and the log says what failed) or `failed` (no
+results). The run's own exit status is non-zero only when a scenario
+failed. `STOP=1` deallocates the rig at the end; `DOWN=1` deletes it only
+when every scenario was `ok` and deallocates it otherwise. (Before, the run
+always ended non-zero unless `STOP=1` was set: its last line was the test
+for it.)
+
+### E7 BlazeHTTP results (2026-12-28, rig 7: Xeon 8370C, 4 vCPU)
+
+[BlazeHTTP](https://github.com/chaitin/blazehttp) (Chaitin, GPL-3.0)
+replays 33,877 requests recorded from real traffic: 658 attacks and 33,219
+benign. `blazehttp.sh` runs it as an external tool. The v0.3.0 release
+(SHA-256 `b4bda6cb…`) and source (`9f3ad0ab…`) are pinned and kept under
+`~/wafi-work/tools`; none of its test cases are in this repository.
+
+**How it is run.** The official binary finds a WAF's block status from one
+probe request. That request's target holds raw `"`, `<` and `>`, which RFC
+9112 and RFC 3986 do not allow, so an engine that refuses such a target (WaFi
+answers 400) is then judged by 400: as published, it scores WaFi at 0.46%
+detection and 0% false positives, a result of the probe, not of the WAF.
+Its default `Host` header, the target's IP address, also matches CRS 920350
+("Host header is a numeric IP address") on every request, which raises every
+engine's false positives. The numbers below therefore come from the pinned
+source with `blazehttp-eval.patch` (`-block 403`; each sample's status
+printed) and `-H bench.test`. The official binary's own results are recorded
+too (mode `official` in `blazehttp.jsonl`). PL1 is each engine's benchmark
+WAF (CRS 4.32; Envoy's WASM filter carries CRS 4.14); PL4 is the `-pl4`
+variant: paranoia level 4 with CRS's default anomaly threshold (5).
+
+| Engine | PL1 detection | PL1 false positives | PL1 accuracy | PL4 detection | PL4 false positives | PL4 accuracy | ms a request, PL1 / PL4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WaFi | 78.42% | 15.09% | 84.78% | 95.14% | 49.18% | 51.68% | 10.8 / 16.2 |
+| nginx + ModSecurity 3.0.12 | 78.42% | 14.99% | 84.88% | 95.29% | 49.34% | 51.52% | 60.0 / 103 |
+| Caddy + Coraza 3.8 | 80.70% | 15.11% | 84.81% | 94.38% | 45.61% | 55.17% | 166 / 343 |
+| Envoy + Coraza (WASM, CRS 4.14) | 77.51% | 16.58% | 83.31% | 96.81% | 71.51% | 29.82% | 82 / 110 |
+
+Detection and false positives follow the rules, not the engine: WaFi and
+ModSecurity agree within 0.2 points at both levels, while WaFi answers each
+request 5.5 to 6 times faster. The false positives are CRS's: the benign set
+holds real traffic that CRS refuses as it ships. At PL1, the rules behind the
+benign requests refused (matches counted across them; WaFi from its log,
+ModSecurity from nginx's error log at info level):
+
+| Rule | WaFi | ModSecurity | What it checks |
+| --- | ---: | ---: | --- |
+| 920420 | 3,635 | 3,634 | request content type not in the allowed list |
+| 921150 | 1,737 | – | CR or LF in argument names |
+| 920180 | 171 | 1,314 | POST without Content-Length or Transfer-Encoding |
+| 942550 | 749 | 479 | JSON-based SQL injection |
+| 920250 | 606 | – | UTF-8 encoding abuse |
+| 943110 | 476 | 471 | session fixation |
+| 920450 | 231 | 231 | restricted header |
+
+(The rule counts differ where the engines read a request differently, for
+921150, 920180 and 920250, although the totals refused are within 1%.)
+
+**External reference: Chaitin's own published measurement.** From
+BlazeHTTP's README (their environment, their versions, an earlier sample set
+of 33,669 requests: 575 attacks, 33,094 benign); not measured here:
+
+| | Cloudflare (free) | ModSecurity PL1 | ModSecurity PL4 | SafeLine (free, balanced) | SafeLine (free, strict) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| detection | 10.70% | 69.74% | 94.61% | 71.65% | 76.17% |
+| false positives | 0.07% | 17.58% | 52.46% | 0.07% | 0.22% |
+| accuracy | 98.40% | 82.20% | 48.34% | 99.45% | 99.38% |
+| average time | 288.96 ms | 31.15 ms | 28.89 ms | 70.05 ms | 64.34 ms |
+
+### P4, P5, HTTP/2 capacity, R5 and O2 results (2026-12-28, rig 7, WaFi and nginx)
+
+| Scenario | Measure | WaFi | nginx |
+| --- | --- | ---: | ---: |
+| P1 over HTTP/2 | SLO capacity, the mix's GETs, p99 ≤ 10 ms | **72,745/s** | 58,196/s |
+| P4, 64 clients | full TLS 1.3 handshakes, proxy CPU each | 5,367/s, **408 µs** | 5,243/s, 708 µs |
+| P4, 64 clients | sessions resumed | 99.2% | 99.8% |
+| P4, 512 clients | sessions resumed | 11.8% | **99.1%** |
+| P5, 100,000 idle connections | memory a connection | 16.6 KiB | **14.9 KiB** |
+| P5, 100,000 idle connections | handshake p99, first response p99 | **2.3 ms, 2.2 ms** | 2.5 ms, 2.9 ms |
+| R5 flap (upstream down 10 s) | failed while down; recovery | 100%; 1 s | 100%; 1 s |
+| R5 blackhole (upstream dropping packets 10 s) | p99 while black-holed; how it fails | 10.7 s; 177 answered 502, 5 timed out | 10.8 s; 64 timed out |
+| R5 errors (half the answers 503) | upstream requests a client request (retries) | 1.0 | 1.0 |
+| O2 rule update under load | seconds to effect; failed requests | 2; **0** | 2; 63 |
+
+Two of these are findings for the gateway, not the harness. At 512
+concurrent clients WaFi resumed 11.8% of TLS sessions where nginx resumed
+99%: WaFi sets no session ticketer, so rustls keeps resumable sessions in its
+default in-memory cache of 256 entries, and more returning clients than that
+evict each other; nginx issues stateless tickets. And an idle keep-alive
+connection costs WaFi about 1.7 KiB more than nginx.
 
 ### LLM gateway results (2026-12-27, rig 5: Xeon 8370C, 4 vCPU)
 
