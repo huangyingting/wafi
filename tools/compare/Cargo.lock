@@ -3223,11 +3223,11 @@ name = "wafi-common"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-core",
  "getrandom 0.3.4",
  "libc",
  "regex",
  "serde",
- "serde_json",
  "tracing-subscriber",
 ]
 
@@ -3250,6 +3250,7 @@ dependencies = [
  "hex",
  "hickory-proto",
  "html-escape",
+ "http",
  "httpdate",
  "icu_normalizer",
  "icu_properties",
@@ -3288,6 +3289,7 @@ dependencies = [
  "wafi-core",
  "wafi-guard",
  "wafi-http",
+ "wafi-http-types",
  "wafi-modsec",
  "x509-parser",
 ]
@@ -3317,7 +3319,7 @@ dependencies = [
  "rustls",
  "rustls-platform-verifier",
  "serde",
- "serde_json",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "toml",
@@ -3336,7 +3338,6 @@ dependencies = [
  "memmap2",
  "rayon",
  "regex",
- "serde_json",
  "tracing",
  "wafi-common",
 ]
@@ -3353,12 +3354,18 @@ dependencies = [
  "rustls",
  "rustls-platform-verifier",
  "serde",
- "serde_json",
  "socket2",
  "tokio",
  "tokio-rustls",
  "tracing",
  "wafi-common",
+]
+
+[[package]]
+name = "wafi-http-types"
+version = "0.1.0"
+dependencies = [
+ "bytes",
 ]
 
 [[package]]
@@ -3370,7 +3377,6 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "serde",
- "serde_json",
  "tracing",
  "tracing-subscriber",
  "wafi-common",
