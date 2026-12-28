@@ -129,3 +129,8 @@ fuzz/run.sh 60                           # every fuzz target, a minute each
 | dated owner decisions | docs/decisions.md |
 
 Add to these when a lesson recurs.
+
+**Documents can be out of date**, the performance and benchmark results
+most of all (each names the build and date it measured). Check a claim
+against the code before relying on it, and update the documents as you
+work: when a change makes a statement wrong, fix it in the same commit.
