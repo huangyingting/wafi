@@ -199,6 +199,7 @@ rigs at the end.
 | E7 BlazeHTTP | `blazehttp.sh`, `blazehttp-eval.patch` | done |
 | E9/E10 attack datasets, CVE PoCs | `datasets.sh`, `attackset.py` (the files are fetched at run time, pinned by commit and SHA-256, into `~/wafi-work/testdata/evalx`; never committed) | done |
 | E11 default against tuned CRS | `tuned.sh` (makes the `-tuned` variants; `LEVELS` in `blazehttp.sh`) | done |
+| WAFs without the CRS (open-appsec, SafeLine CE) on E2, E5, E7, E9, E10 | `all.sh comparators`, `scripts/bench/proxies/comparators.sh` (docker on the proxy; asked for by name, not in `parallel.sh`'s list) | done |
 | C1 h2spec | `h2spec.sh` | done |
 | C2/C3 smuggling and edge cases | `recorder.py`, `smuggle.py`, `smuggle.sh` | done |
 | C4 TLS | `tls.sh` (testssl.sh) | done |
@@ -382,6 +383,71 @@ methods and content types CRS allows by default.
   | bodies over `SecRequestBodyNoFilesLimit`, which v3 passes uninspected (WaFi refuses them, see waf-feature-parity.md) | 8 |
   | rule matches libmodsecurity misses (a phrase list and a pattern match in the text; checked on nginx with the sample's text, details held back until reported upstream) | 27 |
   | **nginx blocks, WaFi passes (10)**: libinjection XSS false positives in v3's copy (URLs with `one-to-one`, `oneway-`) | 10 |
+
+### WAFs without the CRS: open-appsec and SafeLine (2026-12-28, rig 7)
+
+Two free WAFs that detect without the OWASP CRS, installed on the rig's
+proxy by `scripts/bench/proxies/comparators.sh` as `bench-proxy` engines and
+run by `all.sh comparators` (GoTestWAF, BlazeHTTP, evasion, datasets):
+
+| Engine | Version | Licence | Detection | Settings |
+| --- | --- | --- | --- | --- |
+| open-appsec (Check Point) | 1.1.38, images pinned by digest | Apache-2.0 | machine learning (the free basic model; the advanced one needs an account) | the vendor's prevent policy (`config/linux/v1beta2/prevent`, pinned by SHA-256): prevent-learn, web attacks blocked from "high" confidence; cloud logging off |
+| SafeLine CE (Chaitin) | 9.4.7, the vendor's installer | free; sources GPL-3.0 | semantic analysis | one site on :443, protection at its defaults (blocking, every detection module at default) |
+
+Each terminates TLS with the rig's certificate and proxies to the same
+backend as the CRS engines; the CRS engines' rows are their PL1 benchmark
+WAFs (E2, E5 and E7 from the run of 2026-12-27/28, E9 and E10 above).
+
+| | WaFi | nginx + ModSecurity | open-appsec | SafeLine |
+| --- | ---: | ---: | ---: | ---: |
+| GoTestWAF score | 63.96 | 63.88 | **87.71** | 58.28 |
+| GoTestWAF true positives / true negatives | 48.81 / 92.91 | 48.52 / 92.91 | **92.14** / 58.87 | 47.29 / **100** |
+| BlazeHTTP attacks blocked | 78.42% | 78.42% | **91.49%** | 70.67% |
+| BlazeHTTP benign blocked | 15.09% | 14.99% | 20.80% | **0.05%** |
+| BlazeHTTP accuracy | 84.78% | 84.88% | 79.44% | **99.38%** |
+| evasion (E5/E6): attacks reaching the backend, of 165 | **5** | 21 | 6 | 63 |
+| E9 payloads stopped | 58.3% | 57.9% | **84.7%** | 32.7% |
+| E9 payloads in a header | 24.2% | 24.0% | **83.9%** | 17.8% |
+| E9 CSIC anomalous stopped | **35.5%** | **35.5%** | 21.0% | 11.4% |
+| E9 CSIC normal blocked | 4.8% | 4.8% | 2.6% | **0%** |
+| E10 CVE PoCs stopped, of 35 | **32** | **32** | 28 | 10 |
+| E10 benign look-alikes blocked, of 6 | 1 | 1 | 2 | **0** |
+
+- **No engine wins everywhere.** open-appsec detects the most (GoTestWAF,
+  BlazeHTTP, the payload lists, headers) and blocks the most legitimate
+  traffic: 20.8% of BlazeHTTP's benign requests, 41% of GoTestWAF's
+  true-negative set. SafeLine blocks almost no legitimate traffic and
+  misses the most attacks: Log4Shell in all ten variants, both Spring4Shell
+  PoCs, two of the three Text4Shell ones, two of the four path-traversal
+  PoCs (the other two its front refuses as malformed) and 95% of the
+  path-traversal payloads. Its BlazeHTTP numbers match
+  Chaitin's own published ones for the free edition (71.65% detection,
+  0.07% false positives). WaFi with CRS at PL1 has the fewest evasions and
+  the most CVE PoCs and CSIC attacks stopped, but trails open-appsec on raw
+  detection and SafeLine on false positives.
+- **open-appsec learns, so runs are not reproducible without a reset.** In
+  prevent-learn it adapts to the traffic it sees: replaying the payload
+  set against one deployment, the second run blocked 4,168 against the
+  first run's 4,508. Every `bench-proxy openappsec-waf` therefore starts a
+  fresh deployment (containers and learned state removed). From fresh
+  state, two runs of the payload set blocked 4,429 and 4,440 of 5,548, with
+  87 verdicts (1.6%) differing between them: its results carry about that
+  much noise. Its NGINX attachment also fails open (a 50 ms verdict timeout,
+  the vendor's default), which cannot be seen from outside; the runs saw no
+  errors or 5xx statuses.
+- **Start-up needs care.** SafeLine answered the readiness attack with 403
+  once at start-up, then passed every request until its management service
+  had pushed the policy (about 30 s later). A first BlazeHTTP run went
+  through it unexamined (0% detection) and was discarded; the start hook now
+  waits for the management service and five consecutive blocks.
+- GoTestWAF refuses to test an engine that passes its one pre-check attack,
+  as open-appsec does; `gotestwaf.sh` passes `--skipWAFBlockCheck` for every
+  engine (no change for engines that block it).
+- Times a request (BlazeHTTP, 32 connections): open-appsec 36.9 ms, SafeLine
+  17.0 ms, WaFi 10.8 ms. The comparators run in containers (SafeLine's
+  tengine and open-appsec's NGINX on the host network), so these are
+  indicative only.
 
 ### P4, P5, HTTP/2 capacity, R5 and O2 results (2026-12-28, rig 7, WaFi and nginx)
 
