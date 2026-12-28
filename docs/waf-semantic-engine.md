@@ -60,6 +60,22 @@ statements. SQL alone adds little detection over CRS; its case for
 confirmation mode is the low false-positive rate. That mode's cost in CRS
 detections is still unmeasured.
 
+**Confirmation mode is not worth enabling yet.** An estimate from the same
+runs (CRS 942 rules score only when the request has a `medium` finding; a
+refused request is freed when every detection rule it matched is a 942 rule
+and there is none):
+
+| Set | Benign freed | Attacks lost |
+| --- | ---: | ---: |
+| BlazeHTTP | 153 of 5,015 refused | 10 |
+| HttpParams | none refused | 227 |
+| E9 | none refused | 162 |
+| CSIC 2010 | 0 of 145 refused | 10 |
+
+It is an upper bound on the gain (confirmation here is per request, not per
+matched variable). BlazeHTTP's false positives are mostly protocol rules
+(920420, 921150), which no SQL analyser changes.
+
 Cost: replaying BlazeHTTP's benign requests single-threaded (shared 40-core
 dev box, three runs), the rule above added about 14 µs of CPU a request
 (1.29 s against 0.81 s with no rules, over 33,219); CRS PL1 took about
