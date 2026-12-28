@@ -109,6 +109,10 @@ pub use crate::limits::Limits;
 /// The source of a connection's limits.
 pub type LimitsFn = Arc<dyn Fn() -> Limits + Send + Sync>;
 
+/// Told each refused request's kind (for metrics), as h1's and h2's
+/// `on_refused` hooks are.
+pub type RefusedFn = Arc<dyn Fn(crate::error::Kind) + Send + Sync>;
+
 /// Why a connection ended other than by a clean close.
 #[derive(Debug)]
 pub enum ConnectionError {
@@ -135,6 +139,7 @@ impl std::error::Error for ConnectionError {}
 /// State the connection's streams share.
 struct Shared {
     conn: quinn::Connection,
+    on_refused: RefusedFn,
     peer_control: AtomicBool,
     peer_encoder: AtomicBool,
     peer_decoder: AtomicBool,
@@ -217,8 +222,27 @@ where
     B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
     B::Error: std::fmt::Display + Send,
 {
+    serve_connection_with(conn, limits, drain, handler, Arc::new(|_| {})).await
+}
+
+/// [`serve_connection`], telling `on_refused` the kind of each request it
+/// refuses.
+pub async fn serve_connection_with<F, Fut, B>(
+    conn: quinn::Connection,
+    limits: LimitsFn,
+    drain: watch::Receiver<bool>,
+    handler: F,
+    on_refused: RefusedFn,
+) -> Result<(), ConnectionError>
+where
+    F: Fn(Request<Body>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send,
+{
     let shared = Arc::new(Shared {
         conn: conn.clone(),
+        on_refused,
         peer_control: AtomicBool::new(false),
         peer_encoder: AtomicBool::new(false),
         peer_decoder: AtomicBool::new(false),
@@ -901,11 +925,19 @@ async fn request<F, Fut, B>(
     {
         Ok(Ok(Some(fields))) => fields,
         Ok(Ok(None)) => {
+            (shared.on_refused)(crate::error::Kind::Malformed);
             shared.charge_rst();
             let _ = send.reset(code(H3_REQUEST_INCOMPLETE));
             return;
         }
         Ok(Err(end)) => {
+            (shared.on_refused)(match &end {
+                StreamEnd::Respond(..) => {
+                    crate::error::Kind::LimitExceeded(crate::error::Limit::FieldSection)
+                }
+                StreamEnd::Connection(_) => crate::error::Kind::ProtocolViolation,
+                StreamEnd::Reset(_) => crate::error::Kind::Malformed,
+            });
             let stop = !matches!(end, StreamEnd::Connection(_));
             end_stream(&shared, &mut send, end, &limits).await;
             if stop {
@@ -930,6 +962,7 @@ async fn request<F, Fut, B>(
     {
         let kind = crate::error::Kind::LimitExceeded(crate::error::Limit::FieldCount);
         tracing::debug!(kind = kind.as_str(), "HTTP/3 request refused");
+        (shared.on_refused)(kind);
         let respond = StreamEnd::Respond(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
             "request header fields too large",
@@ -944,6 +977,7 @@ async fn request<F, Fut, B>(
             Err(semantics::Malformed(reason)) => {
                 let kind = crate::error::Kind::Malformed;
                 tracing::debug!(kind = kind.as_str(), reason, "HTTP/3 request refused");
+                (shared.on_refused)(kind);
                 shared.charge_rst();
                 let _ = send.reset(code(H3_MESSAGE_ERROR));
                 let _ = r.recv.stop(code(H3_MESSAGE_ERROR));
@@ -958,6 +992,7 @@ async fn request<F, Fut, B>(
     let eof_now = match r.try_peek_eof().await {
         Ok(eof) => eof,
         Err(_) => {
+            (shared.on_refused)(crate::error::Kind::Timeout);
             shared.charge_rst();
             let _ = send.reset(code(H3_REQUEST_INCOMPLETE));
             return;
@@ -965,6 +1000,7 @@ async fn request<F, Fut, B>(
     };
     let body = if eof_now {
         if declared.is_some_and(|n| n > 0) {
+            (shared.on_refused)(crate::error::Kind::Malformed);
             let _ = send_error(
                 &mut send,
                 StatusCode::BAD_REQUEST,

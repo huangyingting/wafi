@@ -714,3 +714,33 @@ async fn http3_serves_the_same_router() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A request the edge's HTTP server refuses is counted by kind, the same
+/// label for every HTTP version (`rejected_total{reason="http_<kind>"}`), and
+/// the compute pool's metrics are exported with the gateway's.
+#[tokio::test]
+async fn refused_requests_are_counted_by_kind() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let running = start(config(Edge::default(), None, None)).await;
+    let mut tcp = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+    // A Host that is no URI authority: malformed for every version.
+    tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: {bad}\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut reply)).await;
+    assert!(
+        reply.starts_with(b"HTTP/1.1 400"),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+    let metrics = running._app.metrics.registry.render();
+    assert!(
+        metrics.contains(r#"wafi_gateway_rejected_total{reason="http_malformed"} 1"#),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("wafi_gateway_compute_jobs_total"),
+        "{metrics}"
+    );
+}

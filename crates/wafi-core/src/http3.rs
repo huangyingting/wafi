@@ -36,6 +36,9 @@ pub async fn serve(
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let edge = app.config.edge.clone();
+    // Refused requests counted by kind, as HTTP/1.1's and HTTP/2's are.
+    let counters = crate::edge::EdgeCounters::new(&app.metrics);
+    let refused: h3::RefusedFn = Arc::new(move |kind| counters.refused(kind));
     let mut crypto = (*tls).clone();
     crypto.alpn_protocols = vec![b"h3".to_vec()];
     crypto.max_early_data_size = 0;
@@ -105,9 +108,10 @@ pub async fn serve(
                     continue;
                 };
                 let (app, router, drain, limiter) = (app.clone(), router.clone(), drain_rx.clone(), limiter.clone());
+                let refused = refused.clone();
                 connections.spawn(async move {
                     let _guard = guard;
-                    if let Err(e) = connection(app, router, incoming, remote, drain, limiter).await {
+                    if let Err(e) = connection(app, router, incoming, remote, drain, limiter, refused).await {
                         tracing::debug!(%remote, error = %format!("{e:#}"), "HTTP/3 connection ended");
                     }
                 });
@@ -132,6 +136,7 @@ async fn connection(
     remote: SocketAddr,
     drain: tokio::sync::watch::Receiver<bool>,
     limiter: Arc<ConnectionLimiter>,
+    refused: h3::RefusedFn,
 ) -> anyhow::Result<()> {
     let edge = &app.config.edge;
     let conn = tokio::time::timeout(
@@ -151,6 +156,6 @@ async fn connection(
             .insert(wafi_http::router::ConnectInfo(remote));
         router.clone().oneshot(req)
     };
-    h3::serve_connection(conn, limits, drain, handler).await?;
+    h3::serve_connection_with(conn, limits, drain, handler, refused).await?;
     Ok(())
 }

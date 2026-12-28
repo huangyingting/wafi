@@ -769,10 +769,60 @@ fn h1_server_config(edge: &Edge) -> wafi_http::server::h1::ServerConfig {
     }
 }
 
+/// The counters connection code updates: HTTP/2 floods, and requests the
+/// HTTP servers refused, by kind (`rejected_total{reason="http_<kind>"}`,
+/// the same kinds for HTTP/1.1, /2 and /3).
+#[derive(Clone)]
+pub(crate) struct EdgeCounters {
+    flooded: wafi_common::metrics::IntCounter,
+    refused: Arc<[(&'static str, wafi_common::metrics::IntCounter)]>,
+}
+
+impl EdgeCounters {
+    pub(crate) fn new(metrics: &crate::metrics::Metrics) -> Self {
+        use wafi_http::error::{Kind, Limit};
+        let kinds = [
+            Kind::Malformed,
+            Kind::LimitExceeded(Limit::Target),
+            Kind::LimitExceeded(Limit::FieldSection),
+            Kind::LimitExceeded(Limit::FieldCount),
+            Kind::LimitExceeded(Limit::Body),
+            Kind::LimitExceeded(Limit::Streams),
+            Kind::LimitExceeded(Limit::Frame),
+            Kind::Timeout,
+            Kind::ProtocolViolation,
+            Kind::Flood,
+            Kind::Unsupported,
+        ];
+        Self {
+            flooded: metrics.connections_closed.with_label_values(&["h2_flood"]),
+            refused: kinds
+                .iter()
+                .map(|kind| {
+                    let reason = format!("http_{}", kind.as_str().replace(':', "_"));
+                    (
+                        kind.as_str(),
+                        metrics.rejected.with_label_values(&[&reason]),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Count a request refused for `kind`.
+    pub(crate) fn refused(&self, kind: wafi_http::error::Kind) {
+        let name = kind.as_str();
+        if let Some((_, counter)) = self.refused.iter().find(|(n, _)| *n == name) {
+            counter.inc();
+        }
+    }
+}
+
 /// Hooks connecting `wafi_http::server::h1` directly to [`Activity`] without
 /// any per-request `Tracked` wrapper box.
 struct EdgeH1Hooks {
     activity: Arc<Activity>,
+    counters: EdgeCounters,
 }
 
 impl wafi_http::server::h1::ServerHooks for EdgeH1Hooks {
@@ -782,6 +832,7 @@ impl wafi_http::server::h1::ServerHooks for EdgeH1Hooks {
             version = "HTTP/1.1",
             "request refused"
         );
+        self.counters.refused(kind);
     }
 
     #[inline]
@@ -819,12 +870,13 @@ impl wafi_http::server::h1::ServerHooks for EdgeH1Hooks {
 /// HTTP/2 flood metrics.
 struct EdgeH2Hooks {
     activity: Arc<Activity>,
-    flooded: wafi_common::metrics::IntCounter,
+    counters: EdgeCounters,
 }
 
 impl wafi_http::server::h2::H2ServerHooks for EdgeH2Hooks {
     fn on_refused(&self, kind: wafi_http::error::Kind) {
         tracing::debug!(kind = kind.as_str(), version = "HTTP/2", "request refused");
+        self.counters.refused(kind);
     }
 
     #[inline]
@@ -852,7 +904,7 @@ impl wafi_http::server::h2::H2ServerHooks for EdgeH2Hooks {
 
     #[inline]
     fn on_h2_flood(&self) {
-        self.flooded.inc();
+        self.counters.flooded.inc();
     }
 
     #[inline]
@@ -1509,10 +1561,7 @@ pub async fn serve_public_group(
     let h2 = h2_server_config(&edge);
     let h1 = h1_server_config(&edge);
     let listen = listeners[0].local_addr()?;
-    let flooded = app
-        .metrics
-        .connections_closed
-        .with_label_values(&["h2_flood"]);
+    let counters = EdgeCounters::new(&app.metrics);
     macro_rules! edge_acceptor {
         ($inner:expr, $ja4:expr) => {
             EdgeAcceptor {
@@ -1540,7 +1589,7 @@ pub async fn serve_public_group(
                 acceptor,
                 h1,
                 h2,
-                flooded,
+                counters,
                 header_timeout,
                 stop,
             )
@@ -1574,7 +1623,7 @@ pub async fn serve_public_group(
                 acceptor,
                 h1,
                 h2,
-                flooded,
+                counters,
                 header_timeout,
                 stop,
             )
@@ -1597,7 +1646,7 @@ async fn accept_loops<A>(
     acceptor: EdgeAcceptor<A>,
     h1: wafi_http::server::h1::ServerConfig,
     h2: wafi_http::server::h2::H2ServerConfig,
-    flooded: wafi_common::metrics::IntCounter,
+    counters: EdgeCounters,
     header_timeout: Duration,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()>
@@ -1628,7 +1677,7 @@ where
             acceptor,
             h1,
             h2,
-            flooded,
+            counters,
             header_timeout,
             stop,
         )
@@ -1646,10 +1695,10 @@ where
     let mut finished = Vec::with_capacity(cores);
     for i in 0..cores {
         let listener = own[i % own.len()].try_clone()?;
-        let (service, acceptor, flooded, stop) = (
+        let (service, acceptor, counters, stop) = (
             service.clone(),
             acceptor.clone(),
-            flooded.clone(),
+            counters.clone(),
             stop.clone(),
         );
         let (done, wait) = tokio::sync::oneshot::channel();
@@ -1670,7 +1719,7 @@ where
                                 acceptor,
                                 h1,
                                 h2,
-                                flooded,
+                                counters,
                                 header_timeout,
                                 stop,
                             )
@@ -1733,6 +1782,7 @@ fn peer_ip_header(peer: SocketAddr) -> Option<http::HeaderValue> {
 fn serve_h1<S>(
     stream: GuardedStream<S>,
     read_buf: wafi_http::buf::ConnBuf,
+    counters: EdgeCounters,
     peer: SocketAddr,
     tls: Option<Arc<TlsInfo>>,
     public: crate::PublicService,
@@ -1744,6 +1794,7 @@ where
 {
     let hooks = EdgeH1Hooks {
         activity: stream.activity.activity.clone(),
+        counters,
     };
     let peer_ip = peer_ip_header(peer);
     wafi_http::server::h1::serve(stream, read_buf, cfg, drain, hooks, move |req| {
@@ -1784,7 +1835,7 @@ where
 fn serve_h2<'a, S>(
     stream: GuardedStream<S>,
     prefix: &'a [u8],
-    flooded: wafi_common::metrics::IntCounter,
+    counters: EdgeCounters,
     peer: SocketAddr,
     tls: Option<Arc<TlsInfo>>,
     public: crate::PublicService,
@@ -1796,7 +1847,7 @@ where
 {
     let activity = stream.activity.activity.clone();
     let served = activity.clone();
-    let hooks = EdgeH2Hooks { activity, flooded };
+    let hooks = EdgeH2Hooks { activity, counters };
     let peer_ip = peer_ip_header(peer);
     wafi_http::server::h2::serve(stream, prefix, cfg, drain, hooks, move |req| {
         let public = public.clone();
@@ -1895,7 +1946,7 @@ async fn accept_loop<A>(
     acceptor: EdgeAcceptor<A>,
     h1: wafi_http::server::h1::ServerConfig,
     h2: wafi_http::server::h2::H2ServerConfig,
-    flooded: wafi_common::metrics::IntCounter,
+    counters: EdgeCounters,
     header_timeout: Duration,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()>
@@ -1922,8 +1973,8 @@ where
                         continue;
                     }
                 };
-                let (acceptor, public, flooded) =
-                    (acceptor.clone(), public.clone(), flooded.clone());
+                let (acceptor, public, counters) =
+                    (acceptor.clone(), public.clone(), counters.clone());
                 let mut drain = drain_rx.clone();
                 connections.spawn(async move {
                     let mut stream = match acceptor.accept(tcp, ()).await {
@@ -1942,6 +1993,7 @@ where
                             let _ = Box::pin(serve_h1(
                                 stream,
                                 wafi_http::buf::ConnBuf::new(),
+                                counters,
                                 peer,
                                 tls,
                                 public,
@@ -1951,7 +2003,7 @@ where
                             .await;
                         }
                         Some(b"h2") => {
-                            let _ = Box::pin(serve_h2(stream, &[], flooded, peer, tls, public, h2, drain))
+                            let _ = Box::pin(serve_h2(stream, &[], counters, peer, tls, public, h2, drain))
                                 .await;
                         }
                         _ => {
@@ -1964,7 +2016,7 @@ where
                                 let _ = Box::pin(serve_h2(
                                     stream,
                                     buf.filled(),
-                                    flooded,
+                                    counters,
                                     peer,
                                     tls,
                                     public,
@@ -1973,7 +2025,7 @@ where
                                 ))
                                 .await;
                             } else {
-                                let _ = Box::pin(serve_h1(stream, buf, peer, tls, public, h1, drain)).await;
+                                let _ = Box::pin(serve_h1(stream, buf, counters, peer, tls, public, h1, drain)).await;
                             }
                         }
                     }
