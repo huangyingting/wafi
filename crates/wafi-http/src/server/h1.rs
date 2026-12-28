@@ -32,12 +32,12 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::buf::{ConnBuf, PooledBuf, write_all_slices};
-use crate::h1::client::UpgradedStream;
-use crate::h1::parse::{
+use crate::client::h1::UpgradedStream;
+use crate::headers::{KnownHeader, ParsedHeaders, is_forbidden_trailer};
+use crate::proto::h1::{
     BodyFraming, ChunkDecoder, ChunkStep, Limits, ParseError, ParseStatus, has_connection_token,
     parse_request_head,
 };
-use crate::headers::{KnownHeader, ParsedHeaders, is_forbidden_trailer};
 use crate::simd::is_valid_header_value;
 
 /// Maximum request body size taken directly from `read_buf` without streaming.
@@ -89,6 +89,8 @@ pub trait ServerHooks {
     fn on_write_end(&self) {}
     fn on_request_end(&self) {}
     fn on_upgrade(&self) {}
+    /// A request refused before the handler (`crate::error::Kind`).
+    fn on_refused(&self, _kind: crate::error::Kind) {}
 }
 
 /// Default no-op hooks.
@@ -121,6 +123,23 @@ impl Default for ServerConfig {
             idle_timeout: Some(Duration::from_secs(60)),
             body_read_idle_timeout: Some(Duration::from_secs(30)),
             drain_grace: Duration::from_secs(3),
+        }
+    }
+}
+
+impl ServerConfig {
+    /// The HTTP/1.1 server's settings from the limits every version shares
+    /// (`crate::limits`).
+    pub fn from_limits(limits: &crate::limits::Limits) -> Self {
+        Self {
+            limits: Limits {
+                max_header_bytes: limits.max_field_section_size,
+                max_headers: limits.max_fields,
+            },
+            header_read_timeout: limits.header_read_timeout,
+            idle_timeout: Some(limits.idle_timeout),
+            body_read_idle_timeout: Some(limits.body_read_idle),
+            ..Self::default()
         }
     }
 }
@@ -276,7 +295,8 @@ where
         {
             ReadHeadOutcome::Parsed(head) => head,
             ReadHeadOutcome::Closed => return Ok(()),
-            ReadHeadOutcome::ProtocolError(status) => {
+            ReadHeadOutcome::ProtocolError(status, kind) => {
+                hooks.on_refused(kind);
                 let _ = write_error_response(&mut io, &mut write_buf, status).await;
                 let _ = io.shutdown().await;
                 return Ok(());
@@ -288,6 +308,7 @@ where
         let method = match Method::from_bytes(head.method(filled)) {
             Ok(m) => m,
             Err(_) => {
+                hooks.on_refused(crate::error::Kind::Malformed);
                 let _ =
                     write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
                 let _ = io.shutdown().await;
@@ -298,6 +319,7 @@ where
         let uri: http::Uri = match raw_target.try_into() {
             Ok(u) => u,
             Err(_) => {
+                hooks.on_refused(crate::error::Kind::Malformed);
                 let _ =
                     write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
                 let _ = io.shutdown().await;
@@ -307,44 +329,52 @@ where
         let header_map = match parsed_headers.to_header_map(filled) {
             Ok(m) => m,
             Err(_) => {
+                hooks.on_refused(crate::error::Kind::Malformed);
                 let _ =
                     write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
                 let _ = io.shutdown().await;
                 return Ok(());
             }
         };
-        // RFC 9112 §3.2: validate request-target form and reject absolute-form
-        // targets whose authority conflicts with the `Host` header (prevents
-        // cache poisoning and virtual-host/WAF/auth confusion).
-        if method != Method::CONNECT {
-            if raw_target == b"*" {
-                if method != Method::OPTIONS {
-                    let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
-                        .await;
-                    let _ = io.shutdown().await;
-                    return Ok(());
-                }
-            } else if !raw_target.starts_with(b"/") {
-                // Authority-form is only valid for CONNECT; non-origin targets
-                // must be absolute-form with scheme + authority matching Host.
-                let (Some(_scheme), Some(auth)) = (uri.scheme(), uri.authority()) else {
-                    let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
-                        .await;
-                    let _ = io.shutdown().await;
-                    return Ok(());
-                };
-                if let Some(host_hdr) = header_map.get(http::header::HOST)
-                    && !auth
-                        .as_str()
-                        .as_bytes()
-                        .eq_ignore_ascii_case(host_hdr.as_bytes())
-                {
-                    let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
-                        .await;
-                    let _ = io.shutdown().await;
-                    return Ok(());
-                }
+        // RFC 9112 §3.2: the target's form must suit the method, its scheme
+        // and authority (if present, including HTTP/1.0 requests without a
+        // `Host` header and `CONNECT` authority-form targets) must satisfy
+        // HTTP authority syntax, and an authority in the target must equal
+        // `Host` (else a WAF, a router and an origin could each pick a
+        // different one). The rules are those every version shares
+        // (`crate::semantics`).
+        let form = if raw_target == b"*" {
+            Some(crate::semantics::TargetForm::Asterisk)
+        } else if raw_target.starts_with(b"/") {
+            Some(crate::semantics::TargetForm::Origin)
+        } else {
+            match (uri.scheme(), uri.authority()) {
+                (Some(_), Some(_)) => Some(crate::semantics::TargetForm::Absolute),
+                (None, Some(_)) => Some(crate::semantics::TargetForm::Authority),
+                _ => None,
             }
+        };
+        let target_ok = form.is_some_and(|form| {
+            crate::semantics::check_target_form(&method, form).is_ok()
+                && uri
+                    .scheme()
+                    .is_none_or(|s| crate::semantics::is_valid_scheme(s.as_str().as_bytes()))
+                && uri
+                    .authority()
+                    .is_none_or(|a| crate::semantics::is_valid_authority(a.as_str().as_bytes()))
+                && match (uri.authority(), header_map.get(http::header::HOST)) {
+                    (Some(auth), Some(host)) => crate::semantics::host_matches_authority(
+                        host.as_bytes(),
+                        auth.as_str().as_bytes(),
+                    ),
+                    _ => true,
+                }
+        });
+        if !target_ok {
+            hooks.on_refused(crate::error::Kind::Malformed);
+            let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
+            let _ = io.shutdown().await;
+            return Ok(());
         }
         let is_head_req = method == Method::HEAD;
         let version = head.version.to_http();
@@ -402,6 +432,7 @@ where
             }
             BodyFraming::UntilEof => {
                 // Requests never have UntilEof framing (RFC 9112 §6.3).
+                hooks.on_refused(crate::error::Kind::Malformed);
                 let _ =
                     write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
                 let _ = io.shutdown().await;
@@ -523,9 +554,9 @@ where
 }
 
 enum ReadHeadOutcome {
-    Parsed(crate::h1::parse::RequestHead),
+    Parsed(crate::proto::h1::RequestHead),
     Closed,
-    ProtocolError(StatusCode),
+    ProtocolError(StatusCode, crate::error::Kind),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -559,7 +590,7 @@ where
                             Some(tokio::time::Instant::now() + cfg.header_read_timeout);
                     }
                 }
-                Err(e) => return Ok(ReadHeadOutcome::ProtocolError(error_status(e))),
+                Err(e) => return Ok(ReadHeadOutcome::ProtocolError(error_status(e), e.kind())),
             }
         } else if requests_served == 0 {
             // Newly accepted connection waiting for its first byte: always arm
@@ -590,7 +621,10 @@ where
                         return Ok(if read_buf.is_empty() {
                             ReadHeadOutcome::Closed
                         } else {
-                            ReadHeadOutcome::ProtocolError(StatusCode::REQUEST_TIMEOUT)
+                            ReadHeadOutcome::ProtocolError(
+                                StatusCode::REQUEST_TIMEOUT,
+                                crate::error::Kind::Timeout,
+                            )
                         });
                     }
                 }

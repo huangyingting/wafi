@@ -2,7 +2,7 @@
 //! OAuth/OIDC, cloud metadata, log export, model and rule downloads, the
 //! controller's actuator, LLM backends and plugin callouts. It replaces
 //! `reqwest` with the API those callers used, on top of the inline,
-//! per-thread pooled connections of [`crate::h1::client`].
+//! per-thread pooled connections of [`crate::client::h1`].
 //!
 //! What it does as `reqwest` did: redirects (followed up to ten, or not),
 //! forward proxies from `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY` unless told
@@ -14,6 +14,11 @@
 //! A redirect to another origin drops `Authorization`, `Cookie` and
 //! `Proxy-Authorization`; one that changes the method to `GET` drops the
 //! body and its headers.
+
+/// The HTTP/1.1 and HTTP/2 upstream connection drivers this client and the
+/// gateway's proxy use.
+pub mod h1;
+pub mod h2;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -32,9 +37,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 
-use crate::h1::client::{self as h1, ClientConfig, Origin, PoolPolicy, ProxyRoute, ResponseBody};
+use self::h1::{ClientConfig, Origin, PoolPolicy, ProxyRoute, ResponseBody};
 
-pub use crate::h1::client::{Resolve, Resolving};
+pub use self::h1::{Resolve, Resolving};
 
 /// Redirects followed by default, as `reqwest` follows them.
 const DEFAULT_REDIRECTS: usize = 10;

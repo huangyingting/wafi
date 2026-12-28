@@ -1,9 +1,21 @@
-//! Message semantics shared by every HTTP version: the field rules of
-//! RFC 9110, and the request rules HTTP/2 (RFC 9113 §8.2, §8.3) and HTTP/3
-//! (RFC 9114 §4.2, §4.3) share, as functions over names and values, so each
-//! version accepts and refuses alike. HTTP/3 uses them now
-//! (`crate::server::h3`); HTTP/1.1 and HTTP/2 are to call the same
-//! functions (their own copies in `h1`/`h2` predate this module).
+//! Message semantics shared by every HTTP version (docs/http-architecture.md,
+//! L2): the field rules of RFC 9110 and the request rules of HTTP/1.1
+//! (RFC 9112), HTTP/2 (RFC 9113 §8.2, §8.3) and HTTP/3 (RFC 9114 §4.2,
+//! §4.3), as functions over names and values that every server driver
+//! calls (`crate::server::{h1, h2, h3}`, `crate::proto::h1`), so each
+//! version accepts and refuses alike. Where the RFCs differ between
+//! versions the rule says so in its name or takes the version:
+//! - field names: HTTP/1.1 tokens of any case (`crate::proto::h1` checks
+//!   them in its scan), HTTP/2 and HTTP/3 lowercase tokens
+//!   ([`is_valid_lowercase_name`]);
+//! - an empty `Host` is allowed in HTTP/1.1 only ([`is_valid_host`]);
+//! - connection-specific fields and `TE` other than `trailers` belong to
+//!   HTTP/1.1 and make an HTTP/2 or HTTP/3 message malformed.
+//!
+//! The rest is one rule for all: field values, `Host` and `:authority`
+//! syntax, one `Host` equal to the authority, `Content-Length` values
+//! ([`content_length_value`]), and which request-target form a method may
+//! use ([`check_target_form`]).
 
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 
@@ -115,7 +127,7 @@ pub fn is_valid_path(p: &[u8]) -> bool {
     !p.is_empty() && p.iter().all(|&b| b > 0x20 && b < 0x7f)
 }
 
-/// A `Content-Length` value: digits only, fitting in 64 bits.
+/// A `Content-Length` number: digits only, fitting in 64 bits.
 #[inline]
 pub fn parse_content_length(v: &[u8]) -> Option<u64> {
     if v.is_empty() {
@@ -127,6 +139,85 @@ pub fn parse_content_length(v: &[u8]) -> Option<u64> {
         }
         acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))
     })
+}
+
+/// One `Content-Length` field value, given the length the message's earlier
+/// `Content-Length` fields gave (RFC 9110 §8.6, every version): a number,
+/// or a comma-separated list of the same number (optional whitespace around
+/// each), equal to any earlier one. Anything else is malformed.
+pub fn content_length_value(v: &[u8], earlier: Option<u64>) -> Result<u64, Malformed> {
+    let mut found = earlier;
+    if v.is_empty() {
+        return Err(Malformed("invalid Content-Length"));
+    }
+    for part in v.split(|&b| b == b',') {
+        let part = trim_ows(part);
+        let n = parse_content_length(part).ok_or(Malformed("invalid Content-Length"))?;
+        if found.is_some_and(|prev| prev != n) {
+            return Err(Malformed("conflicting Content-Length"));
+        }
+        found = Some(n);
+    }
+    found.ok_or(Malformed("invalid Content-Length"))
+}
+
+fn trim_ows(mut b: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = b {
+        b = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = b {
+        b = rest;
+    }
+    b
+}
+
+/// A `Host` field value: an authority ([`is_valid_authority`]); empty only
+/// in HTTP/1.x, where a request whose target has no authority sends an
+/// empty `Host` (RFC 9112 §3.2), while HTTP/2 and HTTP/3 forbid it (RFC 9113
+/// §8.3.1, RFC 9114 §4.3.1).
+#[inline]
+pub fn is_valid_host(version: http::Version, v: &[u8]) -> bool {
+    (v.is_empty() && version <= http::Version::HTTP_11) || is_valid_authority(v)
+}
+
+/// Whether a `Host` value names the same authority as the request target's
+/// (absolute-form in HTTP/1.1, `:authority` in HTTP/2 and HTTP/3): they must
+/// agree, or a WAF, a router and an origin could each pick a different one.
+#[inline]
+pub fn host_matches_authority(host: &[u8], authority: &[u8]) -> bool {
+    host.eq_ignore_ascii_case(authority)
+}
+
+/// The form of a request target (RFC 9112 §3.2; HTTP/2 and HTTP/3 carry the
+/// same forms in `:path` and `:authority`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetForm {
+    /// `/path?query`
+    Origin,
+    /// `scheme://authority/path?query`
+    Absolute,
+    /// `host:port`
+    Authority,
+    /// `*`
+    Asterisk,
+}
+
+/// Which request-target form a method may use, in every version
+/// (RFC 9112 §3.2.3–§3.2.4, RFC 9113 §8.3.1 and §8.5, RFC 9114 §4.3.1 and
+/// §4.4): CONNECT the authority form and only it, OPTIONS also the asterisk
+/// form, every other method the origin or absolute form.
+pub fn check_target_form(method: &Method, form: TargetForm) -> Result<(), Malformed> {
+    match (method == Method::CONNECT, form) {
+        (true, TargetForm::Authority) => Ok(()),
+        (true, _) => Err(Malformed("CONNECT without an authority-form target")),
+        (false, TargetForm::Authority) => {
+            Err(Malformed("authority-form target other than CONNECT"))
+        }
+        (false, TargetForm::Asterisk) if method != Method::OPTIONS => {
+            Err(Malformed("asterisk-form target other than OPTIONS"))
+        }
+        (false, _) => Ok(()),
+    }
 }
 
 /// The request line and fields of an HTTP/2 or HTTP/3 request.
@@ -152,6 +243,7 @@ pub struct RequestHead {
 pub fn request_from_fields<'a>(
     fields: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Result<RequestHead, Malformed> {
+    let fields = fields.into_iter();
     let mut method: Option<&[u8]> = None;
     let mut scheme: Option<&[u8]> = None;
     let mut path: Option<&[u8]> = None;
@@ -160,7 +252,7 @@ pub fn request_from_fields<'a>(
     let mut host: Option<&[u8]> = None;
     let mut content_length: Option<u64> = None;
     let mut cookies: Vec<&[u8]> = Vec::new();
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(fields.size_hint().0);
     for (name, value) in fields {
         if name.first() == Some(&b':') {
             if seen_regular {
@@ -186,12 +278,14 @@ pub fn request_from_fields<'a>(
         if !is_valid_field_value(value) {
             return Err(Malformed("invalid field value"));
         }
-        if is_connection_specific(name) {
-            return Err(Malformed("connection-specific field"));
-        }
+        // One dispatch on the name for every field with a rule of its own.
         match name {
-            b"te" if !value.eq_ignore_ascii_case(b"trailers") => {
-                return Err(Malformed("TE other than trailers"));
+            b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
+            | b"upgrade" => return Err(Malformed("connection-specific field")),
+            b"te" => {
+                if !value.eq_ignore_ascii_case(b"trailers") {
+                    return Err(Malformed("TE other than trailers"));
+                }
             }
             b"host" => {
                 if host.is_some() {
@@ -203,11 +297,7 @@ pub fn request_from_fields<'a>(
                 host = Some(value);
             }
             b"content-length" => {
-                let n = parse_content_length(value).ok_or(Malformed("invalid Content-Length"))?;
-                if content_length.is_some_and(|prev| prev != n) {
-                    return Err(Malformed("conflicting Content-Length"));
-                }
-                content_length = Some(n);
+                content_length = Some(content_length_value(value, content_length)?);
             }
             b"cookie" => {
                 cookies.push(value);
@@ -219,14 +309,22 @@ pub fn request_from_fields<'a>(
         let value = HeaderValue::from_bytes(value).map_err(|_| Malformed("invalid field value"))?;
         headers.append(name, value);
     }
+    // RFC 9113 §8.2.3, RFC 9114 §4.2.1: Cookie fields joined with "; ".
     match cookies.len() {
         0 => {}
         1 => {
             let v = HeaderValue::from_bytes(cookies[0]).map_err(|_| Malformed("invalid Cookie"))?;
             headers.append(http::header::COOKIE, v);
         }
-        _ => {
-            let joined = cookies.join(&b"; "[..]);
+        n => {
+            let total = cookies.iter().map(|c| c.len()).sum::<usize>() + (n - 1) * 2;
+            let mut joined = Vec::with_capacity(total);
+            for (i, part) in cookies.iter().enumerate() {
+                if i > 0 {
+                    joined.extend_from_slice(b"; ");
+                }
+                joined.extend_from_slice(part);
+            }
             let v = HeaderValue::from_bytes(&joined).map_err(|_| Malformed("invalid Cookie"))?;
             headers.append(http::header::COOKIE, v);
         }
@@ -239,14 +337,17 @@ pub fn request_from_fields<'a>(
         return Err(Malformed("invalid :authority"));
     }
     if let (Some(a), Some(h)) = (authority, host)
-        && !a.eq_ignore_ascii_case(h)
+        && !host_matches_authority(h, a)
     {
         return Err(Malformed(":authority and Host differ"));
     }
-    let uri = if method == Method::CONNECT {
-        if scheme.is_some() || path.is_some() {
-            return Err(Malformed("CONNECT with :scheme or :path"));
-        }
+    let form = match (scheme, path) {
+        (None, None) if authority.is_some() => TargetForm::Authority,
+        (_, Some(b"*")) => TargetForm::Asterisk,
+        _ => TargetForm::Origin,
+    };
+    check_target_form(&method, form)?;
+    let uri = if form == TargetForm::Authority {
         let a = authority.ok_or(Malformed("CONNECT without :authority"))?;
         Uri::builder()
             .authority(a)
@@ -269,9 +370,14 @@ pub fn request_from_fields<'a>(
         {
             return Err(Malformed("no :authority or Host"));
         }
-        if path == b"*" {
-            if method != Method::OPTIONS {
-                return Err(Malformed(":path * other than for OPTIONS"));
+        if form == TargetForm::Asterisk {
+            // Asterisk-form `Uri` cannot carry an authority component, so
+            // preserve `:authority` in `Host` when no `Host` header was sent
+            // (RFC 9113 §8.3.1 / RFC 9114 §4.3.1) to prevent site-routing
+            // fallback to the default site.
+            if let (Some(a), None) = (authority, host) {
+                let v = HeaderValue::from_bytes(a).map_err(|_| Malformed("invalid :authority"))?;
+                headers.insert(http::header::HOST, v);
             }
             Uri::builder()
                 .path_and_query("*")
@@ -307,7 +413,8 @@ pub fn request_from_fields<'a>(
 pub fn trailers_from_fields<'a>(
     fields: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Result<HeaderMap, Malformed> {
-    let mut map = HeaderMap::new();
+    let fields = fields.into_iter();
+    let mut map = HeaderMap::with_capacity(fields.size_hint().0);
     for (name, value) in fields {
         if name.first() == Some(&b':') {
             return Err(Malformed("pseudo-field in trailers"));
@@ -421,6 +528,20 @@ mod tests {
             ])
             .is_err()
         );
+        // OPTIONS * with `:authority` and no `Host` must preserve `:authority`
+        // in `Host` so site routing does not fall back to the default site.
+        let opt = request_from_fields([
+            (&b":method"[..], &b"OPTIONS"[..]),
+            (b":scheme", b"https"),
+            (b":authority", b"tenant.example.com:8443"),
+            (b":path", b"*"),
+        ])
+        .unwrap();
+        assert_eq!(opt.uri.path(), "*");
+        assert_eq!(
+            opt.headers.get(http::header::HOST).unwrap(),
+            "tenant.example.com:8443"
+        );
     }
 
     #[test]
@@ -444,5 +565,43 @@ mod tests {
         let mut with_host = no_authority.to_vec();
         with_host.push((b"host", b"example.com"));
         assert!(request_from_fields(with_host).is_ok());
+    }
+
+    #[test]
+    fn lowercase_names_values_and_authorities() {
+        assert!(is_valid_lowercase_name(b"content-type"));
+        assert!(is_valid_lowercase_name(b"x-custom_header.1"));
+        assert!(!is_valid_lowercase_name(b""));
+        assert!(!is_valid_lowercase_name(b"Content-Type"));
+        assert!(!is_valid_lowercase_name(b":status"));
+        assert!(!is_valid_lowercase_name(b"bad header"));
+
+        assert!(is_valid_field_value(b""));
+        assert!(is_valid_field_value(b"application/json; charset=utf-8"));
+        assert!(is_valid_field_value(b"a\tb"));
+        assert!(!is_valid_field_value(b" leading"));
+        assert!(!is_valid_field_value(b"trailing "));
+        assert!(!is_valid_field_value(b"\tleading"));
+        assert!(!is_valid_field_value(b"trailing\t"));
+        assert!(!is_valid_field_value(b"bad\r\nvalue"));
+        assert!(!is_valid_field_value(b"bad\0value"));
+        assert!(!is_valid_field_value(b"bad\x7fvalue"));
+
+        assert!(is_valid_authority(b"example.com"));
+        assert!(is_valid_authority(b"example.com:443"));
+        assert!(is_valid_authority(b"example.com:65535"));
+        assert!(is_valid_authority(b"[::1]"));
+        assert!(is_valid_authority(b"[::1]:8443"));
+        assert!(!is_valid_authority(b""));
+        assert!(!is_valid_authority(b"example.com:"));
+        assert!(!is_valid_authority(b"example.com:x"));
+        assert!(!is_valid_authority(b"example.com:0"));
+        assert!(!is_valid_authority(b"example.com:65536"));
+        assert!(!is_valid_authority(b"example.com:80:80"));
+        assert!(!is_valid_authority(b"[::1]:"));
+        assert!(!is_valid_authority(b"[::1]:x"));
+        assert!(!is_valid_authority(b"[::1]extra"));
+        assert!(!is_valid_authority(b"user@example.com"));
+        assert!(!is_valid_authority(b":443"));
     }
 }

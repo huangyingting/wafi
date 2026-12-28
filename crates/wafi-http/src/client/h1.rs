@@ -32,10 +32,10 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::buf::{ConnBuf, PooledBuf, write_all_slices};
-use crate::h1::parse::{
+use crate::headers::ParsedHeaders;
+use crate::proto::h1::{
     BodyFraming, ChunkDecoder, ChunkStep, Limits, ParseStatus, parse_response_head,
 };
-use crate::headers::ParsedHeaders;
 use crate::simd::is_valid_header_value;
 
 /// Default idle lifetime of an upstream connection in the per-thread pool.

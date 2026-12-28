@@ -18,10 +18,14 @@ impl<T> Port<T> {
 }
 
 impl<T: AsRef<str>> Port<T> {
-    /// A port from its decimal text (`u16`'s parse: digits, an optional
-    /// leading `+`).
+    /// A port from its decimal text (RFC 3986 §3.2.3: ASCII digits only,
+    /// no leading `+` or `-`, fitting in `u16`).
     pub(crate) fn from_str(repr: T) -> Result<Self, InvalidUri> {
-        match repr.as_ref().parse::<u16>() {
+        let s = repr.as_ref();
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ErrorKind::InvalidPort.into());
+        }
+        match s.parse::<u16>() {
             Ok(port) => Ok(Port { port, repr }),
             Err(_) => Err(ErrorKind::InvalidPort.into()),
         }

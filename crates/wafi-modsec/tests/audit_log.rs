@@ -6801,3 +6801,134 @@ fn pass34_audit_redaction_regressions() {
         }
     }
 }
+
+#[test]
+fn pass35_audit_redaction_and_dos_regressions() {
+    let dir = scratch("pass35");
+    let log = dir.join("p35.log");
+    let rules = format!(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecAuditEngine On\n\
+         SecAuditLog {}\n\
+         SecAuditLogParts ABCHZ\n\
+         SecRule REQUEST_URI \"@streq /p35\" \"id:350001,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\"\n\
+         SecRule REQUEST_URI \"@streq /p35\" \"id:350002,phase:2,pass,auditlog,sanitiseArg:secret,sanitiseArg:token\"\n\
+         SecRule XML \"@rx P35_A1_M.TCHED\" \"id:350004,phase:2,pass,auditlog,sanitiseMatched\"\n\
+         SecRule REQUEST_URI \"@streq /p35-json\" \"id:350010,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"\n\
+         SecRule REQUEST_URI \"@streq /p35-json\" \"id:350011,phase:2,pass,auditlog,sanitiseArg:password\"\n",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a [u8], &'a [&'a [u8]]);
+    let cases: &[Case<'_>] = &[
+        // Alert #1a: embedded non-prolog DOCTYPE whose inner element secret
+        // spans past the declaration's closing `]>`, verified for both
+        // `sanitiseArg` (`mask_xml_args_ascii_inner`) and `sanitiseMatched`
+        // (`decode_xml_with_spans_inner`).
+        (
+            "A35-1a: embedded DOCTYPE element spanning past ]> redacts inside and after ]>",
+            "/p35",
+            "application/xml",
+            br#"<x><!DOCTYPE r [ <secret token="P35_A1A_ATTR">P35_A1A_INNER ]>P35_A1A_TAIL</secret></x>"#,
+            &[b"P35_A1A_ATTR", b"P35_A1A_INNER", b"P35_A1A_TAIL"],
+        ),
+        (
+            "A35-1b: sanitiseMatched redacts entity-encoded secret spanning embedded DOCTYPE ]>",
+            "/p35",
+            "application/xml",
+            br#"<x><!DOCTYPE r [ <payload>&#80;35_A1_MATCHED ]>P35_A1B_TAIL</payload></x>"#,
+            &[b"35_A1_MATCHED", b"P35_A1B_TAIL"],
+        ),
+        // Alert #2a: malformed DOCTYPE with quoted `>` inside `[...]` and NO
+        // unquoted `>` must fall back to `first_quoted_gt` instead of scanning
+        // past `<secret>` and marking the tail dead.
+        (
+            "A35-2a: unclosed DOCTYPE with quoted > falls back to first_quoted_gt",
+            "/p35",
+            "application/xml",
+            br#"<!DOCTYPE r [ "foo>bar" <secret token="P35_A2A_ATTR">P35_A2A_VAL</secret>"#,
+            &[b"P35_A2A_ATTR", b"P35_A2A_VAL"],
+        ),
+        // Alert #2b: DOCTYPE with multiple `]` and quoted `>` followed by real `]><secret>`
+        (
+            "A35-2b: DOCTYPE with quoted > and ] inside subset followed by real ]>",
+            "/p35",
+            "application/xml",
+            br#"<!DOCTYPE r [ <!ENTITY a "x>y"> <!ENTITY b "]"> ]><root><secret>P35_A2B_VAL</secret></root>"#,
+            &[b"P35_A2B_VAL"],
+        ),
+        // Alert #4: comma-folded Content-Type with an even number of quotes
+        // inside the multipart segment (`a="x,y"`) followed by another comma
+        // must still emit the full `ct[start_off..]` slice so the boundary
+        // after the comma is redacted.
+        (
+            "A35-4a: comma-folded multipart with quoted-comma param (even quote count)",
+            "/p35-json",
+            r#"application/json, multipart/form-data; x="a,b"; boundary=P35_B4A"#,
+            b"--P35_B4A\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP35_A4A_SECRET\r\n--P35_B4A--\r\n",
+            &[b"P35_A4A_SECRET"],
+        ),
+        (
+            "A35-4b: comma-folded multipart with comma boundary followed by another CT",
+            "/p35-json",
+            r#"text/plain, multipart/form-data; boundary=p35,b4b; z="ok""#,
+            b"--p35,b4b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nP35_A4B_SECRET\r\n--p35,b4b--\r\n",
+            &[b"P35_A4B_SECRET"],
+        ),
+    ];
+
+    for &(label, uri, ct, body, secrets) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri(uri, "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let raw = std::fs::read(&log).expect("p35 audit log written");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("-C--\n"), "{label}: missing -C-- section");
+        for &wire_secret in secrets {
+            assert!(
+                !raw.windows(wire_secret.len()).any(|w| w == wire_secret),
+                "{label}: secret {:?} leaked in audit log:\n{text}",
+                String::from_utf8_lossy(wire_secret)
+            );
+        }
+    }
+
+    // Alert #1c: O(N) runtime invariant for thousands of embedded `<!DOCTYPE [ ]>`
+    // declarations inside an XML element (must stay well under 2 seconds).
+    {
+        truncate_log(&log);
+        let mut body = Vec::with_capacity(64 * 1024);
+        body.extend_from_slice(b"<root>");
+        for _ in 0..2_500 {
+            body.extend_from_slice(b"<!DOCTYPE r []>");
+        }
+        body.extend_from_slice(b"<secret>P35_A1C_DOS_SECRET</secret></root>");
+        let t0 = std::time::Instant::now();
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p35", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "A35-1c 2500 embedded DOCTYPEs took {elapsed:?} (expected O(N) < 2s)"
+        );
+        let raw = std::fs::read(&log).expect("p35 dos audit log written");
+        assert!(
+            !raw.windows(b"P35_A1C_DOS_SECRET".len())
+                .any(|w| w == b"P35_A1C_DOS_SECRET"),
+            "A35-1c secret leaked in O(N) embedded DOCTYPE test"
+        );
+    }
+}

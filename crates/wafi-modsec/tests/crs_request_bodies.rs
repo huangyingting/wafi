@@ -1604,3 +1604,187 @@ fn pass34_security_review_regressions() {
         "A34-5c: 500 earlier elements cannot starve Pass 2 C-string NUL+colon SQLi",
     );
 }
+
+#[test]
+fn pass35_security_review_regressions() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("the repository");
+    let r = repo.display();
+    let p2_crs = ModSecurity::from_string(&format!(
+        "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+         Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
+         Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+         {TUNING}\n\
+         Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
+         SecRuleRemoveById 920420 920470 920480 920530 920620 921421 200002-200016\n"
+    ))
+    .expect("phase-2 CRS rules load");
+
+    let send_p2_multi = |cts: &[&str], body: &[u8]| -> (Option<u16>, Vec<String>) {
+        let mut tx = p2_crs.new_transaction();
+        tx.process_uri("/api/p35", "POST", "HTTP/1.1").unwrap();
+        for (name, value) in [
+            ("Host", "app.test"),
+            (
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0",
+            ),
+            ("Accept", "*/*"),
+            ("Content-Length", &body.len().to_string()),
+        ] {
+            tx.add_request_header(name, value).unwrap();
+        }
+        for ct in cts {
+            tx.add_request_header("Content-Type", ct).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        let intervention = tx.intervention();
+        let rules = tx
+            .matched_rules()
+            .iter()
+            .chain(intervention.iter().flat_map(|i| &i.rule_ids))
+            .map(ToString::to_string)
+            .collect();
+        (intervention.map(|i| i.status), rules)
+    };
+    let send_p2 = |ct: &str, body: &[u8]| send_p2_multi(&[ct], body);
+
+    let reqbody_err_waf = ModSecurity::from_string(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecParseXmlIntoArgs On\n\
+         SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,t:none,deny,status:400,msg:'xml err'\"",
+    )
+    .unwrap();
+
+    // Alert #3: strict `xml.rs` Reader must reject HTML5 bogus comments `<?x>`,
+    // invalid PITargets `<?a/b ?>`, bare quotes `<a ">` / `<a '>`, and unquoted
+    // `<` inside start tags BEFORE advancing `self.pos` past `start`, handing
+    // the full payload to `salvage_xml_tail` + setting `REQBODY_ERROR = 1`.
+    for (label, body) in [
+        (
+            "A35-3a: HTML5 bogus comment PI <?x> containing >",
+            br#"<?x><q>' OR 1=1 --</q>?><root/>"#.as_slice(),
+        ),
+        (
+            "A35-3b: HTML5 bogus comment PI <?x > with space before >",
+            br#"<?x ><q>' OR 1=1 --</q>?><root/>"#,
+        ),
+        (
+            "A35-3c: invalid PITarget name <?a/b ?>",
+            br#"<?a/b <q>' OR 1=1 --</q>?><root/>"#,
+        ),
+        (
+            "A35-3d: bare double-quote inside start tag <a \">",
+            br#"<a "><q>' OR 1=1 --</q></a>"#,
+        ),
+        (
+            "A35-3e: bare single-quote inside start tag <a '>",
+            br#"<a '><q>' OR 1=1 --</q></a>"#,
+        ),
+        (
+            "A35-3f: unquoted < inside start tag <a b=<q>",
+            br#"<a b=<q>' OR 1=1 --</q></a>"#,
+        ),
+    ] {
+        assert_blocked_by(send_p2("application/xml", body), "942100", label);
+        let mut tx = reqbody_err_waf.new_transaction();
+        tx.process_uri("/xml", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        assert!(
+            tx.intervention().is_some(),
+            "{label}: expected REQBODY_ERROR = 1 (rule 200002)"
+        );
+    }
+
+    // Alert #5: multipart header boundary salvage priority.
+    // 5a: 32 uppercase BOUNDARY= decoys cannot evict PHP's exact-lowercase `boundary=`.
+    let upper_decoys: String = (1..=32)
+        .map(|i| format!("BOUNDARY=U{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let ct_5a = format!("multipart/form-data; {upper_decoys}; boundary=REAL_LC; BOUNDARY=TAIL");
+    assert_blocked_by(
+        send_p2(
+            &ct_5a,
+            b"--REAL_LC\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1 --\r\n--REAL_LC--\r\n",
+        ),
+        "942100",
+        "A35-5a: 32 uppercase BOUNDARY= decoys cannot evict lowercase boundary=",
+    );
+
+    // 5b: non-multipart `text/plain` headers full of decoys cannot starve a
+    //     `multipart/form-data` header's boundary.
+    {
+        let mut ct_strings: Vec<String> = (0..35)
+            .map(|i| format!("text/plain; boundary=np{i}"))
+            .collect();
+        ct_strings.push("multipart/form-data; boundary=MP_REAL".to_string());
+        let ct_refs: Vec<&str> = ct_strings.iter().map(String::as_str).collect();
+        assert_blocked_by(
+            send_p2_multi(
+                &ct_refs,
+                b"--MP_REAL\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1 --\r\n--MP_REAL--\r\n",
+            ),
+            "942100",
+            "A35-5b: 35 non-multipart Content-Type headers cannot evict multipart/ boundary",
+        );
+    }
+
+    // 5c: 32 non-shadowed quoted `boundary="dN;x"` decoys cannot evict a shadowed
+    //     cross-separator quoted `boundary="real;b"` inside an unclosed quote.
+    let quoted_decoys: String = (1..=32)
+        .map(|i| format!("boundary=\"qd{i};x\""))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let ct_5c = format!(
+        "multipart/form-data; {quoted_decoys}; a=\"unclosed; boundary=\"real;b\"; boundary=tail"
+    );
+    assert_blocked_by(
+        send_p2(
+            &ct_5c,
+            b"--real;b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1 --\r\n--real;b--\r\n",
+        ),
+        "942100",
+        "A35-5c: 32 non-shadowed quoted decoys cannot evict shadowed cross-separator boundary",
+    );
+
+    // 5d: decoy multipart headers cannot starve RFC 2231 `boundary*0`/`boundary*1`.
+    {
+        let mut ct_strings: Vec<String> = (0..20)
+            .map(|i| format!("multipart/form-data; boundary=d{i}; boundary=e{i}"))
+            .collect();
+        ct_strings.push("multipart/form-data; boundary*0=R2231_; boundary*1=REAL".to_string());
+        let ct_refs: Vec<&str> = ct_strings.iter().map(String::as_str).collect();
+        assert_blocked_by(
+            send_p2_multi(
+                &ct_refs,
+                b"--R2231_REAL\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1 --\r\n--R2231_REAL--\r\n",
+            ),
+            "942100",
+            "A35-5d: 20 decoy multipart headers cannot starve RFC 2231 boundary*0/boundary*1",
+        );
+    }
+
+    // Alert #6: strict-parsed JSON float prefix (`0.0` normalized to `"0"` by
+    // serde_json) must be skipped via `strict_emitted` in Pass 2 so it cannot
+    // drain Pass 2's `room` / `ArgumentBudget` before a `\x00:` SQLi payload.
+    let float_prefix: String = (0..500)
+        .map(|i| format!("\"f{i}\":0.0"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let a6_body = format!("{{{float_prefix},\"password\x00:\"' OR 1=1 --\"}}");
+    assert_blocked_by(
+        send_p2("application/json", a6_body.as_bytes()),
+        "942100",
+        "A35-6: strict-parsed 0.0 float prefix cannot starve Pass 2 NUL+colon SQLi",
+    );
+}

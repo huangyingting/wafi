@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use wafi_http::h2::frame::{
+use wafi_http::proto::h2::frame::{
     DEFAULT_MAX_FRAME_SIZE, FRAME_HEADER_LEN, Frame, FrameHeader, parse_frame, write_data_frame,
     write_goaway, write_ping, write_rst_stream, write_settings, write_settings_ack,
     write_window_update,

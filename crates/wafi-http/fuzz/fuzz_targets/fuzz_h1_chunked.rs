@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wafi_http::h1::parse::{ChunkDecoder, ChunkStep};
+use wafi_http::proto::h1::{ChunkDecoder, ChunkStep};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
