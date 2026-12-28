@@ -71,6 +71,38 @@ Spot GPU LLM service for Asia (README.md); the gateway grew into the product.
   `bf16`/`int8` are opt-in (they flip 1–2 / 37–46 of 779 evaluation texts).
   bf16x3 is safe. See docs/gateway.md and issue #98.
 
+### Generality (a requirement for every optimisation)
+
+An optimisation must hold for every valid input, configuration and rule
+set, not only for the one it was measured on.
+
+- **Derive it from properties, not from shapes.** Use what the code or
+  data guarantees: a regex's required bytes, a transformation that never
+  lengthens a value, a rule that reads only TX. Do not assume a particular
+  rule set's file names, rule IDs, rule order or version (CRS's
+  `REQUEST-901-…`, 920420), a workload, or a CPU.
+- **A shape-specific fast path is allowed only with all three of:**
+  - a general fallback taken automatically when the shape is absent;
+  - a test that runs both paths on the same inputs and compares every
+    result a caller can see;
+  - a reason, written down, why it stays correct when the shape changes
+    (a new CRS release, user rules, another rule set). Otherwise, build
+    the general version.
+- **Prove equivalence.** A cache, a precomputation or a skipped step comes
+  with a differential test against the unoptimised path, on real rule
+  sets (CRS corpus, the ModSecurity suites) and randomised inputs.
+  Matched data, captures, logs and verdicts must stay identical.
+- **Limits that change behaviour are configuration.** A cap that refuses
+  or truncates a request (a decompression ratio, a size, a count) needs a
+  setting with a documented, safe default; it is logged and counted when
+  it acts. Thresholds that only change speed (when to offload, what to
+  cache) may be constants.
+- **Measure the general case too.** Report numbers for realistic traffic,
+  not only best cases (identical repeated requests favour caches). Check
+  every CPU family the gateway runs on (Intel, AMD, Arm; portable and SIMD
+  paths), and other rule sets (CRS versions, user rules) where the change
+  depends on rules.
+
 ## 3. Branches, commits and collaboration
 
 - Work happens on **`security/hardening`** (pushed to
