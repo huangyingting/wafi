@@ -1,17 +1,20 @@
 //! `wafi_common::cache::Cache` against `moka` 0.12.16 (`sync::Cache` with a
 //! weigher and per-entry expiry, as the response cache used it), and
-//! against an exact model of what ours promises.
+//! against a model of what ours promises.
 //!
-//! The two crates evict differently by design (README.md): ours the least
-//! recently used entry, `moka` by TinyLFU (admission by frequency,
-//! approximate). So:
-//! - where neither evicts (the capacity holds everything), random
-//!   operations give the same answers in both;
-//! - with evictions, ours answers exactly as an LRU model of weights does
-//!   (one thread; uses are ordered as they happen);
+//! Both evict approximately, by different policies (README.md): ours as
+//! S3-FIFO per shard (crates/wafi-common/src/cache.rs), `moka` by TinyLFU.
+//! Neither is an exact LRU, so the tests check the contract ours documents:
+//! - where nothing is evicted (the capacity holds everything), random
+//!   operations answer exactly as a map would, and as `moka` does;
+//! - with evictions, one thread: a key answers its latest value or
+//!   nothing, never a value removed, replaced or never set; a value just
+//!   set (and not heavier than the capacity) is there; the weight stays
+//!   within the capacity and equals the weights of the entries present;
 //! - expiry: both drop entries past their lifetime;
-//! - from many threads: never a value of another key, never over the
-//!   capacity, and the model's answers again once quiet;
+//! - from many threads: never a value of another key, the weight over the
+//!   capacity by no more than the insertions in flight, within it once
+//!   quiet, and exact again where nothing is evicted;
 //! - keys whose hashes all collide (chained in ours) change nothing.
 
 use std::collections::VecDeque;
@@ -75,16 +78,91 @@ fn kept(k: u16, m: u16) -> bool {
     !k.is_multiple_of(m)
 }
 
+/// The contract, one thread, under evictions: `model` holds what each key
+/// may answer (its latest value and weight); the cache holds a subset.
+fn contract<K: std::hash::Hash + Eq + Clone + std::fmt::Debug>(
+    lru: &Cache<K, u32>,
+    capacity: u64,
+    ops: &[Op],
+    key: impl Fn(u16) -> K,
+) -> Result<(), String> {
+    let mut model: std::collections::HashMap<u16, (u32, u64)> = Default::default();
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            Op::Get(k) => {
+                let got = lru.get(&key(*k));
+                if let Some(v) = got {
+                    same(&format!("get #{i} {k}"), Some(v), model.get(k).map(|e| e.0))?;
+                }
+            }
+            Op::Insert(k, v, w) => {
+                lru.insert(key(*k), *v, *w, None);
+                if *w > capacity {
+                    model.remove(k);
+                    same(&format!("too heavy #{i} {k}"), lru.get(&key(*k)), None)?;
+                } else {
+                    model.insert(*k, (*v, *w));
+                    same(&format!("just set #{i} {k}"), lru.get(&key(*k)), Some(*v))?;
+                }
+            }
+            Op::Retain(m) => {
+                lru.retain(|k, _| kept(k_of(k), *m));
+                model.retain(|k, _| kept(*k, *m));
+            }
+            Op::Clear => {
+                lru.clear();
+                model.clear();
+            }
+        }
+        if lru.weight() > capacity {
+            return Err(format!("#{i}: weight {} over {capacity}", lru.weight()));
+        }
+    }
+    // What is present now: answers a model's value, weighs what the map says.
+    let (mut weight, mut len) = (0, 0);
+    for (k, (v, w)) in &model {
+        if let Some(got) = lru.get(&key(*k)) {
+            same(&format!("end {k}"), got, *v)?;
+            weight += w;
+            len += 1;
+        }
+    }
+    same("weight of what is present", lru.weight(), weight)?;
+    same("len", lru.len(), len)
+}
+
+/// The u16 behind a test key.
+fn k_of<K: std::fmt::Debug>(k: &K) -> u16 {
+    let text = format!("{k:?}");
+    text.trim_start_matches("Colliding(")
+        .trim_end_matches(')')
+        .parse()
+        .unwrap()
+}
+
 #[test]
-fn exact_lru_on_one_thread() {
+fn contract_on_one_thread() {
     each(
-        "lru model",
+        "cache contract",
         3_000,
         |rng, _| (rng.u64(1..100), ops(rng, 40, 30)),
-        |(capacity, ops)| {
-            let lru: Cache<u16, u32> = Cache::new(*capacity);
+        |(capacity, ops)| contract(&Cache::new(*capacity), *capacity, ops, |k| k),
+    );
+}
+
+/// Where the capacity holds everything, exactly a map (the model never
+/// evicts at this capacity).
+#[test]
+fn exact_without_evictions() {
+    each(
+        "cache exact",
+        2_000,
+        |rng, _| ops(rng, 40, 30),
+        |ops| {
+            let capacity = 40 * 30;
+            let lru: Cache<u16, u32> = Cache::new(capacity);
             let mut model = Model {
-                capacity: *capacity,
+                capacity,
                 entries: VecDeque::new(),
             };
             for (i, op) in ops.iter().enumerate() {
@@ -186,8 +264,10 @@ fn expiry_agrees_with_moka() {
     }
 }
 
-/// Many threads at once: values always their key's, the weight within
-/// the capacity; then, quiet, exact again.
+/// Many threads at once: values always their key's; the weight over the
+/// capacity by no more than the insertions in flight (8 threads, weights
+/// under 5), within it once quiet; then, quiet, exact where nothing is
+/// evicted.
 #[test]
 fn many_threads() {
     let lru: Cache<u32, u64> = Cache::new(500);
@@ -203,28 +283,20 @@ fn many_threads() {
                     } else if let Some(v) = lru.get(&k) {
                         assert_eq!(v >> 32, u64::from(k), "a value of another key");
                     }
-                    assert!(lru.weight() <= 500);
+                    assert!(lru.weight() <= 500 + 8 * 4, "{}", lru.weight());
                 }
             });
         }
     });
     assert!(lru.weight() <= 500);
-    let mut model = Model {
-        capacity: 500,
-        entries: VecDeque::new(),
-    };
     lru.clear();
-    for k in 0..1000u16 {
-        lru.insert(u32::from(k), u64::from(k), 3, None);
-        model.insert(k, u32::from(k), 3);
+    for k in 0..160u32 {
+        lru.insert(k, u64::from(k), 3, None);
     }
-    for k in 0..1000u16 {
-        assert_eq!(
-            lru.get(&u32::from(k)).map(|v| v as u32),
-            model.get(k),
-            "{k}"
-        );
+    for k in 0..160u32 {
+        assert_eq!(lru.get(&k), Some(u64::from(k)), "{k}");
     }
+    assert_eq!(lru.weight(), 480);
 }
 
 /// A key whose hashes all collide: chained entries behave as any others.
@@ -240,13 +312,21 @@ impl Hash for Colliding {
 #[test]
 fn colliding_keys() {
     each(
-        "lru collisions",
+        "cache collisions",
         1_000,
         |rng, _| (rng.u64(1..60), ops(rng, 30, 20)),
-        |(capacity, ops)| {
-            let lru: Cache<Colliding, u32> = Cache::new(*capacity);
+        |(capacity, ops)| contract(&Cache::new(*capacity), *capacity, ops, Colliding),
+    );
+    // And exactly a map where nothing is evicted.
+    each(
+        "cache collisions exact",
+        1_000,
+        |rng, _| ops(rng, 30, 20),
+        |ops| {
+            let capacity = 30 * 20;
+            let lru: Cache<Colliding, u32> = Cache::new(capacity);
             let mut model = Model {
-                capacity: *capacity,
+                capacity,
                 entries: VecDeque::new(),
             };
             for (i, op) in ops.iter().enumerate() {

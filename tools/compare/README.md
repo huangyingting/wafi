@@ -133,9 +133,13 @@ describes its own. All of them:
 - Ours refuses `le` on a histogram when the family is made. prometheus refuses
   it when a child is made (and panics in `with_label_values`).
 
-**lru.**
-- Eviction: ours is exact LRU by weight, moka is TinyLFU. So the two are
-  compared where neither evicts, and ours alone is checked against an LRU model.
+**cache.**
+- Eviction: ours is S3-FIFO per shard by weight, moka is TinyLFU; neither is an
+  exact LRU. So the two are compared where neither evicts (exactly a map there),
+  and ours alone is checked against its documented contract under evictions: a
+  key answers its latest value or nothing, a value just set is kept, the weight
+  stays within the capacity (over it only by insertions in flight, from many
+  threads) and equals the entries present.
 
 **YAML** (ours reads YAML 1.2, libyaml 1.1).
 - U+0085, U+2028 and U+2029 are no line breaks.

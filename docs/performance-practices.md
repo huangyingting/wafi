@@ -86,6 +86,20 @@ timings lie.
 9. **Make the harness fail loudly.** Check every load run's status codes
    before reading its profile, refuse a summary that parsed nothing, and
    give test servers their own ports (#93).
+10. **Instructions are not time; the claim against a replaced crate is
+    made on time.** Where a shorter dependency chain or fewer pipeline
+    stalls are bought with more instructions, ours runs more instructions
+    and less time. The callgrind gate then guards *our* count against our
+    own baseline, and "faster than the crate replaced" rests on time
+    measured on a quiet machine. Two such cases:
+    - MD5 from 1 KiB up: about 12% more instructions than md-5, 22% less
+      time (the constants loaded off the round's critical path; §4);
+    - a metrics `counter_vec` lookup with 3 labels: 275 instructions
+      against prometheus's 250, but 27.3 ns against 36.0 ns (build VM,
+      2026-12-28; 2 labels: 207 against 220). A variant hashing and
+      comparing in one pass got below prometheus on instructions (208 and
+      239) and was about 25% slower in time (store-to-load stalls), so it
+      was dropped (#125).
 
 ## 3. Find the cause before fixing
 
