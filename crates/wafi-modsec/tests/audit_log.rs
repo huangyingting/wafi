@@ -6540,7 +6540,7 @@ fn pass33_audit_redaction_regressions() {
     );
     let waf = ModSecurity::from_string(&rules).unwrap();
 
-    // (name, headers, body, what the audit log must not contain)
+    // (label, Content-Type headers, body, the secret the log must redact)
     type Case<'a> = (&'a str, Vec<&'a str>, Vec<u8>, Vec<u8>);
     let cases: Vec<Case> = vec![
         // Alert 2: unclosed quote shadowing quoted boundary / folded JSON CT
