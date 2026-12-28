@@ -2909,6 +2909,7 @@ dependencies = [
  "regex",
  "serde",
  "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]
@@ -2956,6 +2957,7 @@ dependencies = [
  "wafi-http-body",
  "wafi-http-body-util",
  "wafi-http-types",
+ "wafi-inspect",
  "wafi-modsec",
  "wafi-runtime",
  "zstd",
@@ -3087,7 +3089,6 @@ dependencies = [
  "flate2",
  "serde",
  "wafi-common",
- "wafi-modsec",
 ]
 
 [[package]]
@@ -3131,6 +3132,7 @@ dependencies = [
 name = "wafi-modsec"
 version = "0.20.0"
 dependencies = [
+ "bytes",
  "libc",
  "regex",
  "regex-automata",
@@ -3140,6 +3142,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wafi-common",
+ "wafi-inspect",
 ]
 
 [[package]]

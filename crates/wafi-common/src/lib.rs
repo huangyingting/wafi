@@ -37,6 +37,7 @@ mod unicode_data;
 pub mod unix_sys;
 pub mod util;
 pub mod yaml;
+pub mod zstd;
 
 pub use codec::{base64, hex, percent};
 pub use tools::{glob, http_date, rand};

@@ -17,3 +17,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# The C library this replaces, for round-trip tests of compressed frames.
+zstd = "0.14"

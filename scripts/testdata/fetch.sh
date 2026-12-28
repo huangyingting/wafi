@@ -225,7 +225,43 @@ suite_crs_tests() { # coreruleset v4.32.0 regression tests (Apache-2.0), the pin
 		LICENSE tests/regression/tests
 }
 
-ALL=(json modsecurity libinjection test262 maxmind yaml html wpt rfc cavp hiredis safetensors jsts ucd crs_tests)
+suite_zstd() { # facebook/zstd v1.5.7 (BSD-3-Clause): the golden decompression
+	# files, and frames from its decodecorpus generator (every block, literals
+	# and sequences mode of RFC 8878), for tools/compare/tests/zstd.rs. The
+	# generator is built from the same pinned source when a C compiler is
+	# found; its output is fixed by the seed.
+	local commit=f8745da6ff1ad1e7bab384bd1f9d742439278e99 n=300
+	local pin="facebook/zstd@$commit decodecorpus -s1 -n$n"
+	fresh zstd "$pin" && return 0
+	local tgz=$DL/zstd.tgz src=$DL/zstd top=zstd-$commit
+	curl -sSfL --retry 3 -o "$tgz" "https://codeload.github.com/facebook/zstd/tar.gz/$commit"
+	check "$tgz" 4b0bd1f0cfb25e61b9103c35f27395530ff5b4c0d2513a00fd745849e85ea52c
+	mkdir -p "$src"
+	tar xzf "$tgz" -C "$src" --strip-components=1 --no-same-owner --no-same-permissions \
+		"$top/LICENSE" "$top/lib" "$top/programs" "$top/tests/decodecorpus.c" \
+		"$top/tests/golden-decompression" "$top/tests/golden-decompression-errors"
+	rm -rf "${DEST:?}/zstd" && mkdir -p "$DEST/zstd"
+	cp -r "$src/LICENSE" "$src/tests/golden-decompression" \
+		"$src/tests/golden-decompression-errors" "$DEST/zstd/"
+	if command -v cc >/dev/null; then
+		local c
+		c=$(find "$src/lib/common" "$src/lib/decompress" "$src/lib/dictBuilder" \
+			"$src/lib/compress" -name '*.c' ! -path '*/compress/zstd_compress.c')
+		# shellcheck disable=SC2086 # one word per source file
+		cc -O2 -w -DZSTD_LEGACY_SUPPORT=0 -DZSTD_MULTITHREAD=0 -DZSTD_DISABLE_ASM \
+			-I"$src/lib" -I"$src/lib/common" -I"$src/programs" -o "$DL/decodecorpus" \
+			"$src/tests/decodecorpus.c" "$src/programs/util.c" "$src/programs/timefn.c" $c -lm
+		mkdir -p "$DEST/zstd/decodecorpus/z" "$DEST/zstd/decodecorpus/o"
+		"$DL/decodecorpus" -s1 -n$n -p"$DEST/zstd/decodecorpus/z/" \
+			-o"$DEST/zstd/decodecorpus/o/" >/dev/null
+	else
+		echo "fetch.sh: zstd: no C compiler; golden files only" >&2
+		pin="facebook/zstd@$commit"
+	fi
+	stamp zstd "$pin"
+}
+
+ALL=(json modsecurity libinjection test262 maxmind yaml html wpt rfc cavp hiredis safetensors jsts ucd crs_tests zstd)
 for s in "${@:-${ALL[@]}}"; do
 	"suite_$s"
 done
