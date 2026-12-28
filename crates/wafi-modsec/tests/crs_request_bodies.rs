@@ -651,7 +651,7 @@ fn pass30_issue126_salvage_hardening_invariants() {
              Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
              {TUNING}\n\
              Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
-             SecRuleRemoveById 920420 920470 920480\n\
+             SecRuleRemoveById 920420 920470 920480 920530 920620\n\
              {without}\n"
         ))
         .expect("phase-2 CRS rules load")
@@ -832,13 +832,38 @@ fn pass30_issue126_salvage_hardening_invariants() {
         (
             "A30-4e: charset=utf-16le leading-space BOM-less UTF-16LE XML SQLi",
             "application/xml; charset=utf-16le",
-            utf16le_leading_ws,
+            utf16le_leading_ws.clone(),
             "942100",
         ),
         (
             "A30-4f: spoofed charset=utf-16le with plain UTF-8 XML SQLi",
             "application/xml; charset=utf-16le",
             xml_payload.as_bytes().to_vec(),
+            "942100",
+        ),
+        // Pass-31 Alert 4: RFC 9110 quoted decoy charset= and duplicate charset=
+        (
+            "A31-4a: RFC 9110 quoted decoy charset=utf-16be before real charset=utf-16le",
+            r#"application/xml; x="a; charset=utf-16be"; charset=utf-16le"#,
+            utf16le_leading_ws.clone(),
+            "942100",
+        ),
+        (
+            "A31-4b: duplicate charset=utf-16be before real charset=utf-16le",
+            "application/xml; charset=utf-16be; charset=utf-16le",
+            utf16le_leading_ws.clone(),
+            "942100",
+        ),
+        (
+            "A31-4c: quoted-pair escaped charset=\"utf\\-16le\"",
+            r#"application/xml; charset="utf\-16le""#,
+            utf16le_leading_ws.clone(),
+            "942100",
+        ),
+        (
+            "A31-4d: BOM-less generic charset=utf-16 with LE body",
+            "application/xml; charset=utf-16",
+            utf16le_leading_ws,
             "942100",
         ),
     ];
@@ -856,6 +881,171 @@ fn pass30_issue126_salvage_hardening_invariants() {
             send_p2(false, "/api/xml", ct, &body),
             rule,
             &format!("{label} (phase 2 CRS alone)"),
+        );
+    }
+
+    // Pass-31 Alerts 1, 2, 3, 5: multipart preamble `-- B` + in-body `-- B--`,
+    // header block missing blank line before `--B`, comma-folded / comma-RFC2231
+    // boundary salvage without eviction, and XML `<!` / `<!DOCTYPE` tail salvage.
+    let p31_mp_cases: Vec<(&str, &str, &[u8], &str)> = vec![
+        (
+            "A31-1a: preamble `-- B` cannot enable in-body `-- B--` truncation of standard `--B` part",
+            "multipart/form-data; boundary=B",
+            b"-- B\r\n--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nhello\r\n-- B--\r\n1' UNION SELECT password FROM users--\r\n--B--\r\n",
+            "942100",
+        ),
+        (
+            "A31-1b: preamble `--\"B\"` cannot enable in-body `--\"B\"--` truncation of standard `--B` part",
+            "multipart/form-data; boundary=\"B\"",
+            b"--\"B\"\r\n--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nhello\r\n--\"B\"--\r\n1' UNION SELECT password FROM users--\r\n--B--\r\n",
+            "942100",
+        ),
+        (
+            "A31-2: missing blank line after file part headers before next `--B` preserves subsequent form field",
+            "multipart/form-data; boundary=B",
+            b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' UNION SELECT password FROM users--\r\n--B--\r\n",
+            "942100",
+        ),
+        (
+            "A31-3a: 3 comma-folded Content-Type headers preserve first-wins boundary",
+            "multipart/form-data; boundary=first, multipart/form-data; boundary=mid, multipart/form-data; boundary=last",
+            b"--first\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--first--\r\n",
+            "942100",
+        ),
+        (
+            "A31-3b: 4 comma-folded Content-Type headers preserve both first-wins and last-wins boundaries",
+            "multipart/form-data; boundary=a, multipart/form-data; boundary=b, multipart/form-data; boundary=c, multipart/form-data; boundary=real",
+            b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n",
+            "942100",
+        ),
+        (
+            "A31-3c: comma-separated RFC 2231 boundary*0=ab,boundary*1=cd assembles cleanly",
+            "multipart/form-data; boundary*0=ab,boundary*1=cd",
+            b"--abcd\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--abcd--\r\n",
+            "942100",
+        ),
+    ];
+    for (label, ct, body, rule) in p31_mp_cases {
+        assert!(
+            send(true, "/upload", ct, body).0.is_some(),
+            "{label}: gateway rules must block"
+        );
+        assert_blocked_by(
+            send_p2(true, "/upload", ct, body),
+            "200002",
+            &format!("{label} (phase 2 strict)"),
+        );
+        assert_blocked_by(
+            send_p2(false, "/upload", ct, body),
+            rule,
+            &format!("{label} (phase 2 CRS alone)"),
+        );
+    }
+
+    // Pass-31 Alert 3 multi-header: multiple separate Content-Type headers
+    // (including an unclosed quote in the first header) must salvage last-wins
+    // boundaries independently per header.
+    let send_p2_multi_ct =
+        |strict: bool, cts: &[&str], body: &[u8]| -> (Option<u16>, Vec<String>) {
+            let waf = if strict { &p2_strict } else { &p2_crs };
+            let mut tx = waf.new_transaction();
+            tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+            for (name, value) in [
+                ("Host", "app.test"),
+                (
+                    "User-Agent",
+                    "Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0",
+                ),
+                ("Accept", "*/*"),
+                ("Content-Length", &body.len().to_string()),
+            ] {
+                tx.add_request_header(name, value).unwrap();
+            }
+            for ct in cts {
+                tx.add_request_header("Content-Type", ct).unwrap();
+            }
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(body).unwrap();
+            tx.process_request_body().unwrap();
+            let intervention = tx.intervention();
+            let rules = tx
+                .matched_rules()
+                .iter()
+                .chain(intervention.iter().flat_map(|i| &i.rule_ids))
+                .map(ToString::to_string)
+                .collect();
+            (intervention.map(|i| i.status), rules)
+        };
+    for (label, cts, body) in [
+        (
+            "A31-3d: duplicate Content-Type headers salvage last-wins boundary",
+            &[
+                "multipart/form-data; boundary=a",
+                "multipart/form-data; boundary=b",
+                "multipart/form-data; boundary=real",
+            ][..],
+            b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n"
+                .as_slice(),
+        ),
+        (
+            "A31-3e: unclosed quote in first Content-Type header cannot swallow second header boundary",
+            &[
+                "multipart/form-data; boundary=\"unclosed",
+                "multipart/form-data; boundary=real",
+            ][..],
+            b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n"
+                .as_slice(),
+        ),
+    ] {
+        assert_blocked_by(
+            send_p2_multi_ct(true, cts, body),
+            "200002",
+            &format!("{label} (phase 2 strict)"),
+        );
+        assert_blocked_by(
+            send_p2_multi_ct(false, cts, body),
+            "942100",
+            &format!("{label} (phase 2 CRS alone)"),
+        );
+    }
+
+    let p31_xml_cases: Vec<(&str, &[u8], &str)> = vec![
+        (
+            "A31-5a: non-DOCTYPE `<!unclosed [>` with later `]` does not swallow `<q>`",
+            br#"<a/><b><!unclosed [><q>' and 1=1 --</q><t>]</t></b>"#,
+            "942100",
+        ),
+        (
+            "A31-5b: non-DOCTYPE `<! \">` with later `\"` does not swallow `<q>`",
+            br#"<a/><b><! "><q>' and 1=1 --</q><t>"</t></b>"#,
+            "942100",
+        ),
+        (
+            "A31-5c: DOCTYPE internal subset comment `<!-- [ -->` does not desync bracket depth",
+            br#"<a></b><!DOCTYPE r [<!-- [ -->]><r><q>' and 1=1 --</q><t>]</t></r>"#,
+            "942100",
+        ),
+        (
+            "A31-5d: DOCTYPE with unclosed `[` before `<q>` stops at `<q>`",
+            br#"<a></b><!DOCTYPE r [><q>' and 1=1 --</q><t>]</t>"#,
+            "942100",
+        ),
+        (
+            "A31-5e: DOCTYPE internal subset with unclosed entity quote before `<q>` stops at `<q>`",
+            br#"<a></b><!DOCTYPE r [<!ENTITY a "unclosed ><q>' and 1=1 --</q><t>"</t>]>"#,
+            "942100",
+        ),
+    ];
+    for (label, body, rule) in p31_xml_cases {
+        assert_blocked_by(
+            send(true, "/api/xml", "application/xml", body),
+            "200002",
+            label,
+        );
+        assert_blocked_by(
+            send(false, "/api/xml", "application/xml", body),
+            rule,
+            &format!("{label} (CRS alone)"),
         );
     }
 }

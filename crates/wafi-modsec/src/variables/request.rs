@@ -543,7 +543,20 @@ impl RequestData {
     /// not valid UTF-8, and a lossy conversion would change its length,
     /// which `FILES_SIZES` and `FILES_COMBINED_SIZE` must report exactly.
     pub fn parse_multipart_body(&mut self, content_type: &str) -> bool {
-        let mp = super::multipart::parse(content_type, &self.body, self.limits.no_files);
+        self.parse_multipart_body_with_extra_cts(content_type, &[])
+    }
+
+    pub(crate) fn parse_multipart_body_with_extra_cts(
+        &mut self,
+        content_type: &str,
+        extra_cts: &[String],
+    ) -> bool {
+        let mp = super::multipart::parse_with_extra_cts(
+            content_type,
+            extra_cts,
+            &self.body,
+            self.limits.no_files,
+        );
         self.multipart_value_spans = mp.value_spans;
         for (name, line) in mp.part_headers {
             self.multipart_part_headers.add(name, line);
@@ -1632,33 +1645,112 @@ enum XmlWide {
     Utf16Be(usize),
 }
 
-fn wide_from_content_types(content_types: &[String]) -> Option<XmlWide> {
+/// Extract all distinct wide-charset candidates from `Content-Type` headers
+/// using an RFC 9110 quote-aware parameter splitter (respecting `"..."` quoted
+/// strings and `\` quoted-pairs) and `xml_encoding_name`-style normalization.
+fn collect_wide_charsets_from_content_types(content_types: &[String]) -> Vec<XmlWide> {
+    let mut out: Vec<XmlWide> = Vec::new();
+    let mut push = |w: XmlWide| {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    };
     for ct in content_types {
-        for part in ct.split(';').skip(1) {
-            let trimmed = part.trim();
-            let Some((k, v)) = trimmed.split_once('=') else {
-                continue;
-            };
-            if !k.trim().eq_ignore_ascii_case("charset") {
+        let bytes = ct.as_bytes();
+        let mut p = 0;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut seg_start = 0;
+        let mut first_segment = true;
+        while p <= bytes.len() {
+            let at_end = p == bytes.len();
+            let b = if at_end { 0 } else { bytes[p] };
+            if !at_end && escaped {
+                escaped = false;
+                p += 1;
                 continue;
             }
-            let val = v.trim().trim_matches('"').trim_matches('\'');
-            let lower = val.to_ascii_lowercase();
-            let wide = match lower.as_str() {
-                "utf-16le" | "utf16le" | "ucs-2le" | "ucs2le" => Some(XmlWide::Utf16Le(0)),
-                "utf-16be" | "utf16be" | "utf-16" | "utf16" | "ucs-2be" | "ucs2be" | "ucs-2"
-                | "ucs2" => Some(XmlWide::Utf16Be(0)),
-                "utf-32le" | "utf32le" | "ucs-4le" | "ucs4le" => Some(XmlWide::Utf32Le(0)),
-                "utf-32be" | "utf32be" | "utf-32" | "utf32" | "ucs-4be" | "ucs4be" | "ucs-4"
-                | "ucs4" => Some(XmlWide::Utf32Be(0)),
-                _ => None,
-            };
-            if wide.is_some() {
-                return wide;
+            if !at_end && in_quotes {
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+                p += 1;
+                continue;
             }
+            if !at_end && b == b'"' {
+                in_quotes = true;
+                p += 1;
+                continue;
+            }
+            if at_end || b == b';' || b == b',' {
+                let seg = &ct[seg_start..p];
+                seg_start = p + 1;
+                let was_first = first_segment;
+                // A `,` begins a new folded media-type entry whose first
+                // segment is the media type, not a parameter.
+                first_segment = b == b',';
+                p += 1;
+                if was_first {
+                    continue;
+                }
+                let trimmed = seg.trim();
+                let Some((k, raw_v)) = trimmed.split_once('=') else {
+                    continue;
+                };
+                if !k.trim().eq_ignore_ascii_case("charset") {
+                    continue;
+                }
+                // Unquote `"..."` (unescaping RFC 9110 quoted-pairs) or `'...'`,
+                // then normalize identically to `xml_encoding_name` (uppercase
+                // ASCII alphanumerics only).
+                let v = raw_v.trim();
+                let unquoted = if let Some(inner) = v.strip_prefix('"') {
+                    let mut buf = String::with_capacity(inner.len());
+                    let mut esc = false;
+                    for ch in inner.chars() {
+                        if esc {
+                            buf.push(ch);
+                            esc = false;
+                        } else if ch == '\\' {
+                            esc = true;
+                        } else if ch == '"' {
+                            break;
+                        } else {
+                            buf.push(ch);
+                        }
+                    }
+                    buf
+                } else {
+                    v.trim_matches('\'').to_string()
+                };
+                let norm: String = unquoted
+                    .bytes()
+                    .filter(u8::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_uppercase() as char)
+                    .collect();
+                match norm.as_str() {
+                    "UTF16LE" | "UCS2LE" => push(XmlWide::Utf16Le(0)),
+                    "UTF16BE" | "UCS2BE" => push(XmlWide::Utf16Be(0)),
+                    "UTF16" | "UCS2" => {
+                        push(XmlWide::Utf16Be(0));
+                        push(XmlWide::Utf16Le(0));
+                    }
+                    "UTF32LE" | "UCS4LE" => push(XmlWide::Utf32Le(0)),
+                    "UTF32BE" | "UCS4BE" => push(XmlWide::Utf32Be(0)),
+                    "UTF32" | "UCS4" => {
+                        push(XmlWide::Utf32Be(0));
+                        push(XmlWide::Utf32Le(0));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            p += 1;
         }
     }
-    None
+    out
 }
 
 fn wide_matches_body(body: &[u8], wide: XmlWide) -> bool {
@@ -1739,7 +1831,9 @@ fn detect_xml_wide_encoding(body: &[u8], content_types: &[String]) -> Option<Xml
         [0xff, 0xfe, ..] => Some(XmlWide::Utf16Le(2)),
         [0, 0x3c, 0, b, ..] if is_xml_after_lt(*b) => Some(XmlWide::Utf16Be(0)),
         [0x3c, 0, b, 0, ..] if is_xml_after_lt(*b) => Some(XmlWide::Utf16Le(0)),
-        _ => wide_from_content_types(content_types).filter(|&w| wide_matches_body(body, w)),
+        _ => collect_wide_charsets_from_content_types(content_types)
+            .into_iter()
+            .find(|&w| wide_matches_body(body, w)),
     }
 }
 
@@ -2080,33 +2174,112 @@ fn salvage_xml_tail(
                     pos += 2;
                     continue;
                 }
-                let mut i = pos + 2;
-                let mut quote: Option<u8> = None;
-                let mut bracket_depth = 0usize;
-                let mut found = None;
-                while i < tail.len() {
-                    let b = tail[i];
-                    if let Some(q) = quote {
-                        if b == q {
-                            quote = None;
+                let is_doctype = tail.len() >= pos + 9
+                    && tail[pos..pos + 9].eq_ignore_ascii_case(b"<!DOCTYPE")
+                    && tail
+                        .get(pos + 9)
+                        .is_none_or(|&b| b.is_ascii_whitespace() || b == b'[');
+                if is_doctype {
+                    let mut i = pos + 9;
+                    let mut quote: Option<u8> = None;
+                    let mut bracket_depth = 0usize;
+                    let mut next_pos = None;
+                    while i < tail.len() {
+                        if bracket_depth > 0 {
+                            if quote.is_none() {
+                                if tail[i..].starts_with(b"<!--") {
+                                    if no_more_comment_end {
+                                        break;
+                                    }
+                                    match find_subslice(&tail[i + 4..], b"-->") {
+                                        Some(rel) => {
+                                            i = i + 4 + rel + 3;
+                                            continue;
+                                        }
+                                        None => {
+                                            no_more_comment_end = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if tail[i..].starts_with(b"<?") {
+                                    if no_more_pi_end {
+                                        break;
+                                    }
+                                    match find_subslice(&tail[i + 2..], b"?>") {
+                                        Some(rel) => {
+                                            i = i + 2 + rel + 2;
+                                            continue;
+                                        }
+                                        None => {
+                                            no_more_pi_end = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            // XML 1.0 §2.8: Only `<!...>` and `<?...?>` are
+                            // valid `<` tokens inside a DTD internal subset; a
+                            // normal element tag (`<q>`) means `[` (or an
+                            // unclosed quote) never closed before markup
+                            // resumed, so stop right at `<q>` to salvage it.
+                            if tail[i] == b'<'
+                                && !tail[i..].starts_with(b"<!")
+                                && !tail[i..].starts_with(b"<?")
+                            {
+                                next_pos = Some(i);
+                                break;
+                            }
                         }
-                    } else if b == b'"' || b == b'\'' {
-                        quote = Some(b);
-                    } else if b == b'[' {
-                        bracket_depth += 1;
-                    } else if b == b']' && bracket_depth > 0 {
-                        bracket_depth -= 1;
-                    } else if b == b'>' && bracket_depth == 0 {
-                        found = Some(i);
-                        break;
+                        let b = tail[i];
+                        if bracket_depth == 0 && b == b'>' {
+                            next_pos = Some(i + 1);
+                            break;
+                        }
+                        if let Some(q) = quote {
+                            if b == q {
+                                quote = None;
+                            }
+                        } else if b == b'"' || b == b'\'' {
+                            quote = Some(b);
+                        } else if b == b'[' {
+                            bracket_depth += 1;
+                        } else if b == b']' && bracket_depth > 0 {
+                            bracket_depth -= 1;
+                        }
+                        i += 1;
                     }
-                    i += 1;
-                }
-                match found {
-                    Some(gt) => pos = gt + 1,
-                    None => {
-                        no_more_decl_gt = true;
-                        pos += 2;
+                    match next_pos {
+                        Some(np) => pos = np,
+                        None => {
+                            no_more_decl_gt = true;
+                            pos += 2;
+                        }
+                    }
+                } else {
+                    // Non-DOCTYPE `<!...>` (malformed/bogus declaration):
+                    // never track `[` or quotes (which HTML5/lenient parsers
+                    // terminate at the first `>`), and stop at `<` if unclosed
+                    // so subsequent `<tag>` elements are never swallowed.
+                    let mut i = pos + 2;
+                    let mut next_pos = None;
+                    while i < tail.len() {
+                        if tail[i] == b'>' {
+                            next_pos = Some(i + 1);
+                            break;
+                        }
+                        if tail[i] == b'<' {
+                            next_pos = Some(i);
+                            break;
+                        }
+                        i += 1;
+                    }
+                    match next_pos {
+                        Some(np) => pos = np,
+                        None => {
+                            no_more_decl_gt = true;
+                            pos += 2;
+                        }
                     }
                 }
                 continue;

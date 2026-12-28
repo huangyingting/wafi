@@ -1114,45 +1114,63 @@ fn decode_json_escapes_with_spans(raw: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) 
                     i += 2;
                     continue;
                 }
-                b'u' if i + 6 <= raw.len() => {
-                    if let Some(code) = parse_u16_hex(&raw[i + 2..i + 6]) {
-                        let (ch, end) = if (0xD800..=0xDBFF).contains(&code)
-                            && i + 12 <= raw.len()
-                            && &raw[i + 6..i + 8] == b"\\u"
-                        {
-                            if let Some(low) = parse_u16_hex(&raw[i + 8..i + 12]) {
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    let cp = 0x10000
-                                        + ((u32::from(code) - 0xD800) << 10)
-                                        + (u32::from(low) - 0xDC00);
-                                    (char::from_u32(cp), i + 12)
+                b'u' => {
+                    if i + 6 <= raw.len() {
+                        if let Some(code) = parse_u16_hex(&raw[i + 2..i + 6]) {
+                            let (ch, end) = if (0xD800..=0xDBFF).contains(&code)
+                                && i + 12 <= raw.len()
+                                && &raw[i + 6..i + 8] == b"\\u"
+                            {
+                                if let Some(low) = parse_u16_hex(&raw[i + 8..i + 12]) {
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        let cp = 0x10000
+                                            + ((u32::from(code) - 0xD800) << 10)
+                                            + (u32::from(low) - 0xDC00);
+                                        (char::from_u32(cp), i + 12)
+                                    } else {
+                                        (Some(char::REPLACEMENT_CHARACTER), i + 6)
+                                    }
                                 } else {
-                                    (char::from_u32(u32::from(code)), i + 6)
+                                    (Some(char::REPLACEMENT_CHARACTER), i + 6)
                                 }
+                            } else if (0xD800..=0xDFFF).contains(&code) {
+                                (Some(char::REPLACEMENT_CHARACTER), i + 6)
                             } else {
                                 (char::from_u32(u32::from(code)), i + 6)
+                            };
+                            if let Some(c) = ch {
+                                let mut buf = [0u8; 4];
+                                for &b in c.encode_utf8(&mut buf).as_bytes() {
+                                    decoded.push(b);
+                                    spans.push((start, end));
+                                }
+                                i = end;
+                                continue;
                             }
-                        } else {
-                            (char::from_u32(u32::from(code)), i + 6)
-                        };
-                        if let Some(c) = ch {
-                            let mut buf = [0u8; 4];
-                            for &b in c.encode_utf8(&mut buf).as_bytes() {
-                                decoded.push(b);
-                                spans.push((start, end));
-                            }
-                            i = end;
+                        }
+                    }
+                    // Invalid or truncated `\u` escape: strip `\` and emit `'u'`
+                    // to match `variables/json.rs::parse_lenient_json_string`.
+                    decoded.push(b'u');
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                b'x' => {
+                    if i + 4 <= raw.len() {
+                        if let (Some(h), Some(l)) = (hex_val(raw[i + 2]), hex_val(raw[i + 3])) {
+                            decoded.push((h << 4) | l);
+                            spans.push((start, i + 4));
+                            i += 4;
                             continue;
                         }
                     }
-                }
-                b'x' if i + 4 <= raw.len() => {
-                    if let (Some(h), Some(l)) = (hex_val(raw[i + 2]), hex_val(raw[i + 3])) {
-                        decoded.push((h << 4) | l);
-                        spans.push((start, i + 4));
-                        i += 4;
-                        continue;
-                    }
+                    // Invalid or truncated `\x` escape: strip `\` and emit `'x'`
+                    // to match `variables/json.rs::parse_lenient_json_string`.
+                    decoded.push(b'x');
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
                 }
                 b'\'' => {
                     decoded.push(b'\'');
@@ -7817,7 +7835,16 @@ fn mask_json_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
         None => false,
     };
     if !structured_ok {
-        mask_json_flat_fallback(&mut out, start, matcher);
+        // Run the lenient fallback on a fresh copy of immutable `raw` so
+        // partial mutations made by `mask_json_value` before hitting malformed
+        // syntax can never corrupt quote/comment parity, then union both passes.
+        let mut flat = raw.to_vec();
+        mask_json_flat_fallback(&mut flat, start, matcher);
+        for (o, &f) in out.iter_mut().zip(flat.iter()) {
+            if f == b'*' {
+                *o = b'*';
+            }
+        }
     }
     out
 }
@@ -8223,7 +8250,7 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                 // Unquoted object key (`{password:"SECRET"}`), matching
                 // `json.rs::salvage_json_tail`.
                 let after_tok = skip_json_trivia_lenient(out, i);
-                if i > start && out.get(after_tok) == Some(&b':') {
+                if !in_array && i > start && out.get(after_tok) == Some(&b':') {
                     let key_raw: std::rc::Rc<str> =
                         std::rc::Rc::from(fold_key(&String::from_utf8_lossy(&out[start..i])));
                     let leaf_matched = matcher.matches(&key_raw);
@@ -8248,6 +8275,10 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                     i = val_start;
                     continue;
                 }
+                // Non-key primitive token consumed: clear `pending_key` so a
+                // subsequent comma-less key (including `"password\x00:"...`)
+                // is recognized in key position.
+                pending_key = None;
                 if i == start {
                     i += 1;
                 }
@@ -8258,7 +8289,7 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
 
 /// Mask a single JSON value (double- or single-quoted string, primitive, or
 /// balanced `{...}`/`[...]`, tolerating JSON5/lenient comments and NUL trivia)
-/// iteratively with O(1) stack depth.
+/// iteratively with O(1) recursion depth.
 fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
     let start = skip_json_trivia_lenient(out, start);
     match out.get(start).copied() {
@@ -8277,16 +8308,22 @@ fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
             }
         },
         Some(b'{' | b'[') => {
-            let mut depth = 0usize;
+            // `true` = object `{...}`, `false` = array `[...]`.
+            // Key recognition (`in_key` / `is_obj_key`) is strictly scoped to
+            // object frames so array elements containing `\x00:` are never
+            // mistaken for object keys and left unredacted.
+            let mut containers: Vec<bool> = Vec::new();
             let mut after_colon = false;
             let mut i = start;
             while i < out.len() {
+                let in_obj = containers.last().copied().unwrap_or(false);
+                let expecting_key = in_obj && !after_colon;
                 match out[i] {
                     q @ (b'"' | b'\'') => {
-                        match find_lenient_json_string_end(out, i + 1, q, !after_colon) {
+                        match find_lenient_json_string_end(out, i + 1, q, expecting_key) {
                             Some((end, after_str)) => {
                                 let after = skip_json_trivia_lenient(out, after_str);
-                                let is_obj_key = !after_colon && out.get(after) == Some(&b':');
+                                let is_obj_key = expecting_key && out.get(after) == Some(&b':');
                                 if !is_obj_key {
                                     for slot in &mut out[i + 1..end] {
                                         *slot = b'*';
@@ -8306,16 +8343,21 @@ fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
                     b'/' if out.get(i + 1).is_some_and(|&c| c == b'/' || c == b'*') => {
                         i = skip_json_trivia_lenient(out, i);
                     }
-                    b'{' | b'[' => {
-                        depth += 1;
+                    b'{' => {
+                        containers.push(true);
+                        after_colon = false;
+                        i += 1;
+                    }
+                    b'[' => {
+                        containers.push(false);
                         after_colon = false;
                         i += 1;
                     }
                     b'}' | b']' => {
-                        depth = depth.saturating_sub(1);
+                        containers.pop();
                         after_colon = false;
                         i += 1;
-                        if depth == 0 {
+                        if containers.is_empty() {
                             return i;
                         }
                     }
@@ -8333,14 +8375,17 @@ fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
                         let mut end = i;
                         while end < out.len()
                             && out[end] > 0x20
-                            && !matches!(out[end], b',' | b'}' | b']' | b':')
+                            && !matches!(
+                                out[end],
+                                b',' | b'}' | b']' | b'{' | b'[' | b'"' | b'\'' | b':'
+                            )
                             && !(out[end] == b'/'
                                 && out.get(end + 1).is_some_and(|&c| c == b'/' || c == b'*'))
                         {
                             end += 1;
                         }
                         let after = skip_json_trivia_lenient(out, end);
-                        let is_unquoted_key = !after_colon && out.get(after) == Some(&b':');
+                        let is_unquoted_key = expecting_key && out.get(after) == Some(&b':');
                         if !is_unquoted_key {
                             for slot in &mut out[i..end] {
                                 *slot = b'*';
@@ -8357,7 +8402,10 @@ fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
             let mut end = start;
             while end < out.len()
                 && out[end] > 0x20
-                && !matches!(out[end], b',' | b'}' | b']')
+                && !matches!(
+                    out[end],
+                    b',' | b'}' | b']' | b'{' | b'[' | b'"' | b'\'' | b':'
+                )
                 && !(out[end] == b'/' && out.get(end + 1).is_some_and(|&c| c == b'/' || c == b'*'))
             {
                 end += 1;
@@ -8624,12 +8672,7 @@ fn mask_json_value(
             res
         }
         b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => {
-            let mut end = i;
-            while end < out.len()
-                && !matches!(out[end], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-            {
-                end += 1;
-            }
+            let end = parse_strict_json_primitive(out, i)?;
             if mask_all {
                 for slot in &mut out[i..end] {
                     *slot = b'*';
@@ -8638,6 +8681,61 @@ fn mask_json_value(
             Some(end)
         }
         _ => None,
+    }
+}
+
+/// Validate a strict RFC 8259 JSON primitive (`true`, `false`, `null`, or
+/// number) followed immediately by EOF or an RFC 8259 delimiter/whitespace so
+/// adjacent comments, NULs, or comma-less keys (`1/*c*/"pw":...`, `1"pw":...`)
+/// cleanly fall back to `mask_json_flat_fallback` without mutating `out`.
+fn parse_strict_json_primitive(bytes: &[u8], start: usize) -> Option<usize> {
+    let end = match bytes.get(start)? {
+        b't' => bytes[start..].starts_with(b"true").then_some(start + 4)?,
+        b'f' => bytes[start..].starts_with(b"false").then_some(start + 5)?,
+        b'n' => bytes[start..].starts_with(b"null").then_some(start + 4)?,
+        b'-' | b'0'..=b'9' => {
+            let mut p = start;
+            if bytes[p] == b'-' {
+                p += 1;
+            }
+            match bytes.get(p).copied()? {
+                b'0' => p += 1,
+                b'1'..=b'9' => {
+                    p += 1;
+                    while p < bytes.len() && bytes[p].is_ascii_digit() {
+                        p += 1;
+                    }
+                }
+                _ => return None,
+            }
+            if bytes.get(p) == Some(&b'.') {
+                p += 1;
+                if !bytes.get(p).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                while p < bytes.len() && bytes[p].is_ascii_digit() {
+                    p += 1;
+                }
+            }
+            if matches!(bytes.get(p), Some(b'e' | b'E')) {
+                p += 1;
+                if matches!(bytes.get(p), Some(b'+' | b'-')) {
+                    p += 1;
+                }
+                if !bytes.get(p).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                while p < bytes.len() && bytes[p].is_ascii_digit() {
+                    p += 1;
+                }
+            }
+            p
+        }
+        _ => return None,
+    };
+    match bytes.get(end) {
+        None | Some(b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') => Some(end),
+        Some(_) => None,
     }
 }
 

@@ -205,19 +205,39 @@ pub(crate) fn extract_boundary(content_type: &str) -> Option<String> {
 /// Parse a `multipart/form-data` body given its Content-Type, and
 /// `SecRequestBodyNoFilesLimit` if set.
 pub fn parse(content_type: &str, body: &[u8], no_files_limit: Option<usize>) -> Multipart {
+    parse_with_extra_cts(content_type, &[], body, no_files_limit)
+}
+
+/// Parse a `multipart/form-data` body using `content_type` for primary ModSecurity
+/// v3 validation/flags, and when `extra_cts` is non-empty (multiple or comma-folded
+/// `Content-Type` headers), also salvage boundaries from every header in `extra_cts`
+/// so first-wins and last-wins backends cannot hide parts behind an ambiguous header.
+pub(crate) fn parse_with_extra_cts(
+    content_type: &str,
+    extra_cts: &[String],
+    body: &[u8],
+    no_files_limit: Option<usize>,
+) -> Multipart {
     let mut mp = Multipart::default();
     // Whitespace around a header value is not part of it (RFC 9110, section
     // 5.5); v3.0.19 trims it when the header is added
     let content_type = content_type.trim_matches([' ', '\t']);
-    let boundary = match boundary(content_type, &mut mp.flags) {
-        Ok(b) => b,
+    match boundary(content_type, &mut mp.flags) {
+        Ok(b) => {
+            Parser::new(&b, &mut mp, no_files_limit).run(body);
+            if !extra_cts.is_empty() {
+                salvage_on_ct_headers(extra_cts, Some(b.as_str()), body, &mut mp);
+            }
+        }
         Err(e) => {
             mp.fatal(e);
-            salvage_on_ct_error(content_type, body, &mut mp);
-            return mp;
+            if extra_cts.is_empty() {
+                salvage_on_ct_headers(&[content_type], None, body, &mut mp);
+            } else {
+                salvage_on_ct_headers(extra_cts, None, body, &mut mp);
+            }
         }
-    };
-    Parser::new(&boundary, &mut mp, no_files_limit).run(body);
+    }
     mp
 }
 
@@ -836,17 +856,33 @@ impl<'a> Parser<'a> {
         };
         let mut budget = SalvageBudget::new(body.len());
         // Only treat `-- <boundary>` / `--"<boundary>"` as delimiters when no
-        // standard `--<boundary>` has appeared yet; otherwise an attacker
-        // could inject `-- B--` inside a field value to spoof a closing
-        // delimiter and split/drop the rest of the part.
+        // standard `--<boundary>` has appeared yet. Even then, if a standard
+        // `--<boundary>` delimiter appears later in `body[next_pos..]` (for
+        // example a preamble `-- B\r\n` before standard `--B\r\n` parts),
+        // also run a strict-delimiter pass (`allow_quoted_or_ws = false`) so
+        // an attacker cannot use preamble `-- B` to enable later in-body
+        // `-- B--` truncation of RFC 2046 parts.
         let allow_qws = self.boundaries == 0 && fail == LineFail::QuotedOrWsBoundary;
 
         let initial_part: Option<SalvagePart> = match fail {
-            LineFail::Header => self.current.take().map(|c| {
-                let mut part = SalvagePart::from_current(c, Ending::None);
-                part.push_header_line(failed_content);
-                part
-            }),
+            LineFail::Header => {
+                if let Some(is_final) = is_lenient_delimiter(failed_content, self.boundary, false) {
+                    if let Some(c) = self.current.take() {
+                        SalvagePart::from_current(c, Ending::None).finish(self.mp, &mut budget);
+                    }
+                    if is_final {
+                        None
+                    } else {
+                        Some(SalvagePart::new())
+                    }
+                } else {
+                    self.current.take().map(|c| {
+                        let mut part = SalvagePart::from_current(c, Ending::None);
+                        part.push_header_line(failed_content);
+                        part
+                    })
+                }
+            }
             LineFail::EndOfHeaders => self.current.take().map(|c| {
                 let mut part = SalvagePart::from_current(c, Ending::None);
                 part.in_headers = false;
@@ -896,6 +932,24 @@ impl<'a> Parser<'a> {
                 }
             }
         };
+
+        if allow_qws {
+            let std_delim = [b"--", self.boundary].concat();
+            if wafi_common::find::Finder::new(&std_delim)
+                .find(&body[next_pos..])
+                .is_some()
+            {
+                salvage_lines(
+                    self.boundary,
+                    body,
+                    next_pos,
+                    None,
+                    self.mp,
+                    &mut budget,
+                    false,
+                );
+            }
+        }
 
         salvage_lines(
             self.boundary,
@@ -2859,118 +2913,209 @@ fn decode_lenient_ext_value(raw: &[u8]) -> Vec<u8> {
     wafi_common::percent::decode(payload).into_owned()
 }
 
-/// When strict `boundary()` rejects the `Content-Type` header (e.g. uppercase
-/// `BOUNDARY=`, RFC 2231 `boundary*0=..; boundary*1=..`, parameters before
-/// `boundary=`, duplicate `boundary=`, or quoted boundary with trailing
-/// parameters), leniently extract candidate boundaries that actually occur in
-/// `body` and salvage their parts for inspection while keeping `mp.flags.fatal`
+/// Leniently extract candidate boundaries from one or more `Content-Type`
+/// headers that actually occur in `body` (skipping `skip` when already parsed
+/// strictly) and salvage their parts for inspection while keeping `mp.flags.fatal`
 /// and `mp.error` untouched.
-fn salvage_on_ct_error(content_type: &str, body: &[u8], mp: &mut Multipart) {
-    if body.is_empty() {
+fn salvage_on_ct_headers<S: AsRef<str>>(
+    content_types: &[S],
+    skip: Option<&str>,
+    body: &[u8],
+    mp: &mut Multipart,
+) {
+    if body.is_empty() || content_types.is_empty() {
         return;
     }
-    let candidates = salvage_boundaries(content_type);
+    let candidates = salvage_boundaries_from_headers(content_types, skip, body);
     if candidates.is_empty() {
         return;
     }
     let mut budget = SalvageBudget::new(body.len());
     for candidate in candidates {
-        let delimiter = [b"--", candidate.as_bytes()].concat();
-        if wafi_common::find::Finder::new(&delimiter)
-            .find(body)
-            .is_none()
-        {
-            continue;
-        }
         salvage_lines(candidate.as_bytes(), body, 0, None, mp, &mut budget, false);
     }
 }
 
-/// Extract up to 4 deduplicated candidate boundary tokens from a malformed
-/// `Content-Type` header (case-insensitive `boundary=`, RFC 2231 `boundary*0..`
-/// contiguous continuations with plain-over-ext priority, `boundary*=`,
-/// `;`- and `,`-separated parameters, and duplicate `boundary=` parameters).
-fn salvage_boundaries(ct: &str) -> Vec<String> {
-    let bytes = &ct.as_bytes()[..ct.len().min(8192)];
-    let mut direct: Vec<String> = Vec::new();
-    let mut plain_sections: [Option<Vec<u8>>; 64] = std::array::from_fn(|_| None);
-    let mut ext_sections: [Option<Vec<u8>>; 64] = std::array::from_fn(|_| None);
+struct BoundaryPass {
+    direct: Vec<String>,
+    plain_sections: [Option<Vec<u8>>; 64],
+    ext_sections: [Option<Vec<u8>>; 64],
+}
 
-    // First scan strictly on `;` (preserving valid RFC 2046 boundaries that
-    // contain commas, e.g. `boundary=a,b`), then scan on `;` and `,` to catch
-    // Tomcat / Apache Commons FileUpload comma-separated parameters such as
-    // `multipart/form-data; a=b,boundary=real` or `multipart/form-data, boundary=real`.
-    for split_commas in [false, true] {
+impl BoundaryPass {
+    fn new() -> Self {
+        Self {
+            direct: Vec::new(),
+            plain_sections: std::array::from_fn(|_| None),
+            ext_sections: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn assemble_rfc2231(&self, out: &mut Vec<String>) {
+        // Assemble contiguous RFC 2231 `boundary*0`, `boundary*1`, ... stopping
+        // at the first missing index (RFC 2231 §3 / Go `mime.ParseMediaType`),
+        // trying plain-preferred first and ext-preferred second if they differ.
+        for prefer_plain in [true, false] {
+            let mut assembled = Vec::new();
+            for idx in 0..64 {
+                let chosen = if prefer_plain {
+                    self.plain_sections[idx]
+                        .as_deref()
+                        .map(|raw| (false, raw))
+                        .or_else(|| self.ext_sections[idx].as_deref().map(|raw| (true, raw)))
+                } else {
+                    self.ext_sections[idx]
+                        .as_deref()
+                        .map(|raw| (true, raw))
+                        .or_else(|| self.plain_sections[idx].as_deref().map(|raw| (false, raw)))
+                };
+                let Some((is_ext, raw)) = chosen else {
+                    break;
+                };
+                if is_ext {
+                    if idx == 0 {
+                        assembled.extend_from_slice(&decode_lenient_ext_value(raw));
+                    } else {
+                        assembled.extend_from_slice(&wafi_common::percent::decode(raw));
+                    }
+                } else {
+                    assembled.extend_from_slice(raw);
+                }
+                if assembled.len() > 256 {
+                    break;
+                }
+            }
+            let clean = trim_ascii_slice(&assembled);
+            if !clean.is_empty() && clean.len() <= 256 {
+                let s = crate::bytes::text(clean);
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+}
+
+/// Extract up to 4 deduplicated candidate boundary tokens from one or more
+/// `Content-Type` headers that actually occur in `body` (`--<candidate>`),
+/// skipping `skip` if already parsed strictly. Each header is scanned
+/// independently in both semicolon-only and comma+semicolon passes so unclosed
+/// quotes, comma-folded headers, and Tomcat comma-separated RFC 2231 sections
+/// never evict first/last boundaries or corrupt section slots, and candidates
+/// are filtered against `body` before applying the 4-candidate cap.
+fn salvage_boundaries_from_headers<S: AsRef<str>>(
+    content_types: &[S],
+    skip: Option<&str>,
+    body: &[u8],
+) -> Vec<String> {
+    // Bound header scanning while always keeping both leading (first-wins) and
+    // trailing (last-wins) headers when many duplicate headers are sent.
+    let mut header_indices: Vec<usize> = Vec::with_capacity(content_types.len().min(32));
+    if content_types.len() <= 32 {
+        header_indices.extend(0..content_types.len());
+    } else {
+        header_indices.extend(0..16);
+        header_indices.extend(content_types.len() - 16..content_types.len());
+    }
+
+    let mut passes: Vec<(BoundaryPass, BoundaryPass)> = Vec::with_capacity(header_indices.len());
+    for idx in header_indices {
+        let ct = content_types[idx].as_ref();
+        let bytes = &ct.as_bytes()[..ct.len().min(8192)];
+
+        let mut semi_pass = BoundaryPass::new();
         collect_boundary_params(
             bytes,
-            split_commas,
-            &mut direct,
-            &mut plain_sections,
-            &mut ext_sections,
+            false,
+            &mut semi_pass.direct,
+            &mut semi_pass.plain_sections,
+            &mut semi_pass.ext_sections,
         );
+
+        let mut comma_pass = BoundaryPass::new();
+        collect_boundary_params(
+            bytes,
+            true,
+            &mut comma_pass.direct,
+            &mut comma_pass.plain_sections,
+            &mut comma_pass.ext_sections,
+        );
+
+        passes.push((semi_pass, comma_pass));
     }
 
+    const MAX_PROBES: usize = 32;
+    let mut probes: Vec<String> = Vec::new();
+    let push_probe = |probes: &mut Vec<String>, cand: &str| {
+        if skip == Some(cand) {
+            return;
+        }
+        if probes.len() < MAX_PROBES && !probes.iter().any(|existing| existing == cand) {
+            probes.push(cand.to_string());
+        }
+    };
+
+    // 1. First-wins across headers (searching forward for first non-empty pass).
+    if let Some(first) = passes.iter().find_map(|(s, _)| s.direct.first()) {
+        push_probe(&mut probes, first);
+    }
+    if let Some(first) = passes.iter().find_map(|(_, c)| c.direct.first()) {
+        push_probe(&mut probes, first);
+    }
+
+    // 2. Last-wins across headers (searching backward for last non-empty pass).
+    if let Some(last) = passes.iter().rev().find_map(|(s, _)| s.direct.last()) {
+        push_probe(&mut probes, last);
+    }
+    if let Some(last) = passes.iter().rev().find_map(|(_, c)| c.direct.last()) {
+        push_probe(&mut probes, last);
+    }
+
+    // 3. RFC 2231 assembled boundaries (first and last headers prioritized).
+    let mut rfc2231 = Vec::new();
+    if let Some((s, c)) = passes.first() {
+        s.assemble_rfc2231(&mut rfc2231);
+        c.assemble_rfc2231(&mut rfc2231);
+    }
+    if passes.len() > 1 {
+        if let Some((s, c)) = passes.last() {
+            s.assemble_rfc2231(&mut rfc2231);
+            c.assemble_rfc2231(&mut rfc2231);
+        }
+    }
+    for (s, c) in passes.iter().skip(1).take(passes.len().saturating_sub(2)) {
+        s.assemble_rfc2231(&mut rfc2231);
+        c.assemble_rfc2231(&mut rfc2231);
+    }
+    for cand in &rfc2231 {
+        push_probe(&mut probes, cand);
+    }
+
+    // 4. Remaining direct candidates from all headers.
+    for (_, c) in &passes {
+        for cand in &c.direct {
+            push_probe(&mut probes, cand);
+        }
+    }
+    for (s, _) in &passes {
+        for cand in &s.direct {
+            push_probe(&mut probes, cand);
+        }
+    }
+
+    // Filter against `body` BEFORE applying the 4-candidate salvage cap so
+    // non-matching decoy or unsplit tokens never evict real body boundaries.
     let mut out: Vec<String> = Vec::new();
-    // Assemble contiguous RFC 2231 `boundary*0`, `boundary*1`, ... stopping at
-    // the first missing index (RFC 2231 §3 / Go `mime.ParseMediaType`), trying
-    // plain-preferred first and ext-preferred second if they differ.
-    for prefer_plain in [true, false] {
-        let mut assembled = Vec::new();
-        for idx in 0..64 {
-            let chosen = if prefer_plain {
-                plain_sections[idx]
-                    .as_deref()
-                    .map(|raw| (false, raw))
-                    .or_else(|| ext_sections[idx].as_deref().map(|raw| (true, raw)))
-            } else {
-                ext_sections[idx]
-                    .as_deref()
-                    .map(|raw| (true, raw))
-                    .or_else(|| plain_sections[idx].as_deref().map(|raw| (false, raw)))
-            };
-            let Some((is_ext, raw)) = chosen else {
-                break;
-            };
-            if is_ext {
-                if idx == 0 {
-                    assembled.extend_from_slice(&decode_lenient_ext_value(raw));
-                } else {
-                    assembled.extend_from_slice(&wafi_common::percent::decode(raw));
-                }
-            } else {
-                assembled.extend_from_slice(raw);
-            }
-            if assembled.len() > 256 {
+    for candidate in probes {
+        let delimiter = [b"--", candidate.as_bytes()].concat();
+        if wafi_common::find::Finder::new(&delimiter)
+            .find(body)
+            .is_some()
+        {
+            out.push(candidate);
+            if out.len() >= 4 {
                 break;
             }
-        }
-        let clean = trim_ascii_slice(&assembled);
-        if !clean.is_empty() && clean.len() <= 256 {
-            let s = crate::bytes::text(clean);
-            if !out.contains(&s) && out.len() < 4 {
-                out.push(s);
-            }
-        }
-    }
-
-    // Keep first and last (and additional distinct values up to 4) from
-    // `boundary=` / `boundary*=`.
-    if let Some(first) = direct.first() {
-        if !out.contains(first) && out.len() < 4 {
-            out.push(first.clone());
-        }
-    }
-    if let Some(last) = direct.last() {
-        if !out.contains(last) && out.len() < 4 {
-            out.push(last.clone());
-        }
-    }
-    for cand in direct.into_iter().skip(1) {
-        if out.len() >= 4 {
-            break;
-        }
-        if !out.contains(&cand) {
-            out.push(cand);
         }
     }
     out

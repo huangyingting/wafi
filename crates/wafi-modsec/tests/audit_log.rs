@@ -6199,4 +6199,149 @@ SecRule XML:/* "@contains P30_WIDE_MATCHED" "id:30012,phase:2,pass,auditlog,sani
         !raw_m.windows(wire_needle.len()).any(|w| w == wire_needle),
         "A30-6o: sanitiseMatched leaked UTF-16LE XML secret bytes"
     );
+
+    // Pass-31 Alerts 4, 6, 7, 8: RFC 9110 quoted/duplicate charset decoy on
+    // wide XML, adjacent JSON primitive+comment/key swallowing & in-place `out`
+    // corruption, array element `\x00:` in `mask_json_value_flat`, `pending_key`
+    // after unquoted primitive, and invalid `\u`/`\x` escape key/value parity.
+    let p31_log = dir.join("p31.log");
+    let p31_rules = format!(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecAuditEngine On\n\
+         SecAuditLogParts ABCHZ\n\
+         SecAuditLogType Serial\n\
+         SecAuditLog {}\n\
+         SecRule REQUEST_HEADERS:Content-Type \"@rx ^application/json\" \"id:31001,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"\n\
+         SecRule REQUEST_HEADERS:Content-Type \"@rx ^application/xml\" \"id:31002,phase:1,pass,nolog,ctl:requestBodyProcessor=XML\"\n\
+         SecAction \"id:31003,phase:2,pass,auditlog,sanitiseArg:password,sanitiseArg:a,sanitiseArg:secrets,sanitiseArg:username,sanitiseArg:x_api_key\"\n",
+        p31_log.display()
+    );
+    let p31_waf = ModSecurity::from_string(&p31_rules).unwrap();
+
+    let p31_xml_str = " <req><password>P31_DEC_XML_SEC</password></req>";
+    let mut p31_xml_u16le = Vec::new();
+    for u in p31_xml_str.encode_utf16() {
+        p31_xml_u16le.extend_from_slice(&u.to_le_bytes());
+    }
+    let p31_xml_wire: Vec<u8> = "P31_DEC_XML_SEC"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+
+    let p31_cases: Vec<(&str, &str, Vec<u8>, Vec<u8>)> = vec![
+        (
+            "A31-4: RFC 9110 quoted decoy charset=utf-16be before real charset=utf-16le redacts UTF-16LE XML secret",
+            r#"application/xml; x="a; charset=utf-16be"; charset=utf-16le"#,
+            p31_xml_u16le,
+            p31_xml_wire,
+        ),
+        (
+            "A31-6a: JSON primitive immediately followed by /*comment*/\"password\" redacts secret",
+            "application/json",
+            br#"{"a":1/*c*/"password":"P31_PRIM_CMT_SEC"}"#.to_vec(),
+            b"P31_PRIM_CMT_SEC".to_vec(),
+        ),
+        (
+            "A31-6b: JSON primitive immediately followed by \"password\" without comma redacts secret",
+            "application/json",
+            br#"{"a":1"password":"P31_PRIM_NOCOMMA"}"#.to_vec(),
+            b"P31_PRIM_NOCOMMA".to_vec(),
+        ),
+        (
+            "A31-6c: JSON primitive immediately followed by NUL and \"password\" redacts secret",
+            "application/json",
+            b"{\"a\":1\x00\"password\":\"P31_PRIM_NUL_SEC\"}".to_vec(),
+            b"P31_PRIM_NUL_SEC".to_vec(),
+        ),
+        (
+            "A31-6d: JSON primitive followed by /* \"*/ with targeted `a` does not corrupt fallback quote parity",
+            "application/json",
+            br#"{"a":1/* "*/,"password":"P31_CORRUPT_SEC"}"#.to_vec(),
+            b"P31_CORRUPT_SEC".to_vec(),
+        ),
+        (
+            "A31-6e: targeted primitive `a` adjacent to quoted key with space does not corrupt quote parity",
+            "application/json",
+            br#"{x:1,"a":1"x y":"z","password":"P31_ADJ_STR_SEC"}"#.to_vec(),
+            b"P31_ADJ_STR_SEC".to_vec(),
+        ),
+        (
+            "A31-7a: array element containing \\x00: in mask_json_value_flat is masked (not treated as object key)",
+            "application/json",
+            b"{x:1,\"secrets\":[\"P31_ARR_NUL_SEC\x00:1\"]}".to_vec(),
+            b"P31_ARR_NUL_SEC".to_vec(),
+        ),
+        (
+            "A31-7b: unquoted primitive clears pending_key before comma-less NUL-terminated key",
+            "application/json",
+            b"{a:1 \"password\x00:\"P31_PEND_KEY_SEC\"}".to_vec(),
+            b"P31_PEND_KEY_SEC".to_vec(),
+        ),
+        (
+            "A31-8a: invalid \\u escape in key (`\\username`) matches sanitiseArg:username",
+            "application/json",
+            br#"{"\username":"P31_BAD_U_ESC"}"#.to_vec(),
+            b"P31_BAD_U_ESC".to_vec(),
+        ),
+        (
+            "A31-8b: invalid \\x escape in key (`\\x_api_key`) matches sanitiseArg:x_api_key",
+            "application/json",
+            br#"{"\x_api_key":"P31_BAD_X_ESC"}"#.to_vec(),
+            b"P31_BAD_X_ESC".to_vec(),
+        ),
+    ];
+
+    for (label, ct, body, wire_secret) in p31_cases {
+        truncate_log(&p31_log);
+        let mut tx = p31_waf.new_transaction();
+        tx.process_uri("/p31", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let raw = std::fs::read(&p31_log).expect("p31 audit log written");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("-C--\n"), "{label}: missing -C-- section");
+        assert!(
+            !raw.windows(wire_secret.len())
+                .any(|w| w == wire_secret.as_slice()),
+            "{label}: secret leaked in audit log:\n{text}"
+        );
+    }
+
+    // Alert 8b: `sanitiseMatched` parity for invalid `\u` escape inside a matched value.
+    let p31_log_m = dir.join("p31_matched.log");
+    let p31_rules_m = format!(
+        "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecAuditEngine On\n\
+         SecAuditLogParts ABCHZ\n\
+         SecAuditLogType Serial\n\
+         SecAuditLog {}\n\
+         SecRule REQUEST_HEADERS:Content-Type \"@rx ^application/json\" \"id:31011,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"\n\
+         SecRule ARGS \"@contains P31_uSER\" \"id:31012,phase:2,pass,auditlog,sanitiseMatched\"\n",
+        p31_log_m.display()
+    );
+    let p31_waf_m = ModSecurity::from_string(&p31_rules_m).unwrap();
+    let mut tx = p31_waf_m.new_transaction();
+    tx.process_uri("/p31m", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "application/json")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(br#"{"s":"P31_\uSER_SECRET"}"#)
+        .unwrap();
+    tx.process_request_body().unwrap();
+    tx.process_logging().unwrap();
+    let raw_m = std::fs::read(&p31_log_m).unwrap();
+    let text_m = String::from_utf8_lossy(&raw_m);
+    assert!(
+        text_m.contains("{\"s\":\"****************\"}"),
+        "A31-8c: Part C did not redact JSON value with invalid \\u escape:\n{text_m}"
+    );
+    assert!(
+        !raw_m.windows(b"_SECRET".len()).any(|w| w == b"_SECRET"),
+        "A31-8c: sanitiseMatched leaked JSON value with invalid \\u escape:\n{text_m}"
+    );
 }
