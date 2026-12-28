@@ -56,9 +56,10 @@ matches.
 Many remaining E9 misses are fuzzing suffixes (` ORDER BY 17-- `,
 ` AND 1=1`) that are a syntax error on their own, so they do not count
 against the analyser. The HttpParams misses left are mostly malformed
-statements. SQL alone adds little detection over CRS; its case for
-confirmation mode is the low false-positive rate. That mode's cost in CRS
-detections is still unmeasured.
+statements. SQL alone adds little detection over CRS; what it has for it is
+the low false-positive rate. The dialect forms the grammar reads were partly
+found from the misses on these sets, so the detection figures are not a
+held-out measurement.
 
 **Confirmation mode is not worth enabling yet.** An estimate from the same
 runs (CRS 942 rules score only when the request has a `medium` finding; a
