@@ -12,6 +12,8 @@
 //! Modules: `header` (names, values, the map), `uri`, `method`, `status`,
 //! `version`, `extensions`, `request`, `response`, `error`.
 
+#![deny(unsafe_code)]
+
 pub mod error;
 pub mod extensions;
 pub mod header;
@@ -23,6 +25,19 @@ pub mod uri;
 pub mod version;
 
 pub use crate::error::{Error, Result};
+
+/// Text of bytes known to be ASCII (method tokens, status digits), without
+/// validating them again on every read.
+#[inline]
+pub(crate) fn ascii_str(bytes: &[u8]) -> &str {
+    debug_assert!(bytes.is_ascii());
+    #[allow(unsafe_code)]
+    // SAFETY: callers pass bytes they only ever filled with ASCII (a token
+    // checked against the tchar table, or digits), and ASCII is UTF-8.
+    unsafe {
+        std::str::from_utf8_unchecked(bytes)
+    }
+}
 pub use crate::extensions::Extensions;
 pub use crate::header::{HeaderMap, HeaderName, HeaderValue};
 pub use crate::method::Method;
