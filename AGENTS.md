@@ -91,11 +91,16 @@ tests; make limits that change behaviour configurable.
   owner's decision. `security/hardening` is frozen: **if you still work from
   it, fetch, switch to `main` (`git switch main && git pull --ff-only`) and
   push there.**
-- **Multiple machines push to the same branch.** Always `git fetch` and
-  fast-forward or rebase local commits onto `origin/main` before pushing
-  (in a scratch worktree if the working tree has unrelated edits, then
-  `git reset --keep <rebased>`). Never force push, never stash over others'
-  edits.
+- **Roles (owner, 2026-12-28).** The performance machine does performance
+  tuning and architecture work on `main` and is the integrator: it reviews,
+  gates (§6) and merges the other machines' pull requests. The security
+  machine (and any other) works on its own branch (e.g. `security/<topic>`,
+  from `origin/main`) and opens a pull request to `main` per verified unit,
+  with the gate results in the description; it does not push to `main`.
+- **Before pushing,** always `git fetch` and fast-forward or rebase local
+  commits onto `origin/main` (in a scratch worktree if the working tree has
+  unrelated edits, then `git reset --keep <rebased>`). Never force push,
+  never stash over others' edits.
 - Avoid running parallel editors against the same files in one working
   tree; parallelise only across disjoint files or separate machines.
 - **Commit and push after every verified unit** so other machines can
