@@ -80,31 +80,65 @@ wire: framing, header compression, multiplexing and the transport.
    RFC 9220 over h3), server-sent events (`sse`), the WHATWG URL parser
    (`url`) use L0 types and L2 rules.
 
-## Module map
+## Where things are
 
-| Today (before the move) | Becomes |
+All in `crates/wafi-http/src/` unless named otherwise (moved 2026-12-28).
+
+| Path | Holds |
 | --- | --- |
-| `h1/parse.rs` | `proto/h1.rs` (request/status line, field block, chunked) |
-| `h1/server.rs`, `h1/client.rs` | `server/h1.rs`, `client/h1.rs` |
-| `h2/frame.rs`, `h2/hpack.rs` | `proto/h2/{frame,hpack}.rs`; Huffman to `proto/huffman.rs` |
-| `h2/server.rs`, `h2/client.rs` | `server/h2.rs`, `client/h2.rs` |
-| `wafi-core/src/http3.rs` + `h3`/`h3-quinn` | `proto/h3/{varint,frame,qpack}`, `server/h3.rs`; wafi-core only binds the UDP socket |
-| checks spread over h1/server, h2/mod (`is_valid_header_value`, `is_valid_authority`), http3.rs (`validate_h3_request_headers`) | `semantics.rs` |
-| limits spread over drivers and `wafi-core/src/config.rs` | `limits.rs` (config maps into it) |
-| `client.rs` (the reqwest-like client), `router.rs`, `body.rs`, `buf.rs`, `headers.rs`, `ws.rs`, `sse.rs`, `url.rs` | unchanged places; `headers.rs` keeps the zero-copy field slicing used by `proto` |
+| `proto/h1.rs` | HTTP/1.1 request and status lines, field block scan, chunked coding, `ParseError` (with its `kind()`) |
+| `proto/h2/{frame,hpack}.rs` | HTTP/2 frames, HPACK |
+| `proto/h3/{varint,frame,qpack/}` | QUIC varints, HTTP/3 frames and stream types, QPACK (dynamic table capacity 0) |
+| `proto/huffman.rs` | the RFC 7541 Huffman code HPACK and QPACK share |
+| `semantics.rs` | the message rules every version calls: field values, lowercase names (HTTP/2, HTTP/3), `Host`/`:authority` syntax and agreement, `Content-Length` values, target forms per method, pseudo-fields, connection-specific fields, trailers |
+| `limits.rs` | `Limits`, the numbers every driver enforces; wafi-core fills it once (`edge::edge_limits`) |
+| `error.rs` | `Kind`, why a request or connection was refused, with its HTTP/1.1 status, HTTP/2 code and HTTP/3 code |
+| `server/{h1,h2,h3}.rs` | the server drivers; `ServerConfig::from_limits`, `H2ServerConfig::from_limits`, HTTP/3 takes `Limits` per request (`LimitsFn`) |
+| `client/{h1,h2}.rs`, `client/mod.rs` | the upstream drivers and the reqwest-like client (`wafi_http::client`) |
+| `router.rs`, `body.rs`, `buf.rs`, `headers.rs`, `ws.rs`, `sse.rs`, `url.rs` | the router, bodies, connection buffers, zero-copy field slicing, WebSocket, SSE, WHATWG URLs |
+| `crates/wafi-core/src/http3.rs` | binds the UDP socket and quinn; serves through `server::h3` |
 
-Public paths kept for callers (`wafi_http::h1::...`, `wafi_http::h2::...`)
-are re-exported from the new places during the move, then the callers
-(wafi-core `edge.rs`, `upstream_pool.rs`, `grpc.rs`, wafi-wasm `grpc.rs`,
-tests) are switched and the re-exports removed.
+What stays version-specific, on purpose:
+- **Field names:** HTTP/1.1 tokens of any case, checked in `proto/h1`'s
+  scan; HTTP/2 and HTTP/3 lowercase (`semantics::is_valid_lowercase_name`).
+- **Empty `Host`:** allowed in HTTP/1.x only (`semantics::is_valid_host`).
+- **Connection-specific fields and `TE` other than `trailers`:** HTTP/1.1
+  syntax, malformed in HTTP/2 and HTTP/3.
+- **A field section over its limit:** HTTP/1.1 and HTTP/3 answer 431.
+  HTTP/2 ends the connection (ENHANCE_YOUR_CALM), because HPACK decoding
+  stopped mid-block and its dynamic table is out of step (RFC 9113 §4.3).
+- **Too many fields:** HTTP/1.1 and HTTP/3 answer 431, HTTP/2 resets the
+  stream. `Host` counts as a field in HTTP/1.1; `:authority` does not count
+  in HTTP/2 or HTTP/3.
+
+Behaviour that changed when h1 and h2 moved onto the shared rules
+(2026-12-28):
+- HTTP/2 and HTTP/3 accept a `Content-Length` list of one value (`5, 5`),
+  as HTTP/1.1 did.
+- HTTP/1.1 refuses:
+  - a CONNECT whose target is not authority-form;
+  - a CONNECT whose `Host` differs from its target;
+  - a `Host` that is not a valid URI authority (such as one containing
+    `{`).
+- HTTP/2 refuses an http(s) request with neither `:authority` nor `Host`,
+  HTTP/3's rule from h3spec.
+- HTTP/2 and HTTP/3 enforce the field-count limit HTTP/1.1 had.
+- HTTP/3's field-section limit gets the 8 KiB floor of the other two.
+- HTTP/2 and HTTP/3 keep `:authority` as `Host` on `OPTIONS *`, whose
+  target carries no authority.
 
 ## How it is proven
 
 - L0: differential tests against the replaced `http`/`http-body` crates
   (`crates/wafi-http-types/tests`, `crates/wafi-http-body*/tests`).
 - L1: fuzz targets per codec; HPACK/QPACK against their RFC examples.
-- L2: one table-driven test feeding the same messages through h1, h2 and
-  h3 and asserting the same accept/reject and the same `Request`.
+- L2: `crates/wafi-http/tests/cross_version.rs`. One table of 20
+  requests goes through the h1, h2 and h3 servers, each written in that
+  version's wire format: valid requests, malformed fields and targets,
+  `Host`/authority cases, `Content-Length`, CONNECT and OPTIONS forms,
+  cookies, `TE`, and field count and section size at and over the limits.
+  Every version must give the same accept or refuse and, when it accepts,
+  the same `Request`.
 - L3: h2spec, h3spec, Autobahn (WebSocket), smuggle.py, smuggler, HTTP
   Garden (docs/evaluation.md C1–C8), and the gateway tests.
 - Performance: instructions per request on the build VM and the rig

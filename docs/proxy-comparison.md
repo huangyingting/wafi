@@ -304,7 +304,7 @@ Envoy (a long filter chain and per-request objects) and Caddy (Go's
 
 ### Attacks: limits that act early
 
-The HTTP/2 server (`wafi-http/src/h2/server.rs`) meters abuse per connection
+The HTTP/2 server (`wafi-http/src/server/h2.rs`) meters abuse per connection
 and ends an abusive one with GOAWAY:
 - **Rapid Reset and MadeYouReset:** a token bucket over the resets the client
   sends and the ones it provokes. In the test, an attack connection lasted
