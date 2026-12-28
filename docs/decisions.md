@@ -25,6 +25,10 @@ within each area. Technical detail lives in the linked documents.
 | 2026-12-26 | Replacement list: serde_json in wafi-llm, sha2, dashmap, futures-util, arc-swap, http types, ipnet, memchr. | owner | Request-path ownership. |
 | 2026-12-27 | Not replaced: `regex` (best in class, weeks of work, WAF risk); `toml` and `anyhow` dropped (start-up and error paths only). Kept: rustls/aws-lc, quinn/h3, tokio, wasmtime, aya, mimalloc, compression crates. | owner | AGENTS.md §2: hot or untrusted path only. |
 | 2026-12-27 | **Port first, optimise later**: a replacement lands when correct (differential tests, fuzzing, gates), its slower cases recorded and tuned afterwards. | owner | Per-case tuning was holding the whole list back. |
+| 2026-12-28 | Replace the `http`, `http-body` and `http-body-util` crates all at once with our own types (`wafi-http-types`, `wafi-http-body`, `wafi-http-body-util`, used under the old names), then test and fix; a request target's raw `"` `<` `>` are percent-encoded instead of refused (#135, #136). | owner | Control of the request path; one switch is faster than step by step. |
+| 2026-12-28 | Replace `h3`/`h3-quinn` with our own HTTP/3 (frames, QPACK, server driver); keep `quinn` for QUIC. Supersedes the 2026-12-27 row's "quinn/h3". | owner | `h3` is 0.0.x and caused most h3spec failures (18 → 1 after). |
+| 2026-12-28 | HTTP/1.1, /2 and /3 share one model, one set of semantic rules, one limits struct and one error taxonomy; only the wire differs (docs/http-architecture.md). Final crates: `wafi-http-types` (model and body traits) and `wafi-http` (codecs, drivers, router). | owner, design by us | Coherence; smuggling comes from parsers disagreeing. |
+| 2026-12-28 | Not done: translating nginx's C to Rust; borrow its acceptance rules and techniques instead. | us, owner agreed | Our parsers exist, are fuzzed and lead nginx on the rig. |
 | 2026-12-27 | **Generality** is a requirement: an optimisation must hold for every valid input, configuration, rule set and CPU (AGENTS.md §2). | owner | Optimisations fitted to one rule set's shape break when the rules change. |
 
 ## The WAF
