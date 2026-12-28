@@ -122,16 +122,17 @@ Companion documents:
      message sync barriers and normalize charsets/UTF-8 before SQL lexing
      (Pass-2..14).
 
-## 3. WAF body parsing, salvage, and parser differentials (`wafi-modsec`)
+## 3. WAF body parsing, salvage, and parser differentials (`wafi-inspect`, `wafi-modsec`)
 
 1. **Salvage malformed bodies within a strict budget (#126 WAFFLED).**
    Real frameworks (PHP, Go `mime/multipart`, Python `email`/Werkzeug, Tomcat,
    libxml2, tolerant JSON decoders) parse inputs that strict RFC parsers
    reject. When WaFi's strict parser records `REQBODY_ERROR` /
    `URLENCODED_ERROR`, it must still extract candidate arguments/files/XML
-   nodes within `ArgumentBudget` (`max(8 * body, 64 KiB)`, `T4`).
+   nodes within a body-wide `ArgumentBudget` (`max(8 * body, 64 KiB)`, `T4`)
+   and `SecArgumentsLimit` (shared across all lines in `NDJSON` too).
 2. **Account for backend parser differentials explicitly.**
-   - **Multipart (`variables/multipart.rs`):**
+   - **Multipart (`wafi-inspect/src/model/multipart.rs`):**
      - `filename` takes precedence over `filename*` for upload rules (`T3`);
      - inspect unterminated trailing parts when the closing `--boundary--` is
        missing (`E2`);
@@ -141,18 +142,23 @@ Companion documents:
        cannot evict the real boundary (Pass-35 Alert #5);
      - support bare CR/LF line endings, CFWS comments, quoted/unquoted
        boundaries, and self-overlapping boundaries (Pass-25..33).
-   - **XML (`xml.rs`):**
+   - **XML (`wafi-inspect/src/xml.rs`, `wafi-inspect/src/model/request.rs`):**
      - handle UTF-16 LE/BE wide bodies (with or without BOM), XML 1.1,
        leading-zero numeric entities, and DTD internal subsets (`<!DOCTYPE ...
        [...]>`), while bailing out immediately when invalid W3C XML 1.0 §2.8
        tokens (e.g., bare `<element>` inside `[...]`) appear so attacks cannot
        hide inside a malformed declaration (Pass-30..35 Alerts #1–#3);
+     - refuse `>` inside PI data so HTML5 bogus comments (`<?x><q>...</q>?>`)
+       set `REQBODY_ERROR` and route to lenient salvage (#139, Pass-35);
      - bound malformed comments (`<!--`), PIs (`<?`), and deep bracket nesting
        so unclosed delimiters cannot starve subsequent real elements.
-   - **JSON (`variables/json.rs`):**
+   - **JSON & NDJSON (`wafi-inspect/src/model/json.rs`, `model/request.rs`):**
      - salvage past NUL bytes, broken quotes, and trailing truncation while
        preserving literal types (`true`, `false`, `null`, numbers) and valid
-       `\uXXXX` / surrogate decoding (Pass-34..35 Alert #6).
+       `\uXXXX` / surrogate decoding (Pass-34..35 Alert #6);
+     - enforce one shared `ArgumentBudget`, `SecArgumentsLimit`,
+       `SecRequestBodyNoFilesLimit`, and UTF-8 charset check across all NDJSON
+       lines (`parse_ndjson_body`).
 3. **Keep raw-byte fidelity across internal encodings (`T2`, `T9`).**
    Run `@detectSQLi` / `@detectXSS` and binary transformations directly on the
    raw request bytes, and maintain a strict 1-to-1 bijection for stand-in

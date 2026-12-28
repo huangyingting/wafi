@@ -2,7 +2,7 @@
 
 use super::budget::ArgumentBudget;
 use super::collection::HashMapCollection;
-use super::json::flatten_json_body;
+use super::json::flatten_json_body_with_budget;
 use std::borrow::Cow;
 
 /// Request data container.
@@ -753,14 +753,21 @@ impl RequestData {
         // out to be malformed, such as one cut short by `ProcessPartial`,
         // keeps what came before the error (see `super::json`).
         let room = self.argument_room();
-        if let Err(msg) = flatten_json_body(
+        let mut budget = ArgumentBudget::new(self.body.len());
+        let mut pass2_budget = ArgumentBudget::new(self.body.len());
+        let mut over_room = false;
+        if let Err(msg) = flatten_json_body_with_budget(
             &self.body,
             &mut self.args_post,
+            "json",
             v2_names,
             room,
             self.limits.json_depth,
+            &mut budget,
+            &mut pass2_budget,
+            &mut over_room,
         ) {
-            self.arguments_limit_reached |= msg.contains("SecArgumentsLimit exceeded");
+            self.arguments_limit_reached |= over_room || msg.contains("SecArgumentsLimit exceeded");
             self.body_error = Some(msg.clone());
             return Err(msg);
         }
@@ -769,6 +776,80 @@ impl RequestData {
             return Err(msg);
         }
         Ok(())
+    }
+
+    /// Parse an NDJSON (`application/x-ndjson` / `application/jsonl`) body:
+    /// each non-empty line is flattened as a JSON document with its scalars
+    /// named `ndjson.<line>.<path>` in `args_post`, sharing the body's
+    /// `SecArgumentsLimit`, `SecRequestBodyNoFilesLimit`, and `ArgumentBudget`.
+    pub fn parse_ndjson_body(&mut self, v2_names: bool) -> Result<(), String> {
+        self.body_processor = "NDJSON".to_string();
+
+        let mut ct_count = 0usize;
+        let mut ct_err: Option<String> = None;
+        for ct in self.headers.values("content-type") {
+            ct_count += 1;
+            if ct_count > 1 || validate_content_type_charset(ct, true).is_err() {
+                let msg = format!("JSON parsing error: {}", JSON_ENCODING_REFUSED);
+                self.body_error = Some(msg.clone());
+                ct_err = Some(msg);
+                break;
+            }
+        }
+
+        if self.body.iter().all(|b| b.is_ascii_whitespace()) {
+            return match ct_err {
+                Some(msg) => Err(msg),
+                None => Ok(()),
+            };
+        }
+        if self.over_no_files_limit() {
+            return Err(NO_FILES_LIMIT_EXCEEDED.into());
+        }
+
+        let body = std::mem::take(&mut self.body);
+        let mut budget = ArgumentBudget::new(body.len());
+        let mut pass2_budget = ArgumentBudget::new(body.len());
+        for (line_no, line) in body
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+            .enumerate()
+        {
+            let room = self.argument_room();
+            let prefix = format!("ndjson.{line_no}");
+            // Keep per-line scalars in a local collection so Pass-2 `\x00:`
+            // deduplication scans only this line (`O(line)`, never `O(N^2)`).
+            let mut line_args = HashMapCollection::new();
+            let mut over_room = false;
+            let res = flatten_json_body_with_budget(
+                line,
+                &mut line_args,
+                &prefix,
+                v2_names,
+                room,
+                self.limits.json_depth,
+                &mut budget,
+                &mut pass2_budget,
+                &mut over_room,
+            );
+            for (name, value) in line_args.iter() {
+                self.args_post.add(name.to_string(), value.to_string());
+            }
+            if let Err(msg) = res {
+                let hit_args = over_room || msg.contains("SecArgumentsLimit exceeded");
+                self.arguments_limit_reached |= hit_args;
+                self.body_error.get_or_insert(msg);
+                if hit_args || budget.exceeded() {
+                    break;
+                }
+            }
+        }
+        self.body = body;
+
+        match &self.body_error {
+            Some(msg) => Err(msg.clone()),
+            None => Ok(()),
+        }
     }
 
     /// Parse an XML body.

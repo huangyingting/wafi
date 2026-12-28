@@ -449,7 +449,9 @@ impl<'r> Ir<'r> {
             Processor::Xml => {
                 let _ = data.parse_xml_body(self.config.xml_args);
             }
-            Processor::Ndjson => parse_ndjson(&mut data, self.config.json_v2_names),
+            Processor::Ndjson => {
+                let _ = data.parse_ndjson_body(self.config.json_v2_names);
+            }
             Processor::None => {}
             Processor::Auto => {
                 // Auto resolved in `new`; a type no processor takes.
@@ -600,34 +602,4 @@ fn auto_processor(headers: &[(String, String)]) -> Processor {
     } else {
         Processor::Auto
     }
-}
-
-/// NDJSON: each non-empty line a JSON document, its scalars named
-/// `ndjson.<line>.<path>` in `args_post`, sharing the body's argument
-/// limit and byte budget.
-fn parse_ndjson(data: &mut RequestData, v2_names: bool) {
-    let body = std::mem::take(&mut data.body);
-    for (line_no, line) in body
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
-        .enumerate()
-    {
-        let mut one = RequestData::new();
-        one.limits = data.limits;
-        one.append_body(line);
-        let _ = one.parse_json_body(v2_names);
-        let prefix = format!("ndjson.{line_no}");
-        for (name, value) in one.args_post.iter() {
-            let name = match name.strip_prefix("json") {
-                Some(rest) => format!("{prefix}{rest}"),
-                None => format!("{prefix}.{name}"),
-            };
-            data.args_post.add(name, value.to_string());
-        }
-        if let Some(e) = one.body_error {
-            data.body_error.get_or_insert(e);
-        }
-    }
-    data.body = body;
-    data.body_processor = "NDJSON".into();
 }

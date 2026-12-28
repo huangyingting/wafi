@@ -54,6 +54,38 @@ pub fn flatten_json_body(
     room: usize,
     max_depth: Option<usize>,
 ) -> Result<(), String> {
+    let mut budget = ArgumentBudget::new(body.len());
+    let mut pass2_budget = ArgumentBudget::new(body.len());
+    let mut over_room = false;
+    flatten_json_body_with_budget(
+        body,
+        args,
+        "json",
+        v2_names,
+        room,
+        max_depth,
+        &mut budget,
+        &mut pass2_budget,
+        &mut over_room,
+    )
+}
+
+/// Flatten one JSON document with a caller-supplied root prefix (e.g.
+/// `"json"` or `"ndjson.0"`) and shared [`ArgumentBudget`]s so multi-document
+/// processors (NDJSON) enforce one `SecArgumentsLimit` and one byte budget
+/// across the whole body.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flatten_json_body_with_budget(
+    body: &[u8],
+    args: &mut HashMapCollection,
+    root_prefix: &str,
+    v2_names: bool,
+    room: usize,
+    max_depth: Option<usize>,
+    budget: &mut ArgumentBudget,
+    salvage_pass2_budget: &mut ArgumentBudget,
+    over_room_out: &mut bool,
+) -> Result<(), String> {
     // The arguments a body may build are bounded by bytes, as in v3.0.19
     // (super::budget), not by count: an embedding request's token ids are
     // thousands of short values, and a short body with a long parent key
@@ -61,9 +93,10 @@ pub fn flatten_json_body(
     // error rather than a silent cut, since a partially inspected body is
     // not a safe body.
     let mut flattener = Flattener {
-        path: String::from("json"),
+        root_prefix,
+        path: String::from(root_prefix),
         args,
-        budget: ArgumentBudget::new(body.len()),
+        budget,
         room,
         over_room: false,
         max_depth: max_depth.unwrap_or(MAX_JSON_DEPTH),
@@ -79,7 +112,7 @@ pub fn flatten_json_body(
         },
     );
 
-    match parsed {
+    let res = match parsed {
         Ok(()) => Ok(()),
         Err(_) if flattener.over_room => {
             Err("JSON parsing error: SecArgumentsLimit exceeded".into())
@@ -100,19 +133,23 @@ pub fn flatten_json_body(
             // comments, single quotes, unquoted keys, lone surrogates, invalid
             // UTF-8, trailing commas, concatenated roots) while still
             // returning the strict parse error so `REQBODY_ERROR` stays 1.
-            salvage_json_body(body, &mut flattener);
+            salvage_json_body(body, &mut flattener, salvage_pass2_budget);
             Err(format!("JSON parsing error: {e}"))
         }
-    }
+    };
+    *over_room_out |= flattener.over_room;
+    res
 }
 
 /// What is shared while one body is flattened.
 struct Flattener<'a> {
+    /// Root argument prefix (`"json"` for JSON, `"ndjson.<line>"` for NDJSON).
+    root_prefix: &'a str,
     /// The path of the value being parsed. Restored after each value, so one
     /// buffer serves the whole document.
     path: String,
     args: &'a mut HashMapCollection,
-    budget: ArgumentBudget,
+    budget: &'a mut ArgumentBudget,
     /// How many more arguments SecArgumentsLimit allows
     room: usize,
     /// Whether parsing stopped there
@@ -209,6 +246,38 @@ impl V2Names {
 }
 
 impl Flattener<'_> {
+    fn current_name_len(&self) -> usize {
+        match &self.v2 {
+            Some(v2) => {
+                let len = v2.name_len();
+                if self.root_prefix == "json" {
+                    len
+                } else if len == 0 {
+                    self.root_prefix.len()
+                } else {
+                    self.root_prefix.len().saturating_add(1).saturating_add(len)
+                }
+            }
+            None => self.path.len(),
+        }
+    }
+
+    fn current_name(&self) -> String {
+        match &self.v2 {
+            Some(v2) => {
+                let name = v2.name();
+                if self.root_prefix == "json" {
+                    name
+                } else if name.is_empty() {
+                    self.root_prefix.to_string()
+                } else {
+                    format!("{}.{name}", self.root_prefix)
+                }
+            }
+            None => self.path.clone(),
+        }
+    }
+
     /// Add the scalar at the current path. `null` adds an empty value rather
     /// than nothing, so a rule testing for the presence of a key still sees it.
     fn push<E: de::Error>(&mut self, value: String) -> Result<(), E> {
@@ -216,17 +285,11 @@ impl Flattener<'_> {
             self.over_room = true;
             return Err(E::custom("SecArgumentsLimit exceeded"));
         }
-        let name_len = match &self.v2 {
-            Some(v2) => v2.name_len(),
-            None => self.path.len(),
-        };
+        let name_len = self.current_name_len();
         if !self.budget.charge(name_len, value.len()) {
             return Err(E::custom("JSON argument budget exceeded"));
         }
-        let name = match &self.v2 {
-            Some(v2) => v2.name(),
-            None => self.path.clone(),
-        };
+        let name = self.current_name();
         self.room -= 1;
         self.emitted += 1;
         self.args.add(name, value);
@@ -384,7 +447,11 @@ enum NulColonMode {
     Truncate,
 }
 
-fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
+fn salvage_json_body<'a>(
+    body: &[u8],
+    flattener: &mut Flattener<'a>,
+    mut salvage_pass2_budget: &'a mut ArgumentBudget,
+) {
     // Record the strict-parsed prefix count before Pass 1: strict `serde_json`
     // rejects every raw `\x00` byte, so both passes emit the exact same prefix
     // scalars before the failure point. Passing `strict_emitted` to both passes
@@ -400,17 +467,18 @@ fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
         None,
     );
     if saw_nul_colon {
-        // Also run a C-string `\x00:`-truncating pass with its own fresh room
-        // and ArgumentBudget so neither pass can starve the other when keys
-        // contain `\x00:` (e.g. `{"password\x00:"' OR 1=1 --"}` after many
-        // valid fields, or vice versa).
+        // Also run a C-string `\x00:`-truncating pass with its own room and
+        // dedicated Pass-2 ArgumentBudget (body-wide for NDJSON) so neither
+        // pass can starve the other when keys contain `\x00:` while total
+        // allocation stays bounded across the entire body.
         let existing: std::collections::HashSet<(String, String)> = flattener
             .args
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+        let pass1_over_room = flattener.over_room;
         flattener.room = initial_room;
-        flattener.budget = ArgumentBudget::new(body.len());
+        std::mem::swap(&mut flattener.budget, &mut salvage_pass2_budget);
         let _ = salvage_json_body_pass(
             body,
             flattener,
@@ -418,6 +486,8 @@ fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
             strict_emitted,
             Some(&existing),
         );
+        std::mem::swap(&mut flattener.budget, &mut salvage_pass2_budget);
+        flattener.over_room |= pass1_over_room;
     }
 }
 
@@ -452,7 +522,7 @@ fn salvage_json_body_pass(
 
     // Reset path/v2 state left dirty by the failed strict parse (or Pass 1).
     flattener.path.clear();
-    flattener.path.push_str("json");
+    flattener.path.push_str(flattener.root_prefix);
     if let Some(v2) = flattener.v2.as_mut() {
         *v2 = V2Names::default();
     }
@@ -470,16 +540,11 @@ fn salvage_json_body_pass(
             return true;
         }
         if flattener.room == 0 {
+            flattener.over_room = true;
             return false;
         }
-        let name_len = match &flattener.v2 {
-            Some(v2) => v2.name_len(),
-            None => flattener.path.len(),
-        };
-        let name = match &flattener.v2 {
-            Some(v2) => v2.name(),
-            None => flattener.path.clone(),
-        };
+        let name_len = flattener.current_name_len();
+        let name = flattener.current_name();
         if let Some(set) = existing {
             if set.contains(&(name.clone(), value.clone())) {
                 *seen += 1;

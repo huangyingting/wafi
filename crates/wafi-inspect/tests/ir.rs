@@ -247,3 +247,168 @@ fn hostile_bodies_stay_bounded_and_linear() {
     assert!(total <= 16 * (budget.max_bytes + 4 * bomb.len()), "{total}");
     assert!(t.elapsed() < Duration::from_secs(20));
 }
+
+#[test]
+fn issue126_malformed_bodies_flag_error_and_salvage_values() {
+    // F-E14-1: NUL byte in multipart part header name still exposes field1.
+    let mp = b"--real\r\ncontent-disposition: form-data; name=\"_charset_\"\r\n\r\nutf-8\r\n\
+               --real\r\ncontent-disposition: form-data; name=\"field1\"\r\n\
+               Content-Type: text/plain;charset=UTF-8\r\n\
+               content-transfer-encoding: Binary\r\n\
+               conten\x00-extra: something\r\n\r\n\
+               <script>alert(document.cookie)</script>\r\n--real--";
+    let mp_ir = ir(
+        "/multipart",
+        &[("Content-Type", "multipart/form-data; boundary=real")],
+        mp,
+    );
+    assert!(mp_ir.model().body_error.is_some());
+    assert!(
+        mp_ir
+            .values_from(Source::Multipart)
+            .any(|v| v.name == "field1"
+                && v.text.contains("<script>alert(document.cookie)</script>"))
+    );
+
+    // F-E14-2: NUL between JSON key and colon, replacing quote, or inside key.
+    for body in [
+        b"{\"field1\"\x00:\"<script>alert(document.cookie)</script>\"}".as_slice(),
+        b"{\"field1\x00:\"<script>alert(document.cookie)</script>\"}",
+        b"{\"f\x00eld1\":\"<script>alert(document.cookie)</script>\"}",
+    ] {
+        let j_ir = ir("/json", &[("Content-Type", "application/json")], body);
+        assert!(j_ir.model().body_error.is_some());
+        assert!(
+            j_ir.values_from(Source::Json)
+                .any(|v| v.text.contains("<script>alert(document.cookie)</script>")),
+            "JSON salvage missed payload for {body:?}"
+        );
+    }
+
+    // XML: DTD internal subset and Pass-35 HTML5 bogus-comment PI `<?x>`.
+    // With default `SecParseXmlIntoArgs Off`, salvaged nodes populate `model().xml`
+    // (`XML:/*`); with `XmlArgsMode::On`, they also populate `values_from(Source::Xml)`.
+    for body in [
+        br#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE BOOK [<!ENTITY writer "hi">]><BOOK><field1>&gt;<!--c-->&writer;' and 1=1 --</field1></BOOK>"#.as_slice(),
+        br#"<?x><q>' OR 1=1 --</q>?><root/>"#,
+    ] {
+        let x_off = ir("/xml", &[("Content-Type", "application/xml")], body);
+        assert!(x_off.model().body_error.is_some());
+        assert!(
+            x_off.model().xml.iter().any(|(_, v)| v.contains("1=1 --")),
+            "XML salvage missed XML:/* node for {body:?}"
+        );
+
+        let x_on = ir_with(
+            Config {
+                xml_args: XmlArgsMode::On,
+                ..Config::default()
+            },
+            request("/xml", &[("Content-Type", "application/xml")], body),
+        );
+        assert!(x_on.model().body_error.is_some());
+        assert!(
+            x_on.values_from(Source::Xml)
+                .any(|v| v.text.contains("1=1 --")),
+            "XML salvage missed Source::Xml value for {body:?}"
+        );
+    }
+
+    // NDJSON: malformed line with NUL salvages AND does not drop later lines.
+    let nd = b"{\"field1\"\x00:\"<script>alert(1)</script>\"}\n{\"ok\":\"' OR 1=1 --\"}\n";
+    let nd_ir = ir("/nd", &[("Content-Type", "application/x-ndjson")], nd);
+    assert!(nd_ir.model().body_error.is_some());
+    let nd_vals: Vec<_> = nd_ir
+        .values_from(Source::Ndjson)
+        .map(|v| (v.name, v.text))
+        .collect();
+    assert!(
+        nd_vals
+            .iter()
+            .any(|(n, v)| n.starts_with("ndjson.0.") && v.contains("<script>alert(1)</script>")),
+        "missing salvaged line 0: {nd_vals:?}"
+    );
+    assert!(
+        nd_vals
+            .iter()
+            .any(|(n, v)| *n == "ndjson.1.ok" && *v == "' OR 1=1 --"),
+        "missing line 1 after malformed line 0: {nd_vals:?}"
+    );
+}
+
+#[test]
+fn ndjson_shares_argument_limit_budget_and_charset_checks() {
+    // Query args + multi-line NDJSON share one SecArgumentsLimit and stop early.
+    let limited = Config {
+        limits: BodyLimits {
+            arguments: Some(4),
+            ..BodyLimits::default()
+        },
+        ..Config::default()
+    };
+    let mut many_lines = Vec::new();
+    for i in 0..10_000 {
+        many_lines.extend_from_slice(format!("{{\"k\":{i}}}\n").as_bytes());
+    }
+    let nd_lim = ir_with(
+        limited,
+        request(
+            "/?q=1",
+            &[("Content-Type", "application/x-ndjson")],
+            &many_lines,
+        ),
+    );
+    assert_eq!(nd_lim.values_from(Source::Ndjson).count(), 3);
+    assert!(nd_lim.model().arguments_limit_reached);
+    assert!(nd_lim.model().body_error.is_some());
+
+    // Body-wide ArgumentBudget stops pathological expansion across lines:
+    // each line has one long outer key repeated over 60 leaves (~30 KiB per
+    // line, well under a 64 KiB per-line floor, so only a shared body budget
+    // catches 10 lines exceeding max(8 * body.len(), 64 KiB)).
+    let big_key = "k".repeat(480);
+    let leaves: String = (0..60)
+        .map(|i| format!("{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let one_line = format!("{{\"{big_key}\":[{leaves}]}}\n");
+    let ten_lines = one_line.repeat(10);
+    let nd_budget = ir(
+        "/nd",
+        &[("Content-Type", "application/x-ndjson")],
+        ten_lines.as_bytes(),
+    );
+    assert!(
+        nd_budget.model().body_error.is_some(),
+        "shared ArgumentBudget should reject cross-line name blowup"
+    );
+    assert!(nd_budget.values_from(Source::Ndjson).count() < 600);
+
+    // SecRequestBodyNoFilesLimit applies to the whole NDJSON body, not per line.
+    let no_files = Config {
+        limits: BodyLimits {
+            no_files: Some(20),
+            ..BodyLimits::default()
+        },
+        ..Config::default()
+    };
+    let nd_nf = ir_with(
+        no_files,
+        request(
+            "/nd",
+            &[("Content-Type", "application/x-ndjson")],
+            b"{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n{\"d\":4}\n",
+        ),
+    );
+    assert!(nd_nf.model().no_files_skipped);
+    assert!(nd_nf.model().body_error.is_some());
+
+    // Non-UTF-8 charset on NDJSON Content-Type fails closed while still parsing.
+    let nd_utf7 = ir(
+        "/nd",
+        &[("Content-Type", "application/x-ndjson; charset=utf-7")],
+        b"{\"a\":\"hello\"}\n",
+    );
+    assert!(nd_utf7.model().body_error.is_some());
+    assert_eq!(nd_utf7.values_from(Source::Ndjson).count(), 1);
+}

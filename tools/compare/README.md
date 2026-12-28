@@ -249,17 +249,23 @@ describes its own. All of them:
 - Digests of some inputs differ in a rare encoding case, tracked separately.
   Inputs and digests holding the byte EF are left out until it is fixed.
 
-**XML (the WAF's body reader).** Ours refuses what XML forbids and
-quick-xml takes (libxml2, and so ModSecurity v3, refuse it too): `<` in an
-attribute value or name, attributes not separated by white space, an
-attribute or tag without a name, a character reference to a character XML
-does not allow, a PI without a name as its target, `<!DOCTYPE` without white
-space and a name, a malformed XML declaration (read as one without a version,
-so the processor refuses the document as quick-xml's reading also came to).
-Entity references quick-xml takes with odd names (`&;`, `&l t;`) ours
-refuses; the processor refused those documents for the unresolved entity
-anyway. A DOCTYPE with an internal subset is refused by the processor
-whichever reader reads it.
+**XML (`wafi_inspect::xml`, the WAF's body reader).** Ours refuses what
+XML 1.0 forbids and quick-xml takes (libxml2, and so ModSecurity v3, refuse
+them too): `<` or bare `"`/`'` quotes inside a start tag, `<` in an attribute
+value or name, attributes not separated by white space, an attribute or tag
+without a name, a character reference to a character XML does not allow,
+abrupt-closing `<!-->` / `<!--->` comments (`--` before `>`), a PI without a
+valid XML `Name` as its target, `<!DOCTYPE` outside the prolog or without white
+space and a name or with trailing tokens / bare quotes / incomplete
+`SYSTEM`/`PUBLIC` external IDs, and a malformed XML declaration (read as one
+without a version, so the processor refuses the document as quick-xml's reading
+also came to). In addition, ours deliberately refuses `>` inside processing
+instruction data (`<?x><q>...</q>?>`), which XML 1.0 §2.6 allows as opaque PI
+text, so HTML5 bogus-comment smuggling triggers `REQBODY_ERROR` and routes the
+range to lenient XML salvage. Entity references quick-xml takes with odd names
+(`&;`, `&l t;`) ours refuses; the processor refused those documents for the
+unresolved entity anyway. A DOCTYPE with an internal subset is refused by the
+processor whichever reader reads it.
 
 **WebSocket.** The same messages, or both end the connection: a stream
 ending without a close (tungstenite reports a reset, ours ends), a frame cut

@@ -1,4 +1,4 @@
-//! `wafi_modsec::xml`, the WAF's XML body reader, against quick-xml 0.41
+//! `wafi_inspect::xml`, the WAF's XML body reader, against quick-xml 0.41
 //! (which it replaced), read as the body processor read it: empty
 //! elements expanded, end names checked, attribute values normalized.
 //! For random documents and random edits of them, both must refuse, or
@@ -7,7 +7,7 @@
 
 use quick_xml::events::Event as Q;
 use wafi_compare::{Rng, each, same};
-use wafi_modsec::xml::{Event, Reader};
+use wafi_inspect::xml::{Event, Reader};
 
 /// A comparable reading of a document: one token per event, or an error.
 fn ours(doc: &[u8]) -> Result<Vec<String>, String> {
@@ -31,7 +31,7 @@ fn ours(doc: &[u8]) -> Result<Vec<String>, String> {
                     let attr = attr.map_err(|e| e.to_string())?;
                     let value = match attr.normalized_value() {
                         Ok(v) => v.into_owned(),
-                        Err(wafi_modsec::xml::ValueError::UnknownEntity(n)) => format!("?{n}"),
+                        Err(wafi_inspect::xml::ValueError::UnknownEntity(n)) => format!("?{n}"),
                         Err(e) => return Err(format!("{e:?}")),
                     };
                     s += &format!(" {}={value:?}", String::from_utf8_lossy(attr.key));
@@ -242,13 +242,22 @@ fn documents_agree_with_quick_xml() {
         },
         |doc: &Vec<u8>| {
             let (o, t) = (ours(doc), theirs(doc));
-            // Where ours refuses what XML forbids and quick-xml took (libxml2,
-            // and so ModSecurity v3, refuse it too): `<` in an attribute
-            // value, a tag or attribute without a name, attributes not
-            // separated by white space, a reference to a character XML
-            // does not allow, a malformed XML declaration.
+            // Where ours refuses what XML 1.0 forbids and quick-xml took
+            // (libxml2, and so ModSecurity v3, refuse them too), plus one
+            // deliberate WAF hardening against HTML5 bogus-comment smuggling:
+            // `<` or bare quotes in a start tag, a tag or attribute without a
+            // name, attributes not separated by white space, a reference to a
+            // character XML does not allow, abrupt-closing `<!-->`/`<!--->`
+            // comments, malformed or out-of-prolog DOCTYPEs, a PI without a
+            // valid XML Name target, a PI containing `>`, and a malformed XML
+            // declaration.
             const STRICTER: &[&str] = &[
                 "`<` in an attribute value",
+                // XML 1.0 §3.1: `<` is never legal inside a start tag (`<<b/>`).
+                "unexpected `<` in start tag",
+                // XML 1.0 §3.1: bare `"`/`'` outside `= "..."` in a start tag
+                // (refuses HTML5 bare-quote smuggling `<a ">`).
+                "unexpected quote in start tag",
                 "a tag without a name",
                 "attributes not separated by white space",
                 "an attribute value without quotes",
@@ -257,10 +266,25 @@ fn documents_agree_with_quick_xml() {
                 // cannot resolve, and refuses the document for them.)
                 "`&` without `;`",
                 "an attribute without a name",
-                // `<!DOCTYPEa>`: XML requires white space after DOCTYPE.
+                // XML 1.0 §2.5: `--` inside comments (refuses HTML5
+                // abrupt-closing `<!-->` / `<!--->` which quick-xml swallows
+                // up to a later `-->`).
+                "a comment with invalid `--`",
+                // XML 1.0 §2.8: DOCTYPE is allowed only in the prolog, with
+                // white space + root name and only optional `SYSTEM`/`PUBLIC`
+                // external IDs and `[intSubset]` before `>`.
+                "a DOCTYPE outside the prolog",
                 "a DOCTYPE without a name",
-                // `<?)x?>`: a PI's target is a name.
-                "a processing instruction without a target",
+                "invalid syntax in DOCTYPE",
+                "unexpected quote in DOCTYPE",
+                "incomplete external ID in DOCTYPE",
+                // XML 1.0 §2.6: `PITarget ::= Name` (`<?)x?>`, `<?a/b ?>`).
+                "a processing instruction without a valid target",
+                // Deliberate WAF hardening (Pass-35): XML 1.0 §2.6 permits `>`
+                // in PI data, but HTML5 parsers close bogus comments `<?x>` at
+                // the first `>`. Refusing `>` in PI data sets `REQBODY_ERROR`
+                // and routes `<?x><q>payload</q>?>` to lenient XML salvage.
+                "a processing instruction containing `>`",
                 "Malformed",
             ];
             // A DOCTYPE with an internal subset: the processor refuses the
