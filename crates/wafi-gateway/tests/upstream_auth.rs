@@ -449,12 +449,12 @@ async fn mtls_upstream(pki: &Pki, router: Router) -> SocketAddr {
                 };
                 let (_drain_tx, drain) = tokio::sync::watch::channel(false);
                 if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-                    let _ = wafi_http::h2::server::serve(
+                    let _ = wafi_http::server::h2::serve(
                         tls,
                         &[],
-                        wafi_http::h2::server::H2ServerConfig::default(),
+                        wafi_http::server::h2::H2ServerConfig::default(),
                         drain,
-                        wafi_http::h2::server::NoopH2Hooks,
+                        wafi_http::server::h2::NoopH2Hooks,
                         move |req| {
                             let router = router.clone();
                             async move {
@@ -467,12 +467,12 @@ async fn mtls_upstream(pki: &Pki, router: Router) -> SocketAddr {
                     )
                     .await;
                 } else {
-                    let _ = wafi_http::h1::server::serve(
+                    let _ = wafi_http::server::h1::serve(
                         tls,
                         wafi_http::buf::ConnBuf::new(),
-                        wafi_http::h1::server::ServerConfig::default(),
+                        wafi_http::server::h1::ServerConfig::default(),
                         drain,
-                        wafi_http::h1::server::NoopHooks,
+                        wafi_http::server::h1::NoopHooks,
                         move |req| {
                             let router = router.clone();
                             async move {

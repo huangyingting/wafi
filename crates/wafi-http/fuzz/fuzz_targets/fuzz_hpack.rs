@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use wafi_http::h2::hpack::{
+use wafi_http::proto::h2::hpack::{
     Decoder, Encoder, HEADER_ENTRY_OVERHEAD, huffman_decode, huffman_encode, huffman_encoded_len,
 };
 

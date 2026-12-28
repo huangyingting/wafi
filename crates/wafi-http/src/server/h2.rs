@@ -39,15 +39,15 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::body::Error as BodyError;
 use crate::buf::{ConnBuf, PooledBuf};
-use crate::h1::server::cached_date_value;
-use crate::h2::frame::{
+use crate::headers::{KnownHeader, is_valid_token};
+use crate::proto::h2::frame::{
     self, CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE, ErrorCode,
     FRAME_HEADER_LEN, Frame, FrameError, FrameHeader, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, Setting,
     flags, frame_type,
 };
-use crate::h2::hpack::{self, HeaderField, HpackError};
-use crate::h2::{is_valid_authority, is_valid_header_value, is_valid_regular_header_name};
-use crate::headers::{KnownHeader, is_valid_token};
+use crate::proto::h2::hpack::{self, HeaderField, HpackError};
+use crate::proto::h2::{is_valid_authority, is_valid_header_value, is_valid_regular_header_name};
+use crate::server::h1::cached_date_value;
 
 /// Soft write-buffer high-water mark before pausing new DATA framing.
 const WRITE_BUF_HIGH_WATER: usize = 64 * 1024;

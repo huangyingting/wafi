@@ -1,11 +1,10 @@
-//! Strict RFC 9113 HTTP/2 frame codec and RFC 7541 HPACK header compression.
+//! Strict RFC 9113 HTTP/2 frame codec and RFC 7541 HPACK header compression
+//! (the connection drivers: `crate::server::h2`, `crate::client::h2`).
 
 #![forbid(unsafe_code)]
 
-pub mod client;
 pub mod frame;
 pub mod hpack;
-pub mod server;
 
 /// Validates an HTTP/2 regular (non-pseudo) header name per RFC 9113 §8.2:
 /// non-empty, strictly lowercase `tchar` (no uppercase, `:`, whitespace, CTL, or non-ASCII).

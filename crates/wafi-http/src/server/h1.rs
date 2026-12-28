@@ -32,12 +32,12 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::buf::{ConnBuf, PooledBuf, write_all_slices};
-use crate::h1::client::UpgradedStream;
-use crate::h1::parse::{
+use crate::client::h1::UpgradedStream;
+use crate::headers::{KnownHeader, ParsedHeaders, is_forbidden_trailer};
+use crate::proto::h1::{
     BodyFraming, ChunkDecoder, ChunkStep, Limits, ParseError, ParseStatus, has_connection_token,
     parse_request_head,
 };
-use crate::headers::{KnownHeader, ParsedHeaders, is_forbidden_trailer};
 use crate::simd::is_valid_header_value;
 
 /// Maximum request body size taken directly from `read_buf` without streaming.
@@ -523,7 +523,7 @@ where
 }
 
 enum ReadHeadOutcome {
-    Parsed(crate::h1::parse::RequestHead),
+    Parsed(crate::proto::h1::RequestHead),
     Closed,
     ProtocolError(StatusCode),
 }

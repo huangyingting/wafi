@@ -11,14 +11,14 @@ use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use wafi_http::h1::client::{ClientConfig, Origin, UpgradeOutcome, send, upgrade};
-use wafi_http::h1::parse::{
+use wafi_http::client::h1::{ClientConfig, Origin, UpgradeOutcome, send, upgrade};
+use wafi_http::headers::ParsedHeaders;
+use wafi_http::proto::h1::{
     BodyFraming, ChunkDecoder, ChunkStep, Limits, ParseError, ParseStatus, Version,
     parse_request_head, parse_response_head,
 };
-use wafi_http::headers::ParsedHeaders;
 
-fn parse_req(raw: &[u8]) -> Result<ParseStatus<wafi_http::h1::parse::RequestHead>, ParseError> {
+fn parse_req(raw: &[u8]) -> Result<ParseStatus<wafi_http::proto::h1::RequestHead>, ParseError> {
     let mut h = ParsedHeaders::default();
     parse_request_head(raw, &mut h, Limits::default())
 }
@@ -26,7 +26,7 @@ fn parse_req(raw: &[u8]) -> Result<ParseStatus<wafi_http::h1::parse::RequestHead
 fn parse_resp(
     raw: &[u8],
     is_head: bool,
-) -> Result<ParseStatus<wafi_http::h1::parse::ResponseHead>, ParseError> {
+) -> Result<ParseStatus<wafi_http::proto::h1::ResponseHead>, ParseError> {
     let mut h = ParsedHeaders::default();
     parse_response_head(raw, is_head, &mut h, Limits::default())
 }
@@ -522,16 +522,16 @@ async fn inline_client_upgrade_preserves_pipelined_frames_after_101() {
 }
 
 // ===========================================================================
-// 4. Direct HTTP/1.1 Server (`wafi_http::h1::server`) security & RFC 9112 tests
+// 4. Direct HTTP/1.1 Server (`wafi_http::server::h1`) security & RFC 9112 tests
 // ===========================================================================
 
 async fn spawn_test_server<F, Fut>(
-    cfg: wafi_http::h1::server::ServerConfig,
+    cfg: wafi_http::server::h1::ServerConfig,
     drain: tokio::sync::watch::Receiver<bool>,
     handler: F,
 ) -> std::net::SocketAddr
 where
-    F: Fn(http::Request<wafi_http::h1::server::ServerBody>) -> Fut + Clone + Send + 'static,
+    F: Fn(http::Request<wafi_http::server::h1::ServerBody>) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = http::Response<http_body_util::Full<Bytes>>> + Send + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -545,12 +545,12 @@ where
             let drain = drain.clone();
             let handler = handler.clone();
             tokio::spawn(async move {
-                let _ = wafi_http::h1::server::serve(
+                let _ = wafi_http::server::h1::serve(
                     tcp,
                     wafi_http::buf::ConnBuf::new(),
                     cfg,
                     drain,
-                    wafi_http::h1::server::NoopHooks,
+                    wafi_http::server::h1::NoopHooks,
                     handler,
                 )
                 .await;
@@ -567,7 +567,7 @@ async fn server_rejects_smuggling_and_closes_socket_immediately() {
     let hits_clone = hits.clone();
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(
-        wafi_http::h1::server::ServerConfig {
+        wafi_http::server::h1::ServerConfig {
             limits: Limits {
                 max_header_bytes: 512,
                 max_headers: 16,
@@ -637,7 +637,7 @@ async fn server_slowloris_header_timeout_returns_408_and_closes() {
     use http_body_util::Full;
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(
-        wafi_http::h1::server::ServerConfig {
+        wafi_http::server::h1::ServerConfig {
             header_read_timeout: Duration::from_millis(150),
             ..Default::default()
         },
@@ -819,7 +819,7 @@ async fn server_upgrade_101_preserves_pipelined_client_frames() {
     let addr = spawn_test_server(Default::default(), rx, |mut req| async move {
         let on_upgrade = req
             .extensions_mut()
-            .remove::<wafi_http::h1::server::OnUpgrade>()
+            .remove::<wafi_http::server::h1::OnUpgrade>()
             .expect("OnUpgrade extension must be present when Upgrade header sent");
         tokio::spawn(async move {
             let mut io = on_upgrade.upgraded().await.unwrap();
@@ -880,7 +880,7 @@ async fn server_rejects_upgrade_without_connection_token_or_with_body() {
     let addr = spawn_test_server(Default::default(), rx, |mut req| async move {
         let has_upgrade = req
             .extensions_mut()
-            .remove::<wafi_http::h1::server::OnUpgrade>()
+            .remove::<wafi_http::server::h1::OnUpgrade>()
             .is_some();
         if req.uri().path() == "/force101" {
             // Even if a buggy handler emits 101 when preconditions weren't met,
@@ -941,7 +941,7 @@ async fn server_rejects_upgrade_without_connection_token_or_with_body() {
 async fn server_closes_silent_zero_byte_connection_on_idle_timeout() {
     use http_body_util::Full;
     let (_tx, rx) = tokio::sync::watch::channel(false);
-    let cfg = wafi_http::h1::server::ServerConfig {
+    let cfg = wafi_http::server::h1::ServerConfig {
         idle_timeout: Some(Duration::from_millis(80)),
         ..Default::default()
     };
@@ -1030,9 +1030,9 @@ async fn h1_client_does_not_replay_non_idempotent_post_on_stale_keepalive() {
         }
     });
 
-    let client = wafi_http::h1::client::ClientConfig::default_platform(Duration::from_secs(5))
+    let client = wafi_http::client::h1::ClientConfig::default_platform(Duration::from_secs(5))
         .expect("default platform TLS config");
-    let origin = wafi_http::h1::client::Origin::parse(&format!("http://{addr}")).unwrap();
+    let origin = wafi_http::client::h1::Origin::parse(&format!("http://{addr}")).unwrap();
 
     // Prime pooled keep-alive connection with GET.
     let req1 = http::Request::builder()
@@ -1040,7 +1040,7 @@ async fn h1_client_does_not_replay_non_idempotent_post_on_stale_keepalive() {
         .uri("/prime")
         .body(wafi_http::Body::empty())
         .unwrap();
-    let r1 = wafi_http::h1::client::send(&client, &origin, req1)
+    let r1 = wafi_http::client::h1::send(&client, &origin, req1)
         .await
         .unwrap();
     assert_eq!(r1.status(), 200);
@@ -1053,7 +1053,7 @@ async fn h1_client_does_not_replay_non_idempotent_post_on_stale_keepalive() {
         .body(wafi_http::Body::from(Bytes::from_static(b"amount=100")))
         .unwrap();
     assert!(
-        wafi_http::h1::client::send(&client, &origin, req2)
+        wafi_http::client::h1::send(&client, &origin, req2)
             .await
             .is_err(),
         "non-idempotent POST must not silently replay on stale keep-alive EOF"
@@ -1148,7 +1148,7 @@ async fn upgrade_101_forbids_framing_headers_in_parser_and_server() {
     let addr = spawn_test_server(Default::default(), rx, |mut req| async move {
         let on_upgrade = req
             .extensions_mut()
-            .remove::<wafi_http::h1::server::OnUpgrade>()
+            .remove::<wafi_http::server::h1::OnUpgrade>()
             .unwrap();
         tokio::spawn(async move {
             let mut io = on_upgrade.upgraded().await.unwrap();
@@ -1232,7 +1232,7 @@ async fn pass6_slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
 
     // 1. Slow-POST streaming body (Fixed & Chunked) must time out via body_read_idle_timeout.
     let (_tx, rx) = tokio::sync::watch::channel(false);
-    let cfg = wafi_http::h1::server::ServerConfig {
+    let cfg = wafi_http::server::h1::ServerConfig {
         header_read_timeout: Duration::from_millis(120),
         idle_timeout: None,
         body_read_idle_timeout: Some(Duration::from_millis(100)),

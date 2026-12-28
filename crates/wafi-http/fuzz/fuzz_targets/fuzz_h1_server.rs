@@ -12,8 +12,8 @@ use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use wafi_http::Body;
 use wafi_http::buf::ConnBuf;
-use wafi_http::h1::parse::{Limits, ParseStatus, parse_response_head};
-use wafi_http::h1::server::{NoopHooks, ServerBody, ServerConfig, serve};
+use wafi_http::proto::h1::{Limits, ParseStatus, parse_response_head};
+use wafi_http::server::h1::{NoopHooks, ServerBody, ServerConfig, serve};
 use wafi_http::headers::ParsedHeaders;
 
 fn rt() -> &'static Runtime {

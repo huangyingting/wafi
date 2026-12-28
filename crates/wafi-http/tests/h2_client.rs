@@ -1,5 +1,5 @@
 //! Exhaustive functional, streaming, gRPC, TLS/ALPN, pooling, flow-control,
-//! and adversarial RFC 9113 security test suite for `wafi_http::h2::client`.
+//! and adversarial RFC 9113 security test suite for `wafi_http::client::h2`.
 
 use std::collections::HashMap;
 use std::io;
@@ -24,14 +24,14 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
 use wafi_http::body::{Body, Error as BodyError};
-use wafi_http::h2::client::{H2Client, H2ClientBody, H2ClientConfig, H2ClientError, connect_io};
-use wafi_http::h2::frame::{
+use wafi_http::client::h2::{H2Client, H2ClientBody, H2ClientConfig, H2ClientError, connect_io};
+use wafi_http::proto::h2::frame::{
     self, CONNECTION_PREFACE, DEFAULT_MAX_FRAME_SIZE, ErrorCode, FRAME_HEADER_LEN, Frame,
     FrameHeader, Setting, flags, frame_type, parse_frame, write_continuation_frame,
     write_data_frame, write_goaway, write_headers_frame, write_ping, write_rst_stream,
     write_settings, write_settings_ack, write_window_update,
 };
-use wafi_http::h2::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
+use wafi_http::proto::h2::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
 
 // ---------------------------------------------------------------------------
 // Test Helpers: Minimal Mock H2 Server Peer (zero dependency on h2::server)

@@ -1,7 +1,7 @@
 //! QPACK (RFC 9204) with a dynamic table of capacity 0: the static table,
 //! field-section decoding and encoding, and the encoder- and decoder-stream
 //! instructions. Integers and strings use HPACK's prefixed forms (RFC 7541
-//! §5.1, §5.2) and its Huffman code (`crate::h2::hpack`).
+//! §5.1, §5.2) and its Huffman code (`crate::proto::h2::hpack`).
 
 pub mod decoder;
 pub mod encoder;
@@ -106,17 +106,17 @@ pub fn decode_string(
         return Ok(Some((raw, end)));
     }
     let mut out = Vec::new();
-    match crate::h2::hpack::huffman_decode_bounded(&raw, limit, &mut out) {
+    match crate::proto::huffman::decode_bounded(&raw, limit, &mut out) {
         Ok(()) => Ok(Some((Bytes::from(out), end))),
-        Err(crate::h2::hpack::HpackError::HeaderListTooLarge) => Err(StringError::TooLarge),
-        Err(_) => Err(StringError::Invalid),
+        Err(crate::proto::huffman::HuffmanError::TooLong) => Err(StringError::TooLarge),
+        Err(crate::proto::huffman::HuffmanError::Invalid) => Err(StringError::Invalid),
     }
 }
 
 /// Append a string literal with its Huffman flag just above a
 /// `prefix_bits`-bit length, Huffman-coded when that is shorter.
 pub fn encode_string(s: &[u8], prefix_bits: u8, pattern: u8, out: &mut Vec<u8>) {
-    let huff_len = crate::h2::hpack::huffman_encoded_len(s);
+    let huff_len = crate::proto::huffman::encoded_len(s);
     if huff_len < s.len() {
         encode_int(
             huff_len as u64,
@@ -124,7 +124,7 @@ pub fn encode_string(s: &[u8], prefix_bits: u8, pattern: u8, out: &mut Vec<u8>) 
             pattern | (1 << prefix_bits),
             out,
         );
-        crate::h2::hpack::huffman_encode(s, out);
+        crate::proto::huffman::encode(s, out);
     } else {
         encode_int(s.len() as u64, prefix_bits, pattern, out);
         out.extend_from_slice(s);

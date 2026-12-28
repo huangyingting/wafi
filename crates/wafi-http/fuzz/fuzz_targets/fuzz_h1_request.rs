@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wafi_http::h1::parse::{BodyFraming, Limits, ParseStatus, parse_request_head};
+use wafi_http::proto::h1::{BodyFraming, Limits, ParseStatus, parse_request_head};
 use wafi_http::headers::ParsedHeaders;
 
 fuzz_target!(|data: &[u8]| {

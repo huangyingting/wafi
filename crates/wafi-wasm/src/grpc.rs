@@ -348,8 +348,8 @@ fn pairs(headers: &http::HeaderMap) -> Pairs {
 
 /// Shared pooled HTTP/2 client for plugin gRPC calls (`http://` h2c and
 /// `https://` TLS ALPN h2).
-fn h2_client() -> anyhow::Result<wafi_http::h2::client::H2Client> {
-    static CLIENT: std::sync::OnceLock<wafi_http::h2::client::H2Client> =
+fn h2_client() -> anyhow::Result<wafi_http::client::h2::H2Client> {
+    static CLIENT: std::sync::OnceLock<wafi_http::client::h2::H2Client> =
         std::sync::OnceLock::new();
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
@@ -362,11 +362,11 @@ fn h2_client() -> anyhow::Result<wafi_http::h2::client::H2Client> {
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h2".to_vec()];
-    let cfg = wafi_http::h2::client::H2ClientConfig {
+    let cfg = wafi_http::client::h2::H2ClientConfig {
         connect_timeout: Duration::from_secs(5),
         ..Default::default()
     };
-    let client = wafi_http::h2::client::H2Client::with_dns_resolver(
+    let client = wafi_http::client::h2::H2Client::with_dns_resolver(
         tls,
         cfg,
         std::sync::Arc::new(wafi_core::SafeBackendDnsResolver),

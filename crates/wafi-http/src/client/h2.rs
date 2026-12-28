@@ -40,14 +40,14 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 
 use crate::body::{Body, Error as BodyError};
-use crate::h2::frame::{
+use crate::proto::h2::frame::{
     CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE, ErrorCode,
     FRAME_HEADER_LEN, Frame, FrameError, FrameHeader, MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE, Setting,
     parse_frame, write_data_frame, write_goaway, write_headers_sequence, write_ping,
     write_rst_stream, write_settings, write_settings_ack, write_window_update,
 };
-use crate::h2::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder, HpackError};
-use crate::h2::{is_valid_header_value, is_valid_regular_header_name};
+use crate::proto::h2::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder, HpackError};
+use crate::proto::h2::{is_valid_header_value, is_valid_regular_header_name};
 
 /// Maximum client stream ID allowed before retiring a connection for new streams.
 const MAX_CLIENT_STREAM_ID: u32 = 0x7fff_fff0;
@@ -705,7 +705,7 @@ struct H2ClientInner {
     tls: TlsConnector,
     config: H2ClientConfig,
     pool: Mutex<HashMap<PoolKey, PoolEntry>>,
-    resolver: Option<Arc<dyn crate::h1::client::Resolve>>,
+    resolver: Option<Arc<dyn crate::client::h1::Resolve>>,
 }
 
 /// Pooled, multiplexed RFC 9113 HTTP/2 client supporting both `h2c` (`http://`)
@@ -740,7 +740,7 @@ impl H2Client {
     pub fn with_dns_resolver(
         mut tls: rustls::ClientConfig,
         config: H2ClientConfig,
-        resolver: Arc<dyn crate::h1::client::Resolve>,
+        resolver: Arc<dyn crate::client::h1::Resolve>,
     ) -> Self {
         tls.alpn_protocols = vec![b"h2".to_vec()];
         Self {

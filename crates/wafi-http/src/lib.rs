@@ -1,4 +1,7 @@
-//! High-performance, security-hardened HTTP/1.1 and HTTP/2 engine for WaFi.
+//! High-performance, security-hardened HTTP/1.1, HTTP/2 and HTTP/3 engine for
+//! WaFi. Layers (docs/http-architecture.md): `proto` (wire codecs, no I/O),
+//! `semantics` (message rules shared by every version), `server` and
+//! `client` (connection drivers), `router`.
 //!
 //! Design principles:
 //! 1. **Security first**: strict RFC 9110 / 9112 / 9113 parsing and framing
@@ -14,8 +17,6 @@
 pub mod body;
 pub mod buf;
 pub mod client;
-pub mod h1;
-pub mod h2;
 pub mod headers;
 pub mod proto;
 pub mod router;

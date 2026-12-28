@@ -1,5 +1,5 @@
 //! Upstream HTTP/1.1 connections, kept per thread and driven inline on the
-//! request's task (`wafi_http::h1::client`).
+//! request's task (`wafi_http::client::h1`).
 //!
 //! No `tokio::spawn`, no `mpsc` request channel, no `oneshot` response
 //! channel, and no cross-thread pool mutex: each request checks out a
@@ -9,7 +9,7 @@
 use http::{Request, Response};
 use wafi_http::Body;
 
-pub use wafi_http::h1::client::{
+pub use wafi_http::client::h1::{
     ClientConfig as Connector, Error, Origin, PoolPolicy, ResponseBody, UpgradeOutcome,
     UpgradedStream, UpstreamStream, configure_tcp_socket, strip_hop_by_hop, upgrade,
 };
@@ -22,7 +22,7 @@ pub async fn send_raw(
     origin: &Origin,
     req: Request<Body>,
 ) -> Result<Response<ResponseBody>, Error> {
-    wafi_http::h1::client::send(connector, origin, req).await
+    wafi_http::client::h1::send(connector, origin, req).await
 }
 
 /// Like [`send_raw`], but strips hop-by-hop response headers while building
@@ -32,7 +32,7 @@ pub async fn send_raw_proxied(
     origin: &Origin,
     req: Request<Body>,
 ) -> Result<Response<ResponseBody>, Error> {
-    wafi_http::h1::client::send_proxied(connector, origin, req).await
+    wafi_http::client::h1::send_proxied(connector, origin, req).await
 }
 
 /// Sends `req` (origin-form target) to `origin`, converting the response into

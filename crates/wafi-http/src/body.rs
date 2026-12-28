@@ -245,13 +245,13 @@ impl From<&'static str> for Body {
     }
 }
 
-impl From<crate::h1::server::ServerBody> for Body {
+impl From<crate::server::h1::ServerBody> for Body {
     #[inline]
-    fn from(body: crate::h1::server::ServerBody) -> Self {
+    fn from(body: crate::server::h1::ServerBody) -> Self {
         match body {
-            crate::h1::server::ServerBody::Empty => Self::empty(),
-            crate::h1::server::ServerBody::Full(Some(b)) => Self::from(b),
-            crate::h1::server::ServerBody::Full(None) => Self::empty(),
+            crate::server::h1::ServerBody::Empty => Self::empty(),
+            crate::server::h1::ServerBody::Full(Some(b)) => Self::from(b),
+            crate::server::h1::ServerBody::Full(None) => Self::empty(),
             stream => Self::new(stream),
         }
     }

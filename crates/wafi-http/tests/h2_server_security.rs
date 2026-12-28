@@ -14,12 +14,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, watch};
 
 use wafi_http::body::{Body, Error as BodyError};
-use wafi_http::h2::frame::{
+use wafi_http::proto::h2::frame::{
     self, CONNECTION_PREFACE, DEFAULT_MAX_FRAME_SIZE, ErrorCode, FRAME_HEADER_LEN, Frame,
     FrameHeader, MAX_WINDOW_SIZE, Setting, flags, frame_type,
 };
-use wafi_http::h2::hpack;
-use wafi_http::h2::server::{H2RecvBody, H2ServerConfig, H2ServerHooks, NoopH2Hooks, serve};
+use wafi_http::proto::h2::hpack;
+use wafi_http::server::h2::{H2RecvBody, H2ServerConfig, H2ServerHooks, NoopH2Hooks, serve};
 
 // ---------------------------------------------------------------------------
 // Test Hooks & Raw Wire Helpers

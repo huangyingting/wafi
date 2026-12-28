@@ -56,7 +56,7 @@ async fn upstream() -> SocketAddr {
         let accept = derive_accept_key(key.as_bytes());
         let on_upgrade = req
             .extensions_mut()
-            .remove::<wafi_http::h1::server::OnUpgrade>();
+            .remove::<wafi_http::server::h1::OnUpgrade>();
         tokio::spawn(async move {
             let Some(u) = on_upgrade else { return };
             let Ok(io) = u.upgraded().await else { return };
