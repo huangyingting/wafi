@@ -100,7 +100,8 @@ fuzz_target!(|data: &[u8]| {
     for (n, v) in &headers {
         r.add_header(n, v);
     }
-    if !body.is_empty() {
+    // The IR processes an empty body too, as the transaction does.
+    {
         r.append_body(body);
         match ir.processor() {
             Processor::Urlencoded => r.parse_form_body(),
@@ -129,8 +130,12 @@ fuzz_target!(|data: &[u8]| {
     let theirs = r.all_args();
     assert_eq!(ours, theirs, "arguments");
     let m = ir.model();
-    assert_eq!(m.body_error, r.body_error, "body error");
-    assert_eq!(format!("{:?}", m.multipart), format!("{:?}", r.multipart));
+    // An ambiguous or malformed Content-Type adds the transaction's own body
+    // error (and marks multipart fatal), which the bare model lacks.
+    if !ir.content_type_ambiguous() {
+        assert_eq!(m.body_error, r.body_error, "body error");
+        assert_eq!(format!("{:?}", m.multipart), format!("{:?}", r.multipart));
+    }
     let cookies: Vec<_> = m.cookies.iter().collect();
     let their_cookies: Vec<_> = r.cookies.iter().collect();
     assert_eq!(cookies, their_cookies, "cookies");

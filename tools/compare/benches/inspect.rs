@@ -4,7 +4,7 @@
 //! Content-Type routing (every header split, media types checked).
 //! `modsec-tx` is today's extraction as the WAF runs it: a rule-less
 //! transaction through the body phase, the baseline the IR must not exceed
-//! (docs/performance-architecture.md §4). `modsec` is the bare request
+//! (docs/performance-architecture.md §4). `model` is the bare request
 //! model with no routing, for reference.
 
 #[macro_use]
@@ -123,7 +123,7 @@ fn inspect(c: &mut Criterion) {
                 ir.values().count()
             })
         });
-        g.bench_function("modsec", |b| b.iter(|| modsec(black_box(&f), processor)));
+        g.bench_function("model", |b| b.iter(|| modsec(black_box(&f), processor)));
         g.bench_function("modsec-tx", |b| b.iter(|| modsec_tx(&waf, black_box(&f))));
         g.finish();
         let mut g = c.benchmark_group(format!("inspect::values+profiles/{}", f.name));
