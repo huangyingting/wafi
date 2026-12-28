@@ -26,7 +26,11 @@ pub mod stage;
 pub mod stream;
 // Moved from wafi-modsec with the request model (edition 2021 code, kept as
 // it was): the stand-in byte encoding of request text and the XML reader.
-#[allow(clippy::collapsible_if, clippy::collapsible_else_if)]
+#[allow(
+    clippy::collapsible_if,
+    clippy::collapsible_else_if,
+    clippy::len_without_is_empty
+)]
 pub mod bytes;
 pub mod model;
 #[allow(clippy::collapsible_if, clippy::collapsible_else_if)]
