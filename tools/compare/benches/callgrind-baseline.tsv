@@ -9,7 +9,7 @@ http_date::parse/IMF-fixdate/	420	670
 glob::matches/*.conf over 220 names/	167424	670369
 ct_eq/1024/	493	13342
 cache/get hit, 1 thread/	457	853
-metrics/counter_vec 2 labels with_label_values().inc(), 1 thread/	235	207
+metrics/counter_vec 2 labels with_label_values().inc(), 1 thread/	217	215
 yaml::to_json/CRS tests (61 files)/	61364215	214714070
 nfc/latin decomposed/	70734	118909
 idna::to_ascii/unicode/	5994	7168

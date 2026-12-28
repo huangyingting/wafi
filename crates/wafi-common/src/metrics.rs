@@ -20,9 +20,11 @@
 //! so a lookup it made before takes no lock and writes nothing shared but
 //! the child's reference count; other lookups read the vector's map under
 //! its read lock (its write lock adds a child), and `reset` makes recalled
-//! children stale by a generation number. Labels come from bounded sets,
-//! so colliding hashes cost only time. Keep a child to update it in a loop.
-//! Each child renders its labels once, when created.
+//! children stale by giving the vector a new number. A recalled child's
+//! label values are kept as the words that hold them (`Words`), compared a
+//! word at a time. Labels come from bounded sets, so colliding hashes cost
+//! only time. Keep a child to update it in a loop. Each child renders its
+//! labels once, when created.
 //!
 //! Limits: no float counters or gauges, summaries, constant labels,
 //! timestamps or protobuf format (none is used). A histogram's `_sum` may
@@ -626,44 +628,150 @@ pub struct MetricVec<T> {
 
 #[derive(Debug)]
 struct Shared<T> {
-    /// Unique among vectors (`RECENT` tells them apart by it).
-    id: u64,
-    /// Of `reset`s: children recalled from before the last are stale.
-    generation: AtomicU64,
+    /// Unique among vectors and their `reset`s (`RECENT` tells them
+    /// apart by it): a reset takes a new one, so children recalled from
+    /// before it are stale.
+    id: AtomicU64,
     children: RwLock<Children<T>>,
 }
 
 /// A child a thread looked up lately.
 struct Recent {
     vector: u64,
-    generation: u64,
     key: Recalled,
     child: Erased,
 }
 
-/// A recalled child's key: in place when short (most are), so comparing
-/// it follows no pointer.
+/// A recalled child's key: as words (`Words`) when its values fit (most
+/// do), compared a word at a time and following no pointer; else as `key`
+/// makes it.
 enum Recalled {
-    Inline(u8, [u8; 47]),
+    Words(Words),
     Shared(Arc<[u8]>),
 }
 
-impl Recalled {
-    fn new(key: Arc<[u8]>) -> Self {
-        let mut inline = [0; 47];
-        match inline.get_mut(..key.len()) {
-            Some(at) => {
-                at.copy_from_slice(&key);
-                Recalled::Inline(key.len() as u8, inline)
-            }
-            None => Recalled::Shared(key),
+/// Up to 8 label values of up to 32 bytes each in `WORDS` words (unused
+/// ones zero), and each value's length in a byte of `lens`. A value of n
+/// bytes takes, of its bytes (which they are all of):
+///   1 to 3: one word, its first, middle and last;
+///   4 to 8: one word, its first and last 4 (overlapping);
+///   9 to 16: two, its first and last 8;
+///   17 to 32: four, bytes 0..8, 8..16, n-16..n-8 and n-8..n.
+/// The lengths say where each value's words are, so equal `Words` of one
+/// vector are equal values.
+struct Words {
+    lens: u64,
+    words: [u64; WORDS],
+}
+
+const WORDS: usize = 8;
+
+/// A value's first 8 bytes, of 8 or more.
+#[inline(always)]
+fn word(b: &[u8]) -> u64 {
+    u64::from_le_bytes(b[..8].try_into().expect("8 bytes"))
+}
+
+/// A value's last 8 bytes, of 8 or more.
+#[inline(always)]
+fn last_word(b: &[u8]) -> u64 {
+    u64::from_le_bytes(b[b.len() - 8..].try_into().expect("8 bytes"))
+}
+
+/// The word of a value of 1 to 8 bytes.
+#[inline(always)]
+fn short_word(b: &[u8]) -> u64 {
+    let n = b.len();
+    let half = |b: &[u8]| u64::from(u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    if n >= 4 {
+        half(&b[..4]) | half(&b[n - 4..]) << 32
+    } else {
+        u64::from(b[0]) << 16 | u64::from(b[n / 2]) << 8 | u64::from(b[n - 1])
+    }
+}
+
+impl Words {
+    /// The values as words; None when they do not fit.
+    fn of(values: &[impl AsRef<str>]) -> Option<Self> {
+        if values.len() > 8 {
+            return None;
         }
+        let mut w = Words {
+            lens: 0,
+            words: [0; WORDS],
+        };
+        let mut used = 0;
+        for (i, v) in values.iter().enumerate() {
+            let b = v.as_ref().as_bytes();
+            let n = b.len();
+            let (parts, count) = match n {
+                0 => ([0; 4], 0),
+                1..=8 => ([short_word(b), 0, 0, 0], 1),
+                9..=16 => ([word(b), last_word(b), 0, 0], 2),
+                17..=32 => (
+                    [word(b), word(&b[8..]), word(&b[n - 16..]), last_word(b)],
+                    4,
+                ),
+                _ => return None,
+            };
+            w.words
+                .get_mut(used..used + count)?
+                .copy_from_slice(&parts[..count]);
+            used += count;
+            w.lens |= (n as u64) << (8 * i);
+        }
+        Some(w)
     }
 
-    fn bytes(&self) -> &[u8] {
+    /// Whether these are the words of `values` (as many as this vector's
+    /// labels, so no more than 8), value by value.
+    #[inline(always)]
+    fn are(&self, values: &[impl AsRef<str>]) -> bool {
+        // While the lengths agree, the words are where they were put
+        // (`& 7` spares the bounds checks).
+        let w = |i: usize| self.words[i & (WORDS - 1)];
+        let mut lens = self.lens;
+        let mut used = 0;
+        for v in values {
+            let b = v.as_ref().as_bytes();
+            let n = b.len();
+            if lens & 0xff != n as u64 {
+                return false;
+            }
+            lens >>= 8;
+            let same = match n {
+                1..=8 => {
+                    used += 1;
+                    w(used - 1) == short_word(b)
+                }
+                9..=16 => {
+                    used += 2;
+                    w(used - 2) == word(b) && w(used - 1) == last_word(b)
+                }
+                0 => true,
+                _ => {
+                    used += 4;
+                    w(used - 4) == word(b)
+                        && w(used - 3) == word(&b[8..])
+                        && w(used - 2) == word(&b[n - 16..])
+                        && w(used - 1) == last_word(b)
+                }
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Recalled {
+    /// Whether this is the key of `values`.
+    #[inline(always)]
+    fn is(&self, values: &[impl AsRef<str>]) -> bool {
         match self {
-            Recalled::Inline(len, bytes) => &bytes[..*len as usize],
-            Recalled::Shared(key) => key,
+            Recalled::Words(words) => words.are(values),
+            Recalled::Shared(key) => is_key(key, values),
         }
     }
 }
@@ -903,9 +1011,14 @@ impl MetricVec<Histogram> {
     }
 }
 
+/// A number no vector (or reset) has had.
+fn new_vector_id() -> u64 {
+    static IDS: AtomicU64 = AtomicU64::new(0);
+    IDS.fetch_add(1, Relaxed)
+}
+
 impl<T: Child> MetricVec<T> {
     fn with_desc(desc: Arc<Desc>) -> Self {
-        static IDS: AtomicU64 = AtomicU64::new(0);
         let children = Children {
             by_hash: HashMap::default(),
             collided: Vec::new(),
@@ -913,8 +1026,7 @@ impl<T: Child> MetricVec<T> {
         Self {
             desc,
             shared: Arc::new(Shared {
-                id: IDS.fetch_add(1, Relaxed),
-                generation: AtomicU64::new(0),
+                id: AtomicU64::new(new_vector_id()),
                 children: RwLock::new(children),
             }),
         }
@@ -935,27 +1047,28 @@ impl<T: Child> MetricVec<T> {
             self.desc.labels
         );
         let shared = &*self.shared;
-        let slot = place(values, shared.id);
-        let generation = shared.generation.load(Acquire);
+        let id = shared.id.load(Acquire);
+        let slot = place(values, id);
         let recalled = RECENT.try_with(|recent| {
             let recent = recent.try_borrow().ok()?;
             let at = slot as usize % (RECALLED / 2) * 2;
             let pair = recent.get(at..at + 2)?;
-            let r = pair.iter().flatten().find(|r| {
-                r.vector == shared.id && r.generation == generation && is_key(r.key.bytes(), values)
-            })?;
+            let r = pair
+                .iter()
+                .flatten()
+                .find(|r| r.vector == id && r.key.is(values))?;
             T::unerase(&r.child).cloned()
         });
         if let Ok(Some(child)) = recalled {
             return child;
         }
-        self.look_up(slot, generation, values)
+        self.look_up(slot, id, values)
     }
 
     /// The child from the vector's map (added the first time), recalled
     /// on this thread from now on.
     #[cold]
-    fn look_up(&self, slot: u64, generation: u64, values: &[impl AsRef<str>]) -> T {
+    fn look_up(&self, slot: u64, id: u64, values: &[impl AsRef<str>]) -> T {
         let hash = hash(values);
         let found = self.read().find(hash, values).cloned();
         let (key, child) = found.unwrap_or_else(|| {
@@ -980,9 +1093,8 @@ impl<T: Child> MetricVec<T> {
             let at = slot as usize % (RECALLED / 2) * 2;
             recent.swap(at, at + 1);
             recent[at] = Some(Recent {
-                vector: self.shared.id,
-                generation,
-                key: Recalled::new(key),
+                vector: id,
+                key: Words::of(values).map_or(Recalled::Shared(key), Recalled::Words),
                 child: child.clone().erase(),
             });
         });
@@ -994,7 +1106,7 @@ impl<T: Child> MetricVec<T> {
         let mut children = self.write();
         children.by_hash.clear();
         children.collided.clear();
-        self.shared.generation.fetch_add(1, Release);
+        self.shared.id.store(new_vector_id(), Release);
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, Children<T>> {
@@ -1310,6 +1422,49 @@ wafi_test_temperature -42
         std::thread::spawn(move || other.reset()).join().unwrap();
         held.inc();
         assert_eq!(vectors[0].with_label_values(&["1", "1"]).get(), 0);
+    }
+
+    /// Values as words are the values: every pair of value lists of each
+    /// length from 0 to 40 bytes (the word classes' bounds and past them),
+    /// differing at any one byte or in length, is told apart, and equal
+    /// ones are not.
+    #[test]
+    fn words_are_exactly_the_values() {
+        let base: Vec<u8> = (0..40u8).map(|i| b'a' + i % 26).collect();
+        let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+        let mut lists = Vec::new();
+        for n in 0..=40 {
+            lists.push(vec![text(&base[..n]), "200".to_string()]);
+            for at in 0..n {
+                let mut b = base[..n].to_vec();
+                b[at] = b'Z';
+                lists.push(vec![text(&b), "200".to_string()]);
+                lists.push(vec!["200".to_string(), text(&b)]);
+            }
+        }
+        lists.push(vec!["ab".into(), "c".into()]);
+        lists.push(vec!["a".into(), "bc".into()]);
+        for a in &lists {
+            let Some(words) = Words::of(a) else {
+                assert!(a.iter().any(|v| v.len() > 32), "{a:?}");
+                continue;
+            };
+            for b in &lists {
+                assert_eq!(words.are(b), a == b, "{a:?} {b:?}");
+            }
+        }
+        // And through a vector: one child per list.
+        let v = IntCounterVec::new(Opts::new("w", "W"), &["a", "b"]).unwrap();
+        for _ in 0..2 {
+            for list in &lists {
+                v.with_label_values(list).inc();
+            }
+        }
+        let distinct: std::collections::HashSet<_> = lists.iter().collect();
+        for list in &distinct {
+            let want = lists.iter().filter(|l| l == list).count() as u64 * 2;
+            assert_eq!(v.with_label_values(list).get(), want, "{list:?}");
+        }
     }
 
     #[test]
