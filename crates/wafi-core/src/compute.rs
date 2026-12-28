@@ -98,6 +98,25 @@ impl Compute {
     pub fn collectors(&self) -> Vec<Box<dyn wafi_common::metrics::Collector>> {
         self.pool.collectors()
     }
+
+    /// The process's pool for a module built outside a running gateway's
+    /// start-up (the prompt-injection classifier is compiled with the
+    /// policy): the pool if it is running, else one started with the
+    /// default settings. A lane's threads are its own, so only the shared
+    /// threads' count depends on which settings came first.
+    pub fn get_or_default() -> &'static Compute {
+        Compute::global(&crate::config::Edge::default())
+    }
+
+    /// Threads reserved for one module, gathering its batches
+    /// (`wafi_runtime::lane`).
+    pub fn lane<W: wafi_runtime::LaneWork>(
+        &self,
+        config: wafi_runtime::LaneConfig,
+        work: W,
+    ) -> wafi_runtime::Lane<W> {
+        self.pool.lane(config, work)
+    }
 }
 
 /// Where one call site's work runs: inline under its threshold, else on the

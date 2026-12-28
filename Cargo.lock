@@ -2957,6 +2957,7 @@ dependencies = [
  "wafi-http-body-util",
  "wafi-http-types",
  "wafi-modsec",
+ "wafi-runtime",
  "zstd",
 ]
 
@@ -3109,6 +3110,7 @@ dependencies = [
  "wafi-http-body",
  "wafi-http-body-util",
  "wafi-http-types",
+ "wafi-runtime",
 ]
 
 [[package]]
@@ -3152,6 +3154,14 @@ dependencies = [
  "wafi-common",
  "wafi-http",
  "wafi-http-types",
+]
+
+[[package]]
+name = "wafi-runtime"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "wafi-common",
 ]
 
 [[package]]

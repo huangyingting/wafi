@@ -262,28 +262,73 @@ Rig 4 (D4s_v5), the same binary build with only the migration differing:
   The 2026-12-28 scorecard had 9.1 and 12.3 ms.
 - The 4,000-stream LLM row fails on both, because the rig saturates (#121).
 
-**Not moved: the prompt-injection classifier.** Its queue
-(`wafi-llm/src/guard/injection_model.rs`) does three things the pool
-cannot, and moving it would change behaviour, so it stays:
-1. **It batches across requests.** Worker threads gather up to
-   `max_batch` texts and the model's token budget from the queue at the
-   moment a worker frees up, then score them in one pass. The pool runs
-   one job per submission.
-2. **It decides admission from its own workers.** It predicts the wait
-   from a moving average of the time per window, its backlog and its
-   `max_concurrency` workers. Over the timeout it throttles; it never
-   fails open.
-3. **Its capacity is dedicated.** On a shared pool, a flood of WAF work
-   would delay classifier batches past `timeout_ms`. With `fail_open =
-   true`, the default, prompts would then pass unchecked: a security
-   regression.
+**The prompt-injection classifier: on a reserved lane (§8.2).** It
+could not move as plain pool jobs: it batches across requests, decides
+admission from its own workers, and needs capacity no other module can
+take (with `fail_open = true`, a WAF flood delaying its batches past
+`timeout_ms` would let prompts through unchecked). Its threads are now a
+lane of the pool, reserved for it.
 
-What it would need before it can move:
-- a per-module reserved lane (minimum threads) in the pool;
-- a "gather batch" job type that drains a module queue;
-- the classifier's wait prediction fed from the pool's lane.
+### 8.2 Reserved lanes and batch gathering (2026-12-28)
 
-Tracked in #138.
+`wafi_runtime::lane`: threads of the pool reserved for one module, each
+looping "gather a batch, run it, answer each item".
+
+```rust
+let lane = pool.lane(LaneConfig { name: "guard", threads: 2 }, work); // work: impl LaneWork
+lane.notify();                       // after queueing: wake a sleeping lane thread
+// LaneWork: take() -> Option<Batch> (the module's queue and rules),
+//           run(batch), batch_len(&batch)
+let picked = round_robin_gather(&items, &mut ring, key, cost, max_items, max_cost);
+let mut q = GatherQueue::new(GatherLimits { max_items: 1024, key_floor: 32 });
+q.push(item)?;                       // Refusal::Throttled (past the key's share) / Full
+let (id, batch) = q.gather(16, 2048); q.finish(id);
+```
+
+- **Reserved:** a lane's threads run only its module's batches. The
+  pool's shared threads never run them and they never run shared jobs, so
+  no other module's flood can take the module's capacity. Dropping the
+  lane lets its threads finish what is queued, then stop.
+- **Gathering:** `round_robin_gather` is the classifier's rule, made
+  generic. Keys are served in turn through a ring that persists across
+  batches. Served keys move to the back, and a key skipped only because
+  its next item did not fit the remaining cost keeps its place. A batch
+  holds at most `max_items` items and `max_cost` cost, always at least one
+  item.
+- **`GatherQueue`:** for modules without admission rules of their own. It
+  has priority classes, the pool's fair share per key (over queued and
+  in-flight cost), a bound with room for keys within their share,
+  deadlines, cancelled items pruned before gathering, and in-flight
+  accounting per batch.
+- **Metrics:** `compute_lane_batches_total`, `compute_lane_items_total`,
+  `compute_lane_run_seconds`, `compute_lane_threads`,
+  `compute_lane_panicked_total`, each labelled by module. A panicking
+  batch no longer costs the module a thread.
+
+**The classifier on it.** `injection_model.rs` keeps its queue, its
+admission (per-key share with `client_floor_windows`, `Throttled` never let
+through by `fail_open`, the drain-time prediction from its per-window
+average, deduplication, and per-request accounting) and its batch policy
+(`pick_round_robin`, which now calls `round_robin_gather`). Its scoring
+threads are a lane of `max_concurrency` threads (the setting is
+unchanged). All its tests pass unchanged. A new test,
+`a_waf_flood_on_the_shared_pool_does_not_time_prompts_out`, fills every
+shared thread of the pool with 1.5 s WAF jobs; six prompts are all scored
+within 1 s.
+
+Scheduling before (a1bcf4/af100e9, dedicated threads) and after (lane),
+with a fake scorer of fixed cost (1 ms a batch plus 0.25 ms a text):
+32 clients send 40 prompts each, `max_concurrency` 2, `max_batch` 16, on
+the 48-core build VM. Three runs of three rounds each; there is no model
+on the build VM, so this compares scheduling, not inference.
+
+| | texts/s | p50 | p99 |
+| --- | ---: | ---: | ---: |
+| before | 5,002–5,254 | 6.14–6.17 ms | 7.2–10.7 ms |
+| after | 4,889–5,264 | 6.07–6.18 ms | 6.9–15.6 ms |
+
+The two are equal within the runs' spread. Each side's highest p99 is a
+first round, where the threads are cold.
 
 ## 9. `wafi-inspect` (built, 2026-12-28)
 

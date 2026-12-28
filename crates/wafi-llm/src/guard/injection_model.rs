@@ -17,9 +17,9 @@
 //! cannot push everyone else's prompts past the timeout into `fail_open`,
 //! and its own excess is refused, never let through unchecked.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
@@ -318,6 +318,10 @@ pub struct InjectionModel {
     pub config: InjectionModelConfig,
     classifier: Arc<dyn Scorer>,
     queue: Arc<Queue>,
+    /// The scoring threads: `max_concurrency` threads of the compute pool
+    /// reserved for the classifier. Dropped with the model, they finish
+    /// what is queued, then stop.
+    lane: wafi_runtime::Lane<GuardLane>,
     cache: Mutex<Cache>,
     tokenize_permits: Arc<tokio::sync::Semaphore>,
 }
@@ -395,10 +399,12 @@ struct InFlightBatch {
 
 static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// The classifier's queue. Its scoring threads are a lane of the gateway's
+/// compute pool (`wafi_runtime::Lane`, [`GuardLane`]): reserved for the
+/// classifier, so no other module's work can take their capacity.
 #[derive(Default)]
 struct Queue {
     state: Mutex<QueueState>,
-    ready: Condvar,
 }
 
 impl Queue {
@@ -440,7 +446,6 @@ struct QueueState {
     /// rotate to the back so clients beyond position `max_batch` are never
     /// starved across batches.
     rr_clients: VecDeque<Arc<str>>,
-    closed: bool,
     /// Seconds of scoring per 512-token window, an exponentially weighted
     /// moving average over recent uncontended, non-truncated batches (0 before
     /// the first).
@@ -575,67 +580,17 @@ fn pick_round_robin(
     max_jobs: usize,
     max_tokens: usize,
 ) -> Vec<usize> {
-    if jobs.is_empty() || max_jobs == 0 {
-        rr_clients.clear();
-        return Vec::new();
-    }
-    let mut present: HashSet<&str> = HashSet::new();
-    for job in jobs {
-        present.insert(&job.client);
-    }
-    rr_clients.retain(|c| present.contains(&**c));
-    let mut in_ring: HashSet<&str> = rr_clients.iter().map(|c| &**c).collect();
-    let mut newcomers: Vec<Arc<str>> = Vec::new();
-    for job in jobs {
-        if in_ring.insert(&job.client) {
-            newcomers.push(job.client.clone());
-        }
-    }
-    drop(in_ring);
-    rr_clients.extend(newcomers);
-
-    let mut picked = Vec::with_capacity(max_jobs.min(jobs.len()));
-    let mut taken_job = vec![false; jobs.len()];
-    let mut batch_tokens = 0usize;
-
-    while picked.len() < max_jobs {
-        let ring_len = rr_clients.len();
-        let mut any = false;
-        let mut skipped: Vec<Arc<str>> = Vec::new();
-        for _ in 0..ring_len {
-            if picked.len() >= max_jobs {
-                break;
-            }
-            let Some(client) = rr_clients.pop_front() else {
-                break;
-            };
-            let candidate = jobs.iter().enumerate().find(|&(i, job)| {
-                !taken_job[i]
-                    && *job.client == *client
-                    && (picked.is_empty()
-                        || batch_tokens.saturating_add(job.model_tokens) <= max_tokens)
-            });
-            if let Some((i, job)) = candidate {
-                taken_job[i] = true;
-                batch_tokens = batch_tokens.saturating_add(job.model_tokens);
-                picked.push(i);
-                rr_clients.push_back(client);
-                any = true;
-            } else {
-                skipped.push(client);
-            }
-        }
-        // Preserve priority of clients skipped only because their job did not
-        // fit the remaining token budget in this batch.
-        for client in skipped.into_iter().rev() {
-            rr_clients.push_front(client);
-        }
-        if !any {
-            break;
-        }
-    }
-    picked.sort_unstable();
-    picked
+    // The compute pool's gathering rule (`wafi_runtime::round_robin_gather`):
+    // clients in turn through the persistent ring, at most `max_jobs` texts
+    // and `max_tokens` model tokens (the first text always).
+    wafi_runtime::round_robin_gather(
+        jobs,
+        rr_clients,
+        |job| job.client.clone(),
+        |job| job.model_tokens as u64,
+        max_jobs,
+        max_tokens as u64,
+    )
 }
 
 struct ActiveWorkerGuard<'a> {
@@ -651,80 +606,87 @@ impl Drop for ActiveWorkerGuard<'_> {
     }
 }
 
-/// A scoring thread: takes everything queued (up to `max_batch` texts and
+/// The classifier's work on its lane of the compute pool: each reserved
+/// thread takes what is queued (up to `max_batch` texts and
 /// `wafi_guard::BATCH_TOKENS` model tokens) and scores it in one batch. Texts
 /// whose requests stopped waiting are dropped unscored.
-fn worker(queue: Arc<Queue>, classifier: Arc<dyn Scorer>, max_batch: usize, timeout_ms: u64) {
-    loop {
-        let (batch, batch_id, started_alone, start_epoch) = {
-            let mut state = queue.state.lock().unwrap();
-            loop {
-                prune_closed_jobs(&mut state.jobs);
-                if !state.jobs.is_empty() {
-                    break;
+struct GuardLane {
+    queue: Arc<Queue>,
+    classifier: Arc<dyn Scorer>,
+    max_batch: usize,
+    timeout_ms: u64,
+}
+
+/// A gathered batch: its texts, its in-flight id, whether it started with
+/// no other batch scoring, and the contention epoch then.
+type GuardBatch = (Vec<Job>, u64, bool, u64);
+
+impl wafi_runtime::LaneWork for GuardLane {
+    type Batch = GuardBatch;
+
+    fn take(&self) -> Option<GuardBatch> {
+        let mut state = self.queue.state.lock().unwrap();
+        prune_closed_jobs(&mut state.jobs);
+        if state.jobs.is_empty() {
+            return None;
+        }
+        let state = &mut *state;
+        let picked = pick_round_robin(
+            &state.jobs,
+            &mut state.rr_clients,
+            self.max_batch,
+            wafi_guard::BATCH_TOKENS,
+        );
+        let mut batch = Vec::with_capacity(picked.len());
+        for &i in picked.iter().rev() {
+            batch.extend(state.jobs.remove(i));
+        }
+        batch.reverse();
+        let batch_id = state.next_batch_id;
+        state.next_batch_id = state.next_batch_id.wrapping_add(1);
+        let in_flight_jobs = batch
+            .iter()
+            .map(|job| {
+                let sole_req_id = job.replies.first().and_then(|(first, _)| {
+                    let first = (*first)?;
+                    job.replies
+                        .iter()
+                        .all(|(owner, _)| *owner == Some(first))
+                        .then_some(first)
+                });
+                InFlightJob {
+                    client: job.client.clone(),
+                    sole_req_id,
+                    est_windows: job.est_windows,
                 }
-                if state.closed {
-                    return;
-                }
-                state = queue.ready.wait(state).unwrap();
-            }
-            let state = &mut *state;
-            let picked = pick_round_robin(
-                &state.jobs,
-                &mut state.rr_clients,
-                max_batch,
-                wafi_guard::BATCH_TOKENS,
-            );
-            let mut batch = Vec::with_capacity(picked.len());
-            for &i in picked.iter().rev() {
-                batch.extend(state.jobs.remove(i));
-            }
-            batch.reverse();
-            let batch_id = state.next_batch_id;
-            state.next_batch_id = state.next_batch_id.wrapping_add(1);
-            let in_flight_jobs = batch
-                .iter()
-                .map(|job| {
-                    let sole_req_id = job.replies.first().and_then(|(first, _)| {
-                        let first = (*first)?;
-                        job.replies
-                            .iter()
-                            .all(|(owner, _)| *owner == Some(first))
-                            .then_some(first)
-                    });
-                    InFlightJob {
-                        client: job.client.clone(),
-                        sole_req_id,
-                        est_windows: job.est_windows,
-                    }
-                })
-                .collect();
-            state.in_flight.push(InFlightBatch {
-                id: batch_id,
-                jobs: in_flight_jobs,
-            });
-            state.active_workers += 1;
-            if state.active_workers > 1 {
-                state.contention_epoch = state.contention_epoch.wrapping_add(1);
-            }
-            (
-                batch,
-                batch_id,
-                state.active_workers == 1,
-                state.contention_epoch,
-            )
-        };
-        let _active_guard = ActiveWorkerGuard {
-            queue: &queue,
+            })
+            .collect();
+        state.in_flight.push(InFlightBatch {
+            id: batch_id,
+            jobs: in_flight_jobs,
+        });
+        state.active_workers += 1;
+        if state.active_workers > 1 {
+            state.contention_epoch = state.contention_epoch.wrapping_add(1);
+        }
+        Some((
+            batch,
             batch_id,
-        };
+            state.active_workers == 1,
+            state.contention_epoch,
+        ))
+    }
+
+    fn run(&self, (batch, batch_id, started_alone, start_epoch): GuardBatch) {
+        let queue = &self.queue;
+        let _active_guard = ActiveWorkerGuard { queue, batch_id };
         let items: Vec<(&[u32], bool)> = batch
             .iter()
             .map(|job| (job.tokens.as_slice(), false))
             .collect();
         GUARD_BATCH.observe(items.len() as f64);
         let started = Instant::now();
-        let result = classifier.score_tokens_batch(&items);
+        let result = self.classifier.score_tokens_batch(&items);
         let elapsed = started.elapsed().as_secs_f64();
         if let Ok(scores) = result.as_ref() {
             let any_truncated = scores.iter().any(|s| s.truncated);
@@ -742,7 +704,7 @@ fn worker(queue: Arc<Queue>, classifier: Arc<dyn Scorer>, max_batch: usize, time
                 total_windows,
                 uncontended,
                 any_truncated,
-                timeout_ms,
+                self.timeout_ms,
                 now,
             );
         }
@@ -762,6 +724,10 @@ fn worker(queue: Arc<Queue>, classifier: Arc<dyn Scorer>, max_batch: usize, time
                 }
             }
         }
+    }
+
+    fn batch_len(batch: &GuardBatch) -> usize {
+        batch.0.len()
     }
 }
 
@@ -785,14 +751,6 @@ fn outlasts_timeout(
     }
     let total_windows = other_queued_windows.saturating_add(text_windows.max(1));
     total_windows as f64 * per_window / concurrency.max(1) as f64 * 1000.0 > timeout_ms as f64
-}
-
-impl Drop for InjectionModel {
-    fn drop(&mut self) {
-        // Workers finish what is queued, then exit.
-        self.queue.state.lock().unwrap().closed = true;
-        self.queue.ready.notify_all();
-    }
 }
 
 impl InjectionModel {
@@ -830,23 +788,25 @@ impl InjectionModel {
         classifier: Arc<dyn Scorer>,
     ) -> anyhow::Result<Self> {
         let queue = Arc::new(Queue::default());
-        for i in 0..config.max_concurrency {
-            let (queue, classifier, max_batch, timeout_ms) = (
-                queue.clone(),
-                classifier.clone(),
-                config.max_batch,
-                config.timeout_ms,
-            );
-            std::thread::Builder::new()
-                .name(format!("wafi-guard-batch-{i}"))
-                .spawn(move || worker(queue, classifier, max_batch, timeout_ms))?;
-        }
+        let lane = wafi_core::compute::Compute::get_or_default().lane(
+            wafi_runtime::LaneConfig {
+                name: "guard",
+                threads: config.max_concurrency,
+            },
+            GuardLane {
+                queue: queue.clone(),
+                classifier: classifier.clone(),
+                max_batch: config.max_batch,
+                timeout_ms: config.timeout_ms,
+            },
+        );
         let tokenize_permits = Arc::new(tokio::sync::Semaphore::new(
             config.max_concurrency.clamp(2, 4),
         ));
         Ok(Self {
             classifier,
             queue,
+            lane,
             cache: Mutex::new(Cache {
                 scores: HashMap::new(),
                 order: VecDeque::new(),
@@ -1305,7 +1265,7 @@ impl InjectionModel {
                 });
             }
         }
-        self.queue.ready.notify_one();
+        self.lane.notify();
         let started = Instant::now();
         match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), answer).await {
             Ok(Ok(Ok((p, truncated)))) => {
@@ -1576,6 +1536,132 @@ mod tests {
             }
         }
         assert!(throttled > 300, "{throttled}");
+    }
+
+    /// The classifier's threads are a lane reserved on the gateway's compute
+    /// pool: a flood of WAF work filling every shared thread of that pool
+    /// does not delay prompts past the timeout, so none falls to
+    /// `fail_open` (`Unavailable`) or is throttled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waf_flood_on_the_shared_pool_does_not_time_prompts_out() {
+        let compute = wafi_core::compute::Compute::get_or_default();
+        let model = slow_model();
+        // Twice as many 1.5 s jobs as the pool has shared threads: every
+        // shared thread is busy for the whole test, with more waiting.
+        let mut flood = Vec::new();
+        for _ in 0..compute.threads() * 2 {
+            let waf = compute.waf.clone();
+            flood.push(tokio::spawn(async move {
+                waf.run(wafi_runtime::Job::new(|| {
+                    std::thread::sleep(Duration::from_millis(1_500))
+                }))
+                .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        for i in 0..6 {
+            let verdict = model
+                .check_all_for(&[format!("prompt {i}")], "client")
+                .await
+                .remove(0);
+            assert!(matches!(verdict, Verdict::Score(_)), "{verdict:?}");
+        }
+        // Six texts of 10 ms each, scored while the shared threads sleep.
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "{:?}",
+            started.elapsed()
+        );
+        for job in flood {
+            let _ = job.await.unwrap();
+        }
+    }
+
+    /// Scheduling throughput and latency with a fake scorer (1 ms a batch +
+    /// 0.25 ms a text): 32 clients, 40 sequential prompts each. Run with
+    /// `--ignored --nocapture`; compares the queue's scheduling, not the model.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore]
+    async fn sched_bench() {
+        struct Fixed;
+        impl Scorer for Fixed {
+            fn score_tokens_batch(
+                &self,
+                items: &[(&[u32], bool)],
+            ) -> anyhow::Result<Vec<wafi_guard::Score>> {
+                std::thread::sleep(Duration::from_micros(1_000 + 250 * items.len() as u64));
+                Ok(items
+                    .iter()
+                    .map(|&(tokens, truncated)| wafi_guard::Score {
+                        probability: 0.1,
+                        tokens: tokens.len(),
+                        windows: 1,
+                        truncated,
+                    })
+                    .collect())
+            }
+            fn prepare_tokens(&self, _text: &str) -> wafi_guard::PreparedTokens {
+                wafi_guard::PreparedTokens {
+                    tokens: vec![1; 8],
+                    windows: 1,
+                    model_tokens: 10,
+                    truncated: false,
+                }
+            }
+            fn max_model_tokens_per_text(&self) -> usize {
+                4 * 512
+            }
+        }
+        let config = InjectionModelConfig {
+            model_dir: PathBuf::new(),
+            action: Mode::Block,
+            threshold: 0.5,
+            latin_only: false,
+            threads: 1,
+            max_concurrency: 2,
+            max_batch: 16,
+            precision: "f16".into(),
+            timeout_ms: 5_000,
+            fail_open: true,
+            max_windows: 4,
+            label: "INJECTION".into(),
+            client_floor_windows: 64,
+        };
+        let model = Arc::new(InjectionModel::with_scorer(config, Arc::new(Fixed)).unwrap());
+        for round in 0..3 {
+            let started = Instant::now();
+            let mut tasks = Vec::new();
+            for c in 0..32 {
+                let model = model.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut lat = Vec::new();
+                    for i in 0..40 {
+                        let t = Instant::now();
+                        let v = model
+                            .check_all_for(&[format!("r{round} c{c} p{i}")], &format!("k{c}"))
+                            .await
+                            .remove(0);
+                        assert!(matches!(v, Verdict::Score(_)), "{v:?}");
+                        lat.push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    lat
+                }));
+            }
+            let mut lat: Vec<f64> = Vec::new();
+            for t in tasks {
+                lat.extend(t.await.unwrap());
+            }
+            let wall = started.elapsed().as_secs_f64();
+            lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "BENCH round={round} texts={} wall_s={wall:.3} texts_per_s={:.0} p50_ms={:.2} p99_ms={:.2}",
+                lat.len(),
+                lat.len() as f64 / wall,
+                lat[lat.len() / 2],
+                lat[lat.len() * 99 / 100]
+            );
+        }
     }
 
     /// One client alone, within the floor, is scored as before.

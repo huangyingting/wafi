@@ -11,6 +11,7 @@ publish.workspace = true
 # protection.
 [dependencies]
 wafi-core = { path = "../wafi-core" }
+wafi-runtime = { path = "../wafi-runtime" }
 wafi-auth = { path = "../wafi-auth" }
 wafi-guard = { path = "../wafi-guard" }
 wafi-http.workspace = true

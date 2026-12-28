@@ -1310,8 +1310,12 @@ rate unchanged.
 queued texts share one pass through the weights. The model is compute-bound,
 so this raises throughput only 1.1–1.2× on a Xeon 8370C (AVX-512) and
 1.3–1.45× on AMX, for 64-token prompts. Each of the `max_concurrency`
-scoring threads takes one batch at a time. Requests for a text already in
-the queue share its verdict, so a burst of one prompt is scored once.
+scoring threads takes one batch at a time. They are a lane of the gateway's
+compute pool reserved for the classifier: no other work (WAF, decoding,
+schema checks) runs on them, so a flood of other work cannot delay a
+verdict (metrics `compute_lane_*{module="guard"}`). Requests for a text
+already in the queue share its verdict, so a burst of one prompt is scored
+once.
 
 **Under overload.** A request whose timeout has passed is dropped from the
 queue unscored. A text that would wait longer than `timeout_ms` (the queue's
