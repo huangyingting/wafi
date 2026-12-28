@@ -189,6 +189,11 @@ fuzz/run.sh 60                          # every target, a minute each
 
 ## 8. Azure test machines
 
+**How to split work between parallel agents and give each Spot machines
+(briefs, starting from nothing, which machine for which work, costs):
+docs/agent-workloads.md.** All test VMs were deleted at the 2026-12-28
+hand-over; the scripts recreate them.
+
 Constraints that hold in the subscriptions used:
 - **No SSH** (governance closes port 22): run commands with
   `az vm run-command`.
