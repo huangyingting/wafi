@@ -1,9 +1,11 @@
 //! wafi-inspect's IR against wafi-modsec's own request extraction, on the
-//! WAF head-to-head fixtures (scripts/bench/waf-compare/fixtures.json): the
-//! same request model (src/v3 is wafi-modsec's, moved), so the difference
-//! is what the IR adds (the processor choice, one slot per value) and must
-//! not cost more than today's extraction (docs/performance-architecture.md
-//! §4).
+//! WAF head-to-head fixtures (scripts/bench/waf-compare/fixtures.json).
+//! `ir` builds the IR and lists its values, which includes the transaction's
+//! Content-Type routing (every header split, media types checked).
+//! `modsec-tx` is today's extraction as the WAF runs it: a rule-less
+//! transaction through the body phase, the baseline the IR must not exceed
+//! (docs/performance-architecture.md §4). `modsec` is the bare request
+//! model with no routing, for reference.
 
 #[macro_use]
 mod harness;
@@ -85,8 +87,25 @@ fn modsec(f: &Fixture, processor: Processor) -> usize {
     r.all_args().len() + r.cookies.iter().count() + f.headers.len()
 }
 
+/// wafi-modsec's whole extraction as the WAF runs it today: a transaction
+/// with no rules up to the end of the request body phase (URI, headers,
+/// Content-Type routing, the body processor).
+fn modsec_tx(waf: &wafi_modsec::ModSecurity, f: &Fixture) -> usize {
+    let mut tx = waf.new_transaction();
+    tx.process_uri(&f.uri, &f.method, "HTTP/1.1").unwrap();
+    for (n, v) in &f.headers {
+        let _ = tx.add_request_header(n, v);
+    }
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(&f.body).unwrap();
+    tx.process_request_body().unwrap();
+    usize::from(tx.request_body_error().is_some())
+}
+
 fn inspect(c: &mut Criterion) {
     let config = Arc::new(Config::default());
+    let waf = wafi_modsec::ModSecurity::from_string("SecRuleEngine On\nSecRequestBodyAccess On\n")
+        .expect("rules");
     for f in fixtures() {
         let request = Request {
             method: f.method.clone(),
@@ -105,6 +124,7 @@ fn inspect(c: &mut Criterion) {
             })
         });
         g.bench_function("modsec", |b| b.iter(|| modsec(black_box(&f), processor)));
+        g.bench_function("modsec-tx", |b| b.iter(|| modsec_tx(&waf, black_box(&f))));
         g.finish();
         let mut g = c.benchmark_group(format!("inspect::values+profiles/{}", f.name));
         g.bench_function("ir", |b| {
