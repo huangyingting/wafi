@@ -16,7 +16,7 @@ idna::to_ascii/unicode/	5994	7168
 json::parse/medium valid (1685 B)/	90941	128506
 json_schema::validate body/draft 7 medium valid (1685 B)/	120672	175186
 resp/HGETALL 50 fields/	87289	143498
-dns answer/8 A/	12945	9896
+dns answer/8 A/	5807	9920
 safetensors/parse/	1954857	2848396
 md5/1024/	13669	11832
 sha1/1024/	25271	24796

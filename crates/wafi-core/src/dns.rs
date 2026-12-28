@@ -50,7 +50,9 @@ pub enum Data {
 
 #[derive(Clone, Debug)]
 struct Record {
-    name: String,
+    /// The owner, without its final dot (records of one owner share it);
+    /// None for the question's name.
+    name: Option<std::sync::Arc<str>>,
     kind: u16,
     ttl: u32,
     data: Data,
@@ -332,28 +334,41 @@ fn follow(records: Vec<Record>, name: &str, kind: u16) -> Vec<Data> {
         .collect()
 }
 
+/// `name` is the question's (the one `parse` was given).
 fn follow_with_ttl(records: Vec<Record>, name: &str, kind: u16) -> Vec<(Data, u32)> {
-    let mut names = vec![name.to_ascii_lowercase()];
+    fn owner<'a>(r: &'a Record, name: &'a str) -> &'a str {
+        r.name.as_deref().unwrap_or(name)
+    }
+    // The question's name and the CNAME targets followed from it, compared
+    // without regard to case.
+    let mut names: [std::borrow::Cow<str>; MAX_CNAMES + 1] =
+        std::array::from_fn(|_| std::borrow::Cow::Borrowed(""));
+    names[0] = std::borrow::Cow::Borrowed(name);
+    let mut n = 1;
     let mut cname_min_ttl: Option<u32> = None;
-    for _ in 0..MAX_CNAMES {
-        let current = names.last().expect("a name");
+    while n <= MAX_CNAMES {
+        let current = &names[n - 1];
         let next = records.iter().find_map(|r| match &r.data {
-            Data::Name(target) if r.kind == CNAME && r.name.eq_ignore_ascii_case(current) => {
-                Some((target.trim_end_matches('.').to_ascii_lowercase(), r.ttl))
+            Data::Name(target)
+                if r.kind == CNAME && owner(r, name).eq_ignore_ascii_case(current) =>
+            {
+                Some((target.trim_end_matches('.'), r.ttl))
             }
             _ => None,
         });
         match next {
-            Some((target, ttl)) if !names.contains(&target) => {
+            Some((target, ttl)) if !names[..n].iter().any(|m| m.eq_ignore_ascii_case(target)) => {
                 cname_min_ttl = Some(cname_min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-                names.push(target);
+                names[n] = std::borrow::Cow::Owned(target.to_owned());
+                n += 1;
             }
             _ => break,
         }
     }
+    let names = &names[..n];
     records
         .into_iter()
-        .filter(|r| r.kind == kind && names.iter().any(|n| r.name.eq_ignore_ascii_case(n)))
+        .filter(|r| r.kind == kind && names.iter().any(|m| owner(r, name).eq_ignore_ascii_case(m)))
         .map(|r| {
             let eff_ttl = cname_min_ttl.map_or(r.ttl, |c| r.ttl.min(c));
             (r.data, eff_ttl)
@@ -439,17 +454,49 @@ fn parse(msg: &[u8], id: u16, name: &str, kind: u16) -> anyhow::Result<Answer> {
     ensure!(flags & 0x8000 != 0, "DNS message is not an answer");
     let (questions, answers) = (word(4)?, word(6)?);
     ensure!(questions == 1, "DNS answer does not repeat the question");
-    let (qname, mut at) = read_name(msg, 12)?;
+    let (same, mut at) = name_is(msg, 12, name)?;
     ensure!(
-        qname.trim_end_matches('.').eq_ignore_ascii_case(name)
-            && word(at)? == kind
-            && word(at + 2)? == IN,
+        same && word(at)? == kind && word(at + 2)? == IN,
         "DNS answer to another question"
     );
     at += 4;
-    let mut records = Vec::new();
+    // A record takes at least 11 bytes: no more of them than that.
+    let mut records = Vec::with_capacity(usize::from(answers).min(msg.len() / 11));
+    // Owners as answers write them: a pointer back to a name already read
+    // (most often the question's) is that name again, so the records of one
+    // owner share its text instead of each reading and allocating it.
+    // Up to four owners other than the question (None: the question's).
+    let mut owners: [(usize, Option<std::sync::Arc<str>>); 5] = Default::default();
+    owners[0].0 = 12;
+    let mut known_owners = 1;
     for _ in 0..answers {
-        let (mut owner, next) = read_name(msg, at)?;
+        let pointer = match msg.get(at..at + 2) {
+            Some(&[hi, lo]) if hi >> 6 == 3 => {
+                Some(usize::from(u16::from_be_bytes([hi & 0x3f, lo])))
+            }
+            _ => None,
+        };
+        let known = pointer.and_then(|p| {
+            owners[..known_owners]
+                .iter()
+                .find(|(q, _)| *q == p)
+                .map(|(_, n)| n.clone())
+        });
+        let (owner, next) = match known {
+            Some(owner) => (owner, at + 2),
+            None => {
+                let (mut owner, next) = read_name(msg, at)?;
+                // A name read ends with its one final dot (dots in labels
+                // are escaped).
+                owner.pop();
+                let owner: Option<std::sync::Arc<str>> = Some(owner.into());
+                if let Some(p) = pointer.filter(|_| known_owners < owners.len()) {
+                    owners[known_owners] = (p, owner.clone());
+                    known_owners += 1;
+                }
+                (owner, next)
+            }
+        };
         let (rtype, class, len) = (word(next)?, word(next + 2)?, usize::from(word(next + 8)?));
         let ttl = u32::from_be_bytes(
             msg.get(next + 4..next + 8)
@@ -490,9 +537,6 @@ fn parse(msg: &[u8], id: u16, name: &str, kind: u16) -> anyhow::Result<Answer> {
             A | AAAA => bail!("DNS address record of the wrong length"),
             _ => Data::Other,
         };
-        // A name read ends with its one final dot (dots in labels are
-        // escaped).
-        owner.pop();
         records.push(Record {
             name: owner,
             kind: rtype,
@@ -507,9 +551,57 @@ fn parse(msg: &[u8], id: u16, name: &str, kind: u16) -> anyhow::Result<Answer> {
     })
 }
 
-/// The name at `at` (with its final dot) and the offset after it there.
-fn read_name(msg: &[u8], mut at: usize) -> anyhow::Result<(String, usize)> {
-    let mut name = String::new();
+/// Whether the name at `at`, as `read_name` reads it but for its final
+/// dot, is `name` (without regard to case), and the offset after it there;
+/// compared on the wire, with no copy.
+fn name_is(msg: &[u8], at: usize, name: &str) -> anyhow::Result<(bool, usize)> {
+    let name = name.as_bytes();
+    let (mut same, mut matched) = (true, 0);
+    let mut first = true;
+    let end = walk_name(msg, at, |label| {
+        // A label read_name would escape never equals a name's text here:
+        // compare the text it reads instead.
+        if !label.iter().all(|b| plain_name_byte(*b)) {
+            return false;
+        }
+        if same {
+            let start = matched + usize::from(!first);
+            same = (first || name.get(matched) == Some(&b'.'))
+                && name
+                    .get(start..start + label.len())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(label));
+            matched = start + label.len();
+        }
+        first = false;
+        true
+    })?;
+    match end {
+        Some(end) => Ok((same && matched == name.len(), end)),
+        None => {
+            let (text, end) = read_name(msg, at)?;
+            Ok((
+                text.trim_end_matches('.')
+                    .as_bytes()
+                    .eq_ignore_ascii_case(name),
+                end,
+            ))
+        }
+    }
+}
+
+/// A byte read_name keeps as it is in a label.
+fn plain_name_byte(b: u8) -> bool {
+    b.is_ascii_graphic() && b != b'.' && b != b'\\'
+}
+
+/// The labels of the name at `at`, in order, to `label` (which returns
+/// false to stop), and the offset after the name there: None if `label`
+/// stopped. The checks are read_name's.
+fn walk_name(
+    msg: &[u8],
+    mut at: usize,
+    mut label: impl FnMut(&[u8]) -> bool,
+) -> anyhow::Result<Option<usize>> {
     let mut end = None;
     // The name's length on the wire: each label's length byte and bytes,
     // and the root's zero byte; RFC 1035 allows 255 (pointers aside).
@@ -520,25 +612,14 @@ fn read_name(msg: &[u8], mut at: usize) -> anyhow::Result<(String, usize)> {
     loop {
         let len = *msg.get(at).context("DNS name ends early")?;
         match len >> 6 {
-            0 if len == 0 => {
-                if name.is_empty() {
-                    name.push('.');
-                }
-                return Ok((name, end.unwrap_or(at + 1)));
-            }
+            0 if len == 0 => return Ok(Some(end.unwrap_or(at + 1))),
             0 => {
-                let label = msg
+                let bytes = msg
                     .get(at + 1..at + 1 + usize::from(len))
                     .context("DNS label ends early")?;
-                for &b in label {
-                    // Names are ASCII in practice; anything else is escaped.
-                    if b.is_ascii_graphic() && b != b'.' && b != b'\\' {
-                        name.push(b as char);
-                    } else {
-                        name.push_str(&format!("\\{b:03}"));
-                    }
+                if !label(bytes) {
+                    return Ok(None);
                 }
-                name.push('.');
                 octets += 1 + usize::from(len);
                 ensure!(octets <= 255, "DNS name longer than 255 octets");
                 at += 1 + usize::from(len);
@@ -559,6 +640,33 @@ fn read_name(msg: &[u8], mut at: usize) -> anyhow::Result<(String, usize)> {
             _ => bail!("DNS label type unknown"),
         }
     }
+}
+
+/// The name at `at` (with its final dot) and the offset after it there.
+fn read_name(msg: &[u8], at: usize) -> anyhow::Result<(String, usize)> {
+    // Room for most names at once.
+    let mut name = String::with_capacity(64);
+    let end = walk_name(msg, at, |label| {
+        // Names are ASCII in practice; anything else is escaped.
+        if label.iter().all(|b| plain_name_byte(*b)) {
+            name.push_str(std::str::from_utf8(label).expect("ASCII"));
+        } else {
+            for &b in label {
+                if plain_name_byte(b) {
+                    name.push(b as char);
+                } else {
+                    name.push_str(&format!("\\{b:03}"));
+                }
+            }
+        }
+        name.push('.');
+        true
+    })?
+    .expect("every label taken");
+    if name.is_empty() {
+        name.push('.');
+    }
+    Ok((name, end))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1180,6 +1288,49 @@ mod tests {
         assert_eq!((truncated, rcode), (true, 0));
         assert_eq!(data, [Data::A(Ipv4Addr::new(192, 0, 2, 1))]);
         assert!(parse_answer(&msg, 8, "a.example", A).is_err());
+    }
+
+    #[test]
+    fn the_question_is_compared_as_read_name_reads_it() {
+        // Wire names: plain, mixed case, a byte read_name escapes, a dot
+        // inside a label, the root, and one ending in a pointer.
+        let mut msg = b"\x03www\x07Example\x03com\x00".to_vec(); // 0
+        msg.extend_from_slice(b"\x03a\x01b\x01c\x00"); // 17: a\001b.c
+        msg.extend_from_slice(b"\x04a.bc\x00"); // 24: a\046bc
+        msg.extend_from_slice(b"\x03a\\b\x00"); // 30: a\092b
+        msg.push(0); // 35: the root
+        let wires = [0, 17, 24, 30, 35, 36];
+        msg.extend_from_slice(b"\x03api\xc0\x04"); // 36: api.Example.com
+        let names = [
+            "www.example.com",
+            "WWW.EXAMPLE.COM",
+            "www.example.com.",
+            "example.com",
+            "",
+            ".",
+            "a\\001b.c",
+            "a.bc",
+            "a\\046bc",
+            "a\\\\b",
+            "a\\092b",
+            "api.example.com",
+            "api.example",
+            "www",
+        ];
+        for &at in &wires {
+            let (text, end) = read_name(&msg, at).unwrap();
+            for name in names {
+                let expected = text.trim_end_matches('.').eq_ignore_ascii_case(name);
+                assert_eq!(
+                    name_is(&msg, at, name).unwrap(),
+                    (expected, end),
+                    "{text} {name}"
+                );
+            }
+        }
+        // Errors as read_name's.
+        assert!(name_is(b"\x05ab", 0, "ab").is_err());
+        assert!(name_is(b"\xc0\x00", 0, "").is_err());
     }
 
     #[test]
