@@ -9,7 +9,13 @@ Why things are the way they are: [decisions.md](decisions.md).
 **State at hand-over (2026-12-28).** All Azure test resources were
 **deleted**: the build VM, every rig, the quiet CPU VMs and the bench
 storage account. The cron jobs that stop idle VMs were removed. Everything
-is recreated by the scripts below in about 30 minutes. Open work is in the
+is recreated by the scripts below in about 30 minutes. The Fleet deployment
+(`rg-fleet-p1-gw`, `-jpe`, `-act`: gateway VM, GPU node, actuator
+function) was deleted too; `scripts/deploy.py
+deploy/environments/phase1.local.json up` recreates it from `infra/*.bicep`
+(docs/operations.md). The environment file and `.secrets/` are not in the
+repository: they are on the development machine (and a copy in
+`~/wafi-work/secrets/deploy/`). Open work is in the
 GitHub issues labelled `follow-up` (index: the hand-over issue).
 
 ## 1. Roles
