@@ -485,6 +485,21 @@ struct Parser<'a> {
     no_files_limit: Option<usize>,
 }
 
+/// Why `Parser::line` stopped strict v3 parsing on a line, guiding
+/// `Parser::salvage_from` so normal body/header lines are never misclassified
+/// as boundary delimiters.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum LineFail {
+    /// `Parser::delimiter` rejected trailing bytes after `--<boundary>`.
+    Delimiter,
+    /// `Parser::line` rejected `--"<boundary>` or `-- <boundary>`.
+    QuotedOrWsBoundary,
+    /// `Parser::header` or `MAX_HEADER` failed on a non-blank header line.
+    Header,
+    /// `Parser::end_of_headers` failed on the blank line ending part headers.
+    EndOfHeaders,
+}
+
 impl<'a> Parser<'a> {
     fn new(boundary: &'a str, mp: &'a mut Multipart, no_files_limit: Option<usize>) -> Self {
         let delimiter = [b"--", boundary.as_bytes()].concat();
@@ -514,8 +529,8 @@ impl<'a> Parser<'a> {
             let line_start = pos;
             let line = &body[pos..=pos + i];
             pos += i + 1;
-            if !self.line(line, line_start) {
-                self.salvage_from(body, line_start, pos);
+            if let Err(fail) = self.line(line, line_start) {
+                self.salvage_from(body, line_start, pos, fail);
                 return;
             }
             if self.complete {
@@ -535,8 +550,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// One line, its LF included; false when parsing must stop.
-    fn line(&mut self, line: &[u8], line_start: usize) -> bool {
+    /// One line, its LF included; `Err(LineFail)` when strict parsing must stop.
+    fn line(&mut self, line: &[u8], line_start: usize) -> Result<(), LineFail> {
         let (content, ending) = match line.strip_suffix(b"\r\n") {
             Some(c) => (c, Ending::Crlf),
             None => (&line[..line.len() - 1], Ending::Lf),
@@ -557,7 +572,7 @@ impl<'a> Parser<'a> {
                     self.mp.flags.invalid_part = true;
                 } else {
                     if !self.delimiter(line, &content[2 + b.len()..], ending) {
-                        return false;
+                        return Err(LineFail::Delimiter);
                     }
                     delimiter = true;
                 }
@@ -566,12 +581,12 @@ impl<'a> Parser<'a> {
                 if self.mp.flags.boundary_quoted && c.get(2) == Some(&b'"') && c[3..].starts_with(b)
                 {
                     self.mp.fatal("Multipart: Invalid boundary (quotes).");
-                    return false;
+                    return Err(LineFail::QuotedOrWsBoundary);
                 }
                 let ws = c[2..].iter().take_while(|&&c| is_space(c)).count();
                 if ws > 0 && c[2 + ws..].starts_with(b) {
                     self.mp.fatal("Multipart: Invalid boundary (whitespace).");
-                    return false;
+                    return Err(LineFail::QuotedOrWsBoundary);
                 }
                 self.unmatched();
             }
@@ -593,12 +608,17 @@ impl<'a> Parser<'a> {
                         self.mp.fatal(format!(
                             "Multipart: Part header line over {MAX_HEADER} bytes long"
                         ));
-                        return false;
+                        return Err(LineFail::Header);
                     }
                     if let Err(e) = self.header(line) {
                         self.mp.flags.invalid_part = true;
                         self.mp.fatal(e);
-                        return false;
+                        let fail = if line == b"\r\n" || line == b"\n" {
+                            LineFail::EndOfHeaders
+                        } else {
+                            LineFail::Header
+                        };
+                        return Err(fail);
                     }
                 }
                 Some(current) => {
@@ -617,7 +637,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.after_lf = ending == Ending::Lf;
-        true
+        Ok(())
     }
 
     /// A line holding the boundary; `rest` is what follows it before the
@@ -799,46 +819,83 @@ impl<'a> Parser<'a> {
     /// intact while linearly salvaging the current part and every remaining
     /// part into `mp.parts` and `mp.value_spans` so backend-readable fields
     /// are never dropped uninspected when no `REQBODY_ERROR` rule denies.
-    fn salvage_from(&mut self, body: &[u8], failed_line_start: usize, next_pos: usize) {
+    fn salvage_from(
+        &mut self,
+        body: &[u8],
+        failed_line_start: usize,
+        next_pos: usize,
+        fail: LineFail,
+    ) {
         let failed_line = &body[failed_line_start..next_pos];
-        let failed_content = strip_line_ending(failed_line);
+        let (failed_content, failed_ending) = match failed_line.strip_suffix(b"\r\n") {
+            Some(c) => (c, Ending::Crlf),
+            None => match failed_line.strip_suffix(b"\n") {
+                Some(c) => (c, Ending::Lf),
+                None => (failed_line, Ending::None),
+            },
+        };
         let mut budget = SalvageBudget::new(body.len());
+        // Only treat `-- <boundary>` / `--"<boundary>"` as delimiters when no
+        // standard `--<boundary>` has appeared yet; otherwise an attacker
+        // could inject `-- B--` inside a field value to spoof a closing
+        // delimiter and split/drop the rest of the part.
+        let allow_qws = self.boundaries == 0 && fail == LineFail::QuotedOrWsBoundary;
 
-        let initial_part: Option<SalvagePart> =
-            if let Some(is_final) = is_lenient_delimiter(failed_content, self.boundary, true) {
-                // Failed on a lenient delimiter (e.g. trailing LWSP, quoted, or
-                // whitespace-prefixed boundary): flush the preceding part first.
-                if let Some(c) = self.current.take() {
-                    if !c.in_headers {
-                        self.current = Some(c);
-                        self.close_part();
-                    } else {
-                        SalvagePart::from_current(c).finish(self.mp, &mut budget);
-                    }
-                }
-                if is_final {
-                    return;
-                }
-                Some(SalvagePart::new())
-            } else if let Some(c) = self.current.take() {
-                if !c.in_headers {
-                    self.current = Some(c);
-                    self.close_part();
-                    None
+        let initial_part: Option<SalvagePart> = match fail {
+            LineFail::Header => self.current.take().map(|c| {
+                let mut part = SalvagePart::from_current(c, Ending::None);
+                part.push_header_line(failed_content);
+                part
+            }),
+            LineFail::EndOfHeaders => self.current.take().map(|c| {
+                let mut part = SalvagePart::from_current(c, Ending::None);
+                part.in_headers = false;
+                part
+            }),
+            LineFail::Delimiter | LineFail::QuotedOrWsBoundary => {
+                let delim_match = if fail == LineFail::Delimiter {
+                    is_lenient_delimiter(failed_content, self.boundary, false)
+                } else if allow_qws {
+                    is_lenient_delimiter(failed_content, self.boundary, true)
                 } else {
-                    let mut part = SalvagePart::from_current(c);
-                    if failed_line == b"\r\n" || failed_line == b"\n" {
-                        // Failed inside `end_of_headers()`: headers are already
-                        // collected and `next_pos` starts this part's body.
-                        part.in_headers = false;
-                    } else {
-                        part.push_header_line(failed_content);
+                    None
+                };
+                if let Some(is_final) = delim_match {
+                    if let Some(c) = self.current.take() {
+                        if !c.in_headers {
+                            self.current = Some(c);
+                            self.close_part();
+                        } else {
+                            SalvagePart::from_current(c, Ending::None).finish(self.mp, &mut budget);
+                        }
                     }
-                    Some(part)
+                    if is_final {
+                        None
+                    } else {
+                        Some(SalvagePart::new())
+                    }
+                } else {
+                    // Non-whitespace trailing text (e.g. `--B--notaboundary`,
+                    // `--Bx`) or `-- B` after a real `--B` is RFC 2046 body or
+                    // header text, NOT a boundary delimiter: keep the current
+                    // part open and append the failed line verbatim.
+                    self.current.take().map(|c| {
+                        let mut part = SalvagePart::from_current(c, self.held);
+                        if part.in_headers {
+                            part.push_header_line(failed_content);
+                        } else {
+                            part.push_data_line(
+                                failed_content,
+                                failed_line_start,
+                                failed_ending,
+                                &mut budget,
+                            );
+                        }
+                        part
+                    })
                 }
-            } else {
-                None
-            };
+            }
+        };
 
         salvage_lines(
             self.boundary,
@@ -847,6 +904,7 @@ impl<'a> Parser<'a> {
             initial_part,
             self.mp,
             &mut budget,
+            allow_qws,
         );
     }
 
@@ -2375,7 +2433,7 @@ impl SalvagePart {
         }
     }
 
-    fn from_current(c: Current) -> Self {
+    fn from_current(c: Current, held: Ending) -> Self {
         let mut header_bytes = 0usize;
         let mut headers = Vec::new();
         for (k, v) in c.headers {
@@ -2397,7 +2455,7 @@ impl SalvagePart {
             value: c.value,
             raw_value_start: c.raw_value_start,
             raw_value_end: c.raw_value_end,
-            held: Ending::None,
+            held,
             in_headers: c.in_headers,
         }
     }
@@ -2501,13 +2559,16 @@ impl SalvagePart {
 
         let primary_name = names.first().cloned().unwrap_or_default();
 
-        // Record raw value span for audit redaction whenever a named part has
-        // value bytes.
-        if !primary_name.is_empty() {
-            if let Some(start) = self.raw_value_start {
-                if self.raw_value_end > start {
-                    mp.value_spans
-                        .push((primary_name.clone(), start..self.raw_value_end));
+        // Record raw value spans for audit redaction under EVERY distinct
+        // non-empty `name` extracted from the part (not only `primary_name`)
+        // so duplicate `name=` parameters cannot bypass `sanitiseArg`.
+        if let Some(start) = self.raw_value_start {
+            if self.raw_value_end > start {
+                for name in &names {
+                    if !name.is_empty() {
+                        mp.value_spans
+                            .push((name.clone(), start..self.raw_value_end));
+                    }
                 }
             }
         }
@@ -2572,16 +2633,6 @@ impl SalvagePart {
     }
 }
 
-fn strip_line_ending(line: &[u8]) -> &[u8] {
-    if let Some(c) = line.strip_suffix(b"\r\n") {
-        c
-    } else if let Some(c) = line.strip_suffix(b"\n") {
-        c
-    } else {
-        line
-    }
-}
-
 fn trim_ascii_slice(s: &[u8]) -> &[u8] {
     let start = s
         .iter()
@@ -2596,27 +2647,27 @@ fn trim_ascii_slice(s: &[u8]) -> &[u8] {
 
 /// Whether `content` (line without trailing `\r\n`/`\n`) is a lenient boundary
 /// delimiter `--<boundary>` (or `--<boundary>--`), tolerating RFC 2046 §5.1.1
-/// trailing LWSP, trailing NULs, and quoted/whitespace-prefixed boundary lines.
+/// trailing LWSP and trailing NULs. Quoted or whitespace-prefixed delimiters
+/// (`--"<boundary>"`, `-- <boundary>`) are only accepted when
+/// `allow_quoted_or_ws` is true (i.e. when no standard `--<boundary>` was seen).
+/// Non-whitespace trailing text is ALWAYS rejected (RFC 2046 body text).
 /// Returns `Some(is_final)`.
-fn is_lenient_delimiter(
-    content: &[u8],
-    boundary: &[u8],
-    allow_trailing_junk: bool,
-) -> Option<bool> {
+fn is_lenient_delimiter(content: &[u8], boundary: &[u8], allow_quoted_or_ws: bool) -> Option<bool> {
     if boundary.is_empty() || !content.starts_with(b"--") {
         return None;
     }
     let trimmed = chomp(content);
     let mut rest = &trimmed[2..];
-    // Tolerate leading whitespace after `--` (`-- boundary`).
-    while let Some(&b) = rest.first() {
-        if is_space(b) {
-            rest = &rest[1..];
-        } else {
-            break;
+    if allow_quoted_or_ws {
+        while let Some(&b) = rest.first() {
+            if is_space(b) {
+                rest = &rest[1..];
+            } else {
+                break;
+            }
         }
     }
-    let quoted = rest.first() == Some(&b'"');
+    let quoted = allow_quoted_or_ws && rest.first() == Some(&b'"');
     if quoted {
         rest = &rest[1..];
     }
@@ -2635,8 +2686,7 @@ fn is_lenient_delimiter(
     } else {
         false
     };
-    let tail_clean = trim_ascii_slice(tail);
-    if tail_clean.is_empty() || allow_trailing_junk {
+    if trim_ascii_slice(tail).is_empty() {
         Some(is_final)
     } else {
         None
@@ -2644,7 +2694,8 @@ fn is_lenient_delimiter(
 }
 
 /// Linearly scan `body[start_pos..]` from `initial_part`, salvaging parts into
-/// `mp` without touching any v3 flags or metadata collections.
+/// `mp` without touching any v3 flags or metadata collections. Continues past
+/// closing `--<boundary>--` lines so trailing smuggled parts remain visible.
 fn salvage_lines(
     boundary: &[u8],
     body: &[u8],
@@ -2652,6 +2703,7 @@ fn salvage_lines(
     mut current: Option<SalvagePart>,
     mp: &mut Multipart,
     budget: &mut SalvageBudget,
+    allow_quoted_or_ws: bool,
 ) {
     let mut pos = start_pos;
     while let Some(i) = wafi_common::find::byte(b'\n', &body[pos..]) {
@@ -2662,14 +2714,15 @@ fn salvage_lines(
             Some(c) => (c, Ending::Crlf),
             None => (&line[..line.len() - 1], Ending::Lf),
         };
-        if let Some(is_final) = is_lenient_delimiter(content, boundary, false) {
+        if let Some(is_final) = is_lenient_delimiter(content, boundary, allow_quoted_or_ws) {
             if let Some(part) = current.take() {
                 part.finish(mp, budget);
             }
-            if is_final {
-                return;
-            }
-            current = Some(SalvagePart::new());
+            current = if is_final {
+                None
+            } else {
+                Some(SalvagePart::new())
+            };
             continue;
         }
         if let Some(part) = current.as_mut() {
@@ -2687,7 +2740,7 @@ fn salvage_lines(
     let rest = &body[pos..];
     if let Some(mut part) = current.take() {
         if !rest.is_empty()
-            && is_lenient_delimiter(rest, boundary, false).is_none()
+            && is_lenient_delimiter(rest, boundary, allow_quoted_or_ws).is_none()
             && !part.in_headers
         {
             part.push_data_line(rest, pos, Ending::None, budget);
@@ -2829,39 +2882,128 @@ fn salvage_on_ct_error(content_type: &str, body: &[u8], mp: &mut Multipart) {
         {
             continue;
         }
-        salvage_lines(candidate.as_bytes(), body, 0, None, mp, &mut budget);
+        salvage_lines(candidate.as_bytes(), body, 0, None, mp, &mut budget, false);
     }
 }
 
-/// Extract up to 3 deduplicated candidate boundary tokens from a malformed
+/// Extract up to 4 deduplicated candidate boundary tokens from a malformed
 /// `Content-Type` header (case-insensitive `boundary=`, RFC 2231 `boundary*0..`
-/// continuations, `boundary*=`, parameters before/after `boundary=`, and
-/// duplicate `boundary=` parameters).
+/// contiguous continuations with plain-over-ext priority, `boundary*=`,
+/// `;`- and `,`-separated parameters, and duplicate `boundary=` parameters).
 fn salvage_boundaries(ct: &str) -> Vec<String> {
     let bytes = &ct.as_bytes()[..ct.len().min(8192)];
     let mut direct: Vec<String> = Vec::new();
-    let mut sections: Vec<(usize, bool, Vec<u8>)> = Vec::new();
+    let mut plain_sections: [Option<Vec<u8>>; 64] = std::array::from_fn(|_| None);
+    let mut ext_sections: [Option<Vec<u8>>; 64] = std::array::from_fn(|_| None);
 
+    // First scan strictly on `;` (preserving valid RFC 2046 boundaries that
+    // contain commas, e.g. `boundary=a,b`), then scan on `;` and `,` to catch
+    // Tomcat / Apache Commons FileUpload comma-separated parameters such as
+    // `multipart/form-data; a=b,boundary=real` or `multipart/form-data, boundary=real`.
+    for split_commas in [false, true] {
+        collect_boundary_params(
+            bytes,
+            split_commas,
+            &mut direct,
+            &mut plain_sections,
+            &mut ext_sections,
+        );
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    // Assemble contiguous RFC 2231 `boundary*0`, `boundary*1`, ... stopping at
+    // the first missing index (RFC 2231 §3 / Go `mime.ParseMediaType`), trying
+    // plain-preferred first and ext-preferred second if they differ.
+    for prefer_plain in [true, false] {
+        let mut assembled = Vec::new();
+        for idx in 0..64 {
+            let chosen = if prefer_plain {
+                plain_sections[idx]
+                    .as_deref()
+                    .map(|raw| (false, raw))
+                    .or_else(|| ext_sections[idx].as_deref().map(|raw| (true, raw)))
+            } else {
+                ext_sections[idx]
+                    .as_deref()
+                    .map(|raw| (true, raw))
+                    .or_else(|| plain_sections[idx].as_deref().map(|raw| (false, raw)))
+            };
+            let Some((is_ext, raw)) = chosen else {
+                break;
+            };
+            if is_ext {
+                if idx == 0 {
+                    assembled.extend_from_slice(&decode_lenient_ext_value(raw));
+                } else {
+                    assembled.extend_from_slice(&wafi_common::percent::decode(raw));
+                }
+            } else {
+                assembled.extend_from_slice(raw);
+            }
+            if assembled.len() > 256 {
+                break;
+            }
+        }
+        let clean = trim_ascii_slice(&assembled);
+        if !clean.is_empty() && clean.len() <= 256 {
+            let s = crate::bytes::text(clean);
+            if !out.contains(&s) && out.len() < 4 {
+                out.push(s);
+            }
+        }
+    }
+
+    // Keep first and last (and additional distinct values up to 4) from
+    // `boundary=` / `boundary*=`.
+    if let Some(first) = direct.first() {
+        if !out.contains(first) && out.len() < 4 {
+            out.push(first.clone());
+        }
+    }
+    if let Some(last) = direct.last() {
+        if !out.contains(last) && out.len() < 4 {
+            out.push(last.clone());
+        }
+    }
+    for cand in direct.into_iter().skip(1) {
+        if out.len() >= 4 {
+            break;
+        }
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+fn collect_boundary_params(
+    bytes: &[u8],
+    split_commas: bool,
+    direct: &mut Vec<String>,
+    plain_sections: &mut [Option<Vec<u8>>; 64],
+    ext_sections: &mut [Option<Vec<u8>>; 64],
+) {
+    let is_sep = |b: u8| b == b';' || (split_commas && b == b',');
     // Advance past the media type token (`multipart/form-data`, etc.) up to the
-    // first `;` or ASCII whitespace.
+    // first parameter separator or ASCII whitespace.
     let mut p = 0;
-    while p < bytes.len() && bytes[p] != b';' && !is_space(bytes[p]) {
+    while p < bytes.len() && !is_sep(bytes[p]) && !is_space(bytes[p]) {
         p += 1;
     }
 
     while p < bytes.len() {
-        while p < bytes.len() && (bytes[p] == b';' || is_space(bytes[p]) || bytes[p] == 0) {
+        while p < bytes.len() && (is_sep(bytes[p]) || is_space(bytes[p]) || bytes[p] == 0) {
             p += 1;
         }
         if p >= bytes.len() {
             break;
         }
         let name_start = p;
-        while p < bytes.len() && bytes[p] != b'=' && bytes[p] != b';' {
+        while p < bytes.len() && bytes[p] != b'=' && !is_sep(bytes[p]) {
             p += 1;
         }
         if p >= bytes.len() || bytes[p] != b'=' {
-            if p < bytes.len() && bytes[p] == b';' {
+            if p < bytes.len() && is_sep(bytes[p]) {
                 p += 1;
             }
             continue;
@@ -2895,17 +3037,17 @@ fn salvage_boundaries(ct: &str) -> Vec<String> {
                     p += 1;
                 }
             }
-            while p < bytes.len() && bytes[p] != b';' {
+            while p < bytes.len() && !is_sep(bytes[p]) {
                 p += 1;
             }
         } else {
             let val_start = p;
-            while p < bytes.len() && bytes[p] != b';' {
+            while p < bytes.len() && !is_sep(bytes[p]) {
                 p += 1;
             }
             val.extend_from_slice(trim_ascii_slice(&bytes[val_start..p]));
         }
-        if p < bytes.len() && bytes[p] == b';' {
+        if p < bytes.len() && is_sep(bytes[p]) {
             p += 1;
         }
 
@@ -2932,59 +3074,28 @@ fn salvage_boundaries(ct: &str) -> Vec<String> {
                 Some(d) => (d, true),
                 None => (tail, false),
             };
-            if let Ok(digits_str) = std::str::from_utf8(digits) {
-                if let Ok(idx) = digits_str.parse::<usize>() {
-                    if idx < 64 && sections.len() < 64 {
-                        sections.push((idx, is_ext, val));
+            // Reject RFC 2231 leading zeros (e.g. `01`); allow `0` and `1..63`.
+            let valid_index = !digits.is_empty()
+                && digits.iter().all(u8::is_ascii_digit)
+                && (digits.len() == 1 || digits[0] != b'0');
+            if valid_index {
+                if let Ok(digits_str) = std::str::from_utf8(digits) {
+                    if let Ok(idx) = digits_str.parse::<usize>() {
+                        if idx < 64 {
+                            let slot = if is_ext {
+                                &mut ext_sections[idx]
+                            } else {
+                                &mut plain_sections[idx]
+                            };
+                            if slot.is_none() {
+                                *slot = Some(val);
+                            }
+                        }
                     }
                 }
             }
         }
     }
-
-    let mut out: Vec<String> = Vec::new();
-    if !sections.is_empty() {
-        sections.sort_by_key(|(idx, _, _)| *idx);
-        let mut assembled = Vec::new();
-        for (idx, is_ext, raw) in sections {
-            if is_ext {
-                if idx == 0 {
-                    assembled.extend_from_slice(&decode_lenient_ext_value(&raw));
-                } else {
-                    assembled.extend_from_slice(&wafi_common::percent::decode(&raw));
-                }
-            } else {
-                assembled.extend_from_slice(&raw);
-            }
-            if assembled.len() > 256 {
-                break;
-            }
-        }
-        let clean = trim_ascii_slice(&assembled);
-        if !clean.is_empty() && clean.len() <= 256 {
-            out.push(crate::bytes::text(clean));
-        }
-    }
-    // Keep first and last (and one more if room) from duplicate `boundary=`.
-    if let Some(first) = direct.first() {
-        if !out.contains(first) && out.len() < 3 {
-            out.push(first.clone());
-        }
-    }
-    if let Some(last) = direct.last() {
-        if !out.contains(last) && out.len() < 3 {
-            out.push(last.clone());
-        }
-    }
-    for cand in direct.into_iter().skip(1) {
-        if out.len() >= 3 {
-            break;
-        }
-        if !out.contains(&cand) {
-            out.push(cand);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

@@ -585,3 +585,277 @@ fn waffled_malformed_bodies_are_refused_and_salvaged_for_crs() {
         "URLENCODED malformed escape + NUL still inspects field1",
     );
 }
+
+#[test]
+fn pass30_issue126_salvage_hardening_invariants() {
+    // Pass-30 Alert 1: non-delimiter `--B...` lines inside open multipart parts
+    // and trailing parts after a lenient `--B--   ` closing delimiter must never
+    // truncate or drop backend-readable payloads.
+    let mp_alert1: Vec<(&str, &str, &[u8], &str)> = vec![
+        (
+            "A30-1a: --B--notaboundary inside field value stays part data",
+            "multipart/form-data; boundary=B",
+            b"--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nhello\r\n--B--notaboundary\r\n' and 1=1 --\r\n--B--\r\n",
+            "942100",
+        ),
+        (
+            "A30-1b: --Bx inside field value stays part data",
+            "multipart/form-data; boundary=B",
+            b"--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nhello\r\n--Bx\r\n' and 1=1 --\r\n--B--\r\n",
+            "942100",
+        ),
+        (
+            "A30-1c: -- B-- inside field value after standard --B cannot spoof closing delimiter",
+            "multipart/form-data; boundary=B",
+            b"--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nhello\r\n-- B--\r\n' and 1=1 --\r\n--B--\r\n",
+            "942100",
+        ),
+        (
+            "A30-1d: NUL-tainted header starting with --B-- is never misclassified as closing delimiter",
+            "multipart/form-data; boundary=B",
+            b"--B\r\nContent-Disposition: form-data; name=\"q\"\r\n--B--x: 2\x00\r\n\r\n' and 1=1 --\r\n--B--\r\n",
+            "942100",
+        ),
+        (
+            "A30-1e: smuggled part after lenient closing delimiter (--B--   ) is still salvaged",
+            "multipart/form-data; boundary=B",
+            b"--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nok\r\n--B--   \r\n--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--B--\r\n",
+            "942100",
+        ),
+    ];
+    for (label, ct, body, rule) in mp_alert1 {
+        assert_blocked_by(send(true, "/upload", ct, body), "200002", label);
+        assert_blocked_by(
+            send(false, "/upload", ct, body),
+            rule,
+            &format!("{label} (CRS alone)"),
+        );
+    }
+
+    // Helper that removes phase-1 Content-Type syntax/charset blocks
+    // (920420/920470/920480) so phase-2 body-processor salvage is actually
+    // exercised even though `wafi-before-crs.conf` enables `early_blocking=1`.
+    let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .canonicalize()
+        .expect("the repository");
+    let r = repo.display();
+    let make_p2_engine = |strict: bool| {
+        let without = if strict {
+            ""
+        } else {
+            "SecRuleRemoveById 200002-200016"
+        };
+        ModSecurity::from_string(&format!(
+            "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+             Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
+             Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+             {TUNING}\n\
+             Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
+             SecRuleRemoveById 920420 920470 920480\n\
+             {without}\n"
+        ))
+        .expect("phase-2 CRS rules load")
+    };
+    let p2_strict = make_p2_engine(true);
+    let p2_crs = make_p2_engine(false);
+    let send_p2 = |strict: bool, path: &str, ct: &str, body: &[u8]| -> (Option<u16>, Vec<String>) {
+        let waf = if strict { &p2_strict } else { &p2_crs };
+        let mut tx = waf.new_transaction();
+        tx.process_uri(path, "POST", "HTTP/1.1").unwrap();
+        for (name, value) in [
+            ("Host", "app.test"),
+            (
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0",
+            ),
+            ("Accept", "*/*"),
+            ("Content-Type", ct),
+            ("Content-Length", &body.len().to_string()),
+        ] {
+            tx.add_request_header(name, value).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        let intervention = tx.intervention();
+        let rules = tx
+            .matched_rules()
+            .iter()
+            .chain(intervention.iter().flat_map(|i| &i.rule_ids))
+            .map(ToString::to_string)
+            .collect();
+        (intervention.map(|i| i.status), rules)
+    };
+
+    // Pass-30 Alert 2: RFC 2231 contiguous section stop, plain-over-ext
+    // priority, leading-zero rejection, and Tomcat comma-separated params.
+    let mp_alert2: Vec<(&str, &str, &[u8], &str)> = vec![
+        (
+            "A30-2a: RFC 2231 section gap stops contiguously at boundary*0..1",
+            "multipart/form-data; boundary*0=ab; boundary*1=cd; boundary*5=ef",
+            b"--abcd\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--abcd--\r\n",
+            "942100",
+        ),
+        (
+            "A30-2b: RFC 2231 plain boundary*0 preferred over boundary*0*",
+            "multipart/form-data; boundary*0*=utf-8''decoy; boundary*0=real; boundary*1=123",
+            b"--real123\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real123--\r\n",
+            "942100",
+        ),
+        (
+            "A30-2c: RFC 2231 ext boundary*0* also covered when backend prefers ext",
+            "multipart/form-data; boundary*0*=utf-8''decoy; boundary*0=real; boundary*1=123",
+            b"--decoy123\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--decoy123--\r\n",
+            "942100",
+        ),
+        (
+            "A30-2d: RFC 2231 leading-zero section boundary*01 ignored",
+            "multipart/form-data; boundary*0=real; boundary*01=decoy",
+            b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n",
+            "942100",
+        ),
+        (
+            "A30-2e: Tomcat comma-separated parameter after semicolon (a=b,boundary=real)",
+            "multipart/form-data; a=b,boundary=real",
+            b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n",
+            "942100",
+        ),
+        (
+            "A30-2f: comma right after media type (multipart/form-data, boundary=real)",
+            "multipart/form-data, boundary=real",
+            b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' and 1=1 --\r\n--real--\r\n",
+            "942100",
+        ),
+    ];
+    for (label, ct, body, rule) in mp_alert2 {
+        assert!(
+            send(true, "/upload", ct, body).0.is_some(),
+            "{label}: gateway rules must block"
+        );
+        assert_blocked_by(
+            send_p2(true, "/upload", ct, body),
+            "200002",
+            &format!("{label} (phase 2 strict)"),
+        );
+        assert_blocked_by(
+            send_p2(false, "/upload", ct, body),
+            rule,
+            &format!("{label} (phase 2 CRS alone)"),
+        );
+    }
+
+    // Pass-30 Alert 3: XML salvage_xml_tail must not break to EOF on `<?` with
+    // `[` / `"` / `'` inside PI data or on unclosed `<!--` / `<!` / `<?`.
+    let xml_alert3: Vec<(&str, &[u8], &str)> = vec![
+        (
+            "A30-3a: XML PI containing `[` after parse error",
+            br#"<a/><b><?pi [ ?><q>' and 1=1 --</q></b>"#,
+            "942100",
+        ),
+        (
+            "A30-3b: XML PI containing `\"` after parse error",
+            br#"<a/><b><?pi " ?><q>' and 1=1 --</q></b>"#,
+            "942100",
+        ),
+        (
+            "A30-3c: unclosed XML comment after parse error",
+            br#"<a/><b><!-- unclosed <q>' and 1=1 --</q></b>"#,
+            "942100",
+        ),
+        (
+            "A30-3d: unclosed XML declaration after parse error",
+            br#"<a/><b><!unclosed [ <q>' and 1=1 --</q></b>"#,
+            "942100",
+        ),
+    ];
+    for (label, body, rule) in xml_alert3 {
+        assert_blocked_by(
+            send(true, "/api/xml", "application/xml", body),
+            "200002",
+            label,
+        );
+        assert_blocked_by(
+            send(false, "/api/xml", "application/xml", body),
+            rule,
+            &format!("{label} (CRS alone)"),
+        );
+    }
+
+    // Pass-30 Alert 4: UTF-32BE BOM, UTF-32LE BOM, BOM-less UTF-16LE/BE `<tag>`,
+    // Content-Type `charset=utf-16le` with leading UTF-16 spaces, and spoofed
+    // `charset=utf-16le` on a plain UTF-8 body.
+    let xml_payload = "<root><q>' and 1=1 --</q></root>";
+    let mut utf32be_bom = vec![0x00, 0x00, 0xFE, 0xFF];
+    for ch in xml_payload.chars() {
+        utf32be_bom.extend_from_slice(&(ch as u32).to_be_bytes());
+    }
+    let mut utf32le_bom = vec![0xFF, 0xFE, 0x00, 0x00];
+    for ch in xml_payload.chars() {
+        utf32le_bom.extend_from_slice(&(ch as u32).to_le_bytes());
+    }
+    let mut utf16le_nobom = Vec::new();
+    for u in xml_payload.encode_utf16() {
+        utf16le_nobom.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut utf16be_nobom = Vec::new();
+    for u in xml_payload.encode_utf16() {
+        utf16be_nobom.extend_from_slice(&u.to_be_bytes());
+    }
+    let mut utf16le_leading_ws = vec![0x20, 0x00, 0x20, 0x00];
+    utf16le_leading_ws.extend_from_slice(&utf16le_nobom);
+
+    let xml_alert4: Vec<(&str, &str, Vec<u8>, &str)> = vec![
+        (
+            "A30-4a: UTF-32BE BOM XML SQLi",
+            "application/xml",
+            utf32be_bom,
+            "942100",
+        ),
+        (
+            "A30-4b: UTF-32LE BOM XML SQLi",
+            "application/xml",
+            utf32le_bom,
+            "942100",
+        ),
+        (
+            "A30-4c: BOM-less UTF-16LE <root> XML SQLi",
+            "application/xml",
+            utf16le_nobom,
+            "942100",
+        ),
+        (
+            "A30-4d: BOM-less UTF-16BE <root> XML SQLi",
+            "application/xml",
+            utf16be_nobom,
+            "942100",
+        ),
+        (
+            "A30-4e: charset=utf-16le leading-space BOM-less UTF-16LE XML SQLi",
+            "application/xml; charset=utf-16le",
+            utf16le_leading_ws,
+            "942100",
+        ),
+        (
+            "A30-4f: spoofed charset=utf-16le with plain UTF-8 XML SQLi",
+            "application/xml; charset=utf-16le",
+            xml_payload.as_bytes().to_vec(),
+            "942100",
+        ),
+    ];
+    for (label, ct, body, rule) in xml_alert4 {
+        assert!(
+            send(true, "/api/xml", ct, &body).0.is_some(),
+            "{label}: gateway rules must block"
+        );
+        assert_blocked_by(
+            send_p2(true, "/api/xml", ct, &body),
+            "200002",
+            &format!("{label} (phase 2 strict)"),
+        );
+        assert_blocked_by(
+            send_p2(false, "/api/xml", ct, &body),
+            rule,
+            &format!("{label} (phase 2 CRS alone)"),
+        );
+    }
+}

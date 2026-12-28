@@ -5973,3 +5973,230 @@ fn issue126_salvaged_multipart_parts_are_redacted_in_audit_log() {
         );
     }
 }
+
+/// Pass-30 Alerts 5 & 6: salvaged multipart duplicate `name=`, salvaged lenient
+/// JSON (single quotes, unquoted keys, comments, NUL trivia, NUL-terminated
+/// keys, `\xHH`/`\X` escapes, embedded `\x00:` in values), and salvaged XML
+/// (unquoted attributes, NUL tag whitespace, UTF-16LE/BE & UTF-32BE BOM/BOM-less/
+/// charset bodies) must all redact targeted secrets under `sanitiseArg` and
+/// `sanitiseMatched`.
+#[test]
+fn pass30_salvaged_multipart_json_xml_audit_redaction() {
+    let dir = scratch("pass30_salvage");
+    let log = dir.join("p30-audit.log");
+    let rules = format!(
+        r#"
+SecRuleEngine On
+SecRequestBodyAccess On
+SecAuditEngine On
+SecAuditLogType Serial
+SecAuditLog {}
+SecAuditLogParts ABCEFHZ
+SecRule REQUEST_HEADERS:Content-Type "@rx ^application/json" "id:30001,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQUEST_HEADERS:Content-Type "@rx ^application/xml" "id:30002,phase:1,pass,nolog,ctl:requestBodyProcessor=XML"
+SecAction "id:30003,phase:2,pass,auditlog,sanitiseArg:password"
+"#,
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+
+    // UTF-16LE BOM, BOM-less UTF-16LE, UTF-32BE BOM, and charset-hinted wide XML bodies.
+    let xml_utf16le_bom_str = "<req><password>P30_U16BOM_SEC</password></req>";
+    let mut xml_utf16le_bom = vec![0xFF, 0xFE];
+    for u in xml_utf16le_bom_str.encode_utf16() {
+        xml_utf16le_bom.extend_from_slice(&u.to_le_bytes());
+    }
+    let xml_utf16le_nobom_str = "<req password=P30_U16NOBOM_SEC/>";
+    let mut xml_utf16le_nobom = Vec::new();
+    for u in xml_utf16le_nobom_str.encode_utf16() {
+        xml_utf16le_nobom.extend_from_slice(&u.to_le_bytes());
+    }
+    let xml_utf32be_bom_str = "<req><password>P30_U32BE_SEC</password></req>";
+    let mut xml_utf32be_bom = vec![0x00, 0x00, 0xFE, 0xFF];
+    for ch in xml_utf32be_bom_str.chars() {
+        xml_utf32be_bom.extend_from_slice(&(ch as u32).to_be_bytes());
+    }
+    let xml_utf16le_ws_str = "  <req><password>P30_U16WS_SEC</password></req>";
+    let mut xml_utf16le_ws = Vec::new();
+    for u in xml_utf16le_ws_str.encode_utf16() {
+        xml_utf16le_ws.extend_from_slice(&u.to_le_bytes());
+    }
+
+    type RedactionCase<'a> = (&'a str, &'a str, Vec<u8>, &'a str, &'a [u8]);
+    let cases: Vec<RedactionCase<'_>> = vec![
+        // Alert 5: duplicate `name=` in salvaged multipart part (form field + file upload).
+        (
+            "A30-5a: multipart NUL header + duplicate name= redacts secondary password",
+            "multipart/form-data; boundary=real",
+            b"--real\r\nContent-Disposition: form-da\x00a; name=\"decoy\"; name=\"password\"\r\n\r\nP30_MP_DUP1_SEC\r\n--real--\r\n".to_vec(),
+            "P30_MP_DUP1_SEC",
+            b"P30_MP_DUP1_SEC",
+        ),
+        (
+            "A30-5b: multipart lenient delimiter + duplicate name= redacts secondary password",
+            "multipart/form-data; boundary=real",
+            b"--real   \r\nContent-Disposition: form-data; name=\"decoy\"; name=\"password\"\r\n\r\nP30_MP_DUP2_SEC\r\n--real--\r\n".to_vec(),
+            "P30_MP_DUP2_SEC",
+            b"P30_MP_DUP2_SEC",
+        ),
+        // Alert 6 (JSON): every salvaged non-strict JSON form.
+        (
+            "A30-6a: single-quoted JSON key/value",
+            "application/json",
+            br#"{'password':'P30_JSON_SQ_SEC'}"#.to_vec(),
+            "P30_JSON_SQ_SEC",
+            b"P30_JSON_SQ_SEC",
+        ),
+        (
+            "A30-6b: unquoted JSON object key",
+            "application/json",
+            br#"{password:"P30_JSON_UNQ_SEC"}"#.to_vec(),
+            "P30_JSON_UNQ_SEC",
+            b"P30_JSON_UNQ_SEC",
+        ),
+        (
+            "A30-6c: JSON with /* */ and // comments",
+            "application/json",
+            b"{/* comment */ \"password\": // line\n \"P30_JSON_CMT_SEC\"}".to_vec(),
+            "P30_JSON_CMT_SEC",
+            b"P30_JSON_CMT_SEC",
+        ),
+        (
+            "A30-6d: JSON with NUL trivia around key/colon/value",
+            "application/json",
+            b"{\x00\"password\"\x00:\x00\"P30_JSON_NULTRIV_SEC\"\x00}".to_vec(),
+            "P30_JSON_NULTRIV_SEC",
+            b"P30_JSON_NULTRIV_SEC",
+        ),
+        (
+            "A30-6e: JSON NUL-terminated key before colon",
+            "application/json",
+            b"{\"password\x00:\"P30_JSON_NULKEY_SEC\"}".to_vec(),
+            "P30_JSON_NULKEY_SEC",
+            b"P30_JSON_NULKEY_SEC",
+        ),
+        (
+            "A30-6f: JSON \\x70 and \\p lenient escapes in key",
+            "application/json",
+            br#"{"\x70assword":"P30_JSON_XESC_SEC"}"#.to_vec(),
+            "P30_JSON_XESC_SEC",
+            b"P30_JSON_XESC_SEC",
+        ),
+        (
+            "A30-6g: JSON value with embedded NUL+colon before password key",
+            "application/json",
+            b"/*c*/{\"note\":\"a\x00:b\",\"password\":\"P30_JSON_VALNUL_SEC\"}".to_vec(),
+            "P30_JSON_VALNUL_SEC",
+            b"P30_JSON_VALNUL_SEC",
+        ),
+        (
+            "A30-6h: unrecognized Content-Type with leading comment before JSON",
+            "text/plain",
+            b"/* lead */ {password:'P30_JSON_NOCT_SEC'}".to_vec(),
+            "P30_JSON_NOCT_SEC",
+            b"P30_JSON_NOCT_SEC",
+        ),
+        // Alert 6 (XML): unquoted attributes, NUL tag whitespace, and UTF-16/UTF-32 wide XML.
+        (
+            "A30-6i: XML unquoted self-closing attribute",
+            "application/xml",
+            b"<req password=P30_XML_UNQ_SEC/>".to_vec(),
+            "P30_XML_UNQ_SEC",
+            b"P30_XML_UNQ_SEC",
+        ),
+        (
+            "A30-6j: XML NUL tag whitespace + unquoted attribute",
+            "application/xml",
+            b"<req\x00password=P30_XML_NULATTR_SEC>ok</req>".to_vec(),
+            "P30_XML_NULATTR_SEC",
+            b"P30_XML_NULATTR_SEC",
+        ),
+        (
+            "A30-6k: UTF-16LE BOM XML body",
+            "application/xml",
+            xml_utf16le_bom,
+            "P30_U16BOM_SEC",
+            b"P\x003\x000\x00_\x00U\x001\x006\x00B\x00O\x00M\x00_\x00S\x00E\x00C\x00",
+        ),
+        (
+            "A30-6l: BOM-less UTF-16LE XML unquoted attribute",
+            "application/xml",
+            xml_utf16le_nobom,
+            "P30_U16NOBOM_SEC",
+            b"P\x003\x000\x00_\x00U\x001\x006\x00N\x00O\x00B\x00O\x00M\x00_\x00S\x00E\x00C\x00",
+        ),
+        (
+            "A30-6m: UTF-32BE BOM XML body",
+            "application/xml",
+            xml_utf32be_bom,
+            "P30_U32BE_SEC",
+            b"\x00\x00\x00P\x00\x00\x003\x00\x00\x000\x00\x00\x00_\x00\x00\x00U\x00\x00\x003\x00\x00\x002\x00\x00\x00B\x00\x00\x00E\x00\x00\x00_\x00\x00\x00S\x00\x00\x00E\x00\x00\x00C",
+        ),
+        (
+            "A30-6n: charset=utf-16le leading-space BOM-less UTF-16LE XML body",
+            "application/xml; charset=utf-16le",
+            xml_utf16le_ws,
+            "P30_U16WS_SEC",
+            b"P\x003\x000\x00_\x00U\x001\x006\x00W\x00S\x00_\x00S\x00E\x00C\x00",
+        ),
+    ];
+
+    for (label, ct, body, secret_ascii, secret_wire) in cases {
+        truncate_log(&log);
+        let mut tx = waf.new_transaction();
+        tx.process_uri("/p30", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", ct).unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(&body).unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+
+        let raw_log = std::fs::read(&log).unwrap();
+        let text = String::from_utf8_lossy(&raw_log);
+        assert!(text.contains("-C--\n"), "{label}: missing -C-- section");
+        assert!(
+            !text.contains(secret_ascii),
+            "{label}: leaked ASCII {secret_ascii}:\n{text}"
+        );
+        assert!(
+            !raw_log.windows(secret_wire.len()).any(|w| w == secret_wire),
+            "{label}: leaked raw wire secret bytes in audit log"
+        );
+    }
+
+    // Also verify `sanitiseMatched` on UTF-16LE XML (without `sanitiseArg`).
+    let log_m = dir.join("p30-matched.log");
+    let rules_m = format!(
+        r#"
+SecRuleEngine On
+SecRequestBodyAccess On
+SecAuditEngine On
+SecAuditLogType Serial
+SecAuditLog {}
+SecAuditLogParts ABCEFHZ
+SecRule REQUEST_HEADERS:Content-Type "@rx ^application/xml" "id:30011,phase:1,pass,nolog,ctl:requestBodyProcessor=XML"
+SecRule XML:/* "@contains P30_WIDE_MATCHED" "id:30012,phase:2,pass,auditlog,sanitiseMatched"
+"#,
+        log_m.display()
+    );
+    let waf_m = ModSecurity::from_string(&rules_m).unwrap();
+    let mut wide_body = vec![0xFF, 0xFE];
+    for u in "<req><secret>P30_WIDE_MATCHED</secret></req>".encode_utf16() {
+        wide_body.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut tx = waf_m.new_transaction();
+    tx.process_uri("/p30m", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "application/xml")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(&wide_body).unwrap();
+    tx.process_request_body().unwrap();
+    tx.process_logging().unwrap();
+    let raw_m = std::fs::read(&log_m).unwrap();
+    let wire_needle =
+        b"P\x003\x000\x00_\x00W\x00I\x00D\x00E\x00_\x00M\x00A\x00T\x00C\x00H\x00E\x00D\x00";
+    assert!(
+        !raw_m.windows(wire_needle.len()).any(|w| w == wire_needle),
+        "A30-6o: sanitiseMatched leaked UTF-16LE XML secret bytes"
+    );
+}

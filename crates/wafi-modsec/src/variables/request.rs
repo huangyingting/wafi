@@ -827,12 +827,11 @@ impl RequestData {
         // duplicate `charset` params, malformed quoting, RFC 2231 `charset*`,
         // and quoted-semicolon `charset` smuggling). Record the refusal and
         // still extract body text/attributes below for defense in depth.
-        let mut ct_count = 0usize;
+        let mut ct_values: Vec<String> = Vec::new();
         for ct in self.headers.values("content-type") {
-            ct_count += 1;
-            if ct_count > 1 || validate_content_type_charset(ct, false).is_err() {
+            ct_values.push(ct.to_string());
+            if ct_values.len() > 1 || validate_content_type_charset(ct, false).is_err() {
                 record_refusal(&mut refusal, XML_ENCODING_REFUSED);
-                break;
             }
         }
 
@@ -862,16 +861,19 @@ impl RequestData {
         let mut room = self.argument_room();
 
         let raw_body = &self.body[bom_offset..];
-        let decoded_body: Option<Vec<u8>> = match xml_body_encoding(raw_body) {
-            XmlEncoding::Ascii => None,
-            XmlEncoding::Utf16 | XmlEncoding::Ucs4 => {
+        let body_enc = xml_body_encoding(raw_body);
+        if body_enc == XmlEncoding::Refused {
+            refuse!(XML_ENCODING_REFUSED);
+        }
+        let decoded_body: Option<Vec<u8>> =
+            if matches!(body_enc, XmlEncoding::Utf16 | XmlEncoding::Ucs4)
+                || detect_xml_wide_encoding(raw_body, &ct_values).is_some()
+            {
                 record_refusal(&mut refusal, XML_ENCODING_REFUSED);
-                decode_xml_utf16_or_ucs4(raw_body)
-            }
-            XmlEncoding::Refused => {
-                refuse!(XML_ENCODING_REFUSED);
-            }
-        };
+                decode_xml_utf16_or_ucs4(raw_body, &ct_values)
+            } else {
+                None
+            };
         let body = decoded_body.as_deref().unwrap_or(raw_body);
 
         // First well-formedness error seen during parsing; parsing continues or
@@ -1581,19 +1583,25 @@ fn xml_encoding_name(name: &[u8]) -> XmlEncoding {
     }
 }
 
+fn is_xml_after_lt(b: u8) -> bool {
+    matches!(b, b'?' | b'!' | b'/' | b'_' | b':' | b'A'..=b'Z' | b'a'..=b'z')
+}
+
 /// The family the first bytes of a body show, as libxml2's
-/// `xmlDetectCharEncoding` reads them: `<?` in UTF-16 or UCS-4, or their
+/// `xmlDetectCharEncoding` reads them: `<` / `<?` in UTF-16 or UCS-4, or their
 /// byte order mark; `<?xm` in EBCDIC is refused; anything else is read as
 /// ASCII-compatible.
 fn xml_body_encoding(body: &[u8]) -> XmlEncoding {
     match body {
-        [0, 0, 0, 0x3c, ..] | [0x3c, 0, 0, 0, ..] | [0, 0, 0x3c, 0, ..] | [0, 0x3c, 0, 0, ..] => {
-            XmlEncoding::Ucs4
-        }
+        [0x00, 0x00, 0xFE, 0xFF, ..]
+        | [0xFF, 0xFE, 0x00, 0x00, ..]
+        | [0, 0, 0, 0x3c, ..]
+        | [0x3c, 0, 0, 0, ..]
+        | [0, 0, 0x3c, 0, ..]
+        | [0, 0x3c, 0, 0, ..] => XmlEncoding::Ucs4,
         [0x4c, 0x6f, 0xa7, 0x94, ..] => XmlEncoding::Refused,
-        [0, 0x3c, 0, 0x3f, ..] | [0x3c, 0, 0x3f, 0, ..] | [0xfe, 0xff, ..] | [0xff, 0xfe, ..] => {
-            XmlEncoding::Utf16
-        }
+        [0xfe, 0xff, ..] | [0xff, 0xfe, ..] => XmlEncoding::Utf16,
+        [0, 0x3c, 0, b, ..] | [0x3c, 0, b, 0, ..] if is_xml_after_lt(*b) => XmlEncoding::Utf16,
         _ => XmlEncoding::Ascii,
     }
 }
@@ -1614,71 +1622,214 @@ fn has_internal_subset(doctype: &[u8]) -> bool {
     false
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum XmlWide {
+    Utf32Le(usize),
+    Utf32Be(usize),
+    Utf32Order2143,
+    Utf32Order3412,
+    Utf16Le(usize),
+    Utf16Be(usize),
+}
+
+fn wide_from_content_types(content_types: &[String]) -> Option<XmlWide> {
+    for ct in content_types {
+        for part in ct.split(';').skip(1) {
+            let trimmed = part.trim();
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if !k.trim().eq_ignore_ascii_case("charset") {
+                continue;
+            }
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            let lower = val.to_ascii_lowercase();
+            let wide = match lower.as_str() {
+                "utf-16le" | "utf16le" | "ucs-2le" | "ucs2le" => Some(XmlWide::Utf16Le(0)),
+                "utf-16be" | "utf16be" | "utf-16" | "utf16" | "ucs-2be" | "ucs2be" | "ucs-2"
+                | "ucs2" => Some(XmlWide::Utf16Be(0)),
+                "utf-32le" | "utf32le" | "ucs-4le" | "ucs4le" => Some(XmlWide::Utf32Le(0)),
+                "utf-32be" | "utf32be" | "utf-32" | "utf32" | "ucs-4be" | "ucs4be" | "ucs-4"
+                | "ucs4" => Some(XmlWide::Utf32Be(0)),
+                _ => None,
+            };
+            if wide.is_some() {
+                return wide;
+            }
+        }
+    }
+    None
+}
+
+fn wide_matches_body(body: &[u8], wide: XmlWide) -> bool {
+    match wide {
+        XmlWide::Utf16Le(_) => {
+            let mut i = 0;
+            while i + 2 <= body.len() {
+                let u = u16::from_le_bytes([body[i], body[i + 1]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 2;
+                    continue;
+                }
+                return u == u16::from(b'<')
+                    || (body.len() >= 4
+                        && body[..body.len().min(16)]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .all(|c| c[1] == 0));
+            }
+            false
+        }
+        XmlWide::Utf16Be(_) => {
+            let mut i = 0;
+            while i + 2 <= body.len() {
+                let u = u16::from_be_bytes([body[i], body[i + 1]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 2;
+                    continue;
+                }
+                return u == u16::from(b'<')
+                    || (body.len() >= 4
+                        && body[..body.len().min(16)]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] == 0));
+            }
+            false
+        }
+        XmlWide::Utf32Le(_) => {
+            let mut i = 0;
+            while i + 4 <= body.len() {
+                let u = u32::from_le_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 4;
+                    continue;
+                }
+                return u == u32::from(b'<');
+            }
+            false
+        }
+        XmlWide::Utf32Be(_) => {
+            let mut i = 0;
+            while i + 4 <= body.len() {
+                let u = u32::from_be_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 4;
+                    continue;
+                }
+                return u == u32::from(b'<');
+            }
+            false
+        }
+        XmlWide::Utf32Order2143 | XmlWide::Utf32Order3412 => true,
+    }
+}
+
+fn detect_xml_wide_encoding(body: &[u8], content_types: &[String]) -> Option<XmlWide> {
+    match body {
+        [0xFF, 0xFE, 0x00, 0x00, ..] => Some(XmlWide::Utf32Le(4)),
+        [0x00, 0x00, 0xFE, 0xFF, ..] => Some(XmlWide::Utf32Be(4)),
+        [0, 0, 0, 0x3c, ..] => Some(XmlWide::Utf32Be(0)),
+        [0x3c, 0, 0, 0, ..] => Some(XmlWide::Utf32Le(0)),
+        [0, 0, 0x3c, 0, ..] => Some(XmlWide::Utf32Order2143),
+        [0, 0x3c, 0, 0, ..] => Some(XmlWide::Utf32Order3412),
+        [0xfe, 0xff, ..] => Some(XmlWide::Utf16Be(2)),
+        [0xff, 0xfe, ..] => Some(XmlWide::Utf16Le(2)),
+        [0, 0x3c, 0, b, ..] if is_xml_after_lt(*b) => Some(XmlWide::Utf16Be(0)),
+        [0x3c, 0, b, 0, ..] if is_xml_after_lt(*b) => Some(XmlWide::Utf16Le(0)),
+        _ => wide_from_content_types(content_types).filter(|&w| wide_matches_body(body, w)),
+    }
+}
+
+/// Decoded UTF-8 bytes of a UTF-16/UTF-32 XML body plus per-byte raw spans.
+pub(crate) type WideXmlDecoded = (Vec<u8>, Vec<(usize, usize)>);
+
+/// Decode a UTF-16 or UCS-4/UTF-32 XML body into UTF-8 along with the raw byte
+/// range `(start, end)` for every output UTF-8 byte so both `parse_xml_body`
+/// and audit redaction (`mask_xml_args` / `sanitiseMatched`) share the exact
+/// same wide-encoding detection and decoding logic. Single-pass `O(N)`.
+pub(crate) fn decode_xml_wide_with_spans(
+    body: &[u8],
+    content_types: &[String],
+) -> Option<WideXmlDecoded> {
+    let mode = detect_xml_wide_encoding(body, content_types)?;
+    let mut decoded = Vec::with_capacity(body.len());
+    let mut spans = Vec::with_capacity(body.len());
+    let mut push_char = |ch: char, start: usize, end: usize| {
+        let mut buf = [0u8; 4];
+        for &b in ch.encode_utf8(&mut buf).as_bytes() {
+            decoded.push(b);
+            spans.push((start, end));
+        }
+    };
+    match mode {
+        XmlWide::Utf16Le(skip) | XmlWide::Utf16Be(skip) => {
+            let le = matches!(mode, XmlWide::Utf16Le(_));
+            let mut i = skip;
+            while i + 2 <= body.len() {
+                let u = if le {
+                    u16::from_le_bytes([body[i], body[i + 1]])
+                } else {
+                    u16::from_be_bytes([body[i], body[i + 1]])
+                };
+                if (0xD800..=0xDBFF).contains(&u) && i + 4 <= body.len() {
+                    let low = if le {
+                        u16::from_le_bytes([body[i + 2], body[i + 3]])
+                    } else {
+                        u16::from_be_bytes([body[i + 2], body[i + 3]])
+                    };
+                    if (0xDC00..=0xDFFF).contains(&low) {
+                        let cp =
+                            0x10000 + ((u32::from(u) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                        push_char(char::from_u32(cp).unwrap_or('\u{FFFD}'), i, i + 4);
+                        i += 4;
+                        continue;
+                    }
+                }
+                push_char(char::from_u32(u32::from(u)).unwrap_or('\u{FFFD}'), i, i + 2);
+                i += 2;
+            }
+        }
+        XmlWide::Utf32Le(skip) | XmlWide::Utf32Be(skip) => {
+            let le = matches!(mode, XmlWide::Utf32Le(_));
+            let mut i = skip;
+            while i + 4 <= body.len() {
+                let code = if le {
+                    u32::from_le_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]])
+                } else {
+                    u32::from_be_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]])
+                };
+                push_char(char::from_u32(code).unwrap_or('\u{FFFD}'), i, i + 4);
+                i += 4;
+            }
+        }
+        XmlWide::Utf32Order2143 => {
+            let mut i = 0;
+            while i + 4 <= body.len() {
+                let code = u32::from_be_bytes([body[i + 1], body[i], body[i + 3], body[i + 2]]);
+                push_char(char::from_u32(code).unwrap_or('\u{FFFD}'), i, i + 4);
+                i += 4;
+            }
+        }
+        XmlWide::Utf32Order3412 => {
+            let mut i = 0;
+            while i + 4 <= body.len() {
+                let code = u32::from_be_bytes([body[i + 2], body[i + 3], body[i], body[i + 1]]);
+                push_char(char::from_u32(code).unwrap_or('\u{FFFD}'), i, i + 4);
+                i += 4;
+            }
+        }
+    }
+    Some((decoded, spans))
+}
+
 /// Decode a UTF-16 or UCS-4/UTF-32 XML body into UTF-8 so content rules can
 /// inspect its elements and attributes even though `REQBODY_ERROR` is still
 /// set for the non-ASCII-compatible encoding. Single-pass `O(N)`.
-fn decode_xml_utf16_or_ucs4(body: &[u8]) -> Option<Vec<u8>> {
-    enum Wide {
-        Utf32Le(usize),
-        Utf32Be(usize),
-        Utf32Order2143,
-        Utf32Order3412,
-        Utf16Le(usize),
-        Utf16Be(usize),
-    }
-    let mode = match body {
-        [0xFF, 0xFE, 0x00, 0x00, ..] => Wide::Utf32Le(4),
-        [0x00, 0x00, 0xFE, 0xFF, ..] => Wide::Utf32Be(4),
-        [0, 0, 0, 0x3c, ..] => Wide::Utf32Be(0),
-        [0x3c, 0, 0, 0, ..] => Wide::Utf32Le(0),
-        [0, 0, 0x3c, 0, ..] => Wide::Utf32Order2143,
-        [0, 0x3c, 0, 0, ..] => Wide::Utf32Order3412,
-        [0xfe, 0xff, ..] => Wide::Utf16Be(2),
-        [0xff, 0xfe, ..] => Wide::Utf16Le(2),
-        [0, 0x3c, 0, 0x3f, ..] => Wide::Utf16Be(0),
-        [0x3c, 0, 0x3f, 0, ..] => Wide::Utf16Le(0),
-        _ => return None,
-    };
-    let mut out = String::with_capacity(body.len());
-    match mode {
-        Wide::Utf16Le(skip) | Wide::Utf16Be(skip) => {
-            let le = matches!(mode, Wide::Utf16Le(_));
-            let units = body[skip..].as_chunks::<2>().0.iter().map(|c| {
-                if le {
-                    u16::from_le_bytes(*c)
-                } else {
-                    u16::from_be_bytes(*c)
-                }
-            });
-            for ch in char::decode_utf16(units) {
-                out.push(ch.unwrap_or('\u{FFFD}'));
-            }
-        }
-        Wide::Utf32Le(skip) | Wide::Utf32Be(skip) => {
-            let le = matches!(mode, Wide::Utf32Le(_));
-            for c in body[skip..].as_chunks::<4>().0 {
-                let code = if le {
-                    u32::from_le_bytes(*c)
-                } else {
-                    u32::from_be_bytes(*c)
-                };
-                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-            }
-        }
-        Wide::Utf32Order2143 => {
-            for c in body.as_chunks::<4>().0 {
-                let code = u32::from_be_bytes([c[1], c[0], c[3], c[2]]);
-                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-            }
-        }
-        Wide::Utf32Order3412 => {
-            for c in body.as_chunks::<4>().0 {
-                let code = u32::from_be_bytes([c[2], c[3], c[0], c[1]]);
-                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-            }
-        }
-    }
-    Some(out.into_bytes())
+fn decode_xml_utf16_or_ucs4(body: &[u8], content_types: &[String]) -> Option<Vec<u8>> {
+    decode_xml_wide_with_spans(body, content_types).map(|(decoded, _)| decoded)
 }
 
 /// Add a salvaged XML entry if it fits within `budget`; returns `false` when
@@ -1862,6 +2013,9 @@ fn salvage_xml_tail(
 ) {
     let mut pos = 0usize;
     let mut no_more_gt = false;
+    let mut no_more_comment_end = false;
+    let mut no_more_pi_end = false;
+    let mut no_more_decl_gt = false;
     while pos < tail.len() {
         if tail[pos] == b'<' && !no_more_gt {
             if tail[pos..].starts_with(b"<![CDATA[") {
@@ -1899,13 +2053,33 @@ fn salvage_xml_tail(
             }
             if tail[pos..].starts_with(b"<!--") {
                 pos += 4;
-                match find_subslice(&tail[pos..], b"-->") {
-                    Some(rel) => pos += rel + 3,
-                    None => break,
+                if !no_more_comment_end {
+                    match find_subslice(&tail[pos..], b"-->") {
+                        Some(rel) => pos += rel + 3,
+                        None => no_more_comment_end = true,
+                    }
                 }
                 continue;
             }
-            if tail[pos..].starts_with(b"<!") || tail[pos..].starts_with(b"<?") {
+            if tail[pos..].starts_with(b"<?") {
+                // XML 1.0 §2.6: Processing instructions end at `?>`, regardless
+                // of `[` or `"` / `'` characters inside the PI data. Never
+                // jump to EOF on an unclosed `<?` so subsequent elements remain
+                // salvaged, and guard against O(N^2) scans via `no_more_pi_end`.
+                pos += 2;
+                if !no_more_pi_end {
+                    match find_subslice(&tail[pos..], b"?>") {
+                        Some(rel) => pos += rel + 2,
+                        None => no_more_pi_end = true,
+                    }
+                }
+                continue;
+            }
+            if tail[pos..].starts_with(b"<!") {
+                if no_more_decl_gt {
+                    pos += 2;
+                    continue;
+                }
                 let mut i = pos + 2;
                 let mut quote: Option<u8> = None;
                 let mut bracket_depth = 0usize;
@@ -1930,7 +2104,10 @@ fn salvage_xml_tail(
                 }
                 match found {
                     Some(gt) => pos = gt + 1,
-                    None => break,
+                    None => {
+                        no_more_decl_gt = true;
+                        pos += 2;
+                    }
                 }
                 continue;
             }

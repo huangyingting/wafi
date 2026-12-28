@@ -493,6 +493,20 @@ fn issue126_malformed_body_salvage_is_linear_and_stack_safe() {
                 out
             }),
         ),
+        (
+            "malformed xml unclosed PI/comment/decl salvage (Pass-30 O(N))",
+            "application/xml",
+            Box::new(|sz| {
+                let mut out = Vec::with_capacity(sz + 64);
+                out.extend_from_slice(b"<a/><b>");
+                let chunk = b"<?<!--<!";
+                while out.len() < sz {
+                    out.extend_from_slice(chunk);
+                }
+                out.extend_from_slice(b"<q>val</q></b>");
+                out
+            }),
+        ),
     ];
     let sizes = if cfg!(debug_assertions) {
         [64_000usize, 256_000]

@@ -173,7 +173,7 @@ impl AuditSanitise {
                 mask_multipart_bodies_into(raw, &mut masked, &mp_cts, &matcher);
             }
             if run_xml {
-                let pass = mask_xml_args(raw, &matcher);
+                let pass = mask_xml_args(raw, content_types, &matcher);
                 merge_redaction_pass(&mut masked, raw, &pass);
             }
             if run_json {
@@ -194,11 +194,10 @@ impl AuditSanitise {
                 // Unrecognized or absent Content-Type: `transaction.rs`
                 // parses the body with `parse_form_body_with_limit(false)`
                 // into `ARGS_POST`, so run both JSON (when starting with
-                // `{`/`[`) and URL-encoded redaction independently over
-                // immutable `raw`.
-                let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-                let first_non_ws = trimmed.iter().find(|b| !b.is_ascii_whitespace()).copied();
-                if matches!(first_non_ws, Some(b'{' | b'[')) {
+                // `{`/`[` after lenient trivia/BOM/comments) and URL-encoded
+                // redaction independently over immutable `raw`.
+                let start = skip_json_trivia_lenient(raw, 0);
+                if matches!(raw.get(start), Some(b'{' | b'[')) {
                     let pass = mask_json_args(raw, &matcher);
                     merge_redaction_pass(&mut masked, raw, &pass);
                 }
@@ -212,7 +211,7 @@ impl AuditSanitise {
                 );
             }
         }
-        self.mask_matched_slices_in_place(raw, &mut masked);
+        self.mask_matched_slices_with_ct_in_place(raw, content_types, &mut masked);
         (masked, empty_positions)
     }
 
@@ -243,13 +242,12 @@ impl AuditSanitise {
         let mut masked = raw.to_vec();
         if !self.response_args.is_empty() {
             let matcher = SanitiseArgMatcher::new(&self.response_args);
-            let trimmed = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-            let first_non_ws = trimmed.iter().find(|b| !b.is_ascii_whitespace()).copied();
+            let start = skip_json_trivia_lenient(raw, 0);
             let looks_json = response_processor.eq_ignore_ascii_case("JSON")
                 || has_content_type_matching(response_content_types, |p| {
                     super::is_json_content_type(&super::media_type_essence(p))
                 })
-                || matches!(first_non_ws, Some(b'{' | b'['));
+                || matches!(raw.get(start), Some(b'{' | b'['));
             let looks_xml = response_processor.eq_ignore_ascii_case("XML")
                 || has_content_type_matching(response_content_types, |p| {
                     super::is_xml_content_type(&super::media_type_essence(p))
@@ -259,11 +257,11 @@ impl AuditSanitise {
                 merge_redaction_pass(&mut masked, raw, &pass);
             }
             if looks_xml {
-                let pass = mask_xml_args(raw, &matcher);
+                let pass = mask_xml_args(raw, response_content_types, &matcher);
                 merge_redaction_pass(&mut masked, raw, &pass);
             }
         }
-        self.mask_matched_slices_in_place(raw, &mut masked);
+        self.mask_matched_slices_with_ct_in_place(raw, response_content_types, &mut masked);
         masked
     }
 
@@ -367,11 +365,38 @@ impl AuditSanitise {
     }
 
     fn mask_matched_slices_in_place(&self, raw: &[u8], out: &mut [u8]) {
+        self.mask_matched_slices_with_ct_in_place(raw, &[], out);
+    }
+
+    fn mask_matched_slices_with_ct_in_place(
+        &self,
+        raw: &[u8],
+        content_types: &[String],
+        out: &mut [u8],
+    ) {
         if self.matched_values.is_empty() || raw.is_empty() || raw.len() != out.len() {
             return;
         }
         for (needle, keep_head, keep_tail) in &self.matched_values {
             mask_needle_in_bytes(raw, out, needle, *keep_head, *keep_tail);
+        }
+        if let Some((decoded, spans)) =
+            crate::variables::decode_xml_wide_with_spans(raw, content_types)
+        {
+            let mut wide_masked = decoded.clone();
+            for (needle, keep_head, keep_tail) in &self.matched_values {
+                mask_needle_in_bytes(&decoded, &mut wide_masked, needle, *keep_head, *keep_tail);
+            }
+            let out_len = out.len();
+            for (idx, (&orig, &m)) in decoded.iter().zip(wide_masked.iter()).enumerate() {
+                if m != orig {
+                    if let Some(&(rs, re)) = spans.get(idx) {
+                        for b in &mut out[rs..re.min(out_len)] {
+                            *b = b'*';
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1121,7 +1146,32 @@ fn decode_json_escapes_with_spans(raw: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) 
                         }
                     }
                 }
-                _ => {}
+                b'x' if i + 4 <= raw.len() => {
+                    if let (Some(h), Some(l)) = (hex_val(raw[i + 2]), hex_val(raw[i + 3])) {
+                        decoded.push((h << 4) | l);
+                        spans.push((start, i + 4));
+                        i += 4;
+                        continue;
+                    }
+                }
+                b'\'' => {
+                    decoded.push(b'\'');
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                b'0' => {
+                    decoded.push(0);
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
+                other => {
+                    decoded.push(other);
+                    spans.push((start, i + 2));
+                    i += 2;
+                    continue;
+                }
             }
         }
         decoded.push(raw[i]);
@@ -7424,9 +7474,81 @@ fn build_xml_suffix(
     out
 }
 
-/// Mask text content, CDATA, and attribute values for targeted element or
-/// attribute names in an XML body in strict `O(N)` amortized time.
-fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
+/// Mask text content, CDATA, and quoted or unquoted attribute values for
+/// targeted element or attribute names in an XML body (UTF-8/ASCII as well as
+/// UTF-16 and UTF-32/UCS-4 wide encodings) in strict `O(N)` amortized time,
+/// preserving `out.len() == raw.len()`.
+fn mask_xml_args(raw: &[u8], content_types: &[String], matcher: &SanitiseArgMatcher) -> Vec<u8> {
+    if matcher.is_empty() || raw.is_empty() {
+        return raw.to_vec();
+    }
+    if let Some((decoded, spans)) = crate::variables::decode_xml_wide_with_spans(raw, content_types)
+    {
+        let masked_decoded = mask_xml_args_ascii(&decoded, matcher);
+        let mut out = raw.to_vec();
+        let out_len = out.len();
+        for (idx, (&orig, &m)) in decoded.iter().zip(masked_decoded.iter()).enumerate() {
+            if m != orig {
+                if let Some(&(rs, re)) = spans.get(idx) {
+                    for b in &mut out[rs..re.min(out_len)] {
+                        *b = b'*';
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    mask_xml_args_ascii(raw, matcher)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn xml_attr_matches(
+    elem_masked: bool,
+    attr_name: &str,
+    attr_local: &str,
+    full_tag: &str,
+    local_tag: &str,
+    prefixed_ancestors: usize,
+    stack: &[(String, String, bool)],
+    matcher: &SanitiseArgMatcher,
+    max_bytes: usize,
+) -> bool {
+    let mut attr_matched = elem_masked;
+    if !attr_matched && attr_local.len() <= max_bytes {
+        attr_matched = matcher.matches(attr_local)
+            || (attr_local.len() < max_bytes && matcher.matches(&format!("@{attr_local}")));
+    }
+    if !attr_matched && attr_name != attr_local && attr_name.len() <= max_bytes {
+        attr_matched = matcher.matches(attr_name)
+            || (attr_name.len() < max_bytes && matcher.matches(&format!("@{attr_name}")));
+    }
+    if !attr_matched && matcher.max_dots > 0 {
+        if local_tag.len() + 1 + attr_local.len() <= max_bytes {
+            let p1 = build_xml_suffix(stack, false, &[local_tag, attr_local], matcher);
+            attr_matched = !p1.is_empty() && matcher.matches(&p1);
+            if !attr_matched && local_tag.len() + 2 + attr_local.len() <= max_bytes {
+                let at_attr = format!("@{attr_local}");
+                let p2 = build_xml_suffix(stack, false, &[local_tag, &at_attr], matcher);
+                attr_matched = !p2.is_empty() && matcher.matches(&p2);
+            }
+        }
+        if !attr_matched
+            && (prefixed_ancestors > 0 || full_tag != local_tag || attr_name != attr_local)
+            && full_tag.len() + 1 + attr_name.len() <= max_bytes
+        {
+            let p1 = build_xml_suffix(stack, true, &[full_tag, attr_name], matcher);
+            attr_matched = !p1.is_empty() && matcher.matches(&p1);
+            if !attr_matched && full_tag.len() + 2 + attr_name.len() <= max_bytes {
+                let at_attr = format!("@{attr_name}");
+                let p2 = build_xml_suffix(stack, true, &[full_tag, &at_attr], matcher);
+                attr_matched = !p2.is_empty() && matcher.matches(&p2);
+            }
+        }
+    }
+    attr_matched
+}
+
+fn mask_xml_args_ascii(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
     if matcher.is_empty() || raw.is_empty() {
         return raw.to_vec();
     }
@@ -7443,6 +7565,7 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
     // scanning `stack` in `O(1)` (preventing `O(N^2)` DoS on `<a>*N + </b>*N`).
     let mut tag_counts: HashMap<String, usize> = HashMap::new();
     let max_bytes = matcher.max_raw_suffix_bytes();
+    let is_xml_ws = |b: u8| b.is_ascii_whitespace() || b == 0;
     let mut i = 0;
     while i < out.len() {
         if out[i] == b'<' {
@@ -7507,7 +7630,8 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
             let is_close = out.get(i + 1) == Some(&b'/');
             let name_start = if is_close { i + 2 } else { i + 1 };
             let mut j = name_start;
-            while j < out.len() && !matches!(out[j], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+            while j < out.len() && !matches!(out[j], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | 0)
+            {
                 j += 1;
             }
             let full_tag = fold_key(&String::from_utf8_lossy(&out[name_start..j]));
@@ -7516,7 +7640,8 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
                 .map_or(full_tag.as_str(), |(_, local)| local)
                 .to_string();
 
-            // Scan tag interior up to `>`, masking matching attribute values.
+            // Scan tag interior up to `>`, masking matching attribute values
+            // (both quoted and unquoted, matching `salvage_xml_attributes`).
             let mut tag_end = j;
             let mut self_closing = false;
             let parent_masked = stack.last().is_some_and(|(_, _, masked)| *masked);
@@ -7539,12 +7664,12 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
                         && matcher.matches(&full_elem_path)));
 
             while tag_end < out.len() && out[tag_end] != b'>' {
-                if !is_close && !out[tag_end].is_ascii_whitespace() && out[tag_end] != b'/' {
+                if !is_close && !is_xml_ws(out[tag_end]) && out[tag_end] != b'/' {
                     let attr_start = tag_end;
                     while tag_end < out.len()
                         && !matches!(
                             out[tag_end],
-                            b'=' | b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'
+                            b'=' | b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | 0
                         )
                     {
                         tag_end += 1;
@@ -7553,87 +7678,64 @@ fn mask_xml_args(raw: &[u8], matcher: &SanitiseArgMatcher) -> Vec<u8> {
                     let attr_local = attr_name
                         .rsplit_once(':')
                         .map_or(attr_name.as_str(), |(_, local)| local);
-                    while tag_end < out.len() && out[tag_end].is_ascii_whitespace() {
+                    while tag_end < out.len() && is_xml_ws(out[tag_end]) {
                         tag_end += 1;
                     }
                     if out.get(tag_end) == Some(&b'=') {
                         tag_end += 1;
-                        while tag_end < out.len() && out[tag_end].is_ascii_whitespace() {
+                        while tag_end < out.len() && is_xml_ws(out[tag_end]) {
                             tag_end += 1;
                         }
                         if let Some(&q) = out.get(tag_end).filter(|&&c| c == b'"' || c == b'\'') {
                             let val_start = tag_end + 1;
                             let val_end = wafi_common::find::byte(q, &out[val_start..])
                                 .map_or(out.len(), |rel| val_start + rel);
-                            let mut attr_matched = elem_masked;
-                            if !attr_matched && attr_local.len() <= max_bytes {
-                                attr_matched = matcher.matches(attr_local)
-                                    || (attr_local.len() < max_bytes
-                                        && matcher.matches(&format!("@{attr_local}")));
-                            }
-                            if !attr_matched
-                                && attr_name != attr_local
-                                && attr_name.len() <= max_bytes
-                            {
-                                attr_matched = matcher.matches(&attr_name)
-                                    || (attr_name.len() < max_bytes
-                                        && matcher.matches(&format!("@{attr_name}")));
-                            }
-                            if !attr_matched && matcher.max_dots > 0 {
-                                if local_tag.len() + 1 + attr_local.len() <= max_bytes {
-                                    let p1 = build_xml_suffix(
-                                        &stack,
-                                        false,
-                                        &[&local_tag, attr_local],
-                                        matcher,
-                                    );
-                                    attr_matched = !p1.is_empty() && matcher.matches(&p1);
-                                    if !attr_matched
-                                        && local_tag.len() + 2 + attr_local.len() <= max_bytes
-                                    {
-                                        let at_attr = format!("@{attr_local}");
-                                        let p2 = build_xml_suffix(
-                                            &stack,
-                                            false,
-                                            &[&local_tag, &at_attr],
-                                            matcher,
-                                        );
-                                        attr_matched = !p2.is_empty() && matcher.matches(&p2);
-                                    }
-                                }
-                                if !attr_matched
-                                    && (prefixed_ancestors > 0
-                                        || full_tag != local_tag
-                                        || attr_name != attr_local)
-                                    && full_tag.len() + 1 + attr_name.len() <= max_bytes
-                                {
-                                    let p1 = build_xml_suffix(
-                                        &stack,
-                                        true,
-                                        &[&full_tag, &attr_name],
-                                        matcher,
-                                    );
-                                    attr_matched = !p1.is_empty() && matcher.matches(&p1);
-                                    if !attr_matched
-                                        && full_tag.len() + 2 + attr_name.len() <= max_bytes
-                                    {
-                                        let at_attr = format!("@{attr_name}");
-                                        let p2 = build_xml_suffix(
-                                            &stack,
-                                            true,
-                                            &[&full_tag, &at_attr],
-                                            matcher,
-                                        );
-                                        attr_matched = !p2.is_empty() && matcher.matches(&p2);
-                                    }
-                                }
-                            }
-                            if attr_matched {
+                            if xml_attr_matches(
+                                elem_masked,
+                                &attr_name,
+                                attr_local,
+                                &full_tag,
+                                &local_tag,
+                                prefixed_ancestors,
+                                &stack,
+                                matcher,
+                                max_bytes,
+                            ) {
                                 for b in &mut out[val_start..val_end] {
                                     *b = b'*';
                                 }
                             }
                             tag_end = (val_end + 1).min(out.len());
+                            continue;
+                        } else if tag_end < out.len() && out[tag_end] != b'>' {
+                            // Unquoted attribute value (`<req password=SECRET/>`),
+                            // matching `salvage_xml_attributes`. Stop before `/>`
+                            // so `self_closing` is still detected.
+                            let val_start = tag_end;
+                            while tag_end < out.len()
+                                && !is_xml_ws(out[tag_end])
+                                && out[tag_end] != b'>'
+                                && !(out[tag_end] == b'/' && out.get(tag_end + 1) == Some(&b'>'))
+                            {
+                                tag_end += 1;
+                            }
+                            if tag_end > val_start
+                                && xml_attr_matches(
+                                    elem_masked,
+                                    &attr_name,
+                                    attr_local,
+                                    &full_tag,
+                                    &local_tag,
+                                    prefixed_ancestors,
+                                    &stack,
+                                    matcher,
+                                    max_bytes,
+                                )
+                            {
+                                for b in &mut out[val_start..tag_end] {
+                                    *b = b'*';
+                                }
+                            }
                             continue;
                         }
                     }
@@ -8018,8 +8120,12 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                 }
                 i += 1;
             }
-            b'"' => {
-                let Some(key_end) = find_json_string_end(out, i + 1) else {
+            b'"' | b'\'' => {
+                let quote = out[i];
+                let expecting_key = !in_array && pending_key.is_none();
+                let Some((key_end, after_str)) =
+                    find_lenient_json_string_end(out, i + 1, quote, expecting_key)
+                else {
                     if in_array
                         && (matches_flat_v1_suffix(
                             &frames,
@@ -8035,14 +8141,27 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                     }
                     break;
                 };
-                let after_key = skip_json_ws(out, key_end + 1);
+                let after_key = skip_json_trivia_lenient(out, after_str);
                 if out.get(after_key) == Some(&b':') {
                     let key_raw: std::rc::Rc<str> =
-                        std::rc::Rc::from(unescape_json_string(&out[i + 1..key_end]));
+                        std::rc::Rc::from(fold_key(&unescape_json_string(&out[i + 1..key_end])));
                     let leaf_matched = matcher.matches(&key_raw);
+                    let nul_matched = !leaf_matched
+                        && wafi_common::find::byte(0, key_raw.as_bytes()).is_some_and(|nul_pos| {
+                            let prefix = &key_raw[..nul_pos];
+                            matcher.matches(prefix)
+                                || matches_flat_v1_suffix(
+                                    &frames,
+                                    last_named,
+                                    Some(prefix),
+                                    matcher,
+                                    &mut scratch,
+                                )
+                        });
                     v2.current = Some(std::rc::Rc::clone(&key_raw));
-                    let val_start = skip_json_ws(out, after_key + 1);
+                    let val_start = skip_json_trivia_lenient(out, after_key + 1);
                     if (leaf_matched
+                        || nul_matched
                         || matches_flat_v1_suffix(
                             &frames,
                             last_named,
@@ -8070,10 +8189,16 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                     }
                 }
                 pending_key = None;
-                i = key_end + 1;
+                i = after_str;
             }
-            b' ' | b'\t' | b'\r' | b'\n' | b':' => {
+            b'/' if out.get(i + 1).is_some_and(|&c| c == b'/' || c == b'*') => {
+                i = skip_json_trivia_lenient(out, i);
+            }
+            b if b <= 0x20 || b == b':' => {
                 i += 1;
+            }
+            0xEF if out[i..].starts_with(&[0xEF, 0xBB, 0xBF]) => {
+                i += 3;
             }
             _ => {
                 if in_array
@@ -8086,21 +8211,42 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
                 }
                 let start = i;
                 while i < out.len()
+                    && out[i] > 0x20
                     && !matches!(
                         out[i],
-                        b',' | b'}'
-                            | b']'
-                            | b'{'
-                            | b'['
-                            | b'"'
-                            | b':'
-                            | b' '
-                            | b'\t'
-                            | b'\r'
-                            | b'\n'
+                        b',' | b'}' | b']' | b'{' | b'[' | b'"' | b'\'' | b':'
                     )
+                    && !(out[i] == b'/' && out.get(i + 1).is_some_and(|&c| c == b'/' || c == b'*'))
                 {
                     i += 1;
+                }
+                // Unquoted object key (`{password:"SECRET"}`), matching
+                // `json.rs::salvage_json_tail`.
+                let after_tok = skip_json_trivia_lenient(out, i);
+                if i > start && out.get(after_tok) == Some(&b':') {
+                    let key_raw: std::rc::Rc<str> =
+                        std::rc::Rc::from(fold_key(&String::from_utf8_lossy(&out[start..i])));
+                    let leaf_matched = matcher.matches(&key_raw);
+                    v2.current = Some(std::rc::Rc::clone(&key_raw));
+                    let val_start = skip_json_trivia_lenient(out, after_tok + 1);
+                    if (leaf_matched
+                        || matches_flat_v1_suffix(
+                            &frames,
+                            last_named,
+                            Some(&key_raw),
+                            matcher,
+                            &mut scratch,
+                        )
+                        || matches_flat_v2_suffix(&v2, matcher, &mut scratch))
+                        && val_start < out.len()
+                    {
+                        i = mask_json_value_flat(out, val_start);
+                        pending_key = None;
+                        continue;
+                    }
+                    pending_key = Some(key_raw);
+                    i = val_start;
+                    continue;
                 }
                 if i == start {
                     i += 1;
@@ -8110,16 +8256,18 @@ fn mask_json_flat_fallback(out: &mut [u8], mut i: usize, matcher: &SanitiseArgMa
     }
 }
 
-/// Mask a single JSON value (string, primitive, or balanced `{...}`/`[...]`)
+/// Mask a single JSON value (double- or single-quoted string, primitive, or
+/// balanced `{...}`/`[...]`, tolerating JSON5/lenient comments and NUL trivia)
 /// iteratively with O(1) stack depth.
 fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
+    let start = skip_json_trivia_lenient(out, start);
     match out.get(start).copied() {
-        Some(b'"') => match find_json_string_end(out, start + 1) {
-            Some(end) => {
+        Some(q @ (b'"' | b'\'')) => match find_lenient_json_string_end(out, start + 1, q, false) {
+            Some((end, after)) => {
                 for slot in &mut out[start + 1..end] {
                     *slot = b'*';
                 }
-                end + 1
+                after
             }
             None => {
                 for slot in &mut out[start + 1..] {
@@ -8130,53 +8278,76 @@ fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
         },
         Some(b'{' | b'[') => {
             let mut depth = 0usize;
+            let mut after_colon = false;
             let mut i = start;
             while i < out.len() {
                 match out[i] {
-                    b'"' => match find_json_string_end(out, i + 1) {
-                        Some(end) => {
-                            let after = skip_json_ws(out, end + 1);
-                            let is_obj_key = out.get(after) == Some(&b':');
-                            if !is_obj_key {
-                                for slot in &mut out[i + 1..end] {
+                    q @ (b'"' | b'\'') => {
+                        match find_lenient_json_string_end(out, i + 1, q, !after_colon) {
+                            Some((end, after_str)) => {
+                                let after = skip_json_trivia_lenient(out, after_str);
+                                let is_obj_key = !after_colon && out.get(after) == Some(&b':');
+                                if !is_obj_key {
+                                    for slot in &mut out[i + 1..end] {
+                                        *slot = b'*';
+                                    }
+                                    after_colon = false;
+                                }
+                                i = after_str;
+                            }
+                            None => {
+                                for slot in &mut out[i + 1..] {
                                     *slot = b'*';
                                 }
+                                return out.len();
                             }
-                            i = end + 1;
                         }
-                        None => {
-                            for slot in &mut out[i + 1..] {
-                                *slot = b'*';
-                            }
-                            return out.len();
-                        }
-                    },
+                    }
+                    b'/' if out.get(i + 1).is_some_and(|&c| c == b'/' || c == b'*') => {
+                        i = skip_json_trivia_lenient(out, i);
+                    }
                     b'{' | b'[' => {
                         depth += 1;
+                        after_colon = false;
                         i += 1;
                     }
                     b'}' | b']' => {
                         depth = depth.saturating_sub(1);
+                        after_colon = false;
                         i += 1;
                         if depth == 0 {
                             return i;
                         }
                     }
-                    b',' | b':' | b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                    b':' => {
+                        after_colon = true;
+                        i += 1;
+                    }
+                    b',' => {
+                        after_colon = false;
+                        i += 1;
+                    }
+                    b if b <= 0x20 => i += 1,
+                    0xEF if out[i..].starts_with(&[0xEF, 0xBB, 0xBF]) => i += 3,
                     _ => {
                         let mut end = i;
                         while end < out.len()
-                            && !matches!(
-                                out[end],
-                                b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
-                            )
+                            && out[end] > 0x20
+                            && !matches!(out[end], b',' | b'}' | b']' | b':')
+                            && !(out[end] == b'/'
+                                && out.get(end + 1).is_some_and(|&c| c == b'/' || c == b'*'))
                         {
                             end += 1;
                         }
-                        for slot in &mut out[i..end] {
-                            *slot = b'*';
+                        let after = skip_json_trivia_lenient(out, end);
+                        let is_unquoted_key = !after_colon && out.get(after) == Some(&b':');
+                        if !is_unquoted_key {
+                            for slot in &mut out[i..end] {
+                                *slot = b'*';
+                            }
+                            after_colon = false;
                         }
-                        i = end;
+                        i = if end == i { i + 1 } else { end };
                     }
                 }
             }
@@ -8185,7 +8356,9 @@ fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
         Some(_) => {
             let mut end = start;
             while end < out.len()
-                && !matches!(out[end], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                && out[end] > 0x20
+                && !matches!(out[end], b',' | b'}' | b']')
+                && !(out[end] == b'/' && out.get(end + 1).is_some_and(|&c| c == b'/' || c == b'*'))
             {
                 end += 1;
             }
@@ -8196,6 +8369,90 @@ fn mask_json_value_flat(out: &mut [u8], start: usize) -> usize {
         }
         None => start,
     }
+}
+
+/// Skip ASCII whitespace, control bytes (`<= 0x20`, including NUL), UTF-8 BOM,
+/// and `//` or `/* ... */` comments in strict `O(N)` time, matching
+/// `variables/json.rs::skip_json_trivia`.
+fn skip_json_trivia_lenient(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b <= 0x20 {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(&[0xEF, 0xBB, 0xBF]) {
+            i += 3;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
+                continue;
+            }
+        }
+        break;
+    }
+    i
+}
+
+/// Locate the end of a double- or single-quoted JSON string starting at
+/// `start` (the first byte inside the quote). Returns `(content_end, next_pos)`.
+/// When `in_key` is true, also accepts a raw NUL byte followed by optional
+/// trivia and `:` (matching `variables/json.rs::parse_lenient_json_string` for
+/// `"password\x00:"SECRET"`) in strict `O(N)` time.
+fn find_lenient_json_string_end(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    in_key: bool,
+) -> Option<(usize, usize)> {
+    let mut i = start;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == quote {
+            return Some((i, i + 1));
+        }
+        if in_key && b == 0 {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] <= 0x20 {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b':') {
+                return Some((i, j));
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 
 fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
@@ -8366,7 +8623,7 @@ fn mask_json_value(
             v2.end();
             res
         }
-        _ => {
+        b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => {
             let mut end = i;
             while end < out.len()
                 && !matches!(out[end], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
@@ -8380,6 +8637,7 @@ fn mask_json_value(
             }
             Some(end)
         }
+        _ => None,
     }
 }
 
