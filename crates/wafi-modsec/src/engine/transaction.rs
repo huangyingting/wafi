@@ -951,8 +951,13 @@ impl Transaction {
             self.request.parse_form_body_with_limit(true);
             self.request.body_processor = "URLENCODED".to_string();
         } else {
+            // No processor takes this type. Parsing it as a form anyway
+            // (`SecRequestBodyUnknownArgs On`) inspects an attack sent under
+            // a type the application parses regardless; v3 leaves ARGS empty.
             self.request.body_processor.clear();
-            self.request.parse_form_body_with_limit(false);
+            if self.ruleset.body_config().unknown_body_args {
+                self.request.parse_form_body_with_limit(false);
+            }
         }
 
         // Enforce REQBODY_ERROR uniformly across all non-multipart branches

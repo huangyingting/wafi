@@ -27,6 +27,9 @@ pub struct BodyConfig {
     pub xml_args: XmlArgsMode,
     /// `SecRequestBodyVariable`: true for `Always`, false for `Processor`.
     pub request_body_variable_always: bool,
+    /// `SecRequestBodyUnknownArgs`: a body no processor takes is parsed as
+    /// a form into `ARGS` (`On`, the default).
+    pub unknown_body_args: bool,
     /// `SecJsonArgNames V2`: ModSecurity v2's JSON argument names.
     pub json_v2_names: bool,
     /// `SecArgumentsLimit` and `SecRequestBodyNoFilesLimit`.
@@ -47,6 +50,7 @@ impl Default for BodyConfig {
             response_mime_types: Vec::new(),
             xml_args: XmlArgsMode::Off,
             request_body_variable_always: true,
+            unknown_body_args: true,
             json_v2_names: false,
             limits: crate::variables::BodyLimits::default(),
             uploads: Default::default(),

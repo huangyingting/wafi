@@ -622,6 +622,9 @@ impl CompiledRuleset {
                 Directive::SecRequestBodyVariable(always) => {
                     ruleset.body_config.request_body_variable_always = always
                 }
+                Directive::SecRequestBodyUnknownArgs(on) => {
+                    ruleset.body_config.unknown_body_args = on
+                }
                 Directive::SecRule(rule) => {
                     // A chained rule inherits the phase of its chain starter
                     // unless it explicitly declares a different phase (which

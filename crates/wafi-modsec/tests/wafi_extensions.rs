@@ -1,6 +1,7 @@
 //! Behaviour WaFi added or changed in its copy of the engine (WAFI.md):
 //! REQBODY_PROCESSOR at header time, `ctl:requestBodyProcessor` taking effect
-//! at once, `SecRequestBodyVariable` and `SecJsonArgNames`.
+//! at once, `SecRequestBodyVariable`, `SecJsonArgNames` and
+//! `SecRequestBodyUnknownArgs`.
 
 use wafi_modsec::ModSecurity;
 
@@ -103,14 +104,51 @@ fn json_argument_names() {
 }
 
 #[test]
+fn unknown_body_arguments() {
+    let rules = r#"
+        SecRule ARGS:k "@streq secret" "id:1,phase:2,pass,log"
+        SecRule ARGS_NAMES "@rx [\n\r]" "id:2,phase:2,pass,log"
+        SecRule REQUEST_BODY "@contains secret" "id:3,phase:2,pass,log"
+    "#;
+    let body = "line one\nk=secret\n";
+    // Default (On): a body no processor takes is still parsed as a form,
+    // newline and all, so an attack in it reaches the ARGS rules.
+    let on = run(rules, Some("text/plain"), body);
+    assert!(has(&on, "2") && has(&on, "3"), "{on:?}");
+    assert_eq!(
+        on,
+        run(
+            &format!("SecRequestBodyUnknownArgs On\n{rules}"),
+            Some("text/plain"),
+            body
+        )
+    );
+    assert!(has(&run(rules, Some("text/plain"), "k=secret"), "1"));
+    // Off: as libmodsecurity v3, ARGS stays empty; REQUEST_BODY still has it.
+    let off = format!("SecRequestBodyUnknownArgs Off\n{rules}");
+    assert_eq!(run(&off, Some("text/plain"), body), ["3"]);
+    assert_eq!(run(&off, None, "k=secret"), ["3"]);
+    // Types with a processor are not affected.
+    assert!(has(
+        &run(&off, Some("application/x-www-form-urlencoded"), "k=secret"),
+        "1"
+    ));
+}
+
+#[test]
 fn directive_values_are_checked() {
-    for bad in ["SecRequestBodyVariable Sometimes", "SecJsonArgNames V4"] {
+    for bad in [
+        "SecRequestBodyVariable Sometimes",
+        "SecJsonArgNames V4",
+        "SecRequestBodyUnknownArgs Maybe",
+    ] {
         assert!(ModSecurity::from_string(bad).is_err(), "{bad}");
     }
     for good in [
         "SecRequestBodyVariable always",
         "SecRequestBodyVariable Processor",
         "SecJsonArgNames v2",
+        "SecRequestBodyUnknownArgs off",
     ] {
         assert!(ModSecurity::from_string(good).is_ok(), "{good}");
     }

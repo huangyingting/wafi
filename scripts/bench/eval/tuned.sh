@@ -13,6 +13,9 @@
 # here (idempotent), next to the -waf ones. Only the -tuned variants run
 # (the -waf ones are the blazehttp and gotestwaf scenarios'); LEVELS="waf
 # tuned" runs both, for a run without those scenarios.
+# wafi also runs -tunedv3: the tuned profile with SecRequestBodyUnknownArgs
+# Off, so a body no processor takes (text/plain, x-ndjson) fills no ARGS,
+# as in libmodsecurity v3 (WaFi's default parses it, fail-closed).
 #
 #   [RIG=7] [OUT=dir] [LEVELS=tuned] tuned.sh [engine...]   (default: wafi nginx)
 set -uo pipefail
@@ -25,13 +28,17 @@ rig_up
 TUNED="SecAction \"id:900007,phase:1,nolog,pass,setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT| |PATCH| |DELETE|',setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json| |text/plain| |application/x-ndjson| |application/graphql|'\""
 printf -v make 'sudo sh -c %q' "awk -v t=$(printf %q "$TUNED") '/^Include .*crs-setup/ { print t } { print }' /etc/bench/waf.conf > /etc/bench/waf-tuned.conf
 sed 's|/etc/bench/waf.conf|/etc/bench/waf-tuned.conf|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-tuned.toml
+{ echo 'SecRequestBodyUnknownArgs Off'; cat /etc/bench/waf-tuned.conf; } > /etc/bench/waf-tunedv3.conf
+sed 's|/etc/bench/waf.conf|/etc/bench/waf-tunedv3.conf|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-tunedv3.toml
 sed 's|/etc/bench/waf.conf|/etc/bench/waf-tuned.conf|' /etc/bench/nginx-waf.conf > /etc/bench/nginx-tuned.conf
-wafi-gateway check --config /etc/bench/wafi-tuned.toml > /dev/null && nginx -t -c /etc/bench/nginx-tuned.conf 2> /dev/null"
+wafi-gateway check --config /etc/bench/wafi-tuned.toml > /dev/null &&
+wafi-gateway check --config /etc/bench/wafi-tunedv3.toml > /dev/null && nginx -t -c /etc/bench/nginx-tuned.conf 2> /dev/null"
 ssh -n "$PROXY" "$make" || { echo "could not make the tuned variants" >&2; exit 1; }
 LEVELS=${LEVELS:-tuned}
 VARIANTS=()
 for engine in "${ENGINES[@]}"; do
-  for level in $LEVELS; do VARIANTS+=("$engine-$level"); done
+  levels=$LEVELS; [ "$engine" = wafi ] && levels="$LEVELS tunedv3"
+  for level in $levels; do VARIANTS+=("$engine-$level"); done
+  LEVELS=$levels "$EVAL/blazehttp.sh" "$engine"
 done
-LEVELS=$LEVELS "$EVAL/blazehttp.sh" "${ENGINES[@]}"
 "$EVAL/gotestwaf.sh" "${VARIANTS[@]}"

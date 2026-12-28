@@ -366,6 +366,22 @@ methods and content types CRS allows by default.
   bodies first on both engines, so the default numbers agree. The other 45
   (30 JSON bodies, 15 GET or HEAD requests) are smaller differences, such as
   942550 (JSON-based SQL injection: 749 matches against 479).
+- **Follow-up (`SecRequestBodyUnknownArgs`, added after this run).** `Off`
+  gives v3's handling of those bodies; E11 now also runs it as
+  `wafi-tunedv3`. Replaying the 33,219 benign samples through the engine
+  with the tuned profile (`wafi-modsec`, same CRS 4.32) reproduces the rig's
+  11.19% with `On` and gives **8.40% with `Off`**, against nginx's 8.29%.
+  The extra 942550 matches came from JSON sent as `text/plain` (beacons):
+  with `Off` no sample differs on it. Sample by sample against nginx's
+  statuses from the rig run, the rest is not the WaFi engine being stricter
+  by accident:
+
+  | WaFi blocks, nginx passes (47) | |
+  | --- | ---: |
+  | nginx refused the request line as too long (414), not judged by its WAF | 12 |
+  | bodies over `SecRequestBodyNoFilesLimit`, which v3 passes uninspected (WaFi refuses them, see waf-feature-parity.md) | 8 |
+  | rule matches libmodsecurity misses (a phrase list and a pattern match in the text; checked on nginx with the sample's text, details held back until reported upstream) | 27 |
+  | **nginx blocks, WaFi passes (10)**: libinjection XSS false positives in v3's copy (URLs with `one-to-one`, `oneway-`) | 10 |
 
 ### P4, P5, HTTP/2 capacity, R5 and O2 results (2026-12-28, rig 7, WaFi and nginx)
 

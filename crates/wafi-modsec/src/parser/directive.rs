@@ -111,6 +111,13 @@ pub enum Directive {
     /// when no processor ran — which is what the CRS rules and their
     /// regression corpus assume. True means `Always`.
     SecRequestBodyVariable(bool),
+    /// SecRequestBodyUnknownArgs directive (a WaFi extension): with `On`
+    /// (the default) a body of a type no body processor takes, such as
+    /// `text/plain`, is still parsed as a form into `ARGS`, so an attack sent
+    /// under such a type to an application that parses it anyway is
+    /// inspected; `Off` leaves `ARGS` empty, as libmodsecurity v3, and only
+    /// the rules reading `REQUEST_BODY` see the body. True means `On`.
+    SecRequestBodyUnknownArgs(bool),
     /// SecJsonArgNames directive (a WaFi extension): `V3` (the default)
     /// names JSON arguments `json.a.b` and `json.list.0`; `V2` uses
     /// ModSecurity v2's names (`a.b`, `list.list`), which the CRS regression

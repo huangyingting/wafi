@@ -242,6 +242,7 @@ fn is_known_directive_keyword(lower: &str) -> bool {
             | "secrequestbodylimit"
             | "secrequestbodylimitaction"
             | "secrequestbodynofileslimit"
+            | "secrequestbodyunknownargs"
             | "secrequestbodyvariable"
             | "secresponsebodyaccess"
             | "secresponsebodyjsondepthlimit"

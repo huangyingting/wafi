@@ -659,6 +659,19 @@ impl Parser {
                     )),
                 }
             }
+            "secrequestbodyunknownargs" => {
+                let value = self.expect_argument(lexer, "SecRequestBodyUnknownArgs")?;
+                match value.to_ascii_lowercase().as_str() {
+                    "on" => Ok(Directive::SecRequestBodyUnknownArgs(true)),
+                    "off" => Ok(Directive::SecRequestBodyUnknownArgs(false)),
+                    _ => Err(Error::parse(
+                        format!(
+                            "invalid SecRequestBodyUnknownArgs value: {value} (expected On or Off)"
+                        ),
+                        self.location.to_string(),
+                    )),
+                }
+            }
             "secparsexmlintoargs" => {
                 let value = self.expect_argument(lexer, "SecParseXmlIntoArgs")?;
                 let mode = XmlArgsMode::parse(&value).ok_or_else(|| {
