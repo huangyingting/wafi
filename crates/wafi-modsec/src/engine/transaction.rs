@@ -155,7 +155,11 @@ fn is_unquoted_param_value_byte(b: u8) -> bool {
 /// `multipart/form-data; boundary=ab,cd`) split without setting
 /// `malformed_params = true`, leaving the caller to distinguish folded media
 /// types (`is_media_type(p)`) from unquoted boundary commas.
-fn split_unquoted_commas(value: &str) -> (Vec<&str>, bool) {
+/// Strictly monotonic quote-aware comma splitting of a `Content-Type` header.
+///
+/// Always returns slices in ascending byte-offset order covering `value`
+/// without appending out-of-order quote-blind duplicates.
+pub(super) fn split_quote_aware_commas(value: &str) -> (Vec<&str>, bool) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         MediaType,
@@ -297,6 +301,14 @@ fn split_unquoted_commas(value: &str) -> (Vec<&str>, bool) {
     } else {
         parts.push(&value[start..]);
     }
+    (parts, malformed)
+}
+
+/// Split a `Content-Type` header on unquoted commas, appending quote-blind
+/// comma pieces when parameter quoting is malformed so media-type detection
+/// sees folded declarations regardless of quote parity.
+fn split_unquoted_commas(value: &str) -> (Vec<&str>, bool) {
+    let (mut parts, malformed) = split_quote_aware_commas(value);
     if malformed {
         // When quoting/parameter syntax is malformed (e.g. an unclosed `"`
         // paired with a later parameter's opening `"` in
