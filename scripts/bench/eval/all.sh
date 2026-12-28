@@ -7,7 +7,11 @@
 # Scenarios, in order (the default: all but soak): slo h2mix scale hol
 # conns resume verdicts blazehttp gotestwaf tuned paranoia evasion datasets
 # h2spec tls smuggle exhaust backend ops ruleupdate llm, and soak (O4, an hour an engine: ask
-# for it by name; SOAK_ENGINES, "wafi nginx" by default). MOCK: the
+# for it by name; SOAK_ENGINES, "wafi nginx" by default) and comparators (WAFs
+# without the CRS, proxies/comparators.sh, installed with docker on the proxy:
+# GoTestWAF, BlazeHTTP, evasion and the datasets through COMPARATORS,
+# "openappsec-waf" by default; ask for it by name, after the
+# performance scenarios, as it leaves the docker daemon on the proxy). MOCK: the
 # wafi-mock-llm binary (default ~/wafi-work/verify/build-sea/bin/eval/).
 # PLAIN and WAF override the engine lists ("wafi nginx" ...).
 #
@@ -28,7 +32,7 @@ read -r -a WAF <<< "${WAF:-${WAF_ENGINES[*]}}"
 for engine in "${PLAIN[@]}" "${WAF[@]}"; do validate_name "$engine" engine; done
 for s in "${SCENARIOS[@]}"; do
   case $s in
-    slo|h2mix|scale|hol|conns|resume|verdicts|blazehttp|gotestwaf|tuned|paranoia|evasion|datasets|h2spec|tls|smuggle|exhaust|backend|ops|ruleupdate|llm|soak) ;;
+    slo|h2mix|scale|hol|conns|resume|verdicts|blazehttp|gotestwaf|tuned|paranoia|evasion|datasets|h2spec|tls|smuggle|exhaust|backend|ops|ruleupdate|llm|soak|comparators) ;;
     *) echo "unknown scenario: $s" >&2; exit 2 ;;
   esac
 done
@@ -44,11 +48,14 @@ results_of() {
   case $1 in
     evasion) echo evasion-summary.jsonl ;;
     tuned) echo blazehttp.jsonl ;;
+    comparators) echo datasets.jsonl ;;
     *) echo "$1.jsonl" ;;
   esac
 }
 lines() { [ -f "$1" ] && wc -l < "$1" || echo 0; }
 read -r -a SOAK <<< "${SOAK_ENGINES:-wafi nginx}"
+read -r -a CMP <<< "${COMPARATORS:-openappsec-waf}"
+for engine in "${CMP[@]}"; do validate_name "$engine" engine; done
 for engine in "${SOAK[@]}"; do validate_name "$engine" engine; done
 failed=0 partial=0
 for s in "${SCENARIOS[@]}"; do
@@ -70,6 +77,9 @@ for s in "${SCENARIOS[@]}"; do
     gotestwaf) "$EVAL/gotestwaf.sh" "${WAF[@]}" ;;
     tuned) "$EVAL/tuned.sh" $(printf '%s\n' "${WAF[@]}" | sed -n 's/^\(wafi\|nginx\)-waf$/\1/p' | sort -u) ;;
     datasets) "$EVAL/datasets.sh" "${WAF[@]}" ;;
+    comparators) RIG=$RIG "$PROXIES_DIR/comparators.sh" install \
+        && { "$EVAL/gotestwaf.sh" "${CMP[@]}"; LEVELS=waf "$EVAL/blazehttp.sh" "${CMP[@]%-waf}"
+             "$EVAL/evasion.sh" "${CMP[@]}"; "$EVAL/datasets.sh" "${CMP[@]}"; } ;;
     paranoia) "$EVAL/paranoia.sh" "${PARANOIA_WAF[@]}" ;;
     ops) "$EVAL/ops.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
     evasion) "$EVAL/evasion.sh" "${WAF[@]}" ;;

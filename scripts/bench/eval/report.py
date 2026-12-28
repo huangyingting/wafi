@@ -15,7 +15,7 @@ import sys
 import urllib.parse
 import urllib.request
 
-ORDER = ["wafi", "nginx", "haproxy", "envoy", "caddy"]
+ORDER = ["wafi", "nginx", "haproxy", "envoy", "caddy", "openappsec", "safeline"]
 TIE = float(sys.argv[sys.argv.index("--tie") + 1]) if "--tie" in sys.argv else 0.05
 
 # What traffic each measure sends (AGENTS.md, Generality): the realistic

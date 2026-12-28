@@ -280,7 +280,12 @@ cat > /usr/local/bin/bench-proxy <<'CTL'
 #!/usr/bin/env bash
 # bench-proxy <wafi|nginx|haproxy|envoy|caddy[-waf|-acc]|stop> [cpus]
 # cpus (taskset's list, e.g. 0 or 0-1) confines the proxy to those cores.
+# Engines installed apart (scripts/bench/proxies/comparators.sh) add
+# /etc/bench/ext/<name>.start and .stop: every .stop runs first (it must
+# return at once when its engine is not running), <name>.start starts one
+# (given CPUSET, to confine its containers).
 [[ "${1:-}" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid proxy: ${1:-}" >&2; exit 2; }
+for f in /etc/bench/ext/*.stop; do [ -x "$f" ] && "$f" > /dev/null 2>&1; done
 # (Patterns anchored at the start of the command line, so that no shell whose
 # command merely mentions them, such as the caller's, is matched.)
 pkill -f '^wafi-gateway serve' || true
@@ -320,7 +325,11 @@ case "$1" in
   caddy-*) setsid nohup "${PIN[@]}" caddy run --config "/etc/bench/Caddyfile-${1#caddy-}" --adapter caddyfile < /dev/null \
       > "/var/log/bench-$1.log" 2>&1 & ;;
   stop) exit 0 ;;
-  *) echo "unknown proxy: $1" >&2; exit 2 ;;
+  *) if [ -x "/etc/bench/ext/$1.start" ]; then
+       CPUSET=$CPUSET "/etc/bench/ext/$1.start" < /dev/null > "/var/log/bench-$1.log" 2>&1 \
+         || { echo "$1 did not start"; tail -5 "/var/log/bench-$1.log"; exit 1; }
+     else echo "unknown proxy: $1" >&2; exit 2
+     fi ;;
 esac
 for _ in $(seq 150); do
   curl -sk -o /dev/null --resolve bench.test:443:127.0.0.1 https://bench.test/1k && { echo "$1 up"; exit 0; }
