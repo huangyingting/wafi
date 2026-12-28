@@ -35,26 +35,49 @@
 //! * **Metrics** per module and class: jobs, refusals by reason, queue and
 //!   run time; jobs waiting and running per class ([`ComputePool::collectors`]).
 //!
-//! **Design.** One queue structure under one mutex, taken twice a job:
-//! once to submit, and once by a worker to finish its previous job and take
-//! its next (both in one critical section). That is as many acquisitions as
-//! `waf_pool`'s channel. Per-thread stealing deques would scatter the
-//! global order that priorities and fair shares need, and the jobs are
-//! coarse: small work runs inline, by placement. Idle workers sleep on a
-//! condition variable, one woken per submission.
+//! **Design.** The queues (classes, keys in turn) are one structure under
+//! one mutex, so the global order that priorities and fair shares need
+//! holds. Around it, everything a submission touches is kept off the
+//! workers' path, because a submitter is an I/O core that must not wait:
+//!
+//! * **Admission without waiting.** The global bounds are checked on
+//!   counts. The per-key rules are checked under the mutex when it is free
+//!   (`try_lock`), so the answer is immediate. When it is busy the job goes
+//!   into a lock-free inbox, which the next worker to take the mutex admits,
+//!   answering refusals itself.
+//! * **Counts written by one side only.** Submitters count jobs in, workers
+//!   count them taken and out, each count on its own cache line, and shared
+//!   values are differences read on demand. A submitter keeps a stale copy
+//!   of the out counts, refreshed only when a bound appears reached, so it
+//!   normally reads no line a worker writes.
+//! * **Waking as needed.** A worker is woken only while more jobs wait than
+//!   workers are already looking for work (the rule of Go's and tokio's
+//!   schedulers). A burst wakes as many as it needs; a stream of small jobs
+//!   wakes few. Sleepers list themselves and park, and a waker unparks one
+//!   with no lock held across sleeping or waking. A condition variable
+//!   serialised wake-ups on its mutex and was measured slower.
+//! * **Gauges read, not kept.** The waiting and running gauges are set from
+//!   the queues when metrics are scraped, not updated on every job.
+//!
+//! Measured against `waf_pool` (tools/compare `benches/runtime.rs`, 48-core
+//! build VM, 24 threads each): the round trip of one job is 18.4 µs against
+//! 20.8 µs, and 240 jobs of 20 µs take 343 µs against 374 µs. A burst of
+//! 1,000 empty jobs takes 1.16 ms against 0.79 ms. That difference, 0.4 µs
+//! a job, is the price of the global order; placement keeps work that small
+//! inline.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use wafi_common::cache::FastState;
 use wafi_common::metrics::{
-    Collector, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec, Opts,
+    Collector, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, Opts,
 };
 
 /// A job's priority class.
@@ -347,6 +370,7 @@ struct ClassQueue {
     /// Keys with waiting jobs, in turn.
     ring: VecDeque<u64>,
     waiting: usize,
+    held_jobs: usize,
     held_cost: u64,
 }
 
@@ -356,6 +380,7 @@ impl ClassQueue {
             keys: HashMap::with_hasher(FastState::default()),
             ring: VecDeque::new(),
             waiting: 0,
+            held_jobs: 0,
             held_cost: 0,
         }
     }
@@ -394,14 +419,20 @@ fn over_share(mine: u64, total: u64, active: usize, cost: u64, floor: u64) -> bo
     after > floor.max(share)
 }
 
+/// A submission waiting in the inbox for a worker to admit it.
+struct Incoming {
+    queued: Queued,
+    class: usize,
+    key: u64,
+}
+
 struct Sched {
     classes: [ClassQueue; 3],
-    /// Jobs and cost waiting or running, all classes.
-    held_jobs: usize,
-    held_cost: u64,
+    /// Submissions made while the lock was busy, admitted by the next
+    /// worker to take it.
+    inbox: mpsc::Receiver<Incoming>,
     /// Interactive jobs taken while bulk work waited, since the last bulk.
     since_bulk: u32,
-    shutdown: bool,
 }
 
 /// A job a worker finished (or dropped): its share to give back.
@@ -411,12 +442,84 @@ struct Finished {
     cost: u64,
 }
 
+/// A refused job, answered once the lock is released.
+struct Refused {
+    task: Box<dyn Task>,
+    module: Arc<ModuleInner>,
+    class: usize,
+    reason: Rejected,
+}
+
 impl Sched {
-    fn finish(&mut self, done: Finished) {
-        self.held_jobs -= 1;
-        self.held_cost -= done.cost;
+    /// Admit `job` to its key's queue, or say why not (the per-key rules:
+    /// the key's bound, its fair share, and room past the global bounds
+    /// only for a key not alone). The global counts already include it.
+    fn admit(&mut self, shared: &Shared, job: Incoming) -> Result<(), (Rejected, Incoming)> {
+        let limits = &shared.limits;
+        let queue = &self.classes[job.class];
+        let (mine_jobs, mine_cost, known) = queue
+            .keys
+            .get(&job.key)
+            .map_or((0, 0, false), |k| (k.held_jobs, k.held_cost, true));
+        let active = queue.keys.len() + usize::from(!known);
+        let cost = job.queued.cost;
+        if mine_jobs >= limits.max_jobs_per_key {
+            return Err((Rejected::Overloaded, job));
+        }
+        if over_share(
+            mine_cost,
+            queue.held_cost,
+            active,
+            cost,
+            limits.key_floor_cost,
+        ) {
+            return Err((Rejected::Throttled, job));
+        }
+        // Past the bounds, a key within its share may still queue (up to
+        // twice them, checked on submission): a key that filled the queue
+        // alone must not lock out the keys after it. A key alone gets no
+        // such room.
+        let (held_jobs, held_cost) = shared.counts.held();
+        let over_bounds = held_jobs > limits.max_jobs || held_cost > limits.max_cost;
+        if over_bounds && active <= 1 {
+            return Err((Rejected::Overloaded, job));
+        }
+        let queue = &mut self.classes[job.class];
+        queue.held_cost = queue.held_cost.saturating_add(cost);
+        queue.held_jobs += 1;
+        queue.waiting += 1;
+        let entry = queue.keys.entry(job.key).or_default();
+        entry.held_jobs += 1;
+        entry.held_cost = entry.held_cost.saturating_add(cost);
+        entry.waiting.push_back(job.queued);
+        if !entry.in_ring {
+            entry.in_ring = true;
+            queue.ring.push_back(job.key);
+        }
+        Ok(())
+    }
+
+    /// Admit what waits in the inbox; refusals go to `refused`.
+    fn drain(&mut self, shared: &Shared, refused: &mut Vec<Refused>) {
+        while let Ok(job) = self.inbox.try_recv() {
+            if let Err((reason, job)) = self.admit(shared, job) {
+                shared.counts.taken(1);
+                shared.counts.out(job.queued.cost);
+                refused.push(Refused {
+                    task: job.queued.task,
+                    module: job.queued.module,
+                    class: job.class,
+                    reason,
+                });
+            }
+        }
+    }
+
+    fn finish(&mut self, shared: &Shared, done: Finished) {
+        shared.counts.out(done.cost);
         let class = &mut self.classes[done.class];
         class.held_cost -= done.cost;
+        class.held_jobs -= 1;
         if let Some(queue) = class.keys.get_mut(&done.key) {
             queue.held_jobs -= 1;
             queue.held_cost -= done.cost;
@@ -447,6 +550,24 @@ impl Sched {
         }
         None
     }
+
+    /// Every waiting job, out of the queues and the inbox.
+    fn take_all(&mut self) -> Vec<Queued> {
+        let mut out = Vec::new();
+        for class in &mut self.classes {
+            for (_, queue) in class.keys.drain() {
+                out.extend(queue.waiting);
+            }
+            class.ring.clear();
+            class.waiting = 0;
+            class.held_jobs = 0;
+            class.held_cost = 0;
+        }
+        while let Ok(job) = self.inbox.try_recv() {
+            out.push(job.queued);
+        }
+        out
+    }
 }
 
 /// Metrics of the whole pool.
@@ -457,8 +578,6 @@ struct PoolMetrics {
     run_seconds: HistogramVec,
     waiting: IntGaugeVec,
     running: IntGaugeVec,
-    waiting_by_class: [IntGauge; 3],
-    running_by_class: [IntGauge; 3],
 }
 
 impl PoolMetrics {
@@ -504,8 +623,6 @@ impl PoolMetrics {
             &["class"],
         )
         .expect("metric");
-        let waiting_by_class = Class::ALL.map(|c| waiting.with_label_values(&[c.label()]));
-        let running_by_class = Class::ALL.map(|c| running.with_label_values(&[c.label()]));
         Self {
             jobs,
             rejected,
@@ -513,8 +630,6 @@ impl PoolMetrics {
             run_seconds,
             waiting,
             running,
-            waiting_by_class,
-            running_by_class,
         }
     }
 }
@@ -540,9 +655,150 @@ impl ModuleInner {
     }
 }
 
+/// A value alone on its cache line.
+#[repr(align(128))]
+#[derive(Default)]
+struct Line<T>(T);
+
+/// The pool's counts, each written by one side only and on its own cache
+/// line: submitters (the I/O cores) count jobs in, workers count them taken
+/// and out. A count shared by both sides would move between their caches on
+/// every job; this way each side's writes stay in its own, and the shared
+/// values are differences read on demand.
+#[derive(Default)]
+struct Counts {
+    /// Jobs and cost submitted (less those refused on submission).
+    in_jobs: Line<AtomicUsize>,
+    in_cost: Line<AtomicU64>,
+    /// The submitters' copy of `out_jobs` and `out_cost` as last read.
+    /// Stale copies are lower than the truth, so what they make held is
+    /// higher: refreshed only when that reaches a bound, the check is then
+    /// exact, and a submission otherwise reads no line the workers write.
+    seen: Line<(AtomicUsize, AtomicU64)>,
+    /// Jobs taken off the queues (to run, or refused by a worker).
+    taken: Line<AtomicUsize>,
+    /// Jobs and cost finished, dropped or refused by a worker.
+    out_jobs: Line<AtomicUsize>,
+    out_cost: Line<AtomicU64>,
+}
+
+impl Counts {
+    /// Count a job in; the jobs and cost held with it, exact when either
+    /// reaches `max_jobs` or `max_cost`, else at most those.
+    fn enter(&self, cost: u64, max_jobs: usize, max_cost: u64) -> (usize, u64) {
+        let jobs = self.in_jobs.0.fetch_add(1, Ordering::SeqCst) + 1;
+        let in_cost = self
+            .in_cost
+            .0
+            .fetch_add(cost, Ordering::SeqCst)
+            .wrapping_add(cost);
+        let (seen_jobs, seen_cost) = &self.seen.0;
+        let held = |out_jobs: usize, out_cost: u64| {
+            (
+                jobs.saturating_sub(out_jobs),
+                in_cost.saturating_sub(out_cost),
+            )
+        };
+        let rough = held(
+            seen_jobs.load(Ordering::Relaxed),
+            seen_cost.load(Ordering::Relaxed),
+        );
+        if rough.0 < max_jobs && rough.1 < max_cost {
+            return rough;
+        }
+        let out_jobs = self.out_jobs.0.load(Ordering::SeqCst);
+        let out_cost = self.out_cost.0.load(Ordering::SeqCst);
+        seen_jobs.fetch_max(out_jobs, Ordering::Relaxed);
+        seen_cost.fetch_max(out_cost, Ordering::Relaxed);
+        held(out_jobs, out_cost)
+    }
+
+    /// Take back a job refused on submission.
+    fn leave(&self, cost: u64) {
+        self.in_jobs.0.fetch_sub(1, Ordering::SeqCst);
+        self.in_cost.0.fetch_sub(cost, Ordering::SeqCst);
+    }
+
+    /// Count `n` jobs taken off the queues; how many still wait.
+    fn taken(&self, n: usize) -> usize {
+        let taken = self.taken.0.fetch_add(n, Ordering::SeqCst) + n;
+        let in_jobs = self.in_jobs.0.load(Ordering::SeqCst);
+        in_jobs.saturating_sub(taken)
+    }
+
+    /// Count a taken job of `cost` out (finished, dropped or refused).
+    fn out(&self, cost: u64) {
+        self.out_jobs.0.fetch_add(1, Ordering::SeqCst);
+        self.out_cost.0.fetch_add(cost, Ordering::SeqCst);
+    }
+
+    /// Jobs submitted and not yet taken.
+    fn pending(&self) -> usize {
+        // Taken first: what is taken was in before, so the difference read
+        // this way is never negative.
+        let taken = self.taken.0.load(Ordering::SeqCst);
+        self.in_jobs.0.load(Ordering::SeqCst).saturating_sub(taken)
+    }
+
+    /// Jobs and cost waiting or running.
+    fn held(&self) -> (usize, u64) {
+        let out_jobs = self.out_jobs.0.load(Ordering::SeqCst);
+        let out_cost = self.out_cost.0.load(Ordering::SeqCst);
+        (
+            self.in_jobs
+                .0
+                .load(Ordering::SeqCst)
+                .saturating_sub(out_jobs),
+            self.in_cost
+                .0
+                .load(Ordering::SeqCst)
+                .saturating_sub(out_cost),
+        )
+    }
+}
+
+/// The waiting and running gauges, set from the scheduler's state when they
+/// are read rather than on every job.
+struct Refreshed {
+    shared: std::sync::Weak<Shared>,
+    gauge: IntGaugeVec,
+}
+
+impl Collector for Refreshed {
+    fn name(&self) -> &str {
+        Collector::name(&self.gauge)
+    }
+
+    fn render(&self, name: &str, out: &mut String) {
+        if let Some(shared) = self.shared.upgrade() {
+            let s = shared.lock();
+            for (class, queue) in Class::ALL.iter().zip(&s.classes) {
+                let waiting = shared.metrics.waiting.with_label_values(&[class.label()]);
+                let running = shared.metrics.running.with_label_values(&[class.label()]);
+                waiting.set(queue.waiting as i64);
+                running.set(queue.held_jobs.saturating_sub(queue.waiting) as i64);
+            }
+        }
+        self.gauge.render(name, out);
+    }
+}
+
 struct Shared {
     sched: Mutex<Sched>,
-    work: Condvar,
+    inbox: mpsc::Sender<Incoming>,
+    counts: Counts,
+    /// Sleeping workers: each lists itself and parks; a waker takes one off
+    /// the list and unparks it. No lock is held while a thread sleeps or
+    /// wakes (with a condition variable both the waker and the woken thread
+    /// take its mutex, which serialised wake-ups: measured slower). `idle`
+    /// mirrors the list's length for a lock-free look.
+    sleepers: Mutex<Vec<std::thread::Thread>>,
+    idle: AtomicUsize,
+    /// Workers awake between jobs, looking for the next.
+    searching: AtomicUsize,
+    /// Workers unparked that have not yet started looking.
+    waking: AtomicUsize,
+    shutdown: AtomicBool,
     limits: Limits,
     hasher: FastState,
     metrics: PoolMetrics,
@@ -555,95 +811,143 @@ impl Shared {
         self.sched.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Queue `task`, or say why not.
-    fn submit(
-        &self,
-        module: &Arc<ModuleInner>,
-        class: Class,
-        key: u64,
-        cost: u64,
-        deadline: Option<Instant>,
-        task: Box<dyn Task>,
-    ) -> Result<(), (Rejected, Box<dyn Task>)> {
+    /// Queue a job, or say why not. The global bounds are checked here on
+    /// atomics. The per-key rules are checked under the scheduler's lock:
+    /// right away when the lock is free, else by the next worker to take
+    /// it. A submitter (an I/O core) never waits for the workers' lock.
+    fn submit(&self, job: Incoming) -> Result<(), (Rejected, Box<dyn Task>)> {
         let limits = &self.limits;
-        let mut s = self.lock();
-        if s.shutdown {
-            return Err((Rejected::Shutdown, task));
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err((Rejected::Shutdown, job.queued.task));
         }
-        let over_bounds =
-            s.held_jobs >= limits.max_jobs || s.held_cost.saturating_add(cost) > limits.max_cost;
-        let hard_full = s.held_jobs >= limits.max_jobs.saturating_mul(2)
-            || s.held_cost.saturating_add(cost) > limits.max_cost.saturating_mul(2);
-        let queue = &s.classes[class.index()];
-        let (mine_jobs, mine_cost, known) = queue
-            .keys
-            .get(&key)
-            .map_or((0, 0, false), |k| (k.held_jobs, k.held_cost, true));
-        let active = queue.keys.len() + usize::from(!known);
-        if mine_jobs >= limits.max_jobs_per_key {
-            return Err((Rejected::Overloaded, task));
+        let cost = job.queued.cost;
+        // Counted in (and so as pending) before it can be taken: a worker
+        // counts a job out when it takes it, maybe before this thread goes
+        // on.
+        let (jobs, held_cost) = self.counts.enter(cost, limits.max_jobs, limits.max_cost);
+        if jobs > limits.max_jobs.saturating_mul(2) || held_cost > limits.max_cost.saturating_mul(2)
+        {
+            self.counts.leave(cost);
+            return Err((Rejected::Overloaded, job.queued.task));
         }
-        let over = over_share(
-            mine_cost,
-            queue.held_cost,
-            active,
-            cost,
-            limits.key_floor_cost,
-        );
-        if over {
-            return Err((Rejected::Throttled, task));
+        let admitted = match self.sched.try_lock() {
+            Ok(mut s) => s.admit(self, job),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().admit(self, job),
+            Err(std::sync::TryLockError::WouldBlock) => self
+                .inbox
+                .send(job)
+                .map_err(|mpsc::SendError(job)| (Rejected::Shutdown, job)),
+        };
+        if let Err((reason, job)) = admitted {
+            self.counts.leave(cost);
+            return Err((reason, job.queued.task));
         }
-        // Past the bounds, a key within its share may still queue, up to
-        // twice them: a key that filled the queue alone must not lock out
-        // the keys after it. A key alone gets no such room.
-        if over_bounds && (active <= 1 || hard_full) {
-            return Err((Rejected::Overloaded, task));
+        // A pool shutting down meanwhile may have drained the inbox before
+        // this job reached it: answer what is left.
+        if self.shutdown.load(Ordering::SeqCst) {
+            self.reject_all();
         }
-        s.held_jobs += 1;
-        s.held_cost = s.held_cost.saturating_add(cost);
-        let queue = &mut s.classes[class.index()];
-        queue.held_cost = queue.held_cost.saturating_add(cost);
-        queue.waiting += 1;
-        let entry = queue.keys.entry(key).or_default();
-        entry.held_jobs += 1;
-        entry.held_cost = entry.held_cost.saturating_add(cost);
-        entry.waiting.push_back(Queued {
-            task,
-            module: Arc::clone(module),
-            cost,
-            deadline,
-            enqueued: Instant::now(),
-        });
-        if !entry.in_ring {
-            entry.in_ring = true;
-            queue.ring.push_back(key);
-        }
-        drop(s);
-        self.metrics.waiting_by_class[class.index()].inc();
-        self.work.notify_one();
+        self.wake_one_if_needed();
         Ok(())
+    }
+
+    /// Wake a sleeping worker while more jobs wait than workers are
+    /// already looking for work (searching, or woken and not yet up): a
+    /// burst wakes as many as it needs at once, a trickle of small jobs
+    /// few (the rule of Go's and tokio's schedulers).
+    fn wake_one_if_needed(&self) {
+        // `idle` first: workers write it only when they sleep or wake.
+        if self.idle.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let looking = self.searching.load(Ordering::SeqCst) + self.waking.load(Ordering::SeqCst);
+        if self.counts.pending() <= looking {
+            return;
+        }
+        let woken = {
+            let mut sleepers = self.sleepers.lock().unwrap_or_else(|e| e.into_inner());
+            let woken = sleepers.pop();
+            if woken.is_some() {
+                self.idle.fetch_sub(1, Ordering::SeqCst);
+                self.waking.fetch_add(1, Ordering::SeqCst);
+            }
+            woken
+        };
+        if let Some(thread) = woken {
+            thread.unpark();
+        }
+    }
+
+    /// Answer every waiting job with `Shutdown`.
+    fn reject_all(&self) {
+        let waiting = self.lock().take_all();
+        for job in waiting {
+            job.task.reject(Rejected::Shutdown);
+        }
     }
 }
 
 fn worker(shared: &Shared) {
     let mut finished: Option<Finished> = None;
+    let mut refused = Vec::new();
+    // A worker searches from waking (or finishing a job) until it takes a
+    // job or sleeps.
+    shared.searching.fetch_add(1, Ordering::SeqCst);
     loop {
-        let (class, key, job) = {
+        let picked = {
             let mut s = shared.lock();
             if let Some(done) = finished.take() {
-                s.finish(done);
+                s.finish(shared, done);
             }
-            loop {
-                if let Some(next) = s.pick(shared.limits.bulk_every) {
-                    break next;
-                }
-                if s.shutdown {
-                    return;
-                }
-                s = shared.work.wait(s).unwrap_or_else(|e| e.into_inner());
-            }
+            s.drain(shared, &mut refused);
+            s.pick(shared.limits.bulk_every)
         };
-        shared.metrics.waiting_by_class[class].dec();
+        for r in refused.drain(..) {
+            r.module.rejected(Class::ALL[r.class], r.reason);
+            r.task.reject(r.reason);
+        }
+        let Some((class, key, job)) = picked else {
+            if shared.shutdown.load(Ordering::Acquire) {
+                shared.searching.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            // Sleep, unless work arrived meanwhile (`pending` is raised
+            // before a submission looks for sleepers, `idle` before a
+            // sleeper looks for work: one of them sees the other).
+            let me = std::thread::current();
+            {
+                let mut sleepers = shared.sleepers.lock().unwrap_or_else(|e| e.into_inner());
+                sleepers.push(me.clone());
+                shared.idle.fetch_add(1, Ordering::SeqCst);
+            }
+            shared.searching.fetch_sub(1, Ordering::SeqCst);
+            if shared.counts.pending() == 0 && !shared.shutdown.load(Ordering::SeqCst) {
+                std::thread::park();
+            }
+            shared.searching.fetch_add(1, Ordering::SeqCst);
+            // Still listed: not woken by a waker (work came in before it
+            // slept, or a spurious wake-up): leave the list. Else a waker
+            // took it off and counted it as waking.
+            let listed = {
+                let mut sleepers = shared.sleepers.lock().unwrap_or_else(|e| e.into_inner());
+                let at = sleepers.iter().position(|t| t.id() == me.id());
+                if let Some(at) = at {
+                    sleepers.swap_remove(at);
+                    shared.idle.fetch_sub(1, Ordering::SeqCst);
+                }
+                at.is_some()
+            };
+            if !listed {
+                shared.waking.fetch_sub(1, Ordering::SeqCst);
+            }
+            continue;
+        };
+        // Took a job: no longer searching. If more wait, let another worker
+        // look for the next while this one runs.
+        shared.searching.fetch_sub(1, Ordering::SeqCst);
+        if shared.counts.taken(1) > 0 {
+            shared.wake_one_if_needed();
+        }
         let class_tag = Class::ALL[class];
         let Queued {
             task,
@@ -663,12 +967,11 @@ fn worker(shared: &Shared) {
             metrics
                 .queue_seconds
                 .observe((started - enqueued).as_secs_f64());
-            shared.metrics.running_by_class[class].inc();
             task.run();
-            shared.metrics.running_by_class[class].dec();
             metrics.run_seconds.observe(started.elapsed().as_secs_f64());
         }
         finished = Some(Finished { class, key, cost });
+        shared.searching.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -689,15 +992,20 @@ impl ComputePool {
         } else {
             config.name.clone()
         };
+        let (inbox, inbox_rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             sched: Mutex::new(Sched {
                 classes: [ClassQueue::new(), ClassQueue::new(), ClassQueue::new()],
-                held_jobs: 0,
-                held_cost: 0,
+                inbox: inbox_rx,
                 since_bulk: 0,
-                shutdown: false,
             }),
-            work: Condvar::new(),
+            inbox,
+            counts: Counts::default(),
+            idle: AtomicUsize::new(0),
+            searching: AtomicUsize::new(0),
+            waking: AtomicUsize::new(0),
+            sleepers: Mutex::new(Vec::new()),
+            shutdown: AtomicBool::new(false),
             limits,
             hasher: FastState::default(),
             metrics: PoolMetrics::new(),
@@ -752,8 +1060,7 @@ impl ComputePool {
 
     /// Jobs and cost waiting or running.
     pub fn held(&self) -> (usize, u64) {
-        let s = self.shared.lock();
-        (s.held_jobs, s.held_cost)
+        self.shared.counts.held()
     }
 
     /// The pool's metric families, to register with a registry.
@@ -764,30 +1071,33 @@ impl ComputePool {
             Box::new(m.rejected.clone()),
             Box::new(m.queue_seconds.clone()),
             Box::new(m.run_seconds.clone()),
-            Box::new(m.waiting.clone()),
-            Box::new(m.running.clone()),
+            Box::new(Refreshed {
+                shared: Arc::downgrade(&self.shared),
+                gauge: m.waiting.clone(),
+            }),
+            Box::new(Refreshed {
+                shared: Arc::downgrade(&self.shared),
+                gauge: m.running.clone(),
+            }),
         ]
     }
 }
 
 impl Drop for ComputePool {
     fn drop(&mut self) {
-        let waiting: Vec<Queued> = {
-            let mut s = self.shared.lock();
-            s.shutdown = true;
-            let mut out = Vec::new();
-            for class in &mut s.classes {
-                for (_, queue) in class.keys.drain() {
-                    out.extend(queue.waiting);
-                }
-                class.ring.clear();
-                class.waiting = 0;
-            }
-            out
-        };
-        self.shared.work.notify_all();
-        for job in waiting {
-            job.task.reject(Rejected::Shutdown);
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        self.shared.reject_all();
+        let sleepers = std::mem::take(
+            &mut *self
+                .shared
+                .sleepers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for thread in sleepers {
+            self.shared.idle.fetch_sub(1, Ordering::SeqCst);
+            self.shared.waking.fetch_add(1, Ordering::SeqCst);
+            thread.unpark();
         }
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -834,11 +1144,18 @@ impl Module {
         metrics.jobs.inc();
         let (done, result) = oneshot::channel();
         let task: Box<dyn Task> = Box::new(Pending { f, done });
-        if let Err((reason, task)) =
-            self.inner
-                .shared
-                .submit(&self.inner, class, key, cost, deadline, task)
-        {
+        let job = Incoming {
+            queued: Queued {
+                task,
+                module: Arc::clone(&self.inner),
+                cost,
+                deadline,
+                enqueued: Instant::now(),
+            },
+            class: class.index(),
+            key,
+        };
+        if let Err((reason, task)) = self.inner.shared.submit(job) {
             self.inner.rejected(class, reason);
             drop(task);
             return Err(reason);
@@ -930,6 +1247,39 @@ mod tests {
         assert_ne!(ran_on, caller);
         assert_eq!(pool.threads(), 2);
         assert_eq!(idle(&pool), (0, 0));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_burst_wakes_every_thread_it_needs() {
+        // Four jobs that each wait for the other three: they finish only if
+        // four workers run at once (a pool that woke one at a time, or one
+        // per finished job, would stall here).
+        let pool = pool(4);
+        let m = module(&pool);
+        for _ in 0..20 {
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let jobs: Vec<_> = (0..4)
+                .map(|_| {
+                    let m = m.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        m.run(Job::new(move || {
+                            barrier.wait();
+                        }))
+                        .await
+                    })
+                })
+                .collect();
+            let all = async {
+                for j in jobs {
+                    j.await.unwrap().unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), all)
+                .await
+                .expect("four workers ran the burst together");
+            settle().await;
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

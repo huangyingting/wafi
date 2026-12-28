@@ -147,3 +147,70 @@ and the modules.
 
 Every step lands with its tests, its fuzz targets where it parses input,
 and before/after numbers on the build VM and the rig.
+
+## 8. `wafi-runtime` (built, 2026-12-28)
+
+`crates/wafi-runtime`, steps 1–2 of §7. No caller uses it yet: the WAF
+pool, the classifier's queue and decompression move onto it in a separate
+step.
+
+```rust
+let pool = ComputePool::new(PoolConfig::default());        // half the cores
+let waf = pool.module(ModuleConfig { name: "waf", inline_below: 16 * 1024 });
+let verdict = waf
+    .run_placed(Job::new(move || inspect(body))            // inline below 16 KiB
+        .class(Class::Interactive)
+        .key(pool.key_of(api_key.as_bytes()))              // fair share per key
+        .timeout(Duration::from_secs(5))                   // not run after
+        .cost(body.len() as u64))
+    .await;                                                // Err(Rejected::…)
+// Rejected: Overloaded / Throttled (→ 503 + Retry-After), Expired, Panicked, Shutdown
+
+let mut arena = ArenaPool::take(1 << 20);                  // 1 MiB budget a request
+let span = arena.push(decoded)?;                           // Err(OverBudget)
+let cache: ResultCache<Verdict> = ResultCache::new(64 << 20);
+cache.get_or_insert_with(StageKey { stage: 1, version: 3 }, snapshot, value, compute);
+```
+
+**Pool.**
+- **Priorities:** interactive, then bulk (one bulk job after every
+  `bulk_every` interactive jobs while bulk waits), then background.
+- **Fair share per key** within a class: keys in turn, and the
+  classifier's rule generalised to cost.
+- **Bounded admission,** with room past the bounds for keys within their
+  share, up to twice the bounds.
+- **Deadlines; abandoned jobs** (whose caller dropped the future) are not
+  run.
+- **Metrics per module and class.**
+- **Off the submitter's path** (how, in the `pool` module's documentation):
+  - admission without waiting for the workers' lock (a lock-free inbox when
+    it is busy);
+  - counts each written by one side on its own cache line;
+  - workers woken only while more jobs wait than workers look for work,
+    parked and unparked with no lock held.
+
+**Measured** (tools/compare `benches/runtime.rs`, 48-core build VM; the
+pools have 24 threads each):
+
+| Case | wafi-runtime | waf_pool | spawn_blocking |
+| --- | ---: | ---: | ---: |
+| round trip of one job, wall time | **18.4 µs** | 20.8 µs | 16.4 µs |
+| round trip, instructions (callgrind, all threads) | 4,775 | 3,683 | 1,698 |
+| 240 jobs of 20 µs in flight (the size offloading is for) | **343 µs** | 374 µs | – |
+| 1,000 empty jobs in flight | 1.16 ms | **0.79 ms** | 5.04 ms |
+| arena: 100 values of 32 B, instructions | **4,123** | – | 45,449 (a `Vec` each) |
+| result cache hit, 64 B value | 333 instructions, 63 ns | – | – |
+
+The empty-job burst is 0.4 µs a job slower than `waf_pool`: the price of
+the global order (priorities and fair shares) over a channel with neither.
+Placement keeps work that small inline. On jobs of a real offload's size
+the pool is faster, as it is in wall time on a single round trip.
+
+What did not work, measured on the way:
+- **One mutex shared by submitters and workers:** 3.8 ms for the burst,
+  because the submitting core waited for the workers' lock.
+- **Waking a worker on every submission:** 3.9 ms.
+- **Waking one more worker only when one takes a job:** the 20 µs burst took
+  455 µs, ramping up one wake-up at a time.
+- **A condition variable for sleeping:** 551 µs, with wake-ups serialised on
+  its mutex.
