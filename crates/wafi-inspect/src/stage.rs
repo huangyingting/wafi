@@ -33,6 +33,14 @@ pub struct Reads {
     pub body: bool,
 }
 
+/// Which stage's decision wins when several would decide: lower runs, and
+/// answers, first. Cost orders stages only within one precedence, so the
+/// order operators see (which status, audit event and log outcome a request
+/// gets when two stages would refuse it) never depends on costs
+/// (docs/performance-architecture.md §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Precedence(pub u8);
+
 /// What a stage expects to spend on a request, in the units the compute
 /// scheduler places work by (docs/performance-architecture.md §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -103,6 +111,12 @@ pub trait Stage: Send + Sync {
     /// What it expects to spend on `ir` (only the request's sizes should be
     /// needed: building IR parts to estimate is not free).
     fn cost(&self, ir: &Ir<'_>) -> Cost;
+
+    /// Its precedence ([`Precedence`]); stages of one precedence run
+    /// cheapest first.
+    fn precedence(&self) -> Precedence {
+        Precedence::default()
+    }
 
     /// The highest tier it can report: once the verdict holds a finding of
     /// this tier or higher, running it cannot change the decision.

@@ -8,8 +8,12 @@
 //!   reads the same parse.
 //! - [`stage`]: the interface every inspector implements, and the findings
 //!   it returns.
-//! - [`cascade`]: runs stages cheap first, skips those that cannot change
-//!   the verdict, and combines findings into one verdict.
+//! - [`cascade`]: runs stages by precedence, cheap first within one,
+//!   skips those that cannot change the verdict, and combines findings into
+//!   one verdict.
+//! - [`pipeline`]: checks that decide (allow, refuse with the caller's
+//!   answer, note, or findings) and may await, run by precedence and cost;
+//!   the first refusal answers.
 //! - [`stream`]: chunked inspection of bodies as they arrive (SSE events,
 //!   NDJSON lines, multipart parts), with a buffered fallback.
 //! - [`sched`]: the integration points with the compute scheduler
@@ -20,6 +24,7 @@
 pub mod cascade;
 pub mod decode;
 pub mod ir;
+pub mod pipeline;
 pub mod profile;
 pub mod sched;
 pub mod stage;
@@ -39,8 +44,9 @@ pub mod xml;
 pub use cascade::{Cascade, Outcome, Verdict, VerdictPolicy};
 pub use decode::{DecodeBudget, Decoding, Variant};
 pub use ir::{Config, Ir, Processor, Request, Source, Value};
+pub use pipeline::{Check, Decision, Pipeline, Run};
 pub use profile::ByteProfile;
-pub use stage::{Cost, Evidence, Finding, Findings, Reads, Stage, StageCtx, Tier};
+pub use stage::{Cost, Evidence, Finding, Findings, Precedence, Reads, Stage, StageCtx, Tier};
 
 /// A value's bytes as the request carried them, from the text the v3 model
 /// keeps (bytes that are not UTF-8 travel as stand-in characters; see
