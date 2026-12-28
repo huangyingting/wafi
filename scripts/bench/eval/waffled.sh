@@ -79,29 +79,7 @@ ssh -n "$BACKEND" 'sudo sh -c "cp ~azureuser/nginx.conf.router /etc/nginx/nginx.
 ssh -n "$BACKEND" 'curl -s -m 5 -H "X-Waffled-Port: 8632" http://127.0.0.1:8080/ | grep -q true' \
   || { echo "router does not reach the echo servers" >&2; exit 1; }
 
-# The -rec variants: the same rules plus the request body checks of
-# ModSecurity's modsecurity.conf-recommended (200002 REQBODY_ERROR, 200003
-# MULTIPART_STRICT_ERROR, 200004 MULTIPART_UNMATCHED_BOUNDARY), which
-# waf.conf leaves out and the gateway's shipped wafi-engine.conf has.
-# Envoy's filter loads Coraza's recommended configuration (@demo-conf),
-# which has them already.
-cat > "$OUT/waffled/rec.conf" <<'REC'
-SecRule REQBODY_ERROR "!@eq 0" "id:'200002',phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
-SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:'200003',phase:2,t:none,log,deny,status:400,msg:'Multipart request body failed strict validation'"
-SecRule MULTIPART_UNMATCHED_BOUNDARY "@eq 1" "id:'200004',phase:2,t:none,log,deny,msg:'Multipart parser detected a possible unmatched boundary.'"
-REC
-cat > "$OUT/waffled/mkrec.sh" <<'MK'
-set -e
-awk 'NR == FNR { rec = rec $0 "\n"; next } { print } /id:.200001./ { printf "%s", rec }' \
-  waffled-rec.conf /etc/bench/waf.conf > /etc/bench/waf-rec.conf
-sed 's,/etc/bench/waf.conf,/etc/bench/waf-rec.conf,' /etc/bench/wafi-waf.toml > /etc/bench/wafi-rec.toml
-sed 's,/etc/bench/waf.conf,/etc/bench/waf-rec.conf,' /etc/bench/nginx-waf.conf > /etc/bench/nginx-rec.conf
-sed 's,/etc/bench/waf.conf,/etc/bench/waf-rec.conf,' /etc/bench/Caddyfile-waf > /etc/bench/Caddyfile-rec
-grep -c "id:'20000[234]'" /etc/bench/waf-rec.conf
-MK
-scp -q "$OUT/waffled/rec.conf" "${PROXY}:waffled-rec.conf"
-scp -q "$OUT/waffled/mkrec.sh" "${PROXY}:waffled-mkrec.sh"
-[ "$(ssh -n "$PROXY" 'sudo sh waffled-mkrec.sh')" = 3 ] || { echo "could not make the -rec variants" >&2; exit 1; }
+make_rec_variants || exit 1
 ENGINES=("$@")
 for engine in "$@"; do
   case $engine in wafi-waf|nginx-waf|caddy-waf) ENGINES+=("${engine%-waf}-rec") ;; esac

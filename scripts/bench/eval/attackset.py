@@ -5,6 +5,8 @@ sender that replays one through a proxy (docs/evaluation.md: E9, E10):
        SecLists (MIT), each placed in a query argument, a form field, a JSON
        member and a header (XXE in an XML body), and the CSIC 2010 HTTP
        dataset (benign and anomalous requests to a shop application);
+  E16  HttpParamsDataset (MIT): labelled normal and anomalous parameter
+       values, each as a query argument;
   E10  public proof-of-concept requests of high-impact web CVEs (Log4Shell
        and its obfuscations, Spring4Shell, Struts, Confluence OGNL, path
        traversal appliances, ...) with benign look-alikes. Request shapes
@@ -14,6 +16,7 @@ sender that replays one through a proxy (docs/evaluation.md: E9, E10):
   attackset.py build payloads <dir> <out> [--per-class N] [--seed S]
   attackset.py build csic <dir> <out> [--sample N] [--seed S]
   attackset.py build cve <out>
+  attackset.py build httpparams <dir> <out>
   attackset.py send <set> <ip:port> <out> [--conc N] [--host H]
   attackset.py summarize <set> <results> <engine>   (JSON lines on stdout)
 
@@ -66,6 +69,10 @@ FILES = {
     "patt-ldap.txt": (f"{PATT}/LDAP%20Injection/Intruder/LDAP_FUZZ.txt", "57e33640bebbe7ea1a3468fc9e04439aeb8402fc3549ea83fc92a382fa8382cc", "ldap"),
     "csic-normal-test.txt": (f"{CSIC}/normalTrafficTest.txt", "f05dfc312d5d14fd1ed8371de27a9e4deab3dc09265f5d7f9df2643df8385089", None),
     "csic-anomalous-test.txt": (f"{CSIC}/anomalousTrafficTest.txt", "12fa4f0d496ceb859bb2652abf7f0f0ed8c59e1d9ce501b8a9a0ef38a625c046", None),
+    # E16: HttpParamsDataset (MIT): 19,304 normal and 11,763 anomalous
+    # parameter values (SQL injection, XSS, path traversal, command injection)
+    "httpparams-full.csv": ("https://raw.githubusercontent.com/Morzeux/HttpParamsDataset/926670a710283f87c05b554680facf3f9530548c/payload_full.csv",
+                            "a4e62ba13435ad3dd583c5790db2175629020fc41c56e1b26baa02a9ae45f03d", None),
 }
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
@@ -185,6 +192,20 @@ def build_csic(directory, out, sample, seed):
                                     "headers": headers, "body": body}) + "\n")
                 n += 1
     print(f"{n} requests")
+
+
+def build_httpparams(directory, out):
+    """Every HttpParamsDataset value as the `q` query argument (E16)."""
+    import csv
+    rows = list(csv.DictReader(open(pathlib.Path(directory) / "httpparams-full.csv", encoding="utf-8", errors="replace")))
+    with open(out, "w") as f:
+        for i, r in enumerate(rows):
+            label = "benign" if r["label"] == "norm" else "attack"
+            f.write(json.dumps({"id": f"hp-{i}", "set": "httpparams", "class": r["attack_type"],
+                                "position": "query", "label": label, "method": "GET",
+                                "path": "/search?q=" + urllib.parse.quote(r["payload"], safe=""),
+                                "headers": BASE, "body": ""}) + "\n")
+    print(f"{len(rows)} requests")
 
 
 # Public proof-of-concept request shapes (as in vendor and CERT advisories and
@@ -365,6 +386,8 @@ def main():
         build_csic(a[2], a[3], opt("--sample", 3000), opt("--seed", 7))
     elif a[:2] == ["build", "cve"]:
         build_cve(a[2])
+    elif a[:2] == ["build", "httpparams"]:
+        build_httpparams(a[2], a[3])
     elif a[:1] == ["send"]:
         send(a[1], a[2], a[3], opt("--conc", 32), opt("--host", "bench.test"))
     elif a[:1] == ["summarize"]:

@@ -78,3 +78,31 @@ sample_stats() { # samples file, first and last second to average
 # The engines with a WAF, and without.
 WAF_ENGINES=(wafi-waf nginx-waf envoy-waf caddy-waf)
 PLAIN_ENGINES=(wafi nginx haproxy envoy caddy)
+
+# The -rec variants: the same rules plus the request body checks of
+# ModSecurity's modsecurity.conf-recommended (200002 REQBODY_ERROR, 200003
+# MULTIPART_STRICT_ERROR, 200004 MULTIPART_UNMATCHED_BOUNDARY), for rigs
+# set up before waf.conf.in had them (a1acf47; a rig keeps its waf.conf
+# until setup.sh runs again): wafi-rec, nginx-rec, caddy-rec. Envoy's
+# filter loads Coraza's recommended configuration (@demo-conf), which has
+# them already.
+make_rec_variants() {
+cat > "$OUT/rec.conf" <<'REC'
+SecRule REQBODY_ERROR "!@eq 0" "id:'200002',phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:'200003',phase:2,t:none,log,deny,status:400,msg:'Multipart request body failed strict validation'"
+SecRule MULTIPART_UNMATCHED_BOUNDARY "@eq 1" "id:'200004',phase:2,t:none,log,deny,msg:'Multipart parser detected a possible unmatched boundary.'"
+REC
+cat > "$OUT/mkrec.sh" <<'MK'
+set -e
+if grep -q "id:'200002'" /etc/bench/waf.conf; then cp /etc/bench/waf.conf /etc/bench/waf-rec.conf; else
+awk 'NR == FNR { rec = rec $0 "\n"; next } { print } /id:.200001./ { printf "%s", rec }' \
+  waffled-rec.conf /etc/bench/waf.conf > /etc/bench/waf-rec.conf; fi
+sed 's,/etc/bench/waf.conf,/etc/bench/waf-rec.conf,' /etc/bench/wafi-waf.toml > /etc/bench/wafi-rec.toml
+sed 's,/etc/bench/waf.conf,/etc/bench/waf-rec.conf,' /etc/bench/nginx-waf.conf > /etc/bench/nginx-rec.conf
+sed 's,/etc/bench/waf.conf,/etc/bench/waf-rec.conf,' /etc/bench/Caddyfile-waf > /etc/bench/Caddyfile-rec
+grep -c "id:'20000[234]'" /etc/bench/waf-rec.conf
+MK
+  scp -q "$OUT/rec.conf" "${PROXY}:waffled-rec.conf"
+  scp -q "$OUT/mkrec.sh" "${PROXY}:waffled-mkrec.sh"
+  [ "$(ssh -n "$PROXY" 'sudo sh waffled-mkrec.sh')" = 3 ] || { echo "could not make the -rec variants" >&2; return 1; }
+}

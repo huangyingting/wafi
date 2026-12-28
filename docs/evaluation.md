@@ -212,6 +212,10 @@ rigs at the end.
 | E11 default against tuned CRS | `tuned.sh` (makes the `-tuned` variants; `LEVELS` in `blazehttp.sh`) | done |
 | E12 open-appsec WAF Comparison Project | deferred (the data is fetched and pinned: legitimate.zip sha256 `58faee18…d778`, malicious.zip `131314e5…7b2b`, into `~/wafi-work/testdata/wcp`) | deferred |
 | E14 WAFFLED parsing discrepancies | `waffled.sh`, `waffled.py` (the source fetched at run time, pinned by commit and SHA-256; the echo servers built in docker on the backend; the backend's nginx routes `X-Waffled-Port` to them during the run) | done |
+| E13 waf-bypass (nemesida) | `wafbypass.sh`, `wafbypass.py` (the tool pinned by commit and SHA-256, run from the client in a virtual environment) | done |
+| E15 adversarial mutation | `mutation.sh`, `mutation.py` (AutoSpear and WAF-A-MoLE pinned by commit and SHA-256; their mutation code, our block/pass oracle) | done |
+| E16 HttpParamsDataset | `datasets.sh` set `httpparams` (`attackset.py`; MIT, pinned). FWAF has no licence, ECML/PKDD 2007 and CSIC 2012 none usable: left out | done |
+| `-rec` variants (the request body checks added on rigs set up before a1acf47) | `make_rec_variants` in `env.sh` | done |
 | WAFs without the CRS (open-appsec, SafeLine CE) on E2, E5, E7, E9, E10 | `all.sh comparators`, `scripts/bench/proxies/comparators.sh` (docker on the proxy; asked for by name, not in `parallel.sh`'s list) | done |
 | C1 h2spec | `h2spec.sh` | done |
 | C2/C3 smuggling and edge cases | `recorder.py`, `smuggle.py`, `smuggle.sh` | done |
@@ -512,18 +516,121 @@ the attack payload in a parsed field. wafi-gateway `4979720`.
   boundary). With them (the `-rec` variants), WaFi and Caddy refuse every
   request; Envoy's filter loads Coraza's recommended configuration, which
   has them, hence its 0. The gateway's shipped `wafi-engine.conf` has them
-  too. nginx still passes 4: JSON with a NUL byte after a key, for which
-  libmodsecurity reports no body error.
+  too. nginx still passes 4: the XML requests with a DOCTYPE of internal
+  entities, which libxml2 parses (no body error) and whose payload in an
+  element no PL1 rule matched.
 - **Without those checks WaFi trails nginx by 4 requests**: multipart
   parts with a NUL byte in a part header line, which WaFi's multipart
   parser drops (REQBODY_ERROR) while libmodsecurity, Flask, FastAPI,
   Laravel, Spring Boot and Express read the part. Recorded as a finding for
   the security owner; reachable only in rule sets without a REQBODY_ERROR
   rule.
-- The XML requests (a DOCTYPE with internal entities) pass every engine
-  without the body checks: none of the parsers inspects what it refuses.
+- Without the body checks, the XML requests (a DOCTYPE with internal
+  entities) pass every CRS engine: WaFi's and Coraza's parsers refuse the
+  document (a body error, nothing inspected), libmodsecurity's reads it
+  and no PL1 rule matches the element. JSON with a NUL byte after a key
+  passes WaFi and nginx the same way (a body error in WaFi, none reported
+  by libmodsecurity, whose parser stops there).
+- The run was repeated after the rigs' interference window (stray
+  scenario scripts drove rigs 2-6 from 03:08 to 05:17 UTC, switching
+  engines): the numbers above are the clean rerun (05:18), identical to the
+  first.
 - The router (the backend's nginx with underscores and invalid header
   names allowed) changes little: 92 pairs parsed against 86 straight.
+
+### E13 waf-bypass results (2026-12-28, rig 4)
+
+nemesida-waf/waf-bypass `887f2f9`: 6,810 attack tests (a payload in one
+zone, with the tool's encodings) in 17 categories and 19 tests of its
+false-positive set; blocked means 403. Engines with the request body checks
+(`-rec`; Envoy: Coraza's recommended configuration, CRS 4.14); CRS at PL1.
+wafi-gateway `4979720`. The first run (05:08-05:16) fell in the rigs'
+interference window and was discarded; these are the clean rerun's.
+
+| attack tests let through | WaFi | nginx + ModSecurity | Caddy + Coraza | Envoy + Coraza |
+| --- | ---: | ---: | ---: | ---: |
+| XSS (5,095) | **1,179** | 1,185 | **1,179** | 1,908 |
+| SQLi (290) | **122** | **122** | **122** | 156 |
+| RCE (300) | **115** | 117 | **115** | 152 |
+| SSTI (211) | **80** | **80** | **80** | 122 |
+| SSRF (164) | **57** | **57** | **57** | 82 |
+| LFI (150) | **51** | 53 | **51** | 70 |
+| CM (135) | **27** | **27** | **27** | 29 |
+| NoSQLi (106) | **14** | **14** | **14** | 29 |
+| LDAP (84) | **22** | **22** | **22** | 45 |
+| SSI, RFI, OR, API, GraphQL, MFD, Misc, UWA (275) | **95** | **95** | 99 | 133 |
+| **all (6,810)** | **1,762 (25.9%)** | 1,772 (26.0%) | 1,766 (25.9%) | 2,726 (40.0%) |
+| false-positive set blocked (of 19) | 9 | 9 | 9 | **5** |
+| other answers (400: two API and one multipart body) | 3 | 3 | 3 | 76 |
+
+- With one rule set, the three CRS 4.32 engines are within 10 tests of
+  each other; WaFi lets through the fewest. Envoy's filter, with CRS 4.14,
+  lets through 954 more, and refuses 75 of the CM (cookie) tests with 400.
+- About a quarter of the tool's attacks pass CRS at PL1 on every engine:
+  its XSS set is mostly event handlers and encodings PL1 leaves to
+  libinjection, its SSTI, SSRF and RCE sets contain fragments
+  (`{{7*7}}`, internal URLs) PL1 does not score. Its false-positive set
+  (19 benign requests) is blocked 9 times by every CRS 4.32 engine.
+
+### E16 HttpParamsDataset results (2026-12-28, rig 4)
+
+HttpParamsDataset (github.com/Morzeux/HttpParamsDataset `926670a`, MIT):
+all 31,067 labelled parameter values, each as the `q` query argument; same
+engines and rig as E13 (clean rerun after the interference window).
+
+| | WaFi | nginx + ModSecurity | Caddy + Coraza | Envoy + Coraza |
+| --- | ---: | ---: | ---: | ---: |
+| SQL injection stopped (10,852) | **99.9%** | **99.9%** | **99.9%** | **99.9%** |
+| XSS (532) | 97.2% | 97.2% | 97.2% | **97.4%** |
+| path traversal (290) | **62.8%** | **62.8%** | **62.8%** | 59.3% |
+| command injection (89) | **49.4%** | **49.4%** | **49.4%** | **49.4%** |
+| all attacks (11,763) | **98.5%** | **98.5%** | **98.5%** | 98.4% |
+| normal values blocked (19,304) | **0** | **0** | **0** | 2 |
+
+- The set is easy for CRS: its SQL injection is mostly classic
+  tautologies and UNIONs; the path-traversal and command values that pass
+  are fragments without a traversal to a known file or a shell construct
+  PL1 scores. Again the CRS 4.32 engines agree to the request.
+- Left out: FWAF (no licence), the ECML/PKDD 2007 challenge data and CSIC
+  2012 (no licence that allows use outside the original research).
+
+### E15 adversarial mutation results (2026-12-28, rig 3)
+
+60 SQL injection seeds (E9's PayloadsAllTheThings and SecLists files, a
+seeded shuffle, the first 60 AutoSpear's parser takes), each as the `id`
+query argument; the engines with the request body checks (`-rec`, the same
+as `waf.conf.in` since a1acf47; Envoy: Coraza's recommended configuration
+and its CRS 4.14). AutoSpear: MCTS guide, 10 attempts of up to 10 steps;
+WAF-A-MoLE: 50 rounds of 20 mutants. Seed 7. wafi-gateway `4979720`.
+
+| | WaFi | nginx + ModSecurity | Caddy + Coraza | Envoy + Coraza |
+| --- | ---: | ---: | ---: | ---: |
+| seeds passed unmutated (CRS PL1 does not see them) | 14 | 14 | 14 | 14 |
+| AutoSpear: bypass found, of the 46 blocked | 5 (10.9%) | 5 (10.9%) | 5 (10.9%) | 5 (10.9%) |
+| WAF-A-MoLE: bypass found, of the 46 blocked | 11 (23.9%) | 11 (23.9%) | 11 (23.9%) | 11 (23.9%) |
+| WAF-A-MoLE: median queries to a bypass | 114 | 114 | 114 | 33 |
+
+- **The rule set decides, not the engine.** WaFi, nginx and Caddy run the
+  same CRS 4.32 and the same libinjection decisions on a query argument:
+  the fuzzers found the same bypasses for the same seeds, with the same
+  number of queries (AutoSpear 107,734, WAF-A-MoLE 17,261 on each). Envoy's
+  older CRS differs in which seeds fall (WAF-A-MoLE: 11 again, but three
+  different seeds) and how fast.
+- The variants that pass are UNION and stacked-query payloads with case
+  changes, inline comments carrying words and numbers written in hex
+  (`unION All/**;hk**/selecT/*…**/'INJ'||'ECT'||'XXX',2,3,0x4,…--`): what
+  CRS at paranoia level 1 leaves to libinjection, which these shapes
+  evade. Higher paranoia levels add the rules that score them.
+- The variants are the tools' claims of semantic equivalence; they were not
+  executed against a database.
+- Against a WAF that answers only blocked or passed, WAF-A-MoLE's search
+  never finds a better mutant than its parent and keeps mutating the seed
+  one step at a time: it is the tool's own algorithm, reported as is.
+- Tools: AutoSpear `97e7163`, WAF-A-MoLE `4a2cb94` (only their mutation
+  code runs: AutoSpear's attacker and SQL tree, WAF-A-MoLE's SqlFuzzer);
+  Python dependencies on the client as recorded in
+  `$OUT/mutation/pip-freeze.txt` (numpy, sqlparse, randomwords,
+  Levenshtein, sql-metadata).
 
 ### C5–C8, R6 and L3 results (2026-12-28; rigs 2 and 7, Xeon 8370C, 4 vCPU)
 

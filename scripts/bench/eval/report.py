@@ -433,6 +433,18 @@ def main():
         card.table("2. WAF efficacy", "E9 CSIC 2010 normal requests blocked (false positives)", [
             (level, {e: pct(rs, "benign") for e, rs in got.items()}) for level, got in csic.items()], "%", False,
             "datasets.jsonl")
+    hp = collections.defaultdict(list)
+    for r in ds:
+        if r["set"] == "httpparams" and r["engine"].endswith(("-waf", "-rec")):
+            hp[base(r["engine"])].append(r)
+    if hp:
+        classes = sorted({r["class"] for rs in hp.values() for r in rs if r["label"] == "attack"})
+        card.table("2. WAF efficacy", "E16 HttpParamsDataset values stopped", [
+            (c, {e: pct([r for r in rs if r["class"] == c], "attack") for e, rs in hp.items()}) for c in classes
+        ] + [("all attacks", {e: pct(rs, "attack") for e, rs in hp.items()})], "%", True, "datasets.jsonl",
+            "each value as a query argument; PL1")
+        card.table("2. WAF efficacy", "E16 HttpParamsDataset normal values blocked (false positives)", [
+            ("normal values", {e: pct(rs, "benign") for e, rs in hp.items()})], "%", False, "datasets.jsonl")
     cve = [r for r in ds if r["set"] == "cve" and r["engine"].endswith("-waf")]
     if cve:
         got = collections.defaultdict(list)
@@ -466,6 +478,38 @@ def main():
         ], f"of {n}", False, "waffled.jsonl",
             f"with no WAF {reference.get('direct', '-')} reach a framework parsed; Envoy's filter loads Coraza's "
             "recommended configuration (body checks included) in both rows")
+
+    # E13: nemesida-waf/waf-bypass (wafbypass.sh).
+    wb = collections.defaultdict(list)
+    for r in load(run, "wafbypass.jsonl"):
+        wb[base(r["engine"])].append(r)
+    if wb:
+        attacks = lambda rs: [r for r in rs if r["category"] != "FP"]
+        def missed(rs):
+            a = attacks(rs)
+            n = sum(r["passed"] + r["bypassed"] + r["failed"] for r in a)
+            return round(100 * sum(r["bypassed"] for r in a) / n, 1) if n else None
+        def fp(rs):
+            b = [r for r in rs if r["category"] == "FP"]
+            n = sum(r["passed"] + r["falsed"] + r["failed"] for r in b)
+            return round(100 * sum(r["falsed"] for r in b) / n, 1) if n else None
+        cats = sorted({r["category"] for rs in wb.values() for r in attacks(rs)})
+        card.table("2. WAF efficacy", "E13 waf-bypass (nemesida): attack tests let through", [
+            (c, {e: missed([r for r in rs if r["category"] == c]) for e, rs in wb.items()}) for c in cats
+        ] + [("all", {e: missed(rs) for e, rs in wb.items()})], "%", False, "wafbypass.jsonl",
+            "a test is one payload in one zone; refusals other than 403 count as not let through")
+        card.table("2. WAF efficacy", "E13 waf-bypass (nemesida): false-positive set blocked", [
+            ("benign tests blocked", {e: fp(rs) for e, rs in wb.items()})], "%", False, "wafbypass.jsonl")
+
+    # E15: adversarial mutation (mutation.sh).
+    mu = [r for r in load(run, "mutation.jsonl") if r.get("kind") == "mutation"]
+    if mu:
+        tools = sorted({r["tool"] for r in mu})
+        card.table("2. WAF efficacy", "E15 SQL injection seeds a mutation fuzzer found a bypass for", [
+            (t, {base(r["engine"]): r["bypass_pct"] for r in mu if r["tool"] == t}) for t in tools
+        ], "% of the seeds the WAF blocked", False, "mutation.jsonl",
+            "AutoSpear (MCTS, 10 attempts of 10 steps) and WAF-A-MoLE (50 rounds of 20), seeded; "
+            "the variants are the tools' claims of equivalence, not executed")
 
     # 3. Protocol correctness
     h2 = {base(r["engine"]): r for r in load(run, "h2spec.jsonl")}
