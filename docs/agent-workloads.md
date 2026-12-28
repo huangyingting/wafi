@@ -42,7 +42,7 @@ You are worker <letter> (<topic>). Goal: <one paragraph: what and why, the
 measured numbers that motivate it, what is already ruled out>.
 Do:
 1. Work ONLY in a new worktree:
-   git -C <repo> fetch && git -C <repo> worktree add ~/wafi-work/wt-<name> -b <branch> origin/security/hardening
+   git -C <repo> fetch && git -C <repo> worktree add ~/wafi-work/wt-<name> -b <branch> origin/main
    Touch only <files/crates>. Never edit the lead's working tree.
 2. <the steps, the method, the sources to read (e.g. the replaced crate's
    source under ~/.cargo/registry/src/), the generality rule (AGENTS.md §2)>
@@ -51,8 +51,8 @@ Do:
    or a quiet VM (scripts/bench/verify-vm.sh, delete it after) or a leased
    rig (scripts/ci/rig-lease.sh acquire <owner>; release when done).
 4. Commit (subject: crate + change; body: what changed, what verified it,
-   numbers), fetch + rebase onto origin/security/hardening, push. Never
-   force, never main.
+   numbers), fetch + rebase onto origin/main, push. Never
+   force.
 5. Report back to the lead: numbers before/after, commit hash, what is
    left and why.
 Rules: no pkill/killall by pattern (kill only your own PIDs); don't spawn

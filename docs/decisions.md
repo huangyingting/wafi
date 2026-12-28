@@ -62,6 +62,7 @@ within each area. Technical detail lives in the linked documents.
 | Date | Decision | By | Why |
 | --- | --- | --- | --- |
 | 2026-12-25 | Commit and push every verified unit to `security/hardening`; never force push, never push `main`. | owner | A second machine syncs from the branch (AGENTS.md §3). |
+| 2026-12-28 | `security/hardening` merged into `main` (PR #99); all work continues on `main`, `security/hardening` frozen. | owner | Consolidate the code on one branch. |
 | 2026-12-25 | Results, test data and secrets in `~/wafi-work`; `/tmp` for build caches only. | owner | `/tmp` is wiped on reboot. |
 | 2026-12-25 | Record lessons as they happen: GitHub issues (index #97) and `docs/`. | owner | The experience is a project asset. |
 | 2026-12-25 → 27 | Parallel agents only on request, each with its own worktree, crates, build label and rig. | owner | Five agents in one tree interleaved hunks; concurrency pays only when work is disjoint. |

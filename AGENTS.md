@@ -86,13 +86,16 @@ tests; make limits that change behaviour configurable.
 
 ## 3. Branches, commits and collaboration
 
-- Work happens on **`security/hardening`** (pushed to
-  `huangyingting/wafi`). `main` is merged by pull request only.
+- Work happens on **`main`** (pushed to `huangyingting/wafi`), since
+  2026-12-28 when `security/hardening` was merged into it (PR #99) at the
+  owner's decision. `security/hardening` is frozen: **if you still work from
+  it, fetch, switch to `main` (`git switch main && git pull --ff-only`) and
+  push there.**
 - **Multiple machines push to the same branch.** Always `git fetch` and
-  fast-forward or rebase local commits onto `origin/security/hardening`
-  before pushing (in a scratch worktree if the working tree has unrelated
-  edits, then `git reset --keep <rebased>`). Never force push, never stash
-  over others' edits, never push to `main`.
+  fast-forward or rebase local commits onto `origin/main` before pushing
+  (in a scratch worktree if the working tree has unrelated edits, then
+  `git reset --keep <rebased>`). Never force push, never stash over others'
+  edits.
 - Avoid running parallel editors against the same files in one working
   tree; parallelise only across disjoint files or separate machines.
 - **Commit and push after every verified unit** so other machines can
