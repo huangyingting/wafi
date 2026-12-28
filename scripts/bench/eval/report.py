@@ -389,6 +389,23 @@ def main():
                                      for e, rs in got.items()})],
             f"of {sum(r['n'] for r in first if r['label'] == 'benign')}", False, "datasets.jsonl")
 
+    # E14: WAFFLED's parsing-discrepancy requests (waffled.sh); the -rec
+    # variants add ModSecurity's recommended request body checks.
+    wf = [r for r in load(run, "waffled.jsonl") if r.get("requests") == "bypass-database"]
+    if wf:
+        bench = {base(r["engine"]): r for r in wf if r["engine"].endswith("-waf")}
+        rec = {base(r["engine"]): r for r in wf if r["engine"].endswith("-rec")}
+        if "envoy" in bench:
+            rec.setdefault("envoy", bench["envoy"])
+        n = wf[0]["n"]
+        reference = {r["engine"]: r["reached_parsed"] for r in wf if r["engine"] in ("direct", "router")}
+        card.table("2. WAF efficacy", "E14 WAFFLED parsing-discrepancy bypasses", [
+            ("bench rules: requests parsed with the payload", {e: r["reached_parsed"] for e, r in bench.items()}),
+            ("with the recommended body checks", {e: r["reached_parsed"] for e, r in rec.items()}),
+        ], f"of {n}", False, "waffled.jsonl",
+            f"with no WAF {reference.get('direct', '-')} reach a framework parsed; Envoy's filter loads Coraza's "
+            "recommended configuration (body checks included) in both rows")
+
     # 3. Protocol correctness
     h2 = {base(r["engine"]): r for r in load(run, "h2spec.jsonl")}
     if h2:

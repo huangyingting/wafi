@@ -6,7 +6,7 @@
 #
 # Scenarios, in order (the default: all but soak): slo h2mix scale hol
 # conns resume verdicts blazehttp gotestwaf tuned paranoia evasion datasets
-# h2spec tls smuggle exhaust backend ops ruleupdate llm, and soak (O4, an hour an engine: ask
+# waffled h2spec tls smuggle exhaust backend ops ruleupdate llm, and soak (O4, an hour an engine: ask
 # for it by name; SOAK_ENGINES, "wafi nginx" by default) and comparators (WAFs
 # without the CRS, proxies/comparators.sh, installed with docker on the proxy:
 # GoTestWAF, BlazeHTTP, evasion and the datasets through COMPARATORS,
@@ -26,13 +26,13 @@ set -uo pipefail
 source "$(dirname "$0")/env.sh"
 SCENARIOS=("$@")
 [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo h2mix scale hol conns resume verdicts blazehttp gotestwaf tuned paranoia
-  evasion datasets h2spec tls smuggle exhaust backend ops ruleupdate llm)
+  evasion datasets waffled h2spec tls smuggle exhaust backend ops ruleupdate llm)
 read -r -a PLAIN <<< "${PLAIN:-${PLAIN_ENGINES[*]}}"
 read -r -a WAF <<< "${WAF:-${WAF_ENGINES[*]}}"
 for engine in "${PLAIN[@]}" "${WAF[@]}"; do validate_name "$engine" engine; done
 for s in "${SCENARIOS[@]}"; do
   case $s in
-    slo|h2mix|scale|hol|conns|resume|verdicts|blazehttp|gotestwaf|tuned|paranoia|evasion|datasets|h2spec|tls|smuggle|exhaust|backend|ops|ruleupdate|llm|soak|comparators) ;;
+    slo|h2mix|scale|hol|conns|resume|verdicts|blazehttp|gotestwaf|tuned|paranoia|evasion|datasets|waffled|h2spec|tls|smuggle|exhaust|backend|ops|ruleupdate|llm|soak|comparators) ;;
     *) echo "unknown scenario: $s" >&2; exit 2 ;;
   esac
 done
@@ -77,6 +77,7 @@ for s in "${SCENARIOS[@]}"; do
     gotestwaf) "$EVAL/gotestwaf.sh" "${WAF[@]}" ;;
     tuned) "$EVAL/tuned.sh" $(printf '%s\n' "${WAF[@]}" | sed -n 's/^\(wafi\|nginx\)-waf$/\1/p' | sort -u) ;;
     datasets) "$EVAL/datasets.sh" "${WAF[@]}" ;;
+    waffled) "$EVAL/waffled.sh" "${WAF[@]}" ;;
     comparators) RIG=$RIG "$PROXIES_DIR/comparators.sh" install \
         && { "$EVAL/gotestwaf.sh" "${CMP[@]}"; LEVELS=waf "$EVAL/blazehttp.sh" "${CMP[@]%-waf}"
              "$EVAL/evasion.sh" "${CMP[@]}"; "$EVAL/datasets.sh" "${CMP[@]}"; } ;;

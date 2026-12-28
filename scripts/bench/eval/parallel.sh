@@ -37,7 +37,7 @@ BIN=${1:?usage: parallel.sh <wafi-gateway binary> [scenario...]}; shift
 [ -x "$BIN" ] || { echo "not an executable: $BIN" >&2; exit 2; }
 SCENARIOS=("$@")
 [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo h2mix scale hol conns resume verdicts blazehttp gotestwaf tuned
-  paranoia evasion datasets h2spec tls smuggle exhaust backend ops ruleupdate llm)
+  paranoia evasion datasets waffled h2spec tls smuggle exhaust backend ops ruleupdate llm)
 OUT=${OUT:-$HOME/wafi-work/reports/eval/parallel-$(date -u +%Y%m%d-%H%M)}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -67,7 +67,7 @@ for r in "${RIGS[@]}"; do [[ "$r" =~ ^[0-9]+$ ]] || { echo "invalid rig: $r" >&2
 # Minutes each scenario took on one rig, every engine (runs of 2026-12-27/28).
 declare -A DURATIONS=([slo]=32 [h2mix]=40 [scale]=10 [hol]=6 [conns]=22 [resume]=8 [verdicts]=6
   [blazehttp]=45 [gotestwaf]=15 [paranoia]=12 [evasion]=12 [h2spec]=3 [tls]=5 [smuggle]=3
-  [exhaust]=27 [backend]=13 [ops]=10 [ruleupdate]=3 [llm]=4 [tuned]=30 [datasets]=20)
+  [exhaust]=27 [backend]=13 [ops]=10 [ruleupdate]=3 [llm]=4 [tuned]=30 [datasets]=20 [waffled]=10)
 
 # 1. Rigs ready.
 SHA=$(sha256sum "$BIN" | cut -c1-64)

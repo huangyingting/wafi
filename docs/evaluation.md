@@ -82,6 +82,11 @@ HTTP/2, so engines see identical sequences.
 | E9 | Third-party attack data: PayloadsAllTheThings and SecLists payloads (SQL, XSS, path traversal, command, template, XXE, NoSQL and LDAP injection) in a query argument, a form field, a JSON member and a header; the CSIC 2010 HTTP dataset's normal and anomalous requests | attacks stopped per class and position; normal requests blocked |
 | E10 | Request-level proof-of-concept requests of public, high-impact web CVEs (Log4Shell and its obfuscations, Spring4Shell, Spring Cloud Function and Gateway, Text4Shell, Confluence OGNL, Struts, ...) and benign look-alikes, each mapped to the Azure WAF DRS rule that covers it | PoCs stopped; look-alikes blocked |
 | E11 | CRS as shipped against CRS as a typical API deployment tunes it (REST methods and API content types allowed), on E2 and E7 | detection and false positives, default against tuned |
+| E12 | open-appsec's WAF Comparison Project (github.com/openappsec/waf-comparison-project, Apache-2.0): 1,040,242 legitimate requests from 185 sites and 73,924 malicious payloads (MGM collection) | TPR, TNR, balanced accuracy as the project defines them. **Deferred** (2026-12-28: the owner's decision; data pinned, no script yet) |
+| E13 | nemesida-waf/waf-bypass (MIT): its payload sets by category (SQLi, XSS, RCE, LFI, SSTI, NoSQL, LDAP, SSRF, API, GraphQL, ...) in each zone (URL, args, body, cookie, User-Agent, Referer, header), with their own false-positive set | false negatives and false positives per category and zone |
+| E14 | WAFFLED (github.com/sa-akhavani/waffled, MIT; arXiv 2503.10846): parsing-discrepancy requests (malformed or unusual JSON, multipart and XML) through each WAF to WAFFLED's echo servers, real frameworks (Laravel, Spring Boot, Flask, FastAPI, Express, Gin, Node http/busboy) | requests a framework parsed with the attack payload in a field, through each WAF (a bypass), against no WAF |
+| E15 | Adversarial mutation of SQL injection: AutoSpear (MIT, semantic-tree mutation with Monte-Carlo search) and WAF-A-MoLE (MIT, guided mutation) against each engine's block/pass verdict, fixed query budget and seed | share of payloads with a bypass found; queries needed |
+| E16 | Further public HTTP attack datasets beyond CSIC 2010, where their licence allows | attacks stopped, benign blocked |
 
 ### 3. Protocol correctness and smuggling
 
@@ -199,6 +204,8 @@ rigs at the end.
 | E7 BlazeHTTP | `blazehttp.sh`, `blazehttp-eval.patch` | done |
 | E9/E10 attack datasets, CVE PoCs | `datasets.sh`, `attackset.py` (the files are fetched at run time, pinned by commit and SHA-256, into `~/wafi-work/testdata/evalx`; never committed) | done |
 | E11 default against tuned CRS | `tuned.sh` (makes the `-tuned` variants; `LEVELS` in `blazehttp.sh`) | done |
+| E12 open-appsec WAF Comparison Project | deferred (the data is fetched and pinned: legitimate.zip sha256 `58faee18…d778`, malicious.zip `131314e5…7b2b`, into `~/wafi-work/testdata/wcp`) | deferred |
+| E14 WAFFLED parsing discrepancies | `waffled.sh`, `waffled.py` (the source fetched at run time, pinned by commit and SHA-256; the echo servers built in docker on the backend; the backend's nginx routes `X-Waffled-Port` to them during the run) | done |
 | WAFs without the CRS (open-appsec, SafeLine CE) on E2, E5, E7, E9, E10 | `all.sh comparators`, `scripts/bench/proxies/comparators.sh` (docker on the proxy; asked for by name, not in `parallel.sh`'s list) | done |
 | C1 h2spec | `h2spec.sh` | done |
 | C2/C3 smuggling and edge cases | `recorder.py`, `smuggle.py`, `smuggle.sh` | done |
@@ -464,6 +471,47 @@ WAFs (E2, E5 and E7 from the run of 2026-12-27/28, E9 and E10 above).
   17.0 ms, WaFi 10.8 ms. The comparators run in containers (SafeLine's
   tengine and open-appsec's NGINX on the host network), so these are
   indicative only.
+
+### E14 WAFFLED results (2026-12-28, rig 3: Xeon 8370C, 4 vCPU)
+
+WAFFLED's database: 32 requests that passed at least one WAF in the
+paper's tests (10 JSON, 15 multipart, 7 XML) and 4 plain "detectable"
+controls, each sent to every framework that takes its kind (217 and 28
+request-framework pairs). A bypass is a request a framework answered with
+the attack payload in a parsed field. wafi-gateway `4979720`.
+
+| | requests parsed with the payload, of 32 | pairs, of 217 | controls parsed, of 4 |
+| --- | ---: | ---: | ---: |
+| no WAF, straight to each framework | 29 | 86 | 4 |
+| no WAF, through the backend's router | 29 | 92 | 4 |
+| WaFi (bench rules) | 12 | 33 | 0 |
+| nginx + ModSecurity (bench rules) | 8 | 21 | 0 |
+| Caddy + Coraza (bench rules) | 8 | 29 | 0 |
+| Envoy + Coraza (Coraza's recommended configuration, CRS 4.14) | **0** | **0** | 0 |
+| WaFi + the recommended body checks | **0** | **0** | 0 |
+| nginx + the recommended body checks | 4 | 17 | 0 |
+| Caddy + the recommended body checks | **0** | **0** | 0 |
+
+- **The body-error rules decide it.** Every request that passed a CRS
+  engine was one its body parser could not read (REQBODY_ERROR), so no
+  argument was inspected. The bench rules (`waf.conf`) take ModSecurity's
+  recommended engine settings but not its request body checks (200002
+  REQBODY_ERROR, 200003 multipart strict errors, 200004 unmatched
+  boundary). With them (the `-rec` variants), WaFi and Caddy refuse every
+  request; Envoy's filter loads Coraza's recommended configuration, which
+  has them, hence its 0. The gateway's shipped `wafi-engine.conf` has them
+  too. nginx still passes 4: JSON with a NUL byte after a key, for which
+  libmodsecurity reports no body error.
+- **Without those checks WaFi trails nginx by 4 requests**: multipart
+  parts with a NUL byte in a part header line, which WaFi's multipart
+  parser drops (REQBODY_ERROR) while libmodsecurity, Flask, FastAPI,
+  Laravel, Spring Boot and Express read the part. Recorded as a finding for
+  the security owner; reachable only in rule sets without a REQBODY_ERROR
+  rule.
+- The XML requests (a DOCTYPE with internal entities) pass every engine
+  without the body checks: none of the parsers inspects what it refuses.
+- The router (the backend's nginx with underscores and invalid header
+  names allowed) changes little: 92 pairs parsed against 86 straight.
 
 ### P4, P5, HTTP/2 capacity, R5 and O2 results (2026-12-28, rig 7, WaFi and nginx)
 
