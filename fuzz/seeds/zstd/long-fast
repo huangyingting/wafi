@@ -1,0 +1,214 @@
+˛(µ/˝dP9ùn¸t# AGENTS.md: how WaFi is run, and how to carry on
+
+This document covers what the project is after, how work is done and
+verifiedtest machines are brought up, and where things stand. The
+details live in thes it links; read those before changing the
+area they cover.
+
+## 1. What WaFi is
+
+a self-built gateway: a reversxy with a ModSecurity-compatible
+WAF runn OWASP CRS, TLS, edge protection (rate limits, bots, XDP),
+auth, an OpenAI LLM API with a pure-Rust prompt-injection
+classifier, and proxy-wasm plugins. It began as "Fleet", a multi-region
+Spot GPU LLM service for Asia (README.md); the grew into thduct.
+
+| Crate | What it holds |
+| --- | --- |
+| `wafi-common` | in-house replacements: codecs, a bounded cache (S3-FIFO), metrics, YAML, Unicode (NFC/NFD/NFKC/UTS #39 skeletons/IDNA), ECMA-262 regex checker, SIMD level sel (`simd`), httpdate/glob/rand/ct_eq |
+| `wafi-core` | core:, static files, WAF glue, TLS/ACME, edge security, JSON + JSON Schema, Redis/DNS clients, MaxMind reader, L4 protocol inspectors (PostgreSQL, MySQL, Redis, SSH)http` | in-house HTTP/1.1 & HTTP/2 server and client stack, router, WHATWG URL parser, SSE, headers, and body framing (replaced `hyper`, `reqwest`, `towtowermodsec` | the WAF engine: SecLang parser, ModSecurity v3.0.19 semantics, operators, transformations, libinjportinspectrequest analysis IR, stages and cascade, and/bodys  uses (moved from , `src/model`bytes.rs`, `src/xml.rs`: edit them thereruntimthe compute pool (priorities, per-key fairness, deadlines, admission, reserved lanes, batching), per-renas,stage result cacheguard` | DeBERTa prompt-injection classifier and tokenizer, with per-CPU kernelsauth`,llmwasm` |auth (API keys, OAuth/OIDC, Entra, admin sessions), OpenAI + guardrails, and Proxy-Wasm plugin`, `wafi-edgtwo  binaries (with and without thAPI)controller`,node-agent`mock-llm` | Fleet -planeler, GPU node agentlocal mock LLM tester |
+| `tools/compadifferential testsbenchmarks againstcrates we (own workspace) |
+| `fuzz/` | cargo-fuzz targets
+## 2. Goals
+
+1. ** first.** Hostile input must not crash the process, exhaust
+   CPU or memory, or change a WAF/sverdict. Read
+   [docs/-practices.md](docs/security-practices.md) before changing
+   an,driver, codec, redactor, or policy boundary.
+   - **Fixwhole bug class, not just one spot.** Whenever you find a
+     bug or  issue, searccodebase for sibling/similar
+     instances of the same pattern (others, parscodecs,
+     endpoivalidor symmetric/output/streaming paths)     fentire  together.
+   - Everyfix gets a regression test.
+2. **Owncode opath.** Third-party crates on the hot or
+   untrusted- path were code. A is
+   kept only if it is (a) conformant (official suites,
+   it), (b) safe (fuzzed, limits tested),(c) **faster tharate itd in every measuree**:
+   single-threaded, on the portable (no-SIMD) path aloneon every CPU
+   family (testing.md).
+3. **Best in, not just betold crate.** Benchmarkst implementain each:
+   nginx (HTTP, `ngx_http_parse.c`, pools, upstream keepalive),
+   simdjson/sonic-rs (JSON), Hyperscan/Vectorscan (multi-pattern regex),
+   lib/Coraza (WAF), llama.cpp/ggml/oneDNN (CPU
+ce), simdutf/aklomp-base64 (codecs), hiredis (RESP),
+   Caffeine/quick_s). Borrow techniques freely; verbatim codeeeds a licence check and a NOTICE.
+4. **Gthroughput vs nginx.** Cloth the HTTP/1.1 &2
+   serving gap ( #42) and the full-CRS WAF CPU cost91),
+   verified with callgrindthe three-VM Azure rig (`scripts/bench/rig.sh`).
+
+### Optimispolicy5)
+
+- Algorithm and data layout first. CPU instrus second.
+- The portablewin on its own. If a t is faster
+  without SIMD, find out why (read its source in
+  `~/./registry/src/*/<crate>-<ver>/`) before closing the gap.
+- CPU instructions are selected at run time per CPU family (AVX2,
+  AVX-512, VNNI, AMX, SHA-NI, NEON, bf16, i8mm), cached once, withportable fallback. `WAFI_SIMD=` forces the plain;run
+  one.
+- In `#![deny(unsafe_code)]`, allownarrow, `SAFETY`-commented
+  call site per; keep-wide deny.
+- C precision: `f16` idefault (identicals);
+  `bf16`/`int8`o (they flip 1‚Äì2 / 37‚Äì46 of 779 evaluatxts).
+  bf16x3 is safe. See docs/gateway.m8.
+
+### Generality (a requirement)
+
+An optimisation must hold for, configuratule set
+and CPU, not onlywwas measured on: derive it from properties
+ofand data, noone's shape (file names, IDs,
+order, version) or one workload; prove it equivalent
+; make limits thate behaviour configurable 3. Branches, commits and collaboration
+
+- Work happen**`hardening`** (pushed to
+  `huangyingting/wafi`). `main` is merged by pull only.
+- **Multiple machines push tosame branch.** Always `git fetch` and
+  fast-forward or rebase local commnto `origin/
+  before pushing (in a scratchtree iworking tree has unrelaedits, then `git reset --keep <rebased>`). Never push, never stash
+  over others' edpush to.
+- Avoid running parallel editorsfiles 
+  tree; parallelise only across disjointparatCommit unit** so  can
+  sync. Verified means: it builds, the relevantand suites pass,
+  clippy is clean for the touchednd `cargo fmt --all --check`
+  passes.
+- To part of a dirty tree: create a`HEAD`
+  (`gitadd ~/work/-wtN HEAD`), applyanted
+ s, rungates there,move the branch to
+  keeping the live copies of. Always create thfrom
+ current `HEAD`; a stale base dropsmessages: a subject namhange; a body
+  says whatwhatit (suite counts)4. Wher go
+
+|| Where--- 
+| scripts, runners, docsrepository |
+| results, reports, test, fuzz corpora, secrets,s | `` (`testdata/`, `profileverifyfuzz/`, `issues/`)build | `/tmp` (e.g. `CARGO_TARGET_DIR=/tmp‚Ä¶`);wiped on reboot |
+
+ secret``ent.
+
+## 5. Findings go ipository
+
+Tis **private** (since 2026-12-28). Write f,rts
+and lessons into `docs/` in: our own bugs once found,
+defects, competitor analyses. Ship each  fixts regr. Secre () still stay
+out. Imade public again, review `docs/`,
+`.known` files for detailunfixed bugs6. Verifying a change
+
+The development machine ired and8s: timing onnoisy.
+Use instruccounts or a quiet VM for performance claims (¬ß8).
+
+```bash
+# Builunit tests
+cargo test --release -p <>
+  --release -p <crate>      # t
+-space --all--- -D warnings
+
+
+# Externalsuites (pinned, SHA-256 checked). The ext_*ers
+# SKIP when WAFI_TEST_DATA is unset: fetch the data on
+# runWAFpushing (CIm:
+# job waf-;CRS corpus:).
+scripts/fetch.sh    # into /testdata
+= --test 'ext_*'commonJSON_SCHEM/jsts/JSON-Schema-Test-Suite-main/validation \
+ lib json_schema -- --nocapture
+
+# S-invariant, adversarial-matrix & deterministic-fuzz audit(all)
+scripts/saudit-.sh --with-ext
+
+# WAF: regrus, exact count gate (5463 of 5463)
+crs.sh
+
+# Differentials againsts
+(cd tools/compare &&)
+
+# Fuzzing (nightly toolchain, cargo-fuzz)
+fuzz/run.sh 60, a minute each
+```
+
+- **Ratchets:** `crates/s/data/*.known` list known
+  failurethe a seveand reason. C
+  only go down; a prints `FEWER FAILURES` when one can be loweredRecursion** is tested on a 2 MiB thread (tokio's stack) in 
+  builds; debug builds get more where frames are larger.
+- **Flaky (timing) tests**run under load:
+  `deployments__threat_intelligence`,
+  `virtual_patches_detect_then_block`, `http3_serves_the_same_`.
+- Full : docsing.md7. Profiling
+
+- `.sh [scenario]`:way under wrk/h2load
+ f, per- CPU shares (`by_crate.py`). Ss: GET
+  query, POST JSON, POST form, a blocked SQL injfull CRS), HTTP/2,
+  streamed LLM completions. `WAFI_PROFILE_WAF=off|block`. Port 28443.
+  Output in `/waf-<mode>/`. Use `sudo -f`./callgrind-check.sh`:s per iteration of key
+ a stored baseline (load-independent;
+  CI uses it).
+- FWAF, per transaction (.
+- WAFlibmodwaf-comparison.md
+  (` on); what
+  supir featuresis missingfeature-parity.md
+  (#109 (readoing anything):
+  docs/per. Pitfalls's lessons:
+ -tuning.md,38. Azure tess
+
+**How to split work betweenagentsgive each Spo(briefsrtingnothing, whichich work, costs):
+-workloads.md.** Al VMs were deleted 2026-12-28
+hand-over; the scripcreate.
+
+Constrainhold i subscriptions used:
+- **No SSH** (governance closes p2): runands with
+  `az vm run-**No storage account keys**: Entra auth and user-delegaSAS onlS`$WAFI_BENCH_STORAGENAT** (too expensive): each VMIP for
+  outbound access,no inrulespaid DDoS IP Protecor Front Door.**
+- Test VMs are **Spot**, d freeCPU **deleted (or
+  deallocated) as soon as results are in**. The prod VM is
+  kept deallocated except fors.
+- Spot quota: the Quota API returns a fake 429; raise quota through
+  support tickets (`az supin-subion`), which are
+  auto-approved.
+
+Scripts (eachs usage at the top):
+
+| | Use
+| -vm.sh <vm> <size> <bench dir> <cmd>` | run aSpot VM (RGcpubench-jpe`, japaneast);in `~/work/<vm>/`; `delete <vm>` afterwardsrig.sh up||down`D4s_v5, client D8s_v5 with, nginx backend) for end-to-end runsnginx;package-gateway.sh`tarballrun.py`, `xdp.py` | driverig|status|fetch|deletlong fuzz campaignsbig Spot VM (e.g. D48s_v5ci/vm.sh <label> <> <step>...scrsfmt:‚Ä¶ bench:‚Ä¶`,.sh`)VM (`build-sea`, 10.0.0.5, Spot D48ds_v5,demand by `vm-ensure.sh`/-sea/<label>/`-cargo.sh <> [--p] -- <args>` | any; `--fetch` copies artifacts backbin.shcg.sh` | a` of a; callgrindof `tools/es, on VMrig-lease.sh acquire|renew|release|list` | a proxy/proxies/upwhile measuringvm-idlrig-id` (cron) |20 idle minutunleased quiet rigs;-vm-up VM. All: docs/build-and-rigs.md |
+
+CPU familiVies to use for each: docs/azure-vm-sizes.md
+(Intel Ice Lake Dv5, Emerald Rapids Dsv6Granite7;
+AMD zen3/4/5 Dasv5/v6/v7; Arm Altra Dpsv5, Cobalt 100 Dpsv6200
+Dpsv7).
+
+**A/B on VMs:** tarballsfile mtimes, so cargo can reusle
+artifactsaerent. Wipe directory for every A/B
+make each binary print somethat identifiesversion;
+check ittrusting a ison.
+
+## 9. Recording lessons
+
+- up as you go:  lessons as GitHubs (index
+  #97; #84‚Äì#98 cover, kernels, tokenizer, YAML/NFC/IDNA,
+ ,cs/LRU/,
+  replacing cratea,CPUs,)  durable how-tos in `docs/`.
+- The distilled rules: (speed),
+   (secus, parser/redactorsview checkliscatalogering-.md
+  (workflow,ial tests,obranchseveral
+  machines). Add to them when a lesson r.
+- Each component'sest in
+  class: doc-s.md. Ds, dated, with whothemd.md (add onethe owner decideslasting).
+Çv®“:b î# )Càëƒ0Te" =öuh§QM*ÜfDDí§ •ù›s;∫'{ÉBÙZë·ô~S5.ù&PgC‹‰3¥L∂A˘†ÒRRó∏Á°∞i!VF¡1«l∏ÇÎ—œ…GM˝g9¶X»‡
+Kp…õ\Kı«t:˝ƒå5â7G”W˜fè£:ã3DñÏ
+”äòDâ™}Z“˚‡‰£c`ƒ«$ÇFú§˘A˜∑ÿ=Bw*åéZNHjhCbµª≤î»RŒìÿzHÆøáSﬂ°€ íÚ‚∂∞(œ#]«*Ø◊_ Í∆æÆïùÑ”<¥ÄÜt'°˝´¬≥⁄t∫ŒôıÿfÿçÄLÔ√–+£Å#l,jùµ∞
+0îà20πRlCƒê≤Ä)H>3ätLkLY´ñ∑Y+)KL%â°8ëãënV~®ØÉº√¬äªGj¯÷oÑ‰ñ©IIÖ`ƒá»â÷æ®P∫é£’¶çJj˘,µ_”‰¥sõõ‘I57.Êq/ÌÕëñà[`>è€*∑Àn
+b`”l‚F™7ªX!8R†}à€*'|JQíµÇ`’äu`ªL"Eæ7ùÓÓ<.Â*¥X©)~ö¶ôXÏCbböπ“¨Â≠µc÷DÃÏ @çÇ„
+Z‡ ≤LÅ√Ω≥®hzﬁlu†”›–ívÖã[Ã8èîúVô€Åì‰ìÒíÔ>óìÈÄu˛ vóˆõ@í“~¯ï3eÚÿ[∆˙<»ñ†≤‹≥ÎBG¥ÎvÃRƒÅ7e9∆n¶Ãﬂ?—&ˇÂªf°‚R2Ï¿â˙q6÷∂©TÄR8äÕÈWÚzxK	Wƒpíú?hVÓ"TT_yZWQáN!ü¸\ÅÈ 0ô¢&ù]≤6:ãëÜX‚ï π3|{È´sπ„øÄµ~!°àò{qI‘îo&æy{f¶»≠»åπûÁ¬~,ò•˛ÑÛªj˝!‘ÊÆ0íä≤@"’&pi«j8î{vﬂqû=•ß®∆nΩZ⁄ÑH∏—23=BƒCˇwmËQUD^Æ]îA7ÂN≈Y7®wÇ[Å;ÀpÕÚ<˛êMΩ^‚‹ Á†ÀˇòÒõ	∂¿‹¸¡Î(ÀG◊|≥{:ùô~Ìáó⁄–Ä◊†¶C∑œVH∏œ™ÂÅN,h˛ô XßF¥”∑Pi e£´jtz¡Æ]∫ÎÇ+Â’Òâ`*FæÌ‰M
+
+#æeîy∂.œ|Ñ¶‹WπbXô]øì{	Ò≈G
+|m÷sd∂‘$@Å„Ç@Ü4Ãx±π`+=¢a2»·…ä»öæIolqÕ´4•œ≤√ç@Ã®Â0ŒÄQî«Êéïw2•‡÷•±hÿm
+>∆éôœà®&áÒÄ){’
+YíÉ∫ƒ5P≈ŒÊz3oÇ-hFbDBvJCò˙åy⁄äóz°˚úç≤9M4HûSÈY~
+&é‘"eèhí©_QüÅa≥î€[/˙2"Ç¢	-£πö“aﬂƒ`4ﬁOaÛ!µ5Ä¸A›1Âµ≤™}ñÁÚ#Ú(5Z˚Ár˘–®À∂œÎÚNêìëÂp:‘ºCˇ_Ô¢ÿQuÆÄÇ>ï+‘r™ôƒöÔ¡t$cq«ãéJ¢@9‡˛gãÖ]iÛã„±ı'<qáÎ^[5µNR@ƒ/—eX£Há¡™CŸˇÎpryY8%ô≥LËaÛ+|%‚çúö⁄◊∂9”uE±›àáU∆©f@¯ÄAΩ=ƒ_§–‡‡⁄xñ	8 ó´Ús∫øÓõ¨UÂÎ8ûV+…ü|ZÍ∆9&)√√ûbn}#r\◊ {‰Äp·:ô*ÑÑMú¢S<n€sHı‘<V7.‚_KMÓ‚¥œ;’º˙Õ…mæP÷|Um«j◊OÁ¨˚˜ÿL«Îá6û∆¸;xHòmpû.∞7é»‡¨/Ò±@6
+∏#•ÀËê_*£|U*Æ §»¿M£¢T—îÇÎP0ÇÌK¨€≥÷ÖÉ˙xt≠ ≤Œ’ªÉƒüª4Ãñh®õrS«
+WÇ:çZ6S¶ t,HÄ?≈Ô@∞V™∂79oR?[ÿ3X÷ì≈ÂˇƒÎƒY¯†Ÿ{øë¥Ë†˜7œ∂CÌGàø)h˚§†∏Då>&Ø˘Ã¥ ·Y∑x4!

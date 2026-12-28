@@ -77,6 +77,99 @@ pub fn listener(name: &str, addr: SocketAddr) -> std::io::Result<TcpListener> {
     Ok(listener)
 }
 
+/// The listening sockets `name` for `n` accept loops: one each, bound with
+/// SO_REUSEPORT, so that the kernel spreads new connections over their
+/// accept queues instead of waking every loop for each one (nginx's
+/// `reuseport`). Inherited from a predecessor (`name`, `name#1`, ...) when
+/// bound to `addr`; the rest are bound afresh. A single socket, which the
+/// loops share, where the option cannot be used (a socket inherited from a
+/// version that did not set it, or a kernel without it).
+pub fn listener_group(name: &str, addr: SocketAddr, n: usize) -> std::io::Result<Vec<TcpListener>> {
+    group_with(name, addr, n, &inherited)
+}
+
+/// [`listener_group`], with the predecessor's descriptors from `inherited`.
+fn group_with(
+    name: &str,
+    addr: SocketAddr,
+    n: usize,
+    inherited: &dyn Fn(&str) -> Option<RawFd>,
+) -> std::io::Result<Vec<TcpListener>> {
+    let mut group = Vec::new();
+    for i in 0.. {
+        let Some(fd) = inherited(&group_member(name, i)) else {
+            break;
+        };
+        // SAFETY: as in `listener`.
+        let listener = unsafe { TcpListener::from_raw_fd(fd) };
+        let bound = listener.local_addr()?;
+        if bound == addr || (addr.port() == 0 && bound.ip() == addr.ip()) {
+            listener.set_nonblocking(true)?;
+            deepen_backlog(&listener);
+            group.push(listener);
+        } else {
+            tracing::info!(listener = name, from = %bound, to = %addr, "listener moved");
+        }
+    }
+    if !group.is_empty() {
+        tracing::info!(listener = name, %addr, sockets = group.len(), "listening sockets taken over from the previous process");
+        let reuse_port = socket2::SockRef::from(&group[0])
+            .reuse_port()
+            .unwrap_or(false);
+        if !reuse_port {
+            group.truncate(1);
+            return Ok(group);
+        }
+    }
+    // Bound afresh; the first fixes the port when `addr` asks for any.
+    let mut at = match group.first() {
+        Some(first) => first.local_addr()?,
+        None => addr,
+    };
+    while group.len() < n.max(1) {
+        match bind_reuse_port(at) {
+            Ok(listener) => {
+                if group.is_empty() {
+                    at = listener.local_addr()?;
+                }
+                group.push(listener);
+            }
+            Err(e) if group.is_empty() => {
+                tracing::info!(listener = name, error = %e, "SO_REUSEPORT unavailable: one socket for every core");
+                return Ok(vec![listener(name, addr)?]);
+            }
+            Err(e) => {
+                tracing::warn!(listener = name, error = %e, sockets = group.len(), "could not bind more SO_REUSEPORT sockets");
+                break;
+            }
+        }
+    }
+    Ok(group)
+}
+
+/// The name a successor knows member `i` of group `name` by.
+pub fn group_member(name: &str, i: usize) -> String {
+    if i == 0 {
+        name.to_string()
+    } else {
+        format!("{name}#{i}")
+    }
+}
+
+fn bind_reuse_port(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(BACKLOG)?;
+    Ok(socket.into())
+}
+
 /// Connections the kernel may hold for `accept` (std binds with 128):
 /// bursts of new connections are queued, not dropped (capped by
 /// net.core.somaxconn; nginx asks for 511, Go servers for somaxconn).
@@ -255,7 +348,9 @@ pub fn request_reload(pid: i32) -> anyhow::Result<String> {
     }
     let deadline = std::time::Instant::now() + READY_TIMEOUT + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(200));
+        // A stat every 10 ms: a handoff takes a few hundred ms, and a 200 ms
+        // poll added up to 200 ms (100 on average) to every reload command.
+        std::thread::sleep(Duration::from_millis(10));
         let modified = std::fs::metadata(&status).and_then(|m| m.modified()).ok();
         if modified.is_some() && modified != before {
             let outcome = std::fs::read_to_string(&status)?.trim().to_string();
@@ -269,4 +364,103 @@ pub fn request_reload(pid: i32) -> anyhow::Result<String> {
         "no answer from the gateway within {} s",
         (READY_TIMEOUT + Duration::from_secs(10)).as_secs()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    fn accept_all(group: &[TcpListener], want: usize) -> Vec<usize> {
+        // Each socket's share of `want` connections (non-blocking accepts).
+        let mut per = vec![0; group.len()];
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while per.iter().sum::<usize>() < want && std::time::Instant::now() < deadline {
+            for (i, l) in group.iter().enumerate() {
+                match l.accept() {
+                    Ok(_) => per[i] += 1,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("accept: {e}"),
+                }
+            }
+        }
+        per
+    }
+
+    #[test]
+    fn a_group_is_one_port_with_a_socket_a_core() {
+        let none = |_: &str| None;
+        let group = group_with("public", "127.0.0.1:0".parse().unwrap(), 4, &none).unwrap();
+        assert_eq!(group.len(), 4);
+        let addr = group[0].local_addr().unwrap();
+        for l in &group {
+            assert_eq!(l.local_addr().unwrap(), addr);
+            assert!(socket2::SockRef::from(l).reuse_port().unwrap());
+        }
+        // Connections spread over the sockets (by the kernel's hash of the
+        // address pair): every one is accepted by some member.
+        let _clients: Vec<_> = (0..64)
+            .map(|_| std::net::TcpStream::connect(addr).unwrap())
+            .collect();
+        let per = accept_all(&group, 64);
+        assert_eq!(per.iter().sum::<usize>(), 64, "{per:?}");
+        assert!(per.iter().filter(|&&n| n > 0).count() > 1, "{per:?}");
+    }
+
+    #[test]
+    fn a_successor_takes_the_whole_group_over() {
+        let none = |_: &str| None;
+        let old = group_with("public", "127.0.0.1:0".parse().unwrap(), 3, &none).unwrap();
+        let addr = old[0].local_addr().unwrap();
+        let fds: Vec<RawFd> = old
+            .iter()
+            .map(|l| {
+                use std::os::fd::IntoRawFd;
+                l.try_clone().unwrap().into_raw_fd()
+            })
+            .collect();
+        let passed = |name: &str| {
+            (0..fds.len())
+                .find(|&i| group_member("public", i) == name)
+                .map(|i| fds[i])
+        };
+        // The same sockets (no new bind): a connection queued on one before
+        // the takeover is accepted after it.
+        let _queued = std::net::TcpStream::connect(addr).unwrap();
+        let new = group_with("public", addr, 3, &passed).unwrap();
+        assert_eq!(new.len(), 3);
+        drop(old);
+        assert_eq!(accept_all(&new, 1).iter().sum::<usize>(), 1);
+        // A successor on a bigger machine binds the sockets it lacks.
+        let more: Vec<RawFd> = new
+            .iter()
+            .map(|l| {
+                use std::os::fd::IntoRawFd;
+                l.try_clone().unwrap().into_raw_fd()
+            })
+            .collect();
+        let passed = |name: &str| {
+            (0..more.len())
+                .find(|&i| group_member("public", i) == name)
+                .map(|i| more[i])
+        };
+        let bigger = group_with("public", addr, 5, &passed).unwrap();
+        assert_eq!(bigger.len(), 5);
+        assert!(bigger.iter().all(|l| l.local_addr().unwrap() == addr));
+    }
+
+    #[test]
+    fn a_socket_without_reuse_port_is_shared() {
+        // Inherited from a version that bound one plain socket.
+        let plain = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = plain.local_addr().unwrap();
+        let fd = {
+            use std::os::fd::IntoRawFd;
+            plain.try_clone().unwrap().into_raw_fd()
+        };
+        let passed = |name: &str| (name == "public").then_some(fd);
+        let group = group_with("public", addr, 4, &passed).unwrap();
+        assert_eq!(group.len(), 1);
+        assert_eq!(group[0].local_addr().unwrap(), addr);
+    }
 }

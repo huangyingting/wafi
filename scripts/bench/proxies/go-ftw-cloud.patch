@@ -1,0 +1,77 @@
+diff -ru orig/runner/check_status.go go-ftw-2.7.0/runner/check_status.go
+--- orig/runner/check_status.go	2026-11-24 11:25:57.000000000 +0000
++++ go-ftw-2.7.0/runner/check_status.go	2026-12-27 11:07:17.433189192 +0000
+@@ -13,15 +13,17 @@
+ 
+ // AssertStatus will match the expected status list with the one received in the response
+ func (c *FTWCheck) AssertStatus(status int) bool {
++	// Cloud mode judges every stage by its status, log expectations included
++	// (upstream returned early here when no explicit status was expected).
++	if c.CloudMode() {
++		return c.assertCloudStatus(status)
++	}
++
+ 	// No status code expectation defined
+ 	if c.expected.Status == 0 {
+ 		return true
+ 	}
+ 
+-	if c.CloudMode() {
+-		return c.assertCloudStatus(status)
+-	}
+-
+ 	found := c.expected.Status == status
+ 	if !found {
+ 		log.Debug().Msgf("Failed to match response status. Expected: %d, found: %d", c.expected.Status, status)
+@@ -38,6 +40,12 @@
+ 	if (logExpectations.NoMatchRegex != "" || len(logExpectations.NoExpectIds) > 0) && slices.Contains(negativeExpectedStatuses, status) {
+ 		return true
+ 	}
++	if c.expected.Status == 0 {
++		// Only log expectations: a positive one needed the 403, a negative one
++		// one of the pass statuses; neither matched. No expectation: pass.
++		return logExpectations.MatchRegex == "" && len(logExpectations.ExpectIds) == 0 &&
++			logExpectations.NoMatchRegex == "" && len(logExpectations.NoExpectIds) == 0
++	}
+ 	found := c.expected.Status == status
+ 	if !found {
+ 		log.Debug().Msgf("Failed to match response status (cloud mode). Expected: %d, found: %d", c.expected.Status, status)
+diff -ru orig/runner/run.go go-ftw-2.7.0/runner/run.go
+--- orig/runner/run.go	2026-11-24 11:25:57.000000000 +0000
++++ go-ftw-2.7.0/runner/run.go	2026-12-27 11:08:34.734483806 +0000
+@@ -182,6 +182,12 @@
+ 
+ 	err = runContext.Client.NewConnection(*dest)
+ 
++	// Cloud mode keeps going past a stage the server refused (and records it).
++	if err != nil && !expectErr && !notRunningInCloudMode(ftwCheck) {
++		fmt.Fprintf(os.Stderr, "FTWSTAT %s ERR-connect failed\n", testCase.IdString())
++		runContext.EndStage(&testCase, Failed, nil)
++		return nil
++	}
+ 	if err != nil && !expectErr {
+ 		return fmt.Errorf("can't connect to destination %+v: %w", dest, err)
+ 	}
+@@ -190,7 +196,7 @@
+ 	response, responseErr := runContext.Client.Do(*req)
+ 
+ 	runContext.Client.StopTrackingTime()
+-	if responseErr != nil && !expectErr {
++	if responseErr != nil && !expectErr && notRunningInCloudMode(ftwCheck) {
+ 		return fmt.Errorf("failed sending request to destination %+v: %w", dest, responseErr)
+ 	}
+ 
+@@ -209,6 +215,13 @@
+ 
+ 	// now get the test result based on output
+ 	testResult := checkResult(ftwCheck, response, responseErr)
++	if !notRunningInCloudMode(ftwCheck) {
++		status := "ERR-response"
++		if responseErr == nil && response != nil {
++			status = fmt.Sprint(response.Parsed.StatusCode)
++		}
++		fmt.Fprintf(os.Stderr, "FTWSTAT %s %s %d\n", testCase.IdString(), status, testResult)
++	}
+ 	if testResult == Failed && expectedOutput.RetryOnce != nil && *expectedOutput.RetryOnce {
+ 		return errors.New("retry-once")
+ 	}

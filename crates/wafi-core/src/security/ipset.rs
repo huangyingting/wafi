@@ -72,22 +72,31 @@ impl IpSet {
     pub fn parse<'a>(entries: impl IntoIterator<Item = &'a str>) -> anyhow::Result<Self> {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
-        for raw in entries {
+        for (idx, raw) in entries.into_iter().enumerate() {
             let entry = raw.split(['#', ';']).next().unwrap_or("").trim();
             if entry.is_empty() {
                 continue;
             }
-            let net: ipnet::IpNet = match entry.parse() {
+            let net: wafi_common::cidr::IpNet = match entry.parse() {
                 Ok(net) => net,
                 Err(_) => entry
                     .parse::<IpAddr>()
-                    .map(ipnet::IpNet::from)
-                    .with_context(|| format!("not an IP address or CIDR: {entry:?}"))?,
+                    .map(wafi_common::cidr::IpNet::from)
+                    .with_context(|| format!("entry {}: not an IP address or CIDR", idx + 1))?,
             };
             match net {
-                ipnet::IpNet::V4(n) => v4.push((u32::from(n.network()), u32::from(n.broadcast()))),
-                ipnet::IpNet::V6(n) => {
-                    v6.push((u128::from(n.network()), u128::from(n.broadcast())))
+                wafi_common::cidr::IpNet::V4(n) => {
+                    v4.push((u32::from(n.network()), u32::from(n.broadcast())))
+                }
+                wafi_common::cidr::IpNet::V6(n) => {
+                    if n.prefix_len() >= 96
+                        && let Some(mapped) = n.network().to_ipv4_mapped()
+                        && let Ok(n4) = wafi_common::cidr::Ipv4Net::new(mapped, n.prefix_len() - 96)
+                    {
+                        v4.push((u32::from(n4.network()), u32::from(n4.broadcast())));
+                    } else {
+                        v6.push((u128::from(n.network()), u128::from(n.broadcast())));
+                    }
                 }
             }
         }
@@ -102,13 +111,11 @@ impl IpSet {
     /// without one, such as their metadata, are skipped).
     pub fn parse_text(text: &str) -> anyhow::Result<Self> {
         let mut entries: Vec<String> = Vec::new();
-        for line in text.lines() {
+        for (line_no, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with('{') {
-                let value: serde_json::Value =
-                    serde_json::from_str(trimmed).with_context(|| {
-                        format!("invalid JSON line: {}", &trimmed[..trimmed.len().min(80)])
-                    })?;
+                let value: wafi_common::json::Value = wafi_common::json::from_str(trimmed)
+                    .with_context(|| format!("invalid JSON entry on line {}", line_no + 1))?;
                 if let Some(cidr) = value.get("cidr").and_then(|v| v.as_str()) {
                     entries.push(cidr.to_string());
                 }
@@ -143,20 +150,21 @@ impl IpSet {
     }
 
     /// The set as the fewest CIDR blocks (for kernel prefix tables).
-    pub fn to_cidrs(&self) -> Vec<ipnet::IpNet> {
+    pub fn to_cidrs(&self) -> Vec<wafi_common::cidr::IpNet> {
         let mut out = Vec::new();
         for &(start, end) in &self.v4 {
             for (net, len) in range_cidrs(start as u128, end as u128, 32) {
                 let addr = std::net::Ipv4Addr::from(net as u32);
-                out.push(ipnet::IpNet::V4(
-                    ipnet::Ipv4Net::new(addr, len).expect("valid prefix"),
+                out.push(wafi_common::cidr::IpNet::V4(
+                    wafi_common::cidr::Ipv4Net::new(addr, len).expect("valid prefix"),
                 ));
             }
         }
         for &(start, end) in &self.v6 {
             for (net, len) in range_cidrs(start, end, 128) {
-                out.push(ipnet::IpNet::V6(
-                    ipnet::Ipv6Net::new(Ipv6Addr::from(net), len).expect("valid prefix"),
+                out.push(wafi_common::cidr::IpNet::V6(
+                    wafi_common::cidr::Ipv6Net::new(Ipv6Addr::from(net), len)
+                        .expect("valid prefix"),
                 ));
             }
         }
@@ -286,5 +294,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(set, again);
+    }
+
+    #[test]
+    fn pass6_alert15_invalid_json_line_error_redacts_file_contents() {
+        let secret = "{\"secret_token\":\"super-secret-value-99999\"";
+        let err = format!("{:#}", IpSet::parse_text(secret).unwrap_err());
+        assert!(
+            !err.contains("super-secret-value-99999"),
+            "invalid JSON error leaked secret text: {err}"
+        );
     }
 }

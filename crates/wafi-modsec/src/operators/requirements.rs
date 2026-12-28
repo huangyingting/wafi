@@ -2,14 +2,15 @@
 //!
 //! Most values a rule tests cannot match its pattern, and many of them show
 //! it at a glance: `abc` is too short for `^[a-z]{8,}$`, `user42` holds no
-//! `<` for `<script`, and no run of letters satisfies `\.\./`. Checking that
-//! first costs a length comparison or one pass over a short value and saves
-//! the regex search.
+//! `<` for `<script`, `call me later` no quote for `["'`]\s*or\b`, and no run
+//! of letters satisfies `\.\./`. Checking that first costs a length
+//! comparison or one pass over a short value and saves the regex search.
 //!
 //! Every requirement is a necessary condition: it may fail to rule a value
 //! out, but a value it rules out has no match. Where the syntax gives no
 //! clear answer the requirement is left empty.
 
+use crate::bytes::{byte_set, ByteSet, Profile};
 use regex_syntax::hir::{Class, Hir, HirKind};
 
 /// Values longer than this are not scanned for their alphabet.
@@ -23,17 +24,22 @@ const BYTE_SEARCH_LIMIT: usize = 128;
 const DEPTH_LIMIT: usize = 32;
 
 /// A letter, a digit, or the punctuation of names and paths: `-./:_`.
-pub(crate) fn is_token(byte: u8) -> bool {
+pub(crate) const fn is_token(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'/' | b':' | b'_')
 }
 
-pub(crate) fn is_dotted(byte: u8) -> bool {
+pub(crate) const fn is_dotted(byte: u8) -> bool {
     byte == b'.' || byte.is_ascii_alphanumeric()
 }
 
-fn is_alphanumeric(byte: u8) -> bool {
+const fn is_alphanumeric(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
 }
+
+/// The token bytes ([`is_token`]), the dotted ones and the alphanumeric ones.
+pub(crate) const TOKEN: ByteSet = byte_set!(is_token);
+pub(crate) const DOTTED: ByteSet = byte_set!(is_dotted);
+pub(crate) const ALPHANUMERIC: ByteSet = byte_set!(is_alphanumeric);
 
 /// Necessary conditions for a value to match a pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +54,10 @@ pub(crate) struct MatchRequirements {
     alphanumeric_len: usize,
     /// A byte every match contains.
     byte: Option<u8>,
+    /// Bytes one of which every match contains ([`required_set`]): what
+    /// rules out the patterns that need no particular byte or string, as
+    /// CRS's `["'`]...` and `/\*|--|#...`, for the values that hold none.
+    bytes: Option<ByteSet>,
 }
 
 impl MatchRequirements {
@@ -55,6 +65,24 @@ impl MatchRequirements {
     /// digits: what a value of such bytes has to be as long as.
     pub(crate) fn widths(&self) -> (usize, usize, usize) {
         (self.token_len, self.dotted_len, self.alphanumeric_len)
+    }
+
+    /// The shortest match, in bytes.
+    pub(crate) fn min_len(&self) -> usize {
+        self.len
+    }
+
+    /// No requirement: every value is searched (a pattern the backtracking
+    /// matcher runs).
+    pub(super) fn none() -> Self {
+        Self {
+            len: 0,
+            token_len: 0,
+            dotted_len: 0,
+            alphanumeric_len: 0,
+            byte: None,
+            bytes: None,
+        }
     }
 
     pub(super) fn of(pattern: &Hir) -> Self {
@@ -65,6 +93,7 @@ impl MatchRequirements {
             alphanumeric_len: shortest_within(pattern, is_alphanumeric, DEPTH_LIMIT)
                 .unwrap_or(usize::MAX),
             byte: required_byte(pattern, DEPTH_LIMIT),
+            bytes: required_set(pattern, DEPTH_LIMIT).filter(|set| !admits_every_letter(set)),
         }
     }
 
@@ -86,9 +115,28 @@ impl MatchRequirements {
             return true;
         }
         len <= BYTE_SEARCH_LIMIT
-            && self
+            && (self
                 .byte
-                .is_some_and(|byte| memchr::memchr(byte, value).is_none())
+                .is_some_and(|byte| wafi_common::find::byte(byte, value).is_none())
+                || self.bytes.is_some_and(|set| {
+                    !value
+                        .iter()
+                        .any(|&b| set[usize::from(b >> 6)] & (1 << (b & 63)) != 0)
+                }))
+    }
+
+    /// Whether a value whose bytes have `profile` cannot match: what
+    /// [`rule_out`](Self::rule_out) checks, for a value of any length, as
+    /// the profile answers each check at once.
+    #[inline]
+    pub(super) fn rule_out_profile(&self, profile: &Profile) -> bool {
+        let len = profile.len();
+        len < self.len
+            || len < self.token_len && profile.within(&TOKEN)
+            || len < self.dotted_len && profile.within(&DOTTED)
+            || len < self.alphanumeric_len && profile.within(&ALPHANUMERIC)
+            || self.byte.is_some_and(|byte| !profile.has(byte))
+            || self.bytes.is_some_and(|set| !profile.holds_any(&set))
     }
 }
 
@@ -162,15 +210,118 @@ fn required_byte(hir: &Hir, depth: usize) -> Option<u8> {
     }
 }
 
+/// Bytes one of which every match contains, the narrowest such set the
+/// syntax shows: a literal needs its rarest byte, a class one of its bytes, a
+/// concatenation what its rarest part needs, a repetition what its content
+/// needs if it runs at least once, and an alternation one byte of what any of
+/// its branches needs. A class beyond ASCII needs a byte of its characters'
+/// UTF-8: for the code points past 0x7F, one of the lead bytes 0xC2 to 0xF4.
+fn required_set(hir: &Hir, depth: usize) -> Option<ByteSet> {
+    if depth == 0 {
+        return None;
+    }
+    let required = |part: &Hir| required_set(part, depth - 1);
+    let mut set: ByteSet = [0; 4];
+    let add = |set: &mut ByteSet, first: u32, last: u32| {
+        for point in first..=last.min(0xFF) {
+            set[point as usize >> 6] |= 1 << (point & 63);
+        }
+    };
+    match hir.kind() {
+        HirKind::Literal(literal) => {
+            let byte = literal.0.iter().copied().min_by_key(|&b| rarity(b))?;
+            add(&mut set, byte.into(), byte.into());
+        }
+        HirKind::Class(Class::Bytes(class)) => {
+            for range in class.iter() {
+                add(&mut set, range.start().into(), range.end().into());
+            }
+        }
+        HirKind::Class(Class::Unicode(class)) => {
+            for range in class.iter() {
+                let (first, last) = (u32::from(range.start()), u32::from(range.end()));
+                if first <= 0x7F {
+                    add(&mut set, first, last.min(0x7F));
+                }
+                if last > 0x7F {
+                    add(&mut set, 0xC2, 0xF4);
+                }
+            }
+        }
+        HirKind::Capture(capture) => return required(&capture.sub),
+        HirKind::Repetition(repetition) if repetition.min > 0 => return required(&repetition.sub),
+        HirKind::Concat(parts) => {
+            return parts.iter().filter_map(required).min_by_key(|set| {
+                (0..=255u8)
+                    .filter(|&b| set[usize::from(b >> 6)] & (1 << (b & 63)) != 0)
+                    .map(rarity)
+                    .sum::<u32>()
+            });
+        }
+        HirKind::Alternation(branches) => {
+            for branch in branches {
+                let need = required(branch)?;
+                for (word, need) in set.iter_mut().zip(need) {
+                    *word |= need;
+                }
+            }
+        }
+        HirKind::Empty | HirKind::Look(_) | HirKind::Repetition(_) => return None,
+    }
+    Some(set)
+}
+
+/// How often a byte turns up in ordinary request values: letters and digits
+/// most, the punctuation of text, URLs and forms next, the rest seldom.
+fn rarity(byte: u8) -> u32 {
+    if byte.is_ascii_alphanumeric() {
+        8
+    } else if matches!(
+        byte,
+        b' ' | b'+' | b'=' | b'&' | b'.' | b'-' | b'_' | b'/' | b',' | b':' | b';' | b'%'
+    ) {
+        4
+    } else {
+        1
+    }
+}
+
+/// Whether `set` holds every ASCII letter of either case: then nearly every
+/// value holds one of its bytes, and the set is not worth checking.
+fn admits_every_letter(set: &ByteSet) -> bool {
+    (b'a'..=b'z').all(|b| set[usize::from(b >> 6)] & (1 << (b & 63)) != 0)
+        || (b'A'..=b'Z').all(|b| set[usize::from(b >> 6)] & (1 << (b & 63)) != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The requirements of `pattern` but the byte set, which
+    /// [`set_of`] tests.
     fn of(pattern: &str) -> MatchRequirements {
+        MatchRequirements {
+            bytes: None,
+            ..requirements_of(pattern)
+        }
+    }
+
+    fn requirements_of(pattern: &str) -> MatchRequirements {
         let hir = regex_syntax::Parser::new()
             .parse(pattern)
             .expect("pattern parses");
         MatchRequirements::of(&hir)
+    }
+
+    /// The bytes of the byte set of `pattern`, as a string.
+    fn set_of(pattern: &str) -> Option<String> {
+        let set = requirements_of(pattern).bytes?;
+        Some(
+            (0..=255u8)
+                .filter(|&b| set[usize::from(b >> 6)] & (1 << (b & 63)) != 0)
+                .map(char::from)
+                .collect(),
+        )
     }
 
     fn requirements(
@@ -186,6 +337,7 @@ mod tests {
             dotted_len,
             alphanumeric_len,
             byte,
+            bytes: None,
         }
     }
 
@@ -311,5 +463,44 @@ mod tests {
         let nothing = of("a*");
         assert!(!nothing.rule_out(b""));
         assert!(!nothing.rule_out(b"<"));
+    }
+
+    #[test]
+    fn a_class_or_an_alternation_needs_one_of_its_bytes() {
+        assert_eq!(set_of(r#"["'`]\s*or\b"#).as_deref(), Some("\"'`"));
+        // An alternation needs one byte of what any branch needs: `[';]--`
+        // its rarer part, `-`, over the class.
+        assert_eq!(set_of(r"/\*!?|\*/|[';]--|#.*").as_deref(), Some("#*-"));
+        assert_eq!(set_of(r"\$\{|\$\(").as_deref(), Some("$"));
+        // A concatenation needs what its rarest part needs.
+        assert_eq!(set_of(r"[a-z]+=[<>]").as_deref(), Some("<>"));
+        // Beyond ASCII, a lead byte of the character's UTF-8.
+        let set = set_of(r"[<\x{100}]").unwrap();
+        assert!(set.starts_with('<') && set.contains('\u{c2}') && set.contains('\u{f4}'));
+    }
+
+    #[test]
+    fn a_set_too_wide_to_rule_anything_out_is_left_out() {
+        for pattern in [r"\w+", ".", r"[a-z]", r"\W{4}|[a-z]", "a*", "(?:x|)", r"\b"] {
+            assert_eq!(set_of(pattern), None, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_value_without_any_of_the_bytes_is_ruled_out() {
+        let quotes = requirements_of(r#"(?i)["'`][\s\x0b]*?\b(?:x?or|and)\b"#);
+        for value in [
+            &b"please call before the weekend"[..],
+            b"x".repeat(200).as_slice(),
+        ] {
+            let mut profile = Profile::default();
+            profile.add(&Profile::of(std::str::from_utf8(value).unwrap()));
+            assert_eq!(quotes.rule_out(value), value.len() <= BYTE_SEARCH_LIMIT);
+            assert!(quotes.rule_out_profile(&profile));
+        }
+        for value in ["1' or 1=1", "say \"or\" not"] {
+            assert!(!quotes.rule_out(value.as_bytes()), "{value}");
+            assert!(!quotes.rule_out_profile(&Profile::of(value)), "{value}");
+        }
     }
 }

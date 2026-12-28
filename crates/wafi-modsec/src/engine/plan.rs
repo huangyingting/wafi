@@ -15,16 +15,18 @@ pub(super) enum TargetPlan {
     /// From the parsed target, by the resolver.
     Resolver,
     /// `TX:key`: the key as the rule wrote it and as `TX` stores it, and
-    /// where the variables a transaction shares hold it, if they do.
+    /// where the variables a transaction shares hold it, if they do, for
+    /// each initial state (CompiledRuleset::initial_state).
     TxKey {
         key: String,
         lowered: String,
-        position: Option<usize>,
+        positions: Box<[Option<usize>]>,
     },
-    /// Shared TX keys selected by a regex. Local keys are checked at evaluation.
+    /// Shared TX keys selected by a regex, for each initial state. Local keys
+    /// are checked at evaluation.
     TxRegex {
         pattern: crate::variables::KeyRegex,
-        positions: Box<[usize]>,
+        positions: Box<[Box<[usize]>]>,
     },
     /// `REQUEST_HEADERS:key`: the key as the rule wrote it and as the
     /// headers store it.
@@ -90,7 +92,9 @@ impl SharedComparison {
 
 /// The plan of one rule.
 pub(super) struct RulePlan {
-    pub(super) shared_comparison: Option<Box<SharedComparison>>,
+    /// For each initial state, the comparison of its shared TX default;
+    /// empty when there is none in any.
+    shared_comparisons: Box<[Option<Box<SharedComparison>>]>,
     possible_sources: u64,
     pub(super) within_tx_key: Option<Box<str>>,
     /// Union of the width sources for every target. Zero if any target
@@ -102,6 +106,13 @@ pub(super) struct RulePlan {
     /// Lengths below which a value of a narrow alphabet cannot match, as it
     /// stands before the rule's transformations.
     pub(super) too_short: Option<TooShort>,
+    /// The rule's group, the rules of its phase with its transformation
+    /// chain whose operators need a string, and its slot in the group
+    /// (super::literals).
+    pub(super) literal_slot: Option<(u32, u32)>,
+    /// The rule's slot in the cache of verdicts across requests
+    /// (super::cross), if its verdict depends on nothing but the value.
+    pub(super) cross_slot: Option<u32>,
 }
 
 /// What a rule's operator needs of a value made only of token bytes (letters,
@@ -121,6 +132,18 @@ impl TooShort {
         len <= 64
             && (len < self.token && value.iter().copied().all(is_token)
                 || len < self.alphanumeric && value.iter().all(u8::is_ascii_alphanumeric))
+    }
+
+    /// Whether a value whose bytes have `profile` cannot match once
+    /// transformed: what [`rules_out`](Self::rules_out) checks, for a value
+    /// of any length.
+    #[inline]
+    pub(super) fn rules_out_profile(&self, profile: &crate::bytes::Profile) -> bool {
+        use crate::operators::requirements::{ALPHANUMERIC, DOTTED, TOKEN};
+        let len = profile.len();
+        len < self.token && profile.within(&TOKEN)
+            || len < self.dotted && profile.within(&DOTTED)
+            || len < self.alphanumeric && profile.within(&ALPHANUMERIC)
     }
 
     /// Whether no value of a collection as wide as `width` can match.
@@ -208,9 +231,17 @@ const KEEP_ALPHANUMERICS: &[&str] = &[
 ];
 
 impl RulePlan {
-    /// Plan the targets of `rule`. `shared_tx` holds the `TX` variables a
-    /// transaction takes over from the ruleset, if it prepared any.
-    pub(super) fn prepare(rule: &CompiledRule, shared_tx: Option<&HashMapCollection>) -> Self {
+    /// Plan the targets of `rule`. `shared_txs` holds, for each initial
+    /// state, the `TX` variables a transaction takes over from the ruleset,
+    /// if it prepared any.
+    pub(super) fn prepare(rule: &CompiledRule, shared_txs: &[Option<&HashMapCollection>]) -> Self {
+        let mut shared_comparisons: Box<[_]> = shared_txs
+            .iter()
+            .map(|shared_tx| SharedComparison::prepare(rule, *shared_tx))
+            .collect();
+        if shared_comparisons.iter().all(Option::is_none) {
+            shared_comparisons = Box::default();
+        }
         let sources: Vec<_> = rule
             .variables
             .iter()
@@ -233,7 +264,7 @@ impl RulePlan {
                 None
             },
             all_width_sources,
-            shared_comparison: SharedComparison::prepare(rule, shared_tx),
+            shared_comparisons,
             possible_sources: if sources.is_empty() {
                 ALWAYS
             } else {
@@ -243,10 +274,12 @@ impl RulePlan {
             },
             sources,
             too_short: TooShort::of(rule),
+            literal_slot: None,
+            cross_slot: None,
             targets: rule
                 .variables
                 .iter()
-                .map(|spec| plan_target(spec, shared_tx))
+                .map(|spec| plan_target(spec, shared_txs))
                 .collect(),
         }
     }
@@ -281,6 +314,12 @@ impl RulePlan {
                 .all(|source| bounds.rules_out_all(widths.collections[source]))
     }
 
+    /// The comparison of the shared TX default of initial state `state`.
+    #[inline]
+    pub(super) fn shared_comparison(&self, state: usize) -> Option<&SharedComparison> {
+        self.shared_comparisons.get(state)?.as_deref()
+    }
+
     /// The plan of the target at `position` in the rule.
     pub(super) fn target(&self, position: usize) -> &TargetPlan {
         self.targets.get(position).unwrap_or(&TargetPlan::Resolver)
@@ -288,27 +327,31 @@ impl RulePlan {
 }
 
 /// Prepare unrestricted key lookups and sparse regex selections on shared TX keys.
-fn plan_target(spec: &VariableSpec, shared_tx: Option<&HashMapCollection>) -> TargetPlan {
+fn plan_target(spec: &VariableSpec, shared_txs: &[Option<&HashMapCollection>]) -> TargetPlan {
     if !spec.exclusions.is_empty() {
         return TargetPlan::Resolver;
     }
-    if let (VariableName::Tx, Some(Selection::Regex(pattern)), Some(shared)) =
-        (spec.name, &spec.selection, shared_tx)
-    {
+    if let (VariableName::Tx, Some(Selection::Regex(pattern))) = (spec.name, &spec.selection) {
         // Keep plans for sparse selections. Broad patterns can use the normal
         // scan without storing another copy of the collection's positions.
         const MAX_POSITIONS: usize = 16;
-        let positions: Vec<_> = shared
-            .entries()
-            .enumerate()
-            .filter(|(_, (key, _))| pattern.is_match(key))
-            .map(|(position, _)| position)
-            .take(MAX_POSITIONS + 1)
+        let positions: Option<Box<[Box<[usize]>]>> = shared_txs
+            .iter()
+            .map(|shared| {
+                let positions: Vec<_> = shared
+                    .iter()
+                    .flat_map(|shared| shared.entries().enumerate())
+                    .filter(|(_, (key, _))| pattern.is_match(key))
+                    .map(|(position, _)| position)
+                    .take(MAX_POSITIONS + 1)
+                    .collect();
+                (positions.len() <= MAX_POSITIONS).then(|| positions.into_boxed_slice())
+            })
             .collect();
-        if positions.len() <= MAX_POSITIONS {
+        if let Some(positions) = positions.filter(|_| shared_txs.iter().any(Option::is_some)) {
             return TargetPlan::TxRegex {
                 pattern: pattern.clone(),
-                positions: positions.into_boxed_slice(),
+                positions,
             };
         }
     }
@@ -319,13 +362,18 @@ fn plan_target(spec: &VariableSpec, shared_tx: Option<&HashMapCollection>) -> Ta
     let lowered = key.to_ascii_lowercase();
     match spec.name {
         VariableName::Tx => {
-            let position = shared_tx
-                .and_then(|tx| tx.find(&lowered))
-                .map(|(position, _)| position);
+            let positions = shared_txs
+                .iter()
+                .map(|shared| {
+                    shared
+                        .and_then(|tx| tx.find(&lowered))
+                        .map(|(position, _)| position)
+                })
+                .collect();
             TargetPlan::TxKey {
                 key,
                 lowered,
-                position,
+                positions,
             }
         }
         VariableName::RequestHeaders => TargetPlan::HeaderKey { key, lowered },
@@ -367,7 +415,7 @@ fn presence_source(spec: &VariableSpec) -> u64 {
         Args | ArgsNames => QUERY | BODY,
         ArgsGet | ArgsGetNames => QUERY,
         ArgsPost | ArgsPostNames => BODY,
-        Xml => XML,
+        Xml | RequestXml => XML,
         RequestCookies | RequestCookiesNames => COOKIE,
         Files | FilesNames => FILE,
         MultipartPartHeaders => PART_HEADER,
@@ -432,22 +480,48 @@ struct Width {
 }
 
 impl Width {
+    fn extend(&mut self, text: &str) {
+        if self.alphabet == Alphabet::Any {
+            return;
+        }
+        let bytes = text.as_bytes();
+        if bytes.len() > 64 || !bytes.iter().copied().all(is_token) {
+            self.alphabet = Alphabet::Any;
+            return;
+        }
+        if self.alphabet != Alphabet::Token && !bytes.iter().all(u8::is_ascii_alphanumeric) {
+            self.alphabet = if bytes.iter().copied().all(is_dotted) {
+                Alphabet::Dotted
+            } else {
+                Alphabet::Token
+            };
+        }
+        self.longest = self.longest.max(bytes.len());
+    }
+
     fn of<'a>(texts: impl Iterator<Item = &'a str>) -> Self {
         let mut width = Self::default();
         for text in texts {
-            let bytes = text.as_bytes();
-            if bytes.len() > 64 || !bytes.iter().copied().all(is_token) {
-                width.alphabet = Alphabet::Any;
+            width.extend(text);
+            if width.alphabet == Alphabet::Any {
                 break;
             }
-            if width.alphabet != Alphabet::Token && !bytes.iter().all(u8::is_ascii_alphanumeric) {
-                width.alphabet = if bytes.iter().copied().all(is_dotted) {
-                    Alphabet::Dotted
-                } else {
-                    Alphabet::Token
-                };
+        }
+        width
+    }
+
+    fn of_names<'a>(texts: impl Iterator<Item = &'a str>, include_php_aliases: bool) -> Self {
+        let mut width = Self::default();
+        for text in texts {
+            width.extend(text);
+            if include_php_aliases && width.alphabet != Alphabet::Any {
+                if let Some(alias) = crate::variables::php_name(text) {
+                    width.extend(&alias);
+                }
             }
-            width.longest = width.longest.max(bytes.len());
+            if width.alphabet == Alphabet::Any {
+                break;
+            }
         }
         width
     }
@@ -476,7 +550,6 @@ impl Widths {
 
     pub(super) fn of(request: &RequestData) -> Self {
         let values = |c: &'_ HashMapCollection| Width::of(c.iter().map(|(_, value)| value));
-        let names = |c: &'_ HashMapCollection| Width::of(c.entries().map(|(name, _)| name));
         // Bound the work for requests with many headers by treating every
         // header key as potentially present.
         let mut present = ALWAYS
@@ -490,6 +563,10 @@ impl Widths {
             };
         for (collection, bit) in [
             (&request.args_get, QUERY),
+            // Path arguments (`@restpath`) are counted with the query's:
+            // `ARGS` and `ARGS_NAMES` hold them, and a rule on `ARGS_GET`
+            // is then only kept that may have been passed over.
+            (&request.args_path, QUERY),
             (&request.args_post, BODY),
             (&request.cookies, COOKIE),
             (&request.files, FILE),
@@ -500,15 +577,31 @@ impl Widths {
                 present |= bit;
             }
         }
+        let mut get_names = Width::of_names(request.args_get.entries().map(|(name, _)| name), true);
+        for (name, _) in request.args_path.entries() {
+            get_names.extend(name);
+            if get_names.alphabet == Alphabet::Any {
+                break;
+            }
+        }
         Self {
             present,
             collections: [
-                values(&request.args_get),
-                names(&request.args_get),
+                Width::of(
+                    request
+                        .args_get
+                        .iter()
+                        .chain(request.args_path.iter())
+                        .map(|(_, value)| value),
+                ),
+                get_names,
                 values(&request.args_post),
-                names(&request.args_post),
+                Width::of_names(
+                    request.args_post.entries().map(|(name, _)| name),
+                    request.php_post_names(),
+                ),
                 values(&request.cookies),
-                names(&request.cookies),
+                Width::of_names(request.cookies.entries().map(|(name, _)| name), true),
                 Width::of(std::iter::once(request.path.as_str())),
             ],
         }
@@ -608,13 +701,13 @@ mod tests {
             .unwrap();
         (0..targets)
             .map(|position| match plan.target(position) {
-                TargetPlan::TxRegex { positions, .. } => format!("tx regex {positions:?}"),
+                TargetPlan::TxRegex { positions, .. } => format!("tx regex {:?}", positions[0]),
                 TargetPlan::Resolver => "resolver".to_string(),
                 TargetPlan::TxKey {
                     key,
                     lowered,
-                    position,
-                } => format!("tx {key} {lowered} {position:?}"),
+                    positions,
+                } => format!("tx {key} {lowered} {:?}", positions[0]),
                 TargetPlan::HeaderKey { key, lowered } => format!("header {key} {lowered}"),
             })
             .collect()
@@ -706,8 +799,9 @@ mod tests {
         let rules = r#"
             SecRule REQUEST_METHOD "@streq POST" "id:10,phase:1,pass"
             SecRule TX:LEVEL "@lt 3" "id:11,phase:1,pass,log,msg:'%{MATCHED_VAR_NAME}=%{MATCHED_VAR}'"
-            SecRule TX:limit "@gt 4" "id:12,phase:1,pass"
-            SecRule MATCHED_VAR "@streq 5" "id:13,phase:1,pass,setvar:'tx.level=9'"
+            SecRule TX:limit "@gt 4" "id:12,phase:1,pass,log,msg:'%{MATCHED_VARS_NAMES}'"
+            SecRule MATCHED_VAR "@unconditionalMatch" "id:20,phase:1,pass"
+            SecRule TX:limit "@streq 5" "id:13,phase:1,pass,setvar:'tx.level=9'"
             SecRule TX:Level "@lt 3" "id:14,phase:2,pass"
             SecRule TX:Level "@gt 3" "id:15,phase:2,pass,setvar:'!tx.level'"
             SecRule TX:LEVEL "@gt 3" "id:16,phase:2,pass"
@@ -716,6 +810,14 @@ mod tests {
             SecRule TX:limit "@eq 5" "id:19,phase:2,pass"
         "#;
         same_with_and_without_plans(rules, &["10", "11", "12", "13", "15", "17", "18"]);
+        // A rule's matches are gone when the next rule starts, as in
+        // ModSecurity v3.
+        let ruleset = CompiledRuleset::from_string(&format!("{SETUP}{rules}")).unwrap();
+        assert!(!outcome(ruleset, false, &REQUEST)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("\"20\""));
     }
 
     #[test]
@@ -949,10 +1051,11 @@ mod tests {
             SecRule ARGS "@rx ^[a-z]{6,}$" "id:10,phase:1,pass"
             SecRule ARGS "@rx ^[a-z]{3,}$" "id:11,phase:1,pass,t:lowercase,log,logdata:'%{MATCHED_VAR_NAME}=%{MATCHED_VAR}'"
             SecRule ARGS "!@rx ^[a-z]{6,}$" "id:12,phase:1,pass"
+            # A key selects regardless of case: item and ITEM both.
             SecRule ARGS:ITEM "@rx ^[0-9a-f]{6}$" "id:13,phase:1,pass,t:hexEncode"
             SecRule ARGS:p "@rx ^[A-Z]{6}$" "id:14,phase:1,pass,t:urlDecodeUni"
             SecRule ARGS:p "@rx ^[a-z]{6}$" "id:15,phase:1,pass,t:urlDecodeUni,t:lowercase,multiMatch"
-            SecRule &ARGS:item "@rx ^1$" "id:16,phase:1,pass"
+            SecRule &ARGS:item "@rx ^2$" "id:16,phase:1,pass"
             SecRule &ARGS:item "@rx ^[0-9]{2}$" "id:17,phase:1,pass"
             SecRule ARGS_NAMES|REQUEST_HEADERS:User-Agent "@rx ^[a-z/0-9]{6}$" "id:18,phase:2,pass"
             SecRule ARGS "@rx ^(\w)\w{3}$" "id:19,phase:2,pass,capture,chain"

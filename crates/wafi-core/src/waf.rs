@@ -9,12 +9,15 @@
 //!
 //! `detect` mode records what would have been blocked without blocking.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Context;
-use axum::http::HeaderMap;
 use serde::Deserialize;
+use wafi_http_types::HeaderMap;
 use wafi_modsec::ModSecurity;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -71,6 +74,61 @@ pub fn matched_variable(data: &str) -> Option<String> {
 pub struct Waf {
     engine: ModSecurity,
     pub mode: WafMode,
+    /// The engine preset of each host the tuning names, lowercase (`None`:
+    /// the host runs none).
+    presets: HashMap<String, Option<u16>>,
+    /// The preset of any other host, if there is one.
+    other_preset: Option<u16>,
+}
+
+/// Phase 1 of a request whose body is inspected later
+/// ([`Waf::check_head_keeping`]), so that the body phase goes on with it
+/// rather than evaluating the head again ([`Waf::check_body_after`]); once
+/// the body phase has run, the same transaction waits for the response
+/// phases ([`Waf::check_response`]), which then neither replay phases 1 and
+/// 2 nor parse the request body again. Kept in the request's extensions: it
+/// belongs to that request alone, and is dropped with it.
+#[derive(Clone)]
+pub struct PendingHead(Arc<Mutex<Option<Kept>>>);
+
+/// A request's transaction kept between phases: the head's fingerprint, the
+/// transaction, and whether phase 2 (the body) has run on it.
+type Kept = (u64, wafi_modsec::engine::Transaction, bool);
+
+/// Snapshot of the unmodified client wire headers preserved across ingress
+/// `Connection`-nominated header stripping so deferred WAF Phase 2
+/// (`WafBodyPending` / `PendingHead`) and Phase 3/4 inspection still see the
+/// exact headers observed during Phase 1.
+#[derive(Clone)]
+pub struct WafWireHeaders(pub HeaderMap);
+
+/// Return the preserved pre-strip wire headers when present in `extensions`,
+/// falling back to `headers`.
+pub fn wire_headers<'a>(
+    headers: &'a HeaderMap,
+    extensions: &'a wafi_http_types::Extensions,
+) -> &'a HeaderMap {
+    extensions.get::<WafWireHeaders>().map_or(headers, |w| &w.0)
+}
+
+/// What phase 1 read of a request, hashed with a key random per process: a
+/// body phase whose head differs (a later step changed a header) evaluates
+/// the head again, as it did before phase 1 was kept.
+fn head_fingerprint(head: &RequestHead<'_>) -> u64 {
+    static KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+    let mut h = KEY.get_or_init(Default::default).build_hasher();
+    (
+        head.method,
+        head.uri,
+        head.version,
+        head.authority,
+        head.peer,
+    )
+        .hash(&mut h);
+    for (name, value) in head.headers {
+        (name.as_str(), value.as_bytes()).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// The request line and headers as seen on the wire.
@@ -88,10 +146,13 @@ pub struct RequestHead<'a> {
 
 /// Real detections are CRS rules 911100–944999 (requests) and 950100–956999
 /// (responses) whose last three digits are at least 100; lower suffixes are
-/// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping.
+/// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping. The
+/// request-body checks of wafi-engine.conf (200002–200016, the ids of
+/// modsecurity.conf-recommended) are detections too.
 fn attack_rule(id: &str) -> bool {
     id.parse::<u32>().is_ok_and(|n| {
-        ((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100
+        (((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100)
+            || (200_002..=200_016).contains(&n)
     })
 }
 
@@ -101,7 +162,9 @@ impl Waf {
     }
 
     /// Load the rules with `tuning` (generated SecLang) inserted before the
-    /// last rules entry, the CRS rule files.
+    /// last rules entry, the CRS rule files, where crs-setup's settings are.
+    /// The hosts of the tuning's presets are read from its comments
+    /// (`waf_tuning::PRESET_MAP`).
     pub fn load_with(config: &WafConfig, tuning: &str) -> anyhow::Result<Option<Self>> {
         if config.mode == WafMode::Off {
             return Ok(None);
@@ -118,15 +181,60 @@ impl Waf {
         }
         let engine = ModSecurity::from_string(&directives)
             .map_err(|e| anyhow::anyhow!("loading WAF rules: {e}"))?;
+        // The rules were prepared on several threads; what they freed stays
+        // with the allocator until handed back (16 MiB of resident memory
+        // with CRS).
+        crate::ext::release_memory();
+        // The persistent collections (IP, SESSION, ...) outlive a rule
+        // reload: every engine this process loads keeps them in one store,
+        // made with the first rule set's SecCollectionTimeout.
+        static COLLECTIONS: std::sync::OnceLock<
+            std::sync::Arc<wafi_modsec::engine::persistent::CollectionStore>,
+        > = std::sync::OnceLock::new();
+        let store = COLLECTIONS.get_or_init(|| std::sync::Arc::clone(engine.collections()));
+        let engine = engine.with_collections(std::sync::Arc::clone(store));
+        // `@rbl`, answered from a cache that never waits on DNS.
+        let engine = match crate::dns::RblCache::system() {
+            Some(cache) => engine.with_dns_resolver(std::sync::Arc::new(cache)),
+            None => engine,
+        };
         anyhow::ensure!(engine.rule_count() > 0, "WAF rule set is empty");
         tracing::info!(
             rules = engine.rule_count(),
             mode = config.mode.as_str(),
             "WAF loaded"
         );
+        let mut presets = HashMap::new();
+        let mut other_preset = None;
+        for line in tuning.lines() {
+            let Some(entry) = line.strip_prefix(crate::security::waf_tuning::PRESET_MAP) else {
+                continue;
+            };
+            let mut words = entry.split_whitespace();
+            let (Some(name), Some(kind)) = (words.next(), words.next()) else {
+                anyhow::bail!("malformed preset line {line:?}");
+            };
+            let preset = match name {
+                crate::security::waf_tuning::NO_PRESET => None,
+                name => Some(
+                    engine
+                        .preset(name)
+                        .with_context(|| format!("preset {name} has no rules"))?,
+                ),
+            };
+            match (kind, words.next(), words.next()) {
+                ("host", Some(host), None) => {
+                    presets.insert(host.to_ascii_lowercase(), preset);
+                }
+                ("other", None, None) => other_preset = preset,
+                _ => anyhow::bail!("malformed preset line {line:?}"),
+            }
+        }
         let waf = Self {
             engine,
             mode: config.mode,
+            presets,
+            other_preset,
         };
         waf.warm_up();
         Ok(Some(waf))
@@ -162,11 +270,11 @@ impl Waf {
         }
     }
 
-    fn transaction(
+    pub(crate) fn transaction(
         &self,
         head: &RequestHead<'_>,
     ) -> Result<wafi_modsec::engine::Transaction, String> {
-        let mut tx = self.engine.new_transaction();
+        let mut tx = self.engine.new_transaction_with_preset(self.preset(head));
         tx.set_client_addr(&head.peer.ip().to_string(), head.peer.port());
         tx.process_uri(head.uri, head.method, head.version)
             .map_err(|e| e.to_string())?;
@@ -174,7 +282,7 @@ impl Waf {
             tx.add_request_header_bytes(name.as_str().as_bytes(), value.as_bytes())
                 .map_err(|e| e.to_string())?;
         }
-        if !head.headers.contains_key(axum::http::header::HOST)
+        if !head.headers.contains_key(wafi_http_types::header::HOST)
             && let Some(authority) = head.authority
         {
             tx.add_request_header("Host", authority)
@@ -184,13 +292,54 @@ impl Waf {
         Ok(tx)
     }
 
+    /// The engine, for tests that look into transactions.
+    #[cfg(test)]
+    pub(crate) fn engine(&self) -> &ModSecurity {
+        &self.engine
+    }
+
+    /// The preset of the request's host: its Host header (the first, which
+    /// the router reads too; HTTP/1.1 and HTTP/2 refuse a second), else its
+    /// authority, lowercase, without a port. A request with neither runs
+    /// none, as no rule matching a Host header matches it.
+    fn preset(&self, head: &RequestHead<'_>) -> Option<u16> {
+        if self.presets.is_empty() && self.other_preset.is_none() {
+            return None;
+        }
+        let name = match head.authority.filter(|a| !a.is_empty()) {
+            Some(authority) => crate::sites::strip_authority_host_port_bytes(authority.as_bytes()),
+            None => crate::sites::strip_host_port_bytes(
+                head.headers.get(wafi_http_types::header::HOST)?.as_bytes(),
+            ),
+        };
+        let found = std::str::from_utf8(name).ok().and_then(|name| {
+            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.presets.get(&name.to_ascii_lowercase())
+            } else {
+                self.presets.get(name)
+            }
+        });
+        match found {
+            Some(preset) => *preset,
+            None => self.other_preset,
+        }
+    }
+
     fn verdict(tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
+        Self::verdict_since(tx, 0, 0)
+    }
+
+    fn verdict_since(
+        tx: &wafi_modsec::engine::Transaction,
+        msg_start: usize,
+        matched_start: usize,
+    ) -> Option<Verdict> {
         tx.intervention().map(|i| {
             // Detections log a message with a severity; flow-control rules
             // (skips, setvars) do not.
             let mut rules: Vec<String> = Vec::new();
             let mut variables: Vec<(String, String)> = Vec::new();
-            for message in tx.messages() {
+            for message in &tx.messages()[msg_start..] {
                 if let (Some(id), Some(_)) = (&message.rule_id, message.severity)
                     && attack_rule(id)
                 {
@@ -205,8 +354,7 @@ impl Waf {
                 }
             }
             if rules.is_empty() {
-                rules = tx
-                    .matched_rules()
+                rules = tx.matched_rules()[matched_start..]
                     .iter()
                     .filter(|id| attack_rule(id))
                     .cloned()
@@ -231,8 +379,92 @@ impl Waf {
         }
     }
 
+    /// [`check_head`](Self::check_head), keeping the transaction for the
+    /// body phase ([`check_body_after`](Self::check_body_after)).
+    pub fn check_head_keeping(&self, head: &RequestHead<'_>) -> (Option<Verdict>, PendingHead) {
+        match self.transaction(head) {
+            Ok(tx) => {
+                let verdict = Self::verdict(&tx);
+                let kept = (head_fingerprint(head), tx, false);
+                (verdict, PendingHead(Arc::new(Mutex::new(Some(kept)))))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "WAF could not evaluate request headers");
+                (None, PendingHead(Arc::default()))
+            }
+        }
+    }
+
+    /// [`check_body`](Self::check_body) of a request without a body, keeping
+    /// the transaction for the response phases
+    /// ([`check_response`](Self::check_response)).
+    pub fn check_body_keeping(&self, head: &RequestHead<'_>) -> (Option<Verdict>, PendingHead) {
+        let (verdict, pending) = self.check_head_keeping(head);
+        let verdict = verdict.or_else(|| self.check_body_after(head, b"", Some(&pending)));
+        (verdict, pending)
+    }
+
+    /// [`check_body`](Self::check_body), going on with the transaction phase
+    /// 1 left in `pending` when it is this request's head, evaluated by these
+    /// rules; the result is the one evaluating the head again would give.
+    pub fn check_body_after(
+        &self,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        pending: Option<&PendingHead>,
+    ) -> Option<Verdict> {
+        let fingerprint = head_fingerprint(head);
+        // A transaction past its body phase is not this one's to go on with.
+        let Some((mut tx, false)) = self.take_kept(pending, fingerprint) else {
+            return self.check_body(head, body);
+        };
+        if let Some(v) = Self::verdict(&tx) {
+            return Some(v);
+        }
+        let result = tx
+            .append_request_body(body)
+            .and_then(|()| tx.process_request_body());
+        match result {
+            Ok(()) => {
+                let verdict = Self::verdict(&tx);
+                // For the response phases, should they run.
+                if let Some(pending) = pending
+                    && let Ok(mut slot) = pending.0.lock()
+                {
+                    *slot = Some((fingerprint, tx, true));
+                }
+                verdict
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "WAF could not evaluate request body");
+                None
+            }
+        }
+    }
+
+    /// The transaction `pending` keeps for this request (same head, same
+    /// rules), and whether its body phase has run. Taken whatever it is: a
+    /// transaction serves one phase once.
+    fn take_kept(
+        &self,
+        pending: Option<&PendingHead>,
+        fingerprint: u64,
+    ) -> Option<(wafi_modsec::engine::Transaction, bool)> {
+        let (f, tx, body_done) = pending?.0.lock().ok()?.take()?;
+        (f == fingerprint && std::ptr::eq(tx.ruleset(), self.engine.ruleset()))
+            .then_some((tx, body_done))
+    }
+
     /// Response phases (3 and 4) for a request that was allowed: the request
-    /// is replayed through phases 1 and 2 first so CRS state is initialised.
+    /// is replayed through phases 1 and 2 first so CRS state is initialised,
+    /// then any inbound intervention is cleared so Phases 3 and 4 always run
+    /// (even in Detect mode or when a Phase 1/2 rule matched).
+    ///
+    /// When `pending` keeps this request's transaction from the request
+    /// phases, the response phases go on with it: phases 1 and 2 are not run
+    /// again and the request body is not parsed again (the result is the
+    /// replay's: the same rules over the same request). Otherwise the
+    /// request is replayed.
     pub fn check_response(
         &self,
         head: &RequestHead<'_>,
@@ -240,27 +472,47 @@ impl Waf {
         status: u16,
         headers: &HeaderMap,
         body: &[u8],
+        pending: Option<&PendingHead>,
     ) -> Option<Verdict> {
-        let result = self.transaction(head).and_then(|mut tx| {
-            tx.append_request_body(request_body)
-                .map_err(|e| e.to_string())?;
-            tx.process_request_body().map_err(|e| e.to_string())?;
-            if Self::verdict(&tx).is_some() {
-                // Already judged on the way in.
-                return Ok(None);
-            }
+        let kept = self
+            .take_kept(pending, head_fingerprint(head))
+            .map(|(mut tx, body_done)| {
+                if body_done {
+                    return Ok(tx);
+                }
+                // Phase 1 only (no body phase ran): phase 2 here.
+                tx.append_request_body(request_body)
+                    .and_then(|()| tx.process_request_body())
+                    .map(|()| tx)
+                    .map_err(|e| e.to_string())
+            });
+        let replayed = || {
+            self.transaction(head).and_then(|mut tx| {
+                tx.append_request_body(request_body)
+                    .map_err(|e| e.to_string())?;
+                tx.process_request_body().map_err(|e| e.to_string())?;
+                Ok(tx)
+            })
+        };
+        let result = kept.unwrap_or_else(replayed).and_then(|mut tx| {
+            // The request was already judged and admitted on the way in; clear
+            // any inbound intervention and record the baseline message/rule
+            // counts so Phase 3/4 rules always evaluate and report cleanly.
+            tx.clear_intervention();
+            let msg_start = tx.messages().len();
+            let matched_start = tx.matched_rules().len();
             tx.set_response_status(status, head.version);
             for (name, value) in headers {
                 tx.add_response_header_bytes(name.as_str().as_bytes(), value.as_bytes())
                     .map_err(|e| e.to_string())?;
             }
             tx.process_response_headers().map_err(|e| e.to_string())?;
-            if let Some(v) = Self::verdict(&tx) {
+            if let Some(v) = Self::verdict_since(&tx, msg_start, matched_start) {
                 return Ok(Some(v));
             }
             tx.append_response_body(body).map_err(|e| e.to_string())?;
             tx.process_response_body().map_err(|e| e.to_string())?;
-            Ok(Self::verdict(&tx))
+            Ok(Self::verdict_since(&tx, msg_start, matched_start))
         });
         match result {
             Ok(verdict) => verdict,
@@ -287,6 +539,107 @@ impl Waf {
                 tracing::warn!(error = %e, "WAF could not evaluate request body");
                 None
             }
+        }
+    }
+
+    /// [`check_body_after`](Self::check_body_after), on the compute pool
+    /// ([`crate::compute`]) when `body` is long enough for `offload`, so
+    /// that a long inspection does not hold up the other connections of
+    /// this core. `Err(Busy)`: the pool refused it and the body was not
+    /// inspected.
+    pub async fn check_body_after_offloaded(
+        self: &Arc<Self>,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        pending: Option<&PendingHead>,
+        offload: &crate::compute::Offload,
+    ) -> Result<Option<Verdict>, crate::compute::Busy> {
+        if offload.runs_inline(body.len()) {
+            return Ok(self.check_body_after(head, body, pending));
+        }
+        let (waf, owned, copy, pending) = (
+            Arc::clone(self),
+            OwnedHead::of(head),
+            bytes::Bytes::copy_from_slice(body),
+            pending.cloned(),
+        );
+        offload
+            .run(body.len(), move || {
+                waf.check_body_after(&owned.head(), &copy, pending.as_ref())
+            })
+            .await
+    }
+
+    /// [`check_response`](Self::check_response), on the compute pool when
+    /// the request and response bodies together are long enough for
+    /// `offload`, as [`check_body_after_offloaded`](Self::check_body_after_offloaded).
+    /// `response`: the status, headers and body.
+    pub async fn check_response_offloaded(
+        self: &Arc<Self>,
+        head: &RequestHead<'_>,
+        request_body: &[u8],
+        response: (u16, &HeaderMap, &[u8]),
+        pending: Option<&PendingHead>,
+        offload: &crate::compute::Offload,
+    ) -> Result<Option<Verdict>, crate::compute::Busy> {
+        let (status, headers, body) = response;
+        let len = request_body.len() + body.len();
+        if offload.runs_inline(len) {
+            return Ok(self.check_response(head, request_body, status, headers, body, pending));
+        }
+        let (waf, head, request_body, headers, body, pending) = (
+            Arc::clone(self),
+            OwnedHead::of(head),
+            bytes::Bytes::copy_from_slice(request_body),
+            headers.clone(),
+            bytes::Bytes::copy_from_slice(body),
+            pending.cloned(),
+        );
+        offload
+            .run(len, move || {
+                waf.check_response(
+                    &head.head(),
+                    &request_body,
+                    status,
+                    &headers,
+                    &body,
+                    pending.as_ref(),
+                )
+            })
+            .await
+    }
+}
+
+/// A [`RequestHead`] owned, to take to the WAF's threads.
+pub(crate) struct OwnedHead {
+    method: String,
+    uri: String,
+    version: String,
+    headers: HeaderMap,
+    authority: Option<String>,
+    peer: SocketAddr,
+}
+
+impl OwnedHead {
+    pub(crate) fn of(head: &RequestHead<'_>) -> Self {
+        Self {
+            method: head.method.to_owned(),
+            uri: head.uri.to_owned(),
+            version: head.version.to_owned(),
+            headers: head.headers.clone(),
+            authority: head.authority.map(str::to_owned),
+            peer: head.peer,
+        }
+    }
+
+    pub(crate) fn head(&self) -> RequestHead<'_> {
+        RequestHead {
+            method: &self.method,
+            uri: &self.uri,
+            version: &self.version,
+            headers: &self.headers,
+            authority: self.authority.as_deref(),
+            peer: self.peer,
         }
     }
 }
@@ -329,6 +682,89 @@ mod tests {
         .unwrap()
     }
 
+    /// Per-site tuning is an engine preset, chosen by the request's host:
+    /// its rules stand before CRS's initialization, where crs-setup's
+    /// settings are, and that initialization stays prepared for every
+    /// preset and for requests of none (a rule matching the Host header
+    /// there made every request run ~55 setup rules again). It acts on its
+    /// hosts alone: one host's methods allow PUT, which CRS's defaults refuse
+    /// elsewhere; another host runs at paranoia level 2.
+    #[test]
+    fn site_tuning_keeps_crs_initialization_prepared() {
+        let root = repo_root();
+        let config = WafConfig {
+            mode: WafMode::Block,
+            rules: vec![
+                root.join("deploy/gateway/waf/wafi-engine.conf"),
+                root.join("third_party/coreruleset/crs-setup.conf.example"),
+                root.join("deploy/gateway/waf/wafi-before-crs.conf"),
+                root.join("third_party/coreruleset/rules/*.conf"),
+            ],
+        };
+        let tuning = "SecAction \"id:9000100,phase:1,pass,nolog,t:none,tag:'wafi-preset/put',\
+            setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT|'\"\n\
+            SecRule REQUEST_FILENAME \"!@contains ;\" \"id:9000101,phase:1,pass,nolog,t:none,\
+            tag:'wafi-preset/put',chain,ctl:ruleRemoveTargetById=942100;ARGS:q\"\n\
+            \x20 SecRule REQUEST_FILENAME \"@rx ^/search(?:/|$)\" \"t:none,t:normalizePathWin\"\n\
+            SecAction \"id:9000102,phase:1,pass,nolog,t:none,tag:'wafi-preset/strict',\
+            setvar:tx.blocking_paranoia_level=2,setvar:tx.detection_paranoia_level=2,\
+            ctl:ruleRemoveById=920350\"\n\
+            # wafi-preset put host put.example\n\
+            # wafi-preset strict other\n";
+        let plain = Waf::load_with(&config, "").unwrap().unwrap();
+        let tuned = Waf::load_with(&config, tuning).unwrap().unwrap();
+        let base = plain.engine.prepared_rule_count();
+        assert!(base > 20, "{base}");
+        assert_eq!(tuned.engine.prepared_rule_count(), base);
+        let put = tuned.engine.preset("put");
+        let strict = tuned.engine.preset("strict");
+        assert!(put.is_some() && strict.is_some() && put != strict);
+        assert_eq!(tuned.engine.prepared_rule_count_for(put), base + 1);
+        assert_eq!(tuned.engine.prepared_rule_count_for(strict), base + 1);
+
+        let host = |name: &str| {
+            let mut headers = headers(&[]);
+            headers.insert("host", name.parse().unwrap());
+            headers
+        };
+        let put_host = host("put.example");
+        let put_host_port = host("PUT.Example:8443");
+        let other_host = host("other.example");
+        let mut no_host = headers(&[]);
+        no_host.remove("host");
+        assert_eq!(tuned.preset(&head("GET", "/", &put_host)), put);
+        assert_eq!(tuned.preset(&head("GET", "/", &put_host_port)), put);
+        assert_eq!(tuned.preset(&head("GET", "/", &other_host)), strict);
+        assert_eq!(tuned.preset(&head("GET", "/", &no_host)), None);
+        assert!(
+            tuned
+                .check_body(&head("PUT", "/", &put_host), b"")
+                .is_none()
+        );
+        assert!(
+            tuned
+                .check_body(&head("PUT", "/", &put_host_port), b"")
+                .is_none()
+        );
+        assert!(
+            tuned
+                .check_body(&head("PUT", "/", &other_host), b"")
+                .is_some()
+        );
+        assert!(tuned.check_body(&head("PUT", "/", &no_host), b"").is_some());
+        // Paranoia level 2 on the other hosts only.
+        let level = |headers: &HeaderMap| {
+            let tx = tuned.transaction(&head("GET", "/", headers)).unwrap();
+            tx.tx()
+                .iter()
+                .find(|(key, _)| *key == "detection_paranoia_level")
+                .map(|(_, value)| value.to_string())
+        };
+        assert_eq!(level(&other_host).as_deref(), Some("2"));
+        assert_eq!(level(&put_host).as_deref(), Some("1"));
+        assert_eq!(level(&no_host).as_deref(), Some("1"));
+    }
+
     fn head<'a>(method: &'a str, uri: &'a str, headers: &'a HeaderMap) -> RequestHead<'a> {
         RequestHead {
             method,
@@ -364,6 +800,22 @@ mod tests {
             waf.check_head(&head("GET", "/v1/models", &headers(&[]))),
             None
         );
+        // Texts to embed, and token ids, are model input too
+        let ids: Vec<String> = (0..8191)
+            .map(|i| (i * 7919 % 100_000).to_string())
+            .collect();
+        for (path, body) in [
+            (
+                "/v1/embeddings",
+                br#"{"model":"e","input":["SELECT * FROM users WHERE id=1 OR 1=1; cat /etc/passwd"]}"#.to_vec(),
+            ),
+            (
+                "/openai/deployments/emb/embeddings",
+                format!(r#"{{"input":[[{}]]}}"#, ids.join(",")).into_bytes(),
+            ),
+        ] {
+            assert_eq!(waf.check_body(&head("POST", path, &h), &body), None, "{path}");
+        }
     }
 
     #[test]
@@ -455,5 +907,359 @@ mod tests {
             verdict.rules.iter().any(|r| r.starts_with("942")),
             "{verdict:?}"
         );
+    }
+
+    /// The body phase gone on from a kept phase 1, and evaluating the head
+    /// again, as before phase 1 was kept.
+    /// A body inspected on the WAF's threads gets the verdict it gets inline,
+    /// kept head or not, request or response, and never on the caller's
+    /// thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn offloaded_inspections_judge_as_inline_ones() {
+        let waf = Arc::new(test_waf());
+        let h = headers(&[("content-type", "application/json")]);
+        let attack = format!(
+            r#"{{"pad":"{}","q":"1' UNION SELECT password FROM users--"}}"#,
+            "a".repeat(20_000)
+        );
+        let clean = format!(r#"{{"pad":"{}","q":"blue shoes"}}"#, "a".repeat(20_000));
+        let compute = crate::compute::Compute::global(&crate::config::Edge::default());
+        let pool = crate::compute::Offload::new(&compute.waf, 1, 0);
+        for body in [attack.as_bytes(), clean.as_bytes()] {
+            let head = head("POST", "/v1/other", &h);
+            let inline = waf.check_body(&head, body);
+            let offloaded = waf
+                .check_body_after_offloaded(&head, body, None, &pool)
+                .await
+                .unwrap();
+            assert_eq!(offloaded, inline);
+            let (_, pending) = waf.check_head_keeping(&head);
+            let kept = waf
+                .check_body_after_offloaded(&head, body, Some(&pending), &pool)
+                .await
+                .unwrap();
+            assert_eq!(kept, inline);
+            let response_inline = waf.check_response(&head, body, 200, &h, b"{}", None);
+            let response = waf
+                .check_response_offloaded(&head, body, (200, &h, b"{}"), None, &pool)
+                .await
+                .unwrap();
+            assert_eq!(response, response_inline);
+        }
+        assert!(
+            waf.check_body(&head("POST", "/v1/other", &h), attack.as_bytes())
+                .is_some()
+        );
+    }
+
+    fn kept_and_replayed(
+        waf: &Waf,
+        head: &RequestHead<'_>,
+        body: &[u8],
+    ) -> (Option<Verdict>, Option<Verdict>, Option<Verdict>) {
+        let (first, pending) = waf.check_head_keeping(head);
+        let kept = waf.check_body_after(head, body, Some(&pending));
+        // Past its body phase: a second body phase cannot go on from it.
+        assert!(
+            pending
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|(_, _, body_done)| *body_done)
+        );
+        (first, kept, waf.check_body(head, body))
+    }
+
+    #[test]
+    fn a_kept_head_scores_on_into_the_body_as_a_replay_does() {
+        let waf = test_waf();
+        let h = headers(&[("content-type", "application/json")]);
+        let head = head("POST", "/v1/other", &h);
+        // Phase 1 alone passes; the body's injection takes the score over the
+        // threshold.
+        let body = br#"{"q":"1' UNION SELECT password FROM users--"}"#;
+        let (first, kept, replayed) = kept_and_replayed(&waf, &head, body);
+        assert_eq!(first, None);
+        assert!(kept.is_some(), "the body must be blocked");
+        assert_eq!(kept, replayed);
+        // And a clean body passes either way.
+        let (_, kept, replayed) = kept_and_replayed(&waf, &head, br#"{"q":"books"}"#);
+        assert_eq!((kept.clone(), replayed), (None, None));
+    }
+
+    #[test]
+    fn a_phase_one_rule_removal_carries_into_the_body_phase() {
+        let rules = wafi_common::scratch::Scratch::file("wafi-kept-head", "conf");
+        std::fs::write(
+            &rules,
+            "SecRuleEngine On\nSecRequestBodyAccess On\n\
+             SecRule REQUEST_HEADERS:X-Skip \"@streq 1\" \"id:1,phase:1,pass,nolog,ctl:ruleRemoveById=3\"\n\
+             SecRule ARGS:q \"@contains bad\" \"id:3,phase:2,deny,status:403,msg:'bad'\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules.to_path_buf()],
+        })
+        .unwrap()
+        .unwrap();
+        std::fs::remove_file(&rules).unwrap();
+        let form = ("content-type", "application/x-www-form-urlencoded");
+        for (skip, blocked) in [(true, false), (false, true)] {
+            let h = if skip {
+                headers(&[form, ("x-skip", "1")])
+            } else {
+                headers(&[form])
+            };
+            let head = head("POST", "/submit", &h);
+            let (first, kept, replayed) = kept_and_replayed(&waf, &head, b"q=bad");
+            assert_eq!(first, None);
+            assert_eq!(kept.is_some(), blocked, "x-skip {skip}");
+            assert_eq!(kept, replayed);
+        }
+    }
+
+    #[test]
+    fn a_head_changed_after_phase_one_is_evaluated_again() {
+        let waf = test_waf();
+        let h = headers(&[("content-type", "application/json")]);
+        let (_, pending) = waf.check_head_keeping(&head("POST", "/v1/other", &h));
+        // A later step added a header the rules react to.
+        let changed = headers(&[
+            ("content-type", "application/json"),
+            ("x-forwarded-host", "${jndi:ldap://x}"),
+        ]);
+        let head = head("POST", "/v1/other", &changed);
+        let kept = waf.check_body_after(&head, b"{}", Some(&pending));
+        assert_eq!(kept, waf.check_body(&head, b"{}"));
+    }
+
+    #[test]
+    fn pass14_check_response_runs_phase3_and_phase4_after_inbound_hit() {
+        let rules = wafi_common::scratch::Scratch::file("wafi-p14-resp", "conf");
+        std::fs::write(
+            &rules,
+            "SecRuleEngine On\n\
+             SecRequestBodyAccess On\n\
+             SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType text/plain text/html application/json\n\
+             SecRule ARGS:q \"@contains attack\" \"id:942100,phase:2,deny,status:403,severity:'CRITICAL',msg:'inbound hit'\"\n\
+             SecRule RESPONSE_BODY \"@contains SECRET_STACK_TRACE\" \"id:951100,phase:4,deny,status:500,severity:'CRITICAL',msg:'outbound leak'\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules.to_path_buf()],
+        })
+        .unwrap()
+        .unwrap();
+        std::fs::remove_file(&rules).unwrap();
+
+        let req_h = headers(&[("content-type", "application/x-www-form-urlencoded")]);
+        let req_head = head("POST", "/submit", &req_h);
+        let resp_h = headers(&[("content-type", "text/plain")]);
+
+        // Even when the inbound request triggered a Phase 2 deny (e.g. Detect
+        // mode let the request reach upstream), check_response must clear the
+        // inbound replay intervention, evaluate Phase 3/4, and report ONLY the
+        // outbound finding.
+        let v = waf
+            .check_response(
+                &req_head,
+                b"q=attack",
+                200,
+                &resp_h,
+                b"oops SECRET_STACK_TRACE",
+                None,
+            )
+            .expect("Phase 4 outbound rule must trigger");
+        assert_eq!(v.status, 500);
+        assert_eq!(v.rules, vec!["951100"]);
+
+        // And a clean response must return None (NOT re-report the inbound rule 1001).
+        assert_eq!(
+            waf.check_response(&req_head, b"q=attack", 200, &resp_h, b"all good", None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_kept_transaction_judges_the_response_as_a_replay_does() {
+        // Rules in every phase, and a score set in phase 2 that a phase 4
+        // rule reads: going on with the request's transaction must give what
+        // replaying the request does.
+        let rules = wafi_common::scratch::Scratch::file("wafi-kept-resp", "conf");
+        std::fs::write(
+            &rules,
+            "SecRuleEngine On\n\
+             SecRequestBodyAccess On\n\
+             SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType text/plain\n\
+             SecRule REQUEST_HEADERS:X-Bad \"@streq 1\" \"id:920100,phase:1,deny,status:403,severity:'CRITICAL'\"\n\
+             SecRule ARGS:q \"@contains attack\" \"id:942100,phase:2,deny,status:403,severity:'CRITICAL'\"\n\
+             SecRule ARGS:q \"@contains watch\" \"id:13,phase:2,pass,nolog,setvar:tx.watch=1\"\n\
+             SecRule RESPONSE_HEADERS:X-Leak \"@streq 1\" \"id:950100,phase:3,deny,status:502,severity:'CRITICAL'\"\n\
+             SecRule TX:watch \"@eq 1\" \"id:951100,phase:4,chain,deny,status:500,severity:'CRITICAL'\"\n\
+             SecRule RESPONSE_BODY \"@contains secret\" \"\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules.to_path_buf()],
+        })
+        .unwrap()
+        .unwrap();
+        std::fs::remove_file(&rules).unwrap();
+        let form = ("content-type", "application/x-www-form-urlencoded");
+        let mut seen = std::collections::HashSet::new();
+        for bad_header in [false, true] {
+            let h = if bad_header {
+                headers(&[form, ("x-bad", "1")])
+            } else {
+                headers(&[form])
+            };
+            for (method, body) in [
+                ("GET", &b""[..]),
+                ("POST", b"q=books"),
+                ("POST", b"q=attack"),
+                ("POST", b"q=watch"),
+            ] {
+                let req = head(method, "/p", &h);
+                for (leak, resp_body) in
+                    [(false, &b"fine"[..]), (false, b"a secret"), (true, b"fine")]
+                {
+                    let rh = if leak {
+                        headers(&[("content-type", "text/plain"), ("x-leak", "1")])
+                    } else {
+                        headers(&[("content-type", "text/plain")])
+                    };
+                    let replayed = waf.check_response(&req, body, 200, &rh, resp_body, None);
+                    seen.insert(replayed.as_ref().map(|v| v.rules.clone()));
+                    // Phase 1 kept, the body phase run on it, then the response.
+                    let (_, pending) = waf.check_head_keeping(&req);
+                    waf.check_body_after(&req, body, Some(&pending));
+                    let kept = waf.check_response(&req, body, 200, &rh, resp_body, Some(&pending));
+                    assert_eq!(kept, replayed, "{method} {body:?} {bad_header} {leak}");
+                    assert!(pending.0.lock().unwrap().is_none(), "taken");
+                    // Phase 1 kept, no body phase: the response check runs it.
+                    let (_, pending) = waf.check_head_keeping(&req);
+                    let kept = waf.check_response(&req, body, 200, &rh, resp_body, Some(&pending));
+                    assert_eq!(kept, replayed);
+                    if body.is_empty() {
+                        let (_, pending) = waf.check_body_keeping(&req);
+                        let kept =
+                            waf.check_response(&req, body, 200, &rh, resp_body, Some(&pending));
+                        assert_eq!(kept, replayed);
+                    }
+                    // Another request's transaction is not used.
+                    let other = head(method, "/other", &h);
+                    let (_, pending) = waf.check_body_keeping(&other);
+                    let kept = waf.check_response(&req, body, 200, &rh, resp_body, Some(&pending));
+                    assert_eq!(kept, replayed);
+                }
+            }
+        }
+        // Every rule of the response phases was reached.
+        for rule in ["950100", "951100"] {
+            assert!(
+                seen.iter().flatten().any(|r| r.iter().any(|id| id == rule)),
+                "{rule}: {seen:?}"
+            );
+        }
+        assert!(seen.contains(&None));
+    }
+
+    #[test]
+    fn pass29_preset_host_canonicalization_matches_site_routing() {
+        let mut waf = test_waf();
+        waf.presets
+            .insert("strict.example.com".to_string(), Some(7));
+        waf.presets.insert("[::1]".to_string(), Some(9));
+        waf.other_preset = Some(1);
+
+        for (authority, host_hdr, expected_preset, expected_site_host) in [
+            (
+                Some("strict.example.com:8443"),
+                None,
+                Some(7),
+                "strict.example.com",
+            ),
+            (
+                Some("STRICT.EXAMPLE.COM:443"),
+                None,
+                Some(7),
+                "strict.example.com",
+            ),
+            (
+                Some("strict.example.com:"),
+                None,
+                Some(1),
+                "strict.example.com:",
+            ),
+            (
+                Some("strict.example.com:x"),
+                None,
+                Some(1),
+                "strict.example.com:x",
+            ),
+            (
+                None,
+                Some("strict.example.com:"),
+                Some(1),
+                "strict.example.com:",
+            ),
+            (
+                None,
+                Some("strict.example.com:x"),
+                Some(1),
+                "strict.example.com:x",
+            ),
+            (Some("[::1]:8443"), None, Some(9), "[::1]"),
+            (Some("[::1]"), None, Some(9), "[::1]"),
+            (None, Some("[::1]:8443"), Some(9), "[::1]"),
+            (Some("[::1]:"), None, Some(1), "[::1]:"),
+            (
+                Some("other.example.com:443"),
+                None,
+                Some(1),
+                "other.example.com",
+            ),
+        ] {
+            let mut h = wafi_http_types::HeaderMap::new();
+            if let Some(v) = host_hdr {
+                h.insert(wafi_http_types::header::HOST, v.parse().unwrap());
+            }
+            let mut req_head = head("GET", "/", &h);
+            req_head.authority = authority;
+            assert_eq!(
+                waf.preset(&req_head),
+                expected_preset,
+                "preset mismatch: authority={authority:?} host={host_hdr:?}"
+            );
+            let mut rb = wafi_http_types::Request::builder();
+            if let Some(auth) = authority {
+                rb = rb.uri(format!("https://{auth}/"));
+            } else {
+                rb = rb.uri("/");
+            }
+            if let Some(v) = host_hdr {
+                rb = rb.header(wafi_http_types::header::HOST, v);
+            }
+            match rb.body(()) {
+                Ok(req) => assert_eq!(
+                    crate::sites::request_host(&req).as_deref(),
+                    Some(expected_site_host),
+                    "request_host mismatch: authority={authority:?} host={host_hdr:?}"
+                ),
+                // Strict RFC 3986 URI validation rejects non-numeric authority
+                // ports (e.g. `strict.example.com:x`) before a Request can exist.
+                Err(_) => assert_eq!(
+                    authority,
+                    Some("strict.example.com:x"),
+                    "unexpected URI build error for authority={authority:?}"
+                ),
+            }
+        }
     }
 }

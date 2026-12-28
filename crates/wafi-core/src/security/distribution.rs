@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 
 use super::shared::{Message, Shared};
@@ -78,8 +77,7 @@ pub struct Distribution {
 }
 
 fn sha256(text: &str) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+    wafi_common::hex::encode(wafi_common::sha256::Sha256::digest(text.as_bytes()))
 }
 
 fn now() -> u64 {
@@ -95,7 +93,7 @@ pub fn node_name() -> String {
         .filter(|h| !h.is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok())
         .unwrap_or_else(|| "wafi".into());
-    format!("{host}-{:06x}", fastrand::u32(..0x1000000))
+    format!("{host}-{:06x}", wafi_common::rand::u32(..0x1000000))
 }
 
 impl Distribution {
@@ -132,7 +130,7 @@ impl Distribution {
         }
     }
 
-    async fn redis(&self, shared: &Shared) -> anyhow::Result<redis::aio::ConnectionManager> {
+    async fn redis(&self, shared: &Shared) -> anyhow::Result<crate::redis::Client> {
         shared.conn().await
     }
 
@@ -140,29 +138,28 @@ impl Distribution {
         match &self.store {
             Store::Local(dir) => Ok(std::fs::read(dir.join("pointers.json"))
                 .ok()
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .and_then(|raw| wafi_common::json::from_slice(&raw).ok())
                 .unwrap_or_default()),
             Store::Redis(shared) => {
-                let mut conn = self.redis(shared).await?;
-                let raw: Option<String> = conn.get(shared.key_for("policy:pointers")).await?;
+                let conn = self.redis(shared).await?;
+                let raw = conn.get(&shared.key_for("policy:pointers")).await?;
                 Ok(raw
-                    .and_then(|r| serde_json::from_str(&r).ok())
+                    .and_then(|r| wafi_common::json::from_str(&r).ok())
                     .unwrap_or_default())
             }
         }
     }
 
     async fn set_pointers(&self, pointers: &Pointers) -> anyhow::Result<()> {
-        let raw = serde_json::to_string(pointers)?;
+        let raw = wafi_common::json::to_string(pointers)?;
         match &self.store {
             Store::Local(dir) => {
                 std::fs::create_dir_all(dir)?;
                 wafi_common::util::atomic_write(&dir.join("pointers.json"), raw.as_bytes(), 0o640)
             }
             Store::Redis(shared) => {
-                let mut conn = self.redis(shared).await?;
-                let _: () = conn.set(shared.key_for("policy:pointers"), raw).await?;
-                Ok(())
+                let conn = self.redis(shared).await?;
+                conn.set(&shared.key_for("policy:pointers"), &raw).await
             }
         }
     }
@@ -172,13 +169,13 @@ impl Distribution {
         match &self.store {
             Store::Local(dir) => Ok(std::fs::read(dir.join(format!("{version}.json")))
                 .ok()
-                .and_then(|raw| serde_json::from_slice(&raw).ok())),
+                .and_then(|raw| wafi_common::json::from_slice(&raw).ok())),
             Store::Redis(shared) => {
-                let mut conn = self.redis(shared).await?;
-                let raw: Option<String> = conn
-                    .hget(shared.key_for("policy:versions"), version)
+                let conn = self.redis(shared).await?;
+                let raw = conn
+                    .hget(&shared.key_for("policy:versions"), &version.to_string())
                     .await?;
-                Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
+                Ok(raw.and_then(|r| wafi_common::json::from_str(&r).ok()))
             }
         }
     }
@@ -196,14 +193,13 @@ impl Distribution {
                         .is_some_and(|n| n.ends_with(".json") && n != "pointers.json")
                 })
                 .filter_map(|e| std::fs::read(e.path()).ok())
-                .filter_map(|raw| serde_json::from_slice(&raw).ok())
+                .filter_map(|raw| wafi_common::json::from_slice(&raw).ok())
                 .collect(),
             Store::Redis(shared) => {
-                let mut conn = self.redis(shared).await?;
-                let raw: std::collections::HashMap<String, String> =
-                    conn.hgetall(shared.key_for("policy:versions")).await?;
+                let conn = self.redis(shared).await?;
+                let raw = conn.hgetall(&shared.key_for("policy:versions")).await?;
                 raw.values()
-                    .filter_map(|r| serde_json::from_str(r).ok())
+                    .filter_map(|r| wafi_common::json::from_str(r).ok())
                     .collect()
             }
         };
@@ -218,14 +214,14 @@ impl Distribution {
         match &self.store {
             Store::Local(_) => Ok(self.versions().await?.first().map_or(1, |v| v.version + 1)),
             Store::Redis(shared) => {
-                let mut conn = self.redis(shared).await?;
-                Ok(conn.incr(shared.key_for("policy:seq"), 1).await?)
+                let conn = self.redis(shared).await?;
+                Ok(conn.incr(&shared.key_for("policy:seq")).await?.max(0) as u64)
             }
         }
     }
 
     async fn store(&self, version: &Version) -> anyhow::Result<()> {
-        let raw = serde_json::to_string(version)?;
+        let raw = wafi_common::json::to_string(version)?;
         match &self.store {
             Store::Local(dir) => {
                 std::fs::create_dir_all(dir)?;
@@ -236,11 +232,13 @@ impl Distribution {
                 )
             }
             Store::Redis(shared) => {
-                let mut conn = self.redis(shared).await?;
-                let _: () = conn
-                    .hset(shared.key_for("policy:versions"), version.version, raw)
-                    .await?;
-                Ok(())
+                let conn = self.redis(shared).await?;
+                conn.hset(
+                    &shared.key_for("policy:versions"),
+                    &version.version.to_string(),
+                    &raw,
+                )
+                .await
             }
         }
     }
@@ -327,22 +325,20 @@ impl Distribution {
         };
         status.at = now();
         let report = async {
-            let mut conn = self.redis(shared).await?;
+            let conn = self.redis(shared).await?;
             let key = shared.key_for("policy:nodes");
-            let _: () = conn
-                .hset(&key, &self.node, serde_json::to_string(&status)?)
+            conn.hset(&key, &self.node, &wafi_common::json::to_string(&status)?)
                 .await?;
-            let all: std::collections::HashMap<String, String> = conn.hgetall(&key).await?;
+            let all = conn.hgetall(&key).await?;
             let stale: Vec<String> = all
                 .into_iter()
                 .filter(|(_, v)| {
-                    serde_json::from_str::<NodeStatus>(v).is_ok_and(|s| s.at + 86_400 < now())
+                    wafi_common::json::from_str::<NodeStatus>(v)
+                        .is_ok_and(|s| s.at + 86_400 < now())
                 })
                 .map(|(k, _)| k)
                 .collect();
-            if !stale.is_empty() {
-                let _: () = conn.hdel(&key, stale).await?;
-            }
+            conn.hdel(&key, &stale).await?;
             Ok::<_, anyhow::Error>(())
         };
         super::shared::attempt(shared, "policy status", report).await;
@@ -353,11 +349,10 @@ impl Distribution {
         let mut all = match &self.store {
             Store::Local(_) => self.applied.lock().unwrap().clone().into_iter().collect(),
             Store::Redis(shared) => {
-                let mut conn = self.redis(shared).await?;
-                let raw: std::collections::HashMap<String, String> =
-                    conn.hgetall(shared.key_for("policy:nodes")).await?;
+                let conn = self.redis(shared).await?;
+                let raw = conn.hgetall(&shared.key_for("policy:nodes")).await?;
                 raw.values()
-                    .filter_map(|v| serde_json::from_str(v).ok())
+                    .filter_map(|v| wafi_common::json::from_str(v).ok())
                     .collect::<Vec<NodeStatus>>()
             }
         };
@@ -426,7 +421,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_versions_publish_promote_and_list() {
-        let dir = std::env::temp_dir().join(format!("wafi-dist-{}", fastrand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-dist");
         let d = Distribution::new(dir.join("policy.toml"), Some(&dir), None, Stage::All).unwrap();
         let v1 = d
             .publish("a = 1\n", "ann", "first", Stage::All)

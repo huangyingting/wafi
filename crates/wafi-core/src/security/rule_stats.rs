@@ -7,8 +7,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use dashmap::DashMap;
-use serde_json::{Value, json};
+use wafi_common::json;
+use wafi_common::json::Value;
+use wafi_common::sharded::ShardedMap;
 
 const KEEP: usize = 20;
 const SAMPLES: usize = 5;
@@ -58,7 +59,7 @@ pub struct Hit<'a> {
 
 #[derive(Default)]
 pub struct RuleStats {
-    rules: DashMap<(String, String), Entry>,
+    rules: ShardedMap<(String, String), Entry>,
 }
 
 impl RuleStats {

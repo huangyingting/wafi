@@ -33,6 +33,39 @@ pub struct ActionResult {
     /// Collected rather than applied here: they change engine state that lives
     /// on the transaction, which this function has no access to.
     pub control_ops: Vec<ControlAction>,
+    /// `setenv` texts (`name=value`, macros not yet expanded), applied once
+    /// the rule (its whole chain) has matched.
+    pub env_ops: Vec<String>,
+    /// `initcol`, `setsid`, `setuid`, `setrsc` and `expirevar`, macros not
+    /// yet expanded.
+    pub collection_ops: Vec<CollectionOp>,
+    /// `sanitise*` / `sanitize*` audit-log masking actions on this rule.
+    pub sanitise_ops: Vec<SanitiseOp>,
+}
+
+/// An audit-log sanitization action applied when a rule matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SanitiseOp {
+    /// Mask every variable matched by this rule (`sanitiseMatched`).
+    Matched,
+    /// Mask bytes of every variable matched by this rule, preserving
+    /// `(first, last)` unmasked bytes (`sanitiseMatchedBytes:first/last`).
+    MatchedBytes(usize, usize),
+    /// Mask request argument by name (`sanitiseArg`).
+    Arg(String),
+    /// Mask request header by name (`sanitiseRequestHeader`).
+    RequestHeader(String),
+    /// Mask response header by name (`sanitiseResponseHeader`).
+    ResponseHeader(String),
+}
+
+/// An action on the persistent collections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectionOp {
+    /// Name the record a collection uses from now on (its key, as written).
+    Name(crate::engine::persistent::Persistent, String),
+    /// `expirevar`: the variable (`ip.hits`) and seconds, as written.
+    Expire(String, String),
 }
 
 impl Default for ActionResult {
@@ -44,6 +77,9 @@ impl Default for ActionResult {
             captures: Vec::new(),
             metadata: RuleMetadata::default(),
             control_ops: Vec::new(),
+            env_ops: Vec::new(),
+            collection_ops: Vec::new(),
+            sanitise_ops: Vec::new(),
         }
     }
 }
@@ -200,9 +236,36 @@ pub fn execute_actions_without_metadata(
             Action::Data(d) => {
                 execute_data(d, &mut result, matched_value);
             }
-            Action::Metadata(_) | Action::Logging(_) => {
+            Action::Metadata(_) => {
                 // Collected by `rule_metadata`.
             }
+            Action::Logging(l) => match l {
+                LoggingAction::SanitiseMatched | LoggingAction::SanitizeMatched => {
+                    result.sanitise_ops.push(SanitiseOp::Matched);
+                }
+                LoggingAction::SanitiseMatchedBytes(first, last) => {
+                    result
+                        .sanitise_ops
+                        .push(SanitiseOp::MatchedBytes(*first, *last));
+                }
+                LoggingAction::SanitiseArg(name) => {
+                    result.sanitise_ops.push(SanitiseOp::Arg(name.clone()));
+                }
+                LoggingAction::SanitiseRequestHeader(name) => {
+                    result
+                        .sanitise_ops
+                        .push(SanitiseOp::RequestHeader(name.clone()));
+                }
+                LoggingAction::SanitiseResponseHeader(name) => {
+                    result
+                        .sanitise_ops
+                        .push(SanitiseOp::ResponseHeader(name.clone()));
+                }
+                LoggingAction::Log
+                | LoggingAction::NoLog
+                | LoggingAction::AuditLog
+                | LoggingAction::NoAuditLog => {}
+            },
             Action::Control(ctl) => {
                 // Applied by the transaction after this returns: ctl: changes
                 // per-transaction state, which is not reachable from here.
@@ -281,18 +344,35 @@ fn execute_data(action: &DataAction, result: &mut ActionResult, _matched_value: 
                 operation: op,
             });
         }
-        DataAction::InitCol { .. } => {
-            // Collection initialization not implemented yet
+        DataAction::InitCol { collection, key } => {
+            use crate::engine::persistent::Persistent;
+            // v3 names IP, GLOBAL and RESOURCE this way; SESSION and USER
+            // only through setsid and setuid.
+            match Persistent::named(collection) {
+                Some(c @ (Persistent::Ip | Persistent::Global | Persistent::Resource)) => result
+                    .collection_ops
+                    .push(CollectionOp::Name(c, key.clone())),
+                _ => tracing::warn!(
+                    collection = %collection,
+                    "initcol names IP, GLOBAL or RESOURCE (SESSION and USER: setsid, setuid); ignored"
+                ),
+            }
         }
-        DataAction::SetUid(_) => {
-            // User ID setting not implemented yet
-        }
-        DataAction::SetSid(_) => {
-            // Session ID setting not implemented yet
-        }
-        DataAction::ExpireVar { .. } => {
-            // Variable expiration not implemented yet
-        }
+        DataAction::SetUid(key) => result.collection_ops.push(CollectionOp::Name(
+            crate::engine::persistent::Persistent::User,
+            key.clone(),
+        )),
+        DataAction::SetSid(key) => result.collection_ops.push(CollectionOp::Name(
+            crate::engine::persistent::Persistent::Session,
+            key.clone(),
+        )),
+        DataAction::SetRsc(key) => result.collection_ops.push(CollectionOp::Name(
+            crate::engine::persistent::Persistent::Resource,
+            key.clone(),
+        )),
+        DataAction::ExpireVar { var, seconds } => result
+            .collection_ops
+            .push(CollectionOp::Expire(var.clone(), seconds.clone())),
         DataAction::DeprecateVar(_) => {
             // Variable deprecation not implemented yet
         }
@@ -302,6 +382,7 @@ fn execute_data(action: &DataAction, result: &mut ActionResult, _matched_value: 
         DataAction::Prepend(_) | DataAction::Append(_) => {
             // Response body modification not implemented
         }
+        DataAction::SetEnv(text) => result.env_ops.push(text.clone()),
     }
 }
 
@@ -361,13 +442,13 @@ fn execute_logging(action: &LoggingAction, metadata: &mut RuleMetadata) {
             metadata.nolog = true;
             metadata.no_audit_log = true;
         }
-        LoggingAction::SanitiseMatched | LoggingAction::SanitizeMatched => {
-            // Sanitization not implemented yet
-        }
-        LoggingAction::SanitiseArg(_)
+        LoggingAction::SanitiseMatched
+        | LoggingAction::SanitizeMatched
+        | LoggingAction::SanitiseMatchedBytes(_, _)
+        | LoggingAction::SanitiseArg(_)
         | LoggingAction::SanitiseRequestHeader(_)
         | LoggingAction::SanitiseResponseHeader(_) => {
-            // Sanitization not implemented yet
+            // Applied per-transaction into `AuditSanitise` when the rule matches.
         }
     }
 }

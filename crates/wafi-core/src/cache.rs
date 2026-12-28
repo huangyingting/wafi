@@ -23,11 +23,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::body::{Body, Bytes};
-use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use axum::response::Response;
-use dashmap::DashMap;
+use bytes::Bytes;
+use wafi_common::sharded::ShardedMap;
+use wafi_http::Body;
+use wafi_http::router::Request;
+use wafi_http::router::Response;
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 
 const MAX_VARIANTS: usize = 8;
 /// Stale entries with validators are kept this long for revalidation.
@@ -73,28 +74,64 @@ impl Entry {
         (self.fresh_for + keep).saturating_sub(self.initial_age)
     }
 
-    fn weight(&self) -> u32 {
+    fn weight(&self) -> u64 {
         let headers: usize = self
             .headers
             .iter()
             .map(|(k, v)| k.as_str().len() + v.len())
             .sum();
-        (self.body.len() + headers + 256).min(u32::MAX as usize) as u32
+        let vary: usize = self
+            .vary
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.as_ref().map_or(0, HeaderValue::len))
+            .sum();
+        (self.body.len() + headers + vary + 256) as u64
     }
 
     fn matches(&self, request: &HeaderMap) -> bool {
         self.vary
             .iter()
-            .all(|(name, value)| joined(request, name).as_ref() == value.as_ref())
+            .all(|(name, value)| matches_header(request, name, value.as_ref()))
     }
 }
 
-/// A header's values as one (comma-joined).
-fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
+/// Copy a `HeaderValue` into an independent allocation so long-lived cache
+/// entries never pin a shared wire-header `Bytes` slab (which could retain
+/// stripped request/response padding or client credentials such as
+/// `Authorization` / `Cookie` past the request lifetime).
+fn detach_header_value(value: &HeaderValue) -> HeaderValue {
+    let mut out = HeaderValue::from_bytes(value.as_bytes()).expect("valid HeaderValue");
+    if value.is_sensitive() {
+        out.set_sensitive(true);
+    }
+    out
+}
+
+fn matches_header(headers: &HeaderMap, name: &HeaderName, expected: Option<&HeaderValue>) -> bool {
+    let mut iter = headers.get_all(name).iter();
+    match (iter.next(), iter.next()) {
+        (None, _) => expected.is_none(),
+        (Some(v), None) => expected == Some(v),
+        (Some(first), Some(second)) => {
+            let mut buf = Vec::with_capacity(first.len() + second.len() + 2);
+            buf.extend_from_slice(first.as_bytes());
+            buf.extend_from_slice(b", ");
+            buf.extend_from_slice(second.as_bytes());
+            for v in iter {
+                buf.extend_from_slice(b", ");
+                buf.extend_from_slice(v.as_bytes());
+            }
+            expected.is_some_and(|e| e.as_bytes() == buf.as_slice())
+        }
+    }
+}
+
+/// A header's values as one detached `HeaderValue` (comma-joined).
+fn joined_detached(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
     let values: Vec<&[u8]> = headers.get_all(name).iter().map(|v| v.as_bytes()).collect();
     match values.len() {
         0 => None,
-        1 => headers.get(name).cloned(),
+        1 => headers.get(name).map(detach_header_value),
         _ => HeaderValue::from_bytes(&values.join(&b", "[..])).ok(),
     }
 }
@@ -102,30 +139,12 @@ fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<HeaderValue> {
 #[derive(Clone)]
 struct Variants(Arc<Vec<Arc<Entry>>>);
 
-struct Expiry;
-
-impl moka::Expiry<String, Variants> for Expiry {
-    fn expire_after_create(&self, _: &String, value: &Variants, _: Instant) -> Option<Duration> {
-        value.0.iter().map(|e| e.retention()).max()
-    }
-
-    fn expire_after_update(
-        &self,
-        key: &String,
-        value: &Variants,
-        now: Instant,
-        _: Option<Duration>,
-    ) -> Option<Duration> {
-        self.expire_after_create(key, value, now)
-    }
-}
-
 pub struct Cache {
     config: crate::config::Cache,
-    entries: moka::sync::Cache<String, Variants>,
-    locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    lookups: prometheus::IntCounterVec,
-    bytes: prometheus::IntGauge,
+    entries: wafi_common::cache::Cache<String, Variants>,
+    locks: Arc<ShardedMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    lookups: wafi_common::metrics::IntCounterVec,
+    bytes: wafi_common::metrics::IntGauge,
     site: String,
 }
 
@@ -170,42 +189,40 @@ fn directives(headers: &HeaderMap) -> Directives {
 }
 
 fn date(headers: &HeaderMap, name: header::HeaderName) -> Option<SystemTime> {
-    httpdate::parse_http_date(headers.get(name)?.to_str().ok()?).ok()
+    wafi_common::http_date::parse(headers.get(name)?.to_str().ok()?)
 }
 
-/// Lock for one entry's miss; the lock's slot goes when nobody waits.
-struct Fill {
+/// Cleans up a key's collapsing mutex entry when the last handle drops,
+/// including when a waiter times out or is cancelled before acquiring the lock.
+struct LockSlot {
     key: String,
-    locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    locks: Arc<ShardedMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-impl Drop for Fill {
+impl Drop for LockSlot {
     fn drop(&mut self) {
-        self.guard.take();
         self.locks
             .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
     }
+}
+
+/// Lock for one entry's miss; the lock's slot goes when nobody waits.
+/// Field order matters: `guard` drops before `_slot` so `Arc::strong_count`
+/// drops to 1 before `LockSlot::drop` checks whether to remove the map entry.
+struct Fill {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _slot: LockSlot,
 }
 
 impl Cache {
     pub fn new(
         config: &crate::config::Cache,
         site: &str,
-        lookups: prometheus::IntCounterVec,
-        bytes: prometheus::IntGauge,
+        lookups: wafi_common::metrics::IntCounterVec,
+        bytes: wafi_common::metrics::IntGauge,
     ) -> Self {
         Self {
-            entries: moka::sync::Cache::builder()
-                .max_capacity(config.max_bytes)
-                .weigher(|_: &String, v: &Variants| {
-                    v.0.iter()
-                        .map(|e| e.weight())
-                        .fold(0u32, u32::saturating_add)
-                })
-                .expire_after(Expiry)
-                .support_invalidation_closures()
-                .build(),
+            entries: wafi_common::cache::Cache::new(config.max_bytes),
             config: config.clone(),
             locks: Arc::default(),
             lookups,
@@ -223,15 +240,49 @@ impl Cache {
     /// Drop entries (whose path starts with `prefix`).
     pub fn purge(&self, prefix: Option<&str>) {
         match prefix {
-            None => self.entries.invalidate_all(),
+            None => self.entries.clear(),
             Some(prefix) => {
-                let prefix = prefix.to_string();
-                let _ = self.entries.invalidate_entries_if(move |key, _| {
-                    key.find('/')
-                        .is_some_and(|i| key[i..].starts_with(prefix.as_str()))
+                let norm = crate::sites::encode_uri_path_bytes(
+                    &crate::security::policy::normalize_path(prefix),
+                );
+                self.entries.retain(|key, _| {
+                    let path = key.split('\0').nth(1).unwrap_or("");
+                    !path.starts_with(&norm)
                 });
             }
         }
+        self.bytes.set(self.entries.weight() as i64);
+    }
+
+    fn cache_key(host: &str, uri: &wafi_http_types::Uri) -> String {
+        // Re-encode URI-reserved delimiters (`?`, `#`, `%`, spaces, etc.) after
+        // path normalization and separate host/path/query with `\0` so `%3F` in
+        // a path can never collide with a real `?` query string and cache keys
+        // match `ProxyRoute::upstream_target`.
+        let norm_path = crate::sites::encode_uri_path_bytes(
+            &crate::security::policy::normalize_path(uri.path()),
+        );
+        match uri.query() {
+            Some(q) => format!("{host}\0{norm_path}\0{q}"),
+            None => format!("{host}\0{norm_path}"),
+        }
+    }
+
+    fn evict_variant(&self, key: &str, vary: &[(HeaderName, Option<HeaderValue>)]) {
+        let Some(existing) = self.entries.get(key) else {
+            return;
+        };
+        let mut variants: Vec<Arc<Entry>> = existing.0.as_ref().clone();
+        variants.retain(|e| e.vary != vary);
+        if variants.is_empty() {
+            self.entries.retain(|k, _| k != key);
+        } else {
+            let ttl = variants.iter().map(|e| e.retention()).max();
+            let weight = variants.iter().map(|e| e.weight()).sum();
+            self.entries
+                .insert(key.to_string(), Variants(Arc::new(variants)), weight, ttl);
+        }
+        self.bytes.set(self.entries.weight() as i64);
     }
 
     fn lookup(&self, key: &str, request: &HeaderMap, authenticated: bool) -> Option<Arc<Entry>> {
@@ -247,7 +298,27 @@ impl Cache {
     /// storing what may be stored.
     pub async fn serve<F, Fut>(
         self: &Arc<Self>,
+        req: Request,
+        authenticated: bool,
+        inner: F,
+    ) -> Response
+    where
+        F: FnOnce(Request) -> Fut,
+        Fut: std::future::Future<Output = Response>,
+    {
+        self.serve_with_vary_headers(req, None, authenticated, inner)
+            .await
+    }
+
+    /// Like [`Self::serve`], evaluating `Vary` variant keys against
+    /// `vary_headers` (the canonical upstream-visible headers after
+    /// sanitization, `X-Forwarded-*` synthesis, and request header rules)
+    /// when supplied, preventing cache poisoning via spoofed headers that are
+    /// stripped or rewritten before reaching the origin.
+    pub async fn serve_with_vary_headers<F, Fut>(
+        self: &Arc<Self>,
         mut req: Request,
+        vary_headers: Option<HeaderMap>,
         authenticated: bool,
         inner: F,
     ) -> Response
@@ -257,50 +328,64 @@ impl Cache {
     {
         let method = req.method().clone();
         let cacheable_request = (method == Method::GET || method == Method::HEAD)
-            && !req.headers().contains_key(header::RANGE);
+            && !req.headers().contains_key(header::RANGE)
+            && !req.headers().contains_key(header::UPGRADE);
         if !cacheable_request {
             return inner(req).await;
         }
-        let authenticated = authenticated || req.headers().contains_key(header::AUTHORIZATION);
+        let authenticated = authenticated
+            || req.headers().contains_key(header::AUTHORIZATION)
+            || vary_headers
+                .as_ref()
+                .is_some_and(|h| h.contains_key(header::AUTHORIZATION));
         let host = crate::sites::request_host(&req).unwrap_or_default();
-        let key = format!(
-            "{host}{}",
-            req.uri().path_and_query().map_or("/", |p| p.as_str())
-        );
+        let key = Self::cache_key(&host, req.uri());
         let client_no_cache = self.config.honor_client_no_cache && {
             let d = directives(req.headers());
             d.no_cache || d.no_store || d.max_age == Some(0)
         };
         let mut stale = None;
-        if !client_no_cache && let Some(entry) = self.lookup(&key, req.headers(), authenticated) {
-            if entry.fresh() {
-                self.count("hit");
-                return self.answer(&entry, &req, "hit");
+        if !client_no_cache {
+            let vary_ref = vary_headers.as_ref().unwrap_or_else(|| req.headers());
+            if let Some(entry) = self.lookup(&key, vary_ref, authenticated) {
+                if entry.fresh() {
+                    self.count("hit");
+                    return self.answer(&entry, &req, "hit");
+                }
+                stale = Some(entry);
             }
-            stale = Some(entry);
         }
         // One miss at a time per entry; the others wait for its response.
         let mut fill = None;
         if method == Method::GET && !client_no_cache && self.config.lock_timeout_ms > 0 {
+            let slot = LockSlot {
+                key: key.clone(),
+                locks: self.locks.clone(),
+            };
             let lock = self.locks.entry(key.clone()).or_default().clone();
             let wait = Duration::from_millis(self.config.lock_timeout_ms);
-            if let Ok(guard) = tokio::time::timeout(wait, lock.lock_owned()).await {
+            let acquired = tokio::time::timeout(wait, lock.lock_owned()).await;
+            if let Ok(guard) = acquired {
                 fill = Some(Fill {
-                    key: key.clone(),
-                    locks: self.locks.clone(),
-                    guard: Some(guard),
+                    _guard: guard,
+                    _slot: slot,
                 });
-                if let Some(entry) = self.lookup(&key, req.headers(), authenticated)
+                let vary_ref = vary_headers.as_ref().unwrap_or_else(|| req.headers());
+                if let Some(entry) = self.lookup(&key, vary_ref, authenticated)
                     && entry.fresh()
                 {
                     self.count("hit");
                     return self.answer(&entry, &req, "hit; collapsed");
                 }
             }
+            // If `acquired` timed out (or this future is cancelled mid-await),
+            // `lock` / the `lock_owned()` future drops before `slot`, so
+            // `LockSlot::drop` reclaims the ShardedMap entry when nobody else waits.
         }
-        // The client's own headers (answers and variants go by them, not by
-        // the conditions added below).
-        let request_headers = req.headers().clone();
+        // The client's own headers (conditional validators go by them) and
+        // canonical upstream-visible headers (Vary variants go by them).
+        let client_headers = req.headers().clone();
+        let vary_snapshot = vary_headers.unwrap_or_else(|| client_headers.clone());
         // Revalidate a stale entry, unless the client brought its own
         // conditions.
         let client_conditional = req.headers().contains_key(header::IF_NONE_MATCH)
@@ -326,15 +411,41 @@ impl Cache {
 
         if let Some(entry) = &stale {
             if revalidating && status == StatusCode::NOT_MODIFIED {
-                let refreshed = self.refresh(entry, response.headers());
-                self.put(&key, refreshed.clone(), &request_headers);
-                self.count("revalidated");
-                return self.respond(
-                    &refreshed,
-                    &method,
-                    &request_headers,
-                    "hit; fwd=stale; fwd-status=304",
-                );
+                match self.refresh(entry, response.headers(), authenticated, &vary_snapshot) {
+                    Ok(refreshed) => {
+                        if refreshed.vary != entry.vary {
+                            self.evict_variant(&key, &entry.vary);
+                        }
+                        self.put(&key, refreshed.clone());
+                        self.count("revalidated");
+                        return self.respond(
+                            &refreshed,
+                            &method,
+                            &client_headers,
+                            "hit; fwd=stale; fwd-status=304",
+                        );
+                    }
+                    Err(merged_headers) => {
+                        // The 304 response updated directives or Vary in a way
+                        // that forbids shared caching (e.g. private, no-store,
+                        // no-cache, Set-Cookie, Vary: *). Evict the stale
+                        // entry and serve this caller once without storing.
+                        self.evict_variant(&key, &entry.vary);
+                        self.count("expired");
+                        let body = if method == Method::HEAD {
+                            Body::empty()
+                        } else {
+                            Body::from(entry.body.clone())
+                        };
+                        let mut out = Response::new(body);
+                        *out.status_mut() = entry.status;
+                        *out.headers_mut() = merged_headers;
+                        mark(&mut out, "fwd=stale; fwd-status=304");
+                        out.extensions_mut()
+                            .insert(crate::rules::ResponseRulesApplied);
+                        return out;
+                    }
+                }
             }
             let stale_window = entry
                 .stale_if_error
@@ -346,7 +457,7 @@ impl Cache {
                 return self.respond(
                     entry,
                     &method,
-                    &request_headers,
+                    &client_headers,
                     "hit; fwd=stale; fwd-status=error",
                 );
             }
@@ -361,6 +472,11 @@ impl Cache {
                 self.count("miss");
                 mark(&mut response, "fwd=miss; stored");
                 let (parts, body) = response.into_parts();
+                let vary = policy
+                    .vary
+                    .iter()
+                    .map(|name| (name.clone(), joined_detached(&vary_snapshot, name)))
+                    .collect();
                 let fill_body = FillBody {
                     inner: body,
                     buffer: Vec::new(),
@@ -375,7 +491,7 @@ impl Cache {
                         key,
                         status: parts.status,
                         headers: stored_headers(&parts.headers),
-                        request: request_headers,
+                        vary,
                         policy,
                         _fill: fill,
                     }),
@@ -451,7 +567,7 @@ impl Cache {
         })
     }
 
-    fn put(&self, key: &str, entry: Arc<Entry>, _request: &HeaderMap) {
+    fn put(&self, key: &str, entry: Arc<Entry>) {
         let mut variants: Vec<Arc<Entry>> = self
             .entries
             .get(key)
@@ -461,13 +577,24 @@ impl Cache {
         variants.retain(|e| e.vary != entry.vary);
         variants.insert(0, entry);
         variants.truncate(MAX_VARIANTS);
+        // Kept as long as its longest-kept variant, weighed as all of them.
+        let ttl = variants.iter().map(|e| e.retention()).max();
+        let weight = variants.iter().map(|e| e.weight()).sum();
         self.entries
-            .insert(key.to_string(), Variants(Arc::new(variants)));
-        self.bytes.set(self.entries.weighted_size() as i64);
+            .insert(key.to_string(), Variants(Arc::new(variants)), weight, ttl);
+        self.bytes.set(self.entries.weight() as i64);
     }
 
-    /// A stale entry renewed by a 304 (its headers updated).
-    fn refresh(&self, entry: &Entry, not_modified: &HeaderMap) -> Arc<Entry> {
+    /// A stale entry renewed by a 304 (all values of updated headers merged,
+    /// and storability / Vary / auth rules re-evaluated). Returns `Err(headers)`
+    /// when the refreshed representation must NOT remain in the shared cache.
+    fn refresh(
+        &self,
+        entry: &Entry,
+        not_modified: &HeaderMap,
+        authenticated: bool,
+        request_headers: &HeaderMap,
+    ) -> Result<Arc<Entry>, HeaderMap> {
         let mut headers = entry.headers.clone();
         for name in [
             header::CACHE_CONTROL,
@@ -476,23 +603,35 @@ impl Cache {
             header::ETAG,
             header::LAST_MODIFIED,
             header::VARY,
+            header::AGE,
+            header::SET_COOKIE,
         ] {
-            if let Some(value) = not_modified.get(&name) {
-                headers.insert(name, value.clone());
+            if not_modified.contains_key(&name) {
+                headers.remove(&name);
+                for value in not_modified.get_all(&name) {
+                    headers.append(name.clone(), value.clone());
+                }
             }
         }
         let d = directives(&headers);
+        if d.no_store || d.private || d.no_cache || headers.contains_key(header::SET_COOKIE) {
+            return Err(headers);
+        }
+        let Some(vary_list) = vary_names(&headers) else {
+            return Err(headers);
+        };
+        let shared_with_auth = d.public || d.s_maxage.is_some() || d.must_revalidate;
+        if authenticated && !shared_with_auth {
+            return Err(headers);
+        }
         let fresh_for = d
             .s_maxage
             .or(d.max_age)
             .map(Duration::from_secs)
             .or_else(|| {
                 let expires = date(&headers, header::EXPIRES)?;
-                Some(
-                    expires
-                        .duration_since(SystemTime::now())
-                        .unwrap_or_default(),
-                )
+                let now = date(&headers, header::DATE).unwrap_or_else(SystemTime::now);
+                Some(expires.duration_since(now).unwrap_or_default())
             })
             .unwrap_or_else(|| {
                 if self.config.default_ttl_secs > 0 {
@@ -501,17 +640,34 @@ impl Cache {
                     entry.fresh_for
                 }
             });
-        Arc::new(Entry {
+        if fresh_for.is_zero()
+            && !headers.contains_key(header::ETAG)
+            && !headers.contains_key(header::LAST_MODIFIED)
+        {
+            return Err(headers);
+        }
+        let initial_age = headers
+            .get(header::AGE)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .map_or(Duration::ZERO, Duration::from_secs);
+        let vary = vary_list
+            .into_iter()
+            .map(|name| {
+                let value = joined_detached(request_headers, &name);
+                (name, value)
+            })
+            .collect();
+        Ok(Arc::new(Entry {
             status: entry.status,
-            headers,
+            headers: stored_headers(&headers),
             body: entry.body.clone(),
-            vary: entry.vary.clone(),
+            vary,
             stored: Instant::now(),
-            initial_age: Duration::ZERO,
+            initial_age,
             fresh_for,
-            stale_if_error: entry.stale_if_error,
-            shared_with_auth: entry.shared_with_auth,
-        })
+            stale_if_error: Duration::from_secs(d.stale_if_error.unwrap_or(0)),
+            shared_with_auth,
+        }))
     }
 
     fn answer(&self, entry: &Entry, req: &Request, status: &str) -> Response {
@@ -551,8 +707,8 @@ impl Cache {
                 header::LAST_MODIFIED,
                 header::DATE,
             ] {
-                if let Some(v) = entry.headers.get(&name) {
-                    r.headers_mut().insert(name, v.clone());
+                for v in entry.headers.get_all(&name) {
+                    r.headers_mut().append(name.clone(), v.clone());
                 }
             }
             r
@@ -572,6 +728,9 @@ impl Cache {
         if let Ok(v) = HeaderValue::from_str(&format!("{NAME}; {status}; ttl={ttl}")) {
             headers.insert("cache-status", v);
         }
+        response
+            .extensions_mut()
+            .insert(crate::rules::ResponseRulesApplied);
         response
     }
 }
@@ -610,19 +769,19 @@ fn vary_names(headers: &HeaderMap) -> Option<Vec<HeaderName>> {
     Some(names)
 }
 
-/// The headers kept with an entry (not hop-by-hop ones).
+/// The headers kept with an entry (not hop-by-hop ones), detached from any
+/// shared wire-header `Bytes` slab.
 fn stored_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut out = headers.clone();
-    for name in [
-        "connection",
-        "keep-alive",
-        "transfer-encoding",
-        "cache-status",
-        "age",
-    ] {
-        out.remove(name);
+    let mut filtered = headers.clone();
+    crate::upstream_pool::strip_hop_by_hop(&mut filtered);
+    for name in ["cache-status", "age"] {
+        filtered.remove(name);
     }
-    out
+    let mut detached = HeaderMap::with_capacity(filtered.len());
+    for (name, value) in &filtered {
+        detached.append(name.clone(), detach_header_value(value));
+    }
+    detached
 }
 
 fn mark(response: &mut Response, status: &str) {
@@ -645,7 +804,7 @@ struct Pending {
     key: String,
     status: StatusCode,
     headers: HeaderMap,
-    request: HeaderMap,
+    vary: Vec<(HeaderName, Option<HeaderValue>)>,
     policy: Policy,
     _fill: Option<Fill>,
 }
@@ -667,7 +826,7 @@ impl FillBody {
     /// The whole body went through: store it.
     /// Everything came: by the stream's end, or by the declared length.
     fn whole(&self) -> bool {
-        hyper::body::Body::is_end_stream(&self.inner) || self.expected == Some(self.size)
+        wafi_http_types::body::Body::is_end_stream(&self.inner) || self.expected == Some(self.size)
     }
 
     fn complete(&mut self) {
@@ -675,24 +834,18 @@ impl FillBody {
             return;
         };
         let body: Bytes = std::mem::take(&mut self.buffer).concat().into();
-        let vary = pending
-            .policy
-            .vary
-            .iter()
-            .map(|name| (name.clone(), joined(&pending.request, name)))
-            .collect();
         let entry = Arc::new(Entry {
             status: pending.status,
             headers: pending.headers,
             body,
-            vary,
+            vary: pending.vary,
             stored: Instant::now(),
             initial_age: pending.policy.initial_age,
             fresh_for: pending.policy.fresh_for,
             stale_if_error: pending.policy.stale_if_error,
             shared_with_auth: pending.policy.shared_with_auth,
         });
-        pending.cache.put(&pending.key, entry, &pending.request);
+        pending.cache.put(&pending.key, entry);
     }
 }
 
@@ -706,14 +859,15 @@ impl Drop for FillBody {
     }
 }
 
-impl hyper::body::Body for FillBody {
+impl wafi_http_types::body::Body for FillBody {
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = wafi_http::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
+    ) -> std::task::Poll<Option<Result<wafi_http_types::body::Frame<Bytes>, wafi_http::Error>>>
+    {
         use std::task::Poll;
         let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         match &polled {
@@ -747,7 +901,7 @@ impl hyper::body::Body for FillBody {
         self.inner.is_end_stream()
     }
 
-    fn size_hint(&self) -> hyper::body::SizeHint {
+    fn size_hint(&self) -> wafi_http_types::body::SizeHint {
         self.inner.size_hint()
     }
 }
@@ -790,5 +944,495 @@ mod tests {
         );
         v.insert(header::VARY, "*".parse().unwrap());
         assert!(vary_names(&v).is_none());
+    }
+
+    fn test_cache() -> Arc<Cache> {
+        let reg = wafi_common::metrics::Registry::new();
+        let lookups = wafi_common::metrics::IntCounterVec::new(
+            wafi_common::metrics::Opts::new("test_cache_lookups", "lookups"),
+            &["site", "result"],
+        )
+        .unwrap();
+        let bytes = wafi_common::metrics::IntGauge::new("test_cache_bytes", "bytes").unwrap();
+        let _ = reg.register(Box::new(lookups.clone()));
+        let _ = reg.register(Box::new(bytes.clone()));
+        Arc::new(Cache::new(
+            &crate::config::Cache {
+                max_bytes: 1 << 20,
+                max_entry_bytes: 1 << 16,
+                default_ttl_secs: 0,
+                stale_if_error_secs: 0,
+                honor_client_no_cache: false,
+                lock_timeout_ms: 0,
+            },
+            "test",
+            lookups,
+            bytes,
+        ))
+    }
+
+    fn make_req(uri: &str, headers: &[(&str, &str)]) -> Request {
+        let mut b = wafi_http_types::Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::HOST, "example.test");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn normalized_cache_key_matches_purge_prefix() {
+        let cache = test_cache();
+        for uri in ["/a/../secret", "/%73ecret?x=1", "//secret"] {
+            let resp = cache
+                .serve(make_req(uri, &[]), false, |_| async {
+                    wafi_http_types::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "public, max-age=60")
+                        .body(Body::from("secret-data"))
+                        .unwrap()
+                })
+                .await;
+            let _ = wafi_http_types::body::util::BodyExt::collect(resp.into_body()).await;
+        }
+        // Canonical path hits immediately before purge.
+        let hit = cache
+            .serve(make_req("/secret", &[]), false, |_| async {
+                panic!("should hit normalized cache key");
+            })
+            .await;
+        assert!(
+            hit.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("hit")
+        );
+        // Purging /secret evicts all non-canonical spellings too.
+        cache.purge(Some("/secret"));
+        for uri in ["/secret", "/a/../secret", "/%73ecret?x=1"] {
+            let miss = cache
+                .serve(make_req(uri, &[]), false, |_| async {
+                    wafi_http_types::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("fresh"))
+                        .unwrap()
+                })
+                .await;
+            assert!(
+                miss.headers()["cache-status"]
+                    .to_str()
+                    .unwrap()
+                    .contains("fwd=miss"),
+                "URI {uri} survived purge"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_304_merges_multi_headers_evicts_private_and_updates_vary() {
+        let cache = test_cache();
+        // Prime an immediately stale entry (max-age=0 with ETag).
+        let first = cache
+            .serve(make_req("/doc", &[("x-tenant", "a")]), false, |_| async {
+                wafi_http_types::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ETAG, "\"v1\"")
+                    .header(header::CACHE_CONTROL, "public, max-age=0")
+                    .body(Body::from("body-a"))
+                    .unwrap()
+            })
+            .await;
+        let _ = wafi_http_types::body::util::BodyExt::collect(first.into_body()).await;
+
+        // 304 adds Vary: X-Tenant and extends TTL.
+        let reval = cache
+            .serve(make_req("/doc", &[("x-tenant", "a")]), false, |_| async {
+                wafi_http_types::Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::CACHE_CONTROL, "public, max-age=60")
+                    .header(header::VARY, "X-Tenant")
+                    .body(Body::empty())
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(reval.status(), StatusCode::OK);
+
+        // Tenant B must NOT hit Tenant A's refreshed entry after Vary updated.
+        let tenant_b = cache
+            .serve(make_req("/doc", &[("x-tenant", "b")]), false, |_| async {
+                wafi_http_types::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::from("body-b"))
+                    .unwrap()
+            })
+            .await;
+        assert!(
+            tenant_b.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("fwd=miss")
+        );
+
+        // Now prime a stale entry and revalidate with multi-header Cache-Control: private.
+        let stale = cache
+            .serve(make_req("/priv", &[]), false, |_| async {
+                wafi_http_types::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ETAG, "\"p1\"")
+                    .header(header::CACHE_CONTROL, "public, max-age=0")
+                    .body(Body::from("was-public"))
+                    .unwrap()
+            })
+            .await;
+        let _ = wafi_http_types::body::util::BodyExt::collect(stale.into_body()).await;
+
+        let reval_priv = cache
+            .serve(make_req("/priv", &[]), false, |_| async {
+                wafi_http_types::Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::CACHE_CONTROL, "max-age=60")
+                    .header(header::CACHE_CONTROL, "private")
+                    .body(Body::empty())
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(reval_priv.status(), StatusCode::OK);
+
+        // Entry must have been evicted so the next caller misses.
+        let after = cache
+            .serve(make_req("/priv", &[]), false, |_| async {
+                wafi_http_types::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::from("now-private"))
+                    .unwrap()
+            })
+            .await;
+        assert!(
+            after.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("fwd=miss")
+        );
+    }
+
+    #[tokio::test]
+    async fn pass7_wave7a2_7a3_cache_key_encoding_purge_and_upgrade_bypass() {
+        let k_encoded_q = Cache::cache_key(
+            "example.test",
+            &"/a%3Fb".parse::<wafi_http_types::Uri>().unwrap(),
+        );
+        let k_real_q = Cache::cache_key(
+            "example.test",
+            &"/a?b".parse::<wafi_http_types::Uri>().unwrap(),
+        );
+        assert_ne!(
+            k_encoded_q, k_real_q,
+            "percent-encoded '?' in path must not collide with real query string"
+        );
+        let k_pct = Cache::cache_key(
+            "example.test",
+            &"/a%252Fb".parse::<wafi_http_types::Uri>().unwrap(),
+        );
+        let k_slash = Cache::cache_key(
+            "example.test",
+            &"/a%2Fb".parse::<wafi_http_types::Uri>().unwrap(),
+        );
+        assert_ne!(k_pct, k_slash, "double-encoded percent must stay distinct");
+
+        let cache = test_cache();
+
+        // Populate /a and /b; drain bodies so tee stream commits entries.
+        for path in ["/a", "/b"] {
+            let req = wafi_http_types::Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(header::HOST, "site.test")
+                .body(Body::empty())
+                .unwrap();
+            let resp = cache
+                .serve(req, false, |_| async {
+                    wafi_http_types::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "public, max-age=60")
+                        .body(Body::from(path))
+                        .unwrap()
+                })
+                .await;
+            let _ = wafi_http::body::to_bytes(resp.into_body(), 1024)
+                .await
+                .unwrap();
+        }
+        cache.purge(Some("/a"));
+        let check_a = cache
+            .serve(
+                wafi_http_types::Request::builder()
+                    .method(Method::GET)
+                    .uri("/a")
+                    .header(header::HOST, "site.test")
+                    .body(Body::empty())
+                    .unwrap(),
+                false,
+                |_| async {
+                    wafi_http_types::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("fresh-a"))
+                        .unwrap()
+                },
+            )
+            .await;
+        assert!(
+            check_a.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("fwd=miss")
+        );
+        let check_b = cache
+            .serve(
+                wafi_http_types::Request::builder()
+                    .method(Method::GET)
+                    .uri("/b")
+                    .header(header::HOST, "site.test")
+                    .body(Body::empty())
+                    .unwrap(),
+                false,
+                |_| async {
+                    wafi_http_types::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("should-not-be-called"))
+                        .unwrap()
+                },
+            )
+            .await;
+        assert!(
+            check_b.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("hit")
+        );
+
+        // Upgrade requests must never hit or populate the cache.
+        let ws_req = || {
+            wafi_http_types::Request::builder()
+                .method(Method::GET)
+                .uri("/ws")
+                .header(header::HOST, "site.test")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let r1 = cache
+            .serve(ws_req(), false, |_| async {
+                wafi_http_types::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CACHE_CONTROL, "public, max-age=60")
+                    .body(Body::from("v1"))
+                    .unwrap()
+            })
+            .await;
+        assert!(r1.headers().get("cache-status").is_none());
+        assert_eq!(
+            wafi_http::body::to_bytes(r1.into_body(), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"v1"
+        );
+        let r2 = cache
+            .serve(ws_req(), false, |_| async {
+                wafi_http_types::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CACHE_CONTROL, "public, max-age=60")
+                    .body(Body::from("v2"))
+                    .unwrap()
+            })
+            .await;
+        assert!(r2.headers().get("cache-status").is_none());
+        assert_eq!(
+            wafi_http::body::to_bytes(r2.into_body(), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"v2"
+        );
+        let normal_ws = cache
+            .serve(
+                wafi_http_types::Request::builder()
+                    .method(Method::GET)
+                    .uri("/ws")
+                    .header(header::HOST, "site.test")
+                    .body(Body::empty())
+                    .unwrap(),
+                false,
+                |_| async {
+                    wafi_http_types::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("v3"))
+                        .unwrap()
+                },
+            )
+            .await;
+        assert!(
+            normal_ws.headers()["cache-status"]
+                .to_str()
+                .unwrap()
+                .contains("fwd=miss")
+        );
+    }
+
+    #[tokio::test]
+    async fn pass13_cache_lock_slot_reclaimed_on_waiter_timeout() {
+        let cfg = crate::config::Cache {
+            max_bytes: 1024 * 1024,
+            max_entry_bytes: 64 * 1024,
+            default_ttl_secs: 60,
+            stale_if_error_secs: 0,
+            lock_timeout_ms: 25,
+            honor_client_no_cache: false,
+        };
+        let lookups = wafi_common::metrics::IntCounterVec::new(
+            wafi_common::metrics::Opts::new("cache_lock_test_lookups", "-"),
+            &["site", "result"],
+        )
+        .unwrap();
+        let bytes = wafi_common::metrics::IntGauge::new("cache_lock_test_bytes", "-").unwrap();
+        let cache = Arc::new(Cache::new(&cfg, "t", lookups, bytes));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let c1 = cache.clone();
+        let h1 = tokio::spawn(async move {
+            let req = wafi_http_types::Request::builder()
+                .method(Method::GET)
+                .uri("/slow")
+                .header(header::HOST, "site.test")
+                .body(Body::empty())
+                .unwrap();
+            let resp = c1
+                .serve(req, false, |_| async move {
+                    let _ = rx.await;
+                    wafi_http_types::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("done"))
+                        .unwrap()
+                })
+                .await;
+            let _ = wafi_http::body::to_bytes(resp.into_body(), 1024).await;
+        });
+
+        // Give h1 time to acquire the lock, then launch a waiter that times out.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let c2 = cache.clone();
+        let h2 = tokio::spawn(async move {
+            let req = wafi_http_types::Request::builder()
+                .method(Method::GET)
+                .uri("/slow")
+                .header(header::HOST, "site.test")
+                .body(Body::empty())
+                .unwrap();
+            let resp = c2
+                .serve(req, false, |_| async {
+                    wafi_http_types::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("waiter"))
+                        .unwrap()
+                })
+                .await;
+            let _ = wafi_http::body::to_bytes(resp.into_body(), 1024).await;
+        });
+
+        let _ = tx.send(());
+        h1.await.unwrap();
+        h2.await.unwrap();
+        assert_eq!(
+            cache.locks.len(),
+            0,
+            "collapsing lock ShardedMap must not leak entries after timeout/completion"
+        );
+    }
+
+    #[test]
+    fn stored_headers_and_vary_detach_shared_bytes_slab_and_account_weight() {
+        // Simulate a 32 KiB wire-header slab containing client credentials +
+        // padding + a 4-byte Vary value (`gzip`) and a small response header.
+        let mut slab_vec = Vec::with_capacity(32 * 1024);
+        slab_vec.extend_from_slice(b"Bearer TOP_SECRET_TOKEN_XYZ ");
+        slab_vec.extend_from_slice(b"gzip");
+        let gzip_off = b"Bearer TOP_SECRET_TOKEN_XYZ ".len();
+        let pad_len = 32 * 1024 - slab_vec.len() - 10;
+        slab_vec.resize(slab_vec.len() + pad_len, b'P');
+        let ct_off = slab_vec.len();
+        slab_vec.extend_from_slice(b"text/plain");
+        let slab = Bytes::from(slab_vec);
+        let slab_start = slab.as_ptr() as usize;
+        let slab_end = slab_start + slab.len();
+
+        let shared_gzip =
+            HeaderValue::from_maybe_shared(slab.slice(gzip_off..gzip_off + 4)).unwrap();
+        let shared_ct = HeaderValue::from_maybe_shared(slab.slice(ct_off..ct_off + 10)).unwrap();
+
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(header::ACCEPT_ENCODING, shared_gzip);
+        let detached_vary = joined_detached(&req_headers, &header::ACCEPT_ENCODING).unwrap();
+        assert_eq!(detached_vary, "gzip");
+        let vary_ptr = detached_vary.as_bytes().as_ptr() as usize;
+        assert!(
+            !(vary_ptr >= slab_start && vary_ptr < slab_end),
+            "Entry.vary HeaderValue must be detached from the shared request Bytes slab"
+        );
+
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(header::CONTENT_TYPE, shared_ct);
+        let stored = stored_headers(&resp_headers);
+        let stored_ct = stored.get(header::CONTENT_TYPE).unwrap();
+        assert_eq!(stored_ct, "text/plain");
+        let ct_ptr = stored_ct.as_bytes().as_ptr() as usize;
+        assert!(
+            !(ct_ptr >= slab_start && ct_ptr < slab_end),
+            "Entry.headers HeaderValue must be detached from the shared response Bytes slab"
+        );
+
+        // Entry::weight must include `vary` key+value bytes.
+        let empty_vary_entry = Entry {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            vary: Vec::new(),
+            stored: Instant::now(),
+            initial_age: Duration::ZERO,
+            fresh_for: Duration::from_secs(60),
+            stale_if_error: Duration::ZERO,
+            shared_with_auth: false,
+        };
+        let large_vary_val = HeaderValue::from_bytes(&vec![b'x'; 2048]).unwrap();
+        let with_vary_entry = Entry {
+            vary: vec![(
+                HeaderName::from_static("x-custom-vary"),
+                Some(large_vary_val),
+            )],
+            ..Entry {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+                vary: Vec::new(),
+                stored: Instant::now(),
+                initial_age: Duration::ZERO,
+                fresh_for: Duration::from_secs(60),
+                stale_if_error: Duration::ZERO,
+                shared_with_auth: false,
+            }
+        };
+        assert_eq!(
+            with_vary_entry.weight() - empty_vary_entry.weight(),
+            ("x-custom-vary".len() + 2048) as u64
+        );
     }
 }

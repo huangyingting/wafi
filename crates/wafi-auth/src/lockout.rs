@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use wafi_common::sharded::ShardedMap;
 use wafi_core::security::ipset::client_key;
 
 use crate::config::AuthLockout;
@@ -11,7 +11,7 @@ use crate::config::AuthLockout;
 /// Counts failed authentications per client IP and blocks noisy sources.
 pub struct AuthLockoutTracker {
     config: AuthLockout,
-    entries: DashMap<IpAddr, LockoutEntry>,
+    entries: ShardedMap<IpAddr, LockoutEntry>,
 }
 
 #[derive(Clone, Copy)]
@@ -25,7 +25,7 @@ impl AuthLockoutTracker {
     pub fn new(config: AuthLockout) -> Self {
         Self {
             config,
-            entries: DashMap::new(),
+            entries: ShardedMap::new(),
         }
     }
 
@@ -53,7 +53,9 @@ impl AuthLockoutTracker {
         if entry.failures >= self.config.max_failures
             && entry.blocked_until.is_none_or(|u| u <= now)
         {
-            entry.blocked_until = Some(now + Duration::from_secs(self.config.block_secs));
+            entry.blocked_until = now
+                .checked_add(Duration::from_secs(self.config.block_secs))
+                .or_else(|| now.checked_add(Duration::from_secs(365 * 86_400)));
             return true;
         }
         false
@@ -86,5 +88,17 @@ mod tests {
         assert!(tracker.record_failure(ip));
         assert!(tracker.is_blocked(ip));
         assert!(!tracker.is_blocked("203.0.113.10".parse().unwrap()));
+    }
+
+    #[test]
+    fn huge_block_secs_does_not_panic() {
+        let tracker = AuthLockoutTracker::new(AuthLockout {
+            max_failures: 1,
+            window_secs: 60,
+            block_secs: u64::MAX,
+        });
+        let ip: IpAddr = "203.0.113.11".parse().unwrap();
+        assert!(tracker.record_failure(ip));
+        assert!(tracker.is_blocked(ip));
     }
 }

@@ -223,6 +223,28 @@ pub struct RuleMessage {
     /// messages is for the audit log (`AuditLog::saveIfRelevant`,
     /// `src/audit_log/audit_log.cc`).
     pub no_audit_log: bool,
+    /// Where the rule is (its phase and place), for the audit log.
+    pub(crate) rule_at: RulePlace,
+}
+
+/// Where a message's rule is in its rule set: what the audit log reads of
+/// it. Not part of what a message says, so messages compare and print
+/// without it (the same rule's place differs between rule sets).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RulePlace(pub(crate) Option<(Phase, usize)>);
+
+impl PartialEq for RulePlace {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for RulePlace {}
+
+impl std::fmt::Debug for RulePlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("_")
+    }
 }
 
 impl RuleMessage {
@@ -275,7 +297,7 @@ impl RuleMessage {
 
 /// v3's `utils::string::limitTo`: the first `amount` bytes, and
 /// ` (N characters omitted)` for the N bytes after them.
-fn limit_to(amount: usize, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn limit_to(amount: usize, bytes: &[u8]) -> Vec<u8> {
     if bytes.len() <= amount {
         return bytes.to_vec();
     }
@@ -286,7 +308,7 @@ fn limit_to(amount: usize, bytes: &[u8]) -> Vec<u8> {
 
 /// v3's `utils::string::toHexIfNeeded`: a byte below 0x20 or above 0x7e is
 /// `\xHH`, and with `escape_spec` so are `"` and `\`. The result is ASCII.
-fn to_hex_if_needed(bytes: &[u8], escape_spec: bool) -> String {
+pub(crate) fn to_hex_if_needed(bytes: &[u8], escape_spec: bool) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         if !(0x20..=0x7e).contains(&b) || (escape_spec && (b == b'"' || b == b'\\')) {
@@ -315,6 +337,7 @@ mod tests {
             accuracy: None,
             tags: vec!["a\"b".into()],
             no_audit_log: false,
+            rule_at: RulePlace::default(),
         };
         assert_eq!(
             m.log_line(),
@@ -336,6 +359,7 @@ mod tests {
             accuracy: None,
             tags: Vec::new(),
             no_audit_log: false,
+            rule_at: RulePlace::default(),
         };
         assert!(m.log_line().contains(&format!(
             "[data \"{} (50 characters omitted)\"]",

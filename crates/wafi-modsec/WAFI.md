@@ -33,6 +33,7 @@ CRS release needs engine work; then check the release in the gateway with
 | `CRS_CONFORMANCE_REPORT=1` makes the corpus test report without asserting the pinned count; `CRS_CONFORMANCE_LIST=1` lists every failing case | Measure other CRS releases (`scripts/crs-conformance.sh <ref>`) |
 | `REQBODY_PROCESSOR` is set from Content-Type (MULTIPART, URLENCODED) when request headers are processed, and by `ctl:requestBodyProcessor` as soon as the action runs | As libmodsecurity v3; CRS 920400 tests it in phase 1 |
 | `SecRequestBodyVariable Always\|Processor` (default `Always`); `ctl:forceRequestBodyVariable` honoured | `Processor` is ModSecurity v2's `REQUEST_BODY` (form bodies, or forced for unknown types), which CRS assumes; `REQBODY_PROCESSOR` is then empty rather than absent without a processor, so CRS 901340 can force it |
+| `SecRequestBodyUnknownArgs On\|Off` (default `On`) | `On` parses a body no processor takes (`text/plain`, no Content-Type) as a form into `ARGS`, fail-closed; `Off` leaves `ARGS` empty, as v3 |
 | `SecJsonArgNames V3\|V2` (default `V3`) | `V2` names JSON arguments as ModSecurity v2 (`a.b`, `list.list`), which CRS assumes |
 
 ## Conformance

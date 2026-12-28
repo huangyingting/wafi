@@ -12,17 +12,10 @@ use wafi_core::security::shared::RedisConfig;
 use wafi_core::{App, admin_router, public_router};
 use wafi_gateway::{Settings, build};
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -82,7 +75,9 @@ async fn instance_on(
         },
         ..Config::default()
     };
-    let gw = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+    let mut settings = Settings::new(config, KeyStore::from_entries(vec![]));
+    settings.admin_token = "admin".into();
+    let gw = build(settings).unwrap();
     gw.spawn_tasks();
     Instance {
         url: format!("http://{}", serve(public_router(gw.clone())).await),
@@ -97,7 +92,7 @@ async fn instances_share_rate_limits_and_bans() {
         eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("wafi-shared-{}", fastrand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-shared");
     std::fs::create_dir_all(&dir).unwrap();
     let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
         std::fs::write(dir.join("redis.pass"), p).unwrap();
@@ -113,10 +108,10 @@ async fn instances_share_rate_limits_and_bans() {
         password_file,
         managed_identity_object_id: None,
         managed_identity_client_id: None,
-        key_prefix: format!("wafi-test-{}:", fastrand::u64(..)),
+        key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
     };
-    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let a = instance(&dir, "a", &redis, upstream).await;
     let b = instance(&dir, "b", &redis, upstream).await;
     let http = reqwest::Client::new();
@@ -152,7 +147,7 @@ async fn instances_share_rate_limits_and_bans() {
     let banned = http
         .put(format!("{}/admin/v1/security/bans/203.0.113.66", a.admin))
         .bearer_auth("admin")
-        .json(&serde_json::json!({"secs": 300, "reason": "shared"}))
+        .json(&wafi_common::json!({"secs": 300, "reason": "shared"}))
         .send()
         .await
         .unwrap();
@@ -226,7 +221,7 @@ async fn instances_share_reputation_and_enforcement() {
         eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("wafi-shared-rep-{}", fastrand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-shared-rep");
     std::fs::create_dir_all(&dir).unwrap();
     let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
         std::fs::write(dir.join("redis.pass"), p).unwrap();
@@ -259,10 +254,10 @@ connections_per_second = 5
         password_file,
         managed_identity_object_id: None,
         managed_identity_client_id: None,
-        key_prefix: format!("wafi-test-{}:", fastrand::u64(..)),
+        key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
     };
-    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let a = instance(&dir, "a", &redis, upstream).await;
     let b = instance(&dir, "b", &redis, upstream).await;
     // Let both subscribe before anything happens.
@@ -273,16 +268,18 @@ connections_per_second = 5
             .header("x-forwarded-for", ip)
             .send()
     };
-    let admin =
-        |method: reqwest::Method, base: &str, path: &str, body: Option<serde_json::Value>| {
-            let mut req = http
-                .request(method, format!("{base}{path}"))
-                .bearer_auth("admin");
-            if let Some(body) = body {
-                req = req.json(&body);
-            }
-            req.send()
-        };
+    let admin = |method: reqwest::Method,
+                 base: &str,
+                 path: &str,
+                 body: Option<wafi_common::json::Value>| {
+        let mut req = http
+            .request(method, format!("{base}{path}"))
+            .bearer_auth("admin");
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        req.send()
+    };
     let ip = "198.51.100.40";
     // Ten points on each instance: one score of 20 in Redis.
     assert_eq!(get(&a.url, "/attack", ip).await.unwrap().status(), 403);
@@ -319,7 +316,7 @@ connections_per_second = 5
         reqwest::Method::PUT,
         &a.admin,
         "/admin/v1/security/bans/203.0.113.9",
-        Some(serde_json::json!({"secs": 300, "prefix_len": 24})),
+        Some(wafi_common::json!({"secs": 300, "prefix_len": 24})),
     )
     .await
     .unwrap();
@@ -356,7 +353,7 @@ connections_per_second = 5
         reqwest::Method::PUT,
         &b.admin,
         "/admin/v1/security/under_attack",
-        Some(serde_json::json!({"secs": 300})),
+        Some(wafi_common::json!({"secs": 300})),
     )
     .await
     .unwrap();
@@ -382,7 +379,7 @@ connections_per_second = 5
         reqwest::Method::POST,
         &a.admin,
         "/admin/v1/security/patches",
-        Some(serde_json::json!({"id": "shared-patch", "mode": "block", "when": {"path": ["/patched"]}})),
+        Some(wafi_common::json!({"id": "shared-patch", "mode": "block", "when": {"path": ["/patched"]}})),
     )
     .await
     .unwrap();
@@ -434,7 +431,7 @@ connections_per_second = 5
 
 #[tokio::test]
 async fn redis_outage_falls_back_to_local_state() {
-    let dir = std::env::temp_dir().join(format!("wafi-shared-down-{}", fastrand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-shared-down");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("policy.toml"),
@@ -449,7 +446,7 @@ async fn redis_outage_falls_back_to_local_state() {
         key_prefix: "wafi:".into(),
         timeout_ms: 200,
     };
-    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let a = instance(&dir, "a", &redis, upstream).await;
     let http = reqwest::Client::new();
     let mut statuses = Vec::new();
@@ -486,7 +483,7 @@ async fn policies_reach_canaries_first_then_everyone() {
         eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("wafi-shared-policy-{}", fastrand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-shared-policy");
     std::fs::create_dir_all(&dir).unwrap();
     let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
         std::fs::write(dir.join("redis.pass"), p).unwrap();
@@ -497,14 +494,14 @@ async fn policies_reach_canaries_first_then_everyone() {
         password_file,
         managed_identity_object_id: None,
         managed_identity_client_id: None,
-        key_prefix: format!("wafi-test-{}:", fastrand::u64(..)),
+        key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
     };
     // Each instance has its own policy file (as on separate machines).
     for name in ["stable", "canary"] {
         std::fs::write(dir.join(format!("{name}.toml")), "").unwrap();
     }
-    let upstream = serve(axum::Router::new().fallback(|| async { "ok" })).await;
+    let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let stable = instance_on(
         &dir,
         "s",
@@ -552,7 +549,7 @@ async fn policies_reach_canaries_first_then_everyone() {
         .await
         .unwrap();
     assert_eq!(published.status(), 200);
-    let body: serde_json::Value = published.json().await.unwrap();
+    let body: wafi_common::json::Value = published.json().await.unwrap();
     assert_eq!(body["applied_here"], false, "a stable instance waits");
     eventually("the canary version", || async {
         status(&canary.url).await == 403
@@ -574,7 +571,7 @@ async fn policies_reach_canaries_first_then_everyone() {
     .await;
 
     // Both report version 1.
-    let mut nodes = serde_json::Value::Null;
+    let mut nodes = wafi_common::json::Value::Null;
     for _ in 0..50 {
         nodes = http
             .get(format!("{}/admin/v1/security/policy/status", stable.admin))

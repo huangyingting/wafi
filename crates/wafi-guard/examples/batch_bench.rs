@@ -17,7 +17,7 @@ fn main() -> anyhow::Result<()> {
     let classifier = wafi_guard::Classifier::load(&dir, "INJECTION", options)?;
     let texts: Vec<String> = std::io::stdin()
         .lines()
-        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .map(|l| wafi_common::json::from_str(&l.unwrap()).unwrap())
         .collect();
     let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
     classifier.score_batch(&texts[..4])?;

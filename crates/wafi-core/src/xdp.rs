@@ -24,7 +24,7 @@ use aya::programs::{Xdp, XdpMode};
 
 use crate::config::{Config, XdpAttach};
 use crate::security::ipset::IpSet;
-use serde_json::json;
+use wafi_common::json;
 
 static OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/xdp_guard.o"));
 
@@ -74,7 +74,7 @@ unsafe impl aya::Pod for ThrottleRate {}
 /// The source key of a throttled client's network (`a.b.c.d/32` or an
 /// IPv6 /64).
 fn source_of(cidr: &str) -> Option<Source> {
-    let net: ipnet::IpNet = cidr.parse().ok()?;
+    let net: wafi_common::cidr::IpNet = cidr.parse().ok()?;
     let mut addr = [0u8; 16];
     match net.addr() {
         IpAddr::V4(v4) => {
@@ -103,7 +103,7 @@ struct Enforcement {
     syn_factor: f64,
 }
 
-fn parse_enforcement(body: &serde_json::Value) -> Enforcement {
+fn parse_enforcement(body: &wafi_common::json::Value) -> Enforcement {
     let mut bans = Prefixes::default();
     for cidr in body["bans"]
         .as_array()
@@ -111,7 +111,7 @@ fn parse_enforcement(body: &serde_json::Value) -> Enforcement {
         .flatten()
         .filter_map(|c| c.as_str())
     {
-        if let Ok(net) = cidr.parse::<ipnet::IpNet>() {
+        if let Ok(net) = cidr.parse::<wafi_common::cidr::IpNet>() {
             add(&mut bans, net);
         }
     }
@@ -139,7 +139,7 @@ fn parse_enforcement(body: &serde_json::Value) -> Enforcement {
 #[derive(Debug)]
 enum Streamed {
     Snapshot(Enforcement),
-    Change(serde_json::Value),
+    Change(wafi_common::json::Value),
     Down,
 }
 
@@ -212,20 +212,20 @@ impl<const N: usize> Table<N> {
 type Prefixes = (HashSet<([u8; 4], u32)>, HashSet<([u8; 16], u32)>);
 
 /// One prefix, as [`add`] files it.
-fn one(net: ipnet::IpNet) -> Prefixes {
+fn one(net: wafi_common::cidr::IpNet) -> Prefixes {
     let mut prefixes = Prefixes::default();
     add(&mut prefixes, net);
     prefixes
 }
 
-fn add(prefixes: &mut Prefixes, net: ipnet::IpNet) {
+fn add(prefixes: &mut Prefixes, net: wafi_common::cidr::IpNet) {
     match net {
-        ipnet::IpNet::V4(n) => {
+        wafi_common::cidr::IpNet::V4(n) => {
             prefixes
                 .0
                 .insert((n.network().octets(), n.prefix_len() as u32));
         }
-        ipnet::IpNet::V6(n) => match n.network().to_ipv4_mapped() {
+        wafi_common::cidr::IpNet::V6(n) => match n.network().to_ipv4_mapped() {
             // IPv4-mapped entries match IPv4 packets.
             Some(v4) if n.prefix_len() >= 96 => {
                 prefixes.0.insert((v4.octets(), n.prefix_len() as u32 - 96));
@@ -249,13 +249,13 @@ fn set_prefixes(set: &IpSet) -> Prefixes {
 
 /// Reads bans and IP sets from the gateway's admin API.
 struct Gateway {
-    http: reqwest::Client,
+    http: wafi_http::client::Client,
     base: String,
     token: String,
 }
 
 impl Gateway {
-    async fn get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+    async fn get(&self, path: &str) -> anyhow::Result<wafi_common::json::Value> {
         Ok(self
             .http
             .get(format!("{}{path}", self.base))
@@ -279,7 +279,7 @@ impl Gateway {
     /// Follow the gateway's enforcement stream, reconnecting with backoff;
     /// `Down` whenever it breaks.
     async fn follow(self: std::sync::Arc<Self>, out: tokio::sync::mpsc::Sender<Streamed>) {
-        use futures_util::StreamExt;
+        use wafi_common::future::StreamExt;
         let mut backoff = Duration::from_secs(1);
         loop {
             let response = self
@@ -305,7 +305,8 @@ impl Gateway {
                             let line: String = buffer.drain(..=end).collect();
                             let line = line.trim_end_matches(['\r', '\n']);
                             if line.is_empty() {
-                                let parsed = serde_json::from_str::<serde_json::Value>(&data);
+                                let parsed =
+                                    wafi_common::json::from_str::<wafi_common::json::Value>(&data);
                                 let item = match (event.as_str(), parsed) {
                                     ("snapshot", Ok(v)) => {
                                         Some(Streamed::Snapshot(parse_enforcement(&v)))
@@ -623,7 +624,7 @@ pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
         .trim()
         .to_string();
     let gateway = std::sync::Arc::new(Gateway {
-        http: reqwest::Client::builder().no_proxy().build()?,
+        http: wafi_http::client::Client::builder().no_proxy().build()?,
         base: format!("http://{}", config.admin_listen),
         token,
     });
@@ -804,7 +805,7 @@ pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
                 "deny_entries": deny.0.len() + deny.1.len(),
                 "allow_entries": current.allowed.0.len() + current.allowed.1.len(),
                 "throttle_entries": kernel.throttled.len(),
-                "counters": totals.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+                "counters": totals.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<wafi_common::json::Map>(),
             });
             if let Err(e) = write_stats(&xdp.stats_file, &state) {
                 tracing::debug!(error = %format!("{e:#}"), "could not write the XDP statistics file");
@@ -847,12 +848,12 @@ fn apply_change(
     enforced: &mut Enforcement,
     listed: &Prefixes,
     current: &Applied,
-    change: &serde_json::Value,
+    change: &wafi_common::json::Value,
 ) -> anyhow::Result<()> {
     let cidr = || {
         change["cidr"]
             .as_str()
-            .and_then(|c| c.parse::<ipnet::IpNet>().ok())
+            .and_then(|c| c.parse::<wafi_common::cidr::IpNet>().ok())
     };
     match change["type"].as_str() {
         Some("ban") => {
@@ -912,12 +913,12 @@ fn apply_change(
 }
 
 /// The statistics file, replaced whole (readable by the gateway).
-fn write_stats(path: &std::path::Path, state: &serde_json::Value) -> anyhow::Result<()> {
+fn write_stats(path: &std::path::Path, state: &wafi_common::json::Value) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(state)?)?;
+    std::fs::write(&tmp, wafi_common::json::to_vec(state)?)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -928,7 +929,7 @@ pub fn metrics(path: &std::path::Path) -> String {
     let Ok(text) = std::fs::read_to_string(path) else {
         return String::new();
     };
-    let Ok(state) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(state) = wafi_common::json::from_str::<wafi_common::json::Value>(&text) else {
         return String::new();
     };
     let age = wafi_common::util::unix_now() - state["updated"].as_f64().unwrap_or(0.0);
@@ -1020,7 +1021,7 @@ mod tests {
 
     #[test]
     fn metrics_from_the_statistics_file() {
-        let path = std::env::temp_dir().join(format!("wafi-xdp-stats-{}.json", std::process::id()));
+        let path = wafi_common::scratch::Scratch::file("wafi-xdp-stats", "json");
         assert_eq!(metrics(&path), "", "no file, no metrics");
         let state = |updated: f64| {
             json!({"updated": updated, "mode": "native", "deny_entries": 1717, "allow_entries": 3,

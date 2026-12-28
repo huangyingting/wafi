@@ -20,15 +20,14 @@ pub struct Persisted {
 impl Persisted {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         match std::fs::read(path) {
-            Ok(raw) => {
-                serde_json::from_slice(&raw).with_context(|| format!("parsing {}", path.display()))
-            }
+            Ok(raw) => wafi_common::json::from_slice(&raw)
+                .with_context(|| format!("parsing {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        wafi_common::util::atomic_write(path, &serde_json::to_vec_pretty(self)?, 0o600)
+        wafi_common::util::atomic_write(path, &wafi_common::json::to_vec_pretty(self)?, 0o600)
     }
 }

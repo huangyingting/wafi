@@ -7,12 +7,10 @@ publish.workspace = true
 
 [dependencies]
 wafi-common.workspace = true
+wafi-http.workspace = true
 anyhow.workspace = true
-axum.workspace = true
-clap.workspace = true
-reqwest.workspace = true
+wafi-http-types.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true

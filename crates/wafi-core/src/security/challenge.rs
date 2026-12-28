@@ -11,7 +11,7 @@ use std::path::Path;
 
 use aws_lc_rs::hmac;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use wafi_common::sha256::Sha256;
 
 /// Where solutions are posted (handled by the gateway on every host).
 pub const PATH: &str = "/.wafi/challenge";
@@ -61,7 +61,7 @@ fn binding(ip: IpAddr, user_agent: &str) -> String {
             format!("{:x}:{:x}:{:x}:{:x}", s[0], s[1], s[2], s[3])
         }
     };
-    let ua = hex::encode(&Sha256::digest(user_agent.as_bytes())[..8]);
+    let ua = wafi_common::hex::encode(&Sha256::digest(user_agent.as_bytes())[..8]);
     format!("{network}|{ua}")
 }
 
@@ -80,7 +80,7 @@ impl Challenger {
             let path = dir.join("challenge.key");
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    let bytes = hex::decode(text.trim())?;
+                    let bytes = wafi_common::hex::decode(text.trim())?;
                     anyhow::ensure!(
                         bytes.len() == 32,
                         "{} is not a 32-byte hex key",
@@ -90,7 +90,11 @@ impl Challenger {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?;
-                    wafi_common::util::atomic_write(&path, hex::encode(secret).as_bytes(), 0o600)?;
+                    wafi_common::util::atomic_write(
+                        &path,
+                        wafi_common::hex::encode(secret).as_bytes(),
+                        0o600,
+                    )?;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -103,7 +107,7 @@ impl Challenger {
     }
 
     fn sign(&self, message: &str) -> String {
-        hex::encode(&hmac::sign(&self.key, message.as_bytes()).as_ref()[..16])
+        wafi_common::hex::encode(&hmac::sign(&self.key, message.as_bytes()).as_ref()[..16])
     }
 
     fn check(&self, message: &str, signature: &str) -> bool {
@@ -114,7 +118,7 @@ impl Challenger {
 
     pub fn issue(&self, ip: IpAddr, user_agent: &str, difficulty: u8, now: u64) -> String {
         let expires = now + TOKEN_TTL;
-        let seed = format!("{:016x}", fastrand::u64(..));
+        let seed = format!("{:016x}", wafi_common::rand::u64(..));
         let sig = self.sign(&format!(
             "c|{expires}|{seed}|{difficulty}|{}",
             binding(ip, user_agent)
@@ -169,9 +173,9 @@ impl Challenger {
 }
 
 /// The clearance cookie's value in a request, if present.
-pub fn cookie_value(headers: &axum::http::HeaderMap) -> Option<&str> {
+pub fn cookie_value(headers: &wafi_http_types::HeaderMap) -> Option<&str> {
     headers
-        .get_all(axum::http::header::COOKIE)
+        .get_all(wafi_http_types::header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
@@ -281,7 +285,7 @@ mod tests {
 
     #[test]
     fn key_persists() {
-        let dir = std::env::temp_dir().join(format!("wafi-challenge-{}", fastrand::u64(..)));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-challenge");
         let a = Challenger::open(Some(&dir)).unwrap();
         let b = Challenger::open(Some(&dir)).unwrap();
         let ip: IpAddr = "2001:db8::1".parse().unwrap();
@@ -296,7 +300,7 @@ mod tests {
 
     #[test]
     fn helpers() {
-        let mut h = axum::http::HeaderMap::new();
+        let mut h = wafi_http_types::HeaderMap::new();
         h.insert(
             "cookie",
             "a=1; wafi_clearance=123.abc; b=2".parse().unwrap(),
@@ -321,7 +325,7 @@ mod tests {
         ];
         let script = format!(
             "{SOLVER_JS}\nconsole.log(JSON.stringify({}.map(wafiH0)))",
-            serde_json::to_string(&inputs).unwrap()
+            wafi_common::json::to_string(&inputs).unwrap()
         );
         let Ok(out) = std::process::Command::new("node")
             .arg("-e")
@@ -331,7 +335,7 @@ mod tests {
             eprintln!("node not installed; skipping");
             return;
         };
-        let js: Vec<u32> = serde_json::from_slice(&out.stdout).expect("node output");
+        let js: Vec<u32> = wafi_common::json::from_slice(&out.stdout).expect("node output");
         let rust: Vec<u32> = inputs
             .iter()
             .map(|s| {

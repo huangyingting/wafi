@@ -1,0 +1,59 @@
+A patch to BlazeHTTP v0.3.0 (Chaitin, github.com/chaitin/blazehttp, GPL-3.0),
+applied to its pinned source by blazehttp.sh: -block <status> (the WAF's block
+status, instead of the probe that finds it) and, with BLAZE_STATUS set, each
+sample's status on stderr. The patched tool is BlazeHTTP's, under its licence.
+
+diff -ru a/cmd/blazehttp/main.go b/cmd/blazehttp/main.go
+--- a/cmd/blazehttp/main.go	2024-07-01 02:49:20.000000000 +0000
++++ b/cmd/blazehttp/main.go	2026-12-27 22:58:12.297334854 +0000
+@@ -28,6 +28,7 @@
+ 	c                 = 10   // default 10 concurrent workers
+ 	mHost             string // modify host header
+ 	requestPerSession bool   // send request per session
++	blockCode         int    // the WAF's block status; 0: found by the probe
+ )
+ 
+ func init() {
+@@ -41,6 +42,7 @@
+ 	flag.IntVar(&timeout, "timeout", 1000, "connection timeout, default 1000 ms")
+ 	flag.StringVar(&mHost, "H", "", "modify host header")
+ 	flag.BoolVar(&requestPerSession, "rps", true, "send request per session")
++	flag.IntVar(&blockCode, "block", 0, "the WAF's block status code (skips the probe that finds it)")
+ 	flag.Parse()
+ 	if url, err := url.Parse(target); err != nil || url.Scheme == "" || url.Host == "" {
+ 		fmt.Println("invalid target url, example: http://chaitin.com:9443")
+@@ -60,7 +62,10 @@
+ 		addr = u.Host
+ 	}
+ 
+-	isWaf, blockStatusCode, err := utils.GetWafBlockStatusCode(target, mHost)
++	isWaf, blockStatusCode, err := true, blockCode, error(nil)
++	if blockCode == 0 {
++		isWaf, blockStatusCode, err = utils.GetWafBlockStatusCode(target, mHost)
++	}
+ 	if err != nil {
+ 		fmt.Println(err)
+ 		os.Exit(1)
+diff -ru a/worker/worker.go b/worker/worker.go
+--- a/worker/worker.go	2024-07-01 02:49:20.000000000 +0000
++++ b/worker/worker.go	2026-12-27 22:58:22.803004633 +0000
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"fmt"
++	"os"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -237,6 +238,11 @@
+ 			}
+ 
+ 			code := rsp.GetStatusCode()
++			// One line a sample on stderr when BLAZE_STATUS is set: the
++			// status it got and its file (which says black or white).
++			if os.Getenv("BLAZE_STATUS") != "" {
++				fmt.Fprintf(os.Stderr, "STATUS %d %s\n", code, filePath)
++			}
+ 			job.Result.StatusCode = code
+ 			if code != w.blockStatusCode {
+ 				job.Result.IsPass = true

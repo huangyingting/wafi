@@ -1,10 +1,9 @@
 //! OpenAI-style error responses.
 
-use axum::Json;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use serde_json::json;
+use wafi_common::json;
 use wafi_core::ext::{Category, ErrorInfo};
+use wafi_http::router::{IntoResponse, Json, Response};
+use wafi_http_types::{HeaderValue, StatusCode, header};
 
 pub fn openai_error(status: StatusCode, kind: &str, code: &str, message: &str) -> Response {
     (

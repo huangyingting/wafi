@@ -5,11 +5,13 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
 
-use axum::http::HeaderMap;
-use serde_json::{Value, json};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::{Config, SiteKind};
 use wafi_core::ext::{Gateway, Product};
 use wafi_core::{App, public_router};
+use wafi_http_types::HeaderMap;
+use wafi_http_types::body::util::BodyExt;
 
 /// The SDK plugin, built once (needs the wasm32-wasip1 target).
 fn sdk_plugin() -> PathBuf {
@@ -47,26 +49,19 @@ fn install() {
     });
 }
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
 /// Echoes what it got: path, headers, body.
 async fn upstream(seen: Arc<Mutex<Vec<Value>>>) -> SocketAddr {
-    let echo = move |uri: axum::http::Uri, headers: HeaderMap, body: String| {
+    let echo = move |uri: wafi_http_types::Uri, headers: HeaderMap, body: String| {
         let seen = seen.clone();
         async move {
-            let h: serde_json::Map<String, Value> = headers
+            let h: wafi_common::json::Map = headers
                 .iter()
                 .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or(""))))
                 .collect();
@@ -75,21 +70,21 @@ async fn upstream(seen: Arc<Mutex<Vec<Value>>>) -> SocketAddr {
             "hello from the upstream"
         }
     };
-    serve(axum::Router::new().fallback(echo)).await
+    serve(wafi_http::router::Router::new().fallback(echo)).await
 }
 
 /// Answers ticket checks: `good` is alice.
 async fn ticket_service() -> SocketAddr {
-    let check = |axum::extract::Query(q): axum::extract::Query<
+    let check = |wafi_http::router::Query(q): wafi_http::router::Query<
         std::collections::HashMap<String, String>,
     >| async move {
         if q.get("ticket").map(String::as_str) == Some("good") {
-            (axum::http::StatusCode::OK, "alice")
+            (wafi_http_types::StatusCode::OK, "alice")
         } else {
-            (axum::http::StatusCode::FORBIDDEN, "no")
+            (wafi_http_types::StatusCode::FORBIDDEN, "no")
         }
     };
-    serve(axum::Router::new().route("/check", axum::routing::get(check))).await
+    serve(wafi_http::router::Router::new().route("/check", wafi_http::router::get(check))).await
 }
 
 struct Gw {
@@ -216,7 +211,7 @@ async fn sdk_plugin_filters_requests_and_responses() {
 /// Sends `data: n` three times, 300 ms apart.
 async fn streaming_upstream() -> SocketAddr {
     let events = || async {
-        let s = futures_util::stream::unfold(0, |i| async move {
+        let s = wafi_common::future::stream::unfold(0, |i| async move {
             if i == 3 {
                 return None;
             }
@@ -228,15 +223,15 @@ async fn streaming_upstream() -> SocketAddr {
         });
         (
             [("content-type", "text/event-stream")],
-            axum::body::Body::from_stream(s),
+            wafi_http::Body::from_stream(s),
         )
     };
-    serve(axum::Router::new().fallback(events)).await
+    serve(wafi_http::router::Router::new().fallback(events)).await
 }
 
 #[tokio::test]
 async fn response_bodies_stream_through_plugins() {
-    use futures_util::StreamExt;
+    use wafi_common::future::StreamExt;
     let section = |mode: &str| {
         format!(
             "[[plugins]]\nname = \"test\"\nfile = \"{}\"\nresponse_body = true\nconfiguration = \"{mode}\"\n",
@@ -326,7 +321,7 @@ fn wat_plugin(on_request_headers: &str) -> String {
 async fn runaway_plugins_are_stopped_and_replaced() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let up = upstream(seen.clone()).await;
-    let dir = std::env::temp_dir().join(format!("wafi-wasm-{}", fastrand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-wasm");
     std::fs::create_dir_all(&dir).unwrap();
     let spin = write_wat(&dir, "spin", &wat_plugin("(loop (br 0)) (i32.const 0)"));
     let grow = write_wat(
@@ -365,7 +360,7 @@ async fn runaway_plugins_are_stopped_and_replaced() {
 #[test]
 fn plugins_are_checked_before_serving() {
     install();
-    let dir = std::env::temp_dir().join(format!("wafi-wasm-{}", fastrand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-wasm");
     std::fs::create_dir_all(&dir).unwrap();
     let ok = write_wat(&dir, "ok", &wat_plugin("(i32.const 0)"));
     let plugin = |extra: &str| -> wafi_wasm::PluginConfig {
@@ -421,13 +416,20 @@ async fn grpc_server() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
+        let (_drain_tx, drain_rx) = tokio::sync::watch::channel(false);
         loop {
             let (socket, _) = listener.accept().await.unwrap();
+            let drain = drain_rx.clone();
             tokio::spawn(async move {
-                let mut connection = h2::server::handshake(socket).await.unwrap();
-                while let Some(Ok((request, respond))) = connection.accept().await {
-                    tokio::spawn(grpc_handle(request, respond));
-                }
+                let _ = wafi_http::server::h2::serve(
+                    socket,
+                    &[],
+                    wafi_http::server::h2::H2ServerConfig::default(),
+                    drain,
+                    wafi_http::server::h2::NoopH2Hooks,
+                    grpc_handle,
+                )
+                .await;
             });
         }
     });
@@ -435,9 +437,8 @@ async fn grpc_server() -> SocketAddr {
 }
 
 async fn grpc_handle(
-    request: axum::http::Request<h2::RecvStream>,
-    mut respond: h2::server::SendResponse<bytes::Bytes>,
-) {
+    request: wafi_http_types::Request<wafi_http::server::h2::H2RecvBody>,
+) -> wafi_http_types::Response<wafi_http::Body> {
     let path = request.uri().path().to_string();
     let meta = request
         .headers()
@@ -445,24 +446,14 @@ async fn grpc_handle(
         .map(|v| v.to_str().unwrap().to_string())
         .unwrap_or_default();
     let mut body = request.into_body();
-    let ok_headers = |extra: Option<(&str, &str)>| {
-        let mut r = axum::http::Response::builder()
-            .status(200)
-            .header("content-type", "application/grpc");
-        if let Some((k, v)) = extra {
-            r = r.header(k, v);
-        }
-        r.body(()).unwrap()
-    };
     let status_trailers = |code: &str, message: &str| {
-        let mut t = axum::http::HeaderMap::new();
+        let mut t = wafi_http_types::HeaderMap::new();
         t.insert("grpc-status", code.parse().unwrap());
         if !message.is_empty() {
             t.insert("grpc-message", message.parse().unwrap());
         }
         t
     };
-    let mut buffer = Vec::new();
     let next_message = |buffer: &mut Vec<u8>| -> Option<Vec<u8>> {
         if buffer.len() < 5 {
             return None;
@@ -475,48 +466,92 @@ async fn grpc_handle(
         buffer.drain(..5 + len);
         Some(message)
     };
+    let make_resp = |extra: Option<(&str, &str)>, resp_body: wafi_http::Body| {
+        let mut r = wafi_http_types::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc");
+        if let Some((k, v)) = extra {
+            r = r.header(k, v);
+        }
+        r.body(resp_body).unwrap()
+    };
     match path.as_str() {
         "/test.Echo/Unary" => {
-            while let Some(Ok(data)) = body.data().await {
-                let _ = body.flow_control().release_capacity(data.len());
-                buffer.extend_from_slice(&data);
+            let mut buffer = Vec::new();
+            while let Some(Ok(frame)) = body.frame().await {
+                if let Ok(data) = frame.into_data() {
+                    buffer.extend_from_slice(&data);
+                }
             }
             let message = next_message(&mut buffer).unwrap_or_default();
             if message == b"fail" {
-                let mut r = ok_headers(None);
+                let mut r = make_resp(None, wafi_http::Body::empty());
                 r.headers_mut().insert("grpc-status", "3".parse().unwrap());
                 r.headers_mut()
                     .insert("grpc-message", "bad input".parse().unwrap());
-                let _ = respond.send_response(r, true);
-                return;
+                return r;
             }
-            let mut send = respond.send_response(ok_headers(None), false).unwrap();
             let reply = format!("echo:{}:{meta}", String::from_utf8_lossy(&message));
-            send.send_data(grpc_frame(reply.as_bytes()), false).unwrap();
-            send.send_trailers(status_trailers("0", "")).unwrap();
+            let frames = vec![
+                Ok::<_, std::io::Error>(wafi_http_types::body::Frame::data(grpc_frame(
+                    reply.as_bytes(),
+                ))),
+                Ok(wafi_http_types::body::Frame::trailers(status_trailers(
+                    "0", "",
+                ))),
+            ];
+            let stream = wafi_http_types::body::util::StreamBody::new(
+                wafi_common::future::stream::iter(frames),
+            );
+            make_resp(None, wafi_http::Body::new(stream))
         }
         "/test.Echo/Hang" => {
-            let _send = respond.send_response(ok_headers(None), false).unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let stream = wafi_http_types::body::util::StreamBody::new(
+                wafi_common::future::stream::once(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    Ok::<_, std::io::Error>(wafi_http_types::body::Frame::data(bytes::Bytes::new()))
+                }),
+            );
+            make_resp(None, wafi_http::Body::new(stream))
         }
         "/test.Echo/Stream" => {
-            let mut send = respond
-                .send_response(ok_headers(Some(("x-server", "test"))), false)
-                .unwrap();
-            while let Some(Ok(data)) = body.data().await {
-                let _ = body.flow_control().release_capacity(data.len());
-                buffer.extend_from_slice(&data);
-                while let Some(message) = next_message(&mut buffer) {
-                    let upper = String::from_utf8_lossy(&message).to_uppercase();
-                    send.send_data(grpc_frame(upper.as_bytes()), false).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<
+                Result<wafi_http_types::body::Frame<bytes::Bytes>, std::io::Error>,
+            >(16);
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                while let Some(Ok(frame)) = body.frame().await {
+                    if let Ok(data) = frame.into_data() {
+                        buffer.extend_from_slice(&data);
+                        while let Some(message) = next_message(&mut buffer) {
+                            let upper = String::from_utf8_lossy(&message).to_uppercase();
+                            if tx
+                                .send(Ok(wafi_http_types::body::Frame::data(grpc_frame(
+                                    upper.as_bytes(),
+                                ))))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
                 }
-            }
-            send.send_trailers(status_trailers("0", "")).unwrap();
+                let _ = tx
+                    .send(Ok(wafi_http_types::body::Frame::trailers(status_trailers(
+                        "0", "",
+                    ))))
+                    .await;
+            });
+            let stream = wafi_http_types::body::util::StreamBody::new(
+                wafi_common::future::stream::poll_fn(move |cx| rx.poll_recv(cx)),
+            );
+            make_resp(Some(("x-server", "test")), wafi_http::Body::new(stream))
         }
         _ => {
-            let mut r = ok_headers(None);
+            let mut r = make_resp(None, wafi_http::Body::empty());
             r.headers_mut().insert("grpc-status", "12".parse().unwrap());
-            let _ = respond.send_response(r, true);
+            r
         }
     }
 }
@@ -586,9 +621,11 @@ async fn plugins_make_grpc_calls_and_streams() {
 async fn root_contexts_make_calls_on_their_own() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let up = upstream(seen.clone()).await;
-    let config =
-        serve(axum::Router::new().route("/config", axum::routing::get(|| async { "version-7" })))
-            .await;
+    let config = serve(
+        wafi_http::router::Router::new()
+            .route("/config", wafi_http::router::get(|| async { "version-7" })),
+    )
+    .await;
     let section = format!(
         "[[plugins]]\nname = \"test\"\nfile = \"{}\"\ninstances = 1\nconfiguration = \"fetch=cfg\"\nupstreams = {{ cfg = \"http://{config}\" }}\n",
         sdk_plugin().display()

@@ -71,6 +71,10 @@ impl Record for MessageRecord {
             accuracy: rule.accuracy,
             tags: rule.tags.clone(),
             no_audit_log: rule.no_audit_log,
+            rule_at: crate::engine::intervention::RulePlace(Some((
+                self.rule.phase,
+                self.rule.index,
+            ))),
         })
     }
 }
@@ -120,11 +124,40 @@ impl<R: Record> Records<R> {
         self.pending
     }
 
-    /// Start over from `pending`.
-    pub(super) fn restore(&mut self, pending: &[R]) {
-        self.pending.clear();
-        self.pending.extend_from_slice(pending);
-        self.published = OnceLock::new();
+    /// Add copies of `records`, of rules of `ruleset`, after the others.
+    pub(super) fn extend(&mut self, records: &[R], ruleset: &CompiledRuleset) {
+        match self.published.get_mut() {
+            Some(published) => published.extend(records.iter().filter_map(|r| r.publish(ruleset))),
+            None => self.pending.extend_from_slice(records),
+        }
+    }
+
+    /// How many records there are, of a transaction nobody has read from.
+    pub(super) fn pending_len(&self) -> usize {
+        debug_assert!(self.published.get().is_none());
+        self.pending.len()
+    }
+}
+
+/// What a rule matched, as [`MatchedData`] reports it, with the rule held by
+/// its position: its id is copied only if the records are read.
+#[derive(Debug, Clone)]
+pub(in crate::engine) struct DataRecord {
+    /// The rule whose id the record carries, if it has one.
+    pub(super) rule: Option<RuleAt>,
+    pub(super) variable: String,
+    pub(super) value: String,
+    pub(super) matched_portion: Option<String>,
+}
+
+impl DataRecord {
+    fn publish(self, ruleset: &CompiledRuleset) -> MatchedData {
+        MatchedData {
+            rule_id: self.rule.and_then(|at| at.rule(ruleset)?.id.clone()),
+            variable: self.variable,
+            value: self.value,
+            matched_portion: self.matched_portion,
+        }
     }
 }
 
@@ -132,6 +165,9 @@ impl<R: Record> Records<R> {
 /// owns the unfinished last record and every record produced by later rules.
 #[derive(Default)]
 pub(super) struct MatchDataLog {
+    /// The initial state the shared records come from
+    /// (CompiledRuleset::initial_state).
+    state: usize,
     prefix_len: usize,
     suffix: Mutex<MatchDataSuffix>,
     published: OnceLock<Vec<MatchedData>>,
@@ -139,24 +175,31 @@ pub(super) struct MatchDataLog {
 
 #[derive(Default)]
 struct MatchDataSuffix {
-    owned: Vec<MatchedData>,
+    owned: Vec<DataRecord>,
     /// Prepared records interleave with owned ones. The index is the number
     /// of owned records preceding this one.
     prepared: Vec<(usize, RuleAt)>,
 }
 
 impl RuleAt {
-    fn prepared_data(self, ruleset: &CompiledRuleset) -> &MatchedData {
+    fn prepared_data(self, ruleset: &CompiledRuleset, state: usize) -> &MatchedData {
         ruleset.plans_for_phase(self.phase)[self.index]
-            .shared_comparison
-            .as_ref()
+            .shared_comparison(state)
             .and_then(|comparison| comparison.record.as_ref())
             .expect("matched shared comparison")
     }
 }
 
 impl MatchDataLog {
-    pub(super) fn restore(&mut self, prepared: &[MatchedData], last_is_open: bool) {
+    /// The log of a transaction of initial state `state`.
+    pub(super) fn of_state(state: usize) -> Self {
+        Self {
+            state,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn restore(&mut self, prepared: &[DataRecord], last_is_open: bool) {
         self.prefix_len = prepared.len() - usize::from(last_is_open);
         self.published.take();
         let suffix = self.suffix.get_mut().unwrap();
@@ -165,16 +208,70 @@ impl MatchDataLog {
         suffix.owned.extend_from_slice(&prepared[self.prefix_len..]);
     }
 
-    pub(super) fn records_mut(&mut self) -> &mut Vec<MatchedData> {
+    /// Add a record after the others.
+    pub(super) fn push(&mut self, record: DataRecord, ruleset: &CompiledRuleset) {
         match self.published.get_mut() {
-            Some(records) => records,
-            None => &mut self.suffix.get_mut().unwrap().owned,
+            Some(records) => records.push(record.publish(ruleset)),
+            None => self.suffix.get_mut().unwrap().owned.push(record),
         }
+    }
+
+    /// Add `records` after the others, leaving it empty.
+    pub(super) fn append(&mut self, records: &mut Vec<DataRecord>, ruleset: &CompiledRuleset) {
+        match self.published.get_mut() {
+            Some(published) => {
+                published.extend(records.drain(..).map(|record| record.publish(ruleset)))
+            }
+            None => self.suffix.get_mut().unwrap().owned.append(records),
+        }
+    }
+
+    /// Whether the transaction recorded anything yet, of its own or shared.
+    pub(super) fn is_empty(&mut self) -> bool {
+        self.prefix_len == 0
+            && match self.published.get_mut() {
+                Some(records) => records.is_empty(),
+                None => {
+                    let suffix = self.suffix.get_mut().unwrap();
+                    suffix.owned.is_empty() && suffix.prepared.is_empty()
+                }
+            }
+    }
+
+    /// How many records the transaction holds of its own.
+    pub(super) fn len(&mut self) -> usize {
+        match self.published.get_mut() {
+            Some(records) => records.len(),
+            None => self.suffix.get_mut().unwrap().owned.len(),
+        }
+    }
+
+    /// The variable and value of record `at` (counted as [`len`](Self::len)
+    /// counts), to fill in.
+    pub(super) fn get_mut(&mut self, at: usize) -> Option<(&mut String, &mut String)> {
+        match self.published.get_mut() {
+            Some(records) => records
+                .get_mut(at)
+                .map(|record| (&mut record.variable, &mut record.value)),
+            None => self
+                .suffix
+                .get_mut()
+                .unwrap()
+                .owned
+                .get_mut(at)
+                .map(|record| (&mut record.variable, &mut record.value)),
+        }
+    }
+
+    /// The records a transaction that published none made, taken.
+    pub(super) fn take_owned(&mut self) -> Vec<DataRecord> {
+        debug_assert!(self.published.get().is_none());
+        std::mem::take(&mut self.suffix.get_mut().unwrap().owned)
     }
 
     pub(super) fn push_prepared(&mut self, at: RuleAt, ruleset: &CompiledRuleset) {
         if let Some(records) = self.published.get_mut() {
-            records.push(at.prepared_data(ruleset).clone());
+            records.push(at.prepared_data(ruleset, self.state).clone());
         } else {
             let suffix = self.suffix.get_mut().unwrap();
             suffix.prepared.push((suffix.owned.len(), at));
@@ -186,20 +283,26 @@ impl MatchDataLog {
             // Readers share &Transaction. Only the first one takes ownership of
             // the suffix, and subsequent phases append to the published vector.
             let suffix = std::mem::take(&mut *self.suffix.lock().unwrap());
-            if self.prefix_len == 0 && suffix.prepared.is_empty() {
-                return suffix.owned;
-            }
             let mut records =
                 Vec::with_capacity(self.prefix_len + suffix.owned.len() + suffix.prepared.len());
             if self.prefix_len != 0 {
-                let initial = ruleset.initial_state().expect("prepared match data");
-                records.extend_from_slice(&initial.matched_data[..self.prefix_len]);
+                let initial = ruleset
+                    .initial_state(self.state)
+                    .expect("prepared match data");
+                records.extend(
+                    initial.matched_data[..self.prefix_len]
+                        .iter()
+                        .map(|record| record.clone().publish(ruleset)),
+                );
             }
-            let mut owned = suffix.owned.into_iter();
+            let mut owned = suffix
+                .owned
+                .into_iter()
+                .map(|record| record.publish(ruleset));
             let mut consumed = 0;
             for (before, at) in suffix.prepared {
                 records.extend(owned.by_ref().take(before - consumed));
-                records.push(at.prepared_data(ruleset).clone());
+                records.push(at.prepared_data(ruleset, self.state).clone());
                 consumed = before;
             }
             records.extend(owned);

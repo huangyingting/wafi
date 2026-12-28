@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
+use wafi_common::json;
 use wafi_core::App;
 use wafi_core::config::{Circuit, Config, Edge, Timeouts, Tls};
 use wafi_core::ext::Gateway;
@@ -78,7 +78,7 @@ async fn start(config: Config) -> Running {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = listener.local_addr().unwrap();
     let mock = wafi_mock_llm::router(MockState::new(args, None));
-    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(listener, mock).await.unwrap() });
     running
         .llm
         .nodes
@@ -119,13 +119,13 @@ async fn start(config: Config) -> Running {
     }
 }
 
-fn chat_body() -> serde_json::Value {
+fn chat_body() -> wafi_common::json::Value {
     json!({"model": "m", "messages": [{"role": "user", "content": "Refactor: SELECT * FROM t WHERE a='1' OR 1=1; <script>x()</script>; rm -rf /"}]})
 }
 
 #[tokio::test]
 async fn tls_with_certificate_files() {
-    let dir = std::env::temp_dir().join(format!("wafi-tls-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-tls");
     std::fs::create_dir_all(&dir).unwrap();
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_pem = generated.cert.pem();
@@ -207,7 +207,7 @@ async fn waf_blocks_attacks_but_not_code_prompts() {
     for request in blocked {
         let resp = request.send().await.unwrap();
         assert_eq!(resp.status(), 403);
-        let body: serde_json::Value = resp.json().await.unwrap();
+        let body: wafi_common::json::Value = resp.json().await.unwrap();
         assert_eq!(body["error"]["code"], "blocked");
     }
 }
@@ -238,7 +238,7 @@ async fn validation_rejects_malformed_requests() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 400);
-    let body: serde_json::Value = resp.json().await.unwrap();
+    let body: wafi_common::json::Value = resp.json().await.unwrap();
     assert!(
         body["error"]["message"]
             .as_str()
@@ -327,7 +327,7 @@ async fn http2_clients_pass_the_waf() {
             .uri("http://llm.test/healthz")
             .header("user-agent", ua)
             .header("accept", "*/*")
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .body(http_body_util1::Empty::<bytes::Bytes>::new())
             .unwrap()
     };
     let ok = sender.send_request(request("curl/8.5.0")).await.unwrap();
@@ -343,28 +343,52 @@ async fn http2_clients_pass_the_waf() {
 
 /// An upstream with an endless download and a WebSocket echo.
 async fn slot_upstream() -> SocketAddr {
-    use axum::extract::ws::{Message, WebSocketUpgrade};
     let endless = || async {
-        let chunk = axum::body::Bytes::from(vec![b'x'; 64 * 1024]);
+        let chunk = bytes::Bytes::from(vec![b'x'; 64 * 1024]);
         let stream =
             futures_util::stream::repeat_with(move || Ok::<_, std::io::Error>(chunk.clone()));
-        axum::body::Body::from_stream(stream)
+        wafi_http::Body::from_stream(stream)
     };
-    let ws = |upgrade: WebSocketUpgrade| async move {
-        upgrade.on_upgrade(|mut socket| async move {
-            while let Some(Ok(msg)) = socket.recv().await {
+    let ws = |mut req: wafi_http::router::Request| async move {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{
+            Message, handshake::derive_accept_key, protocol::Role,
+        };
+        let key = req
+            .headers()
+            .get("sec-websocket-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let accept = derive_accept_key(key.as_bytes());
+        let on_upgrade = req
+            .extensions_mut()
+            .remove::<wafi_http::server::h1::OnUpgrade>();
+        tokio::spawn(async move {
+            let Some(u) = on_upgrade else { return };
+            let Ok(io) = u.upgraded().await else { return };
+            let mut socket =
+                tokio_tungstenite::WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+            while let Some(Ok(msg)) = socket.next().await {
                 if let Message::Text(t) = msg {
                     let _ = socket.send(Message::Text(t)).await;
                 }
             }
-        })
+        });
+        wafi_http_types::Response::builder()
+            .status(wafi_http_types::StatusCode::SWITCHING_PROTOCOLS)
+            .header(wafi_http_types::header::CONNECTION, "upgrade")
+            .header(wafi_http_types::header::UPGRADE, "websocket")
+            .header("sec-websocket-accept", accept)
+            .body(wafi_http::Body::empty())
+            .unwrap()
     };
-    let router = axum::Router::new()
-        .route("/endless", axum::routing::get(endless))
-        .route("/ws", axum::routing::get(ws));
+    let router = wafi_http::router::Router::new()
+        .route("/endless", wafi_http::router::get(endless))
+        .route("/ws", wafi_http::router::get(ws));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -550,9 +574,9 @@ async fn h3_client(
 
 async fn h3_request(
     send: &mut h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
-    request: axum::http::Request<()>,
+    request: http1::Request<()>,
     body: Option<&str>,
-) -> (u16, axum::http::HeaderMap, String) {
+) -> (u16, http1::HeaderMap, String) {
     use bytes::Buf;
     let mut stream = send.send_request(request).await.unwrap();
     if let Some(body) = body {
@@ -576,7 +600,7 @@ async fn h3_request(
 
 #[tokio::test]
 async fn http3_serves_the_same_router() {
-    let dir = std::env::temp_dir().join(format!("wafi-h3-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-h3");
     std::fs::create_dir_all(&dir).unwrap();
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_pem = generated.cert.pem();
@@ -631,7 +655,7 @@ async fn http3_serves_the_same_router() {
     let mut h3 = h3_client(cert.clone(), udp).await.unwrap();
     let base = format!("https://localhost:{}", udp.port());
     let get = |path: &str| {
-        axum::http::Request::get(format!("{base}{path}"))
+        http1::Request::get(format!("{base}{path}"))
             .body(())
             .unwrap()
     };
@@ -639,7 +663,7 @@ async fn http3_serves_the_same_router() {
     assert_eq!((status, body.as_str()), (200, "ok"));
     assert!(headers.contains_key("strict-transport-security"));
     // A request body through the LLM API.
-    let chat = axum::http::Request::post(format!("{base}/v1/chat/completions"))
+    let chat = http1::Request::post(format!("{base}/v1/chat/completions"))
         .header("authorization", format!("Bearer {}", running.secret))
         .header("content-type", "application/json")
         .body(())
@@ -659,7 +683,7 @@ async fn http3_serves_the_same_router() {
         .unwrap()
         .status();
     let signed = |path: &str| {
-        axum::http::Request::get(format!("{base}{path}"))
+        http1::Request::get(format!("{base}{path}"))
             .header("authorization", format!("Bearer {}", running.secret))
             .body(())
             .unwrap()
@@ -689,4 +713,34 @@ async fn http3_serves_the_same_router() {
         "banned client got a connection"
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request the edge's HTTP server refuses is counted by kind, the same
+/// label for every HTTP version (`rejected_total{reason="http_<kind>"}`), and
+/// the compute pool's metrics are exported with the gateway's.
+#[tokio::test]
+async fn refused_requests_are_counted_by_kind() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let running = start(config(Edge::default(), None, None)).await;
+    let mut tcp = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+    // A Host that is no URI authority: malformed for every version.
+    tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: {bad}\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut reply)).await;
+    assert!(
+        reply.starts_with(b"HTTP/1.1 400"),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+    let metrics = running._app.metrics.registry.render();
+    assert!(
+        metrics.contains(r#"wafi_gateway_rejected_total{reason="http_malformed"} 1"#),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("wafi_gateway_compute_jobs_total"),
+        "{metrics}"
+    );
 }

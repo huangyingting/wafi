@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use serde_json::{Value, json};
 use wafi_auth::config::{AuthConfig, AuthLockout};
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::{Circuit, Config, Edge, Timeouts};
 use wafi_core::{admin_router, public_router};
 use wafi_gateway::{Settings, build_parts};
@@ -37,7 +38,7 @@ async fn spawn_mock(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = wafi_mock_llm::router(state.clone());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     (addr, state)
 }
 
@@ -71,8 +72,12 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
             first_byte_ms: 2_000,
             idle_ms: 2_000,
             total_ms: 20_000,
+            ..Timeouts::default()
         },
-        circuit: Circuit { open_ms: 5_000 },
+        circuit: Circuit {
+            open_ms: 5_000,
+            ..Circuit::default()
+        },
         tls: None,
         edge: Edge::default(),
         waf: None,
@@ -104,16 +109,9 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
     let url = format!("http://{}", public.local_addr().unwrap());
     let admin_url = format!("http://{}", admin.local_addr().unwrap());
     let public_app = public_router(app.clone());
-    tokio::spawn(async move {
-        axum::serve(
-            public,
-            public_app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(public, public_app).await.unwrap() });
     let admin_app = admin_router(app.clone());
-    tokio::spawn(async move { axum::serve(admin, admin_app).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(admin, admin_app).await.unwrap() });
     Gateway {
         url,
         admin_url,
@@ -416,11 +414,11 @@ async fn client_disconnect_aborts_backend_generation() {
 #[tokio::test]
 async fn restarted_gateway_restores_the_last_node_table() {
     let (addr, _) = spawn_mock("n1", "m", 1000).await;
-    let file = std::env::temp_dir().join(format!("wafi-table-{}.json", std::process::id()));
+    let file = wafi_common::scratch::Scratch::file("wafi-table", "json");
     let _ = std::fs::remove_file(&file);
     let settings = Settings {
         llm: LlmConfig {
-            node_table_file: Some(file.clone()),
+            node_table_file: Some(file.to_path_buf()),
             ..Default::default()
         },
         admin_token: ADMIN_TOKEN.into(),
@@ -430,7 +428,7 @@ async fn restarted_gateway_restores_the_last_node_table() {
     let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin_url = format!("http://{}", admin.local_addr().unwrap());
     let router = admin_router(first);
-    tokio::spawn(async move { axum::serve(admin, router).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(admin, router).await.unwrap() });
     let status = reqwest::Client::new()
         .put(format!("{admin_url}/admin/v1/nodes"))
         .bearer_auth(ADMIN_TOKEN)
@@ -494,14 +492,7 @@ async fn backend_auth_failure_is_not_reported_as_client_401() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let router = public_router(app);
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     let resp = gw
         .http
         .post(format!("{url}/v1/chat/completions"))
@@ -530,4 +521,58 @@ async fn models_endpoint_lists_routable_models() {
         .await
         .unwrap();
     assert_eq!(body["data"][0]["id"], "m");
+}
+
+/// A backend that answers a streamed completion with one event, then either
+/// goes silent (`stall`) or breaks its chunked framing.
+async fn spawn_faulty_stream(stall: bool) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = socket.read(&mut buf).await;
+                let event =
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n",
+                    event.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                if stall {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                } else {
+                    let _ = socket.write_all(b"zz\r\nnot a chunk\r\n").await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A stream the backend stops feeding (silent past the idle timeout) or
+/// breaks ends with an error event naming why, and frees the node's slot.
+#[tokio::test]
+async fn a_stream_the_backend_stops_feeding_ends_with_an_error_event() {
+    for (stall, code) in [(true, "timeout"), (false, "upstream_error")] {
+        let addr = spawn_faulty_stream(stall).await;
+        let gw = spawn_gateway(20).await;
+        gw.put_nodes(1, vec![node("a", addr, "m", RouteState::Ready)])
+            .await;
+        let resp = gw
+            .chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = collect_stream(resp).await;
+        assert!(body.contains("\"content\":\"hi\""), "{code}: {body}");
+        assert!(
+            body.contains(&format!("\"code\":\"{code}\"")),
+            "{code}: {body}"
+        );
+        assert_eq!(gw.llm.nodes.nodes()[0].inflight(), 0, "{code}");
+    }
 }

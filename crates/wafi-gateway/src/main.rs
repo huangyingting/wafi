@@ -2,6 +2,21 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+unsafe extern "C" {
+    /// mimalloc's `mi_collect`, in the library the `mimalloc` crate builds
+    /// and links (its Rust binding needs a feature that adds a dependency).
+    fn mi_collect(force: bool);
+}
+
+/// Hand mimalloc's freed memory back to the system, abandoned thread heaps
+/// included (wafi_core::ext::release_memory).
+fn release_memory() {
+    // SAFETY: mi_collect takes no pointer and only frees memory that no
+    // allocation uses; it may be called from any thread at any time.
+    unsafe { mi_collect(true) }
+}
+
 fn main() -> anyhow::Result<()> {
+    wafi_core::ext::set_memory_release(release_memory);
     wafi_core::cli::main(wafi_gateway::product())
 }

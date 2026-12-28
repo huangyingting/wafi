@@ -46,20 +46,25 @@
 #![deny(unsafe_code)]
 
 pub mod actions;
-pub(crate) mod bytes;
+// The stand-in byte encoding and the XML reader moved to wafi-inspect with
+// the request model's parsers.
+pub(crate) use wafi_inspect::bytes;
 pub mod engine;
 pub mod error;
 pub mod libinjection;
 pub(crate) mod line_regex;
 pub mod operators;
 pub mod parser;
+pub(crate) mod pcre;
 pub mod transformations;
 pub mod variables;
+pub use wafi_inspect::xml;
 
 // Re-export main types at crate root
 pub use engine::ruleset::{CompiledRuleset, Rules};
 pub use engine::{Intervention, ModSecurity, Transaction};
 pub use error::{Error, Result};
+pub use parser::validate_inline_secrule;
 
 /// Protocol version for compatibility tracking
 pub const PROTOCOL_VERSION: u32 = 1;

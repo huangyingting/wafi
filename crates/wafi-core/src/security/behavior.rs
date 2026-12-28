@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 
 use anyhow::ensure;
-use dashmap::DashMap;
 use serde::Deserialize;
+use wafi_common::sharded::ShardedMap;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,7 +140,7 @@ struct Seen {
 /// Distinct paths per client and detector (this instance).
 #[derive(Default)]
 pub struct DistinctPaths {
-    seen: DashMap<(String, IpAddr), Seen>,
+    seen: ShardedMap<(String, IpAddr), Seen>,
 }
 
 impl DistinctPaths {

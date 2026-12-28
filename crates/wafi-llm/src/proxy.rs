@@ -6,22 +6,23 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use futures_util::StreamExt;
-use serde_json::{Value, json};
+use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use wafi_auth::keys::KeyEntry;
+use wafi_common::future::StreamExt;
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::App;
 use wafi_core::ext::Principal;
 use wafi_core::guard::{WafDetected, context, denial_error, http_version, waf_verdict};
 use wafi_core::reqlog::RequestRecord;
 use wafi_core::security::Denial;
 use wafi_core::security::audit::SecurityEvent;
-use wafi_core::waf::{RequestHead, WafMode};
+use wafi_core::waf::{PendingHead, RequestHead, WafMode};
+use wafi_http::Body;
+use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, State};
+use wafi_http_types::{HeaderValue, StatusCode, header};
 
 use crate::Llm;
 use crate::error::{openai_error, with_retry_after};
@@ -56,8 +57,8 @@ impl LlmFields {
     }
 
     /// Every record of the gateway carries these keys (null when unset).
-    pub(crate) fn defaults() -> serde_json::Map<String, Value> {
-        let mut map = serde_json::Map::new();
+    pub(crate) fn defaults() -> wafi_common::json::Map {
+        let mut map = wafi_common::json::Map::new();
         for key in ["model", "region", "prompt_tokens", "completion_tokens"] {
             map.insert(key.into(), Value::Null);
         }
@@ -85,7 +86,7 @@ fn unauthenticated(fin: Finalizer) -> Response {
     )
 }
 
-pub(crate) fn llm_defaults() -> serde_json::Map<String, Value> {
+pub(crate) fn llm_defaults() -> wafi_common::json::Map {
     LlmFields::defaults()
 }
 
@@ -98,6 +99,8 @@ struct Finalizer {
     started: Instant,
     model_label: String,
     admission: Option<Admission>,
+    est_prompt_tokens: u64,
+    refund_precharge: bool,
     usage: Option<Usage>,
     ttfb: Option<std::time::Duration>,
     /// The request's trace, continued by upstream requests.
@@ -114,11 +117,59 @@ impl Finalizer {
             started,
             model_label: "unknown".into(),
             admission: None,
+            est_prompt_tokens: 0,
+            refund_precharge: false,
             usage: None,
             ttfb: None,
             trace: None,
         }
     }
+}
+
+fn sum_json_string_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(sum_json_string_bytes).sum(),
+        Value::Object(map) => map.values().map(sum_json_string_bytes).sum(),
+        _ => 0,
+    }
+}
+
+fn count_token_id_elements(value: &Value) -> u64 {
+    match value {
+        Value::Number(_) => 1,
+        Value::Array(items) => items
+            .iter()
+            .map(count_token_id_elements)
+            .fold(0u64, u64::saturating_add),
+        _ => 0,
+    }
+}
+
+fn estimate_prompt_tokens(json: &Value) -> u64 {
+    let Some(map) = json.as_object() else {
+        return 1;
+    };
+    let mut bytes = 0usize;
+    for key in [
+        "messages",
+        "prompt",
+        "suffix",
+        "tools",
+        "functions",
+        "prediction",
+    ] {
+        if let Some(v) = map.get(key) {
+            bytes = bytes.saturating_add(sum_json_string_bytes(v));
+        }
+    }
+    let mut token_ids = 0u64;
+    for key in ["prompt", "prompt_token_ids"] {
+        if let Some(v) = map.get(key) {
+            token_ids = token_ids.saturating_add(count_token_id_elements(v));
+        }
+    }
+    (bytes as u64).div_ceil(4).saturating_add(token_ids).max(1)
 }
 
 impl Drop for Finalizer {
@@ -159,6 +210,10 @@ impl Drop for Finalizer {
             }
             self.fields.prompt_tokens = Some(usage.prompt_tokens);
             self.fields.completion_tokens = Some(usage.completion_tokens);
+        } else if self.refund_precharge
+            && let Some(admission) = &self.admission
+        {
+            admission.charge_tokens(0);
         }
         self.record.duration_ms = elapsed.as_millis() as u64;
         self.fields.write(&mut self.record);
@@ -223,7 +278,7 @@ pub async fn list_models(
         .filter(|m| key.allows_model(m))
         .map(|m| json!({"id": m, "object": "model", "owned_by": "wafi"}))
         .collect();
-    axum::Json(json!({"object": "list", "data": data})).into_response()
+    Json(json!({"object": "list", "data": data})).into_response()
 }
 
 pub async fn completions(
@@ -234,7 +289,7 @@ pub async fn completions(
     let app = llm.app.clone();
     let started = Instant::now();
     let path = req.uri().path().to_string();
-    let headers = req.headers().clone();
+    let headers = wafi_core::waf::wire_headers(req.headers(), req.extensions()).clone();
     let ctx = context(&app, peer, &req);
     let ip = ctx.ip;
     let request_uri = req.uri().clone();
@@ -310,10 +365,11 @@ pub async fn completions(
     let method = req.method().as_str().to_owned();
     let version = http_version(req.version());
     let authority = req.uri().authority().map(|a| a.as_str().to_owned());
+    let pending_head = req.extensions().get::<PendingHead>().cloned();
     let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
     let body = match timeout(
         body_timeout,
-        axum::body::to_bytes(req.into_body(), app.config.max_body_bytes),
+        wafi_http::body::to_bytes(req.into_body(), app.config.max_body_bytes),
     )
     .await
     {
@@ -350,7 +406,31 @@ pub async fn completions(
             authority: authority.as_deref(),
             peer: SocketAddr::new(ip, peer.port()),
         };
-        if let Some(verdict) = waf.check_body(&head, &body) {
+        let verdict = match waf
+            .check_body_after_offloaded(
+                &head,
+                &body,
+                pending_head.as_ref(),
+                &wafi_core::site_proxy::waf_offload(&app, ip),
+            )
+            .await
+        {
+            Ok(verdict) => verdict,
+            // The compute pool had no room for a large prompt: refused in
+            // block mode (it cannot go on uninspected), let through in
+            // detect mode.
+            Err(wafi_core::compute::Busy(_)) if mode == WafMode::Block => {
+                return reject(
+                    fin,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "waf_busy",
+                    "server_error",
+                    "the gateway is busy; retry shortly",
+                );
+            }
+            Err(wafi_core::compute::Busy(_)) => None,
+        };
+        if let Some(verdict) = verdict {
             let (tag, denial) = waf_verdict(
                 &app,
                 &ctx,
@@ -367,7 +447,7 @@ pub async fn completions(
             }
         }
     }
-    let mut json: Value = match serde_json::from_slice(&body) {
+    let mut json: Value = match wafi_common::json::from_slice(&body) {
         Ok(v @ Value::Object(_)) => v,
         _ => {
             return reject(
@@ -423,8 +503,10 @@ pub async fn completions(
     fin.fields.model = Some(model.clone());
     let stream = json.get("stream").and_then(Value::as_bool).unwrap_or(false);
     fin.fields.stream = stream;
+    let est_prompt_tokens = estimate_prompt_tokens(&json);
+    fin.est_prompt_tokens = est_prompt_tokens;
 
-    match llm.limiter.admit(&key) {
+    match llm.limiter.admit_with_estimate(&key, est_prompt_tokens) {
         Ok(admission) => fin.admission = Some(admission),
         Err(rejection) => {
             let (status, reason, message, retry) = match rejection {
@@ -464,7 +546,10 @@ pub async fn completions(
     // Prompt protection (sensitive data, injection, Content Safety).
     let guard = app.security.policy.load().part::<LlmGuard>("llm");
     if let Some(guard) = &guard {
-        match guard.inspect_request(&mut json, &app.imds).await {
+        match guard
+            .inspect_request_for(&mut json, &app.imds, &key.id)
+            .await
+        {
             Ok(report) if !report.is_empty() => {
                 audit_llm(
                     &app,
@@ -477,6 +562,7 @@ pub async fn completions(
             }
             Ok(_) => {}
             Err(blocked) => {
+                fin.refund_precharge = true;
                 let detail = format!("{}; {}", blocked.reason, blocked.report.summary());
                 audit_llm(&app, &fin.record, "llm_input", "block", &detail);
                 note_security(
@@ -485,6 +571,18 @@ pub async fn completions(
                 );
                 let status =
                     StatusCode::from_u16(blocked.status).unwrap_or(StatusCode::BAD_REQUEST);
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    // This key's prompts fill its share of the injection
+                    // model's queue: retry shortly.
+                    let response = reject(
+                        fin,
+                        status,
+                        "injection_check_throttled",
+                        "rate_limit_error",
+                        &blocked.reason,
+                    );
+                    return with_retry_after(response, 1);
+                }
                 return reject(
                     fin,
                     status,
@@ -497,6 +595,13 @@ pub async fn completions(
                 );
             }
         }
+    }
+
+    // Log probabilities would repeat what output protection takes out.
+    if let Some(guard) = &guard
+        && guard.strip_logprob_params(&mut json)
+    {
+        note_security(&mut fin.record, "output:logprobs_removed".into());
     }
 
     // Always ask streams for usage so tokens are accounted; remember whether
@@ -650,7 +755,7 @@ async fn forward(
             .entry(upstream_model.to_string())
             .or_insert_with(|| {
                 json["model"] = Value::String(upstream_model.to_string());
-                Bytes::from(serde_json::to_vec(&json).unwrap())
+                Bytes::from(wafi_common::json::to_vec(&json).unwrap())
             })
             .clone()
     };
@@ -735,6 +840,7 @@ async fn forward(
         "upstream_error".into()
     };
     if attempts == 0 {
+        fin.refund_precharge = true;
         app.metrics
             .rejected
             .with_label_values(&["no_capacity"])
@@ -769,7 +875,7 @@ async fn attempt(
         .header("x-request-id", fin.record.request_id.as_str())
         .body(payload);
     if let Some(trace) = &fin.trace {
-        let mut headers = axum::http::HeaderMap::new();
+        let mut headers = wafi_http_types::HeaderMap::new();
         trace.propagate(&mut headers, None);
         builder = builder.headers(headers);
     }
@@ -840,7 +946,36 @@ async fn attempt(
         return Ok(out.body(Body::from(body)).unwrap());
     }
 
-    if !stream {
+    // When output guardrails are active on a streaming request, verify the
+    // upstream actually responded with `text/event-stream`. If the backend
+    // returned a non-streaming JSON completion (`application/json`), route it
+    // through the buffered `inspect_completion` path; otherwise fail closed so
+    // non-SSE or duplicate-Content-Type payloads cannot bypass `SseProcessor`.
+    let output_guarded = guard.is_some_and(|g| g.inspects_output());
+    let upstream_kind = classify_upstream_stream_content_type(response.headers());
+    if stream && output_guarded && upstream_kind == UpstreamStreamContentType::Other {
+        audit_llm(
+            app,
+            &fin.record,
+            "llm_output",
+            "block",
+            "block:uninspectable_output",
+        );
+        note_security(&mut fin.record, "output:block:uninspectable_output".into());
+        fin.record.status = StatusCode::BAD_GATEWAY.as_u16();
+        fin.record.outcome = "content_filter".into();
+        drop(upstream);
+        return Ok(openai_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "uninspectable_output",
+            "the model backend returned an uninspectable response",
+        ));
+    }
+    let effective_stream =
+        stream && (!output_guarded || upstream_kind == UpstreamStreamContentType::Sse);
+
+    if !effective_stream {
         let remaining = timeouts.total().saturating_sub(fin.started.elapsed());
         let body = match timeout(remaining, read_limited(response, MAX_NON_STREAM_RESPONSE)).await {
             Ok(Ok(body)) => body,
@@ -853,13 +988,20 @@ async fn attempt(
             .with_label_values(&[label.as_str(), "ok"])
             .inc();
         fin.ttfb = Some(fin.started.elapsed());
-        fin.usage = serde_json::from_slice::<Value>(&body)
-            .ok()
+        let parsed_body = wafi_common::json::from_slice::<Value>(&body);
+        fin.usage = parsed_body
             .as_ref()
-            .and_then(Usage::from_value);
+            .ok()
+            .and_then(Usage::from_value)
+            .or_else(|| {
+                Some(Usage {
+                    prompt_tokens: fin.est_prompt_tokens,
+                    completion_tokens: (body.len() as u64).div_ceil(4).max(1),
+                })
+            });
         let body = match guard.filter(|g| g.inspects_output()) {
-            Some(guard) => match serde_json::from_slice::<Value>(&body) {
-                Ok(mut value) => {
+            Some(guard) => match parsed_body {
+                Ok(mut value @ Value::Object(_)) => {
                     let report = guard.inspect_completion(&mut value, &app.imds).await;
                     if !report.is_empty() {
                         let action = if report.findings.iter().any(|f| f.starts_with("block:")) {
@@ -870,9 +1012,29 @@ async fn attempt(
                         audit_llm(app, &fin.record, "llm_output", action, &report.summary());
                         note_security(&mut fin.record, format!("output:{}", report.summary()));
                     }
-                    Bytes::from(serde_json::to_vec(&value).unwrap_or_default())
+                    Bytes::from(wafi_common::json::to_vec(&value).unwrap_or_default())
                 }
-                Err(_) => body,
+                _ => {
+                    // Fail closed when output guardrails are active and the
+                    // backend returned non-JSON or a non-object JSON payload.
+                    audit_llm(
+                        app,
+                        &fin.record,
+                        "llm_output",
+                        "block",
+                        "block:unparseable_output",
+                    );
+                    note_security(&mut fin.record, "output:block:unparseable_output".into());
+                    fin.record.status = StatusCode::BAD_GATEWAY.as_u16();
+                    fin.record.outcome = "content_filter".into();
+                    drop(upstream);
+                    return Ok(openai_error(
+                        StatusCode::BAD_GATEWAY,
+                        "server_error",
+                        "uninspectable_output",
+                        "the model backend returned an uninspectable response",
+                    ));
+                }
             },
             None => body,
         };
@@ -906,10 +1068,62 @@ async fn attempt(
     // Until the stream finishes cleanly, assume the client went away.
     fin.record.outcome = "client_disconnected".into();
 
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let idle = timeouts.idle();
     let deadline = tokio::time::Instant::from_std(fin.started + timeouts.total());
     let filter = guard.and_then(|g| g.stream_filter(matches!(endpoint, Endpoint::Chat)));
+    let body = if filter.as_ref().is_some_and(|f| f.checks_harm()) {
+        // Content Safety waits on a service mid-stream: a task of its own.
+        stream_in_task(
+            llm,
+            fin,
+            upstream,
+            chunks,
+            first,
+            filter,
+            client_wants_usage,
+            idle,
+            deadline,
+        )
+    } else {
+        Body::new(LlmStream::new(
+            llm.clone(),
+            fin,
+            upstream,
+            chunks,
+            first,
+            filter,
+            client_wants_usage,
+            idle,
+            deadline,
+        ))
+    };
+
+    let mut out = Response::builder()
+        .status(200)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no");
+    if let Some(id) = request_id {
+        out = out.header("x-request-id", id);
+    }
+    Ok(out.body(body).unwrap())
+}
+
+/// The stream copied by a task of its own, through a channel: for Content
+/// Safety, whose checks of the output wait on a service ([`deliver`]).
+#[allow(clippy::too_many_arguments)]
+fn stream_in_task(
+    llm: &Arc<Llm>,
+    fin: Finalizer,
+    upstream: Upstream,
+    mut chunks: wafi_http::client::BytesStream,
+    first: Bytes,
+    filter: Option<crate::guard::StreamFilter>,
+    client_wants_usage: bool,
+    idle: std::time::Duration,
+    deadline: tokio::time::Instant,
+) -> Body {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let task_llm = llm.clone();
     tokio::spawn(async move {
         // Holds the node's in-flight slot until the stream ends.
@@ -917,10 +1131,11 @@ async fn attempt(
         let mut fin = fin;
         let mut sse = SseProcessor::new(client_wants_usage);
         sse.filter = filter;
-        let mut client_gone = false;
-        if let Some(out) = sse.push(&first) {
-            client_gone = tx.send(Ok(out)).await.is_err();
-        }
+        let imds = &task_llm.app.imds;
+        // Output waiting for Content Safety (when it checks streams).
+        let mut held = bytes::BytesMut::new();
+        let out = sse.push(&first);
+        let mut client_gone = !deliver(&mut sse, &mut held, out, false, &tx, imds).await;
         let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         while !client_gone {
@@ -937,17 +1152,21 @@ async fn attempt(
                 next = timeout(idle, chunks.next()) => match next {
                     Err(_) => { fin.record.outcome = "timeout".into(); break; }
                     Ok(None) => {
-                        if let Some(rest) = sse.finish() {
-                            let _ = tx.send(Ok(rest)).await;
+                        let rest = sse.finish();
+                        deliver(&mut sse, &mut held, rest, true, &tx, imds).await;
+                        fin.record.outcome = if sse.stopped() {
+                            let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                            "content_filter"
+                        } else {
+                            "completed"
                         }
-                        fin.record.outcome = "completed".into();
+                        .into();
                         break;
                     }
                     Ok(Some(Err(_))) => { fin.record.outcome = "upstream_error".into(); break; }
                     Ok(Some(Ok(bytes))) => {
-                        if let Some(out) = sse.push(&bytes) {
-                            client_gone = tx.send(Ok(out)).await.is_err();
-                        }
+                        let out = sse.push(&bytes);
+                        client_gone = !deliver(&mut sse, &mut held, out, false, &tx, imds).await;
                     }
                 },
             }
@@ -980,24 +1199,284 @@ async fn attempt(
             );
             let _ = tx.send(Ok(Bytes::from(event))).await;
         }
-        fin.usage = sse.usage;
+        fin.usage = sse.usage.or_else(|| {
+            Some(Usage {
+                prompt_tokens: fin.est_prompt_tokens,
+                completion_tokens: sse.estimated_completion_tokens(),
+            })
+        });
         // Dropping `chunks` here closes the backend connection, which makes
         // vLLM abort the generation when the client disconnected.
     });
-
-    let mut out = Response::builder()
-        .status(200)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("x-accel-buffering", "no");
-    if let Some(id) = request_id {
-        out = out.header("x-request-id", id);
-    }
-    let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
-    Ok(out.body(body).unwrap())
+    Body::from_channel(rx)
 }
 
-async fn read_limited(response: reqwest::Response, limit: usize) -> anyhow::Result<Bytes> {
+/// Most output gathered for one write to the client.
+const STREAM_WRITE_MAX: usize = 64 * 1024;
+
+/// A streamed completion's body, read from the backend as the client takes
+/// it, in the connection's own task: no task and channel between them, and
+/// every event that has arrived by then goes out in one write (none is held
+/// back for more). The output filter (without Content Safety) runs on the
+/// way. When the stream ends, fails, times out, or the client goes away (the
+/// body is dropped), the request is finalized as the copying task did.
+struct LlmStream {
+    chunks: wafi_http::client::BytesStream,
+    sse: SseProcessor,
+    fin: Option<Finalizer>,
+    llm: Arc<Llm>,
+    /// Holds the node's in-flight slot until the stream ends; dropped then,
+    /// with `chunks`, which closes the backend connection.
+    upstream: Option<Upstream>,
+    idle: std::time::Duration,
+    /// When the backend last sent something; the idle timer is set from it
+    /// only when it fires, not reset for every token.
+    last_data: tokio::time::Instant,
+    idle_timer: std::pin::Pin<Box<tokio::time::Sleep>>,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    /// Output not yet handed to the client.
+    out: bytes::BytesMut,
+    /// Output to hand over before `out`: a chunk forwarded without a copy.
+    whole: Option<Bytes>,
+    done: bool,
+}
+
+impl LlmStream {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        llm: Arc<Llm>,
+        fin: Finalizer,
+        upstream: Upstream,
+        chunks: wafi_http::client::BytesStream,
+        first: Bytes,
+        filter: Option<crate::guard::StreamFilter>,
+        client_wants_usage: bool,
+        idle: std::time::Duration,
+        deadline: tokio::time::Instant,
+    ) -> Self {
+        let mut sse = SseProcessor::new(client_wants_usage);
+        sse.filter = filter;
+        let now = tokio::time::Instant::now();
+        let mut stream = Self {
+            chunks,
+            sse,
+            fin: Some(fin),
+            llm,
+            upstream: Some(upstream),
+            idle,
+            last_data: now,
+            idle_timer: Box::pin(tokio::time::sleep_until(now + idle)),
+            deadline: Box::pin(tokio::time::sleep_until(deadline)),
+            out: bytes::BytesMut::new(),
+            whole: None,
+            done: false,
+        };
+        stream.take(first);
+        stream
+    }
+
+    /// Run a chunk from the backend through the processor.
+    fn take(&mut self, chunk: Bytes) {
+        self.last_data = tokio::time::Instant::now();
+        if let Some(out) = self.sse.push_bytes(chunk) {
+            if self.whole.is_none() && self.out.is_empty() {
+                self.whole = Some(out);
+            } else {
+                if let Some(whole) = self.whole.take() {
+                    self.out.extend_from_slice(&whole);
+                }
+                self.out.extend_from_slice(&out);
+            }
+        }
+        if self.sse.stopped() {
+            // Output protection withheld the rest; end the stream (and the
+            // generation, by closing the backend connection).
+            self.out.extend_from_slice(b"data: [DONE]\n\n");
+            self.end("content_filter");
+        }
+    }
+
+    fn pending(&self) -> usize {
+        self.whole.as_ref().map_or(0, Bytes::len) + self.out.len()
+    }
+
+    /// The stream is over: its outcome, the client told why if the backend
+    /// failed, and the request finalized.
+    fn end(&mut self, outcome: &str) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if let Some(fin) = self.fin.as_mut() {
+            fin.record.outcome = outcome.into();
+        }
+        if matches!(outcome, "timeout" | "upstream_error") {
+            let event = format!(
+                "data: {}\n\n",
+                json!({"error": {"message": "the model backend stopped responding", "type": "server_error", "code": outcome}})
+            );
+            if let Some(whole) = self.whole.take() {
+                self.out.extend_from_slice(&whole);
+            }
+            self.out.extend_from_slice(event.as_bytes());
+        }
+        self.finalize();
+        // Closes the backend connection and frees the node's slot.
+        self.upstream = None;
+    }
+
+    /// What the copying task did once the stream was over: the output
+    /// report audited, the usage settled, the request recorded.
+    fn finalize(&mut self) {
+        let Some(mut fin) = self.fin.take() else {
+            return;
+        };
+        if let Some(report) = self
+            .sse
+            .filter
+            .as_ref()
+            .map(|f| &f.report)
+            .filter(|r| !r.is_empty())
+        {
+            let action = if self.sse.stopped() {
+                "block"
+            } else {
+                report.action()
+            };
+            audit_llm(
+                &self.llm.app,
+                &fin.record,
+                "llm_output",
+                action,
+                &report.summary(),
+            );
+            note_security(&mut fin.record, format!("output:{}", report.summary()));
+        }
+        fin.usage = self.sse.usage.or_else(|| {
+            Some(Usage {
+                prompt_tokens: fin.est_prompt_tokens,
+                completion_tokens: self.sse.estimated_completion_tokens(),
+            })
+        });
+    }
+}
+
+impl Drop for LlmStream {
+    fn drop(&mut self) {
+        // The client went away (its outcome is already
+        // "client_disconnected"), or the stream ended.
+        self.finalize();
+    }
+}
+
+impl wafi_http_types::body::Body for LlmStream {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<wafi_http_types::body::Frame<Bytes>, std::io::Error>>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        if !this.done && this.deadline.as_mut().poll(cx).is_ready() {
+            this.end("timeout");
+        }
+        // Everything the backend has sent by now, up to one write's worth.
+        while !this.done && this.pending() < STREAM_WRITE_MAX {
+            match wafi_common::future::Stream::poll_next(std::pin::Pin::new(&mut this.chunks), cx) {
+                Poll::Ready(Some(Ok(chunk))) => this.take(chunk),
+                Poll::Ready(Some(Err(_))) => this.end("upstream_error"),
+                Poll::Ready(None) => {
+                    if let Some(rest) = this.sse.finish() {
+                        if let Some(whole) = this.whole.take() {
+                            this.out.extend_from_slice(&whole);
+                        }
+                        this.out.extend_from_slice(&rest);
+                    }
+                    if this.sse.stopped() {
+                        this.out.extend_from_slice(b"data: [DONE]\n\n");
+                        this.end("content_filter");
+                    } else {
+                        this.end("completed");
+                    }
+                }
+                Poll::Pending => {
+                    if this.pending() == 0 {
+                        // Idle: has the backend been silent too long?
+                        while this.idle_timer.as_mut().poll(cx).is_ready() {
+                            let due = this.last_data + this.idle;
+                            if tokio::time::Instant::now() >= due {
+                                this.end("timeout");
+                                break;
+                            }
+                            this.idle_timer.as_mut().reset(due);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(whole) = this.whole.take() {
+            return Poll::Ready(Some(Ok(wafi_http_types::body::Frame::data(whole))));
+        }
+        if !this.out.is_empty() {
+            return Poll::Ready(Some(Ok(wafi_http_types::body::Frame::data(
+                this.out.split().freeze(),
+            ))));
+        }
+        if this.done {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done && self.pending() == 0
+    }
+}
+
+/// Pass filtered stream output to the client: at once, or, when Content
+/// Safety checks the stream, once the text in it has been analyzed (a
+/// window at a time, and whatever is left at the end). Output that fails
+/// the check is never sent: the client gets a `content_filter` chunk
+/// instead. False when the client is gone.
+async fn deliver(
+    sse: &mut SseProcessor,
+    held: &mut bytes::BytesMut,
+    out: Option<Bytes>,
+    last: bool,
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    imds: &wafi_http::client::Client,
+) -> bool {
+    if let Some(out) = out {
+        held.extend_from_slice(&out);
+    }
+    if let Some(filter) = sse.filter.as_mut().filter(|f| f.checks_harm()) {
+        let last = last || filter.stopped || held.windows(12).any(|w| w == b"data: [DONE]");
+        match filter.harm_window(last) {
+            Some(text) => {
+                if let Err(stop) = filter.check_harm(imds, &text).await {
+                    held.clear();
+                    let end = format!("data: {stop}\n\n");
+                    return tx.send(Ok(Bytes::from(end))).await.is_ok();
+                }
+            }
+            // Not a window's worth yet: hold on.
+            None if !last => return true,
+            None => {}
+        }
+    }
+    if held.is_empty() {
+        return true;
+    }
+    tx.send(Ok(held.split().freeze())).await.is_ok()
+}
+
+async fn read_limited(
+    response: wafi_http::client::Response,
+    limit: usize,
+) -> anyhow::Result<Bytes> {
     let mut stream = response.bytes_stream();
     let mut out = bytes::BytesMut::new();
     while let Some(chunk) = stream.next().await {
@@ -1009,4 +1488,164 @@ async fn read_limited(response: reqwest::Response, limit: usize) -> anyhow::Resu
         out.extend_from_slice(&chunk);
     }
     Ok(out.freeze())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamStreamContentType {
+    Sse,
+    Json,
+    Other,
+}
+
+fn classify_upstream_stream_content_type(
+    headers: &wafi_http_types::HeaderMap,
+) -> UpstreamStreamContentType {
+    let mut iter = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(first) = iter.next() else {
+        return UpstreamStreamContentType::Other;
+    };
+    // Duplicate Content-Type headers are ambiguous (response-splitting / parser
+    // differential); fail closed.
+    if iter.next().is_some() {
+        return UpstreamStreamContentType::Other;
+    }
+    let Ok(raw) = first.to_str() else {
+        return UpstreamStreamContentType::Other;
+    };
+    // Comma-folded Content-Type headers (RFC 9110 §5.3, e.g.
+    // `text/event-stream, text/html`) are ambiguous; fail closed.
+    if has_unquoted_comma(raw) {
+        return UpstreamStreamContentType::Other;
+    }
+    let media = raw.split(';').next().map(str::trim).unwrap_or("");
+    if media.eq_ignore_ascii_case("text/event-stream") {
+        UpstreamStreamContentType::Sse
+    } else if media.eq_ignore_ascii_case("application/json")
+        || (media.len() > 5
+            && media[..media.len() - 5].contains('/')
+            && media[media.len() - 5..].eq_ignore_ascii_case("+json"))
+    {
+        UpstreamStreamContentType::Json
+    } else {
+        UpstreamStreamContentType::Other
+    }
+}
+
+fn has_unquoted_comma(value: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for b in value.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wafi_common::json;
+    use wafi_http_types::HeaderValue;
+
+    #[test]
+    fn estimate_prompt_tokens_counts_token_id_arrays() {
+        let single_ids = json!({ "prompt": [101, 202, 303, 404, 505] });
+        assert_eq!(estimate_prompt_tokens(&single_ids), 5);
+
+        let batch_ids = json!({ "prompt": [[1, 2, 3], [4, 5, 6, 7]] });
+        assert_eq!(estimate_prompt_tokens(&batch_ids), 7);
+
+        let vllm_ids = json!({ "prompt_token_ids": [10, 20, 30, 40] });
+        assert_eq!(estimate_prompt_tokens(&vllm_ids), 4);
+    }
+
+    #[test]
+    fn upstream_stream_content_type_rejects_ambiguous_or_non_sse_headers() {
+        let mut h = wafi_http_types::HeaderMap::new();
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Sse
+        );
+
+        // Duplicate Content-Type (even if first is text/event-stream) must fail closed.
+        h.append(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        // Comma-folded Content-Type (RFC 9110 §5.3) must also fail closed.
+        h.clear();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream, text/html"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        // Quoted comma inside parameter is still a single Content-Type.
+        h.clear();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; note=\"a,b\""),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Sse
+        );
+
+        h.clear();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Json
+        );
+
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Json
+        );
+
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+
+        // Non-UTF-8 Content-Type fails closed.
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_bytes(b"text/event-stream\xff").unwrap(),
+        );
+        assert_eq!(
+            classify_upstream_stream_content_type(&h),
+            UpstreamStreamContentType::Other
+        );
+    }
 }

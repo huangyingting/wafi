@@ -6,9 +6,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde_json::json;
-use sha2::Digest;
 use wafi_auth::keys::KeyStore;
+use wafi_common::json;
 use wafi_core::admin_router;
 use wafi_core::crs::{UpdateOptions, installed_version, rollback, update};
 use wafi_gateway::{Settings, build};
@@ -35,7 +34,7 @@ fn copy_dir(from: &Path, to: &Path) {
 /// A release tarball of the vendored CRS relabelled as `version`;
 /// `break_rules` adds a rule file the engine cannot parse.
 fn release(version: &str, break_rules: bool) -> Vec<u8> {
-    let staging = std::env::temp_dir().join(format!("wafi-crs-src-{}", fastrand::u64(..)));
+    let staging = wafi_common::scratch::Scratch::dir("wafi-crs-src");
     let root = staging.join(format!("coreruleset-{version}"));
     copy_dir(&repo("third_party/coreruleset"), &root);
     let init = root.join("rules/REQUEST-901-INITIALIZATION.conf");
@@ -70,12 +69,12 @@ fn release(version: &str, break_rules: bool) -> Vec<u8> {
 
 /// A stand-in for the GitHub releases API and downloads.
 async fn releases(assets: Vec<(String, Vec<u8>)>) -> String {
-    use axum::response::IntoResponse;
+    use wafi_http::router::IntoResponse;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let assets = Arc::new(assets);
     let b = base.clone();
-    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+    let app = wafi_http::router::Router::new().fallback(move |uri: wafi_http_types::Uri| {
         let assets = assets.clone();
         let base = b.clone();
         async move {
@@ -92,26 +91,26 @@ async fn releases(assets: Vec<(String, Vec<u8>)>) -> String {
                 p => p.trim_start_matches("/releases/tags/v").to_string(),
             };
             let Some((_, bytes)) = assets.iter().find(|(v, _)| *v == version) else {
-                return axum::http::StatusCode::NOT_FOUND.into_response();
+                return wafi_http_types::StatusCode::NOT_FOUND.into_response();
             };
             let name = format!("coreruleset-{version}-minimal.tar.gz");
-            axum::Json(json!({
+            wafi_http::router::Json(json!({
                 "tag_name": format!("v{version}"),
                 "assets": [{
                     "name": name,
                     "browser_download_url": format!("{base}/download/{name}"),
-                    "digest": format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes))),
+                    "digest": format!("sha256:{}", wafi_common::hex::encode(wafi_common::sha256::Sha256::digest(bytes))),
                 }],
             }))
             .into_response()
         }
     });
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(listener, app).await.unwrap() });
     format!("{base}/releases")
 }
 
 struct Install {
-    root: PathBuf,
+    root: wafi_common::scratch::Scratch,
     dir: PathBuf,
     config: PathBuf,
     reloads: Arc<Mutex<u32>>,
@@ -119,7 +118,7 @@ struct Install {
 
 /// An installation like install.sh makes, with a running gateway.
 async fn install() -> Install {
-    let root = std::env::temp_dir().join(format!("wafi-crs-{}", fastrand::u64(..)));
+    let root = wafi_common::scratch::Scratch::dir("wafi-crs");
     let dir = root.join("share/coreruleset");
     copy_dir(&repo("third_party/coreruleset"), &dir);
     std::fs::create_dir_all(root.join("waf")).unwrap();
@@ -146,11 +145,12 @@ async fn install() -> Install {
     .unwrap();
     wafi_gateway::install();
     let parsed = wafi_core::config::Config::load(&config).unwrap();
-    let app = build(Settings::new(parsed, KeyStore::from_entries(vec![]))).unwrap();
+    let app =
+        build(Settings::from_config(parsed, KeyStore::from_entries(vec![])).unwrap()).unwrap();
     let reloads = Arc::new(Mutex::new(0));
     let counter = reloads.clone();
-    let router = admin_router(app).layer(axum::middleware::from_fn(
-        move |req: axum::extract::Request, next: axum::middleware::Next| {
+    let router = admin_router(app).layer(wafi_http::router::middleware::from_fn(
+        move |req: wafi_http::router::Request, next: wafi_http::router::middleware::Next| {
             let counter = counter.clone();
             async move {
                 let reload = req.uri().path().ends_with("/security/reload");
@@ -162,7 +162,7 @@ async fn install() -> Install {
             }
         },
     ));
-    tokio::spawn(async move { axum::serve(admin, router).await.unwrap() });
+    tokio::spawn(async move { wafi_http::router::serve(admin, router).await.unwrap() });
     Install {
         root,
         dir,

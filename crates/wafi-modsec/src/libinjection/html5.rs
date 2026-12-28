@@ -150,7 +150,7 @@ fn h5_state_data(hs: &mut H5State<'_>) -> i32 {
     if hs.len < hs.pos {
         return LIBINJECTION_RESULT_ERROR;
     }
-    let idx = memchr::memchr(CHAR_LT, &hs.s[hs.pos..hs.len]).map(|i| hs.pos + i);
+    let idx = wafi_common::find::byte(CHAR_LT, &hs.s[hs.pos..hs.len]).map(|i| hs.pos + i);
     match idx {
         None => {
             hs.token_start = hs.pos;
@@ -415,7 +415,7 @@ fn h5_state_attribute_value_quote(hs: &mut H5State<'_>, qchar: u8) -> i32 {
         hs.pos += 1;
     }
 
-    let idx = memchr::memchr(qchar, &hs.s[hs.pos..hs.len]).map(|i| hs.pos + i);
+    let idx = wafi_common::find::byte(qchar, &hs.s[hs.pos..hs.len]).map(|i| hs.pos + i);
     match idx {
         None => {
             hs.token_start = hs.pos;
@@ -519,7 +519,7 @@ fn h5_state_self_closing_start_tag(hs: &mut H5State<'_>) -> i32 {
 
 /// 12.2.4.44
 fn h5_state_bogus_comment(hs: &mut H5State<'_>) -> i32 {
-    let idx = memchr::memchr(CHAR_GT, &hs.s[hs.pos..hs.len]).map(|i| hs.pos + i);
+    let idx = wafi_common::find::byte(CHAR_GT, &hs.s[hs.pos..hs.len]).map(|i| hs.pos + i);
     match idx {
         None => {
             hs.token_start = hs.pos;
@@ -543,7 +543,7 @@ fn h5_state_bogus_comment(hs: &mut H5State<'_>) -> i32 {
 fn h5_state_bogus_comment2(hs: &mut H5State<'_>) -> i32 {
     let mut pos = hs.pos;
     loop {
-        let idx = memchr::memchr(CHAR_PERCENT, &hs.s[pos..hs.len]).map(|i| pos + i);
+        let idx = wafi_common::find::byte(CHAR_PERCENT, &hs.s[pos..hs.len]).map(|i| pos + i);
         let idx = match idx {
             Some(idx) if idx + 1 < hs.len => idx,
             _ => {
@@ -596,7 +596,7 @@ fn h5_state_comment(hs: &mut H5State<'_>) -> i32 {
     let end = hs.len;
     let mut pos = hs.pos;
     loop {
-        let idx = memchr::memchr(CHAR_DASH, &hs.s[pos..hs.len]).map(|i| pos + i);
+        let idx = wafi_common::find::byte(CHAR_DASH, &hs.s[pos..hs.len]).map(|i| pos + i);
 
         // did not find anything or has less than 3 chars left
         // (C: idx > s + len - 3)
@@ -659,7 +659,7 @@ fn h5_state_comment(hs: &mut H5State<'_>) -> i32 {
 fn h5_state_cdata(hs: &mut H5State<'_>) -> i32 {
     let mut pos = hs.pos;
     loop {
-        let idx = memchr::memchr(CHAR_RIGHTB, &hs.s[pos..hs.len]).map(|i| pos + i);
+        let idx = wafi_common::find::byte(CHAR_RIGHTB, &hs.s[pos..hs.len]).map(|i| pos + i);
 
         // did not find anything or has less than 3 chars left
         match idx {
@@ -691,7 +691,7 @@ fn h5_state_doctype(hs: &mut H5State<'_>) -> i32 {
     hs.token_start = hs.pos;
     hs.token_type = DOCTYPE;
 
-    let idx = memchr::memchr(CHAR_GT, &hs.s[hs.pos..hs.len]).map(|i| hs.pos + i);
+    let idx = wafi_common::find::byte(CHAR_GT, &hs.s[hs.pos..hs.len]).map(|i| hs.pos + i);
     match idx {
         None => {
             hs.state = Some(h5_state_eof);

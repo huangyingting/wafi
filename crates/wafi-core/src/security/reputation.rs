@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 
 use anyhow::{bail, ensure};
-use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use wafi_common::sharded::ShardedMap;
 
 use super::ipset::client_key;
 
@@ -294,7 +294,7 @@ fn decayed(value: f64, from_ms: u64, to_ms: u64, half_life_ms: u64) -> f64 {
 /// The scores this instance knows.
 #[derive(Default)]
 pub struct Reputation {
-    scores: DashMap<IpAddr, Score>,
+    scores: ShardedMap<IpAddr, Score>,
 }
 
 impl Reputation {

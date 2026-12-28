@@ -1,0 +1,324 @@
+# In-house components: results against the crates they replaced and the best in class
+
+What each replacement of AGENTS.md §2 measured, why the reference was
+faster where it was, and what was taken from it. The stories with every
+step are GitHub issues #84–#100 (index #97); the reproducible benchmarks
+are in `tools/compare` (instruction gate: `scripts/bench/callgrind-check.sh`).
+Numbers are from 2026-12-25/26, interleaved runs on quiet Azure Spot VMs
+unless noted (method: performance-practices.md §2).
+
+## wafi-common: codecs, LRU cache, metrics, tools
+
+Against the replaced crates (hex, base64, percent-encoding,
+form_urlencoded, moka, prometheus, httpdate, glob, fastrand, subtle): every
+case wins on every level and on Ice Lake, Zen 4 and Cobalt 100, portable
+path included. The thinnest margins, and why they stay thin:
+- `rand::u64` (1.00×) and `usize(..n)` (1.06×): fastrand runs the same
+  generator (wyrand, one 64×64→128 multiply); nothing is left to remove.
+- Gauge inc+dec at 8 threads (1.03×): one atomic add on one shared line on
+  both sides; striping a gauge would break `set`.
+- `percent::parse_form` (1.03–1.30×).
+
+Where a crate beat us first, without CPU instructions, and the fix:
+
+| Case | Why the crate won | Fix |
+| --- | --- | --- |
+| moka, 8 threads, 90% get / 10% evicting insert (0.89× on a quiet VM, hidden by load) | our insert drained every thread's use buffer under the policy lock; moka drains by `try_lock`, amortised | then: drain only the inserting thread's buffer; now: the S3-FIFO redesign below |
+| base64, portable, 1 KB+ | the same one-table loop as ours | modp_b64-style four pre-shifted tables, four groups a round; encode by a 4096-entry pair table (1.21–1.40×). A 512 KiB two-character table was faster only while cached: not used |
+| base64 16 B | `vec![0; n]` is `calloc` (+4–5 ns); encoders re-validated their UTF-8 output | append to unzeroed capacity; one `unsafe` String build with a debug assertion |
+| prometheus `with_label_values`, 1 thread (36 vs 70 ns) | one FNV hash, no value comparison (so `("ab","c")` and `("a","bc")` are one child there, a prometheus bug) | thread-local recall of children, a wyhash-style hash, packed key beside the child |
+| histogram `observe` | prometheus marks small ops `#[inline]`; we divided by the stripe count | inlined; mask and branch-free bucket count |
+| httpdate | the crate reads fixed layouts at fixed positions | the same, for all three forms |
+| glob `rules/**/*.conf` (a tie) | we sorted results as `Path`s (60 µs a call) | sort by bytes with the separator lowest (tested against `Path::cmp`) |
+
+**Codecs against the best** (simdutf 9.6 through its bindings, base64-simd
+and hex-simd 0.8; our best path: AVX2/AVX-512 VBMI on x86, NEON on Arm):
+- Decoding from 1 KB we beat simdutf on x86 (1.19–1.76×) and are level on
+  Cobalt (0.98–1.08×); hex we beat hex-simd from 1 KB everywhere
+  (1.14–1.33× decode; 1.6–1.9× encode on Cobalt, where its NEON path is
+  weaker).
+- Base64 encode is within a few percent of simdutf (0.93–1.06×): its VBMI
+  loop is the same three instructions a block; the 4–7% on Ice Lake grows
+  with size and is not explained yet (store alignment is the suspect).
+- Short inputs (8–64 B) still trail by 0.65–0.93×: a fixed 50–90
+  instructions a call (the per-path copy's prologue, a bounds check per
+  kernel). A straight-line function per path for ≤32 bytes would close it,
+  for 2–5 ns a call.
+- What got us there: output written into uninitialised capacity (one
+  `unsafe` `set_len`; debug builds run the writer twice over 0x00 and 0xff
+  and compare); whole short-input functions multiversioned (a `String`
+  returned from a non-inlined function cost callers 4–8 ns through a failed
+  store forward); 128-bit steps from 16 bytes with an overlapping last
+  block; VBMI loops unrolled 4×; Base64 decoding by nibbles (Muła); pointer
+  stepping instead of indexed stores (Intel's store-address ports take
+  simple addresses only: hex encode 206 → 152 ns at 4 KB); hex encode on
+  AVX-512 CPUs runs the AVX2 copy (`VPERMT2B` is port-5 only on Ice Lake).
+- With no SIMD of their own, UTF-8 validation is std's: 9–15× behind
+  simdutf on non-ASCII text (backlog).
+
+**LRU** (`lru.rs`, the HTTP response cache): exact LRU was 2.5–6× behind
+quick_cache 0.8. Redesigned: S3-FIFO per shard (Yang et al., SOSP 2023), a
+keyed fold-multiply hash (four random 64-bit keys per map; the length folded
+in by a multiply, after a draft that xor-ed it in let `"xy"` and `"xyx"`
+collide under any keys), a 2 ms clock thread (a clock read per lookup cost
+8–9 ns on x86 and 55 ns on Cobalt, even `CLOCK_MONOTONIC_COARSE`), in-place
+replacement, eight shards per core. Result: within 1.17× of quick_cache
+everywhere, faster than it on Cobalt at 8 threads, 3.4–16× faster than moka.
+quick_cache still leads single-threaded hits by 13–17%: its table holds
+4-byte slab indices (ours 8 bytes: half-hash and slot) and it has no
+lifetime to check.
+
+**Metrics** against Prometheus Go 1.25 and VictoriaMetrics 1.45 (Go 1.26):
+we lead every row (2-label lookup + inc 25.0 ns against 85.1 and 91.5;
+render of 209 lines 13.1 µs against 152.8 and 79.8) except histogram
+observe, 1 thread, Ice Lake: VictoriaMetrics 17.9 ns against our 22.3, as it
+keeps log-spaced buckets and no sum until a scrape, where we keep the
+Prometheus buckets the API exposes and an exact `_sum`.
+
+## wafi-guard: classifier kernels and tokenizer
+
+- **Kernels** (#84, #85): per-CPU paths chosen at start-up. Gateway default
+  (f16): −62…−74% on Arm, −14…−35% on mid/long texts on Emerald and Granite
+  Rapids; opt-in bf16/int8 −26…−90% where the instructions exist. The
+  portable build beats gemm's scalar path on every product on 10 CPUs, and
+  the whole model is 7–19× faster than the old portable path.
+- **Against llama.cpp/ggml** (one DeBERTa linear layer): from 8 rows we are
+  1.1–2.7× faster on x86 and 2.6–10× on Cobalt 200 (each loaded weight
+  serves up to 12 rows from registers; tinyBLAS packs nothing); our int8 is
+  2–10× faster than q8_0. ggml wins a single row (4–6 independent column
+  accumulators; the gateway never scores one row) and, at 4 threads and
+  ≤16 rows on Emerald Rapids, by its atomic-counter chunking against our
+  static rayon split.
+- **Precision** (#98): no layer or layer range is safe in bf16; rounding
+  activations to 8 significant bits is what flips verdicts. 16-bit
+  activations with exact f16 weights (bf16x3) is as accurate as f16, so it
+  is the only reduced path on by default. int8 flips 43 of the 779-text set
+  (42 of them among 250 texts chosen to score near the threshold); a
+  q8_0-style grouping would halve that, not remove it.
+- **Tokenizer** (#86): 5.7–14× HF `tokenizers` (word cache warm or cold),
+  loading 2.0× faster; ids identical on 104k texts. Viterbi was 60% of the
+  time: the `HashMap<(node, byte)>` trie became a double array (1.3–1.9×
+  over a sorted-children trie). Against sentencepiece's C++ encoder:
+  1.24–2.06×, the same lattice-free Viterbi; our margin is ASCII fast paths,
+  reused buffers and splitting at `▁` first.
+
+## Text formats: YAML, Unicode, IDNA, safetensors
+
+| Area | Replaced | Result |
+| --- | --- | --- |
+| YAML | serde_yaml 0.9.34 | 1.78× on the slowest file, 3.8–4.4× on large ones |
+| idn-hostname / hostname | jsonschema 0.67 + idna 1.1 | 2.7–4.9× / 2.0× |
+| `to_ascii` | idna 1.1 | 1.04–1.8× per Unicode host, 1.3–3.4× on ASCII hosts |
+| NFC | icu_normalizer 2.4 | 1.24–3.8× |
+| safetensors header | safetensors 0.8 | 1.5× |
+
+- **Against rapidyaml** (355 files): its tree is 2× ahead (a flat
+  index-linked node array, scalars left as views, typed only when read);
+  building our `serde_json::Value` alone is 25–30% of our time. For a full
+  YAML-to-JSON conversion we are level (0.79–1.04×). Closing it means a
+  ryml-like tree and a different `to_json` return type.
+- **Against ICU4C 74**: NFC 1.7–6.4× faster, except decomposed Korean
+  (0.74×): ICU composes conjoining jamo arithmetically in its main loop;
+  we go through the composition table pair by pair. A jamo fast path is
+  open.
+- **What idna taught us**: pass an input A-label through after checking it
+  (Punycode is canonical, so `encode(decode(x)) == x` for every accepted
+  body; checked on 8.5 million bodies, kept by
+  `decoded_punycode_encodes_back`), divide by multiplying with exact
+  reciprocals, one-lookup tables with 256-code-point page indexes and
+  "plain pages", and a two-tier ASCII fast path that covers more than
+  idna's passthrough.
+
+## wafi-core and wafi-modsec: I/O clients and WAF primitives
+
+| Component | Replaced | Result (ns unless noted) |
+| --- | --- | --- |
+| MD5 (portable everywhere) | md-5 0.10.6 | 12–16% faster in time at 20 B–64 KiB; more instructions by design (the constants loaded through `black_box` shorten each step's critical path; see digest.rs) |
+| SHA-1 on SHA-NI | sha1 0.10.7 on SHA-NI | 6–27% faster to 1000 B; level at 64 KiB by construction: both issue the same instructions, bound by 20 dependent `sha1rnds4` a block |
+| `t:htmlEntityDecode` | html-escape 0.2.15 | 1.5–11× (references found 8 bytes at a time; a word without `;` costs O(1)) |
+| `@ipMatch` | ipnetwork 0.21.1 | mostly 1.2–2.3× (an address reader 30–45% faster than std's, fuzzed against it on 20M strings) |
+| operator/variable names | phf 0.13.1 | 5–7× (a `match` on literals) |
+| Redis client | redis 1.8.5 ConnectionManager | ahead at 1, 16 and 256 tasks, with 25–50% less client CPU an operation; one connection task drives both directions with write batching up to 64 KiB |
+| DNS answers | hickory-proto | 8 A records 5,807 instructions against 9,920; 1 A 2,011 against 2,487; CNAME + 4 A 6,126 against 7,360 (owner names shared per compression pointer, the question compared on the wire) |
+
+- **SHA-1 kernels**, found by reading the generated code: a closure body
+  that LLVM outlined kept the state in memory (2× slower; now a macro);
+  Intel's reference order of `sha1msg1/2` was 10–15% slower than computing
+  each schedule word just before use; a four-lane `_mm_set_epi32` load went
+  through the stack.
+- **A 1 s stall** (181 of 256 requests timing out at once) was the loaded
+  host, not the client: a lost-wakeup review, a stress run (9M answers per
+  30 s, worst 30 ms) and a torture proxy (4 KiB buffers, 1–64-byte pieces,
+  a watchdog for "requests out and nothing moving for 200 ms") found no
+  stall; redis-rs hit its own timeout the same way under the same load.
+- **Rejected**: a caller-driven connection (lost write batching: much
+  slower at 16 tasks); SIMD CRLF search (lines are a few bytes).
+- **Portable SHA-1 at 1 KiB and up (#127), still 1–2% behind the `sha1`
+  crate on Neoverse N1 and Ice Lake** (64 KiB: 1.017–1.024×; at 16–64 B we
+  are 10–36% faster everywhere, and on Zen 4 at every size). Quiet Spot VMs,
+  2026-12-28, best of two runs. Three attempts, all reverted:
+  - the schedule four words at a time, as the crate computes it (so LLVM
+    vectorises it): Arm unchanged (1.000×), Ice Lake and Zen 4 2–6% slower;
+  - the round constant added to four words at once: more instructions on
+    x86-64 (1.465M against 1.424M at 64 KiB);
+  - the crate's whole lane structure (`[u32; 4]` words, rounds in groups of
+    four): Arm 1.021× → 1.017×, within noise; Ice Lake 3–4% slower at
+    16–64 B.
+  The gap is not the schedule. On Arm the CPU's SHA-1 instructions are the
+  path anyway (0.32–0.46× the crate); the portable rounds run there only
+  with `WAFI_SIMD=portable`.
+
+### Byte search (`wafi_common::find`, replacing memchr)
+
+The portable path (`WAFI_SIMD=portable`; every CPU without SSE2/AVX2/NEON
+kernels) searched a word at a time with a branch a word: about 1.4
+instructions a byte. From 40 bytes it now does four words a round with
+one branch for 32 bytes, checking the first word alone so a match near the
+start costs nothing more. Needles with the top bit set (the stand-in
+check's 0xEF) skip words with no top bit on one OR and one AND a word.
+
+| Portable path, ns (old → new) | Neoverse N1 | Ice Lake | Zen 4 |
+| --- | --- | --- | --- |
+| absent byte, 1 KiB | 131.6 → 100.1 | 113.5 → 54.9 | 115.2 → 44.7 |
+| absent byte, 64 KiB | 8,220 → 6,210 | 7,250 → 3,340 | 7,230 → 2,530 |
+| `byte_iter` absent 0xEF, 4 KiB | 455.5 → 149.6 | 384.9 → 142.5 | 426.3 → 129.7 |
+| `byte_iter` absent ASCII, 4 KiB | 521.4 → 393.5 | 385.9 → 211.5 | 429.3 → 165.3 |
+| absent byte, 16 B | 5.3 → 4.7 | 3.8 → 4.1 | 3.7 → 3.9 |
+| match near the start, 64 B | 2.5 → 2.4 | 2.9 → 2.7 | 2.8 → 3.2 |
+
+Instructions (callgrind, x86-64 portable): 1 KiB absent 1,704 → 826; 4 KiB
+absent 0xEF 5,695 → 1,919 (0.47 a byte). The 16 B row pays the one length
+compare that chooses the path (66 → 69 instructions). The SIMD paths are
+unchanged; against memchr they still trail on 16–64 B absent searches and
+on `byte_iter` counting spaces (pre-existing).
+
+## zstd decoding (`wafi_common::zstd`, #137)
+
+Replaces libzstd 1.5.7 (the `zstd` crate 0.14.4, C through `zstd-sys`) for
+`Content-Encoding: zstd` request bodies; the crate still encodes responses.
+Conformance: tools/compare/tests/zstd.rs (equal output or the same refusal
+on generated, edited, cut and random frames, the zstd project's golden
+files and 300 decodecorpus frames) and the `zstd` fuzz target; the
+deliberate, fail-closed differences are listed in
+crates/wafi-common/src/zstd/mod.rs.
+
+**Speed: not yet faster.** The gateway's path (a `Read` drained 8 KiB at a
+time, 8 MiB window cap), build VM (Xeon 8370C), 2026-12-28, time ours /
+libzstd's (above 1 is slower):
+
+| Body | 1 KiB | 16 KiB | 128 KiB | 1 MiB | 4 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JSON, level 3 / 19 | 1.19 / 1.07 | 1.66 / 1.65 | 1.90 / 1.98 | 2.03 / 1.93 | 2.10 / 1.91 |
+| logs, level 3 / 19 | 1.17 / 1.12 | 1.61 / 1.71 | 1.95 / 2.02 | 1.93 / 2.00 | 2.12 / 1.99 |
+| noise (Huffman literals), level 3 / 19 | **0.84 / 0.84** | 1.31 / 1.41 | 1.41 / 1.50 | 1.43 / 1.53 | 1.61 / 1.50 |
+
+Neither side uses CPU-specific code of its own choosing at run time here
+except libzstd's BMI2 assembly Huffman loop (`huf_decompress_amd64.S`), so
+`WAFI_SIMD=portable` changes nothing on our side. Why libzstd is faster, and
+the next steps:
+- Literals: it picks per table between one symbol a lookup (as ours) and
+  two (`HUF_decompress4X2`, a double-symbol table), and runs the
+  four-stream loop in assembly with five symbols a reload. Ours does one
+  symbol a lookup, four a reload (a sentinel-bit loop like its C one).
+- Sequences: it decodes and executes each sequence in one pass (and
+  prefetches matches in its long-offset variant); ours decodes a block's
+  sequences into a list, then executes them. Its copies are 16/32-byte
+  wildcopies into uninitialised output; ours zero the block's output first
+  (one `resize`, about 3% of the time) and copy 16-byte chunks with bounds
+  checks.
+- Per block: ours rebuilds the predefined tables and clones repeated ones.
+
+Measured after the first round (a container-based bit reader, the
+four-stream interleaved Huffman loop, code values baked into the sequence
+tables, unchecked reads far from the stream start, chunked copies): from
+up to 5× slower (Huffman literals) and 2.3× (sequences) to 1.1–2.1×.
+Request bodies are small (the 1 KiB case is within 20%, and faster for
+Huffman literals), and inspection is bounded by the body limit, so the
+replacement is kept on safety grounds (no C on the untrusted path,
+AGENTS.md §2) while the rest of the gap is worked on.
+
+## JSON Schema (`json_schema`)
+
+Against jsonschema 0.67 with serde_json: faster in all 126 measured cases,
+best and portable path (ratio at most 0.89): compile 0.57–0.59 (GitHub's
+OpenAPI description 25.7 → 14.6 ms; it was 49.5 s at first, #88), validate
+0.61–0.86. JSON Schema Test Suite: 7,500 passed, 0 failed. Taken from
+jsonschema (ideas, no code): a separate lean `is_valid` path (we built error
+messages eagerly, serialising every failing `oneOf` branch: validate-only
+was 4–17× slower), validators specialised by keyword combination,
+`KeyHead`-style name matching (length and first/last 8 bytes as integers),
+accepted-type masks so a type-only child costs no call, a byte-at-a-time
+matcher for the usual `^…$` patterns, and no per-segment path strings.
+Ours goes further on cyclic `$ref`s (marked by a Tarjan SCC at compile
+time) and exact decimal `multipleOf`.
+
+## HTTP types (`wafi-http-types`)
+
+Against the `http` crate 1.6.0 it replaced (issue #136), callgrind
+instructions per iteration on the build VM, portable path
+(`tools/compare/benches/http_{header,uri,misc}.rs`):
+
+| Case | ours | http |
+| --- | ---: | ---: |
+| `Uri` origin-form `/` (copied / shared) | 258 / 94 | 260 / 96 |
+| `Uri` origin-form 30 B | 507 / 345 | 572 / 410 |
+| `Uri` origin-form 200 B | 960 / 779 | 1,875 / 1,694 |
+| `Uri` absolute-form `https://host:port/path?q` | 902 / 551 | 913 / 562 |
+| `Uri` authority-form `host:port` | 423 / 259 | 535 / 371 |
+| `Uri` path + query + authority read | 29 | 29 |
+| `HeaderMap` build (14 request headers) | 7,169 | 8,355 |
+| 8 lookups / iterate / 7 response inserts / clone | 1,263 / 249 / 2,049 / 2,014 | 1,711 / 298 / 3,680 / 2,531 |
+| `HeaderName::from_bytes`, 14 names (10 standard) / 14 never-repeated | 3,012 / 5,194 | 3,019 / 5,265 |
+| `Method::from_bytes` | 283 | 315 |
+| `StatusCode::from_u16` + a digit of `as_str`, 500 codes | 7,507 | 7,507 |
+| `Request` / `Response` builder, 10 headers | 9,703 / 8,382 | 10,545 / 9,891 |
+
+Where the last losses came from, and what closed them (2026-12-28):
+- **Header names:** the folded copy went to a zeroed 64-byte stack buffer
+  for every name (`http`'s scratch buffer is uninitialised). The buffer
+  is now sized to the name (16, 32 or 64 bytes): most names zero 16 bytes.
+- **Authority-form targets:** `http` (and our port of its logic) scans for
+  a `scheme://` byte by byte and then scans the authority again. Scheme
+  characters are plain authority characters, so one authority scan now
+  answers both: a `scheme://` prefix stops it just after its `:`
+  (`Scheme::other_prefix`).
+- **Absolute-form targets:** the case-insensitive `http://`/`https://`
+  test was two byte loops (about 60 instructions). It is now one 8-byte
+  load and two masked compares (OR 0x20 lowercases a letter and maps no
+  other byte onto `h`, `t`, `p` or `s`).
+- **Ties left:** reading the three parts of a parsed `Uri` (three field
+  reads), and `StatusCode` (a range check and one table load, which is
+  as short as it gets). Both are the same minimal machine code on both
+  sides, with no instruction left to remove. The status bench used to
+  measure `as_str().len()`, which is the constant 3, so the lookup was
+  optimised away; it now reads a digit.
+- **Tried and dropped:** skipping the 8-byte chunked scan for runs under
+  16 bytes (origin-form +6%), and an iterator skip in the authority
+  validator's inner loop (absolute-form +1.5%). Worker H1's earlier tries
+  for names (a perfect hash, a first/last-letter filter, inline short
+  names, a per-thread cache) each lost elsewhere.
+
+## The WAF engine (per request)
+
+First round (#91; engine only, CRS 4.32 as the gateway loads it): GET
+1,154k → 996k instructions (−13.7%), 1.8 KB JSON POST 10.56M → 5.80M
+(−45%), form −16%, blocked SQLi −12%; end to end on a quiet VM +4.4% GET,
++58% JSON, +12% blocked. What each step bought:
+
+| Change | GET | JSON |
+| --- | ---: | ---: |
+| per-phase transformation cache, one-pass byte profile per value, O(1) pre-regex checks | −4.2% | −16.7% |
+| libinjection keywords by hash instead of binary search (9,359 entries) | −0.3% | −2.0% |
+| literal prefilter per (phase, chain): one Aho-Corasick DFA of the strings rules need | −1.6% | −11% |
+| tag blooms for `ctl:ruleRemove*ByTag`, numeric rule ids | −1.7% | ~0 |
+| cached multiMatch stages | +2.5% | −7% |
+| seeded foldhash instead of SipHash | −4.0% | −0.8% |
+| whole-target skip (the OR of all values' marks and profiles) | −5.2% | −16.8% |
+| TX `setvar` in place, stack-built numbers, lazy matched-data ids | −0.5% | ~0 |
+
+Measured and dropped: summaries for rules without literal slots (+1–2%),
+literal slots for every multiMatch stage (+15%), literal sets capped at 64,
+ranking literal sets before reduction. Costs: ruleset load 0.15 → 0.45 s,
+about 25 MB of literal DFAs per ruleset. Later rounds (prepared TX-only
+initialisation, per-site presets) and the comparison with libmodsecurity
+and Coraza: docs/waf-comparison.md.

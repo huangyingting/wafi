@@ -9,6 +9,9 @@
 //! * no 0-RTT (replayable requests), idle and header timeouts, stream and
 //!   header-size limits as in `[edge]`.
 //!
+//! HTTP/3 itself (frames, QPACK, the request and control streams, the
+//! RFC 9114 field rules) is `wafi_http::server::h3`.
+//!
 //! QUIC connections live in one process: on a reload the old process closes
 //! its HTTP/3 connections and clients reconnect to the new one (TCP
 //! connections, by contrast, drain without interruption).
@@ -18,9 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::Router;
-use bytes::{Buf, Bytes};
-use http_body_util::BodyExt;
+use wafi_http::router::Router;
+use wafi_http::server::h3;
 
 use crate::App;
 use crate::edge::ConnectionLimiter;
@@ -34,6 +36,9 @@ pub async fn serve(
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let edge = app.config.edge.clone();
+    // Refused requests counted by kind, as HTTP/1.1's and HTTP/2's are.
+    let counters = crate::edge::EdgeCounters::new(&app.metrics);
+    let refused: h3::RefusedFn = Arc::new(move |kind| counters.refused(kind));
     let mut crypto = (*tls).clone();
     crypto.alpn_protocols = vec![b"h3".to_vec()];
     crypto.max_early_data_size = 0;
@@ -42,8 +47,17 @@ pub async fn serve(
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(edge.http2_max_concurrent_streams.into())
-        // HTTP/3 needs three (control, QPACK encoder and decoder).
-        .max_concurrent_uni_streams(3u32.into())
+        // HTTP/3 needs three (control, QPACK encoder and decoder); a few
+        // more so a second control or encoder stream, or a push stream, is
+        // seen and refused (H3_STREAM_CREATION_ERROR) rather than blocked.
+        .max_concurrent_uni_streams(8u32.into())
+        // Explicitly bound QUIC flow-control windows (matching HTTP/2's 4 MiB
+        // connection / 1 MiB stream caps) and disable unused QUIC datagrams so
+        // concurrent peers cannot pin Quinn's large default receive buffers.
+        .receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024))
+        .stream_receive_window(quinn::VarInt::from_u32(1024 * 1024))
+        .send_window(4 * 1024 * 1024)
+        .datagram_receive_buffer_size(None)
         .max_idle_timeout(Some(
             Duration::from_millis(edge.idle_timeout_ms).try_into()?,
         ));
@@ -94,9 +108,10 @@ pub async fn serve(
                     continue;
                 };
                 let (app, router, drain, limiter) = (app.clone(), router.clone(), drain_rx.clone(), limiter.clone());
+                let refused = refused.clone();
                 connections.spawn(async move {
                     let _guard = guard;
-                    if let Err(e) = connection(app, router, incoming, remote, drain, limiter).await {
+                    if let Err(e) = connection(app, router, incoming, remote, drain, limiter, refused).await {
                         tracing::debug!(%remote, error = %format!("{e:#}"), "HTTP/3 connection ended");
                     }
                 });
@@ -121,6 +136,7 @@ async fn connection(
     remote: SocketAddr,
     drain: tokio::sync::watch::Receiver<bool>,
     limiter: Arc<ConnectionLimiter>,
+    refused: h3::RefusedFn,
 ) -> anyhow::Result<()> {
     let edge = &app.config.edge;
     let conn = tokio::time::timeout(
@@ -129,148 +145,17 @@ async fn connection(
     )
     .await
     .context("QUIC handshake timed out")??;
-    let quic = conn.clone();
-    let mut h3 = h3::server::builder()
-        .max_field_section_size(edge.max_header_bytes as u64)
-        .build::<_, Bytes>(h3_quinn::Connection::new(conn))
-        .await?;
-    let header_timeout = Duration::from_millis(edge.header_read_timeout_ms);
-    let draining = crate::edge::until_set(drain);
-    tokio::pin!(draining);
-    let mut goaway = false;
-    // Requests in flight, and when the last one ended: QUIC's own idle
-    // timer is reset by any packet (PINGs too), so a client could hold an
-    // idle connection forever, as with HTTP/2.
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut idle_since = tokio::time::Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let idle_ms = edge.idle_timeout_ms;
-    loop {
-        tokio::select! {
-            accepted = h3.accept() => match accepted? {
-                Some(resolver) => {
-                    let (router, active) = (router.clone(), active.clone());
-                    active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    tokio::spawn(async move {
-                        let in_flight = InFlight(active);
-                        let Ok(Ok((req, stream))) = tokio::time::timeout(header_timeout, resolver.resolve_request()).await else {
-                            return;
-                        };
-                        if let Err(e) = request(router, req, stream, remote).await {
-                            tracing::debug!(%remote, error = %format!("{e:#}"), "HTTP/3 request failed");
-                        }
-                        drop(in_flight);
-                    });
-                }
-                None => return Ok(()),
-            },
-            _ = &mut draining, if !goaway => {
-                goaway = true;
-                h3.shutdown(0).await?;
-            }
-            _ = tick.tick() => {
-                if active.load(std::sync::atomic::Ordering::Acquire) > 0 {
-                    idle_since = tokio::time::Instant::now();
-                    continue;
-                }
-                // As on TCP: 5 s when the listener is nearly full.
-                let limit = if limiter.load() >= 0.8 { idle_ms.min(5_000) } else { idle_ms };
-                if idle_since.elapsed() > Duration::from_millis(limit) {
-                    quic.close(0u32.into(), b"idle");
-                    return Ok(());
-                }
-            }
-        }
-    }
-}
-
-/// Counts a request as in flight until dropped.
-struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-/// Headers HTTP/3 forbids (connection-specific).
-const CONNECTION_HEADERS: [&str; 5] = [
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "transfer-encoding",
-    "upgrade",
-];
-
-async fn request<S>(
-    router: Router,
-    req: axum::http::Request<()>,
-    stream: h3::server::RequestStream<S, Bytes>,
-    remote: SocketAddr,
-) -> anyhow::Result<()>
-where
-    S: h3::quic::BidiStream<Bytes> + Send + 'static,
-    S::RecvStream: Send + 'static,
-    S::SendStream: Send + 'static,
-{
-    use tower::ServiceExt;
-    let (mut send, mut recv) = stream.split();
-    // A request whose stream ends right after its headers has no body: it
-    // must look empty (as over TCP), so the edge guard runs every WAF phase
-    // on it rather than leaving the body phase to the handler.
-    let body = match recv.recv_data().await? {
-        None => axum::body::Body::empty(),
-        Some(mut first) => {
-            let first = first.copy_to_bytes(first.remaining());
-            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-            tokio::spawn(async move {
-                if tx.send(Ok(first)).await.is_err() {
-                    return;
-                }
-                loop {
-                    match recv.recv_data().await {
-                        Ok(Some(mut chunk)) => {
-                            let bytes = chunk.copy_to_bytes(chunk.remaining());
-                            if tx.send(Ok(bytes)).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(None) => return,
-                        Err(e) => {
-                            let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
-                            return;
-                        }
-                    }
-                }
-            });
-            axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
-        }
+    // Read for each request: when the listener is nearly full, idle reads
+    // and idle connections get 5 s at most, as on TCP. The numbers are the
+    // ones HTTP/1.1 and HTTP/2 use (crate::edge::edge_limits).
+    let edge = edge.clone();
+    let limits: h3::LimitsFn =
+        Arc::new(move || crate::edge::edge_limits(&edge, limiter.load() >= 0.8));
+    let handler = move |mut req: wafi_http::router::Request| {
+        req.extensions_mut()
+            .insert(wafi_http::router::ConnectInfo(remote));
+        router.clone().oneshot(req)
     };
-    let (parts, ()) = req.into_parts();
-    let mut req = axum::http::Request::from_parts(parts, body);
-    req.extensions_mut()
-        .insert(axum::extract::ConnectInfo(remote));
-    let response = match router.oneshot(req).await {
-        Ok(response) => response,
-        Err(never) => match never {},
-    };
-    let (mut parts, mut body) = response.into_parts();
-    for name in CONNECTION_HEADERS {
-        parts.headers.remove(name);
-    }
-    send.send_response(axum::http::Response::from_parts(parts, ()))
-        .await?;
-    while let Some(frame) = body.frame().await {
-        let frame = frame?;
-        match frame.into_data() {
-            Ok(data) => send.send_data(data).await?,
-            Err(frame) => {
-                if let Ok(trailers) = frame.into_trailers() {
-                    send.send_trailers(trailers).await?;
-                }
-            }
-        }
-    }
-    send.finish().await?;
+    h3::serve_connection_with(conn, limits, drain, handler, refused).await?;
     Ok(())
 }

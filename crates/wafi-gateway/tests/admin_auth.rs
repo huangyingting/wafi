@@ -8,26 +8,17 @@ use std::time::Duration;
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde_json::{Value, json};
-use sha2::Digest;
 use wafi_auth::keys::KeyStore;
+use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::config::{Config, SecurityConfig};
 use wafi_core::{admin_router, public_router};
 use wafi_gateway::{Settings, build};
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -52,7 +43,7 @@ impl Idp {
         );
         let public = key.public_key().as_ref().to_vec();
         let jwk = json!({"kty": "EC", "crv": "P-256", "kid": "k1", "alg": "ES256", "use": "sig",
-            "x": URL_SAFE_NO_PAD.encode(&public[1..33]), "y": URL_SAFE_NO_PAD.encode(&public[33..65])});
+            "x": wafi_common::base64::encode_url(&public[1..33]), "y": wafi_common::base64::encode_url(&public[33..65])});
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://{}", listener.local_addr().unwrap());
         let challenge: Arc<Mutex<Option<String>>> = Arc::default();
@@ -70,37 +61,37 @@ impl Idp {
             "authorization_endpoint": format!("{issuer}/authorize"),
             "token_endpoint": format!("{issuer}/token"),
         });
-        let app = axum::Router::new()
+        let app = wafi_http::router::Router::new()
             .route(
                 "/.well-known/openid-configuration",
-                axum::routing::get(move || async move { axum::Json(discovery) }),
+                wafi_http::router::get(move || async move { wafi_http::router::Json(discovery) }),
             )
             .route(
                 "/keys",
-                axum::routing::get(move || async move { axum::Json(json!({"keys": [jwk]})) }),
+                wafi_http::router::get(move || async move { wafi_http::router::Json(json!({"keys": [jwk]})) }),
             )
             .route(
                 "/token",
-                axum::routing::post(move |body: String| {
+                wafi_http::router::post(move |body: String| {
                     let (challenge, roles, signer) = (challenge.clone(), roles.clone(), signer.clone());
                     async move {
-                        let form: Vec<(String, String)> = serde_urlencoded::from_str(&body).unwrap();
+                        let form: Vec<(String, String)> = wafi_common::form::from_str(&body).unwrap();
                         let get = |k: &str| form.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
                         assert_eq!(get("grant_type").as_deref(), Some("authorization_code"));
                         assert_eq!(get("client_id").as_deref(), Some(CLIENT));
                         let verifier = get("code_verifier").unwrap();
                         let expected = challenge.lock().unwrap().clone().unwrap();
-                        let computed = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
+                        let computed = wafi_common::base64::encode_url(wafi_common::sha256::Sha256::digest(verifier.as_bytes()));
                         if get("code").as_deref() != Some("good") || computed != expected {
-                            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "invalid_grant"})));
+                            return (wafi_http_types::StatusCode::BAD_REQUEST, wafi_http::router::Json(json!({"error": "invalid_grant"})));
                         }
                         let roles = roles.lock().unwrap().clone();
                         let token = signer(json!({"aud": CLIENT, "sub": "u-7", "preferred_username": "ann@example.com", "roles": roles}));
-                        (axum::http::StatusCode::OK, axum::Json(json!({"id_token": token, "access_token": "opaque"})))
+                        (wafi_http_types::StatusCode::OK, wafi_http::router::Json(json!({"id_token": token, "access_token": "opaque"})))
                     }
                 }),
             );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { wafi_http::router::serve(listener, app).await.unwrap() });
         idp
     }
 
@@ -113,12 +104,13 @@ impl Idp {
             obj.entry("iss").or_insert(json!(issuer));
             obj.entry("exp").or_insert(json!(now + 600));
             obj.entry("iat").or_insert(json!(now));
-            let header = URL_SAFE_NO_PAD
-                .encode(json!({"alg": "ES256", "kid": "k1", "typ": "JWT"}).to_string());
-            let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+            let header = wafi_common::base64::encode_url(
+                json!({"alg": "ES256", "kid": "k1", "typ": "JWT"}).to_string(),
+            );
+            let payload = wafi_common::base64::encode_url(claims.to_string());
             let input = format!("{header}.{payload}");
             let sig = key.sign(&SystemRandom::new(), input.as_bytes()).unwrap();
-            format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+            format!("{input}.{}", wafi_common::base64::encode_url(sig.as_ref()))
         })
     }
 
@@ -131,12 +123,12 @@ impl Idp {
 
 struct Admin {
     base: String,
-    dir: std::path::PathBuf,
+    dir: wafi_common::scratch::Scratch,
     http: reqwest::Client,
 }
 
 async fn start(idp: &Idp) -> Admin {
-    let dir = std::env::temp_dir().join(format!("wafi-admin-{}", fastrand::u64(..)));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-admin");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("policy.toml"), "").unwrap();
     let config = Config {
@@ -184,19 +176,23 @@ impl Admin {
         req.send().await.unwrap().status().as_u16()
     }
 
-    async fn audit(&self) -> Vec<Value> {
-        for _ in 0..50 {
+    /// The audit log's events once `ready` holds for them (events are
+    /// written in the background, one after another), or what there is
+    /// after 5 s.
+    async fn audit_until(&self, ready: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let mut events = Vec::new();
+        for _ in 0..100 {
             let text = std::fs::read_to_string(self.dir.join("audit.jsonl")).unwrap_or_default();
-            let events: Vec<Value> = text
+            events = text
                 .lines()
-                .filter_map(|l| serde_json::from_str(l).ok())
+                .filter_map(|l| wafi_common::json::from_str(l).ok())
                 .collect();
-            if events.iter().any(|e| e["operator"].is_string()) {
-                return events;
+            if ready(&events) {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        vec![]
+        events
     }
 }
 
@@ -286,23 +282,23 @@ async fn roles_decide_what_operators_may_do() {
     assert_eq!(who["role"], "operator");
     assert_eq!(who["name"], "bob@example.com");
 
-    // Every write is audited with who made it.
-    let events = admin.audit().await;
-    let writes: Vec<&Value> = events.iter().filter(|e| e["action"] == "admin").collect();
-    assert!(writes.iter().any(|e| {
-        e["path"] == ban
+    // Every write is audited with who made it. The events are written in
+    // the background: wait for both, not just the first.
+    let oidc_ban = |e: &Value| {
+        e["action"] == "admin"
+            && e["path"] == ban
             && e["method"] == "PUT"
             && e["status"] == 200
             && e["operator"]
                 .as_str()
-                .unwrap()
-                .starts_with("bob@example.com (oidc:")
-    }));
-    assert!(
-        writes
-            .iter()
-            .any(|e| e["operator"] == "admin token (token)")
-    );
+                .is_some_and(|o| o.starts_with("bob@example.com (oidc:"))
+    };
+    let token_write = |e: &Value| e["action"] == "admin" && e["operator"] == "admin token (token)";
+    let events = admin
+        .audit_until(|events| events.iter().any(oidc_ban) && events.iter().any(token_write))
+        .await;
+    assert!(events.iter().any(oidc_ban), "{events:?}");
+    assert!(events.iter().any(token_write), "{events:?}");
 }
 
 #[tokio::test]
@@ -417,10 +413,12 @@ async fn the_console_signs_operators_in() {
         .unwrap();
     assert_eq!(reset.status(), 403);
 
-    // 4. Signing out clears it.
+    // 4. Signing out clears it, and revokes it: a copy of the cookie no
+    // longer works either.
     let out = admin
         .http
         .post(format!("{}/admin/ui/logout", admin.base))
+        .header("cookie", &session)
         .send()
         .await
         .unwrap();
@@ -430,12 +428,19 @@ async fn the_console_signs_operators_in() {
             .unwrap()
             .contains("Max-Age=0")
     );
-    let events = admin.audit().await;
-    assert!(
-        events
-            .iter()
-            .any(|e| e["action"] == "sign_in" && e["detail"] == "operator")
-    );
+    let replayed = admin
+        .http
+        .get(format!("{}/admin/v1/whoami", admin.base))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replayed.status(), 401);
+    let signed_in = |e: &Value| e["action"] == "sign_in" && e["detail"] == "operator";
+    let events = admin
+        .audit_until(|events| events.iter().any(signed_in))
+        .await;
+    assert!(events.iter().any(signed_in), "{events:?}");
 }
 
 #[tokio::test]

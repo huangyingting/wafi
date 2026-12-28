@@ -31,6 +31,12 @@ impl Operator for ValidateUtf8EncodingOperator {
         }
     }
 
+    fn rules_out_profile(&self, profile: &crate::bytes::Profile) -> bool {
+        // ASCII alone is valid UTF-8.
+        const ASCII: crate::bytes::ByteSet = [!0, !0, 0, 0];
+        profile.within(&ASCII)
+    }
+
     fn name(&self) -> &'static str {
         "validateUtf8Encoding"
     }
@@ -39,7 +45,7 @@ impl Operator for ValidateUtf8EncodingOperator {
 /// Check if a string has valid URL encoding.
 fn is_valid_url_encoding(s: &str) -> bool {
     let mut rest = s.as_bytes();
-    while let Some(offset) = memchr::memchr(b'%', rest) {
+    while let Some(offset) = wafi_common::find::byte(b'%', rest) {
         rest = &rest[offset..];
         while rest.first() == Some(&b'%') {
             let [_, high, low, tail @ ..] = rest else {

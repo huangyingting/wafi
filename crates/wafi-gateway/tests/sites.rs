@@ -5,39 +5,32 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
 use wafi_auth::keys::KeyStore;
-use wafi_core::config::{Config, Site, SiteKind, SiteRoute};
+use wafi_common::json;
+use wafi_common::json::Value;
+use wafi_core::config::{Config, Edge, Site, SiteKind, SiteRoute};
 use wafi_core::public_router;
 use wafi_core::waf::{WafConfig, WafMode};
 use wafi_gateway::{Settings, build};
+use wafi_http::router::IntoResponse;
+use wafi_http_types::{HeaderMap, StatusCode};
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
 /// Upstream app: echoes what it received; also redirects, streams, and
 /// speaks WebSocket.
 async fn upstream(name: &'static str) -> SocketAddr {
-    let echo = move |method: axum::http::Method,
-                     uri: axum::http::Uri,
+    let echo = move |method: wafi_http_types::Method,
+                     uri: wafi_http_types::Uri,
                      headers: HeaderMap,
-                     body: axum::body::Bytes| async move {
-        let h: serde_json::Map<String, Value> = headers
+                     body: bytes::Bytes| async move {
+        let h: wafi_common::json::Map = headers
             .iter()
             .map(|(k, v)| {
                 (
@@ -46,7 +39,7 @@ async fn upstream(name: &'static str) -> SocketAddr {
                 )
             })
             .collect();
-        axum::Json(
+        wafi_http::router::Json(
             json!({"upstream": name, "method": method.as_str(), "uri": uri.to_string(), "headers": h,
             "body": String::from_utf8_lossy(&body)}),
         )
@@ -59,29 +52,54 @@ async fn upstream(name: &'static str) -> SocketAddr {
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
             Some((
-                Ok::<_, std::io::Error>(axum::body::Bytes::from(format!("data: {i}\n\n"))),
+                Ok::<_, std::io::Error>(bytes::Bytes::from(format!("data: {i}\n\n"))),
                 i + 1,
             ))
         });
         (
             [("content-type", "text/event-stream")],
-            axum::body::Body::from_stream(s),
+            wafi_http::Body::from_stream(s),
         )
     };
-    let ws = |upgrade: WebSocketUpgrade| async move {
-        upgrade.on_upgrade(|mut socket| async move {
-            while let Some(Ok(msg)) = socket.recv().await {
+    let ws = |mut req: wafi_http::router::Request| async move {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{
+            Message, handshake::derive_accept_key, protocol::Role,
+        };
+        let key = req
+            .headers()
+            .get("sec-websocket-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let accept = derive_accept_key(key.as_bytes());
+        let on_upgrade = req
+            .extensions_mut()
+            .remove::<wafi_http::server::h1::OnUpgrade>();
+        tokio::spawn(async move {
+            let Some(u) = on_upgrade else { return };
+            let Ok(io) = u.upgraded().await else { return };
+            let mut socket =
+                tokio_tungstenite::WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+            while let Some(Ok(msg)) = socket.next().await {
                 if let Message::Text(t) = msg {
                     let _ = socket.send(Message::Text(format!("echo:{t}").into())).await;
                 }
             }
-        })
+        });
+        wafi_http_types::Response::builder()
+            .status(wafi_http_types::StatusCode::SWITCHING_PROTOCOLS)
+            .header(wafi_http_types::header::CONNECTION, "upgrade")
+            .header(wafi_http_types::header::UPGRADE, "websocket")
+            .header("sec-websocket-accept", accept)
+            .body(wafi_http::Body::empty())
+            .unwrap()
     };
     serve(
-        axum::Router::new()
-            .route("/redirect", axum::routing::get(redirect))
-            .route("/stream", axum::routing::get(stream))
-            .route("/ws", axum::routing::get(ws))
+        wafi_http::router::Router::new()
+            .route("/redirect", wafi_http::router::get(redirect))
+            .route("/stream", wafi_http::router::get(stream))
+            .route("/ws", wafi_http::router::get(ws))
             .fallback(echo),
     )
     .await
@@ -200,6 +218,9 @@ async fn proxies_requests_faithfully() {
         .header("x-custom", "kept")
         .header("connection", "x-drop-me")
         .header("x-drop-me", "secret")
+        .header("x-forwarded-port", "6666")
+        .header("x-original-url", "/admin")
+        .header("x-forwarded-client-cert", "Hash=forged")
         .body("payload")
         .send()
         .await
@@ -227,6 +248,16 @@ async fn proxies_requests_faithfully() {
         h.get("x-drop-me").is_none(),
         "headers listed in Connection are hop-by-hop"
     );
+    for forged in [
+        "x-forwarded-port",
+        "x-original-url",
+        "x-forwarded-client-cert",
+    ] {
+        assert!(
+            h.get(forged).is_none(),
+            "{forged} from the client reached the upstream"
+        );
+    }
 
     let redirect = client()
         .get(format!("http://{gw}/redirect"))
@@ -430,6 +461,335 @@ async fn enforces_body_limit_and_site_waf() {
 }
 
 #[tokio::test]
+async fn waf_sees_the_connection_header_the_client_sent() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // `close` is a connection option, not a header the client nominates, and
+    // client-nominated hop-by-hop headers (e.g. `Connection: keep-alive, close, x`
+    // or `Connection: Transfer-Encoding, x`) must not be stripped before the
+    // WAF sees the unmodified wire headers — including when Phase 2 inspects a
+    // request body using `PendingHead`.
+    let up = upstream("app").await;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-connection");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("connection.conf");
+    std::fs::write(
+        &rules,
+        "SecRuleEngine On\n\
+         SecRule REQUEST_HEADERS:Connection \"@rx \\b(?:keep-alive|close),\\s?(?:keep-alive|close)\\b\" \
+         \"id:920210,phase:1,deny,status:403\"\n\
+         SecRule REQUEST_METHOD \"@rx ^(?:GET|HEAD)$\" \
+         \"id:920171,phase:1,deny,status:403,chain\"\n\
+         SecRule &REQUEST_HEADERS:Transfer-Encoding \"@gt 0\" \"\"\n\
+         SecRule REQUEST_HEADERS:X-Body-Phase1 \"@streq score\" \
+         \"id:990001,phase:1,pass,setvar:tx.score=1\"\n\
+         SecRule REQUEST_BODY \"@contains evil-payload\" \
+         \"id:990002,phase:2,deny,status:403,chain\"\n\
+         SecRule TX:score \"@eq 1\" \"\"\n",
+    )
+    .unwrap();
+    let gw = gateway(Config {
+        waf: Some(WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules],
+        }),
+        sites: vec![proxy_site(
+            "block.test",
+            vec![format!("http://{up}")],
+            vec![],
+            Some(WafMode::Block),
+        )],
+        ..Config::default()
+    })
+    .await;
+    for (raw_req, label, want) in [
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nConnection: keep-alive, close\r\n\r\n",
+            "keep-alive, close",
+            "403",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nConnection: keep-alive, close, x\r\nX: 1\r\n\r\n",
+            "keep-alive, close, x",
+            "403",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nConnection: close, close\r\n\r\n",
+            "close, close",
+            "403",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nTransfer-Encoding: chunked\r\nConnection: Transfer-Encoding, x\r\n\r\n4\r\nbody\r\n0\r\n\r\n",
+            "GET chunked + Connection: Transfer-Encoding, x",
+            "403",
+        ),
+        (
+            "POST / HTTP/1.1\r\nHost: block.test\r\nConnection: x-drop-me\r\nX-Drop-Me: 1\r\nX-Body-Phase1: score\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n\r\nevil-payload",
+            "POST Phase 1+2 PendingHead preserved across Connection stripping",
+            "403",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nConnection: close\r\n\r\n",
+            "close",
+            "200",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: block.test\r\nConnection: keep-alive\r\n\r\n",
+            "keep-alive",
+            "200",
+        ),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(gw).await.unwrap();
+        s.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await.unwrap();
+        let status = String::from_utf8_lossy(&head[9..12]).into_owned();
+        assert_eq!(status, want, "{label}");
+    }
+
+    // Benign client-nominated hop-by-hop header must still be stripped before
+    // reaching upstream.
+    let mut s = tokio::net::TcpStream::connect(gw).await.unwrap();
+    s.write_all(
+        b"GET /echo HTTP/1.1\r\nHost: block.test\r\nConnection: close, x-hop-secret\r\nX-Hop-Secret: leak\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.starts_with("HTTP/1.1 200"), "{resp_str}");
+    assert!(
+        !resp_str.contains("x-hop-secret") && !resp_str.contains("leak"),
+        "client-nominated Connection header reached upstream: {resp_str}"
+    );
+}
+
+#[tokio::test]
+async fn connection_header_cannot_strip_forwarded_client_ip_or_bypass_bans() {
+    use std::net::IpAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let up = upstream("app").await;
+    let mut config = Config {
+        sites: vec![proxy_site(
+            "ban.test",
+            vec![format!("http://{up}")],
+            vec![],
+            None,
+        )],
+        ..Config::default()
+    };
+    config.edge.trusted_proxies = vec!["127.0.0.1".into()];
+    let app = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+    let banned_ip: IpAddr = "203.0.113.77".parse().unwrap();
+    app.app.security.ban(banned_ip, 300, "test ban").await;
+    let gw = serve(public_router(app)).await;
+
+    for (raw_req, label, want) in [
+        (
+            "GET / HTTP/1.1\r\nHost: ban.test\r\nX-Forwarded-For: 203.0.113.77\r\nConnection: close, X-Forwarded-For\r\n\r\n",
+            "banned IP trying to strip X-Forwarded-For via Connection",
+            "403",
+        ),
+        (
+            "GET / HTTP/1.1\r\nHost: ban.test\r\nX-Forwarded-For: 198.51.100.42\r\nConnection: close, X-Forwarded-For\r\n\r\n",
+            "unbanned IP still allowed",
+            "200",
+        ),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(gw).await.unwrap();
+        s.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await.unwrap();
+        let status = String::from_utf8_lossy(&head[9..12]).into_owned();
+        assert_eq!(status, want, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn bodyless_requests_are_judged_once_on_the_fast_path() {
+    // A WAF-enabled site serves bodyless requests on the edge's fast path,
+    // the WAF judging them there; a request it flags goes on to the full
+    // guard with the verdict, judged and charged against the client's budget
+    // once.
+    let up = upstream("app").await;
+    let gw = gateway(Config {
+        waf: Some(waf()),
+        edge: Edge {
+            requests_per_minute_per_ip: 8,
+            ..Edge::default()
+        },
+        sites: vec![
+            proxy_site(
+                "block.test",
+                vec![format!("http://{up}")],
+                vec![],
+                Some(WafMode::Block),
+            ),
+            proxy_site(
+                "detect.test",
+                vec![format!("http://{up}")],
+                vec![],
+                Some(WafMode::Detect),
+            ),
+        ],
+        ..Config::default()
+    })
+    .await;
+    let c = client();
+    let get = |host: &'static str, ua: &'static str| {
+        c.get(format!("http://{gw}/items?q=1"))
+            .header("host", host)
+            .header("user-agent", ua)
+            .header("accept", "text/html")
+            .send()
+    };
+    let browser = "Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0";
+    assert_eq!(get("block.test", browser).await.unwrap().status(), 200);
+    assert_eq!(get("block.test", "sqlmap/1.7").await.unwrap().status(), 403);
+    assert_eq!(get("detect.test", browser).await.unwrap().status(), 200);
+    // Five flagged requests on the detect site, served: with the three
+    // above, eight of the budget of eight. Counted twice, the budget would
+    // have run out before them.
+    for _ in 0..5 {
+        assert_eq!(
+            get("detect.test", "sqlmap/1.7").await.unwrap().status(),
+            200
+        );
+    }
+    assert_eq!(get("detect.test", browser).await.unwrap().status(), 429);
+}
+
+/// A decompression bomb is refused once it decodes past a bounded multiple
+/// of its size, not inflated to the site's whole body limit first (it was:
+/// 16 MiB, about 9 ms of a core each, on the core's event loop).
+#[tokio::test]
+async fn a_decompression_bomb_is_refused_early() {
+    use std::io::Write;
+    let up = upstream("app").await;
+    // Bodies are decoded for whatever inspects them: here a WAF with body
+    // access and no rules that would refuse the request before its body
+    // is read.
+    let dir = wafi_common::scratch::Scratch::dir("wafi-bomb");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("bodies.conf");
+    std::fs::write(&rules, "SecRuleEngine On\nSecRequestBodyAccess On\n").unwrap();
+    let waf = WafConfig {
+        mode: WafMode::Block,
+        rules: vec![rules],
+    };
+    let mut site = proxy_site(
+        "bomb.test",
+        vec![format!("http://{up}")],
+        vec![],
+        Some(WafMode::Block),
+    );
+    site.max_body_bytes = Some(16 << 20);
+    let gw = gateway(Config {
+        waf: Some(waf),
+        sites: vec![site],
+        ..Config::default()
+    })
+    .await;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    e.write_all(b"a=").unwrap();
+    // 8 MiB once decoded, under the site's 16 MiB limit: only the ratio
+    // cap refuses it.
+    e.write_all(&vec![b'b'; 8 << 20]).unwrap();
+    let bomb = e.finish().unwrap();
+    assert!(bomb.len() < 64 << 10);
+    let started = std::time::Instant::now();
+    let r = client()
+        .post(format!("http://{gw}/form"))
+        .header("host", "bomb.test")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("content-encoding", "gzip")
+        .body(bomb)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    // Generous: decoding stops at the ratio cap, a few MiB, not 16 MiB.
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn compressed_bodies_are_inspected_decoded() {
+    use std::io::Write;
+    let up = upstream("app").await;
+    // CRS refuses Content-Encoding on requests (920450); sites that accept
+    // compressed uploads lift that, and then the body must still be read.
+    let dir = wafi_common::scratch::Scratch::dir("wafi-coding");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lift = dir.join("allow-compressed.conf");
+    std::fs::write(&lift, "SecRuleRemoveById 920450\n").unwrap();
+    let mut waf = waf();
+    waf.rules.push(lift);
+    let gw = gateway(Config {
+        waf: Some(waf),
+        sites: vec![
+            proxy_site(
+                "block.test",
+                vec![format!("http://{up}")],
+                vec![],
+                Some(WafMode::Block),
+            ),
+            proxy_site(
+                "off.test",
+                vec![format!("http://{up}")],
+                vec![],
+                Some(WafMode::Off),
+            ),
+        ],
+        ..Config::default()
+    })
+    .await;
+    let gzip = |data: &[u8]| {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    };
+    let c = client();
+    let post = |host: &'static str, coding: &'static str, body: Vec<u8>| {
+        c.post(format!("http://{gw}/search"))
+            .header("host", host)
+            .header("content-type", "application/json")
+            .header("content-encoding", coding)
+            .body(body)
+            .send()
+    };
+    let attack = br#"{"q": "1' UNION SELECT password FROM users--"}"#;
+    // Compressing an attack does not hide it from the WAF.
+    let r = post("block.test", "gzip", gzip(attack)).await.unwrap();
+    assert_eq!(r.status(), 403);
+    // Harmless compressed bodies reach the upstream as they were sent.
+    let harmless = gzip(br#"{"q": "shoes"}"#);
+    let r = post("block.test", "gzip", harmless.clone()).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let seen: Value = r.json().await.unwrap();
+    assert_eq!(seen["headers"]["content-encoding"], "gzip");
+    assert_eq!(
+        seen["headers"]["content-length"],
+        harmless.len().to_string()
+    );
+    // What cannot be decoded cannot be inspected: refused where the WAF is on.
+    let r = post("block.test", "compress", attack.to_vec())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 415);
+    let r = post("block.test", "gzip", attack.to_vec()).await.unwrap();
+    assert_eq!(r.status(), 400);
+    // A body that expands past the site's limit (4 KiB) is too large.
+    let r = post("block.test", "gzip", gzip(&[b'a'; 100_000]))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    // Sites without inspection pass bodies through untouched.
+    let r = post("off.test", "compress", attack.to_vec()).await.unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
 async fn streams_responses_incrementally() {
     let up = upstream("app").await;
     let gw = gateway(Config {
@@ -499,6 +859,116 @@ async fn proxies_websockets() {
 }
 
 #[tokio::test]
+async fn websocket_waf_sees_connection_nominated_headers_on_messages() {
+    // H18-1: After an accepted 101 WebSocket upgrade, per-message WAF
+    // inspection and WebSocket audit logging must receive the pre-strip
+    // `WafWireHeaders` so a client cannot nominate a Phase-1 header or
+    // `User-Agent` in `Connection: Upgrade, X-Ws-Flag, User-Agent` to hide
+    // it from `relay_messages()` / `message_violation()` / `audit_message()`.
+    let up = upstream("app").await;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-ws-conn-hdr");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("ws-conn.conf");
+    std::fs::write(
+        &rules,
+        "SecRuleEngine On\n\
+         SecRule REQUEST_HEADERS:X-Ws-Flag \"@streq armed\" \
+         \"id:991801,phase:1,pass,setvar:tx.ws_armed=1\"\n\
+         SecRule REQUEST_BODY \"@contains ws-evil\" \
+         \"id:991802,phase:2,deny,status:403,chain\"\n\
+         SecRule TX:ws_armed \"@eq 1\" \"\"\n",
+    )
+    .unwrap();
+    let policy = dir.join("policy.toml");
+    std::fs::write(
+        &policy,
+        "[sites.\"block.test\"]\n\
+         websocket = { max_message_bytes = 1024, max_messages_per_minute = 5, allow_binary = false }\n",
+    )
+    .unwrap();
+    let audit_log = dir.join("audit.jsonl");
+    let gw = gateway(Config {
+        waf: Some(WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules],
+        }),
+        security: wafi_core::config::SecurityConfig {
+            policy_file: Some(policy),
+            audit_log: Some(audit_log.clone()),
+            ..Default::default()
+        },
+        sites: vec![proxy_site(
+            "block.test",
+            vec![format!("http://{up}")],
+            vec![],
+            Some(WafMode::Block),
+        )],
+        ..Config::default()
+    })
+    .await;
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{gw}/ws"
+        ))
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("host", "block.test".parse().unwrap());
+    request.headers_mut().insert(
+        "connection",
+        "Upgrade, X-Ws-Flag, User-Agent".parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert("x-ws-flag", "armed".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("user-agent", "ws-probe/1.0".parse().unwrap());
+    let (mut ws, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+    assert_eq!(response.status(), 101);
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        "ws-evil".into(),
+    ))
+    .await
+    .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("expected WAF to close WebSocket on ws-evil");
+    match next {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
+            assert_eq!(
+                u16::from(frame.code),
+                1008,
+                "H18-1: expected WAF policy close 1008, got {frame:?}"
+            );
+        }
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+            panic!(
+                "H18-1: WebSocket WAF bypassed via Connection-nominated header; upstream echoed {t:?}"
+            );
+        }
+        other => panic!("unexpected WebSocket frame: {other:?}"),
+    }
+    // Wait briefly for the async audit writer to flush the WebSocket block event.
+    let mut found_ua = false;
+    for _ in 0..20 {
+        if let Ok(text) = std::fs::read_to_string(&audit_log)
+            && text.contains("\"source\":\"websocket\"")
+            && text.contains("\"user_agent\":\"ws-probe/1.0\"")
+        {
+            found_ua = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        found_ua,
+        "H18-1: WebSocket audit event lost Connection-nominated User-Agent: {:?}",
+        std::fs::read_to_string(&audit_log)
+    );
+}
+
+#[tokio::test]
 async fn redirects_http_to_https() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -550,7 +1020,7 @@ async fn http2_clients_keep_body_and_host_on_proxy_sites() {
     .await
     .unwrap();
     tokio::spawn(connection);
-    let body = http_body_util::StreamBody::new(futures_util::stream::iter(vec![
+    let body = http_body_util1::StreamBody::new(futures_util::stream::iter(vec![
         Ok::<_, std::io::Error>(hyper::body::Frame::data(bytes::Bytes::from_static(
             b"streamed ",
         ))),
@@ -564,18 +1034,18 @@ async fn http2_clients_keep_body_and_host_on_proxy_sites() {
     assert!(request.headers().get("content-length").is_none());
     let response = sender.send_request(request).await.unwrap();
     assert_eq!(response.status(), 200);
-    let bytes = http_body_util::BodyExt::collect(response.into_body())
+    let bytes = http_body_util1::BodyExt::collect(response.into_body())
         .await
         .unwrap()
         .to_bytes();
-    let echo: Value = serde_json::from_slice(&bytes).unwrap();
+    let echo: Value = wafi_common::json::from_slice(&bytes).unwrap();
     assert_eq!(echo["body"], "streamed body");
     assert_eq!(echo["headers"]["host"], "app.test");
 }
 
 #[tokio::test]
 async fn serves_static_files() {
-    let dir = std::env::temp_dir().join(format!("wafi-static-{}", std::process::id()));
+    let dir = wafi_common::scratch::Scratch::dir("wafi-static");
     let root = dir.join("www");
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("index.html"), "<h1>home</h1>").unwrap();
@@ -716,7 +1186,7 @@ async fn compresses_responses_when_asked() {
         .read_to_string(&mut json)
         .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&json).unwrap()["upstream"],
+        wafi_common::json::from_str::<Value>(&json).unwrap()["upstream"],
         "app"
     );
     let r = get("zip.test", "/echo", Some("br, zstd")).await.unwrap();
@@ -752,10 +1222,10 @@ async fn health_checks_take_failing_upstreams_out() {
     let healthy = Arc::new(AtomicBool::new(false));
     let flag = healthy.clone();
     let flaky = serve(
-        axum::Router::new()
+        wafi_http::router::Router::new()
             .route(
                 "/health",
-                axum::routing::get(move || {
+                wafi_http::router::get(move || {
                     let ok = flag.load(Ordering::SeqCst);
                     async move {
                         if ok {
@@ -766,7 +1236,7 @@ async fn health_checks_take_failing_upstreams_out() {
                     }
                 }),
             )
-            .fallback(|| async { axum::Json(json!({"upstream": "flaky"})) }),
+            .fallback(|| async { wafi_http::router::Json(json!({"upstream": "flaky"})) }),
     )
     .await;
     let mut site = proxy_site(
@@ -789,7 +1259,7 @@ async fn health_checks_take_failing_upstreams_out() {
     let app = gw.app.clone();
     for site in app.sites.all() {
         tokio::spawn(wafi_core::sites::health_checks(
-            reqwest::Client::new(),
+            wafi_http::client::Client::new(),
             site,
             app.metrics.upstream_healthy.clone(),
         ));
@@ -832,9 +1302,9 @@ async fn forward_auth_guards_sites() {
     let seen: Arc<Mutex<Vec<HeaderMap>>> = Arc::default();
     let auth = {
         let seen = seen.clone();
-        serve(axum::Router::new().route(
+        serve(wafi_http::router::Router::new().route(
             "/verify",
-            axum::routing::get(move |headers: HeaderMap| {
+            wafi_http::router::get(move |headers: HeaderMap| {
                 let seen = seen.clone();
                 async move {
                     seen.lock().unwrap().push(headers.clone());
@@ -950,4 +1420,76 @@ async fn forward_auth_guards_sites() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 503);
+}
+
+#[tokio::test]
+async fn rejects_forged_websocket_101_accept_and_framing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn raw_upstream(raw_response: &'static [u8]) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(raw_response).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    // 1. Upstream returns 101 with wrong Sec-WebSocket-Accept -> 502 (no raw tunnel!)
+    let bad_accept = raw_upstream(
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
+    )
+    .await;
+    // 2. Upstream returns 101 with Content-Length (RFC 9112 smuggling) -> 502!
+    let framed_101 = raw_upstream(
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nContent-Length: 5\r\n\r\n",
+    )
+    .await;
+
+    let gw = gateway(Config {
+        sites: vec![
+            proxy_site(
+                "bad-accept.test",
+                vec![format!("http://{bad_accept}")],
+                vec![],
+                None,
+            ),
+            proxy_site(
+                "framed.test",
+                vec![format!("http://{framed_101}")],
+                vec![],
+                None,
+            ),
+        ],
+        ..Config::default()
+    })
+    .await;
+
+    for host in ["bad-accept.test", "framed.test"] {
+        let mut s = tokio::net::TcpStream::connect(gw).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).await.unwrap();
+        resp.extend_from_slice(&buf[..n]);
+        let head = String::from_utf8_lossy(&resp);
+        assert!(
+            head.starts_with("HTTP/1.1 502"),
+            "host={host}: expected 502 on forged/framed 101, got: {head:?}"
+        );
+    }
 }

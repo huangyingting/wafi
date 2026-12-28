@@ -4,14 +4,13 @@
 use anyhow::{Context, bail};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair};
-use base64::Engine;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject;
-use serde_json::Value;
+use wafi_common::json::Value;
 
 /// Base64url without padding, as JWS wants.
 pub fn b64(bytes: impl AsRef<[u8]>) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    wafi_common::base64::encode_url(bytes)
 }
 
 pub enum SigningKey {
@@ -100,7 +99,7 @@ impl SigningKey {
         };
         // Uncompressed point: 0x04 || x || y.
         let point = key.public_key().as_ref();
-        Some(serde_json::json!({
+        Some(wafi_common::json!({
             "kty": "EC",
             "crv": crv,
             "x": b64(&point[1..1 + len]),
@@ -114,8 +113,8 @@ impl SigningKey {
         header["alg"] = Value::from(alg);
         let input = format!(
             "{}.{}",
-            b64(serde_json::to_vec(&header)?),
-            b64(serde_json::to_vec(claims)?)
+            b64(wafi_common::json::to_vec(&header)?),
+            b64(wafi_common::json::to_vec(claims)?)
         );
         let rng = SystemRandom::new();
         let failed = |_| anyhow::anyhow!("signing failed");
@@ -159,9 +158,7 @@ mod tests {
 
     fn verify(token: &str, alg: &'static dyn signature::VerificationAlgorithm, public: &[u8]) {
         let (input, sig) = token.rsplit_once('.').unwrap();
-        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(sig)
-            .unwrap();
+        let sig = wafi_common::base64::decode_url(sig).unwrap();
         UnparsedPublicKey::new(alg, public)
             .verify(input.as_bytes(), &sig)
             .expect("valid signature");
@@ -169,13 +166,13 @@ mod tests {
 
     #[test]
     fn signs_with_each_kind_of_key() {
-        let claims = serde_json::json!({"iss": "me"});
+        let claims = wafi_common::json!({"iss": "me"});
         // EC (PKCS#8 from rcgen) with its JWK.
         let ec = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let key = SigningKey::from_pem(&ec.serialize_pem()).unwrap();
         assert_eq!(key.default_alg(), "ES256");
         let token = key
-            .sign("ES256", serde_json::json!({"typ": "JWT"}), &claims)
+            .sign("ES256", wafi_common::json!({"typ": "JWT"}), &claims)
             .unwrap();
         verify(
             &token,
@@ -183,21 +180,21 @@ mod tests {
             ec.public_key_raw(),
         );
         assert_eq!(key.public_jwk().unwrap()["crv"], "P-256");
-        assert!(key.sign("RS256", serde_json::json!({}), &claims).is_err());
+        assert!(key.sign("RS256", wafi_common::json!({}), &claims).is_err());
         // RSA (PKCS#8), PKCS#1 v1.5 and PSS.
         use aws_lc_rs::encoding::AsDer;
         let rsa = RsaKeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
         let der: aws_lc_rs::encoding::Pkcs8V1Der = rsa.as_der().unwrap();
         let pem = format!(
             "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-            base64::engine::general_purpose::STANDARD.encode(der.as_ref())
+            wafi_common::base64::encode(der.as_ref())
         );
         let key = SigningKey::from_pem(&pem).unwrap();
         for (alg, verifier) in [
             ("RS256", &signature::RSA_PKCS1_2048_8192_SHA256),
             ("PS256", &signature::RSA_PSS_2048_8192_SHA256),
         ] {
-            let token = key.sign(alg, serde_json::json!({}), &claims).unwrap();
+            let token = key.sign(alg, wafi_common::json!({}), &claims).unwrap();
             verify(&token, verifier, rsa.public_key().as_ref());
         }
     }

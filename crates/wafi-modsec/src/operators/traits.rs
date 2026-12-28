@@ -51,6 +51,46 @@ pub trait Operator: Send + Sync {
         self.execute(value)
     }
 
+    /// [`execute_for_rule`](Self::execute_for_rule) on a value whose bytes
+    /// have `profile` (worked out once for a value many rules test). An
+    /// operator that checks the value before its real work reads the answer
+    /// from the profile; the default ignores it.
+    fn execute_profiled(
+        &self,
+        value: &str,
+        negated: bool,
+        _profile: &crate::bytes::Profile,
+    ) -> OperatorResult {
+        self.execute_for_rule(value, negated)
+    }
+
+    /// Whether the operator cannot match a value whose bytes have
+    /// `profile`, as [`execute_profiled`](Self::execute_profiled) would find
+    /// first. `false` promises nothing.
+    fn rules_out_profile(&self, _profile: &crate::bytes::Profile) -> bool {
+        false
+    }
+
+    /// Whether a search may end without an answer (crate::pcre's match
+    /// limit), which the transaction records in `TX` (MSC_PCRE_ERROR): only
+    /// a pattern that runs on the backtracking matcher.
+    fn may_report_regex_error(&self) -> bool {
+        false
+    }
+
+    /// Whether the operator cannot match a value with these bytes, as it
+    /// holds none of its [`required_literals`](Self::required_literals).
+    /// `false` promises nothing.
+    fn rules_out_bytes(&self, _bytes: &[u8]) -> bool {
+        false
+    }
+
+    /// Strings, in lower case, one of which any value the operator matches
+    /// holds, ASCII case ignored; `None` when there are none to name.
+    fn required_literals(&self) -> Option<&[Box<[u8]>]> {
+        None
+    }
+
     /// Lower bounds on match length for three ASCII alphabets. The first allows
     /// letters, digits and `-./:_`, the second adds only dots to letters and digits,
     /// and the third allows only letters and digits.
@@ -59,11 +99,28 @@ pub trait Operator: Send + Sync {
         None
     }
 
+    /// The fewest bytes a value the operator matches has; 0 when it is not
+    /// known. A value shorter than this does not match.
+    fn minimum_match_len(&self) -> usize {
+        0
+    }
+
     /// Get the operator name.
     fn name(&self) -> &'static str;
 
     /// Whether this operator supports capture groups.
     fn supports_capture(&self) -> bool {
         false
+    }
+
+    /// The operator as `@rbl`, which the engine runs with its resolver.
+    fn as_rbl(&self) -> Option<&super::network::RblOperator> {
+        None
+    }
+
+    /// The operator as `@restpath`, which the engine runs itself: it stores
+    /// into the transaction.
+    fn as_rest_path(&self) -> Option<&super::restpath::RestPathOperator> {
+        None
     }
 }

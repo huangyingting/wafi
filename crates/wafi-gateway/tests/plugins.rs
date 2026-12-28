@@ -7,8 +7,8 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use serde_json::json;
 use wafi_auth::keys::{KeyStore, new_key};
+use wafi_common::json;
 use wafi_core::config::Config;
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
@@ -28,6 +28,9 @@ fn sdk_plugin() -> PathBuf {
                 "--manifest-path",
             ])
             .arg(dir.join("Cargo.toml"))
+            // Where the plugin is read from below, whatever CARGO_TARGET_DIR says.
+            .arg("--target-dir")
+            .arg(dir.join("target"))
             .status()
             .expect("cargo");
         assert!(status.success(), "building the test plugin failed");
@@ -35,17 +38,10 @@ fn sdk_plugin() -> PathBuf {
     dir.join("target/wasm32-wasip1/release/wafi_test_plugin.wasm")
 }
 
-async fn serve(router: axum::Router) -> SocketAddr {
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     addr
 }
 
@@ -67,7 +63,7 @@ async fn completions_stream_through_plugins() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = wafi_mock_llm::router(MockState::new(args, None));
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
         addr
     };
     let text = format!(

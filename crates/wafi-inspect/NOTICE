@@ -1,0 +1,10 @@
+wafi-inspect
+
+The request model and parsers in src/model/ (budget, collection, content_type,
+json, multipart, request, uploads), src/bytes.rs and src/xml.rs were moved
+here from wafi-modsec (2026-12-28), which is derived from zentinel-modsec 0.20.0
+(https://github.com/zentinelproxy/zentinel-modsec), copyright Zentinel
+Contributors, licensed under the Apache License, Version 2.0 (see
+LICENSE-APACHE-2.0); modifications copyright the WaFi authors. Their history
+before the move is in the Git history of crates/wafi-modsec. The rest of this
+crate is the WaFi authors' own.

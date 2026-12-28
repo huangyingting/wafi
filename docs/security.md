@@ -1,5 +1,8 @@
 # Security
 
+Every security finding so far, its fix and its regression test: [security-findings.md](security-findings.md).
+Distilled security rules, invariants, review checklist, and test-case catalog: [security-practices.md](security-practices.md).
+
 ## Threat model
 
 | Threat | Controls |

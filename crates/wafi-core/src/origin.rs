@@ -16,8 +16,8 @@
 use std::path::PathBuf;
 
 use aws_lc_rs::hmac;
-use axum::http::{HeaderName, HeaderValue};
 use serde::Deserialize;
+use wafi_http_types::{HeaderName, HeaderValue};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,7 +85,7 @@ fn sign_with(key: &hmac::Key, t: u64, method: &str, host: &str, path: &str) -> S
         method.to_ascii_uppercase(),
         host.to_ascii_lowercase()
     );
-    hex::encode(hmac::sign(key, message.as_bytes()).as_ref())
+    wafi_common::hex::encode(hmac::sign(key, message.as_bytes()).as_ref())
 }
 
 /// The signature for a request (`HMAC-SHA256(secret, "t|METHOD|host|path")`).

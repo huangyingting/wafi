@@ -16,6 +16,33 @@ use wafi_modsec::ModSecurity;
 const REQUEST_READER: &str =
     "SecRule REMOTE_ADDR \"@streq no-such-address\" \"id:999999,phase:1,pass,nolog\"\n";
 
+/// A rule of the request that matches and logs, which the prepared rules are
+/// prepared around: it reads neither `TX` nor what they matched.
+const MATCHING_READER: &str = "SecRule REQUEST_METHOD \"@rx ^(?:GET|POST)$\" \"id:999998,phase:1,pass,log,msg:'a request',tag:'reader',severity:'NOTICE',ctl:requestBodyProcessor=URLENCODED\"\n";
+
+/// `rules` with [`MATCHING_READER`] after their first rule that is not part
+/// of a chain.
+fn interleaved(rules: &str) -> String {
+    let lines: Vec<&str> = rules.lines().collect();
+    let mut out = String::new();
+    let mut placed = false;
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        out.push('\n');
+        let rule = line.starts_with("SecAction") || line.starts_with("SecRule ");
+        let continues = line.trim_end().ends_with('\\')
+            || line.contains("chain")
+            || lines
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with(char::is_whitespace));
+        if !placed && rule && !continues {
+            out.push_str(MATCHING_READER);
+            placed = true;
+        }
+    }
+    out
+}
+
 /// How a transaction is started.
 #[derive(Clone, Copy, Debug)]
 enum Start {
@@ -99,6 +126,17 @@ fn run(rules: &str) -> Seen {
         let other = seen(&finish(request(&engine(rules, start), start)));
         assert_eq!(plain, other, "{start:?} differs for:\n{rules}");
     }
+    // A rule of the request that matches, in front of the rules or among
+    // them: prepared, they show what they show evaluated in full.
+    for variant in [format!("{MATCHING_READER}{rules}"), interleaved(rules)] {
+        let engine = engine(&variant, Start::Plain);
+        let prepared = seen(&finish(request(&engine, Start::Plain)));
+        let evaluated = seen(&finish(request(&engine, Start::TxTouched)));
+        assert_eq!(
+            prepared, evaluated,
+            "prepared and evaluated differ for:\n{variant}"
+        );
+    }
     plain
 }
 
@@ -113,7 +151,8 @@ fn ids(ids: &[&str]) -> Vec<String> {
     ids.iter().map(|id| id.to_string()).collect()
 }
 
-/// Rules after the leading ones that record what those left for them.
+/// Rules after the leading ones that record what those left for them: no
+/// MATCHED_VARS, which end with each rule, but the captures.
 const OBSERVERS: &str = r#"
 SecRule REQUEST_METHOD "@streq GET" "id:800,phase:1,pass,nolog,setvar:'tx.seen_var=%{MATCHED_VAR}',setvar:'tx.seen_name=%{MATCHED_VAR_NAME}'"
 SecRule &MATCHED_VARS "@ge 0" "id:801,phase:1,pass,nolog,setvar:'tx.seen_count=%{MATCHED_VAR}'"
@@ -153,7 +192,7 @@ SecRule TX "@streq 10" "phase:1,pass,nolog,setvar:'!tx.copy'"
             ("2", "0"),
             ("seen_var", "GET"),
             ("seen_name", "REQUEST_METHOD"),
-            ("seen_count", "1"),
+            ("seen_count", "0"),
             ("seen_capture", "1"),
         ])
     );
@@ -189,36 +228,16 @@ SecRule TX "@streq 10" "phase:1,pass,nolog,setvar:'!tx.copy'"
 }
 
 #[test]
-fn the_last_leading_match_is_matched_var_for_the_rule_after_it() {
+fn a_leading_match_is_matched_var_for_its_links_only() {
     let seen = run(r#"
 SecRuleEngine On
 SecAction "id:1,phase:1,pass,nolog,setvar:'tx.a=alpha'"
-SecRule TX:a "@contains lph" "id:2,phase:1,pass,nolog"
-SecRule MATCHED_VAR "@streq alpha" "id:3,phase:1,pass,nolog,setvar:'tx.name=%{MATCHED_VAR_NAME}'"
+SecRule TX:a "@contains lph" "id:2,phase:1,pass,nolog,chain"
+    SecRule MATCHED_VAR "@streq alpha" "setvar:'tx.name=%{MATCHED_VAR_NAME}'"
 SecRule MATCHED_VARS_NAMES "@streq MATCHED_VAR" "id:4,phase:1,pass,nolog"
 "#);
-    assert_eq!(seen.matched_rules, ids(&["1", "2", "3", "4"]));
+    assert_eq!(seen.matched_rules, ids(&["1", "2"]));
     assert_eq!(seen.tx, pairs(&[("a", "alpha"), ("name", "MATCHED_VAR")]));
-    assert_eq!(
-        seen.matched_data[0],
-        (
-            Some("2".into()),
-            "TX:a".into(),
-            "alpha".into(),
-            Some("lph".into())
-        )
-    );
-}
-
-#[test]
-fn a_phase_made_only_of_leading_rules_keeps_its_last_match_for_the_next_phase() {
-    let seen = run(r#"
-SecRuleEngine On
-SecAction "id:1,phase:1,pass,nolog,setvar:'tx.a=alpha'"
-SecRule TX:a "@beginsWith al" "id:2,phase:1,pass,nolog"
-SecRule MATCHED_VAR "@streq alpha" "id:3,phase:2,pass,nolog"
-"#);
-    assert_eq!(seen.matched_rules, ids(&["1", "2", "3"]));
     assert_eq!(
         seen.matched_data,
         [
@@ -226,15 +245,35 @@ SecRule MATCHED_VAR "@streq alpha" "id:3,phase:2,pass,nolog"
                 Some("2".into()),
                 "TX:a".into(),
                 "alpha".into(),
-                Some("al".into())
+                Some("lph".into())
             ),
             (
-                Some("3".into()),
+                Some("2".into()),
                 "MATCHED_VAR".into(),
                 "alpha".into(),
                 Some("alpha".into())
             ),
         ]
+    );
+}
+
+#[test]
+fn a_phase_made_only_of_leading_rules_leaves_its_records_and_no_matched_var() {
+    let seen = run(r#"
+SecRuleEngine On
+SecAction "id:1,phase:1,pass,nolog,setvar:'tx.a=alpha'"
+SecRule TX:a "@beginsWith al" "id:2,phase:1,pass,nolog"
+SecRule MATCHED_VAR "@streq alpha" "id:3,phase:2,pass,nolog"
+"#);
+    assert_eq!(seen.matched_rules, ids(&["1", "2"]));
+    assert_eq!(
+        seen.matched_data,
+        [(
+            Some("2".into()),
+            "TX:a".into(),
+            "alpha".into(),
+            Some("al".into())
+        )]
     );
 }
 
@@ -513,7 +552,8 @@ SecRule TX:host "@streq %{request_headers.host}" "id:5,phase:1,pass,nolog"
 SecRule TX:arg "@within %{ARGS.item} 8 9" "id:6,phase:1,pass,nolog"
 SecRule TX:method|REQUEST_URI "@contains shop" "id:7,phase:1,pass,nolog"
 SecRule TX:method "@streq GET" "id:8,phase:1,pass,log,msg:'on %{REQUEST_URI}',logdata:'%{MATCHED_VAR} via %{tx.host}'"
-SecRule TX:method "@streq %{MATCHED_VAR}" "id:9,phase:1,pass,nolog,setvar:'tx.last=%{MATCHED_VAR_NAME}'"
+SecRule TX:method "@streq GET" "id:9,phase:1,pass,nolog,chain"
+    SecRule TX:method "@streq %{MATCHED_VAR}" "setvar:'tx.last=%{MATCHED_VAR_NAME}'"
 "#);
     assert_eq!(
         seen.matched_rules,
@@ -755,5 +795,64 @@ SecRule ARGS:q "@streq tea" "id:3,phase:2,pass"
         expected.process_request_body().unwrap();
         assert_eq!(seen(&tx).matched_data, seen(&expected).matched_data);
         assert_eq!(tx.matched_data().len(), 3);
+    }
+}
+
+/// Pass-17 E17-4 & E17-5:
+/// - E17-4: `ctl:ruleRemoveTargetByMsg=foo;bar;TX:a` uses `rsplit_once(';')`
+///   via `CtlDirective::parse`, so prepared initialization must NOT treat it
+///   as independent or desync from the reference engine.
+/// - E17-5: `ctl:ruleRemoveTargetById`/`ByTag`/`ByMsg` with a backtracking
+///   selection regex (or excluded backtracking regex) must be rejected from
+///   independent prepared initialization so ruleset compilation never triggers
+///   catastrophic backtracking or diverges from per-transaction execution.
+#[test]
+fn prepared_initialization_ctl_remove_target_parity_and_redos_guard() {
+    // E17-4: semicolon inside msg (`foo;bar;TX:a`) targets `TX:a`, NOT `bar;TX:a`.
+    let rules_msg = r#"
+SecRuleEngine On
+SecAction "id:10,phase:1,pass,setvar:tx.a=1,ctl:ruleRemoveTargetByMsg=foo;bar;TX:a"
+SecRule TX:a "@streq 1" "id:20,phase:1,deny,status:403,msg:'foo;bar'"
+"#;
+    let compiled = engine(rules_msg, Start::Plain);
+    let reference = engine(rules_msg, Start::BehindRequestReader);
+    let got = seen(&finish(request(&compiled, Start::Plain)));
+    let want = seen(&finish(request(&reference, Start::Plain)));
+    assert_eq!(got, want, "E17-4 prepared vs reference parity");
+    assert_eq!(
+        got.intervention, None,
+        "E17-4 ctl:ruleRemoveTargetByMsg=foo;bar;TX:a must remove TX:a from rule 20"
+    );
+
+    // E17-5: backtracking regex targets in `ctl:ruleRemoveTargetBy*` must not
+    // be folded into prepared init and must preserve reference behavior.
+    for (label, ctl) in [
+        (
+            "ById regex",
+            "ctl:ruleRemoveTargetById=20;ARGS:/^(?=a)(a+)+$/",
+        ),
+        (
+            "ByTag regex",
+            "ctl:ruleRemoveTargetByTag=t1;ARGS:/^(?=a)(a+)+$/",
+        ),
+        (
+            "ByMsg regex",
+            "ctl:ruleRemoveTargetByMsg=m1;ARGS:/^(?=a)(a+)+$/",
+        ),
+        (
+            "ById excluded regex",
+            "ctl:ruleRemoveTargetById=20;ARGS|!ARGS:/^(?=a)(a+)+$/",
+        ),
+    ] {
+        let rules_re = format!(
+            "SecRuleEngine On\n\
+             SecAction \"id:10,phase:1,pass,{ctl}\"\n\
+             SecRule ARGS \"@streq tea\" \"id:20,phase:2,deny,status:403,tag:'t1',msg:'m1'\"\n"
+        );
+        let compiled = engine(&rules_re, Start::Plain);
+        let reference = engine(&rules_re, Start::BehindRequestReader);
+        let got = seen(&finish(request(&compiled, Start::Plain)));
+        let want = seen(&finish(request(&reference, Start::Plain)));
+        assert_eq!(got, want, "E17-5 ({label}) prepared vs reference parity");
     }
 }

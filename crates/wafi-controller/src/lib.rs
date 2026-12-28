@@ -29,7 +29,7 @@ pub struct Shared {
     pub actuator_states: Mutex<HashMap<String, (StatesResponse, f64)>>,
     /// Wakes the control loop early (eviction notices, readiness changes).
     pub wake: Notify,
-    pub status: Mutex<serde_json::Value>,
+    pub status: Mutex<wafi_common::json::Value>,
     pub metrics: Metrics,
 }
 
@@ -46,7 +46,7 @@ impl Shared {
             heartbeats: Mutex::new(HashMap::new()),
             actuator_states: Mutex::new(HashMap::new()),
             wake: Notify::new(),
-            status: Mutex::new(serde_json::Value::Null),
+            status: Mutex::new(wafi_common::json::Value::Null),
             metrics: Metrics::new(),
         }
     }

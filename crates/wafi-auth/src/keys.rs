@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::Context;
-use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use wafi_common::current::Current;
+use wafi_common::sha256::Sha256;
 
 pub const KEY_PREFIX: &str = "sk-wafi-";
 
@@ -48,28 +48,27 @@ pub struct KeyFile {
 impl KeyFile {
     pub fn read(path: &Path) -> anyhow::Result<Self> {
         match std::fs::read(path) {
-            Ok(raw) => {
-                serde_json::from_slice(&raw).with_context(|| format!("parsing {}", path.display()))
-            }
+            Ok(raw) => wafi_common::json::from_slice(&raw)
+                .with_context(|| format!("parsing {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
 
     pub fn write(&self, path: &Path) -> anyhow::Result<()> {
-        let body = serde_json::to_vec_pretty(self)?;
+        let body = wafi_common::json::to_vec_pretty(self)?;
         wafi_common::util::atomic_write(path, &body, 0o640)
     }
 }
 
 pub fn hash_secret(secret: &str) -> String {
-    hex::encode(Sha256::digest(secret.as_bytes()))
+    wafi_common::hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
 fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("OS randomness unavailable");
-    hex::encode(buf)
+    wafi_common::hex::encode(buf)
 }
 
 /// Create a key entry and return it with its plaintext secret.
@@ -98,7 +97,7 @@ pub fn new_key(
 /// Lock-free lookup of enabled keys by hash, reloaded from disk.
 pub struct KeyStore {
     path: PathBuf,
-    by_hash: ArcSwap<HashMap<String, Arc<KeyEntry>>>,
+    by_hash: Current<HashMap<String, Arc<KeyEntry>>>,
     loaded_mtime: std::sync::Mutex<Option<SystemTime>>,
 }
 
@@ -106,7 +105,7 @@ impl KeyStore {
     pub fn open(path: PathBuf) -> anyhow::Result<Arc<Self>> {
         let store = Arc::new(Self {
             path,
-            by_hash: ArcSwap::from_pointee(HashMap::new()),
+            by_hash: Current::from_pointee(HashMap::new()),
             loaded_mtime: std::sync::Mutex::new(None),
         });
         store.reload()?;
@@ -116,7 +115,7 @@ impl KeyStore {
     pub fn from_entries(entries: Vec<KeyEntry>) -> Arc<Self> {
         let store = Arc::new(Self {
             path: PathBuf::new(),
-            by_hash: ArcSwap::from_pointee(HashMap::new()),
+            by_hash: Current::from_pointee(HashMap::new()),
             loaded_mtime: std::sync::Mutex::new(None),
         });
         store.install(entries);
@@ -200,7 +199,7 @@ mod tests {
 
     #[test]
     fn reloads_changed_file() {
-        let dir = std::env::temp_dir().join(format!("wafi-keys-{}", std::process::id()));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-keys");
         let path = dir.join("keys.json");
         let (entry, secret) = new_key("a", 60, 1000, 4, None);
         KeyFile {

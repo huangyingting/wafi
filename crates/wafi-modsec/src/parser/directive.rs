@@ -44,6 +44,56 @@ pub enum Directive {
     SecResponseBodyAccess(bool),
     /// SecRequestBodyLimit directive.
     SecRequestBodyLimit(usize),
+    /// SecRequestBodyNoFilesLimit: most request body bytes other than the
+    /// files of a multipart body.
+    SecRequestBodyNoFilesLimit(usize),
+    /// SecArgumentsLimit: most arguments, query and body together.
+    SecArgumentsLimit(usize),
+    /// SecWebAppId: the application name persistent collections are kept
+    /// under (`WEBAPPID`).
+    SecWebAppId(String),
+    /// SecUploadDir: where uploaded files are written.
+    SecUploadDir(std::path::PathBuf),
+    /// SecUploadKeepFiles On|Off|RelevantOnly.
+    SecUploadKeepFiles(crate::variables::uploads::KeepFiles),
+    /// SecTmpSaveUploadedFiles On|Off: write uploads for `@inspectFile`.
+    SecTmpSaveUploadedFiles(bool),
+    /// SecUploadFileLimit: most files written a request (0: no limit).
+    SecUploadFileLimit(usize),
+    /// SecUploadFileMode: the octal mode of the files written.
+    SecUploadFileMode(u32),
+    /// SecHttpBlKey: the access key httpbl.org's blocklist demands (`@rbl`).
+    SecHttpBlKey(String),
+    /// SecGeoLookupDb: the MaxMind DB file `@geoLookup` reads, resolved as
+    /// a `@pmFromFile` file is.
+    SecGeoLookupDb(std::path::PathBuf),
+    /// SecIgnoreRuleCompilationErrors (Coraza): a rule that does not load
+    /// is left out instead of failing the load. The parser acts on it.
+    SecIgnoreRuleCompilationErrors(bool),
+    /// SecDataset (Coraza): a named list of entries in the configuration,
+    /// for `@pmFromDataset` and `@ipMatchFromDataset`. The parser resolves
+    /// the operators; the directive itself does nothing.
+    SecDataset {
+        /// The list's name.
+        name: String,
+        /// Its entries, trimmed, blanks and comments left out.
+        entries: Vec<String>,
+    },
+    /// SecCollectionTimeout: seconds a persistent collection's record lives
+    /// after it was last written.
+    SecCollectionTimeout(u64),
+    /// SecPcreMatchLimit: the steps a backtracking regex search may take.
+    SecPcreMatchLimit(u64),
+    /// One of the audit log directives (`SecAuditEngine`, `SecAuditLog`...).
+    Audit(AuditDirective),
+    /// SecArgumentSeparator: the byte between arguments of a query string
+    /// or a urlencoded body (`&` unless set).
+    SecArgumentSeparator(u8),
+    /// SecRequestBodyJsonDepthLimit: most nested JSON arrays and objects.
+    SecRequestBodyJsonDepthLimit(usize),
+    /// SecResponseBodyJsonDepthLimit (Coraza): the same for a JSON response
+    /// body.
+    SecResponseBodyJsonDepthLimit(usize),
     /// SecResponseBodyLimit directive.
     SecResponseBodyLimit(usize),
     /// Action when the request body exceeds its limit.
@@ -61,6 +111,13 @@ pub enum Directive {
     /// when no processor ran — which is what the CRS rules and their
     /// regression corpus assume. True means `Always`.
     SecRequestBodyVariable(bool),
+    /// SecRequestBodyUnknownArgs directive (a WaFi extension): with `On`
+    /// (the default) a body of a type no body processor takes, such as
+    /// `text/plain`, is still parsed as a form into `ARGS`, so an attack sent
+    /// under such a type to an application that parses it anyway is
+    /// inspected; `Off` leaves `ARGS` empty, as libmodsecurity v3, and only
+    /// the rules reading `REQUEST_BODY` see the body. True means `On`.
+    SecRequestBodyUnknownArgs(bool),
     /// SecJsonArgNames directive (a WaFi extension): `V3` (the default)
     /// names JSON arguments `json.a.b` and `json.list.0`; `V2` uses
     /// ModSecurity v2's names (`a.b`, `list.list`), which the CRS regression
@@ -223,31 +280,8 @@ impl SecRule {
     }
 }
 
-/// `SecParseXmlIntoArgs` and `ctl:parseXmlIntoArgs`: whether, and how, the
-/// XML body processor puts the document into `ARGS`, as ModSecurity v3 does
-/// (`request_body_processor/xml.cc`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum XmlArgsMode {
-    /// The document is only in `XML:`, v3's default.
-    #[default]
-    Off,
-    /// The document is in `XML:`, and its leaf elements are in `ARGS`.
-    On,
-    /// The leaf elements are in `ARGS`, and `XML:` is empty.
-    OnlyArgs,
-}
-
-impl XmlArgsMode {
-    /// `On`, `Off` or `OnlyArgs`, compared without case as v3's scanner does.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "on" => Some(Self::On),
-            "off" => Some(Self::Off),
-            "onlyargs" => Some(Self::OnlyArgs),
-            _ => None,
-        }
-    }
-}
+// `SecParseXmlIntoArgs`'s mode lives with the request model that reads it.
+pub use wafi_inspect::model::XmlArgsMode;
 
 /// What to do with a body exceeding its configured size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,4 +290,31 @@ pub enum BodyLimitAction {
     Reject,
     /// Inspect only the prefix fitting within the limit.
     ProcessPartial,
+}
+
+/// An audit log directive (crate::engine::audit).
+#[derive(Debug, Clone)]
+pub enum AuditDirective {
+    /// `SecAuditEngine`.
+    Engine(crate::engine::control::AuditEngineMode),
+    /// `SecAuditLog`.
+    Log(std::path::PathBuf),
+    /// `SecAuditLog2`.
+    Log2(std::path::PathBuf),
+    /// `SecAuditLogParts`.
+    Parts(String),
+    /// `SecAuditLogType`.
+    Type(crate::engine::audit::AuditLogType),
+    /// `SecAuditLogFormat`.
+    Format(crate::engine::audit::AuditLogFormat),
+    /// `SecAuditLogStorageDir`.
+    StorageDir(std::path::PathBuf),
+    /// `SecAuditLogRelevantStatus`.
+    RelevantStatus(String),
+    /// `SecAuditLogDirMode` (`None` for `default`).
+    DirMode(Option<u32>),
+    /// `SecAuditLogFileMode` (`None` for `default`).
+    FileMode(Option<u32>),
+    /// `SecAuditLogPrefix`.
+    Prefix(String),
 }

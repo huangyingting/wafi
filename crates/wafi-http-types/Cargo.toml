@@ -1,0 +1,23 @@
+[package]
+name = "wafi-http-types"
+description = "WaFi's HTTP message model (request, response, URI, headers, method, status, version) and body traits, replacing the http, http-body and http-body-util crates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "wafi_http_types"
+
+[dependencies]
+bytes = { workspace = true }
+# Already in the tree (wafi-common re-exports its `Stream`; tokio uses
+# pin-project-lite); no new third-party crate.
+futures-core = { version = "0.3", default-features = false }
+pin-project-lite = "0.2"
+
+[dev-dependencies]
+# The crates this replaces, for the differential tests only.
+http-orig = { package = "http", version = "1" }
+http-body-orig = { package = "http-body", version = "1" }
+http-body-util-orig = { package = "http-body-util", version = "0.1" }

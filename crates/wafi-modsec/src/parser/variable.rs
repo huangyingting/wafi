@@ -4,7 +4,6 @@
 
 use crate::error::{Error, Result};
 use crate::variables::KeyRegex;
-use phf::phf_map;
 
 /// A variable specification in a SecRule.
 #[derive(Debug, Clone)]
@@ -24,12 +23,26 @@ impl VariableSpec {
     /// target without its `&`, as ModSecurity v3 names it, with a regular
     /// expression as `ARGS:regex(^id)`.
     pub fn counted_name(&self) -> String {
+        // Built with one allocation of the exact size: it is made for every
+        // match of a counted target (CRS's `&TX:…` checks match on most
+        // requests), and `format!`'s machinery cost more than the copy.
         let variable = self.name.seclang_name();
-        match &self.selection {
-            None => variable.to_owned(),
-            Some(Selection::Key(key)) => format!("{variable}:{key}"),
-            Some(Selection::Regex(pattern)) => format!("{variable}:regex({})", pattern.as_str()),
+        let (key, regex) = match &self.selection {
+            None => return variable.to_owned(),
+            Some(Selection::Key(key)) => (key.as_str(), false),
+            Some(Selection::Regex(pattern)) => (pattern.as_str(), true),
+        };
+        let mut name = String::with_capacity(variable.len() + key.len() + 8);
+        name.push_str(variable);
+        name.push(':');
+        if regex {
+            name.push_str("regex(");
+            name.push_str(key);
+            name.push(')');
+        } else {
+            name.push_str(key);
         }
+        name
     }
 }
 
@@ -57,24 +70,39 @@ enum ExcludedMember {
 }
 
 impl TargetExclusion {
-    /// Read an exclusion's text (without its `!`).
+    /// Whether its key regex runs on the backtracking matcher.
+    pub(crate) fn backtracks(&self) -> bool {
+        matches!(&self.member, Some(ExcludedMember::Regex(re)) if re.backtracks())
+    }
+
+    /// Read an exclusion's text (without its `!`), one
+    /// [`try_parse`](Self::try_parse) accepted.
     pub fn parse(text: &str) -> Self {
+        Self::try_parse(text).unwrap_or_else(|_| Self {
+            text: text.to_string(),
+            collection: text.to_string(),
+            member: None,
+        })
+    }
+
+    /// Read an exclusion's text (without its `!`), refusing a malformed
+    /// quoted key.
+    pub fn try_parse(text: &str) -> Result<Self> {
         let (collection, member) = match text.split_once(':') {
             Some((collection, sel)) => {
-                let member = if sel.len() > 2 && sel.starts_with('/') && sel.ends_with('/') {
-                    ExcludedMember::Regex(KeyRegex::new(&sel[1..sel.len() - 1]))
-                } else {
-                    ExcludedMember::Key(sel.to_string())
+                let member = match key_selector(sel)? {
+                    KeySelector::Regex(pattern) => ExcludedMember::Regex(KeyRegex::new(pattern)),
+                    KeySelector::Key(key) => ExcludedMember::Key(key.to_string()),
                 };
                 (collection, Some(member))
             }
             None => (text, None),
         };
-        Self {
+        Ok(Self {
             text: text.to_string(),
             collection: collection.to_string(),
             member,
-        }
+        })
     }
 
     /// Whether a resolved value of `collection` (and `member`, for a member of
@@ -120,6 +148,8 @@ pub enum VariableName {
     ArgsGet,
     /// `ARGS_POST`
     ArgsPost,
+    /// `ARGS_PATH` (Coraza): what `@restpath` took from the path.
+    ArgsPath,
     /// `ARGS_NAMES`
     ArgsNames,
     /// `ARGS_GET_NAMES`
@@ -136,6 +166,8 @@ pub enum VariableName {
     RequestFilename,
     /// `REQUEST_BASENAME`
     RequestBasename,
+    /// `PATH_INFO`: in v3, the decoded path, as `REQUEST_FILENAME`.
+    PathInfo,
     /// `REQUEST_LINE`
     RequestLine,
     /// `REQUEST_METHOD`
@@ -154,6 +186,29 @@ pub enum VariableName {
     RequestBody,
     /// `REQUEST_BODY_LENGTH`
     RequestBodyLength,
+    /// `JSON` (Coraza): kept for compatibility; it holds nothing, in Coraza
+    /// as here.
+    Json,
+    /// `RESPONSE_ARGS` (Coraza): the response's JSON body, flattened.
+    ResponseArgs,
+    /// `RESPONSE_XML` (Coraza): empty, as Coraza's XML response processor
+    /// leaves it.
+    ResponseXml,
+    /// `RES_BODY_PROCESSOR` (Coraza): the response body processor chosen.
+    ResBodyProcessor,
+    /// `RES_BODY_ERROR` (Coraza): 1 when the response body processor failed.
+    ResBodyError,
+    /// `RES_BODY_ERROR_MSG` (Coraza): why.
+    ResBodyErrorMsg,
+    /// `RES_BODY_PROCESSOR_ERROR` (Coraza): as `RES_BODY_ERROR`.
+    ResBodyProcessorError,
+    /// `RES_BODY_PROCESSOR_ERROR_MSG` (Coraza): as `RES_BODY_ERROR_MSG`.
+    ResBodyProcessorErrorMsg,
+    /// `ARGUMENTS_LIMIT_REACHED` (Coraza): 1 when arguments were dropped
+    /// over SecArgumentsLimit.
+    ArgumentsLimitReached,
+    /// `URI_PARSE_ERROR` (Coraza): 1 when the request target did not parse.
+    UriParseError,
     /// Request body exceeded its configured limit.
     InboundDataError,
     /// Response body exceeded its configured limit.
@@ -248,6 +303,8 @@ pub enum VariableName {
     FilesSizes,
     /// `FILES_TMPNAMES`
     FilesTmpnames,
+    /// `FILES_TMP_CONTENT`: what was written of each uploaded file.
+    FilesTmpContent,
     /// `FILES_COMBINED_SIZE`
     FilesCombinedSize,
     /// `FILES_NAMES`
@@ -307,14 +364,42 @@ pub enum VariableName {
     // XML
     /// `XML`
     Xml,
+    /// `REQUEST_XML` (Coraza): `XML` under its own name.
+    RequestXml,
 
     // Web server
     /// `WEBSERVER_ERROR_LOG` — messages the web server logged for this transaction.
     WebserverErrorLog,
     /// `HIGHEST_SEVERITY`
     HighestSeverity,
-    /// `STATUS_LINE`
+    /// `STATUS_LINE`: the response status, as v3 gives it.
     StatusLine,
+    /// `STATUS`: the response status (v3).
+    Status,
+    /// `RULE`: the running rule's `id`, `rev`, `severity`, `msg` and
+    /// `logdata`.
+    Rule,
+    /// `URLENCODED_ERROR`: `1` when an argument of the query string or a
+    /// urlencoded body has a `%` not followed by two hex digits.
+    UrlencodedError,
+    /// `MODSEC_BUILD`: the ModSecurity version this engine follows, as a
+    /// number (v3's `MODSECURITY_VERSION_NUM` layout).
+    ModsecBuild,
+    /// `MSC_PCRE_ERROR`: a regex match failed (never: regexes here run in
+    /// linear time, with no match limit to reach).
+    MscPcreError,
+    /// `MSC_PCRE_LIMITS_EXCEEDED`: a regex match hit PCRE's limits (never,
+    /// as above).
+    MscPcreLimitsExceeded,
+    /// `SESSIONID`: the SESSION collection's key (`setsid`).
+    SessionId,
+    /// `USERID`: the USER collection's key (`setuid`).
+    UserId,
+    /// `WEBAPPID`: `SecWebAppId`.
+    WebAppId,
+    /// `MULTIPART_SEMICOLON_MISSING`: v3's other name for
+    /// `MULTIPART_MISSING_SEMICOLON`.
+    MultipartSemicolonMissing,
     /// `FULL_REQUEST`
     FullRequest,
     /// `FULL_REQUEST_LENGTH`
@@ -394,6 +479,7 @@ impl VariableName {
             | VariableName::Args
             | VariableName::ArgsGet
             | VariableName::ArgsPost
+            | VariableName::ArgsPath
             | VariableName::ArgsNames
             | VariableName::ArgsGetNames
             | VariableName::ArgsPostNames
@@ -402,7 +488,10 @@ impl VariableName {
             | VariableName::RequestUriRaw
             | VariableName::RequestFilename
             | VariableName::RequestBasename
+            | VariableName::PathInfo
             | VariableName::RequestLine
+            | VariableName::FullRequest
+            | VariableName::FullRequestLength
             | VariableName::RequestMethod
             | VariableName::RequestProtocol
             | VariableName::RequestHeaders
@@ -411,6 +500,17 @@ impl VariableName {
             | VariableName::RequestCookiesNames
             | VariableName::RequestBody
             | VariableName::InboundDataError
+            | VariableName::ArgumentsLimitReached
+            | VariableName::UriParseError
+            | VariableName::ResponseArgs
+            | VariableName::ResponseXml
+            | VariableName::Json
+            | VariableName::ResBodyProcessor
+            | VariableName::ResBodyError
+            | VariableName::ResBodyErrorMsg
+            | VariableName::ResBodyProcessorError
+            | VariableName::ResBodyProcessorErrorMsg
+            | VariableName::RequestXml
             | VariableName::RequestBodyLength
             | VariableName::QueryString
             | VariableName::ResponseStatus
@@ -469,41 +569,51 @@ impl VariableName {
             | VariableName::TimeWday
             | VariableName::TimeMon
             | VariableName::TimeYear
-            | VariableName::Duration => true,
-
-            VariableName::ResponseProtocol
-            | VariableName::ResponseContentLength
+            | VariableName::Duration
             | VariableName::RemoteHost
+            | VariableName::AuthType
+            | VariableName::ResponseProtocol
+            | VariableName::ResponseContentLength
             | VariableName::RemoteUser
-            | VariableName::Session
             | VariableName::Env
+            | VariableName::WebserverErrorLog
+            | VariableName::HighestSeverity
+            | VariableName::StatusLine
+            | VariableName::Status
+            | VariableName::Rule
+            | VariableName::UrlencodedError
+            | VariableName::ModsecBuild
+            | VariableName::MscPcreError
+            | VariableName::MscPcreLimitsExceeded
+            | VariableName::MultipartSemicolonMissing
+            | VariableName::Session
             | VariableName::Ip
             | VariableName::Global
             | VariableName::Resource
             | VariableName::User
+            | VariableName::SessionId
+            | VariableName::UserId
+            | VariableName::WebAppId
             | VariableName::Geo
             | VariableName::FilesTmpnames
-            | VariableName::InboundAnomalyScore
-            | VariableName::OutboundAnomalyScore
-            | VariableName::WebserverErrorLog
-            | VariableName::HighestSeverity
-            | VariableName::StatusLine
-            | VariableName::FullRequest
-            | VariableName::FullRequestLength
-            | VariableName::AuthType => false,
+            | VariableName::FilesTmpContent => true,
+
+            VariableName::InboundAnomalyScore | VariableName::OutboundAnomalyScore => false,
         }
     }
 }
 
-/// The variable names of the rule language, each with its variant: the
-/// perfect hash map the parser reads a name with, and the name a variant
-/// is reported under.
+/// The variable names of the rule language, each with its variant: what the
+/// parser reads a name with, and the name a variant is reported under.
 macro_rules! variable_names {
     ($($label:literal => VariableName::$variant:ident),* $(,)?) => {
-        /// Perfect hash map for O(1) variable name lookup.
-        static VARIABLE_MAP: phf::Map<&'static str, VariableName> = phf_map! {
-            $($label => VariableName::$variant),*
-        };
+        /// The variable an (upper-case) name stands for.
+        fn variable_named(name: &str) -> Option<VariableName> {
+            match name {
+                $($label => Some(VariableName::$variant),)*
+                _ => None,
+            }
+        }
 
         impl VariableName {
             /// The name a rule writes this variable with.
@@ -514,7 +624,6 @@ macro_rules! variable_names {
                     Self::InboundAnomalyScore => "INBOUND_ANOMALY_SCORE",
                     Self::MultipartStrictCheck => "MULTIPART_STRICT_ERROR",
                     Self::OutboundAnomalyScore => "OUTBOUND_ANOMALY_SCORE",
-                    Self::WebserverErrorLog => "WEBSERVER_ERROR_LOG",
                 }
             }
         }
@@ -525,6 +634,7 @@ variable_names! {
     "ARGS" => VariableName::Args,
     "ARGS_GET" => VariableName::ArgsGet,
     "ARGS_POST" => VariableName::ArgsPost,
+    "ARGS_PATH" => VariableName::ArgsPath,
     "ARGS_NAMES" => VariableName::ArgsNames,
     "ARGS_GET_NAMES" => VariableName::ArgsGetNames,
     "ARGS_POST_NAMES" => VariableName::ArgsPostNames,
@@ -533,6 +643,7 @@ variable_names! {
     "REQUEST_URI_RAW" => VariableName::RequestUriRaw,
     "REQUEST_FILENAME" => VariableName::RequestFilename,
     "REQUEST_BASENAME" => VariableName::RequestBasename,
+    "PATH_INFO" => VariableName::PathInfo,
     "REQUEST_LINE" => VariableName::RequestLine,
     "REQUEST_METHOD" => VariableName::RequestMethod,
     "REQUEST_PROTOCOL" => VariableName::RequestProtocol,
@@ -542,6 +653,16 @@ variable_names! {
     "REQUEST_COOKIES_NAMES" => VariableName::RequestCookiesNames,
     "REQUEST_BODY" => VariableName::RequestBody,
     "INBOUND_DATA_ERROR" => VariableName::InboundDataError,
+    "ARGUMENTS_LIMIT_REACHED" => VariableName::ArgumentsLimitReached,
+    "RESPONSE_ARGS" => VariableName::ResponseArgs,
+    "JSON" => VariableName::Json,
+    "RESPONSE_XML" => VariableName::ResponseXml,
+    "RES_BODY_PROCESSOR" => VariableName::ResBodyProcessor,
+    "RES_BODY_ERROR" => VariableName::ResBodyError,
+    "RES_BODY_ERROR_MSG" => VariableName::ResBodyErrorMsg,
+    "RES_BODY_PROCESSOR_ERROR" => VariableName::ResBodyProcessorError,
+    "RES_BODY_PROCESSOR_ERROR_MSG" => VariableName::ResBodyProcessorErrorMsg,
+    "URI_PARSE_ERROR" => VariableName::UriParseError,
     "OUTBOUND_DATA_ERROR" => VariableName::OutboundDataError,
     "REQUEST_BODY_LENGTH" => VariableName::RequestBodyLength,
     "QUERY_STRING" => VariableName::QueryString,
@@ -583,16 +704,29 @@ variable_names! {
     "FILES" => VariableName::Files,
     "FILES_SIZES" => VariableName::FilesSizes,
     "FILES_TMPNAMES" => VariableName::FilesTmpnames,
+    "FILES_TMP_CONTENT" => VariableName::FilesTmpContent,
     "FILES_COMBINED_SIZE" => VariableName::FilesCombinedSize,
     "FILES_NAMES" => VariableName::FilesNames,
     "UNIQUE_ID" => VariableName::UniqueId,
     "DURATION" => VariableName::Duration,
     "HIGHEST_SEVERITY" => VariableName::HighestSeverity,
     "STATUS_LINE" => VariableName::StatusLine,
+    "STATUS" => VariableName::Status,
+    "RULE" => VariableName::Rule,
+    "SESSIONID" => VariableName::SessionId,
+    "USERID" => VariableName::UserId,
+    "WEBAPPID" => VariableName::WebAppId,
+    "URLENCODED_ERROR" => VariableName::UrlencodedError,
+    "MODSEC_BUILD" => VariableName::ModsecBuild,
+    "MSC_PCRE_ERROR" => VariableName::MscPcreError,
+    "MSC_PCRE_LIMITS_EXCEEDED" => VariableName::MscPcreLimitsExceeded,
+    "MULTIPART_SEMICOLON_MISSING" => VariableName::MultipartSemicolonMissing,
+    "WEBSERVER_ERROR_LOG" => VariableName::WebserverErrorLog,
     "FULL_REQUEST" => VariableName::FullRequest,
     "FULL_REQUEST_LENGTH" => VariableName::FullRequestLength,
     "AUTH_TYPE" => VariableName::AuthType,
     "XML" => VariableName::Xml,
+    "REQUEST_XML" => VariableName::RequestXml,
     "REQBODY_PROCESSOR" => VariableName::ReqBodyProcessor,
     "REQBODY_ERROR" => VariableName::ReqBodyError,
     "REQBODY_ERROR_MSG" => VariableName::ReqBodyErrorMsg,
@@ -621,7 +755,7 @@ variable_names! {
 }
 
 impl VariableName {
-    /// Parse a variable name from a string (O(1) lookup).
+    /// Parse a variable name from a string.
     // Not `std::str::FromStr`: an unrecognised SecLang token is a plain
     // `None` here, not a parse error with a payload, and callers branch on
     // that. Implementing the trait would force an error type nobody uses.
@@ -630,7 +764,7 @@ impl VariableName {
     pub fn from_str(s: &str) -> Option<Self> {
         // Fast path: check if already uppercase ASCII
         if s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
-            return VARIABLE_MAP.get(s).copied();
+            return variable_named(s);
         }
         // Slow path: need to uppercase
         let mut buf = [0u8; 64];
@@ -639,7 +773,7 @@ impl VariableName {
             buf[i] = b.to_ascii_uppercase();
         }
         let upper = std::str::from_utf8(&buf[..len]).ok()?;
-        VARIABLE_MAP.get(upper).copied()
+        variable_named(upper)
     }
 
     /// Check if this variable is a collection.
@@ -650,6 +784,10 @@ impl VariableName {
             Self::Args
                 | Self::ArgsGet
                 | Self::ArgsPost
+                | Self::ArgsPath
+                | Self::ResponseArgs
+                | Self::ResponseXml
+                | Self::Json
                 | Self::ArgsNames
                 | Self::RequestHeaders
                 | Self::RequestHeadersNames
@@ -660,6 +798,8 @@ impl VariableName {
                 | Self::Tx
                 | Self::Session
                 | Self::Env
+                | Self::Rule
+                | Self::WebserverErrorLog
                 | Self::Ip
                 | Self::Global
                 | Self::Resource
@@ -670,6 +810,7 @@ impl VariableName {
                 | Self::Files
                 | Self::FilesSizes
                 | Self::FilesTmpnames
+                | Self::FilesTmpContent
                 | Self::FilesNames
                 | Self::MultipartPartHeaders
                 | Self::MultipartName
@@ -680,6 +821,145 @@ impl VariableName {
     }
 }
 
+/// What follows a collection's `:`.
+enum KeySelector<'a> {
+    Key(&'a str),
+    /// The expression, without its slashes.
+    Regex(&'a str),
+}
+
+/// Read a collection key: `key`, `/regex/`, or either in single quotes
+/// (`'key'`, `'/regex/'`), which may hold a `|`. As in ModSecurity v3, a
+/// quote left open, text after the closing quote, or a quoted expression that
+/// is empty or lacks its closing slash is refused.
+fn key_selector(sel: &str) -> Result<KeySelector<'_>> {
+    let Some(quoted) = sel.strip_prefix('\'') else {
+        return Ok(
+            if sel.len() > 2 && sel.starts_with('/') && sel.ends_with('/') {
+                KeySelector::Regex(&sel[1..sel.len() - 1])
+            } else {
+                KeySelector::Key(sel)
+            },
+        );
+    };
+    let invalid = || {
+        Error::parse(
+            format!("Invalid collection key selector: {sel}"),
+            String::new(),
+        )
+    };
+    let inner = quoted.strip_suffix('\'').ok_or_else(invalid)?;
+    if inner.contains('\'') {
+        return Err(invalid());
+    }
+    match inner.strip_prefix('/') {
+        Some(pattern) => match pattern.strip_suffix('/') {
+            Some(pattern) if !pattern.is_empty() => Ok(KeySelector::Regex(pattern)),
+            _ => Err(invalid()),
+        },
+        None => Ok(KeySelector::Key(inner)),
+    }
+}
+
+/// The targets of `input`, separated by `|` or, as v3's scanner reads it,
+/// `,` (`ARGS:user,ARGS:comment`). Neither separates inside a quoted key or
+/// XPath string literal (`'...'` / `"..."`); a `,` does not inside an unquoted
+/// `/regex/` key (`{1,3}`) or inside an `XML:` XPath predicate/function
+/// (`contains(.,'a,b')`).
+fn split_targets(input: &str) -> impl Iterator<Item = &str> {
+    let bytes = input.as_bytes();
+    let mut squote = false;
+    let mut dquote = false;
+    let mut regex = false;
+    let mut regex_escaped = false;
+    let mut paren_depth = 0u32;
+    let mut bracket_depth = 0u32;
+    let mut start = 0;
+    let mut tracker = super::lexer::WordItemTracker::default();
+    let mut parts = Vec::new();
+    let mut regex_cursor = super::lexer::RegexCloseCursor::new(input, false);
+    for (i, ch) in input.char_indices() {
+        let is_xml = tracker.is_xml_xpath();
+        let in_quote = squote || dquote;
+        if regex {
+            if regex_escaped {
+                regex_escaped = false;
+            } else if ch == '\\' {
+                regex_escaped = true;
+            } else if ch == '/' {
+                regex = !matches!(bytes.get(i + 1), None | Some(b'|' | b',' | b' ' | b'\t'));
+            } else if ch == '|' {
+                // A `|` ends the target even inside a regex, as in v3.
+                regex = false;
+                paren_depth = 0;
+                bracket_depth = 0;
+                parts.push(&input[start..i]);
+                start = i + 1;
+                tracker.reset_at(start);
+                continue;
+            }
+            tracker.observe_char(input, i, ch);
+            continue;
+        }
+        let mut split_here = false;
+        match ch {
+            '\'' if !dquote => {
+                if squote {
+                    squote = false;
+                } else if tracker
+                    .starts_single_quoted_span(&input[..i], super::lexer::WordQuoteMode::Variable)
+                {
+                    squote = true;
+                }
+            }
+            '"' if is_xml && !squote => {
+                dquote = !dquote;
+            }
+            '(' if !in_quote => paren_depth = paren_depth.saturating_add(1),
+            ')' if !in_quote => paren_depth = paren_depth.saturating_sub(1),
+            '[' if !in_quote => bracket_depth = bracket_depth.saturating_add(1),
+            ']' if !in_quote => bracket_depth = bracket_depth.saturating_sub(1),
+            '/' if !in_quote
+                && !is_xml
+                && tracker.is_collection_colon_at_end(i)
+                && regex_cursor.closes_cleanly(i + 1) =>
+            {
+                regex = true;
+                regex_escaped = false;
+            }
+            '|' if !in_quote => {
+                // Keep XPath union branches (`XML:/a|/b`) intact when inside
+                // an XML XPath target and the next slice is not a new target.
+                let keep_xml_union = is_xml
+                    && (paren_depth > 0
+                        || bracket_depth > 0
+                        || !super::lexer::starts_next_modsec_target(&input[i + 1..]));
+                if !keep_xml_union {
+                    split_here = true;
+                }
+            }
+            ',' if !in_quote && !(is_xml && (paren_depth > 0 || bracket_depth > 0)) => {
+                split_here = true;
+            }
+            _ => {}
+        }
+        if split_here {
+            paren_depth = 0;
+            bracket_depth = 0;
+            parts.push(&input[start..i]);
+            start = i + 1;
+            tracker.reset_at(start);
+        } else {
+            tracker.observe_char(input, i, ch);
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+}
+
 /// Parse a variable specification string.
 #[inline]
 pub fn parse_variables(input: &str) -> Result<Vec<VariableSpec>> {
@@ -687,15 +967,10 @@ pub fn parse_variables(input: &str) -> Result<Vec<VariableSpec>> {
     let mut exclusions: Vec<TargetExclusion> = Vec::new();
 
     // Split by | for OR conditions
-    for part in input.split('|') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-
+    for part in split_targets(input) {
         // Handle exclusions (!VAR)
         if let Some(excluded) = part.strip_prefix('!') {
-            exclusions.push(TargetExclusion::parse(excluded));
+            exclusions.push(TargetExclusion::try_parse(excluded)?);
             continue;
         }
 
@@ -723,11 +998,7 @@ pub fn parse_update_targets(input: &str) -> Result<(Vec<VariableSpec>, Vec<Strin
     let mut additions = Vec::new();
     let mut exclusions = Vec::new();
 
-    for part in input.split('|') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
+    for part in split_targets(input) {
         if let Some(excl) = part.strip_prefix('!') {
             // Validate the collection name so a typo'd exclusion is a load
             // error rather than a silently dead exclusion.
@@ -738,6 +1009,7 @@ pub fn parse_update_targets(input: &str) -> Result<(Vec<VariableSpec>, Vec<Strin
                     name: name_str.to_string(),
                 });
             }
+            TargetExclusion::try_parse(excl)?;
             exclusions.push(excl.to_string());
         } else {
             additions.push(parse_single_variable(part)?);
@@ -768,14 +1040,10 @@ pub(crate) fn parse_single_variable(input: &str) -> Result<VariableSpec> {
             let name = &input[..pos];
             let sel_str = &input[pos + 1..];
 
-            let selection =
-                if sel_str.starts_with('/') && sel_str.ends_with('/') && sel_str.len() > 2 {
-                    Some(Selection::Regex(KeyRegex::new(
-                        &sel_str[1..sel_str.len() - 1],
-                    )))
-                } else {
-                    Some(Selection::Key(sel_str.to_string()))
-                };
+            let selection = Some(match key_selector(sel_str)? {
+                KeySelector::Regex(pattern) => Selection::Regex(KeyRegex::new(pattern)),
+                KeySelector::Key(key) => Selection::Key(key.to_string()),
+            });
 
             (name, selection)
         }
@@ -785,6 +1053,14 @@ pub(crate) fn parse_single_variable(input: &str) -> Result<VariableSpec> {
     let name = VariableName::from_str(name_str).ok_or_else(|| Error::UnknownVariable {
         name: name_str.to_string(),
     })?;
+    if name == VariableName::WebserverErrorLog {
+        // v3 refuses it at load, Coraza does not know it; nothing here is a
+        // web server that logs.
+        return Err(Error::Config {
+            message: "Variable VARIABLE_WEBSERVER_ERROR_LOG is not supported by libModSecurity"
+                .to_string(),
+        });
+    }
 
     Ok(VariableSpec {
         name,
@@ -799,12 +1075,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn counted_names_are_the_target_without_its_ampersand() {
+        let name = |target: &str| parse_variables(target).unwrap()[0].counted_name();
+        assert_eq!(name("&ARGS"), "ARGS");
+        assert_eq!(name("&TX:anomaly_score"), "TX:anomaly_score");
+        assert_eq!(name("&ARGS:/^id/"), "ARGS:regex(^id)");
+    }
+
+    #[test]
     fn test_parse_simple_variable() {
         let vars = parse_variables("REQUEST_URI").unwrap();
         assert_eq!(vars.len(), 1);
         assert_eq!(vars[0].name, VariableName::RequestUri);
         assert!(vars[0].selection.is_none());
         assert!(!vars[0].count_mode);
+    }
+
+    #[test]
+    fn a_quoted_key_may_hold_a_pipe_and_is_read_without_its_quotes() {
+        let vars = parse_variables(
+            "ARGS:'/^(url|next)$/'|REQUEST_COOKIES|REQUEST_HEADERS:'X-Next'|!ARGS:'id'",
+        )
+        .unwrap();
+        assert_eq!(vars.len(), 3);
+        assert!(
+            matches!(&vars[0].selection, Some(Selection::Regex(r)) if r.as_str() == "^(url|next)$")
+        );
+        assert!(vars[1].selection.is_none());
+        assert!(matches!(&vars[2].selection, Some(Selection::Key(k)) if k == "X-Next"));
+        assert!(vars[0].exclusions[0].matches("ARGS", Some("ID")));
+        let (_, exclusions) = parse_update_targets("!ARGS:'/^i/'").unwrap();
+        assert!(TargetExclusion::parse(&exclusions[0]).matches("ARGS", Some("id")));
+    }
+
+    #[test]
+    fn a_malformed_quoted_key_is_refused() {
+        for bad in [
+            "ARGS:'id",
+            "ARGS:'id'x",
+            "ARGS:'//'",
+            "ARGS:'/a'|ARGS:'/b/'",
+            "!ARGS:'id",
+        ] {
+            let error = parse_variables(bad).unwrap_err().to_string();
+            assert!(
+                error.contains("Invalid collection key selector"),
+                "{bad}: {error}"
+            );
+        }
+        // Quotes inside an unquoted XPath key are the expression's own.
+        assert!(parse_variables("XML:/root/a[@b='c']").is_ok());
     }
 
     #[test]
