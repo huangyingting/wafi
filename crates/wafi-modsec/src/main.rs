@@ -1,4 +1,4 @@
-//! zentinel-modsec CLI tool.
+//! The wafi-modsec CLI: load rules and run requests through them.
 
 use std::path::PathBuf;
 use tracing::info;

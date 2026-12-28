@@ -1,4 +1,4 @@
-//! Behaviour WaFi added or changed in its copy of the engine (WAFI.md):
+//! Behaviour WaFi added or changed in its copy of the engine (README.md):
 //! REQBODY_PROCESSOR at header time, `ctl:requestBodyProcessor` taking effect
 //! at once, `SecRequestBodyVariable`, `SecJsonArgNames` and
 //! `SecRequestBodyUnknownArgs`.

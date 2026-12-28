@@ -1,6 +1,8 @@
 # Architecture
 
-How a rule file becomes a decision about a request. The engine follows
+How a rule file becomes a decision about a request. The request model and
+body parsers the transaction uses live in `crates/wafi-inspect` (re-exported
+here at their old paths). The engine follows
 ModSecurity v3's model (phases, collections, actions); where it differs on
 purpose, `v3-compatibility.md` says so.
 
@@ -140,5 +142,5 @@ Each kind of rule element is a name-to-implementation table:
 | Variable | `parser::VariableName` | `VariableResolver` in `src/variables/resolver.rs` | `src/parser/variable.rs` |
 
 Adding one means: the name in the parser, the implementation, the registry
-entry, a test in `tests/`, the README's supported list, and a `CHANGELOG.md`
-entry. If it changes the CRS count, set `MIN_PASSING` (see `conformance.md`).
+entry, a test in `tests/`, and its row in docs/waf-feature-parity.md. If it
+changes the CRS count, set `MIN_PASSING` (see the crate's README).

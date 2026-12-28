@@ -32,7 +32,7 @@ jobs:
           WAFI_TEST_REDIS_URL: redis://127.0.0.1:6379
 
   # The WAF engine against the OWASP CRS regression corpus (exact-count gate
-  # at the pinned commit; crates/wafi-modsec/WAFI.md).
+  # at the pinned commit; crates/wafi-modsec/README.md).
   waf-conformance:
     runs-on: ubuntu-24.04
     steps:

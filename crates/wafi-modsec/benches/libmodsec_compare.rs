@@ -649,8 +649,11 @@ bench_main!(comparison_benches);
 //
 // The same checkout, configuration and requests as `full_crs` in
 // modsec_bench.rs, run through both engines: connection, URI, headers, body,
-// phases 1, 2 and 5. Set CRS_BENCH_DIR to a CRS v4.25.0 checkout (see
-// benches/README.md); without it this group is skipped.
+// phases 1, 2 and 5. Set CRS_BENCH_DIR to a CRS v4.25.0 checkout
+// (`git clone --depth 1 --branch v4.25.0
+// https://github.com/coreruleset/coreruleset.git /tmp/crs-4.25.0`); without
+// it this group is skipped. Needs libmodsecurity and `--features
+// libmodsec-compare`.
 //
 // Both engines get the JSON body processor from the rule ModSecurity's
 // recommended configuration uses (200001), so a JSON body is parsed into ARGS

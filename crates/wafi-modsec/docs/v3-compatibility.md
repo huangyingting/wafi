@@ -89,7 +89,7 @@ closed). A new divergence gets a row in the change that introduces it.
 ## Matching v3 more closely
 
 Closing a gap is a normal change: cite the v3 file, add a test, record the CRS
-count (`conformance.md`), add a `CHANGELOG.md` entry, and delete the row here.
+count (the crate's README), update docs/waf-feature-parity.md, and delete the row here.
 
 ### Body limits
 
