@@ -68,14 +68,18 @@ backend=$(sed -n 's/.*upstream backend { server \([0-9.]*:[0-9]*\);.*/\1/p' /etc
 [ -n "$backend" ] || { echo "no backend in /etc/bench/nginx-waf.conf" >&2; exit 1; }
 mkdir -p /etc/bench/ext
 
-# Shared readiness check: serves /1k, and blocks a plain SQL injection.
+# Shared readiness check: serves /1k, and blocks a plain SQL injection, five
+# times running (SafeLine blocked once at start-up, then passed everything
+# until its management service had pushed the policy).
 cat > /etc/bench/ext/ready <<'EOF'
 #!/usr/bin/env bash
+run=0
 for _ in $(seq 600); do
   ok=$(curl -sk -o /dev/null -w '%{http_code}' --resolve bench.test:443:127.0.0.1 https://bench.test/1k || true)
   blk=$(curl -sk -o /dev/null -w '%{http_code}' --resolve bench.test:443:127.0.0.1 \
     "https://bench.test/search?id=1%27%20union%20select%20password%20from%20users--%20" || true)
-  [ "$ok" = 200 ] && [ "$blk" = 403 ] && exit 0
+  if [ "$ok" = 200 ] && [ "$blk" = 403 ]; then run=$((run + 1)); else run=0; fi
+  [ "$run" -ge 5 ] && exit 0
   sleep 0.5
 done
 echo "not ready: /1k $ok, attack $blk" >&2; exit 1
@@ -215,6 +219,10 @@ cat > /etc/bench/ext/safeline-waf.start <<EOF
 #!/usr/bin/env bash
 set -e
 cd $sl && docker compose start
+for _ in \$(seq 120); do
+  docker ps --format '{{.Names}} {{.Status}}' | grep -q '^safeline-mgt .*(healthy)' && break
+  sleep 1
+done
 [ -z "\${CPUSET:-}" ] || docker update -q --cpuset-cpus "\$CPUSET" \$(docker ps -q -f name=^safeline-) > /dev/null
 /etc/bench/ext/ready
 EOF

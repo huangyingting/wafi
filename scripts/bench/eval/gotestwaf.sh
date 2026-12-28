@@ -43,8 +43,11 @@ scp -q -r "$SRC/testcases" "$SRC/config.yaml" "$CLIENT:gtw/"
 mkdir -p "$OUT/gotestwaf"
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"
-  # (No send delays: the rig is ours. A random delay of 0 makes it panic.)
-  printf -v gtw_cmd 'cd gtw && ./gotestwaf --url %q --blockStatusCodes 403 --passStatusCodes 200,404 --reportFormat json --reportPath out --reportName %q --noEmailReport --skipWAFIdentification --sendDelay 0 --randomDelay 1 --workers 16 --wafName %q > %q 2>&1' \
+  # (No send delays: the rig is ours. A random delay of 0 makes it panic.
+  # --skipWAFBlockCheck: GoTestWAF otherwise refuses to run when the engine
+  # passes its one pre-check attack, as open-appsec does; it changes nothing
+  # for an engine that blocks it.)
+  printf -v gtw_cmd 'cd gtw && ./gotestwaf --url %q --blockStatusCodes 403 --passStatusCodes 200,404 --reportFormat json --reportPath out --reportName %q --noEmailReport --skipWAFIdentification --skipWAFBlockCheck --sendDelay 0 --randomDelay 1 --workers 16 --wafName %q > %q 2>&1' \
     "https://$TARGET/" "$engine" "$engine" "out/$engine.log"
   ssh -n "$CLIENT" "$gtw_cmd"
   scp -q "$CLIENT:gtw/out/$engine.json" "$OUT/gotestwaf/"
