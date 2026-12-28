@@ -371,8 +371,10 @@ pub fn request_from_fields<'a>(
             return Err(Malformed("no :authority or Host"));
         }
         if form == TargetForm::Asterisk {
-            // `*` has no authority to carry: keep `:authority` as `Host`, as
-            // HTTP/1.1 sends it, so no version loses it.
+            // Asterisk-form `Uri` cannot carry an authority component, so
+            // preserve `:authority` in `Host` when no `Host` header was sent
+            // (RFC 9113 §8.3.1 / RFC 9114 §4.3.1) to prevent site-routing
+            // fallback to the default site.
             if let (Some(a), None) = (authority, host) {
                 let v = HeaderValue::from_bytes(a).map_err(|_| Malformed("invalid :authority"))?;
                 headers.insert(http::header::HOST, v);
@@ -525,6 +527,20 @@ mod tests {
                 (b":path", b"*"),
             ])
             .is_err()
+        );
+        // OPTIONS * with `:authority` and no `Host` must preserve `:authority`
+        // in `Host` so site routing does not fall back to the default site.
+        let opt = request_from_fields([
+            (&b":method"[..], &b"OPTIONS"[..]),
+            (b":scheme", b"https"),
+            (b":authority", b"tenant.example.com:8443"),
+            (b":path", b"*"),
+        ])
+        .unwrap();
+        assert_eq!(opt.uri.path(), "*");
+        assert_eq!(
+            opt.headers.get(http::header::HOST).unwrap(),
+            "tenant.example.com:8443"
         );
     }
 

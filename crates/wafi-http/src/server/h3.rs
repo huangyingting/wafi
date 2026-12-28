@@ -27,10 +27,12 @@
 //! HEADERS frame is held only up to the field-section limit.
 
 use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
@@ -44,6 +46,61 @@ use crate::proto::h3::frame::{self, Header, MAX_CONTROL_PAYLOAD, stream_type, ty
 use crate::proto::h3::qpack::{self, decoder::DecodeError};
 use crate::proto::h3::{Error, varint};
 use crate::semantics;
+
+const DEFAULT_MAX_RST_BURST: f64 = 100.0;
+const DEFAULT_MAX_RST_PER_SEC: f64 = 50.0;
+const DEFAULT_MAX_CONTROL_BURST: f64 = 500.0;
+const DEFAULT_MAX_CONTROL_PER_SEC: f64 = 50.0;
+const MIN_UNMETERED_DATA_FRAME_BYTES: u64 = 128;
+const GOAWAY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct TokenBucket {
+    tokens: f64,
+    burst: f64,
+    per_sec: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    fn new(burst: f64, per_sec: f64) -> Self {
+        let burst = if burst.is_finite() && burst > 0.0 {
+            burst
+        } else {
+            0.0
+        };
+        let per_sec = if per_sec.is_finite() && per_sec > 0.0 {
+            per_sec
+        } else {
+            0.0
+        };
+        Self {
+            tokens: burst,
+            burst,
+            per_sec,
+            last: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn take(&mut self) -> bool {
+        self.take_n(1.0)
+    }
+
+    #[inline]
+    fn take_n(&mut self, cost: f64) -> bool {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        if self.per_sec > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.per_sec).min(self.burst);
+        }
+        if self.tokens < cost {
+            return false;
+        }
+        self.tokens -= cost;
+        true
+    }
+}
 
 /// The limits of one connection, read anew for each request (the caller
 /// may tighten them under load): the struct every version shares.
@@ -84,6 +141,10 @@ struct Shared {
     /// The highest MAX_PUSH_ID the client sent, and its last GOAWAY.
     max_push_id: Mutex<Option<u64>>,
     peer_goaway: Mutex<Option<u64>>,
+    /// Per-connection Rapid-Reset / MadeYouReset stream-error rate limiter.
+    rst_bucket: Mutex<TokenBucket>,
+    /// Per-connection control-frame / QPACK-instruction / unknown-stream rate limiter.
+    control_bucket: Mutex<TokenBucket>,
     /// The first error that closed the connection.
     error: Mutex<Option<Error>>,
 }
@@ -97,6 +158,33 @@ impl Shared {
             tracing::debug!(error = %e, "closing HTTP/3 connection");
             self.conn.close(code(e.code), e.reason.as_bytes());
         }
+    }
+
+    fn charge_rst(&self) -> bool {
+        let ok = self
+            .rst_bucket
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if !ok {
+            self.fail(Error::new(H3_EXCESSIVE_LOAD, "excessive stream resets"));
+        }
+        ok
+    }
+
+    fn charge_control(&self, cost: f64) -> bool {
+        let ok = self
+            .control_bucket
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_n(cost);
+        if !ok {
+            self.fail(Error::new(
+                H3_EXCESSIVE_LOAD,
+                "excessive control or stream activity",
+            ));
+        }
+        ok
     }
 }
 
@@ -136,15 +224,31 @@ where
         peer_decoder: AtomicBool::new(false),
         max_push_id: Mutex::new(None),
         peer_goaway: Mutex::new(None),
+        rst_bucket: Mutex::new(TokenBucket::new(
+            DEFAULT_MAX_RST_BURST,
+            DEFAULT_MAX_RST_PER_SEC,
+        )),
+        control_bucket: Mutex::new(TokenBucket::new(
+            DEFAULT_MAX_CONTROL_BURST,
+            DEFAULT_MAX_CONTROL_PER_SEC,
+        )),
         error: Mutex::new(None),
     });
     let first = limits();
     // Our control stream: its type, then SETTINGS. QPACK's table capacity
-    // and blocked streams stay at their default, 0.
-    let mut control = conn
-        .open_uni()
-        .await
-        .map_err(|e| ConnectionError::Write(e.to_string()))?;
+    // and blocked streams stay at their default, 0. Both open and write are
+    // time-bounded so a peer advertising zero uni-stream or flow-control
+    // credit cannot pin the connection task indefinitely.
+    let mut control = match tokio::time::timeout(first.header_read_timeout, conn.open_uni()).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(ConnectionError::Write(e.to_string())),
+        Err(_) => {
+            conn.close(code(H3_NO_ERROR), b"control stream open timed out");
+            return Err(ConnectionError::Write(
+                "control stream open timed out".into(),
+            ));
+        }
+    };
     let mut out = Vec::with_capacity(16);
     varint::encode(stream_type::CONTROL, &mut out);
     frame::encode_settings(
@@ -154,10 +258,16 @@ where
         )],
         &mut out,
     );
-    control
-        .write_all(&out)
-        .await
-        .map_err(|e| ConnectionError::Write(e.to_string()))?;
+    match tokio::time::timeout(first.header_read_timeout, control.write_all(&out)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(ConnectionError::Write(e.to_string())),
+        Err(_) => {
+            conn.close(code(H3_NO_ERROR), b"control stream write timed out");
+            return Err(ConnectionError::Write(
+                "control stream write timed out".into(),
+            ));
+        }
+    }
 
     // The client's unidirectional streams.
     let uni = {
@@ -188,6 +298,7 @@ where
                 };
                 let id = u64::from(send.id());
                 if let Some(limit) = goaway && id >= limit {
+                    shared.charge_control(1.0);
                     let _ = send.reset(code(H3_REQUEST_REJECTED));
                     let _ = recv.stop(code(H3_REQUEST_REJECTED));
                     continue;
@@ -207,7 +318,7 @@ where
                     goaway = Some(id);
                     let mut out = Vec::with_capacity(10);
                     frame::encode_id(ty::GOAWAY, id, &mut out);
-                    let _ = control.write_all(&out).await;
+                    let _ = tokio::time::timeout(GOAWAY_WRITE_TIMEOUT, control.write_all(&out)).await;
                 }
             }
             _ = tick.tick() => {
@@ -296,6 +407,31 @@ impl Reader {
         }
     }
 
+    /// Non-blocking check for whether the receive stream is already at EOF
+    /// (e.g. a `GET` whose `HEADERS` and QUIC `FIN` arrived together). Never
+    /// blocks waiting for the peer.
+    async fn try_peek_eof(&mut self) -> Result<bool, ReadEnd> {
+        if !self.buf.is_empty() {
+            return Ok(false);
+        }
+        if self.fin {
+            return Ok(true);
+        }
+        let mut fut = pin!(self.recv.read_chunk(64 * 1024, true));
+        match std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await {
+            Poll::Ready(Ok(Some(chunk))) => {
+                self.buf.extend_from_slice(&chunk.bytes);
+                Ok(false)
+            }
+            Poll::Ready(Ok(None)) => {
+                self.fin = true;
+                Ok(true)
+            }
+            Poll::Ready(Err(_)) => Err(ReadEnd::Gone),
+            Poll::Pending => Ok(false),
+        }
+    }
+
     /// A varint; `Ok(None)` if the stream ends cleanly before it.
     async fn varint(&mut self) -> Result<Option<u64>, ReadEnd> {
         loop {
@@ -369,6 +505,7 @@ impl Reader {
 async fn uni_stream(shared: Arc<Shared>, recv: quinn::RecvStream, header_timeout: Duration) {
     let mut r = Reader::new(recv);
     let Ok(Ok(Some(kind))) = tokio::time::timeout(header_timeout, r.varint()).await else {
+        shared.charge_control(1.0);
         let _ = r.recv.stop(code(H3_STREAM_CREATION_ERROR));
         return;
     };
@@ -391,20 +528,25 @@ async fn uni_stream(shared: Arc<Shared>, recv: quinn::RecvStream, header_timeout
             if !once(&shared.peer_encoder, "second QPACK encoder stream") {
                 return;
             }
-            instruction_stream(&mut r, |b| qpack::instructions::encoder_instruction(b, 0)).await
+            instruction_stream(&shared, &mut r, |b| {
+                qpack::instructions::encoder_instruction(b, 0)
+            })
+            .await
         }
         stream_type::QPACK_DECODER => {
             if !once(&shared.peer_decoder, "second QPACK decoder stream") {
                 return;
             }
-            instruction_stream(&mut r, qpack::instructions::decoder_instruction).await
+            instruction_stream(&shared, &mut r, qpack::instructions::decoder_instruction).await
         }
         stream_type::PUSH => Err(Error::new(
             H3_STREAM_CREATION_ERROR,
             "client opened a push stream",
         )),
-        // Reserved and unknown stream types are read no further (§6.2.3).
+        // Reserved and unknown stream types are read no further (§6.2.3),
+        // but metered against `control_bucket` to stop uni-stream floods.
         _ => {
+            shared.charge_control(1.0);
             let _ = r.recv.stop(code(H3_STREAM_CREATION_ERROR));
             return;
         }
@@ -435,6 +577,9 @@ async fn control_stream(shared: &Shared, r: &mut Reader) -> Result<(), Error> {
             let payload = control_payload(r, h.len).await?;
             frame::decode_settings(&payload)?;
             continue;
+        }
+        if !shared.charge_control(1.0) {
+            return Err(Error::new(H3_EXCESSIVE_LOAD, "excessive control frames"));
         }
         match h.ty {
             ty::SETTINGS => return Err(Error::new(H3_FRAME_UNEXPECTED, "second SETTINGS frame")),
@@ -499,13 +644,22 @@ async fn control_payload(r: &mut Reader, len: u64) -> Result<Bytes, Error> {
 /// A QPACK encoder or decoder stream: instructions until the connection
 /// ends; closing it is an error (RFC 9204 §4.2).
 async fn instruction_stream(
+    shared: &Shared,
     r: &mut Reader,
     parse: impl Fn(&[u8]) -> Result<Option<usize>, Error>,
 ) -> Result<(), Error> {
     let closed = Error::new(H3_CLOSED_CRITICAL_STREAM, "QPACK stream closed");
     loop {
         match parse(&r.buf)? {
-            Some(n) => r.buf.advance(n),
+            Some(n) => {
+                r.buf.advance(n);
+                if !shared.charge_control(1.0) {
+                    return Err(Error::new(
+                        H3_EXCESSIVE_LOAD,
+                        "excessive QPACK instructions",
+                    ));
+                }
+            }
             None => {
                 if !r.fill().await.map_err(|_| closed)? {
                     return Err(closed);
@@ -550,6 +704,7 @@ fn request_stream_frame_check(t: u64) -> Result<(), StreamEnd> {
 
 /// Read HEADERS (skipping unknown frames) and decode it, bounded by `max`.
 async fn read_field_section(
+    shared: &Shared,
     r: &mut Reader,
     max: usize,
 ) -> Result<Option<Vec<qpack::Field>>, StreamEnd> {
@@ -592,10 +747,17 @@ async fn read_field_section(
                     ))),
                 };
             }
-            _ => r
-                .skip(h.len)
-                .await
-                .map_err(|_| StreamEnd::Reset(H3_REQUEST_INCOMPLETE))?,
+            _ => {
+                if !shared.charge_control(1.0) {
+                    return Err(StreamEnd::Connection(Error::new(
+                        H3_EXCESSIVE_LOAD,
+                        "excessive unknown frames",
+                    )));
+                }
+                r.skip(h.len)
+                    .await
+                    .map_err(|_| StreamEnd::Reset(H3_REQUEST_INCOMPLETE))?;
+            }
         }
     }
 }
@@ -611,6 +773,7 @@ enum BodyEvent {
 
 /// Reads a request body frame by frame, streaming DATA payloads.
 struct BodyReader {
+    shared: Arc<Shared>,
     r: Reader,
     /// Bytes left in the DATA frame being read.
     data_left: u64,
@@ -643,7 +806,15 @@ impl BodyReader {
                         "frame after the trailers",
                     )));
                 }
-                ty::DATA => self.data_left = h.len,
+                ty::DATA => {
+                    if h.len < MIN_UNMETERED_DATA_FRAME_BYTES && !self.shared.charge_control(1.0) {
+                        return Err(StreamEnd::Connection(Error::new(
+                            H3_EXCESSIVE_LOAD,
+                            "excessive small DATA frames",
+                        )));
+                    }
+                    self.data_left = h.len;
+                }
                 ty::HEADERS => {
                     self.trailers_seen = true;
                     if h.len > self.max as u64 {
@@ -672,11 +843,18 @@ impl BodyReader {
                     .map_err(|_| StreamEnd::Reset(H3_MESSAGE_ERROR))?;
                     return Ok(BodyEvent::Trailers);
                 }
-                _ => self
-                    .r
-                    .skip(h.len)
-                    .await
-                    .map_err(|_| StreamEnd::Reset(H3_REQUEST_INCOMPLETE))?,
+                _ => {
+                    if !self.shared.charge_control(1.0) {
+                        return Err(StreamEnd::Connection(Error::new(
+                            H3_EXCESSIVE_LOAD,
+                            "excessive unknown frames",
+                        )));
+                    }
+                    self.r
+                        .skip(h.len)
+                        .await
+                        .map_err(|_| StreamEnd::Reset(H3_REQUEST_INCOMPLETE))?;
+                }
             }
         }
     }
@@ -692,6 +870,7 @@ async fn end_stream(
     match end {
         StreamEnd::Connection(e) => shared.fail(e),
         StreamEnd::Reset(c) => {
+            shared.charge_rst();
             let _ = send.reset(code(c));
         }
         StreamEnd::Respond(status, msg) => {
@@ -714,29 +893,33 @@ async fn request<F, Fut, B>(
 {
     let mut r = Reader::new(recv);
     let max = limits.max_field_section_size;
-    let fields =
-        match tokio::time::timeout(limits.header_read_timeout, read_field_section(&mut r, max))
-            .await
-        {
-            Ok(Ok(Some(fields))) => fields,
-            Ok(Ok(None)) => {
-                let _ = send.reset(code(H3_REQUEST_INCOMPLETE));
-                return;
+    let fields = match tokio::time::timeout(
+        limits.header_read_timeout,
+        read_field_section(&shared, &mut r, max),
+    )
+    .await
+    {
+        Ok(Ok(Some(fields))) => fields,
+        Ok(Ok(None)) => {
+            shared.charge_rst();
+            let _ = send.reset(code(H3_REQUEST_INCOMPLETE));
+            return;
+        }
+        Ok(Err(end)) => {
+            let stop = !matches!(end, StreamEnd::Connection(_));
+            end_stream(&shared, &mut send, end, &limits).await;
+            if stop {
+                let _ = r.recv.stop(code(H3_REQUEST_REJECTED));
             }
-            Ok(Err(end)) => {
-                let stop = !matches!(end, StreamEnd::Connection(_));
-                end_stream(&shared, &mut send, end, &limits).await;
-                if stop {
-                    let _ = r.recv.stop(code(H3_REQUEST_REJECTED));
-                }
-                return;
-            }
-            Err(_) => {
-                let _ = send.reset(code(H3_REQUEST_INCOMPLETE));
-                let _ = r.recv.stop(code(H3_REQUEST_INCOMPLETE));
-                return;
-            }
-        };
+            return;
+        }
+        Err(_) => {
+            shared.charge_rst();
+            let _ = send.reset(code(H3_REQUEST_INCOMPLETE));
+            let _ = r.recv.stop(code(H3_REQUEST_INCOMPLETE));
+            return;
+        }
+    };
     // The field-count limit every version shares (crate::limits): 431, as
     // for a field section over its size.
     if fields
@@ -761,139 +944,129 @@ async fn request<F, Fut, B>(
             Err(semantics::Malformed(reason)) => {
                 let kind = crate::error::Kind::Malformed;
                 tracing::debug!(kind = kind.as_str(), reason, "HTTP/3 request refused");
+                shared.charge_rst();
                 let _ = send.reset(code(H3_MESSAGE_ERROR));
                 let _ = r.recv.stop(code(H3_MESSAGE_ERROR));
                 return;
             }
         };
     let declared = head.content_length;
-    let mut body_reader = BodyReader {
-        r,
-        data_left: 0,
-        trailers_seen: false,
-        max,
-    };
-    let deadline = tokio::time::Instant::now() + limits.body_read_total;
-    let first_wait = limits.body_read_idle.min(limits.body_read_total);
-    // A request whose stream ends right after its headers has no body: it
-    // must look empty (as over TCP), so a WAF in the handler runs every phase.
-    let first = loop {
-        match tokio::time::timeout(first_wait, body_reader.next()).await {
-            Ok(Ok(BodyEvent::Data(d))) if d.is_empty() => continue,
-            Ok(Ok(ev)) => break ev,
-            Ok(Err(end)) => {
-                end_stream(&shared, &mut send, end, &limits).await;
-                return;
-            }
-            Err(_) => {
-                let _ = send_error(
-                    &mut send,
-                    StatusCode::REQUEST_TIMEOUT,
-                    "request body timed out",
-                    limits.send_timeout,
-                )
-                .await;
-                return;
-            }
+    // Check non-blockingly whether the stream already ended right after its
+    // headers (`GET` with FIN in the same packet). Never block before invoking
+    // `handler` so phase-1 rejections (WAF, auth, rate-limit, 404) run
+    // immediately and streaming/full-duplex requests cannot be stalled.
+    let eof_now = match r.try_peek_eof().await {
+        Ok(eof) => eof,
+        Err(_) => {
+            shared.charge_rst();
+            let _ = send.reset(code(H3_REQUEST_INCOMPLETE));
+            return;
         }
     };
-    let body = match first {
-        BodyEvent::End | BodyEvent::Trailers => {
-            if declared.is_some_and(|n| n > 0) {
-                let _ = send_error(
-                    &mut send,
-                    StatusCode::BAD_REQUEST,
-                    "request body shorter than Content-Length",
-                    limits.send_timeout,
-                )
-                .await;
-                return;
-            }
-            Body::empty()
+    let body = if eof_now {
+        if declared.is_some_and(|n| n > 0) {
+            let _ = send_error(
+                &mut send,
+                StatusCode::BAD_REQUEST,
+                "request body shorter than Content-Length",
+                limits.send_timeout,
+            )
+            .await;
+            return;
         }
-        BodyEvent::Data(first) => {
-            let mut received = first.len() as u64;
-            if declared.is_some_and(|n| received > n) {
-                let _ = send_error(
-                    &mut send,
-                    StatusCode::BAD_REQUEST,
-                    "request body exceeds Content-Length",
-                    limits.send_timeout,
-                )
-                .await;
-                return;
-            }
-            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-            let shared = shared.clone();
-            let read_idle = limits.body_read_idle;
-            tokio::spawn(async move {
-                if tx.send(Ok(first)).await.is_err() {
+        Body::empty()
+    } else {
+        let mut body_reader = BodyReader {
+            shared: shared.clone(),
+            r,
+            data_left: 0,
+            trailers_seen: false,
+            max,
+        };
+        let deadline = tokio::time::Instant::now() + limits.body_read_total;
+        let read_idle = limits.body_read_idle;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        tokio::spawn(async move {
+            let io = std::io::Error::new;
+            let mut received: u64 = 0;
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    let _ = tx
+                        .send(Err(io(
+                            std::io::ErrorKind::TimedOut,
+                            "request body timed out",
+                        )))
+                        .await;
+                    let _ = body_reader.r.recv.stop(code(H3_REQUEST_INCOMPLETE));
                     return;
                 }
-                let io = std::io::Error::new;
-                loop {
-                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if rem.is_zero() {
+                let ev = tokio::select! {
+                    biased;
+                    _ = tx.closed() => {
+                        let _ = body_reader.r.recv.stop(code(H3_NO_ERROR));
+                        return;
+                    }
+                    res = tokio::time::timeout(read_idle.min(rem), body_reader.next()) => res,
+                };
+                match ev {
+                    Ok(Ok(BodyEvent::Data(chunk))) => {
+                        received = received.saturating_add(chunk.len() as u64);
+                        if declared.is_some_and(|n| received > n) {
+                            let _ = tx
+                                .send(Err(io(
+                                    std::io::ErrorKind::InvalidData,
+                                    "request body exceeds Content-Length",
+                                )))
+                                .await;
+                            let _ = body_reader.r.recv.stop(code(H3_MESSAGE_ERROR));
+                            return;
+                        }
+                        if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                            let _ = body_reader.r.recv.stop(code(H3_NO_ERROR));
+                            return;
+                        }
+                    }
+                    Ok(Ok(BodyEvent::Trailers)) => {}
+                    Ok(Ok(BodyEvent::End)) => {
+                        if declared.is_some_and(|n| received != n) {
+                            let _ = tx
+                                .send(Err(io(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "request body shorter than Content-Length",
+                                )))
+                                .await;
+                        }
+                        return;
+                    }
+                    Ok(Err(end)) => {
+                        match end {
+                            StreamEnd::Connection(e) => body_reader.shared.fail(e),
+                            StreamEnd::Reset(_) => {
+                                body_reader.shared.charge_rst();
+                                let _ = body_reader.r.recv.stop(code(H3_REQUEST_REJECTED));
+                            }
+                            StreamEnd::Respond(_, _) => {}
+                        }
                         let _ = tx
-                            .send(Err(io(
-                                std::io::ErrorKind::TimedOut,
-                                "request body timed out",
-                            )))
+                            .send(Err(std::io::Error::other("request stream failed")))
                             .await;
                         return;
                     }
-                    match tokio::time::timeout(read_idle.min(rem), body_reader.next()).await {
-                        Ok(Ok(BodyEvent::Data(chunk))) => {
-                            received = received.saturating_add(chunk.len() as u64);
-                            if declared.is_some_and(|n| received > n) {
-                                let _ = tx
-                                    .send(Err(io(
-                                        std::io::ErrorKind::InvalidData,
-                                        "request body exceeds Content-Length",
-                                    )))
-                                    .await;
-                                let _ = body_reader.r.recv.stop(code(H3_MESSAGE_ERROR));
-                                return;
-                            }
-                            if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(Ok(BodyEvent::Trailers)) => {}
-                        Ok(Ok(BodyEvent::End)) => {
-                            if declared.is_some_and(|n| received != n) {
-                                let _ = tx
-                                    .send(Err(io(
-                                        std::io::ErrorKind::UnexpectedEof,
-                                        "request body shorter than Content-Length",
-                                    )))
-                                    .await;
-                            }
-                            return;
-                        }
-                        Ok(Err(end)) => {
-                            if let StreamEnd::Connection(e) = end {
-                                shared.fail(e);
-                            }
-                            let _ = tx
-                                .send(Err(std::io::Error::other("request stream failed")))
-                                .await;
-                            return;
-                        }
-                        Err(_) => {
-                            let _ = tx
-                                .send(Err(io(
-                                    std::io::ErrorKind::TimedOut,
-                                    "request body read idle timeout",
-                                )))
-                                .await;
-                            return;
-                        }
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(io(
+                                std::io::ErrorKind::TimedOut,
+                                "request body read idle timeout",
+                            )))
+                            .await;
+                        let _ = body_reader.r.recv.stop(code(H3_REQUEST_INCOMPLETE));
+                        return;
                     }
                 }
-            });
-            Body::from_channel(rx)
-        }
+            }
+        });
+        Body::from_channel(rx)
     };
     let is_head = head.method == Method::HEAD;
     let mut req = Request::new(body);
@@ -901,9 +1074,18 @@ async fn request<F, Fut, B>(
     *req.uri_mut() = head.uri;
     *req.version_mut() = http::Version::HTTP_3;
     *req.headers_mut() = head.headers;
-    let response = handler(req).await;
+    let response = tokio::select! {
+        biased;
+        _ = send.stopped() => {
+            shared.charge_rst();
+            let _ = send.reset(code(H3_REQUEST_CANCELLED));
+            return;
+        }
+        resp = handler(req) => resp,
+    };
     if let Err(e) = send_response(&mut send, response, is_head, limits.send_timeout).await {
         tracing::debug!(error = %e, "HTTP/3 response not sent");
+        shared.charge_rst();
         let _ = send.reset(code(H3_INTERNAL_ERROR));
     }
 }

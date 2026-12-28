@@ -450,3 +450,281 @@ async fn oversized_header_sections_get_431() {
     assert_eq!(status, 431);
     assert_eq!(s.served.load(Ordering::SeqCst), 0);
 }
+
+async fn custom_server<F, Fut>(
+    limits: h3::Limits,
+    handler: F,
+) -> (
+    SocketAddr,
+    rustls::pki_types::CertificateDer<'static>,
+    quinn::Endpoint,
+    tokio::sync::watch::Sender<bool>,
+)
+where
+    F: Fn(http::Request<wafi_http::Body>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = http::Response<wafi_http::Body>> + Send + 'static,
+{
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert = generated.cert.der().clone();
+    let key: rustls::pki_types::PrivateKeyDer<'static> =
+        rustls::pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into();
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let endpoint = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(quic)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+    let ep = endpoint.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = ep.accept().await {
+            let handler = handler.clone();
+            let drain = drain_rx.clone();
+            let limits = limits.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let lim: h3::LimitsFn = Arc::new(move || limits.clone());
+                let _ = h3::serve_connection(conn, lim, drain, handler).await;
+            });
+        }
+    });
+    (addr, cert, endpoint, drain_tx)
+}
+
+async fn connect_with_transport(
+    addr: SocketAddr,
+    cert: rustls::pki_types::CertificateDer<'static>,
+    transport: quinn::TransportConfig,
+) -> (quinn::Endpoint, quinn::Connection) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut cfg = quinn::ClientConfig::new(Arc::new(quic));
+    cfg.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(cfg);
+    let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    (endpoint, conn)
+}
+
+#[tokio::test]
+async fn pass35_alert7_control_stream_open_timeout_closes_stalled_client() {
+    let (addr, cert, _ep, _drain) = custom_server(
+        h3::Limits {
+            max_field_section_size: 16 * 1024,
+            header_read_timeout: Duration::from_millis(150),
+            body_read_idle: Duration::from_secs(5),
+            body_read_total: Duration::from_secs(10),
+            send_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(30),
+            ..h3::Limits::default()
+        },
+        |_req| async move { http::Response::new(wafi_http::Body::empty()) },
+    )
+    .await;
+
+    // Client advertises zero peer unidirectional stream credit so `conn.open_uni()`
+    // on the server would block indefinitely without a startup timeout.
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_uni_streams(0u32.into());
+    let (_cep, conn) = connect_with_transport(addr, cert, transport).await;
+
+    tokio::time::timeout(Duration::from_secs(2), conn.closed())
+        .await
+        .expect("server must time out and close stalled open_uni startup");
+}
+
+#[tokio::test]
+async fn pass35_alert9_rapid_reset_and_control_flood_close_with_excessive_load() {
+    // 1. Rapid-reset / malformed request flood (>100 stream resets).
+    {
+        let s = server().await;
+        let (_ep, conn) = connect(&s).await;
+        let _ctrl = control(&conn, &[]).await;
+        let bad_fields = vec![(&b":method"[..], b"GET".to_vec())];
+        let bad_bytes = request_bytes(&bad_fields);
+        for _ in 0..130 {
+            let Ok((mut send, _recv)) = conn.open_bi().await else {
+                break;
+            };
+            let _ = send.write_all(&bad_bytes).await;
+            let _ = send.finish();
+        }
+        assert_eq!(closed_with(&conn).await, H3_EXCESSIVE_LOAD);
+    }
+
+    // 2. Control-stream unknown-frame flood (>500 frames).
+    {
+        let s = server().await;
+        let (_ep, conn) = connect(&s).await;
+        let mut flood = Vec::with_capacity(600 * 2);
+        for _ in 0..600 {
+            frame::encode_header(0x21, 0, &mut flood);
+        }
+        let _ctrl = control(&conn, &flood).await;
+        assert_eq!(closed_with(&conn).await, H3_EXCESSIVE_LOAD);
+    }
+}
+
+#[tokio::test]
+async fn pass35_alert9_stop_sending_cancels_inflight_handler() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let started_h = started.clone();
+    let dropped_h = dropped.clone();
+
+    struct DropNotify(Arc<tokio::sync::Notify>);
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    let (addr, cert, _ep, _drain) = custom_server(
+        h3::Limits {
+            max_field_section_size: 16 * 1024,
+            header_read_timeout: Duration::from_secs(5),
+            body_read_idle: Duration::from_secs(5),
+            body_read_total: Duration::from_secs(10),
+            send_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(30),
+            ..h3::Limits::default()
+        },
+        move |_req| {
+            let started = started_h.clone();
+            let dropped = dropped_h.clone();
+            async move {
+                let _guard = DropNotify(dropped);
+                started.notify_one();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                http::Response::new(wafi_http::Body::empty())
+            }
+        },
+    )
+    .await;
+
+    let (_cep, conn) = connect_with_transport(addr, cert, quinn::TransportConfig::default()).await;
+    let _ctrl = control(&conn, &[]).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&request_bytes(&get(b"/slow")))
+        .await
+        .unwrap();
+    send.finish().unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("handler started");
+    recv.stop(quinn::VarInt::from_u32(H3_REQUEST_CANCELLED as u32))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), dropped.notified())
+        .await
+        .expect("STOP_SENDING must cancel in-flight handler promptly");
+}
+
+#[tokio::test]
+async fn pass35_alert10_streaming_post_dispatches_without_blocking_on_first_chunk() {
+    let (addr, cert, _ep, _drain) = custom_server(
+        h3::Limits {
+            max_field_section_size: 16 * 1024,
+            header_read_timeout: Duration::from_secs(5),
+            body_read_idle: Duration::from_secs(5),
+            body_read_total: Duration::from_secs(10),
+            send_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(30),
+            ..h3::Limits::default()
+        },
+        |_req| async move {
+            http::Response::builder()
+                .status(401)
+                .body(wafi_http::Body::from("denied"))
+                .unwrap()
+        },
+    )
+    .await;
+
+    let (_cep, conn) = connect_with_transport(addr, cert, quinn::TransportConfig::default()).await;
+    let _ctrl = control(&conn, &[]).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let post = vec![
+        (&b":method"[..], b"POST".to_vec()),
+        (b":scheme", b"https".to_vec()),
+        (b":authority", b"localhost".to_vec()),
+        (b":path", b"/upload".to_vec()),
+    ];
+    // Send HEADERS WITHOUT FIN or DATA: server must dispatch immediately
+    // rather than blocking for `body_read_idle` (5s).
+    let t0 = std::time::Instant::now();
+    send.write_all(&request_bytes(&post)).await.unwrap();
+    let mut buf = Vec::new();
+    while let Some(c) = tokio::time::timeout(Duration::from_secs(2), recv.read_chunk(65536, true))
+        .await
+        .expect("early handler response must arrive well before body_read_idle")
+        .unwrap()
+    {
+        buf.extend_from_slice(&c.bytes);
+    }
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "dispatch stalled waiting for first body chunk: {:?}",
+        t0.elapsed()
+    );
+    let h = frame::decode_header(&buf).unwrap();
+    let block = Bytes::copy_from_slice(&buf[h.header_len..h.header_len + h.len as usize]);
+    let fields = qpack::decoder::decode(&block, 1 << 20).unwrap();
+    assert_eq!(fields[0].value.as_ref(), b"401");
+    drop(send);
+}
+
+#[tokio::test]
+async fn pass35_alert11_options_asterisk_preserves_authority_in_host() {
+    let (addr, cert, _ep, _drain) = custom_server(
+        h3::Limits {
+            max_field_section_size: 16 * 1024,
+            header_read_timeout: Duration::from_secs(5),
+            body_read_idle: Duration::from_secs(5),
+            body_read_total: Duration::from_secs(10),
+            send_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(30),
+            ..h3::Limits::default()
+        },
+        |req| async move {
+            let host = req
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            http::Response::builder()
+                .status(200)
+                .body(wafi_http::Body::from(host))
+                .unwrap()
+        },
+    )
+    .await;
+
+    let (_cep, conn) = connect_with_transport(addr, cert, quinn::TransportConfig::default()).await;
+    let _ctrl = control(&conn, &[]).await;
+    let opt = vec![
+        (&b":method"[..], b"OPTIONS".to_vec()),
+        (b":scheme", b"https".to_vec()),
+        (b":authority", b"tenant.example".to_vec()),
+        (b":path", b"*".to_vec()),
+    ];
+    let (status, body) = exchange(&conn, &request_bytes(&opt)).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"tenant.example");
+}

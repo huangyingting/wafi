@@ -336,10 +336,13 @@ where
                 return Ok(());
             }
         };
-        // RFC 9112 §3.2: the target's form must suit the method, and an
-        // authority in the target must equal Host (else a WAF, a router and an
-        // origin could each pick a different one). The rules are those every
-        // version shares (crate::semantics).
+        // RFC 9112 §3.2: the target's form must suit the method, its scheme
+        // and authority (if present, including HTTP/1.0 requests without a
+        // `Host` header and `CONNECT` authority-form targets) must satisfy
+        // HTTP authority syntax, and an authority in the target must equal
+        // `Host` (else a WAF, a router and an origin could each pick a
+        // different one). The rules are those every version shares
+        // (`crate::semantics`).
         let form = if raw_target == b"*" {
             Some(crate::semantics::TargetForm::Asterisk)
         } else if raw_target.starts_with(b"/") {
@@ -353,6 +356,12 @@ where
         };
         let target_ok = form.is_some_and(|form| {
             crate::semantics::check_target_form(&method, form).is_ok()
+                && uri
+                    .scheme()
+                    .is_none_or(|s| crate::semantics::is_valid_scheme(s.as_str().as_bytes()))
+                && uri
+                    .authority()
+                    .is_none_or(|a| crate::semantics::is_valid_authority(a.as_str().as_bytes()))
                 && match (uri.authority(), header_map.get(http::header::HOST)) {
                     (Some(auth), Some(host)) => crate::semantics::host_matches_authority(
                         host.as_bytes(),

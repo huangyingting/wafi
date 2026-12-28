@@ -1295,3 +1295,41 @@ async fn pass6_slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
         .unwrap();
     assert_eq!(n, 0);
 }
+
+#[tokio::test]
+async fn pass35_rejects_malformed_http10_absolute_form_and_connect_targets() {
+    use http_body_util::Full;
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let addr = spawn_test_server(
+        wafi_http::server::h1::ServerConfig::default(),
+        rx,
+        |_req| async move { http::Response::new(Full::new(Bytes::from_static(b"ok"))) },
+    )
+    .await;
+
+    for raw in [
+        b"GET http://[::1]evil.com/admin HTTP/1.0\r\n\r\n".as_slice(),
+        b"GET http://evil@victim.com/admin HTTP/1.0\r\n\r\n",
+        b"GET http://example.com:+80/admin HTTP/1.0\r\n\r\n",
+        b"GET http://example.com:65536/admin HTTP/1.0\r\n\r\n",
+        b"GET http://example.com:/admin HTTP/1.0\r\n\r\n",
+        b"GET 1://example.com/admin HTTP/1.0\r\n\r\n",
+        b"CONNECT [::1]evil.com HTTP/1.1\r\nHost: [::1]evil.com\r\n\r\n",
+        b"CONNECT evil@victim.com:443 HTTP/1.1\r\nHost: victim.com:443\r\n\r\n",
+    ] {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(raw).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out).starts_with("HTTP/1.1 400"),
+            "expected 400 for {:?}, got {:?}",
+            String::from_utf8_lossy(raw),
+            String::from_utf8_lossy(&out)
+        );
+    }
+}

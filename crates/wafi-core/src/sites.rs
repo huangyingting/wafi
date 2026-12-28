@@ -1360,17 +1360,35 @@ pub(crate) fn strip_host_port_bytes(raw: &[u8]) -> &[u8] {
     }
 }
 
-/// Host of a request (HTTP/2 authority or Host header), lower case, no port,
-/// borrowing directly from the request without allocation when already clean.
+/// Strip an optional leading `userinfo@` and numeric `:port` suffix from a URI
+/// authority while preserving malformed suffixes (`host:`, `host:x`) so site
+/// routing and WAF per-site preset selection share one canonicalization path.
+#[inline]
+pub(crate) fn strip_authority_host_port_bytes(raw: &[u8]) -> &[u8] {
+    let after_userinfo = match raw.iter().position(|&b| b == b'@') {
+        Some(at) => &raw[at + 1..],
+        None => raw,
+    };
+    strip_host_port_bytes(after_userinfo)
+}
+
+/// Host of a request (HTTP/2/3 `:authority` or `Host` header), lower case, no
+/// port, borrowing directly from the request without allocation when already
+/// clean. Shares [`strip_authority_host_port_bytes`] / [`strip_host_port_bytes`]
+/// with WAF per-site preset selection so site routing and WAF presets agree 100%.
 #[inline]
 pub fn request_host_cow<B>(req: &Request<B>) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
-    let raw = req.uri().authority().map(|a| a.as_str()).or_else(|| {
-        req.headers()
+    let host = if let Some(auth) = req.uri().authority() {
+        let raw = auth.as_str();
+        std::str::from_utf8(strip_authority_host_port_bytes(raw.as_bytes())).unwrap_or(raw)
+    } else {
+        let raw = req
+            .headers()
             .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-    })?;
-    let host = std::str::from_utf8(strip_host_port_bytes(raw.as_bytes())).unwrap_or(raw);
+            .and_then(|h| h.to_str().ok())?;
+        std::str::from_utf8(strip_host_port_bytes(raw.as_bytes())).unwrap_or(raw)
+    };
     if host.bytes().any(|b| b.is_ascii_uppercase()) {
         Some(Cow::Owned(host.to_ascii_lowercase()))
     } else {
@@ -1470,6 +1488,22 @@ mod tests {
             .body(())
             .unwrap();
         assert_eq!(request_host(&h2).unwrap(), "llm.example.com");
+        // `request_host` must match `req.uri().host()` on authority with port/userinfo/IPv6.
+        for (uri, want) in [
+            (
+                "https://user:pass@Tenant.Example.com:8443/v1",
+                "tenant.example.com",
+            ),
+            ("https://[::1]:8443/v1", "[::1]"),
+        ] {
+            let r = Request::builder().uri(uri).body(()).unwrap();
+            assert_eq!(request_host(&r).unwrap(), want, "{uri}");
+            assert_eq!(
+                r.uri().host().unwrap().to_ascii_lowercase(),
+                request_host(&r).unwrap(),
+                "{uri}"
+            );
+        }
     }
 
     #[test]

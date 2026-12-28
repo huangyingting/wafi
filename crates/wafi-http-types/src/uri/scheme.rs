@@ -37,11 +37,11 @@ pub(super) enum Prefix {
 // Schemes longer than this are refused (as `http` does).
 const MAX_SCHEME_LEN: usize = 64;
 
-/// The bytes of a scheme: letters, digits, `+`, `-`, `.`, `~`, and `:`
-/// (which ends it).
+/// The bytes of a scheme (RFC 3986 §3.1: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`),
+/// plus `:` which ends it in a URI prefix.
 const fn scheme_class(b: u8) -> u8 {
     match b {
-        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'+' | b'-' | b'.' | b'~' => 1,
+        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'+' | b'-' | b'.' => 1,
         b':' => b':',
         _ => 0,
     }
@@ -91,7 +91,6 @@ impl Scheme {
         }
     }
 
-    /// The scheme a URI starts with, if it starts with one followed by `://`.
     /// `http://` or `https://` at the start of `s`, in any case.
     #[inline]
     pub(super) fn known_prefix(s: &[u8]) -> Prefix {
@@ -135,7 +134,8 @@ impl Scheme {
             return Ok(None);
         }
         let n = end - 1;
-        if !s[..n].iter().all(|&b| scheme_byte(b) == 1) {
+        // RFC 3986 §3.1: `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+        if n == 0 || !s[0].is_ascii_alphabetic() || !s[1..n].iter().all(|&b| scheme_byte(b) == 1) {
             return Ok(None);
         }
         if n > MAX_SCHEME_LEN {
@@ -152,10 +152,13 @@ impl Scheme {
         if s.eq_ignore_ascii_case(b"https") {
             return Ok(Scheme::HTTPS);
         }
+        if s.is_empty() || !s[0].is_ascii_alphabetic() {
+            return Err(ErrorKind::InvalidScheme.into());
+        }
         if s.len() > MAX_SCHEME_LEN {
             return Err(ErrorKind::SchemeTooLong.into());
         }
-        if s.iter().any(|&b| scheme_byte(b) != 1) {
+        if s[1..].iter().any(|&b| scheme_byte(b) != 1) {
             return Err(ErrorKind::InvalidScheme.into());
         }
         Ok(Scheme::other(Bytes::copy_from_slice(s)))

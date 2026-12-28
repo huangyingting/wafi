@@ -48,6 +48,13 @@ pub async fn serve(
         // more so a second control or encoder stream, or a push stream, is
         // seen and refused (H3_STREAM_CREATION_ERROR) rather than blocked.
         .max_concurrent_uni_streams(8u32.into())
+        // Explicitly bound QUIC flow-control windows (matching HTTP/2's 4 MiB
+        // connection / 1 MiB stream caps) and disable unused QUIC datagrams so
+        // concurrent peers cannot pin Quinn's large default receive buffers.
+        .receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024))
+        .stream_receive_window(quinn::VarInt::from_u32(1024 * 1024))
+        .send_window(4 * 1024 * 1024)
+        .datagram_receive_buffer_size(None)
         .max_idle_timeout(Some(
             Duration::from_millis(edge.idle_timeout_ms).try_into()?,
         ));

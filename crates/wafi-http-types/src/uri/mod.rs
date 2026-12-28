@@ -7,17 +7,26 @@
 //! asterisk (`*`). Components share the parsed buffer (no copy from
 //! `Bytes`); a fragment (`#...`) is dropped, as `http` does.
 //!
-//! **One deliberate difference from `http`** (issue #135): bytes that
-//! `http` refuses in a path or query but that browsers percent-encode there
-//! (the printable members of the WHATWG URL standard's path and query
-//! percent-encode sets) are accepted and stored percent-encoded, so the
-//! router, the WAF and the upstream all see the same, valid target, and an
-//! attack sent raw reaches the WAF instead of a bare 400:
+//! **Two deliberate differences from `http`**:
+//! 1. (issue #135) bytes that `http` refuses in a path or query but that
+//!    browsers percent-encode there (the printable members of the WHATWG URL
+//!    standard's path and query percent-encode sets) are accepted and stored
+//!    percent-encoded, so the router, the WAF and the upstream all see the
+//!    same, valid target, and an attack sent raw reaches the WAF instead of a
+//!    bare 400:
 //!
-//! | where | bytes encoded | `http` |
-//! | --- | --- | --- |
-//! | path | `<` → `%3C`, `>` → `%3E`, `` ` `` → `%60` | refuses them (it already takes `"`, `{`, `}` raw) |
-//! | query | `"` → `%22`, `<` → `%3C`, `>` → `%3E` | refuses them |
+//!    | where | bytes encoded | `http` |
+//!    | --- | --- | --- |
+//!    | path | `<` → `%3C`, `>` → `%3E`, `` ` `` → `%60` | refuses them (it already takes `"`, `{`, `}` raw) |
+//!    | query | `"` → `%22`, `<` → `%3C`, `>` → `%3E` | refuses them |
+//!
+//! 2. Stricter RFC 3986 validation on scheme (§3.1), authority (§3.2), and
+//!    port (§3.2.3) than `http 1.x`: empty or non-ALPHA-leading schemes
+//!    (`://h/`, `1://h/`, `~`), trailing bytes after `]` (`[::1]evil`), `@`
+//!    inside/after `[...]` or repeated (`a@b@c`), mid-host `[` (`a[b]`),
+//!    empty `[]`, and non-digit or out-of-range ports (`host:+80`, `host:abc`,
+//!    `host:65536`) are rejected to prevent host/port/scheme confusion across
+//!    routing, WAF, and outbound proxy layers.
 //!
 //! Everything else `http` refuses is still refused: control bytes, space,
 //! DEL, and (in an authority) anything but its own characters. Non-ASCII

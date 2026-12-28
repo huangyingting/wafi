@@ -766,6 +766,13 @@ async fn head_204_304_connect_and_options_star() {
             (&Method::OPTIONS, "*") => Response::builder()
                 .status(StatusCode::OK)
                 .header("allow", "GET, POST, OPTIONS")
+                .header(
+                    "x-options-host",
+                    req.headers()
+                        .get(http::header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or(""),
+                )
                 .body(Body::empty())
                 .unwrap(),
             _ => Response::builder()
@@ -917,7 +924,13 @@ async fn head_204_304_connect_and_options_star() {
         )
         .await;
     let (hdrs11, _, _) = client.read_complete_response(11).await;
-    assert_eq!(hdrs11[0], (":status".into(), "200".into()));
+    let map11: HashMap<_, _> = hdrs11.into_iter().collect();
+    assert_eq!(map11.get(":status").map(String::as_str), Some("200"));
+    assert_eq!(
+        map11.get("x-options-host").map(String::as_str),
+        Some("example.com"),
+        "OPTIONS * must preserve :authority in Host header for site routing"
+    );
 
     // Invalid GET * -> RST_STREAM(PROTOCOL_ERROR)
     client

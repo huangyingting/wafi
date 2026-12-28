@@ -90,9 +90,12 @@ fn skip_plain(s: &[u8], i: usize) -> usize {
 /// `from_static`; they differ only in how they skip runs of plain bytes.
 ///
 /// Where the authority at the start of `s` ends (at `/`, `?`, `#` or the
-/// end), checking it: valid characters, `%` only in the userinfo or an IPv6
-/// zone, balanced brackets, at most one port colon outside brackets (8 in
-/// all), something after an `@`. Every accepted byte before the end is ASCII.
+/// end), enforcing RFC 3986 §3.2 strictly: valid characters, `%` only in the
+/// userinfo or an IPv6 zone, at most one `@` (never inside or after `[...]`),
+/// `[` only at the start of the host (index 0 or immediately after `@`),
+/// non-empty `[...]` followed only by end-of-authority or `:port`, and a
+/// host `:port` of ASCII digits in `0..=65535` (or empty `*DIGIT`). Every
+/// accepted byte before the end is ASCII.
 macro_rules! validator {
     ([$($kw:tt)*] $name:ident, $skip:ident) => {
         $($kw)* fn $name(s: &[u8]) -> Result<usize, Fault> {
@@ -102,15 +105,39 @@ macro_rules! validator {
             const MAX_COLONS: u32 = 8;
             let mut colons: u32 = 0;
             let mut open = false;
+            let mut open_idx = s.len();
             let mut close = false;
             let mut percent = false;
             let mut end = s.len();
             let mut at = s.len();
+            let mut port_colon = s.len();
             // The host or userinfo's first run (most of an authority) is
             // skipped by `$skip`; the short runs after a `:`, `@` or `]` byte
             // by byte.
             let mut i = $skip(s, 0);
             loop {
+                if close && port_colon == s.len() {
+                    // RFC 3986 §3.2: immediately after `]`, only end-of-authority
+                    // or `:port` is valid — reject trailing host bytes (`[::1]evil`).
+                    if i == s.len() {
+                        break;
+                    }
+                    let c = CLASSES[s[i] as usize];
+                    if c == b'/' || c == b'?' || c == b'#' {
+                        end = i;
+                        break;
+                    }
+                    if c == BAD {
+                        return Err(Fault::BadChar);
+                    }
+                    if c != b':' {
+                        return Err(Fault::Other);
+                    }
+                    port_colon = i;
+                    colons = 1;
+                    i += 1;
+                    continue;
+                }
                 i = skip_plain_const(s, i);
                 if i == s.len() {
                     break;
@@ -128,14 +155,19 @@ macro_rules! validator {
                     if colons >= MAX_COLONS {
                         return Err(Fault::Other);
                     }
+                    if !open && colons == 0 {
+                        port_colon = i;
+                    }
                     colons += 1;
                 } else if c == b'[' {
-                    if percent || open {
+                    let at_host_start = i == 0 || (at != s.len() && i == at + 1);
+                    if percent || open || !at_host_start {
                         return Err(Fault::Other);
                     }
                     open = true;
+                    open_idx = i;
                 } else if c == b']' {
-                    if !open || close {
+                    if !open || close || i <= open_idx + 1 {
                         return Err(Fault::Other);
                     }
                     close = true;
@@ -143,15 +175,36 @@ macro_rules! validator {
                     colons = 0;
                     percent = false;
                 } else if c == b'@' {
+                    if open || at != s.len() {
+                        return Err(Fault::Other);
+                    }
                     at = i;
                     // The colons and `%` so far were the userinfo's.
                     colons = 0;
+                    port_colon = s.len();
                     percent = false;
                 }
                 i += 1;
             }
             if open != close || colons > 1 || (end > 0 && at == end - 1) || percent {
                 return Err(Fault::Other);
+            }
+            if port_colon < end {
+                // RFC 3986 §3.2.3: port is `*DIGIT` within `0..=65535` (no `+`,
+                // letters, or overflow).
+                let mut p = port_colon + 1;
+                let mut val: u32 = 0;
+                while p < end {
+                    let b = s[p];
+                    if !b.is_ascii_digit() {
+                        return Err(Fault::Other);
+                    }
+                    val = val * 10 + (b - b'0') as u32;
+                    if val > 65535 {
+                        return Err(Fault::Other);
+                    }
+                    p += 1;
+                }
             }
             Ok(end)
         }
@@ -230,7 +283,14 @@ impl Authority {
     /// The port, if there is one and it is a number.
     pub fn port(&self) -> Option<Port<&str>> {
         let s = self.as_str();
-        s.rfind(':').and_then(|i| Port::from_str(&s[i + 1..]).ok())
+        let host_port = s.rsplit('@').next().unwrap_or(s);
+        let after_host = if host_port.starts_with('[') {
+            &host_port[host_port.find(']')? + 1..]
+        } else {
+            host_port
+        };
+        let colon = after_host.find(':')?;
+        Port::from_str(&after_host[colon + 1..]).ok()
     }
 
     /// The port as a number.
