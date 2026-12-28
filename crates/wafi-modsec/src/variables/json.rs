@@ -377,27 +377,39 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
 ///
 /// Unterminated strings at EOF are deliberately NOT emitted so bodies cut off
 /// by `SecRequestBodyLimitAction ProcessPartial` preserve v3 behavior.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NulColonMode {
+    Disabled,
+    DetectOnly,
+    Truncate,
+}
+
 fn salvage_json_body(body: &[u8], flattener: &mut Flattener<'_>) {
-    let nul_colon_triggered = salvage_json_body_pass(body, flattener, true, None);
-    if nul_colon_triggered {
-        // An early `\x00:` key termination can orphan a quote-closed key's
-        // closing `"` (`{"a\x00:":1,"1":"' OR 1=1 --"}`) and invert quote
-        // parity for all subsequent fields. Run a second quote-parity-
-        // preserving pass without `\x00:` truncation and emit any fields not
-        // already captured by Pass 1.
+    // Run the quote-parity-preserving pass first so valid quoted keys that
+    // contain raw `\x00:` (`{"a\x00:":...,"1":"payload"}`) never invert quote
+    // parity or spend Pass 2's room/budget on mismatched paths.
+    let initial_room = flattener.room;
+    let saw_nul_colon = salvage_json_body_pass(body, flattener, NulColonMode::DetectOnly, None);
+    if saw_nul_colon {
+        // Also run a C-string `\x00:`-truncating pass with its own fresh room
+        // and ArgumentBudget so neither pass can starve the other when keys
+        // contain `\x00:` (e.g. `{"password\x00:"' OR 1=1 --"}` after many
+        // valid fields, or vice versa).
         let existing: std::collections::HashSet<(String, String)> = flattener
             .args
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        let _ = salvage_json_body_pass(body, flattener, false, Some(&existing));
+        flattener.room = initial_room;
+        flattener.budget = ArgumentBudget::new(body.len());
+        let _ = salvage_json_body_pass(body, flattener, NulColonMode::Truncate, Some(&existing));
     }
 }
 
 fn salvage_json_body_pass(
     body: &[u8],
     flattener: &mut Flattener<'_>,
-    allow_nul_colon: bool,
+    nul_colon_mode: NulColonMode,
     existing: Option<&std::collections::HashSet<(String, String)>>,
 ) -> bool {
     enum ObjState {
@@ -419,9 +431,13 @@ fn salvage_json_body_pass(
         },
     }
 
-    let skip_existing = flattener.emitted;
+    let skip_existing = if existing.is_some() {
+        0
+    } else {
+        flattener.emitted
+    };
     let mut seen = 0usize;
-    let mut nul_colon_triggered = false;
+    let mut saw_nul_colon = false;
 
     // Reset path/v2 state left dirty by the failed strict parse (or Pass 1).
     flattener.path.clear();
@@ -537,8 +553,8 @@ fn salvage_json_body_pass(
                         match parse_lenient_json_string(
                             body,
                             &mut pos,
-                            allow_nul_colon,
-                            &mut nul_colon_triggered,
+                            nul_colon_mode,
+                            &mut saw_nul_colon,
                         ) {
                             Some(k) => k,
                             None => break,
@@ -712,7 +728,8 @@ fn salvage_json_body_pass(
             }
             b'"' | b'\'' => {
                 let mut ignored = false;
-                let Some(val) = parse_lenient_json_string(body, &mut pos, false, &mut ignored)
+                let Some(val) =
+                    parse_lenient_json_string(body, &mut pos, NulColonMode::Disabled, &mut ignored)
                 else {
                     break;
                 };
@@ -760,7 +777,7 @@ fn salvage_json_body_pass(
             }
         }
     }
-    nul_colon_triggered
+    saw_nul_colon
 }
 
 /// Skip whitespace, raw control bytes (`0x00..=0x20`), UTF-8 BOMs, and `//` /
@@ -819,15 +836,17 @@ fn parse_hex4(body: &[u8], pos: usize) -> Option<u16> {
 /// Parse a double- or single-quoted JSON string leniently.
 ///
 /// Returns `None` if the string reaches EOF without a closing quote (matching
-/// v3's `ProcessPartial` behavior). In key position (`in_key`), a NUL byte
-/// followed only by control/whitespace bytes and `:` terminates the key before
-/// `:`, matching C-string-terminating backend parsers; every byte is visited
-/// at most once so NUL runs remain strictly `O(N)`.
+/// v3's `ProcessPartial` behavior). In key position (`NulColonMode::Truncate`),
+/// a NUL byte followed only by control/whitespace bytes and `:` terminates the
+/// key before `:`, matching C-string-terminating backend parsers; in
+/// `NulColonMode::DetectOnly` it records `*saw_nul_colon = true` without
+/// truncating so quote parity is preserved; every byte is visited at most once
+/// so NUL runs remain strictly `O(N)`.
 fn parse_lenient_json_string(
     body: &[u8],
     pos: &mut usize,
-    in_key: bool,
-    nul_colon_triggered: &mut bool,
+    nul_colon_mode: NulColonMode,
+    saw_nul_colon: &mut bool,
 ) -> Option<String> {
     let quote = body[*pos];
     *pos += 1;
@@ -838,15 +857,17 @@ fn parse_lenient_json_string(
             *pos += 1;
             return Some(out);
         }
-        if b == 0 && in_key {
+        if b == 0 && nul_colon_mode != NulColonMode::Disabled {
             let mut j = *pos + 1;
             while j < body.len() && body[j] <= 0x20 {
                 j += 1;
             }
             if body.get(j) == Some(&b':') {
-                *nul_colon_triggered = true;
-                *pos = j;
-                return Some(out);
+                *saw_nul_colon = true;
+                if nul_colon_mode == NulColonMode::Truncate {
+                    *pos = j;
+                    return Some(out);
+                }
             }
             out.push_str(&crate::bytes::text_cow(&body[*pos..j]));
             *pos = j;
@@ -917,7 +938,7 @@ fn parse_lenient_json_string(
         *pos += 1;
         while *pos < body.len() {
             let c = body[*pos];
-            if c == quote || c == b'\\' || (in_key && c == 0) {
+            if c == quote || c == b'\\' || (nul_colon_mode != NulColonMode::Disabled && c == 0) {
                 break;
             }
             *pos += 1;

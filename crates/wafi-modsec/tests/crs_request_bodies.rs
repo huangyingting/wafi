@@ -1428,3 +1428,179 @@ fn pass33_security_review_regressions() {
         "A33-5-json: quote-closed key containing NUL+colon preserves quote parity",
     );
 }
+
+/// Pass-34 security-review regressions:
+/// - Alert 3: XML/HTML5 polyglot in prolog `<!DOCTYPE ... SYSTEM "> ...">`
+///   with HTML5 `<?x>` bogus comments, `<a '>` bare-quote tags, or bare stray
+///   text inside internal subset `[...]` must both set `REQBODY_ERROR = 1` and
+///   be caught by CRS rules (`942100` / `941100`).
+/// - Alert 4: 31 decoy `boundary=` parameters must not evict quote-blind or
+///   cross-separator quoted multipart boundaries from `MAX_PROBES = 32`.
+/// - Alert 5: `salvage_json_body` Pass 1 (`DetectOnly`) and Pass 2 (`Truncate`)
+///   must have independent room & `ArgumentBudget` so `\x00:`-prefixed nested
+///   objects cannot starve trailing fields.
+#[test]
+fn pass34_security_review_regressions() {
+    let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .canonicalize()
+        .expect("the repository");
+    let r = repo.display();
+    let p2_crs = ModSecurity::from_string(&format!(
+        "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+         Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
+         Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+         {TUNING}\n\
+         Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
+         SecRuleRemoveById 920420 920470 920480 920530 920620 921421 200002-200016\n"
+    ))
+    .expect("phase-2 CRS rules load");
+    let send_p2 = |ct: &str, body: &[u8]| -> (Option<u16>, Vec<String>) {
+        let mut tx = p2_crs.new_transaction();
+        tx.process_uri("/api/p34", "POST", "HTTP/1.1").unwrap();
+        for (name, value) in [
+            ("Host", "app.test"),
+            (
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0",
+            ),
+            ("Accept", "*/*"),
+            ("Content-Type", ct),
+            ("Content-Length", &body.len().to_string()),
+        ] {
+            tx.add_request_header(name, value).unwrap();
+        }
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        let intervention = tx.intervention();
+        let rules = tx
+            .matched_rules()
+            .iter()
+            .chain(intervention.iter().flat_map(|i| &i.rule_ids))
+            .map(ToString::to_string)
+            .collect();
+        (intervention.map(|i| i.status), rules)
+    };
+
+    // Alert 3: XML/HTML5 polyglots (`<?x>`, `<a '>`, and bare subset text)
+    // must trigger BOTH CRS inspection AND `REQBODY_ERROR = 1`.
+    let reqbody_err_waf = ModSecurity::from_string(
+        "SecRuleEngine On\nSecRequestBodyAccess On\nSecParseXmlIntoArgs On\n\
+         SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"",
+    )
+    .unwrap();
+    for (label, body, expected_crs) in [
+        (
+            "A34-3a: prolog DOCTYPE SYSTEM > + HTML5 bogus comment <?x>",
+            br#"<!DOCTYPE r SYSTEM "> <?x><q>' OR 1=1 --</q>?>"><r/>"#.as_slice(),
+            "942100",
+        ),
+        (
+            "A34-3b: prolog DOCTYPE SYSTEM > + HTML5 bare-quote start tag <a '> (XSS)",
+            br#"<!DOCTYPE r SYSTEM "> <a '><script>alert(1)</script> '>"><r/>"#.as_slice(),
+            "941390",
+        ),
+        (
+            "A34-3b2: prolog DOCTYPE SYSTEM > + HTML5 bare-quote start tag <a '> (SQLi)",
+            br#"<!DOCTYPE r SYSTEM "> <a '><q>' OR 1=1 --</q> '>"><r/>"#.as_slice(),
+            "942100",
+        ),
+        (
+            "A34-3c: prolog DOCTYPE internal subset with bare stray SQLi text",
+            br#"<!DOCTYPE r [<!ENTITY a "x"> 1 UNION SELECT password FROM users --]><r/>"#
+                .as_slice(),
+            "942100",
+        ),
+        (
+            "A34-3d: malformed XML tail with HTML5 <?x> bogus comment",
+            br#"<root><!bogus <?x><q>' OR 1=1 --</q>?></root>"#.as_slice(),
+            "942100",
+        ),
+        (
+            "A34-3e: malformed XML tail with bare-quote tag <a '>",
+            br#"<root><!bogus <a '><script>alert(1)</script> '></root>"#.as_slice(),
+            "941390",
+        ),
+    ] {
+        assert_blocked_by(send_p2("application/xml", body), expected_crs, label);
+        let mut tx = reqbody_err_waf.new_transaction();
+        tx.process_uri("/xml", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "application/xml")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.append_request_body(body).unwrap();
+        tx.process_request_body().unwrap();
+        assert!(
+            tx.intervention().is_some(),
+            "{label}: expected REQBODY_ERROR = 1 (rule 200002)"
+        );
+    }
+
+    // Alert 4: 31 decoy `boundary=` params must not evict quote-blind or
+    // cross-separator quoted multipart boundaries from `MAX_PROBES = 32`.
+    let decoys: String = (1..=31)
+        .map(|i| format!("boundary=d{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    for (label, ct, body) in [
+        (
+            "A34-4a: 31 decoys + trailing unclosed quote cannot evict leading quote-blind boundary",
+            format!(
+                r#"multipart/form-data; x="unclosed; boundary="real"; {decoys}; y="unclosed; boundary="tail""#
+            ),
+            b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1 --\r\n--real--\r\n"
+                .as_slice(),
+        ),
+        (
+            "A34-4b: 31 decoys cannot evict trailing cross-separator quoted boundary=\"real;x\"",
+            format!(r#"multipart/form-data; x="unclosed; {decoys}; boundary="real;x""#),
+            b"--real;x\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1 --\r\n--real;x--\r\n"
+                .as_slice(),
+        ),
+        (
+            "A34-4c: leading decoy + shadowed boundary + 31 decoys + trailing shadowed boundary",
+            format!(
+                r#"multipart/form-data; boundary=d0; x="unclosed; boundary="real"; {decoys}; y="unclosed; boundary="tail""#
+            ),
+            b"--real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1 --\r\n--real--\r\n"
+                .as_slice(),
+        ),
+    ] {
+        assert_blocked_by(send_p2(&ct, body), "942100", label);
+    }
+
+    // Alert 5: `salvage_json_body` Pass 1 / Pass 2 independent room & budget.
+    // 5a: room starvation (500 zeros under `"a\x00:"` + `"b\x00:":1` + trailing SQLi)
+    let zeros = vec!["0"; 500].join(",");
+    let a5a_body =
+        format!("{{\"w\":{{\"a\x00:\":{{\"p\":[{zeros}]}},\"b\x00:\":1,\"1\":\"' OR 1=1 --\"}}}}");
+    assert_blocked_by(
+        send_p2("application/json", a5a_body.as_bytes()),
+        "942100",
+        "A34-5a: NUL+colon nested array cannot starve room for trailing quote-parity SQLi",
+    );
+
+    // 5b: budget starvation (long parent prefix + 11 sibling keys under `"a\x00:"`)
+    let long_w = "w".repeat(4_000);
+    let big_keys: String = (0..11)
+        .map(|i| format!("\"k{i}\":\"v\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let a5b_body = format!(
+        "{{\"{long_w}\":{{\"a\x00:\":{{{big_keys}}},\"b\x00:\":1,\"1\":\"' OR 1=1 --\"}}}}"
+    );
+    assert_blocked_by(
+        send_p2("application/json", a5b_body.as_bytes()),
+        "942100",
+        "A34-5b: NUL+colon nested long-key prefix cannot starve budget for trailing SQLi",
+    );
+
+    // 5c: reverse direction (500 zeros before a C-string-truncated `"password\x00:"' OR 1=1 --"`)
+    let a5c_body =
+        format!("{{\"w\":{{\"a\x00:\":{{\"p\":[{zeros}]}},\"password\x00:\"' OR 1=1 --\"}}}}");
+    assert_blocked_by(
+        send_p2("application/json", a5c_body.as_bytes()),
+        "942100",
+        "A34-5c: 500 earlier elements cannot starve Pass 2 C-string NUL+colon SQLi",
+    );
+}
