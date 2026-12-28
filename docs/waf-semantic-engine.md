@@ -52,7 +52,11 @@ matches.
 | HttpParams SQLi (10,852) | 99.87% | 97.83% | 99.94% |
 | HttpParams benign (19,304) | 0 | 0 | 0 |
 | E9 SQLi (1,198) | 60.18% | 65.11% | 74.12% |
+| openappsec SQLi (916), held out | 85.37% | 82.75% | 94.10% |
 | CSIC 2010 benign (3,000) | 4.83% | 0 | 4.83% |
+
+The openappsec payloads were not looked at before this run; every other set
+has informed the analyser.
 
 A larger false-positive check, on the analyser alone rather than through the
 engine: the 1,040,242 legitimate requests of
@@ -63,10 +67,11 @@ which 7 are findings (random strings and an error message).
 Much of the E9 figure is fuzzing suffixes (` ORDER BY 17-- `, ` AND 1=1`),
 which work only if the application appends them to a value of its own. The
 HttpParams misses left are mostly malformed statements. Outside those
-suffixes SQL alone adds little detection over CRS; what it has for it is the
-low false-positive rate. The dialect forms the grammar reads and the
-appended-value context were partly found from the misses on these sets, so
-the detection figures are not a held-out measurement.
+suffixes SQL alone adds little detection over CRS, except on the openappsec
+payloads; what it has for it is the low false-positive rate. The dialect
+forms the grammar reads and the appended-value context were partly found from
+the misses on the other sets, so their detection figures are not a held-out
+measurement.
 
 **Confirmation mode is not worth enabling yet.** An estimate from the same
 runs (CRS 942 rules score only when the request has a `medium` finding; a
