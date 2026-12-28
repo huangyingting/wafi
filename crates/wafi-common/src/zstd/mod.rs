@@ -18,9 +18,9 @@
 //! - a frame's content size is checked after every block, also when the
 //!   frame ends in an empty block (libzstd skips the check there, and before
 //!   the last block bounds output only by a buffer that may be larger);
-//! - each of the four Huffman streams of a block's literals must be used up
-//!   exactly (libzstd's fast x86-64/Arm loop checks only their output
-//!   length; its portable loop checks both).
+//! - each of the four Huffman streams of a block's literals must end in its
+//!   start marker and be used up exactly (libzstd's fast x86-64/Arm loop
+//!   checks only their output length; its portable loop checks all three).
 //!
 //! The window cap applies to what a frame can need, the smaller of its
 //! window and its content size. libzstd applies it to the window, except

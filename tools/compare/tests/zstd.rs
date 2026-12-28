@@ -179,6 +179,25 @@ fn truncated_frames_end_alike() {
     );
 }
 
+/// The fuzz target's seeds (fuzz/seeds/zstd), found cases included, as
+/// the target reads them: the first byte picks the window cap.
+#[test]
+fn fuzz_seeds_agree() {
+    let dir = compare::repo().join("fuzz/seeds/zstd");
+    let mut failures = Vec::new();
+    for f in walk(&dir) {
+        let data = std::fs::read(&f).unwrap();
+        let Some((&pick, input)) = data.split_first() else {
+            continue;
+        };
+        let wlog = [10, 17, 23, 27][usize::from(pick & 3)];
+        if let Err(e) = check(input, wlog) {
+            failures.push(format!("{}: {e}", f.display()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// The zstd project's golden decompression files (v1.5.7) and frames from
 /// its decodecorpus generator, which uses every block, literals and
 /// sequences mode: fetched by `scripts/testdata/fetch.sh zstd` into

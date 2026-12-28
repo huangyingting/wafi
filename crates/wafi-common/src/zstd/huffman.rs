@@ -97,6 +97,17 @@ pub(super) fn read_table(src: &[u8]) -> Result<(Table, usize), Error> {
     Ok((Table { log, cells }, used))
 }
 
+/// Errors of one of four Huffman streams: the start marker is named, as it
+/// is a deliberate difference (libzstd's fast loop does not check it).
+fn unmarked(e: Error) -> Error {
+    match e {
+        Error::Corrupt("bitstream without its start marker") => {
+            Error::Corrupt("Huffman stream without its start marker")
+        }
+        e => e,
+    }
+}
+
 /// A Huffman stream in the fast loop (as libzstd's): the container shifted
 /// as bits are read, a sentinel bit below its last bit counting them.
 #[derive(Clone, Copy, Default)]
@@ -137,7 +148,7 @@ impl Fast {
     /// the fast loop did not run).
     fn resume<'a>(&self, data: &'a [u8]) -> Result<Backward<'a>, Error> {
         if self.bits == 0 {
-            return Backward::new(data);
+            return Backward::new(data).map_err(unmarked);
         }
         Ok(Backward::resume(data, self.ip, self.bits.trailing_zeros()))
     }
@@ -262,7 +273,7 @@ impl Table {
         let mut at = 0;
         if streams.iter().all(|s| s.len() >= 16) {
             for (f, s) in fast.iter_mut().zip(streams) {
-                *f = Fast::new(s)?;
+                *f = Fast::new(s).map_err(unmarked)?;
             }
             // The four streams interleaved (independent work for the CPU
             // to overlap), four symbols each a reload, while every stream

@@ -6,8 +6,8 @@
 //!
 //! Deliberate differences (crates/wafi-common/src/zstd/mod.rs), where only
 //! we refuse: legacy frames; a match reaching past the window; a content
-//! size exceeded or not met, checked block by block; a Huffman stream not
-//! used up exactly. Where only libzstd refuses: a window over the cap in a
+//! size exceeded or not met, checked block by block; one of four Huffman
+//! streams without its start marker or not used up exactly. Where only libzstd refuses: a window over the cap in a
 //! frame whose content size is within it.
 
 use std::io::{self, Read};
@@ -29,6 +29,8 @@ fn drain(mut r: impl Read, chunk: usize) -> (Outcome, Option<io::Error>) {
     let mut buf = vec![0u8; chunk];
     loop {
         if out.len() >= CAP {
+            // Reads end at different places past the cap.
+            out.truncate(CAP);
             return (Outcome { out, end: None }, None);
         }
         match r.read(&mut buf) {
@@ -106,6 +108,7 @@ pub fn compare(data: &[u8], wlog: u32) -> Result<(), String> {
             "match offset before the window",
             "frame content size mismatch",
             "Huffman stream not used up exactly",
+            "Huffman stream without its start marker",
         ]
         .contains(why),
         _ => false,

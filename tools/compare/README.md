@@ -41,6 +41,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::future` (`join_all`, stream helpers, `AtomicWaker`) | futures-util 0.3.34 | (behaviour: unit tests) | (none: glue) |
 | `wafi_common::find` (the WAF's byte and byte-string searches; AVX2/SSE2/NEON kernels) | memchr 2.8.4 | `find.rs` | `find` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
+| `wafi_common::zstd` (`Content-Encoding: zstd` request bodies; the crate still encodes responses) | zstd 0.14.4 (libzstd 1.5.7) | `zstd.rs` (generated, edited, cut and random frames; the zstd project's corpus) | `zstd` |
 
 ## Running the differential tests
 
@@ -69,6 +70,7 @@ Optional data. A test that needs data skips (and passes) without it:
 | `WAFI_TEST_GUARD_MODEL` | the guard model (`wafi-gateway guard fetch-model --dir ...`) | `tokenizer.rs`, `safetensors.rs`, benches `text`, `io` |
 | `WAFI_TEST_JSON_SCHEMA` | JSON-Schema-Test-Suite's `validation` directory (`scripts/testdata/fetch.sh jsts`) | `json_schema.rs` |
 | `WAFI_TEST_YAML_CORPUS` | more YAML files (OpenAPI descriptions) | `yaml.rs`, bench `text` |
+| `WAFI_TEST_DATA` | `zstd/`: zstd's golden files and decodecorpus frames (`scripts/testdata/fetch.sh zstd`) | `zstd.rs` |
 | `node` on the `PATH` | V8, the ECMA-262 oracle | `unicode.rs` |
 
 ## Running the benchmarks
