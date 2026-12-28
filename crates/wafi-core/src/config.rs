@@ -1351,6 +1351,13 @@ pub struct Edge {
     /// sites that receive highly repetitive bodies. 0: no cap but the body
     /// limit.
     pub max_decompression_ratio: usize,
+    /// TLS session resumption by session tickets (TLS 1.3; stateless, their
+    /// keys kept only in memory and rotated every few hours; 0-RTT stays
+    /// off), so a returning client skips the full handshake.
+    pub tls_session_tickets: bool,
+    /// Sessions kept for resumption by session ID (TLS 1.2, and TLS 1.3
+    /// with tickets off); 0 keeps none.
+    pub tls_session_cache: usize,
     /// Close connections whose client has not taken response data for this
     /// long (slow-read attacks hold upstream connections otherwise).
     pub send_timeout_ms: u64,
@@ -1396,6 +1403,8 @@ impl Default for Edge {
             ktls: false,
             waf_offload_bytes: 16 * 1024,
             max_decompression_ratio: crate::coding::DEFAULT_MAX_RATIO,
+            tls_session_tickets: true,
+            tls_session_cache: 10_000,
             send_timeout_ms: 60_000,
             websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),

@@ -1382,7 +1382,16 @@ per_core_runtime = true            # a single-threaded runtime per core, as ngin
 ktls = false                       # TLS 1.3 records en/decrypted by the kernel (see below)
 waf_offload_bytes = 16384          # WAF inspections of a body this long run on the WAF's threads (0: inline)
 max_decompression_ratio = 64       # a compressed request body past 1 MiB may decode to this many times its size (0: no cap)
+tls_session_tickets = true         # TLS 1.3 resumption by tickets (keys in memory, rotated; no 0-RTT)
+tls_session_cache = 10000          # sessions kept for resumption by ID (TLS 1.2); 0: none
 ```
+
+* **TLS session resumption.** A returning client resumes its session
+  instead of a full handshake (no certificate signature, no key exchange
+  from scratch), as nginx's `ssl_session_tickets` and `ssl_session_cache`
+  do. Ticket keys live only in memory and rotate, so a restart or a key
+  rotation means one full handshake; 0-RTT early data stays off (it can be
+  replayed).
 
 * **Kernel TLS (`ktls`, off by default).** After a TLS 1.3 handshake with
   AES-GCM or ChaCha20-Poly1305, the traffic keys go to the kernel (`modprobe
