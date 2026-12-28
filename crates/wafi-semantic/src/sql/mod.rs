@@ -1,12 +1,12 @@
 //! SQL injection: the value is tried in each context an application might
-//! splice it into (bare, or inside a quoted string or name); what follows the
-//! breakout must be SQL that changes the query.
+//! splice it into (bare, inside a quoted string or name, or after a number);
+//! what follows the breakout must be SQL that changes the query.
 
 mod grammar;
 mod lexer;
 
 use crate::{Finding, Tier};
-use grammar::Seen;
+use grammar::{Before, Seen};
 
 fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
     use Tier::{High, Low, Medium};
@@ -75,11 +75,16 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
 /// The most severe SQL injection `input` forms in any context.
 pub fn detect(input: &[u8]) -> Option<Finding> {
     let mut best: Option<Finding> = None;
-    let mut consider = |start: usize, backslash: bool, quoted: bool, context: &'static str| {
-        let seen = grammar::walk(input, start, backslash, quoted);
-        if let Some((tier, construct)) = judge(&seen, quoted)
-            && best.as_ref().is_none_or(|b| tier > b.tier)
-        {
+    let mut consider = |start: usize, backslash: bool, before: Before, context: &'static str| {
+        let seen = grammar::walk(input, start, backslash, before);
+        let Some((mut tier, construct)) = judge(&seen, before == Before::String) else {
+            return;
+        };
+        // Works only if the application supplies the head of the expression.
+        if before == Before::Value {
+            tier = tier.min(Tier::Medium);
+        }
+        if best.as_ref().is_none_or(|b| tier > b.tier) {
             best = Some(Finding {
                 tier,
                 construct,
@@ -89,10 +94,10 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
         }
     };
 
-    consider(0, true, false, "bare");
+    consider(0, true, Before::Nothing, "bare");
     // Dialects disagree on whether `\` escapes, which moves the breakout.
     let modes: &[bool] = if input.contains(&b'\\') {
-        consider(0, false, false, "bare");
+        consider(0, false, Before::Nothing, "bare");
         &[true, false]
     } else {
         &[true]
@@ -105,9 +110,12 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
         for &backslash in modes {
             let escapes = backslash && quote != b'`';
             if let Some(start) = lexer::string_end(input, 0, quote, escapes) {
-                consider(start, backslash, true, context);
+                consider(start, backslash, Before::String, context);
             }
         }
+    }
+    for &backslash in modes {
+        consider(0, backslash, Before::Value, "after_value");
     }
     best
 }

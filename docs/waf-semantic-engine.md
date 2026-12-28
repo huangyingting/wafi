@@ -19,12 +19,13 @@ caught. Deterministic, in-process, linear time, no online learning.
 omitted; `%{TX.0}` captures the construct, such as `sql.union_select`).
 `@detectSQLi` is unchanged.
 
-The analyser tries the value bare and inside `'…'`, `"…"` and `` `…` ``
-(with and without backslash escapes when the value has a `\`), and judges
-what follows the breakout with a non-recursive grammar, at most 4096 tokens a
-context; past that it reports `sql.over_budget`. It reads the value as given:
-decoding is left to the rule's transformations until step 1 exists. It does
-not yet start from libinjection's tokenizer.
+The analyser tries the value bare, inside `'…'`, `"…"` and `` `…` `` (with
+and without backslash escapes when the value has a `\`), and as appended to a
+value the application wrote (`id=5` + ` AND 1=1`; at most `medium`), and
+judges what follows the breakout with a non-recursive grammar, at most 4096
+tokens a context; past that it reports `sql.over_budget`. It reads the value
+as given: decoding is left to the rule's transformations until step 1 exists.
+It does not yet start from libinjection's tokenizer.
 
 Run it in shadow mode beside CRS with log-only rules, ahead of the CRS
 includes (otherwise 949110 ends phase 2 before them):
@@ -47,19 +48,25 @@ matches.
 | Set | CRS PL1 | `@detectSQLi2` | Either |
 | --- | ---: | ---: | ---: |
 | BlazeHTTP benign refused (33,219) | 5,015 (15.10%) | 17 (0.05%) | 5,019 (15.11%) |
-| BlazeHTTP attacks, all classes (658) | 78.72% | 17.17% | 79.03% |
+| BlazeHTTP attacks, all classes (658) | 78.72% | 17.63% | 79.33% |
 | HttpParams SQLi (10,852) | 99.87% | 97.83% | 99.94% |
 | HttpParams benign (19,304) | 0 | 0 | 0 |
-| E9 SQLi (1,198) | 60.18% | 38.56% | 60.60% |
+| E9 SQLi (1,198) | 60.18% | 65.11% | 74.12% |
 | CSIC 2010 benign (3,000) | 4.83% | 0 | 4.83% |
 
-Many remaining E9 misses are fuzzing suffixes (` ORDER BY 17-- `,
-` AND 1=1`) that are a syntax error on their own, so they do not count
-against the analyser. The HttpParams misses left are mostly malformed
-statements. SQL alone adds little detection over CRS; what it has for it is
-the low false-positive rate. The dialect forms the grammar reads were partly
-found from the misses on these sets, so the detection figures are not a
-held-out measurement.
+A larger false-positive check, on the analyser alone rather than through the
+engine: the 1,040,242 legitimate requests of
+[openappsec's WAF comparison](https://github.com/openappsec/waf-comparison-project)
+have 1,775,171 query, cookie, form and JSON values (distinct per site), of
+which 7 are findings (random strings and an error message).
+
+Much of the E9 figure is fuzzing suffixes (` ORDER BY 17-- `, ` AND 1=1`),
+which work only if the application appends them to a value of its own. The
+HttpParams misses left are mostly malformed statements. Outside those
+suffixes SQL alone adds little detection over CRS; what it has for it is the
+low false-positive rate. The dialect forms the grammar reads and the
+appended-value context were partly found from the misses on these sets, so
+the detection figures are not a held-out measurement.
 
 **Confirmation mode is not worth enabling yet.** An estimate from the same
 runs (CRS 942 rules score only when the request has a `medium` finding; a
@@ -68,9 +75,9 @@ and there is none):
 
 | Set | Benign freed | Attacks lost |
 | --- | ---: | ---: |
-| BlazeHTTP | 153 of 5,015 refused | 10 |
+| BlazeHTTP | 153 of 5,015 refused | 9 |
 | HttpParams | none refused | 227 |
-| E9 | none refused | 162 |
+| E9 | none refused | 118 |
 | CSIC 2010 | 0 of 145 refused | 10 |
 
 It is an upper bound on the gain (confirmation here is per request, not per
@@ -78,8 +85,8 @@ matched variable). BlazeHTTP's false positives are mostly protocol rules
 (920420, 921150), which no SQL analyser changes.
 
 Cost: replaying BlazeHTTP's benign requests single-threaded (shared 40-core
-dev box, three runs), the rule above added about 14 µs of CPU a request
-(1.29 s against 0.81 s with no rules, over 33,219); CRS PL1 took about
+dev box, three runs), the rule above added about 15 µs of CPU a request
+(1.25 s against 0.75 s with no rules, over 33,219); CRS PL1 took about
 830 µs a request (27.7 s). The analyser's fuzz target is `sql_detect`.
 
 ## Pipeline, per inspected value

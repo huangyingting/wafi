@@ -150,6 +150,20 @@ fn fragments_are_medium() {
 }
 
 #[test]
+fn suffixes_of_a_value_are_medium() {
+    let suffixes = [
+        (" AND 1=1", "sql.tautology"),
+        (" or a=a-- ", "sql.tautology"),
+        (" AND SLEEP(5)", "sql.dangerous_function"),
+    ];
+    check(&suffixes, Tier::Medium);
+    for (suffix, _) in suffixes {
+        let found = detect(suffix.as_bytes()).unwrap();
+        assert_eq!(found.context, "after_value", "{suffix:?}");
+    }
+}
+
+#[test]
 fn ordinary_values_are_not_findings() {
     let benign = [
         "",

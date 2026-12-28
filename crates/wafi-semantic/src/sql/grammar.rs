@@ -725,28 +725,43 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// Walks `input` from `start`. In a quoted context the string before `start`
-/// is the first operand; otherwise the input begins the expression.
-pub(super) fn walk(input: &[u8], start: usize, backslash: bool, quoted: bool) -> Seen {
+/// What the application wrote before the first token walked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Before {
+    /// Nothing: the input begins the expression.
+    Nothing,
+    /// A string the input closed with a quote.
+    String,
+    /// A number or other value the input is appended to.
+    Value,
+}
+
+/// Walks `input` from `start`.
+pub(super) fn walk(input: &[u8], start: usize, backslash: bool, before: Before) -> Seen {
+    let quoted = before == Before::String;
     let mut walk = Walk {
         lexer: Lexer::new(input, start, backslash),
         quoted,
         seen: Seen::default(),
         depth: 0,
         budget: MAX_TOKENS,
-        operand_due: !quoted,
+        operand_due: before == Before::Nothing,
         steps: 0,
         in_select: false,
         in_list: false,
         union_pending: false,
         after_boolean: false,
         compare_pending: false,
-        lhs: quoted.then_some(Operand::Text),
+        lhs: match before {
+            Before::Nothing => None,
+            Before::String => Some(Operand::Text),
+            Before::Value => Some(Operand::Value),
+        },
         callee: None,
         after_open: false,
         true_pending: false,
     };
-    if !quoted {
+    if before == Before::Nothing {
         let mut peek = walk.lexer.clone();
         let mut first = peek.next_token();
         while first.is_some_and(|t| t.kind == Kind::Open) {
