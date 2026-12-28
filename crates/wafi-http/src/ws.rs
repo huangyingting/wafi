@@ -138,6 +138,11 @@ struct ReadState {
     closed: bool,
     /// RSV1 on a data message's first frame means permessage-deflate.
     compressed_ok: bool,
+    /// Of a text frame still arriving: the payload bytes checked as UTF-8
+    /// so far, and a character they cut short (so that invalid text fails
+    /// as its bytes arrive, not once the frame is whole).
+    scanned: usize,
+    carry: Vec<u8>,
 }
 
 /// One side of a WebSocket connection.
@@ -169,6 +174,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                 partial: None,
                 closed: false,
                 compressed_ok: false,
+                scanned: 0,
+                carry: Vec::new(),
             },
         }
     }
@@ -414,12 +421,45 @@ impl ReadState {
         let len = len as usize;
         let needed = at.checked_add(len).ok_or(Error::Capacity)?;
         if b.len() < needed {
+            let text = match opcode {
+                TEXT => !rsv1,
+                CONTINUATION => self
+                    .partial
+                    .as_ref()
+                    .is_some_and(|p| p.opcode == TEXT && !p.compressed),
+                _ => false,
+            };
+            if text && b.len() > at + self.scanned {
+                if self.scanned == 0 {
+                    // Where the message's earlier fragments left off.
+                    self.carry.clear();
+                    if opcode == CONTINUATION
+                        && let Some(p) = &self.partial
+                    {
+                        self.carry.extend_from_slice(&p.data[p.valid..]);
+                    }
+                }
+                let mut chunk = std::mem::take(&mut self.carry);
+                let start = chunk.len();
+                chunk.extend_from_slice(&b[at + self.scanned..]);
+                if let Some(mask) = mask {
+                    for (i, byte) in (self.scanned..).zip(&mut chunk[start..]) {
+                        *byte ^= mask[i % 4];
+                    }
+                }
+                self.scanned = b.len() - at;
+                let mut valid = 0;
+                check_text(&chunk, &mut valid)?;
+                chunk.drain(..valid);
+                self.carry = chunk;
+            }
             // Grow incrementally in bounded chunks rather than reserving the
             // full declared frame length from a tiny unverified header.
             const MAX_PREALLOC_STEP: usize = 64 * 1024;
             self.buf.reserve((needed - b.len()).min(MAX_PREALLOC_STEP));
             return Ok(None);
         }
+        self.scanned = 0;
         self.buf.advance(at);
         let mut payload = self.buf.split_to(len);
         if let Some(mask) = mask {
@@ -788,6 +828,68 @@ mod tests {
                 !err.contains("closed in a frame"),
                 "{label}: rejected too late ({err})"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_text_fails_as_its_bytes_arrive() {
+        let mask = Some([1, 2, 3, 4]);
+        let mut surrogate = "\u{3ba}\u{1f79}".as_bytes().to_vec();
+        surrogate.extend_from_slice(b"\xED\xA0\x80tail");
+        // The frames, and how many of their bytes arrive: the header and the
+        // payload up to the first invalid byte.
+        let cases: Vec<(&str, Vec<u8>, usize)> = vec![
+            (
+                "in a frame",
+                frame(true, TEXT, b"hello \xFF world", mask),
+                6 + 7,
+            ),
+            (
+                "a character cut by a fragment, broken in the next",
+                [
+                    frame(false, TEXT, b"ab\xCE", mask),
+                    frame(true, CONTINUATION, b"Aok", mask),
+                ]
+                .concat(),
+                9 + 6 + 1,
+            ),
+            (
+                "a surrogate",
+                frame(true, TEXT, &surrogate, mask),
+                6 + 5 + 2,
+            ),
+        ];
+        for (label, bytes, sent) in cases {
+            let (mut a, b) = tokio::io::duplex(1 << 16);
+            // Byte by byte, and the rest of the frame never comes.
+            for byte in &bytes[..sent] {
+                a.write_all(std::slice::from_ref(byte)).await.unwrap();
+            }
+            let mut ws = WebSocket::new(b, Role::Server, Limits::default());
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), ws.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{label}: waited for the frame's end"));
+            let err = got.unwrap().unwrap_err().to_string();
+            assert!(err.contains("not UTF-8"), "{label}: {err}");
+        }
+        // Valid text cut anywhere passes whole.
+        let text = "a\u{3ba}\u{1f79}\u{3c3}\u{3bc}\u{3b5}\u{1f600}z";
+        let bytes = [
+            frame(false, TEXT, &text.as_bytes()[..2], mask),
+            frame(true, CONTINUATION, &text.as_bytes()[2..], mask),
+        ]
+        .concat();
+        let (mut a, b) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            for byte in bytes {
+                a.write_all(&[byte]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let mut ws = WebSocket::new(b, Role::Server, Limits::default());
+        match ws.recv().await {
+            Some(Ok(Message::Text(got))) => assert_eq!(got, text),
+            other => panic!("{other:?}"),
         }
     }
 

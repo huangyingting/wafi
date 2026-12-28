@@ -18,6 +18,8 @@ fn ours_token(m: Message) -> String {
         Message::Ping(b) => format!("ping {:?}", &b[..]),
         Message::Pong(b) => format!("pong {:?}", &b[..]),
         Message::Close(c) => format!("close {c:?}"),
+        // Not accepted here (`accept_compressed` is not called).
+        Message::Compressed { .. } => unreachable!("RSV1 is refused"),
     }
 }
 
