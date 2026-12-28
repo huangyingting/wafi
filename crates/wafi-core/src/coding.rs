@@ -16,17 +16,22 @@ use http::{HeaderMap, StatusCode, header};
 const MAX_LAYERS: usize = 4;
 
 /// Past `RATIO_FLOOR` decoded bytes, a request body may decode to at most
-/// `MAX_RATIO` times its size as sent. Forms and JSON compress 3 to 20
-/// times; a decompression bomb, a thousand or more. Without the cap a 64 KiB
-/// bomb was inflated to the site's whole body limit (16 MiB on the bench,
-/// 9 ms of a core each) before it was refused.
-const MAX_RATIO: usize = 64;
+/// `max_ratio` times its size as sent (`edge.max_decompression_ratio`, this
+/// by default). Forms and JSON compress 3 to 20 times; a decompression
+/// bomb, a thousand or more. Without the cap a 64 KiB bomb was inflated to
+/// the site's whole body limit (16 MiB on the bench, 9 ms of a core each)
+/// before it was refused.
+pub const DEFAULT_MAX_RATIO: usize = 64;
 const RATIO_FLOOR: usize = 1 << 20;
 
 /// The most bytes a body of `sent` bytes may decode to under a site limit of
-/// `limit`: the limit, or less for a small body (see [`MAX_RATIO`]).
-fn ratio_limit(sent: usize, limit: usize) -> usize {
-    limit.min(RATIO_FLOOR.max(sent.saturating_mul(MAX_RATIO)))
+/// `limit` and a ratio cap of `max_ratio` (0: none): the limit, or less for
+/// a small body (see [`DEFAULT_MAX_RATIO`]).
+fn ratio_limit(sent: usize, limit: usize, max_ratio: usize) -> usize {
+    if max_ratio == 0 {
+        return limit;
+    }
+    limit.min(RATIO_FLOOR.max(sent.saturating_mul(max_ratio)))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -84,7 +89,7 @@ pub fn decoded<'a>(
     body: &'a [u8],
     limit: usize,
 ) -> Result<Cow<'a, [u8]>, CodingError> {
-    decoded_with_budget(headers, body, limit, None).map(|(out, _)| out)
+    decoded_with_budget(headers, body, limit, DEFAULT_MAX_RATIO, None).map(|(out, _)| out)
 }
 
 /// Like [`decoded`], reserving decoded bytes incrementally from `budget`
@@ -94,6 +99,7 @@ pub fn decoded_with_budget<'a>(
     headers: &HeaderMap,
     body: &'a [u8],
     limit: usize,
+    max_ratio: usize,
     budget: Option<&std::sync::Arc<crate::bulkhead::MemoryBudget>>,
 ) -> Result<(Cow<'a, [u8]>, Option<crate::bulkhead::MemoryPermit>), CodingError> {
     let codings = codings(headers);
@@ -103,7 +109,7 @@ pub fn decoded_with_budget<'a>(
     if codings.len() > MAX_LAYERS {
         return Err(CodingError::Unsupported(codings.join(", ")));
     }
-    let limit = ratio_limit(body.len(), limit);
+    let limit = ratio_limit(body.len(), limit, max_ratio);
     let mut data = body.to_vec();
     let mut permit: Option<crate::bulkhead::MemoryPermit> = None;
     // The last coding applied is the first to undo.
@@ -611,13 +617,22 @@ mod tests {
             })
             .collect();
         let body = gzip(&text);
-        assert!(text.len() / body.len() < MAX_RATIO);
+        assert!(text.len() / body.len() < DEFAULT_MAX_RATIO);
         assert_eq!(
             decoded(&headers("gzip"), &body, limit).unwrap().len(),
             text.len()
         );
-        assert_eq!(ratio_limit(10, limit), RATIO_FLOOR);
-        assert_eq!(ratio_limit(1 << 20, limit), limit);
+        assert_eq!(ratio_limit(10, limit, DEFAULT_MAX_RATIO), RATIO_FLOOR);
+        assert_eq!(ratio_limit(1 << 20, limit, DEFAULT_MAX_RATIO), limit);
+        // 0 lifts the cap: only the limit applies, and the bomb decodes.
+        assert_eq!(ratio_limit(10, limit, 0), limit);
+        assert_eq!(
+            decoded_with_budget(&headers("gzip"), &bomb, limit, 0, None)
+                .unwrap()
+                .0
+                .len(),
+            8 << 20
+        );
     }
 
     fn gzip(data: &[u8]) -> Vec<u8> {
@@ -756,7 +771,13 @@ mod tests {
 
         let budget = crate::bulkhead::MemoryBudget::new(16, None);
         assert!(matches!(
-            decoded_with_budget(&headers("gzip"), &gzip(TEXT), 1024, Some(&budget)),
+            decoded_with_budget(
+                &headers("gzip"),
+                &gzip(TEXT),
+                1024,
+                DEFAULT_MAX_RATIO,
+                Some(&budget)
+            ),
             Err(CodingError::BudgetExceeded)
         ));
     }

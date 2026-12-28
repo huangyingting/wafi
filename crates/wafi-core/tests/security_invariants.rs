@@ -454,7 +454,13 @@ fn deflate_polyglot_and_corrupt_midstream_fail_closed() {
 
     assert!(
         matches!(
-            coding::decoded_with_budget(&headers, &full_polyglot, 128 * 1024, Some(&budget)),
+            coding::decoded_with_budget(
+                &headers,
+                &full_polyglot,
+                128 * 1024,
+                coding::DEFAULT_MAX_RATIO,
+                Some(&budget)
+            ),
             Err(CodingError::Corrupt)
         ),
         "complete zlib+raw-deflate polyglot with valid Adler-32 must fail closed in decoded_with_budget"
@@ -479,7 +485,13 @@ fn deflate_polyglot_and_corrupt_midstream_fail_closed() {
     zlib_with_trailing.extend_from_slice(b"EXTRA");
     assert!(
         matches!(
-            coding::decoded_with_budget(&headers, &zlib_with_trailing, 4096, Some(&budget)),
+            coding::decoded_with_budget(
+                &headers,
+                &zlib_with_trailing,
+                4096,
+                coding::DEFAULT_MAX_RATIO,
+                Some(&budget)
+            ),
             Err(CodingError::Corrupt)
         ),
         "zlib with trailing bytes must fail closed in decoded_with_budget"

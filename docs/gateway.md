@@ -1381,6 +1381,7 @@ http2_max_concurrent_streams = 128
 per_core_runtime = true            # a single-threaded runtime per core, as nginx's workers
 ktls = false                       # TLS 1.3 records en/decrypted by the kernel (see below)
 waf_offload_bytes = 16384          # WAF inspections of a body this long run on the WAF's threads (0: inline)
+max_decompression_ratio = 64       # a compressed request body past 1 MiB may decode to this many times its size (0: no cap)
 ```
 
 * **Kernel TLS (`ktls`, off by default).** After a TLS 1.3 handshake with
@@ -1401,6 +1402,15 @@ waf_offload_bytes = 16384          # WAF inspections of a body this long run on 
     the main runtime.
   * How the gateway was tuned, step by step, and the measurements:
     [performance-tuning.md](performance-tuning.md).
+
+* **Compressed request bodies.** A body sent with a Content-Encoding is
+  decoded for whatever inspects it, on the WAF's threads (its decoded size
+  is unknown until then), within the site's body limit and, past 1 MiB, at
+  most `max_decompression_ratio` times its size as sent; over it, 413,
+  logged as `rejected:content_coding`. Forms and JSON compress 3 to 20
+  times and a decompression bomb a thousand or more; raise the ratio for a
+  site that receives highly repetitive bodies. A full WAF queue sheds the
+  request (503, `rejected:decode_busy`).
 
 * **Long WAF inspections off the core.** A body of `waf_offload_bytes` or
   more is inspected on the WAF's own threads, half the cores (`waf_pool`).

@@ -1344,6 +1344,13 @@ pub struct Edge {
     /// large body does not hold up the other connections of its core. 0
     /// keeps every inspection inline.
     pub waf_offload_bytes: usize,
+    /// A request body sent with a Content-Encoding may decode, past 1 MiB,
+    /// to at most this many times its size as sent; over it the request is
+    /// refused (413), as over the body limit. Forms and JSON compress 3 to
+    /// 20 times, a decompression bomb a thousand or more; raise it for
+    /// sites that receive highly repetitive bodies. 0: no cap but the body
+    /// limit.
+    pub max_decompression_ratio: usize,
     /// Close connections whose client has not taken response data for this
     /// long (slow-read attacks hold upstream connections otherwise).
     pub send_timeout_ms: u64,
@@ -1388,6 +1395,7 @@ impl Default for Edge {
             per_core_runtime: true,
             ktls: false,
             waf_offload_bytes: 16 * 1024,
+            max_decompression_ratio: crate::coding::DEFAULT_MAX_RATIO,
             send_timeout_ms: 60_000,
             websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),

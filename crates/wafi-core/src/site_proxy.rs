@@ -1686,7 +1686,10 @@ async fn handle_inner(
         {
             let (headers, body) = (parts.headers.clone(), bytes.clone());
             let (limit, budget) = (site.max_body_bytes, app.body_budget.clone());
-            match crate::waf_pool::run(move || decode_body(&headers, &body, limit, &budget)).await {
+            let ratio = app.config.edge.max_decompression_ratio;
+            match crate::waf_pool::run(move || decode_body(&headers, &body, limit, ratio, &budget))
+                .await
+            {
                 Ok(decoding) => decoding,
                 Err(crate::waf_pool::Busy) => {
                     app.metrics
@@ -1702,6 +1705,7 @@ async fn handle_inner(
                 &parts.headers,
                 &bytes,
                 site.max_body_bytes,
+                app.config.edge.max_decompression_ratio,
                 &app.body_budget,
             )
         };
@@ -2527,7 +2531,8 @@ async fn body_phase(
 /// The WAF's threads had no room for a large inspection: in block mode the
 /// request is shed (503, as the other overload limits shed), as it cannot be
 /// let through uninspected; in detect mode, which never blocks, it goes on.
-/// `body` decoded from its Content-Encoding within `limit` and `budget`
+/// `body` decoded from its Content-Encoding within `limit`, the ratio cap
+/// `max_ratio` (`edge.max_decompression_ratio`) and `budget`
 /// (`crate::coding`): `None` when it has none, so the body as sent is what
 /// is inspected.
 type Decoded = (Option<Vec<u8>>, Option<crate::bulkhead::MemoryPermit>);
@@ -2535,14 +2540,15 @@ fn decode_body(
     headers: &HeaderMap,
     body: &[u8],
     limit: usize,
+    max_ratio: usize,
     budget: &Arc<crate::bulkhead::MemoryBudget>,
 ) -> Result<Decoded, crate::coding::CodingError> {
-    crate::coding::decoded_with_budget(headers, body, limit, Some(budget)).map(|(out, permit)| {
-        match out {
+    crate::coding::decoded_with_budget(headers, body, limit, max_ratio, Some(budget)).map(
+        |(out, permit)| match out {
             std::borrow::Cow::Borrowed(_) => (None, permit),
             std::borrow::Cow::Owned(decoded) => (Some(decoded), permit),
-        }
-    })
+        },
+    )
 }
 
 fn waf_busy(app: &App, mode: WafMode) -> Option<(String, crate::security::Denial)> {
