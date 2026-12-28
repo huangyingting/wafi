@@ -115,6 +115,13 @@ pub struct WebSocketInspection {
     pub max_messages_per_minute: u32,
     #[serde(default = "default_true")]
     pub allow_binary: bool,
+    /// Accept permessage-deflate (RFC 7692) from clients: their compressed
+    /// messages are inflated (within `max_message_bytes` and
+    /// `edge.max_decompression_ratio`) and inspected; the gateway never
+    /// compresses what it sends. Off: the extension is declined and clients
+    /// send uncompressed.
+    #[serde(default = "default_true")]
+    pub compression: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

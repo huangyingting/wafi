@@ -27,7 +27,7 @@ const RATIO_FLOOR: usize = 1 << 20;
 /// The most bytes a body of `sent` bytes may decode to under a site limit of
 /// `limit` and a ratio cap of `max_ratio` (0: none): the limit, or less for
 /// a small body (see [`DEFAULT_MAX_RATIO`]).
-fn ratio_limit(sent: usize, limit: usize, max_ratio: usize) -> usize {
+pub(crate) fn ratio_limit(sent: usize, limit: usize, max_ratio: usize) -> usize {
     if max_ratio == 0 {
         return limit;
     }

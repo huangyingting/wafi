@@ -9,16 +9,24 @@
 //! with [`Error::Capacity`]. Control frames are passed on as messages, not
 //! answered: the relay forwards pings, pongs and closes to the other side.
 //!
-//! No extension is negotiated (the relay sends no
-//! `Sec-WebSocket-Extensions`), so a frame with a reserved bit set is an
-//! error. [`WebSocket::recv`] is cancel-safe: what it has read stays in the
-//! connection's buffer.
+//! A [`WebSocket`] splits into a [`Receiver`] and a [`Sender`]
+//! ([`WebSocket::split`]), so a relay can read one side while it writes the
+//! other: writing a whole message to a peer that is writing one back, with
+//! nothing read meanwhile, blocks both once the socket buffers are full.
+//!
+//! The one extension understood is permessage-deflate (RFC 7692), and only
+//! on the receiving side and only when the caller negotiated it
+//! ([`WebSocket::accept_compressed`]): a data message whose first frame has
+//! RSV1 set comes out as [`Message::Compressed`], its payload still
+//! compressed, for the caller to inflate within its own limits. Without
+//! that, a frame with a reserved bit set is an error. [`WebSocket::recv`]
+//! is cancel-safe: what it has read stays in the connection's buffer.
 
 use std::fmt;
 use std::io;
 
 use bytes::{Buf, Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 /// A message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +37,13 @@ pub enum Message {
     Pong(Bytes),
     /// A close, with its code and reason if it has one.
     Close(Option<(u16, String)>),
+    /// A permessage-deflate message as received (RSV1 set), not yet
+    /// inflated: a text message when `text`. Only from a receiver told to
+    /// accept compressed messages; never sent.
+    Compressed {
+        text: bool,
+        data: Bytes,
+    },
 }
 
 /// Which end of the connection this is.
@@ -102,33 +117,125 @@ pub fn accept_key(key: &[u8], sha1: impl Fn(&[u8]) -> [u8; 20]) -> String {
     wafi_common::codec::base64::encode(sha1(&input))
 }
 
-/// One side of a WebSocket connection.
-pub struct WebSocket<S> {
-    io: S,
+/// A fragmented message being received.
+struct Partial {
+    opcode: u8,
+    data: Vec<u8>,
+    /// The end of the last whole character checked (text only).
+    valid: usize,
+    /// Its first frame had RSV1 set (permessage-deflate).
+    compressed: bool,
+}
+
+/// What receiving keeps between calls: the bytes read and not yet framed,
+/// a fragmented message so far.
+struct ReadState {
     role: Role,
     limits: Limits,
     buf: BytesMut,
-    /// A fragmented message being received: its opcode and data so far.
-    partial: Option<(u8, Vec<u8>, usize)>,
+    partial: Option<Partial>,
     /// A close was received: the stream has ended.
     closed: bool,
+    /// RSV1 on a data message's first frame means permessage-deflate.
+    compressed_ok: bool,
+}
+
+/// One side of a WebSocket connection.
+pub struct WebSocket<S> {
+    io: S,
+    read: ReadState,
+}
+
+/// The receiving half of a split [`WebSocket`].
+pub struct Receiver<R> {
+    io: R,
+    read: ReadState,
+}
+
+/// The sending half of a split [`WebSocket`].
+pub struct Sender<W> {
+    io: W,
+    role: Role,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     pub fn new(io: S, role: Role, limits: Limits) -> Self {
         Self {
             io,
-            role,
-            limits,
-            buf: BytesMut::with_capacity(4096),
-            partial: None,
-            closed: false,
+            read: ReadState {
+                role,
+                limits,
+                buf: BytesMut::with_capacity(4096),
+                partial: None,
+                closed: false,
+                compressed_ok: false,
+            },
         }
+    }
+
+    /// Accept permessage-deflate messages (the caller negotiated the
+    /// extension): they come out as [`Message::Compressed`].
+    pub fn accept_compressed(mut self) -> Self {
+        self.read.compressed_ok = true;
+        self
     }
 
     /// The next message; `None` once the peer has closed (after its close
     /// message) or the connection ended.
     pub async fn recv(&mut self) -> Option<Result<Message, Error>> {
+        self.read.recv(&mut self.io).await
+    }
+
+    /// Send a message, whole, in one frame.
+    pub async fn send(&mut self, message: Message) -> Result<(), Error> {
+        write_message(&mut self.io, self.read.role, message).await
+    }
+
+    /// Send a close (if `None`, without a code) and shut the writing side.
+    pub async fn close(&mut self, frame: Option<(u16, String)>) -> Result<(), Error> {
+        self.send(Message::Close(frame)).await?;
+        self.io.shutdown().await?;
+        Ok(())
+    }
+
+    /// Receiving and sending apart, each usable while the other waits;
+    /// what was already read stays with the receiver.
+    pub fn split(self) -> (Receiver<ReadHalf<S>>, Sender<WriteHalf<S>>) {
+        let role = self.read.role;
+        let (r, w) = tokio::io::split(self.io);
+        (
+            Receiver {
+                io: r,
+                read: self.read,
+            },
+            Sender { io: w, role },
+        )
+    }
+}
+
+impl<R: AsyncRead + Unpin> Receiver<R> {
+    /// As [`WebSocket::recv`].
+    pub async fn recv(&mut self) -> Option<Result<Message, Error>> {
+        self.read.recv(&mut self.io).await
+    }
+}
+
+impl<W: AsyncWrite + Unpin> Sender<W> {
+    /// As [`WebSocket::send`].
+    pub async fn send(&mut self, message: Message) -> Result<(), Error> {
+        write_message(&mut self.io, self.role, message).await
+    }
+
+    /// As [`WebSocket::close`].
+    pub async fn close(&mut self, frame: Option<(u16, String)>) -> Result<(), Error> {
+        self.send(Message::Close(frame)).await?;
+        self.io.shutdown().await?;
+        Ok(())
+    }
+}
+
+impl ReadState {
+    async fn recv<R: AsyncRead + Unpin>(&mut self, io: &mut R) -> Option<Result<Message, Error>> {
         if self.closed {
             return None;
         }
@@ -151,7 +258,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
             if self.buf.capacity() - self.buf.len() < 4096 {
                 self.buf.reserve(16 * 1024);
             }
-            match self.io.read_buf(&mut self.buf).await {
+            match io.read_buf(&mut self.buf).await {
                 Ok(0) => {
                     self.closed = true;
                     return if self.buf.is_empty() && self.partial.is_none() {
@@ -172,29 +279,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// A message from the frames in the buffer, if they make a whole one.
     fn parse(&mut self) -> Result<Option<Message>, Error> {
         loop {
-            let Some((fin, opcode, payload)) = self.frame()? else {
+            let Some((fin, rsv1, opcode, payload)) = self.frame()? else {
                 return Ok(None);
             };
             match opcode {
                 CLOSE | PING | PONG => return control(opcode, payload).map(Some),
                 CONTINUATION => {
-                    let Some((opcode, data, valid)) = self.partial.as_mut() else {
+                    let Some(partial) = self.partial.as_mut() else {
                         return Err(Error::Protocol("a continuation frame without a message"));
                     };
-                    if data
+                    if rsv1 {
+                        return Err(Error::Protocol("RSV1 on a continuation frame"));
+                    }
+                    if partial
+                        .data
                         .len()
                         .checked_add(payload.len())
                         .is_none_or(|n| n > self.limits.max_message)
                     {
                         return Err(Error::Capacity);
                     }
-                    data.extend_from_slice(&payload);
-                    if *opcode == TEXT {
-                        check_text(data, valid)?;
+                    partial.data.extend_from_slice(&payload);
+                    if partial.opcode == TEXT && !partial.compressed {
+                        check_text(&partial.data, &mut partial.valid)?;
                     }
                     if fin {
-                        let (opcode, data, valid) = self.partial.take().expect("checked above");
-                        return whole_message(opcode, data, valid).map(Some);
+                        let partial = self.partial.take().expect("checked above");
+                        if partial.compressed {
+                            return Ok(Some(Message::Compressed {
+                                text: partial.opcode == TEXT,
+                                data: Bytes::from(partial.data),
+                            }));
+                        }
+                        return whole_message(partial.opcode, partial.data, partial.valid)
+                            .map(Some);
                     }
                 }
                 TEXT | BINARY => {
@@ -205,6 +323,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                         return Err(Error::Capacity);
                     }
                     if fin {
+                        if rsv1 {
+                            return Ok(Some(Message::Compressed {
+                                text: opcode == TEXT,
+                                data: payload,
+                            }));
+                        }
                         return data_message(opcode, payload).map(Some);
                     }
                     let mut data = Vec::with_capacity(
@@ -212,18 +336,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                     );
                     data.extend_from_slice(&payload);
                     let mut valid = 0;
-                    if opcode == TEXT {
+                    if opcode == TEXT && !rsv1 {
                         check_text(&data, &mut valid)?;
                     }
-                    self.partial = Some((opcode, data, valid));
+                    self.partial = Some(Partial {
+                        opcode,
+                        data,
+                        valid,
+                        compressed: rsv1,
+                    });
                 }
                 _ => unreachable!("opcodes are checked in the header"),
             }
         }
     }
 
-    /// The next whole frame in the buffer (unmasked), if there is one.
-    fn frame(&mut self) -> Result<Option<(bool, u8, Bytes)>, Error> {
+    /// The next whole frame in the buffer (unmasked), if there is one: FIN,
+    /// RSV1, the opcode and the payload.
+    fn frame(&mut self) -> Result<Option<(bool, bool, u8, Bytes)>, Error> {
         let b = &self.buf[..];
         if b.len() < 2 {
             return Ok(None);
@@ -254,8 +384,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         if !matches!(opcode, CONTINUATION | TEXT | BINARY | CLOSE | PING | PONG) {
             return Err(Error::Protocol("an unknown opcode"));
         }
-        if rsv != 0 {
+        // RSV1 is permessage-deflate's, and only where it was negotiated
+        // (the data frame checks above); RSV2 and RSV3 are never ours.
+        let rsv1 = rsv & 0x40 != 0;
+        if rsv & 0x30 != 0 || (rsv1 && !self.compressed_ok) {
             return Err(Error::Protocol("a reserved bit set without an extension"));
+        }
+        if rsv1 && opcode >= 8 {
+            return Err(Error::Protocol("RSV1 on a control frame"));
         }
         match (self.role, masked) {
             (Role::Server, false) => {
@@ -289,70 +425,70 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
         if let Some(mask) = mask {
             apply_mask(&mut payload, mask);
         }
-        Ok(Some((fin, opcode, payload.freeze())))
+        Ok(Some((fin, rsv1, opcode, payload.freeze())))
     }
+}
 
-    /// Send a message, whole, in one frame.
-    pub async fn send(&mut self, message: Message) -> Result<(), Error> {
-        let (opcode, payload): (u8, Bytes) = match message {
-            Message::Text(text) => (TEXT, Bytes::from(text)),
-            Message::Binary(data) => (BINARY, data),
-            Message::Ping(data) => (PING, data),
-            Message::Pong(data) => (PONG, data),
-            Message::Close(None) => (CLOSE, Bytes::new()),
-            Message::Close(Some((code, reason))) => {
-                let mut data = code.to_be_bytes().to_vec();
-                // (A control frame's payload is 125 bytes at most.)
-                let mut cut = reason.len().min(123);
-                while !reason.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                data.extend_from_slice(&reason.as_bytes()[..cut]);
-                (CLOSE, Bytes::from(data))
+/// Send a message, whole, in one frame (masked in the client role).
+async fn write_message<W: AsyncWrite + Unpin>(
+    io: &mut W,
+    role: Role,
+    message: Message,
+) -> Result<(), Error> {
+    let (opcode, payload): (u8, Bytes) = match message {
+        Message::Text(text) => (TEXT, Bytes::from(text)),
+        Message::Binary(data) => (BINARY, data),
+        Message::Ping(data) => (PING, data),
+        Message::Pong(data) => (PONG, data),
+        Message::Close(None) => (CLOSE, Bytes::new()),
+        Message::Close(Some((code, reason))) => {
+            let mut data = code.to_be_bytes().to_vec();
+            // (A control frame's payload is 125 bytes at most.)
+            let mut cut = reason.len().min(123);
+            while !reason.is_char_boundary(cut) {
+                cut -= 1;
             }
-        };
-        let mut frame = Vec::with_capacity(payload.len() + 14);
-        frame.push(0x80 | opcode);
-        let mask_bit = if self.role == Role::Client { 0x80 } else { 0 };
-        match payload.len() {
-            n @ 0..=125 => frame.push(mask_bit | n as u8),
-            n @ 126..=0xFFFF => {
-                frame.push(mask_bit | 126);
-                frame.extend_from_slice(&(n as u16).to_be_bytes());
-            }
-            n => {
-                frame.push(mask_bit | 127);
-                frame.extend_from_slice(&(n as u64).to_be_bytes());
-            }
+            data.extend_from_slice(&reason.as_bytes()[..cut]);
+            (CLOSE, Bytes::from(data))
         }
-        if self.role == Role::Client {
-            let mut mask = [0u8; 4];
-            rustls::crypto::aws_lc_rs::default_provider()
-                .secure_random
-                .fill(&mut mask)
-                .map_err(|_| Error::Protocol("failed to generate WebSocket masking key"))?;
-            frame.extend_from_slice(&mask);
-            let start = frame.len();
-            frame.extend_from_slice(&payload);
-            apply_mask(&mut frame[start..], mask);
-            self.io.write_all(&frame).await?;
-        } else if payload.len() > 64 * 1024 {
-            self.io.write_all(&frame).await?;
-            self.io.write_all(&payload).await?;
-        } else {
-            frame.extend_from_slice(&payload);
-            self.io.write_all(&frame).await?;
+        Message::Compressed { .. } => {
+            return Err(Error::Protocol("a compressed message is not sent as such"));
         }
-        self.io.flush().await?;
-        Ok(())
+    };
+    let mut frame = Vec::with_capacity(payload.len().min(64 * 1024) + 14);
+    frame.push(0x80 | opcode);
+    let mask_bit = if role == Role::Client { 0x80 } else { 0 };
+    match payload.len() {
+        n @ 0..=125 => frame.push(mask_bit | n as u8),
+        n @ 126..=0xFFFF => {
+            frame.push(mask_bit | 126);
+            frame.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            frame.push(mask_bit | 127);
+            frame.extend_from_slice(&(n as u64).to_be_bytes());
+        }
     }
-
-    /// Send a close (if `None`, without a code) and shut the writing side.
-    pub async fn close(&mut self, frame: Option<(u16, String)>) -> Result<(), Error> {
-        self.send(Message::Close(frame)).await?;
-        self.io.shutdown().await?;
-        Ok(())
+    if role == Role::Client {
+        let mut mask = [0u8; 4];
+        rustls::crypto::aws_lc_rs::default_provider()
+            .secure_random
+            .fill(&mut mask)
+            .map_err(|_| Error::Protocol("failed to generate WebSocket masking key"))?;
+        frame.extend_from_slice(&mask);
+        let start = frame.len();
+        frame.extend_from_slice(&payload);
+        apply_mask(&mut frame[start..], mask);
+        io.write_all(&frame).await?;
+    } else if payload.len() > 64 * 1024 {
+        io.write_all(&frame).await?;
+        io.write_all(&payload).await?;
+    } else {
+        frame.extend_from_slice(&payload);
+        io.write_all(&frame).await?;
     }
+    io.flush().await?;
+    Ok(())
 }
 
 /// XOR with the masking key, eight bytes at a time.
