@@ -1371,6 +1371,20 @@ pub struct Edge {
     /// Sessions kept for resumption by session ID (TLS 1.2, and TLS 1.3
     /// with tickets off); 0 keeps none.
     pub tls_session_cache: usize,
+    /// TLS 1.3 session tickets sent after each handshake (1–8; rustls's
+    /// default is 2). Each costs a key derivation and an encryption; one
+    /// suffices for a client that reconnects one connection at a time, more
+    /// let a client open several resumed connections at once.
+    pub tls_tickets_per_connection: usize,
+    /// Choose AES-128-GCM over AES-256-GCM when the client offers both
+    /// (with TLS 1.3, AES-128-GCM's key schedule is SHA-256, which CPUs
+    /// accelerate, instead of SHA-384), unless the client's first choice is
+    /// ChaCha20-Poly1305 (a device without AES instructions), whose order is
+    /// then kept. Both suites are in every safe default set; false keeps the
+    /// client's order always (for a policy requiring AES-256). Default true:
+    /// a new connection from an OpenSSL client (AES-256 first) costs 14% less
+    /// CPU (2026-12-28, docs/gateway.md).
+    pub tls_prefer_aes128: bool,
     /// Close connections whose client has not taken response data for this
     /// long (slow-read attacks hold upstream connections otherwise).
     pub send_timeout_ms: u64,
@@ -1421,6 +1435,8 @@ impl Default for Edge {
             max_decompression_ratio: crate::coding::DEFAULT_MAX_RATIO,
             tls_session_tickets: true,
             tls_session_cache: 10_000,
+            tls_tickets_per_connection: 2,
+            tls_prefer_aes128: true,
             send_timeout_ms: 60_000,
             websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),
@@ -1543,6 +1559,12 @@ pub struct UpstreamPoolConfig {
     pub tcp_keepalive_ms: u64,
     /// Linux `TCP_USER_TIMEOUT` on upstream sockets (`0` = OS default).
     pub tcp_user_timeout_ms: u64,
+    /// How long a request waits for an upstream that refuses, resets or does
+    /// not answer its connection (nothing was sent, so any method may wait):
+    /// the connection is tried again with backoff until this much time has
+    /// passed. Covers an upstream restarting; a dead one still fails after
+    /// it. `0` fails at once, as before.
+    pub connect_patience_ms: u64,
 }
 
 impl Default for UpstreamPoolConfig {
@@ -1553,6 +1575,7 @@ impl Default for UpstreamPoolConfig {
             max_lifetime_ms: 300_000,
             tcp_keepalive_ms: 60_000,
             tcp_user_timeout_ms: 30_000,
+            connect_patience_ms: 5_000,
         }
     }
 }
@@ -1568,6 +1591,7 @@ impl UpstreamPoolConfig {
                 .then(|| Duration::from_millis(self.tcp_keepalive_ms)),
             tcp_user_timeout: (self.tcp_user_timeout_ms > 0)
                 .then(|| Duration::from_millis(self.tcp_user_timeout_ms)),
+            connect_patience: Duration::from_millis(self.connect_patience_ms),
         }
     }
 }
@@ -1723,6 +1747,10 @@ impl Config {
         ensure!(
             self.circuit.max_ejection_percent <= 100,
             "circuit.max_ejection_percent must be 0..=100"
+        );
+        ensure!(
+            (1..=8).contains(&self.edge.tls_tickets_per_connection),
+            "edge.tls_tickets_per_connection must be 1 to 8 (edge.tls_session_tickets = false turns tickets off)"
         );
         ensure!(
             self.edge.rss_soft_limit_bytes == 0
