@@ -995,6 +995,16 @@ impl Transaction {
             .chain(self.request.args_post.iter())
     }
 
+    /// The request model this transaction parsed (arguments, cookies, body
+    /// arguments and errors, files, multipart flags), given up so the
+    /// inspection IR can adopt it (`wafi_inspect::Ir::with_model`) instead
+    /// of parsing the request again: the WAF's parse, with every
+    /// `ctl:requestBodyProcessor`, limit and body-error decision it made, is
+    /// the one later stages read (docs/performance-architecture.md §10).
+    pub fn into_request_model(self) -> crate::variables::RequestData {
+        self.request
+    }
+
     /// Get the anomaly score: the value of `TX:anomaly_score`, or 0 when no
     /// rule has set it.
     pub fn anomaly_score(&self) -> i32 {

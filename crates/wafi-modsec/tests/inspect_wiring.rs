@@ -174,6 +174,30 @@ fn compare(cases: &[Case]) -> usize {
                     case.origin
                 ));
             }
+            // Parse once: an IR adopting the transaction's model
+            // (`Ir::with_model`) lists every value as the IR's own parse.
+            let values = |ir: &Ir<'_>| -> Vec<(String, String, String)> {
+                ir.values()
+                    .map(|v| {
+                        (
+                            format!("{:?}", v.source),
+                            v.name.to_string(),
+                            v.text.to_string(),
+                        )
+                    })
+                    .collect()
+            };
+            let adopted =
+                Ir::with_model(Arc::new(config.clone()), &request, tx.into_request_model());
+            if values(&adopted) != values(&ir) || adopted.model().body_error.is_some() != our_error
+            {
+                failures.push(format!(
+                    "{} [{label}]: the adopted model differs\n  IR:      {:?}\n  adopted: {:?}",
+                    case.origin,
+                    values(&ir),
+                    values(&adopted)
+                ));
+            }
         }
     }
     assert!(
