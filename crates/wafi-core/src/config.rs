@@ -1543,6 +1543,12 @@ pub struct UpstreamPoolConfig {
     pub tcp_keepalive_ms: u64,
     /// Linux `TCP_USER_TIMEOUT` on upstream sockets (`0` = OS default).
     pub tcp_user_timeout_ms: u64,
+    /// How long a request waits for an upstream that refuses, resets or does
+    /// not answer its connection (nothing was sent, so any method may wait):
+    /// the connection is tried again with backoff until this much time has
+    /// passed. Covers an upstream restarting; a dead one still fails after
+    /// it. `0` fails at once, as before.
+    pub connect_patience_ms: u64,
 }
 
 impl Default for UpstreamPoolConfig {
@@ -1553,6 +1559,7 @@ impl Default for UpstreamPoolConfig {
             max_lifetime_ms: 300_000,
             tcp_keepalive_ms: 60_000,
             tcp_user_timeout_ms: 30_000,
+            connect_patience_ms: 5_000,
         }
     }
 }
@@ -1568,6 +1575,7 @@ impl UpstreamPoolConfig {
                 .then(|| Duration::from_millis(self.tcp_keepalive_ms)),
             tcp_user_timeout: (self.tcp_user_timeout_ms > 0)
                 .then(|| Duration::from_millis(self.tcp_user_timeout_ms)),
+            connect_patience: Duration::from_millis(self.connect_patience_ms),
         }
     }
 }

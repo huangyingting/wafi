@@ -2128,6 +2128,16 @@ async fn handle_inner(
             *request.method_mut() = parts.method.clone();
             *request.uri_mut() = uri;
             *request.headers_mut() = headers;
+            if buffered.is_some()
+                && attempt < tries
+                && retry_on(crate::config::RetryOn::ConnectFailure)
+            {
+                // Another upstream comes next: fail over rather than wait
+                // out `upstream_pool.connect_patience_ms` for this one.
+                request
+                    .extensions_mut()
+                    .insert(wafi_http::client::h1::NoConnectPatience);
+            }
             let connector = match &tls {
                 Some(tls) => &tls.upstream,
                 None => &app.upstream,
