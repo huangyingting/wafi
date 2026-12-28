@@ -51,8 +51,10 @@ fn status(c: &mut Criterion) {
         b.iter(|| {
             (100..600u16)
                 .map(|n| {
+                    // The last digit, not the length: `as_str().len()` is
+                    // always 3, and the lookup would be optimised away.
                     wafi_http_types::StatusCode::from_u16(black_box(n))
-                        .map_or(0, |s| s.as_str().len())
+                        .map_or(0, |s| usize::from(s.as_str().as_bytes()[2]))
                 })
                 .sum::<usize>()
         })
@@ -60,7 +62,10 @@ fn status(c: &mut Criterion) {
     g.bench_function("http", |b| {
         b.iter(|| {
             (100..600u16)
-                .map(|n| ::http::StatusCode::from_u16(black_box(n)).map_or(0, |s| s.as_str().len()))
+                .map(|n| {
+                    ::http::StatusCode::from_u16(black_box(n))
+                        .map_or(0, |s| usize::from(s.as_str().as_bytes()[2]))
+                })
                 .sum::<usize>()
         })
     });

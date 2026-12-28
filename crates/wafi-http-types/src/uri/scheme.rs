@@ -32,8 +32,6 @@ pub(super) enum Prefix {
     None,
     Http,
     Https,
-    /// A scheme of this many bytes, followed by `://`.
-    Other(usize),
 }
 
 // Schemes longer than this are refused (as `http` does).
@@ -94,31 +92,56 @@ impl Scheme {
     }
 
     /// The scheme a URI starts with, if it starts with one followed by `://`.
-    pub(super) fn parse_prefix(s: &[u8]) -> Result<Prefix, InvalidUri> {
-        if s.len() >= 7 && s[..7].eq_ignore_ascii_case(b"http://") {
-            return Ok(Prefix::Http);
-        }
-        if s.len() >= 8 && s[..8].eq_ignore_ascii_case(b"https://") {
-            return Ok(Prefix::Https);
-        }
-        if s.len() > 3 {
-            for i in 0..s.len() {
-                match scheme_byte(s[i]) {
-                    b':' => {
-                        if s.len() < i + 3 || &s[i + 1..i + 3] != b"//" {
-                            break;
-                        }
-                        if i > MAX_SCHEME_LEN {
-                            return Err(ErrorKind::SchemeTooLong.into());
-                        }
-                        return Ok(Prefix::Other(i));
-                    }
-                    0 => break,
-                    _ => {}
-                }
+    /// `http://` or `https://` at the start of `s`, in any case.
+    #[inline]
+    pub(super) fn known_prefix(s: &[u8]) -> Prefix {
+        // One 8-byte load and two compares instead of two case-insensitive
+        // byte loops. OR-ing 0x20 lowercases a letter, and maps no other
+        // byte onto `h`, `t`, `p` or `s` (each has only its two cases), so
+        // the letters compare exactly in any case; `:` and `/` compare as
+        // they are.
+        const HTTP: u64 = u64::from_le_bytes(*b"http://\0");
+        const HTTPS: u64 = u64::from_le_bytes(*b"https://");
+        if let Some(first) = s.first_chunk::<8>() {
+            let x = u64::from_le_bytes(*first);
+            if (x | 0x0000_0000_2020_2020) & 0x00ff_ffff_ffff_ffff == HTTP {
+                return Prefix::Http;
             }
+            if x | 0x0000_0020_2020_2020 == HTTPS {
+                return Prefix::Https;
+            }
+            return Prefix::None;
         }
-        Ok(Prefix::None)
+        if s.eq_ignore_ascii_case(b"http://") {
+            return Prefix::Http;
+        }
+        Prefix::None
+    }
+
+    /// Given where an authority scan of all of `s` stopped (`end`: its first
+    /// `/`, `?` or `#`, or the end), whether `s` starts with another scheme
+    /// and `://`: `Some(n)` for a scheme of `n` bytes. `http` finds it with
+    /// a scan of its own (the scheme ends at its first byte that is not a
+    /// scheme character, which must be `:` followed by `//`, in a target
+    /// longer than 3 bytes); here it comes from the scan the authority needs
+    /// anyway: scheme characters are plain authority characters, so a
+    /// `scheme://` prefix stops the authority scan just after its `:`.
+    #[inline]
+    pub(super) fn other_prefix(s: &[u8], end: usize) -> Result<Option<usize>, InvalidUri> {
+        if s.len() <= 3 || end == 0 || end == s.len() || s[end - 1] != b':' {
+            return Ok(None);
+        }
+        if !s[end..].starts_with(b"//") {
+            return Ok(None);
+        }
+        let n = end - 1;
+        if !s[..n].iter().all(|&b| scheme_byte(b) == 1) {
+            return Ok(None);
+        }
+        if n > MAX_SCHEME_LEN {
+            return Err(ErrorKind::SchemeTooLong.into());
+        }
+        Ok(Some(n))
     }
 
     /// A scheme from text of a scheme alone.

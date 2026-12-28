@@ -15,15 +15,18 @@ pub struct InvalidStatusCode {
     _priv: (),
 }
 
-/// Every code 100–999 as three ASCII digits, end to end, for `as_str`.
-const DIGITS: [u8; 2700] = {
-    let mut out = [0u8; 2700];
+/// Every code 100–999 as three ASCII digits, for `as_str`, at index
+/// `code - 100`. 1,024 entries (the last 124 unused) so that an index masked
+/// with 1023 is provably in bounds: no check where `http` uses `unsafe`.
+static DIGITS: [[u8; 3]; 1024] = {
+    let mut out = [*b"000"; 1024];
     let mut code = 100;
     while code < 1000 {
-        let at = (code - 100) * 3;
-        out[at] = b'0' + (code / 100) as u8;
-        out[at + 1] = b'0' + (code / 10 % 10) as u8;
-        out[at + 2] = b'0' + (code % 10) as u8;
+        out[code - 100] = [
+            b'0' + (code / 100) as u8,
+            b'0' + (code / 10 % 10) as u8,
+            b'0' + (code % 10) as u8,
+        ];
         code += 1;
     }
     out
@@ -64,9 +67,10 @@ impl StatusCode {
     /// The code as three digits.
     #[inline]
     pub fn as_str(&self) -> &str {
-        let at = usize::from(self.0.get() - 100) * 3;
-        // Digits only; `at + 3` is within the table for 100..=999.
-        crate::ascii_str(&DIGITS[at..at + 3])
+        // 0..=899 for a code of 100..=999; the mask changes nothing but
+        // proves the index in bounds.
+        let at = usize::from(self.0.get() - 100) & 1023;
+        crate::ascii_str(&DIGITS[at])
     }
 
     /// The registered reason phrase, if the code is registered.
