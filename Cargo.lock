@@ -3079,6 +3079,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wafi-inspect"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "serde",
+ "wafi-common",
+ "wafi-modsec",
+]
+
+[[package]]
 name = "wafi-llm"
 version = "0.1.0"
 dependencies = [

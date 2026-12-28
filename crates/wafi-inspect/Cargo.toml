@@ -1,0 +1,17 @@
+[package]
+name = "wafi-inspect"
+description = "WaFi's inspection layer: a request analysis IR parsed once and shared by stages, the stage interface, cascades and streaming (docs/performance-architecture.md §4)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wafi-common.workspace = true
+bytes.workspace = true
+serde.workspace = true
+flate2 = "1"
+
+[dev-dependencies]
+# The WAF engine whose request model src/v3 is, for tests/differential.rs.
+wafi-modsec = { path = "../wafi-modsec" }
