@@ -10,7 +10,7 @@
 # for it by name; SOAK_ENGINES, "wafi nginx" by default) and comparators (WAFs
 # without the CRS, proxies/comparators.sh, installed with docker on the proxy:
 # GoTestWAF, BlazeHTTP, evasion and the datasets through COMPARATORS,
-# "openappsec-waf" by default; ask for it by name, after the
+# "openappsec-waf safeline-waf" by default; ask for it by name, after the
 # performance scenarios, as it leaves the docker daemon on the proxy). MOCK: the
 # wafi-mock-llm binary (default ~/wafi-work/verify/build-sea/bin/eval/).
 # PLAIN and WAF override the engine lists ("wafi nginx" ...).
@@ -54,7 +54,7 @@ results_of() {
 }
 lines() { [ -f "$1" ] && wc -l < "$1" || echo 0; }
 read -r -a SOAK <<< "${SOAK_ENGINES:-wafi nginx}"
-read -r -a CMP <<< "${COMPARATORS:-openappsec-waf}"
+read -r -a CMP <<< "${COMPARATORS:-openappsec-waf safeline-waf}"
 for engine in "${CMP[@]}"; do validate_name "$engine" engine; done
 for engine in "${SOAK[@]}"; do validate_name "$engine" engine; done
 failed=0 partial=0

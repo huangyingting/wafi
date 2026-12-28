@@ -42,7 +42,8 @@ if [ "$1" = remove ]; then
     for d in /opt/bench/openappsec /opt/bench/safeline; do
       [ -f \$d/docker-compose.yaml ] && (cd \$d && docker compose down --rmi all -v) || true
     done
-    rm -rf /opt/bench/openappsec /opt/bench/safeline /etc/bench/ext/openappsec-waf.* /etc/bench/ext/safeline-waf.*"'
+    rm -rf /opt/bench/openappsec /opt/bench/safeline /etc/bench/ext/openappsec-waf.* /etc/bench/ext/safeline-*
+    rm -f /root/sl-admin /root/sl-install.log /root/sl-manager.py"'
   exit 0
 fi
 
@@ -160,5 +161,69 @@ cd $d && docker compose stop -t 5
 EOF
 chmod +x /etc/bench/ext/openappsec-waf.*
 docker image inspect --format '{{index .RepoDigests 0}}' "$OPENAPPSEC_AGENT" "$OPENAPPSEC_NGINX"
+/etc/bench/ext/openappsec-waf.stop
+
+# SafeLine CE, with the vendor's installer (it needs a terminal: given one
+# with script(1)), at SAFELINE_VERSION. The installer prints the admin
+# password; it stays on the proxy (/root, mode 600).
+sl=/opt/bench/safeline
+if [ ! -f $sl/docker-compose.yaml ]; then
+  curl -4fsSL -o /root/sl-manager.py https://waf-ce.chaitin.cn/release/latest/manager.py
+  sha256sum /root/sl-manager.py
+  rm -f /root/sl-in && mkfifo /root/sl-in
+  script -qfec "python3 /root/sl-manager.py --en --version $SAFELINE_VERSION" /root/sl-install.log < /root/sl-in > /dev/null &
+  pid=$!
+  exec 3> /root/sl-in
+  sleep 3; echo 1 >&3; sleep 5; echo $sl >&3
+  wait $pid; exec 3>&-; rm -f /root/sl-in
+  sed 's/\x1b\[[0-9;]*m//g' /root/sl-install.log | grep -a 'Initial password' | tail -1 | sed 's/.*：//' | tr -d '\r ' > /root/sl-admin
+  chmod 600 /root/sl-admin /root/sl-install.log
+  [ -s /root/sl-admin ] || { echo "SafeLine install failed: /root/sl-install.log" >&2; exit 1; }
+fi
+sha256sum $sl/docker-compose.yaml
+(cd $sl && docker compose start > /dev/null 2>&1)
+# The management API (v9): the password goes AES-CBC encrypted with the
+# server's key (/open/system/key) and a random IV, as its web UI sends it.
+cat > /etc/bench/ext/safeline-api <<'EOF'
+#!/usr/bin/env bash
+# safeline-api <method> <path> [json]: one call to SafeLine's management API.
+set -euo pipefail
+m=https://127.0.0.1:9443/api
+for _ in $(seq 60); do curl -skf $m/open/system/key > /dev/null && break; sleep 2; done
+key=$(curl -sk $m/open/system/key | jq -r .data)
+iv=$(openssl rand -hex 8)
+ct=$(printf %s "$(cat /root/sl-admin)" | openssl enc -aes-$(( ${#key} * 8 ))-cbc \
+  -K "$(printf %s "$key" | xxd -p | tr -d '\n')" -iv "$(printf %s "$iv" | xxd -p | tr -d '\n')" | xxd -p | tr -d '\n')
+pw=$( (printf %s "$iv"; printf %s "$ct" | xxd -r -p) | base64 -w0)
+csrf=$(curl -sk $m/open/auth/csrf | jq -r .data.csrf_token)
+jwt=$(curl -sk -X POST $m/open/auth/login -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg p "$pw" --arg c "$csrf" '{username: "admin", password: $p, csrf_token: $c}')" | jq -r .data.jwt)
+[ "$jwt" != null ] || { echo "SafeLine login failed" >&2; exit 1; }
+curl -sk -X "$1" -H "Authorization: Bearer $jwt" -H 'Content-Type: application/json' "$m/$2" ${3:+-d "$3"}
+EOF
+chmod 700 /etc/bench/ext/safeline-api
+# One site: every host name on :443 with the rig's certificate, to the
+# backend; the protection mode left at its default.
+if [ "$(/etc/bench/ext/safeline-api GET 'open/site?page=1&page_size=10' | jq .data.total)" = 0 ]; then
+  cert=$(/etc/bench/ext/safeline-api POST open/cert \
+    "$(jq -n --rawfile c /etc/bench/cert.pem --rawfile k /etc/bench/key.pem '{type: 2, manual: {crt: $c, key: $k}}')" | jq .data)
+  /etc/bench/ext/safeline-api POST open/site "$(jq -n --argjson cert "$cert" --arg up "http://$backend" \
+    '{server_names: ["*"], ports: ["443_ssl"], upstreams: [$up], cert_id: $cert, comment: "bench", type: 0,
+      load_balance: {balance_type: 1}}')" | jq -c .
+fi
+cat > /etc/bench/ext/safeline-waf.start <<EOF
+#!/usr/bin/env bash
+set -e
+cd $sl && docker compose start
+[ -z "\${CPUSET:-}" ] || docker update -q --cpuset-cpus "\$CPUSET" \$(docker ps -q -f name=^safeline-) > /dev/null
+/etc/bench/ext/ready
+EOF
+cat > /etc/bench/ext/safeline-waf.stop <<EOF
+#!/usr/bin/env bash
+[ -n "\$(docker ps -q -f name=^safeline-)" ] || exit 0
+cd $sl && docker compose stop -t 5
+EOF
+chmod +x /etc/bench/ext/safeline-waf.*
+/etc/bench/ext/safeline-waf.stop
 REMOTE
-echo "installed on $PROXY: openappsec-waf"
+echo "installed on $PROXY: openappsec-waf safeline-waf"
