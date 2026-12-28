@@ -94,7 +94,8 @@ WAFI_TEST_DATA=<dir> cargo test --release -p wafi-common --test 'ext_*'
 scripts/security-audit-tests.sh          # security-invariant and audit suites
 scripts/crs-conformance.sh               # OWASP CRS corpus, exact count gate
 (cd tools/compare && cargo test --release)   # differential tests
-fuzz/run.sh 60                           # every fuzz target, a minute each
+fuzz/run.sh 60                           # fuzz/'s targets, a minute each
+(cd crates/wafi-http/fuzz && cargo +nightly fuzz run <target>)   # HTTP/1.1, HTTP/2 codecs
 ```
 
 - `crates/wafi-modsec/tests/data/*.known` are ratchets: known failure
@@ -134,3 +135,5 @@ Add to these when a lesson recurs.
 most of all (each names the build and date it measured). Check a claim
 against the code before relying on it, and update the documents as you
 work: when a change makes a statement wrong, fix it in the same commit.
+When you rename or move a file, module, crate, setting or command, search
+`docs/` and the READMEs for the old name.
