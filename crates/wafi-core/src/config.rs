@@ -1371,6 +1371,20 @@ pub struct Edge {
     /// Sessions kept for resumption by session ID (TLS 1.2, and TLS 1.3
     /// with tickets off); 0 keeps none.
     pub tls_session_cache: usize,
+    /// TLS 1.3 session tickets sent after each handshake (1–8; rustls's
+    /// default is 2). Each costs a key derivation and an encryption; one
+    /// suffices for a client that reconnects one connection at a time, more
+    /// let a client open several resumed connections at once.
+    pub tls_tickets_per_connection: usize,
+    /// Choose AES-128-GCM over AES-256-GCM when the client offers both
+    /// (with TLS 1.3, AES-128-GCM's key schedule is SHA-256, which CPUs
+    /// accelerate, instead of SHA-384), unless the client's first choice is
+    /// ChaCha20-Poly1305 (a device without AES instructions), whose order is
+    /// then kept. Both suites are in every safe default set; false keeps the
+    /// client's order always (for a policy requiring AES-256). Default true:
+    /// a new connection from an OpenSSL client (AES-256 first) costs 14% less
+    /// CPU (2026-12-28, docs/gateway.md).
+    pub tls_prefer_aes128: bool,
     /// Close connections whose client has not taken response data for this
     /// long (slow-read attacks hold upstream connections otherwise).
     pub send_timeout_ms: u64,
@@ -1421,6 +1435,8 @@ impl Default for Edge {
             max_decompression_ratio: crate::coding::DEFAULT_MAX_RATIO,
             tls_session_tickets: true,
             tls_session_cache: 10_000,
+            tls_tickets_per_connection: 2,
+            tls_prefer_aes128: true,
             send_timeout_ms: 60_000,
             websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),
@@ -1723,6 +1739,10 @@ impl Config {
         ensure!(
             self.circuit.max_ejection_percent <= 100,
             "circuit.max_ejection_percent must be 0..=100"
+        );
+        ensure!(
+            (1..=8).contains(&self.edge.tls_tickets_per_connection),
+            "edge.tls_tickets_per_connection must be 1 to 8 (edge.tls_session_tickets = false turns tickets off)"
         );
         ensure!(
             self.edge.rss_soft_limit_bytes == 0
