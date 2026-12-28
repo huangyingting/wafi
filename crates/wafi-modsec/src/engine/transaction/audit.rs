@@ -37,6 +37,7 @@ fn operator_name(name: OperatorName) -> String {
         OperatorName::StreQ => "StrEq".into(),
         OperatorName::DetectSqli => "DetectSQLi".into(),
         OperatorName::DetectXss => "DetectXSS".into(),
+        OperatorName::DetectSqli2 => "DetectSQLi2".into(),
         OperatorName::ValidateDtd => "ValidateDTD".into(),
         OperatorName::VerifyCc => "VerifyCC".into(),
         OperatorName::VerifySsn => "VerifySSN".into(),

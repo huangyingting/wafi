@@ -7,7 +7,49 @@
 //! `1%a0OR%a01=1`, where 0xA0 is a separator).
 
 use super::traits::{Operator, OperatorResult};
+use crate::error::{Error, Result};
 use crate::libinjection;
+use wafi_semantic::Tier;
+
+/// WaFi: SQL injection by context and grammar (`@detectSQLi2`), matching a
+/// finding at or above the argument's risk tier (`medium` when empty).
+pub struct DetectSqli2Operator {
+    tier: Tier,
+}
+
+impl DetectSqli2Operator {
+    /// `argument` is `low`, `medium`, `high` or empty.
+    pub fn new(argument: &str) -> Result<Self> {
+        let tier = match argument.trim() {
+            "low" => Tier::Low,
+            "" | "medium" => Tier::Medium,
+            "high" => Tier::High,
+            other => {
+                return Err(Error::Config {
+                    message: format!(
+                        "invalid @detectSQLi2 tier '{other}': expected low, medium or high"
+                    ),
+                });
+            }
+        };
+        Ok(Self { tier })
+    }
+}
+
+impl Operator for DetectSqli2Operator {
+    fn execute(&self, value: &str) -> OperatorResult {
+        match wafi_semantic::sql::detect(&crate::bytes::request_bytes(value)) {
+            Some(finding) if finding.tier >= self.tier => {
+                OperatorResult::matched(finding.construct.to_string())
+            }
+            _ => OperatorResult::no_match(),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "detectSQLi2"
+    }
+}
 
 /// SQL injection detection operator (@detectSQLi).
 pub struct DetectSqliOperator;

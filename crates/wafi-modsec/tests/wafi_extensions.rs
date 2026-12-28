@@ -153,3 +153,30 @@ fn directive_values_are_checked() {
         assert!(ModSecurity::from_string(good).is_ok(), "{good}");
     }
 }
+
+#[test]
+fn detect_sqli2_matches_by_tier_and_captures_the_construct() {
+    let rules = r#"
+        SecRule ARGS:q "@detectSQLi2" "id:1,phase:2,pass,log,capture,setvar:tx.construct=%{tx.0}"
+        SecRule ARGS:q "@detectSQLi2 high" "id:2,phase:2,pass,log"
+        SecRule ARGS:q "@detectSQLi2 low" "id:3,phase:2,pass,log"
+        SecRule TX:construct "@streq sql.union_select" "id:4,phase:2,pass,log"
+    "#;
+    let matched = |q: &str| run(rules, Some("application/x-www-form-urlencoded"), q);
+
+    let union = matched("q=-1+union+select+1,2");
+    assert!(
+        ["1", "2", "3", "4"].iter().all(|id| has(&union, id)),
+        "{union:?}"
+    );
+    // A fragment: the default tier takes it, `high` does not.
+    let fragment = matched("q=admin'--");
+    assert!(has(&fragment, "1") && !has(&fragment, "2") && has(&fragment, "3"));
+    let low = matched("q=x'+or+'a");
+    assert!(!has(&low, "1") && has(&low, "3"), "{low:?}");
+    assert!(matched("q=O'Reilly+and+sons").is_empty());
+    // A byte that is not UTF-8 reaches the analyser as itself: 0xA0 separates.
+    assert!(has(&matched("q=1%a0OR%a01=1"), "1"));
+
+    assert!(ModSecurity::from_string(r#"SecRule ARGS "@detectSQLi2 loud" "id:9,pass""#).is_err());
+}

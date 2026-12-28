@@ -93,6 +93,9 @@ pub enum OperatorName {
     DetectSqli,
     /// Detect XSS.
     DetectXss,
+    /// WaFi: SQL injection by grammar (`@detectSQLi2 [low|medium|high]`,
+    /// docs/waf-semantic-engine.md).
+    DetectSqli2,
 
     // Validation
     /// Validate URL encoding.
@@ -179,6 +182,7 @@ fn operator_named(name: &str) -> Option<OperatorName> {
         "le" => Some(OperatorName::Le),
         "detectsqli" => Some(OperatorName::DetectSqli),
         "detectxss" => Some(OperatorName::DetectXss),
+        "detectsqli2" => Some(OperatorName::DetectSqli2),
         "validateurlencoding" => Some(OperatorName::ValidateUrlEncoding),
         "validateutf8encoding" => Some(OperatorName::ValidateUtf8Encoding),
         "validatebyterange" => Some(OperatorName::ValidateByteRange),
@@ -235,6 +239,7 @@ impl OperatorName {
             self,
             Self::DetectSqli
                 | Self::DetectXss
+                | Self::DetectSqli2
                 | Self::ValidateUrlEncoding
                 | Self::ValidateUtf8Encoding
                 | Self::NoMatch

@@ -18,7 +18,7 @@ mod verify;
 pub use crate::bytes::Profile;
 pub use comparison::{BeginsWithOperator, ContainsOperator, EndsWithOperator, StreqOperator};
 pub use comparison::{EqOperator, GeOperator, GtOperator, LeOperator, LtOperator};
-pub use detection::{DetectSqliOperator, DetectXssOperator};
+pub use detection::{DetectSqli2Operator, DetectSqliOperator, DetectXssOperator};
 pub(crate) use geo::geo_lookup;
 pub use network::{IpMatchOperator, RblOperator};
 pub use pattern::{PmOperator, RxOperator};
@@ -71,6 +71,7 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::Le => Ok(Arc::new(LeOperator::new(argument))),
         OperatorName::DetectSqli => Ok(Arc::new(DetectSqliOperator)),
         OperatorName::DetectXss => Ok(Arc::new(DetectXssOperator)),
+        OperatorName::DetectSqli2 => Ok(Arc::new(DetectSqli2Operator::new(argument)?)),
         OperatorName::ValidateUrlEncoding => Ok(Arc::new(ValidateUrlEncodingOperator)),
         OperatorName::ValidateUtf8Encoding => Ok(Arc::new(ValidateUtf8EncodingOperator)),
         OperatorName::IpMatch => Ok(Arc::new(
