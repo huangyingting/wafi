@@ -617,7 +617,14 @@ impl Acme {
 /// roots, or only the CA in `ca_file` (a test CA such as Pebble's); no
 /// redirects, as the ACME protocol has none; a timeout.
 fn acme_http(ca_file: Option<&std::path::Path>) -> anyhow::Result<wafi_http::client::Client> {
+    // RFC 8555 §6.1: ACME clients MUST send a User-Agent (CAs refuse requests
+    // without one).
     let builder = wafi_http::client::Client::builder()
+        .user_agent(concat!(
+            "wafi-gateway/",
+            env!("CARGO_PKG_VERSION"),
+            " (ACME)"
+        ))
         .redirect(wafi_http::client::Redirect::none())
         .timeout(Duration::from_secs(30));
     let builder = match ca_file {
@@ -1302,6 +1309,17 @@ mod issuance_tests {
     async fn handle(ca: Arc<Mutex<Ca>>, req: wafi_http::router::Request) -> Reply {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
+        // RFC 8555 §6.1: every request carries a User-Agent; Pebble and
+        // Boulder refuse one without (found by scripts/acme-pebble-check.sh).
+        let agent = req
+            .headers()
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            agent.starts_with("wafi-gateway/"),
+            "User-Agent {agent:?} on {path}"
+        );
         let body = http_body_util::BodyExt::collect(req.into_body())
             .await
             .unwrap()

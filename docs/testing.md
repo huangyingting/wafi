@@ -98,8 +98,14 @@ replaced `instant-acme`) is tested without a network:
   the chain; the certificate must then serve, and a second instance must
   reuse the stored account. A wrong answer must fail with the CA's reasons.
 
-Against a real CA, point `[tls] directory_url` (and `directory_ca_file`)
-at Pebble, Let's Encrypt's test CA; that run is manual today.
+Against a real CA: `scripts/acme-pebble-check.sh` (needs docker) runs
+Pebble, Let's Encrypt's test CA, with pebble-challtestsrv answering DNS, so
+every challenge is really validated: tls-alpn-01, http-01, dns-01 with a
+wildcard, on-demand issuance (allow list, ask service, refusal) and the
+certificate cache across restarts. All pass with WaFi's own ACME client
+(2026-12-28). Its first run found that the client sent no `User-Agent`,
+which RFC 8555 §6.1 requires and Pebble enforces; the fake CA above now
+asserts it.
 
 ### Known bugs and deliberate deviations
 
