@@ -996,6 +996,11 @@ impl PolicyFile {
 }
 
 impl Policy {
+    /// Whether the site's responses are inspected (`inspect_responses`).
+    pub fn inspects_responses(&self, site: &str) -> bool {
+        self.sites.get(site).is_some_and(|s| s.inspect_responses)
+    }
+
     /// Parse a policy file. Sections of installed modules are set aside
     /// for them; any other unknown section is an error.
     pub fn parse(text: &str) -> anyhow::Result<PolicyFile> {

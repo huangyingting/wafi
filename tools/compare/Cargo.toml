@@ -163,3 +163,7 @@ harness = false
 [[bench]]
 name = "runtime"
 harness = false
+
+[[bench]]
+name = "waf_response"
+harness = false

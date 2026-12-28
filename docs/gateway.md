@@ -1161,6 +1161,14 @@ fail_open = false                      # uploads are refused (503) while clamd i
 Schema failures return 400 with the first errors; WebSocket violations
 close the connection with 1008 (policy), 1003 (binary) or 1009 (size).
 
+Response inspection goes on with the request's own WAF transaction, kept
+from the request phases: phases 3 and 4 run after them without evaluating
+the request line, headers or body a second time (with the full CRS, a
+small GET and its response cost 37% fewer instructions, a small JSON POST
+41% fewer; `tools/compare` bench `waf_response`, #138). Where no
+transaction was kept (the head changed on the way, or the rules were
+reloaded in between) the request is evaluated again first, as before.
+
 ### LLM protection
 
 These sections go in the **security policy file** (`[security]

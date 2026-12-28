@@ -2244,7 +2244,13 @@ async fn handle_inner(
                             &app,
                             waf,
                             mode,
-                            (&ctx, &head, &request_body, &parts.uri),
+                            (
+                                &ctx,
+                                &head,
+                                &request_body,
+                                &parts.uri,
+                                parts.extensions.get::<crate::waf::PendingHead>(),
+                            ),
                             code.as_u16(),
                             &headers,
                             crate::upstream_pool::into_axum_body(response_body),
@@ -2872,14 +2878,20 @@ async fn inspect_response(
     app: &App,
     waf: &Arc<crate::waf::Waf>,
     mode: WafMode,
-    request: (&RequestContext, &RequestHead<'_>, &Bytes, &http::Uri),
+    request: (
+        &RequestContext,
+        &RequestHead<'_>,
+        &Bytes,
+        &http::Uri,
+        Option<&crate::waf::PendingHead>,
+    ),
     status_code: u16,
     headers: &HeaderMap,
     response: Body,
     limit: usize,
 ) -> Result<Body, crate::security::Denial> {
     use wafi_common::future::StreamExt;
-    let (ctx, head, request_body, uri) = request;
+    let (ctx, head, request_body, uri, pending) = request;
     let mut stream = response.into_data_stream();
     let mut prefix = bytes::BytesMut::new();
     let mut complete = false;
@@ -2966,6 +2978,7 @@ async fn inspect_response(
             status_code,
             waf_headers,
             &inspected_resp_body,
+            pending,
             &waf_offload(app, ctx.ip),
         )
         .await
@@ -3218,7 +3231,13 @@ async fn websocket(
                         &app,
                         waf,
                         mode,
-                        (ctx, &head, &empty_body, req.uri()),
+                        (
+                            ctx,
+                            &head,
+                            &empty_body,
+                            req.uri(),
+                            req.extensions().get::<crate::waf::PendingHead>(),
+                        ),
                         code.as_u16(),
                         &resp_headers,
                         stream_body,

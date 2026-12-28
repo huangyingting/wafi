@@ -83,11 +83,17 @@ pub struct Waf {
 
 /// Phase 1 of a request whose body is inspected later
 /// ([`Waf::check_head_keeping`]), so that the body phase goes on with it
-/// rather than evaluating the head again ([`Waf::check_body_after`]). Kept in
-/// the request's extensions: it belongs to that request alone, and is
-/// dropped with it when no body phase runs.
+/// rather than evaluating the head again ([`Waf::check_body_after`]); once
+/// the body phase has run, the same transaction waits for the response
+/// phases ([`Waf::check_response`]), which then neither replay phases 1 and
+/// 2 nor parse the request body again. Kept in the request's extensions: it
+/// belongs to that request alone, and is dropped with it.
 #[derive(Clone)]
-pub struct PendingHead(Arc<Mutex<Option<(u64, wafi_modsec::engine::Transaction)>>>);
+pub struct PendingHead(Arc<Mutex<Option<Kept>>>);
+
+/// A request's transaction kept between phases: the head's fingerprint, the
+/// transaction, and whether phase 2 (the body) has run on it.
+type Kept = (u64, wafi_modsec::engine::Transaction, bool);
 
 /// Snapshot of the unmodified client wire headers preserved across ingress
 /// `Connection`-nominated header stripping so deferred WAF Phase 2
@@ -376,7 +382,7 @@ impl Waf {
         match self.transaction(head) {
             Ok(tx) => {
                 let verdict = Self::verdict(&tx);
-                let kept = (head_fingerprint(head), tx);
+                let kept = (head_fingerprint(head), tx, false);
                 (verdict, PendingHead(Arc::new(Mutex::new(Some(kept)))))
             }
             Err(e) => {
@@ -384,6 +390,15 @@ impl Waf {
                 (None, PendingHead(Arc::default()))
             }
         }
+    }
+
+    /// [`check_body`](Self::check_body) of a request without a body, keeping
+    /// the transaction for the response phases
+    /// ([`check_response`](Self::check_response)).
+    pub fn check_body_keeping(&self, head: &RequestHead<'_>) -> (Option<Verdict>, PendingHead) {
+        let (verdict, pending) = self.check_head_keeping(head);
+        let verdict = verdict.or_else(|| self.check_body_after(head, b"", Some(&pending)));
+        (verdict, pending)
     }
 
     /// [`check_body`](Self::check_body), going on with the transaction phase
@@ -395,13 +410,9 @@ impl Waf {
         body: &[u8],
         pending: Option<&PendingHead>,
     ) -> Option<Verdict> {
-        let kept = pending
-            .and_then(|pending| pending.0.lock().ok()?.take())
-            .filter(|(fingerprint, tx)| {
-                *fingerprint == head_fingerprint(head)
-                    && std::ptr::eq(tx.ruleset(), self.engine.ruleset())
-            });
-        let Some((_, mut tx)) = kept else {
+        let fingerprint = head_fingerprint(head);
+        // A transaction past its body phase is not this one's to go on with.
+        let Some((mut tx, false)) = self.take_kept(pending, fingerprint) else {
             return self.check_body(head, body);
         };
         if let Some(v) = Self::verdict(&tx) {
@@ -411,7 +422,16 @@ impl Waf {
             .append_request_body(body)
             .and_then(|()| tx.process_request_body());
         match result {
-            Ok(()) => Self::verdict(&tx),
+            Ok(()) => {
+                let verdict = Self::verdict(&tx);
+                // For the response phases, should they run.
+                if let Some(pending) = pending
+                    && let Ok(mut slot) = pending.0.lock()
+                {
+                    *slot = Some((fingerprint, tx, true));
+                }
+                verdict
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "WAF could not evaluate request body");
                 None
@@ -419,10 +439,29 @@ impl Waf {
         }
     }
 
+    /// The transaction `pending` keeps for this request (same head, same
+    /// rules), and whether its body phase has run. Taken whatever it is: a
+    /// transaction serves one phase once.
+    fn take_kept(
+        &self,
+        pending: Option<&PendingHead>,
+        fingerprint: u64,
+    ) -> Option<(wafi_modsec::engine::Transaction, bool)> {
+        let (f, tx, body_done) = pending?.0.lock().ok()?.take()?;
+        (f == fingerprint && std::ptr::eq(tx.ruleset(), self.engine.ruleset()))
+            .then_some((tx, body_done))
+    }
+
     /// Response phases (3 and 4) for a request that was allowed: the request
     /// is replayed through phases 1 and 2 first so CRS state is initialised,
     /// then any inbound intervention is cleared so Phases 3 and 4 always run
     /// (even in Detect mode or when a Phase 1/2 rule matched).
+    ///
+    /// When `pending` keeps this request's transaction from the request
+    /// phases, the response phases go on with it: phases 1 and 2 are not run
+    /// again and the request body is not parsed again (the result is the
+    /// replay's: the same rules over the same request). Otherwise the
+    /// request is replayed.
     pub fn check_response(
         &self,
         head: &RequestHead<'_>,
@@ -430,11 +469,29 @@ impl Waf {
         status: u16,
         headers: &HeaderMap,
         body: &[u8],
+        pending: Option<&PendingHead>,
     ) -> Option<Verdict> {
-        let result = self.transaction(head).and_then(|mut tx| {
-            tx.append_request_body(request_body)
-                .map_err(|e| e.to_string())?;
-            tx.process_request_body().map_err(|e| e.to_string())?;
+        let kept = self
+            .take_kept(pending, head_fingerprint(head))
+            .map(|(mut tx, body_done)| {
+                if body_done {
+                    return Ok(tx);
+                }
+                // Phase 1 only (no body phase ran): phase 2 here.
+                tx.append_request_body(request_body)
+                    .and_then(|()| tx.process_request_body())
+                    .map(|()| tx)
+                    .map_err(|e| e.to_string())
+            });
+        let replayed = || {
+            self.transaction(head).and_then(|mut tx| {
+                tx.append_request_body(request_body)
+                    .map_err(|e| e.to_string())?;
+                tx.process_request_body().map_err(|e| e.to_string())?;
+                Ok(tx)
+            })
+        };
+        let result = kept.unwrap_or_else(replayed).and_then(|mut tx| {
             // The request was already judged and admitted on the way in; clear
             // any inbound intervention and record the baseline message/rule
             // counts so Phase 3/4 rules always evaluate and report cleanly.
@@ -520,22 +577,31 @@ impl Waf {
         status: u16,
         headers: &HeaderMap,
         body: &[u8],
+        pending: Option<&PendingHead>,
         offload: &crate::compute::Offload,
     ) -> Result<Option<Verdict>, crate::compute::Busy> {
         let len = request_body.len() + body.len();
         if offload.runs_inline(len) {
-            return Ok(self.check_response(head, request_body, status, headers, body));
+            return Ok(self.check_response(head, request_body, status, headers, body, pending));
         }
-        let (waf, head, request_body, headers, body) = (
+        let (waf, head, request_body, headers, body, pending) = (
             Arc::clone(self),
             OwnedHead::of(head),
             bytes::Bytes::copy_from_slice(request_body),
             headers.clone(),
             bytes::Bytes::copy_from_slice(body),
+            pending.cloned(),
         );
         offload
             .run(len, move || {
-                waf.check_response(&head.head(), &request_body, status, &headers, &body)
+                waf.check_response(
+                    &head.head(),
+                    &request_body,
+                    status,
+                    &headers,
+                    &body,
+                    pending.as_ref(),
+                )
             })
             .await
     }
@@ -870,9 +936,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(kept, inline);
-            let response_inline = waf.check_response(&head, body, 200, &h, b"{}");
+            let response_inline = waf.check_response(&head, body, 200, &h, b"{}", None);
             let response = waf
-                .check_response_offloaded(&head, body, 200, &h, b"{}", &pool)
+                .check_response_offloaded(&head, body, 200, &h, b"{}", None, &pool)
                 .await
                 .unwrap();
             assert_eq!(response, response_inline);
@@ -890,8 +956,15 @@ mod tests {
     ) -> (Option<Verdict>, Option<Verdict>, Option<Verdict>) {
         let (first, pending) = waf.check_head_keeping(head);
         let kept = waf.check_body_after(head, body, Some(&pending));
-        // Taken: a second body phase cannot go on from it.
-        assert!(pending.0.lock().unwrap().is_none());
+        // Past its body phase: a second body phase cannot go on from it.
+        assert!(
+            pending
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|(_, _, body_done)| *body_done)
+        );
         (first, kept, waf.check_body(head, body))
     }
 
@@ -995,6 +1068,7 @@ mod tests {
                 200,
                 &resp_h,
                 b"oops SECRET_STACK_TRACE",
+                None,
             )
             .expect("Phase 4 outbound rule must trigger");
         assert_eq!(v.status, 500);
@@ -1002,9 +1076,95 @@ mod tests {
 
         // And a clean response must return None (NOT re-report the inbound rule 1001).
         assert_eq!(
-            waf.check_response(&req_head, b"q=attack", 200, &resp_h, b"all good"),
+            waf.check_response(&req_head, b"q=attack", 200, &resp_h, b"all good", None),
             None
         );
+    }
+
+    #[test]
+    fn a_kept_transaction_judges_the_response_as_a_replay_does() {
+        // Rules in every phase, and a score set in phase 2 that a phase 4
+        // rule reads: going on with the request's transaction must give what
+        // replaying the request does.
+        let rules = wafi_common::scratch::Scratch::file("wafi-kept-resp", "conf");
+        std::fs::write(
+            &rules,
+            "SecRuleEngine On\n\
+             SecRequestBodyAccess On\n\
+             SecResponseBodyAccess On\n\
+             SecResponseBodyMimeType text/plain\n\
+             SecRule REQUEST_HEADERS:X-Bad \"@streq 1\" \"id:920100,phase:1,deny,status:403,severity:'CRITICAL'\"\n\
+             SecRule ARGS:q \"@contains attack\" \"id:942100,phase:2,deny,status:403,severity:'CRITICAL'\"\n\
+             SecRule ARGS:q \"@contains watch\" \"id:13,phase:2,pass,nolog,setvar:tx.watch=1\"\n\
+             SecRule RESPONSE_HEADERS:X-Leak \"@streq 1\" \"id:950100,phase:3,deny,status:502,severity:'CRITICAL'\"\n\
+             SecRule TX:watch \"@eq 1\" \"id:951100,phase:4,chain,deny,status:500,severity:'CRITICAL'\"\n\
+             SecRule RESPONSE_BODY \"@contains secret\" \"\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig {
+            mode: WafMode::Block,
+            rules: vec![rules.to_path_buf()],
+        })
+        .unwrap()
+        .unwrap();
+        std::fs::remove_file(&rules).unwrap();
+        let form = ("content-type", "application/x-www-form-urlencoded");
+        let mut seen = std::collections::HashSet::new();
+        for bad_header in [false, true] {
+            let h = if bad_header {
+                headers(&[form, ("x-bad", "1")])
+            } else {
+                headers(&[form])
+            };
+            for (method, body) in [
+                ("GET", &b""[..]),
+                ("POST", b"q=books"),
+                ("POST", b"q=attack"),
+                ("POST", b"q=watch"),
+            ] {
+                let req = head(method, "/p", &h);
+                for (leak, resp_body) in
+                    [(false, &b"fine"[..]), (false, b"a secret"), (true, b"fine")]
+                {
+                    let rh = if leak {
+                        headers(&[("content-type", "text/plain"), ("x-leak", "1")])
+                    } else {
+                        headers(&[("content-type", "text/plain")])
+                    };
+                    let replayed = waf.check_response(&req, body, 200, &rh, resp_body, None);
+                    seen.insert(replayed.as_ref().map(|v| v.rules.clone()));
+                    // Phase 1 kept, the body phase run on it, then the response.
+                    let (_, pending) = waf.check_head_keeping(&req);
+                    waf.check_body_after(&req, body, Some(&pending));
+                    let kept = waf.check_response(&req, body, 200, &rh, resp_body, Some(&pending));
+                    assert_eq!(kept, replayed, "{method} {body:?} {bad_header} {leak}");
+                    assert!(pending.0.lock().unwrap().is_none(), "taken");
+                    // Phase 1 kept, no body phase: the response check runs it.
+                    let (_, pending) = waf.check_head_keeping(&req);
+                    let kept = waf.check_response(&req, body, 200, &rh, resp_body, Some(&pending));
+                    assert_eq!(kept, replayed);
+                    if body.is_empty() {
+                        let (_, pending) = waf.check_body_keeping(&req);
+                        let kept =
+                            waf.check_response(&req, body, 200, &rh, resp_body, Some(&pending));
+                        assert_eq!(kept, replayed);
+                    }
+                    // Another request's transaction is not used.
+                    let other = head(method, "/other", &h);
+                    let (_, pending) = waf.check_body_keeping(&other);
+                    let kept = waf.check_response(&req, body, 200, &rh, resp_body, Some(&pending));
+                    assert_eq!(kept, replayed);
+                }
+            }
+        }
+        // Every rule of the response phases was reached.
+        for rule in ["950100", "951100"] {
+            assert!(
+                seen.iter().flatten().any(|r| r.iter().any(|id| id == rule)),
+                "{rule}: {seen:?}"
+            );
+        }
+        assert!(seen.contains(&None));
     }
 
     #[test]

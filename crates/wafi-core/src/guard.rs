@@ -600,11 +600,22 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
             authority: req.uri().authority().map(|a| a.as_str()),
             peer: SocketAddr::new(ip, peer.port()),
         };
-        if let Some(verdict) = waf.check_body(&head, b"") {
+        // Kept for the response phases where they run, which then go on
+        // with it.
+        let (verdict, kept) = if policy.inspects_responses(&site.name) {
+            let (verdict, kept) = waf.check_body_keeping(&head);
+            (verdict, Some(kept))
+        } else {
+            (waf.check_body(&head, b""), None)
+        };
+        if let Some(verdict) = verdict {
             // The full guard takes this request's budget itself.
             app.ip_limiter.refund(ip);
             req.extensions_mut().insert(WafVerdictFromFastPath(verdict));
             return FastGuard::Slow(req);
+        }
+        if let Some(kept) = kept {
+            req.extensions_mut().insert(kept);
         }
     }
 
@@ -1197,6 +1208,14 @@ async fn guarded_inner(
             let (verdict, head) = waf.check_head_keeping(&head);
             pending = Some(head);
             verdict
+        } else if site
+            .as_ref()
+            .is_some_and(|s| policy.inspects_responses(&s.name))
+        {
+            // Kept for the response phases, which then go on with it.
+            let (verdict, kept) = waf.check_body_keeping(&head);
+            pending = Some(kept);
+            verdict
         } else {
             waf.check_body(&head, b"")
         };
@@ -1222,9 +1241,9 @@ async fn guarded_inner(
             // Only the head was inspected: the handler owes the body phase,
             // which goes on with phase 1 (`Waf::check_body_after`).
             req.extensions_mut().insert(WafBodyPending);
-            if let Some(pending) = pending {
-                req.extensions_mut().insert(pending);
-            }
+        }
+        if let Some(pending) = pending {
+            req.extensions_mut().insert(pending);
         }
     }
 
