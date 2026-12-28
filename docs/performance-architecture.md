@@ -215,6 +215,76 @@ What did not work, measured on the way:
 - **A condition variable for sleeping:** 551 µs, with wake-ups serialised on
   its mutex.
 
+### 8.1 Callers moved onto the pool (2026-12-28)
+
+`wafi-core/src/compute.rs` holds one `ComputePool` per process, configured
+by `[edge] compute_threads`, `compute_max_jobs` and
+`compute_key_floor_bytes` (docs/gateway.md). It replaces `waf_pool`.
+
+- **Modules:**
+  - `waf`: request and response bodies, WebSocket messages, and the LLM
+    proxy's prompts;
+  - `decode`: Content-Encoding;
+  - `check`: JSON Schema and API-description checks.
+- **Placement is unchanged:** `edge.waf_offload_bytes`, and decoding always
+  runs off the core.
+- **Fairness:** jobs are interactive and keyed by the client address. A
+  client over its share while others wait is refused like a full pool:
+  503 in block mode, passed in detect mode.
+- **Refusal counts:** the edge counts the requests its HTTP servers refuse,
+  by kind, in `rejected_total{reason="http_<kind>"}`, with one label set
+  for HTTP/1.1, /2 and /3.
+
+Measured before (189c2db) and after.
+
+Instructions per request (callgrind, build VM):
+
+| Mode | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| plain | 48,862 | 48,831 | −0.06% |
+| waf-get | 537,547 | 537,971 | +0.08% |
+| waf-sites | 571,027 | 575,962 | +0.86% |
+| waf-large (a 19 KB form, inspected off the core) | 18,038,675 | 18,008,998 | −0.16% |
+
+Rig 4 (D4s_v5), the same binary build with only the migration differing:
+
+| Scenario | Before | After |
+| --- | ---: | ---: |
+| SLO capacity with the WAF, p99 ≤ 50 ms | 6,163/s | 7,703/s |
+| small requests' p99 alone, beside large bodies (HOL) | 2.66, 2.81 ms | 2.57, 2.84 ms |
+| exhaust: legitimate requests served (all 7 attacks) | 100/s, 0 failed | 100/s, 0 failed |
+| exhaust: legitimate p99, deep-json, many-cookies | 9.6, 15.8 ms | 11.2, 17.3 ms |
+| LLM streams: TTFT p99 at 100 and 1,000 streams | 56.7, 91.8 ms | 59.3, 86.5 ms |
+
+- The SLO step up is one step of the rate grid. A single run on one rig
+  does not establish an improvement; it does rule out a regression.
+- The deep-json and many-cookies p99 move inside their run-to-run spread.
+  The 2026-12-28 scorecard had 9.1 and 12.3 ms.
+- The 4,000-stream LLM row fails on both, because the rig saturates (#121).
+
+**Not moved: the prompt-injection classifier.** Its queue
+(`wafi-llm/src/guard/injection_model.rs`) does three things the pool
+cannot, and moving it would change behaviour, so it stays:
+1. **It batches across requests.** Worker threads gather up to
+   `max_batch` texts and the model's token budget from the queue at the
+   moment a worker frees up, then score them in one pass. The pool runs
+   one job per submission.
+2. **It decides admission from its own workers.** It predicts the wait
+   from a moving average of the time per window, its backlog and its
+   `max_concurrency` workers. Over the timeout it throttles; it never
+   fails open.
+3. **Its capacity is dedicated.** On a shared pool, a flood of WAF work
+   would delay classifier batches past `timeout_ms`. With `fail_open =
+   true`, the default, prompts would then pass unchecked: a security
+   regression.
+
+What it would need before it can move:
+- a per-module reserved lane (minimum threads) in the pool;
+- a "gather batch" job type that drains a module queue;
+- the classifier's wait prediction fed from the pool's lane.
+
+Tracked in #138.
+
 ## 9. `wafi-inspect` (built, 2026-12-28)
 
 `crates/wafi-inspect`, a library; nothing calls it yet (§7 step 3 makes the
