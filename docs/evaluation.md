@@ -157,11 +157,15 @@ scripts/bench/eval/all.sh soak                    # the one-hour soak, wafi and 
 scripts/bench/eval/all.sh gotestwaf evasion       # some scenarios
 PLAIN="wafi nginx" WAF="wafi-waf nginx-waf" scripts/bench/eval/all.sh slo
 python3 scripts/bench/eval/report.py "$OUT"       # the scorecard again
-scripts/bench/eval/parallel.sh target/release/wafi-gateway   # everything but the soak on rigs 7 2 3 4 5 6 at once (about 1 hour)
-RIGS="4 5" scripts/bench/eval/parallel.sh <bin> h2spec tls   # some scenarios on some rigs
+scripts/bench/eval/parallel.sh target/release/wafi-gateway   # everything but the soak on six leased rigs at once (about 1 hour)
+NRIGS=2 scripts/bench/eval/parallel.sh <bin> h2spec tls      # some scenarios on two rigs
+RIGS="4 5" scripts/bench/eval/parallel.sh <bin> h2spec tls   # on rigs already held
 ```
 
-`parallel.sh` makes every rig of `RIGS` ready (starts it, installs the
+The rigs are a shared pool: `parallel.sh` leases `NRIGS` (6) with
+`~/wafi-work/ci/rig-lease.sh`, renews the leases while it runs and releases
+them when it ends, however it ends (`RIGS` instead names rigs the caller
+already holds). It makes every rig ready (starts it, installs the
 binary and the scripts, checks the slow upstream, a free :443 and the
 binary's hash; a rig that fails is left out), runs one calibration on each
 (nginx, HTTP/1.1, GET /1k, 256 connections; `calib.jsonl`), deals the

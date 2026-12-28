@@ -3,7 +3,7 @@
 # in groups, one group a rig, every group at the same time, then one
 # scorecard over all of them.
 #
-#   [RIGS="7 2 3 4 5 6"] [OUT=dir] parallel.sh <wafi-gateway binary> [scenario...]
+#   [NRIGS=6 | RIGS="n ..."] [OUT=dir] parallel.sh <wafi-gateway binary> [scenario...]
 #
 # Fairness: a scenario runs every engine on ONE rig (rigs on the same VM
 # size differ by up to about 20%), so its rows compare like with like; only
@@ -11,8 +11,13 @@
 # run (nginx, HTTP/1.1, 1 KiB, the same everywhere), recorded so the
 # scorecard can show the rigs' spread.
 #
+# Rigs are a shared pool: NRIGS of them (6) are leased with LEASE
+# (~/wafi-work/ci/rig-lease.sh; owner LEASE_OWNER), renewed while the run
+# lasts and released at the end, however it ends. RIGS="n ..." uses those
+# rigs as they are instead (the caller holds them).
+#
 # Steps:
-#   1. Every rig of RIGS is started (up.sh start) and made ready: setup.sh
+#   1. Every rig is started (up.sh start) and made ready: setup.sh
 #      installs the binary and the current scripts (proxy, backend, client),
 #      then the backend's slow upstream, a free :443 and the binary's hash
 #      are checked. A rig that cannot be made ready is left out.
@@ -23,19 +28,40 @@
 #      group's files are merged into $OUT (each scenario's from its own rig),
 #      with groups.json (scenario -> rig), calib.jsonl and status.jsonl, and
 #      report.py writes $OUT/scorecard.md.
-# STOP=1 deallocates every rig at the end. PLAIN and WAF are passed to all.sh.
+# STOP=1 deallocates every rig at the end (leased rigs are otherwise left to
+# the pool, which deallocates idle ones). PLAIN and WAF are passed to all.sh.
 set -uo pipefail
 EVAL=$(cd "$(dirname "$0")" && pwd)
 PROXIES_DIR=$(cd "$EVAL/../proxies" && pwd)
 BIN=${1:?usage: parallel.sh <wafi-gateway binary> [scenario...]}; shift
 [ -x "$BIN" ] || { echo "not an executable: $BIN" >&2; exit 2; }
-read -r -a RIGS <<< "${RIGS:-7 2 3 4 5 6}"
 SCENARIOS=("$@")
 [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo h2mix scale hol conns resume verdicts blazehttp gotestwaf paranoia
   evasion h2spec tls smuggle exhaust backend ops ruleupdate llm)
 OUT=${OUT:-$HOME/wafi-work/reports/eval/parallel-$(date -u +%Y%m%d-%H%M)}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+LEASE=${LEASE:-$HOME/wafi-work/ci/rig-lease.sh} LEASE_OWNER=${LEASE_OWNER:-eval-parallel-$$}
+LEASED=() JOBS=()
+# Waits for this step's jobs only (a bare wait would wait for the renewer).
+wait_jobs() { [ ${#JOBS[@]} -eq 0 ] || wait "${JOBS[@]}"; JOBS=(); }
+release_all() {
+  [ -n "${RENEWER:-}" ] && kill "$RENEWER" 2> /dev/null
+  for r in "${LEASED[@]}"; do "$LEASE" release "$r" "$LEASE_OWNER"; done
+}
+if [ -n "${RIGS:-}" ]; then
+  read -r -a RIGS <<< "$RIGS"
+else
+  [ -x "$LEASE" ] || { echo "no lease tool at $LEASE; set RIGS" >&2; exit 2; }
+  trap release_all EXIT
+  for _ in $(seq "${NRIGS:-6}"); do r=$("$LEASE" acquire "$LEASE_OWNER" 60) || break; LEASED+=("$r"); done
+  [ ${#LEASED[@]} -gt 0 ] || { echo "no rig free" >&2; exit 1; }
+  RIGS=("${LEASED[@]}")
+  echo "leased rigs ${RIGS[*]} as $LEASE_OWNER"
+  # Leases last an hour; renew them every 20 minutes while the run lasts.
+  ( while sleep 1200; do for r in "${LEASED[@]}"; do "$LEASE" renew "$r" "$LEASE_OWNER" 60 2> /dev/null; done; done ) &
+  RENEWER=$!
+fi
 for r in "${RIGS[@]}"; do [[ "$r" =~ ^[0-9]+$ ]] || { echo "invalid rig: $r" >&2; exit 2; }; done
 
 # Minutes each scenario took on one rig, every engine (runs of 2026-12-27/28).
@@ -60,11 +86,12 @@ ready_rig() { # rig -> 0 when ready (log in $OUT/ready-rig<n>.log)
   [ "$(ssh -n "$p" 'sha256sum /usr/local/bin/wafi-gateway' | cut -c1-64)" = "$SHA" ] || { echo "rig $r: wrong binary"; return 1; }
 }
 echo "== readying rigs ${RIGS[*]} $(date -u +%T)"
-for r in "${RIGS[@]}"; do ( ready_rig "$r" > "$OUT/ready-rig$r.log" 2>&1; echo $? > "$OUT/.ready-$r" ) & done
-wait
+for r in "${RIGS[@]}"; do ( ready_rig "$r" > "$OUT/ready-rig$r.log" 2>&1; echo $? > "$OUT/.ready-$r" ) & JOBS+=($!); done
+wait_jobs
 UP=()
 for r in "${RIGS[@]}"; do
-  if [ "$(cat "$OUT/.ready-$r" 2>/dev/null)" = 0 ]; then UP+=("$r"); else echo "rig $r left out: $(tail -1 "$OUT/ready-rig$r.log")"; fi
+  if [ "$(cat "$OUT/.ready-$r" 2>/dev/null)" = 0 ]; then UP+=("$r"); else echo "rig $r left out: $(tail -1 "$OUT/ready-rig$r.log")"
+    for l in "${!LEASED[@]}"; do [ "${LEASED[$l]}" = "$r" ] && { "$LEASE" release "$r" "$LEASE_OWNER"; unset 'LEASED[l]'; }; done; fi
   rm -f "$OUT/.ready-$r"
 done
 [ ${#UP[@]} -gt 0 ] || { echo "no rig ready" >&2; exit 1; }
@@ -81,8 +108,9 @@ for r in "${UP[@]}"; do
         '{kind: "calib", rig: $rig, cpu: $cpu, rps, p99_us}'
     ssh -n "$p" 'sudo bench-proxy stop < /dev/null > /dev/null'
   ) > "$OUT/.calib-$r" &
+  JOBS+=($!)
 done
-wait
+wait_jobs
 cat "$OUT"/.calib-* > "$OUT/calib.jsonl"; rm -f "$OUT"/.calib-*
 cat "$OUT/calib.jsonl"
 
@@ -105,8 +133,9 @@ for r in "${UP[@]}"; do
   [ -n "${GROUP[$r]}" ] || continue
   # shellcheck disable=SC2086
   ( RIG=$r OUT="$OUT/rig$r" "$EVAL/all.sh" ${GROUP[$r]} > "$OUT/rig$r.log" 2>&1; echo "rig $r done (exit $?) $(date -u +%T)" ) &
+  JOBS+=($!)
 done
-wait
+wait_jobs
 for r in "${UP[@]}"; do
   d=$OUT/rig$r
   [ -d "$d" ] || continue
@@ -126,8 +155,8 @@ jq -n '$ARGS.named' "${named[@]}" > "$OUT/groups.json"
 python3 -I "$EVAL/report.py" "$OUT" > "$OUT/scorecard.md"
 echo "scorecard: $OUT/scorecard.md"
 if [ "${STOP:-}" = 1 ]; then
-  for r in "${UP[@]}"; do RIG=$r "$PROXIES_DIR/up.sh" stop > /dev/null & done
-  wait
+  for r in "${UP[@]}"; do RIG=$r "$PROXIES_DIR/up.sh" stop > /dev/null & JOBS+=($!); done
+  wait_jobs
   echo "rigs ${UP[*]} deallocated"
 fi
 ! grep -q '"status":"failed"' "$OUT/status.jsonl" 2>/dev/null

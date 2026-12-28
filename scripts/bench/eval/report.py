@@ -352,7 +352,8 @@ def main():
             ("memory at the end (MiB)", {e: r["rss_last_mib"] for e, r in so.items()}),
             ("memory growth (MiB)", {e: r["rss_last_mib"] - r["rss_first_mib"] for e, r in so.items()}),
             ("open descriptors growth", {e: r["fds_last"] - r["fds_first"] for e, r in so.items()}),
-            ("errors", {e: r["errors"] for e, r in so.items()}),
+            ("errors (socket errors + non-2xx/3xx)", {e: r["errors"] for e, r in so.items()}),
+            ("errors per million requests", {e: round(r["errors"] * 1e6 / (r.get("requests") or r["rate"] * 60 * r["minutes"]), 1) for e, r in so.items()}),
         ], "as labelled", False, "soak.jsonl", "Rates held: " + ", ".join(f"{e} {r['rate']}/s ({r['held_pct']}%)" for e, r in so.items()))
 
     # 4. Resilience
