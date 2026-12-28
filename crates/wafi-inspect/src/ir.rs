@@ -245,6 +245,26 @@ impl<'r> Ir<'r> {
         }
     }
 
+    /// The analysis of `request` whose request model the WAF engine's
+    /// transaction already parsed (`wafi_modsec::Transaction::
+    /// into_request_model`): the IR adopts it instead of parsing the
+    /// request again. `model` must be that request's, under the settings
+    /// `config` mirrors; the body processor is the one the transaction used
+    /// (a `ctl:requestBodyProcessor` included).
+    pub fn with_model(config: Arc<Config>, request: &'r Request, model: RequestData) -> Self {
+        let mut ir = Self::new(config, request);
+        ir.processor = match model.body_processor.as_str() {
+            "MULTIPART" => Processor::Multipart,
+            "JSON" => Processor::Json,
+            "XML" => Processor::Xml,
+            "URLENCODED" => Processor::Urlencoded,
+            _ => ir.processor,
+        };
+        // A fresh OnceLock: setting it cannot fail.
+        let _ = ir.model.set(model);
+        ir
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }

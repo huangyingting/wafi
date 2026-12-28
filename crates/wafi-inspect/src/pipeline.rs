@@ -72,14 +72,20 @@ pub struct Run<R> {
     /// The scored findings (blocked: [`Outcome::Block`] with no refusal
     /// means the score blocked).
     pub verdict: Verdict,
-    /// Checks that ran, in order.
-    pub ran: Vec<&'static str>,
+    /// The checks that ran, by their position in the pipeline (bit `i`:
+    /// check `i`).
+    pub ran: u64,
 }
 
 impl<R> Run<R> {
     /// Whether nothing refused and the score did not block.
     pub fn allowed(&self) -> bool {
         self.refused.is_none() && self.verdict.outcome == Outcome::Allow
+    }
+
+    /// Whether check `i` ran.
+    pub fn ran(&self, i: usize) -> bool {
+        i < 64 && self.ran & (1 << i) != 0
     }
 }
 
@@ -90,8 +96,17 @@ pub struct Pipeline<S> {
     policy: VerdictPolicy,
 }
 
+/// The most checks a pipeline holds (a run records which ran in a `u64`).
+pub const MAX_CHECKS: usize = 64;
+
 impl<S> Pipeline<S> {
+    /// # Panics
+    /// With more than [`MAX_CHECKS`] checks.
     pub fn new(checks: Vec<S>, policy: VerdictPolicy) -> Self {
+        assert!(
+            checks.len() <= MAX_CHECKS,
+            "a pipeline holds at most {MAX_CHECKS} checks"
+        );
         Pipeline { checks, policy }
     }
 
@@ -99,21 +114,23 @@ impl<S> Pipeline<S> {
         &self.checks
     }
 
-    /// The order the enabled checks run in for this request: by precedence,
-    /// then cost, then declaration order.
-    pub fn order<C: ?Sized>(&self, cx: &C) -> Vec<usize>
+    /// The enabled checks' positions for this request, in the order they
+    /// run: by precedence, then cost, then declaration order. Kept on the
+    /// stack: a run allocates nothing for its order.
+    fn order<C: ?Sized>(&self, cx: &C) -> ([(Precedence, Cost, u8); MAX_CHECKS], usize)
     where
         S: Check<C>,
     {
-        let mut order: Vec<(Precedence, Cost, usize)> = self
-            .checks
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.enabled(cx))
-            .map(|(i, c)| (c.precedence(), c.cost(cx), i))
-            .collect();
-        order.sort_unstable();
-        order.into_iter().map(|(_, _, i)| i).collect()
+        let mut order = [(Precedence::default(), Cost::default(), 0u8); MAX_CHECKS];
+        let mut n = 0;
+        for (i, check) in self.checks.iter().enumerate() {
+            if check.enabled(cx) {
+                order[n] = (check.precedence(), check.cost(cx), i as u8);
+                n += 1;
+            }
+        }
+        order[..n].sort_unstable();
+        (order, n)
     }
 
     /// Run the enabled checks on the request `cx`.
@@ -125,11 +142,12 @@ impl<S> Pipeline<S> {
             refused: None,
             notes: Vec::new(),
             verdict: Verdict::empty(),
-            ran: Vec::new(),
+            ran: 0,
         };
-        for i in self.order(cx) {
-            let check = &self.checks[i];
-            run.ran.push(check.id());
+        let (order, n) = self.order(cx);
+        for &(_, _, i) in &order[..n] {
+            let check = &self.checks[usize::from(i)];
+            run.ran |= 1 << i;
             match check.check(cx).await {
                 Decision::Allow => {}
                 Decision::Refuse(answer) => {
