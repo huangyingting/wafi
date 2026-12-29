@@ -126,6 +126,30 @@ SecRule ARGS_COMBINED_SIZE "@gt 20" "id:5,phase:1,pass""#;
     assert_eq!(hits, ["1", "2", "4", "5"]);
 }
 
+/// The same with the summaries of ARGS worked out before `@restpath` for
+/// another chain than the later rules': the values a phase lists for a
+/// variable (and its summaries' stages, `ValueCache::summary`) are forgotten
+/// with the path arguments added, so a chain asking for the first time
+/// after them sees them too.
+#[test]
+fn chains_summed_up_after_restpath_see_the_path_arguments_in_args() {
+    let rules = r#"SecRuleEngine On
+SecRule ARGS "@rx (?i)drop\s+table" "id:1,phase:1,pass,nolog,t:none,t:urlDecodeUni"
+SecRule ARGS_NAMES "@rx (?i)drop" "id:2,phase:1,pass,nolog,t:none,t:urlDecodeUni"
+SecRule REQUEST_URI "@restpath /api/{name}" "id:3,phase:1,pass,nolog"
+SecRule ARGS "@rx union\s+select" "id:4,phase:1,pass,t:none,t:lowercase"
+SecRule ARGS_NAMES "@rx ^name$" "id:5,phase:1,pass,t:none,t:lowercase""#;
+    let query = "q=nothing%20to%20see%20here&dropped=1";
+    let hits = matched(
+        rules,
+        &format!("/api/1%20UNION%20SELECT%20password?{query}"),
+        "1.1.1.1",
+    );
+    assert_eq!(hits, ["2", "3", "4", "5"]);
+    let hits = matched(rules, "/api/x?q=DROP%20TABLE", "1.1.1.1");
+    assert_eq!(hits, ["1", "3", "5"]);
+}
+
 /// The statuses and rules of a request: `uri`, and `body` as a urlencoded
 /// POST when there is one.
 fn run(rules: &str, method: &str, uri: &str, body: &str) -> (Option<u16>, Vec<String>) {

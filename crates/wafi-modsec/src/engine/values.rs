@@ -45,6 +45,9 @@ const MAX_STEPS: usize = 1 << 16;
 /// otherwise each make again; a thread evaluates one phase at a time, and
 /// gives back more than `RETAIN_TEXT` when the phase ends.
 const MAX_TEXT: usize = 16 << 20;
+/// The most bytes of values a phase copies to list them; the values of a
+/// variable past it are visited by each summary.
+const MAX_COPIES: usize = 16 << 20;
 /// What a cache may keep allocated between phases, so that one large request
 /// does not hold its memory for good.
 const RETAIN_ENTRIES: usize = 1 << 12;
@@ -117,6 +120,9 @@ struct Value {
     /// Rules visit a target's values in the same order, so the value after
     /// this one is most often this one's `next`, found without hashing.
     next: u32,
+    /// Where its copy is in [`ValueCache::copies`], once a variable that
+    /// holds it was listed ([`NONE`]: not copied).
+    copy: u32,
 }
 
 /// A text a value was transformed into, the profile of its bytes and the
@@ -206,6 +212,27 @@ pub(crate) struct ValueCache {
     /// [`NONE`]: not worked out yet).
     all_missed: Vec<u32>,
     misses: Vec<u64>,
+    /// The values of each variable, listed the first time a phase asks for
+    /// all of them ([`list`](Self::list)), so that the summaries of its
+    /// other chains and its misses read the list rather than visit the
+    /// variable again: a range of `listed`, by variable (its number as a
+    /// `VariableName`; [`NONE`]: not listed yet, [`UNLISTED`]: a value
+    /// could not be kept).
+    lists: Vec<(u32, u32)>,
+    /// The values of the lists, by number ([`Held`]).
+    listed: Vec<u32>,
+    /// The values listed, copied (at [`Value::copy`]): what a summary
+    /// transforms and searches.
+    copies: String,
+    /// What the transformations taken so far made of the values of a
+    /// listed variable, together ([`Stage`]); the first of a variable's,
+    /// its values as they are, by variable in `roots` ([`NONE`]: none yet).
+    stages: Vec<Stage>,
+    roots: Vec<u32>,
+    /// The entries of the stages' values, together.
+    stage_cells: Vec<u32>,
+    /// The transformations taken from the stages, a list for each stage.
+    stage_steps: Vec<Step>,
     /// The verdict cache filled up during this phase: a request of more
     /// values than it keeps (a form of thousands of arguments) gains nothing
     /// more from it, so the rest of the phase does not look values up.
@@ -216,6 +243,8 @@ pub(crate) struct ValueCache {
 const NO_CROSS: u32 = u32::MAX;
 /// A value not looked up in the cache across requests yet.
 const UNASKED: u32 = u32::MAX - 1;
+/// A variable whose values are not listed: one of them could not be kept.
+const UNLISTED: u32 = u32::MAX - 1;
 
 /// The summary of the values of a variable transformed by a chain.
 struct Union {
@@ -223,6 +252,28 @@ struct Union {
     /// [`ValueCache::marks`]; `None` when not every value has an entry.
     profile: Option<Profile>,
     marks: Option<u32>,
+}
+
+/// What a variable's values, listed, were made by a run of
+/// transformations, together: the summaries of the chains that make the
+/// same entries of every value share it. A transformation that none of the
+/// values reacts to (by their profiles added up) is passed over as each
+/// value's walk passes it over (`ValueCache::walk`), so chains that differ
+/// only by such transformations reach the same stage, and are summed up
+/// once for every chain group's strings.
+struct Stage {
+    /// The entry of each value, in the list's order, at
+    /// [`ValueCache::stage_cells`]`[cells..]`.
+    cells: u32,
+    /// Their profiles added up; `None` when not every value has an entry.
+    profile: Option<Profile>,
+    /// Their marks OR'd, every word of the phase's, at
+    /// [`ValueCache::marks`]`[at..]`, as `(phase strings, at)`: worked out
+    /// the first time a summary asks.
+    marks: Option<(u32, u32)>,
+    /// The first transformation taken from it
+    /// ([`ValueCache::stage_steps`]; [`NONE`]: none yet).
+    steps: u32,
 }
 
 /// What every value of a target, transformed, holds together: a value that
@@ -291,6 +342,13 @@ impl ValueCache {
         self.union_at.clear();
         self.all_missed.clear();
         self.misses.clear();
+        self.lists.clear();
+        self.listed.clear();
+        self.copies.clear();
+        self.stages.clear();
+        self.roots.clear();
+        self.stage_cells.clear();
+        self.stage_steps.clear();
         self.cross_full = false;
     }
 
@@ -335,6 +393,7 @@ impl ValueCache {
                     len,
                     cross: UNASKED,
                     next: NONE,
+                    copy: NONE,
                 });
                 self.index.insert(Key { at, len }, number as u32);
                 number as u32
@@ -472,32 +531,37 @@ impl ValueCache {
                 };
                 let at = self.misses.len();
                 self.misses.resize(at + words, u64::MAX);
-                // Once no rule is left, the other values change nothing.
-                let mut any = true;
-                visit(&mut |value| {
-                    if !any {
-                        return;
-                    }
-                    let entry = match value {
-                        Cow::Borrowed(value) => self
-                            .held(value)
-                            .and_then(|held| self.cross_entry(held, value)),
-                        Cow::Owned(_) => None,
-                    };
-                    let misses = &mut self.misses[at..at + words];
-                    match entry.zip(self.cross.as_ref()) {
-                        Some((entry, cross)) => {
-                            for (word, bits) in misses.iter_mut().zip(cross.bits(entry)) {
-                                *word &= bits;
+                match self.list(variable, &visit) {
+                    Some(listed) => {
+                        let copies = std::mem::take(&mut self.copies);
+                        for i in listed {
+                            let held = Held(self.listed[i]);
+                            let value = copied(&copies, &self.values[held.0 as usize]);
+                            let entry = self.cross_entry(held, value);
+                            // Once no rule is left, the other values change
+                            // nothing.
+                            if !self.and_misses(at, words, entry) {
+                                break;
                             }
-                            any = misses.iter().any(|&word| word != 0);
                         }
-                        None => {
-                            misses.fill(0);
-                            any = false;
-                        }
+                        self.copies = copies;
                     }
-                });
+                    None => {
+                        let mut any = true;
+                        visit(&mut |value| {
+                            if !any {
+                                return;
+                            }
+                            let entry = match value {
+                                Cow::Borrowed(value) => self
+                                    .held(value)
+                                    .and_then(|held| self.cross_entry(held, value)),
+                                Cow::Owned(_) => None,
+                            };
+                            any = self.and_misses(at, words, entry);
+                        });
+                    }
+                }
                 if self.all_missed.len() <= number {
                     self.all_missed.resize(number + 1, NONE);
                 }
@@ -508,6 +572,87 @@ impl ValueCache {
         self.misses
             .get(at + slot as usize / 64)
             .is_some_and(|word| word & (1 << (slot % 64)) != 0)
+    }
+
+    /// AND the misses of the value whose entry across requests is `entry`
+    /// (none: it misses for no rule) into the `words` at `misses[at..]`:
+    /// whether a rule is left.
+    fn and_misses(&mut self, at: usize, words: usize, entry: Option<u32>) -> bool {
+        let misses = &mut self.misses[at..at + words];
+        match entry.zip(self.cross.as_ref()) {
+            Some((entry, cross)) => {
+                for (word, bits) in misses.iter_mut().zip(cross.bits(entry)) {
+                    *word &= bits;
+                }
+                misses.iter().any(|&word| word != 0)
+            }
+            None => {
+                misses.fill(0);
+                false
+            }
+        }
+    }
+
+    /// The values of `variable`, a variable the request holds
+    /// ([`holds_request_data`]), as a range of `listed`: listed and copied
+    /// the first time a phase asks, from `visit`, which hands over every
+    /// value of the variable. `None` when a value cannot be kept (one the
+    /// request does not hold, or past the cache's room).
+    ///
+    /// Such a variable has the same values for the whole phase, as the
+    /// summaries and misses kept by variable already take it, and
+    /// [`clear`](Self::clear) forgets the lists with them when the
+    /// request's data changes.
+    fn list(
+        &mut self,
+        variable: VariableName,
+        visit: &impl Fn(&mut dyn FnMut(Cow<'_, str>)),
+    ) -> Option<std::ops::Range<usize>> {
+        debug_assert!(holds_request_data(variable));
+        let number = variable as usize;
+        match self.lists.get(number) {
+            Some(&(UNLISTED, _)) => return None,
+            Some(&(start, end)) if start != NONE => return Some(start as usize..end as usize),
+            _ => {}
+        }
+        let start = self.listed.len();
+        let mut kept = true;
+        visit(&mut |value| {
+            kept = kept
+                && match value {
+                    Cow::Borrowed(value) => self.list_value(value),
+                    Cow::Owned(_) => false,
+                };
+        });
+        if self.lists.len() <= number {
+            self.lists.resize(number + 1, (NONE, NONE));
+        }
+        if !kept {
+            self.listed.truncate(start);
+            self.lists[number] = (UNLISTED, UNLISTED);
+            return None;
+        }
+        let end = self.listed.len();
+        self.lists[number] = (start as u32, end as u32);
+        Some(start..end)
+    }
+
+    /// Add `value` to the list being made, copied unless it was already:
+    /// `false` when it cannot be kept.
+    fn list_value(&mut self, value: &str) -> bool {
+        let Some(held) = self.held(value) else {
+            return false;
+        };
+        let at = held.0 as usize;
+        if self.values[at].copy == NONE {
+            if self.copies.len() + value.len() > MAX_COPIES {
+                return false;
+            }
+            self.values[at].copy = self.copies.len() as u32;
+            self.copies.push_str(value);
+        }
+        self.listed.push(held.0);
+        true
     }
 
     /// Empty this cache and keep it as this thread's spare, unless it grew
@@ -521,6 +666,11 @@ impl ValueCache {
             || self.values.capacity() > RETAIN_ENTRIES
             || self.columns.iter().map(Vec::capacity).sum::<usize>() > RETAIN_CELLS
             || self.text.capacity() > RETAIN_TEXT
+            || self.copies.capacity() > RETAIN_TEXT
+            || self.listed.capacity() > RETAIN_ENTRIES
+            || self.stage_cells.capacity() > RETAIN_CELLS
+            || self.stage_steps.capacity() > RETAIN_STEPS
+            || self.stages.capacity() > RETAIN_STEPS
             || self.out.capacity() > RETAIN_TEXT
             || self.scratch_text.capacity() > RETAIN_TEXT
             || self.found.capacity() > RETAIN_MARKS
@@ -909,12 +1059,14 @@ impl ValueCache {
         start..end
     }
 
-    /// What every value of a variable, transformed by `pipeline`, holds
+    /// What every value of `variable`, transformed by `pipeline`, holds
     /// together ([`Summary`]), the pair being number `union` of the
-    /// ruleset's (`plan::number_unions`): worked out the first time a rule with a slot
-    /// among `literals`, the strings of the chain's group, asks in a phase,
-    /// and kept with the values transformed, for the rules after; `None`
-    /// before.
+    /// ruleset's (`plan::number_unions`): worked out the first time a rule
+    /// with a slot among `literals`, the strings of the chain's group, asks
+    /// in a phase, and kept with the values transformed, for the rules
+    /// after; `None` before. The values are listed once a phase
+    /// ([`list`](Self::list)) and summed up by stages ([`Stage`]), which
+    /// the chains share.
     ///
     /// `visit` hands over every value of the variable, as a target without
     /// a key selection visits them. A value that cannot be kept, as one the
@@ -922,6 +1074,7 @@ impl ValueCache {
     /// out.
     pub(crate) fn summary(
         &mut self,
+        variable: VariableName,
         union: u16,
         pipeline: &TransformationPipeline,
         literals: Option<&ChainLiterals>,
@@ -936,43 +1089,26 @@ impl ValueCache {
             // target the rule's own checks pass over cheaply.
             _ => {
                 let literals = literals?;
-                let (offset, words) = (literals.offset(), literals.words());
-                let at = self.marks.len();
-                self.marks.resize(at + words, 0);
-                let mut profile = Some(Profile::default());
-                // The chain's column and that of the values as they are,
-                // looked up once for every value.
-                let columns = self.column(pipeline.id()).zip(self.column(UNTRANSFORMED));
-                visit(&mut |value| {
-                    let entry = match (value, columns) {
-                        (Cow::Borrowed(value), Some((column, plain))) => self
-                            .entry_in(value, pipeline, column, plain)
-                            .map(|e| (e, value)),
-                        (Cow::Borrowed(value), None) => {
-                            self.entry_of(value, pipeline).map(|e| (e, value))
-                        }
-                        (Cow::Owned(_), _) => None,
-                    };
-                    let Some((entry, value)) = entry else {
-                        profile = None;
-                        return;
-                    };
-                    if let Some(union) = &mut profile {
-                        union.add(&self.entries[entry].profile);
-                    }
-                    for i in self.marks_at(entry, value, literals) {
-                        let (word, bits) = self.found[i];
-                        if let Some(word) =
-                            (word as usize).checked_sub(offset).filter(|&w| w < words)
-                        {
-                            self.marks[at + word] |= bits;
+                let union = match self.list(variable, &visit) {
+                    Some(listed) => self.staged(variable, listed, pipeline, literals),
+                    None => None,
+                };
+                let union = match union {
+                    Some(union) => union,
+                    None => {
+                        let at = self.marks.len();
+                        self.marks.resize(at + literals.words(), 0);
+                        // The chain's column and that of the values as they
+                        // are, looked up once for every value.
+                        let columns = self.column(pipeline.id()).zip(self.column(UNTRANSFORMED));
+                        let profile = self.sum_visited(visit, pipeline, literals, at, columns);
+                        Union {
+                            marks: profile.is_some().then_some(at as u32),
+                            profile,
                         }
                     }
-                });
-                self.unions.push(Union {
-                    marks: profile.is_some().then_some(at as u32),
-                    profile,
-                });
+                };
+                self.unions.push(union);
                 if self.union_at.len() <= number {
                     self.union_at.resize(number + 1, NONE);
                 }
@@ -985,6 +1121,245 @@ impl ValueCache {
             profile: union.profile.as_ref(),
             marks: union.marks.map(|at| &self.marks[at as usize..]),
         })
+    }
+
+    /// The summary of the values `listed` of `variable`
+    /// ([`list`](Self::list)) transformed by `pipeline`, by stages
+    /// ([`Stage`]): the chain taken a transformation at a time over all the
+    /// values, each transformation that some value reacts to taking every
+    /// value a step as its walk would ([`walk`](Self::walk)), unless a chain
+    /// took it from the same stage already. `None` when the stages are out
+    /// of room.
+    fn staged(
+        &mut self,
+        variable: VariableName,
+        listed: std::ops::Range<usize>,
+        pipeline: &TransformationPipeline,
+        literals: &ChainLiterals,
+    ) -> Option<Union> {
+        let mut stage = self.root(variable, listed.clone())?;
+        for (transformation, step) in pipeline.steps() {
+            let Some(profile) = &self.stages[stage].profile else {
+                break;
+            };
+            if step.reacts.is_some_and(|set| !profile.holds_any(set)) {
+                continue;
+            }
+            stage =
+                self.stage_step(stage, transformation, step.key, step.reacts, listed.clone())?;
+        }
+        let Some(profile) = self.stages[stage].profile else {
+            return Some(Union {
+                profile: None,
+                marks: None,
+            });
+        };
+        let at = self.stage_marks(stage, listed, literals);
+        Some(Union {
+            profile: Some(profile),
+            marks: Some((at + literals.offset()) as u32),
+        })
+    }
+
+    /// The stage of the values `listed` of `variable` as they are, made the
+    /// first time a summary asks.
+    fn root(&mut self, variable: VariableName, listed: std::ops::Range<usize>) -> Option<usize> {
+        let number = variable as usize;
+        if let Some(&stage) = self.roots.get(number).filter(|&&s| s != NONE) {
+            return Some(stage as usize);
+        }
+        if self.stage_cells.len() + listed.len() > MAX_CELLS {
+            return None;
+        }
+        let copies = std::mem::take(&mut self.copies);
+        let cells = self.stage_cells.len();
+        let mut profile = Some(Profile::default());
+        for i in listed {
+            let held = Held(self.listed[i]);
+            let value = copied(&copies, &self.values[held.0 as usize]);
+            match self.untransformed_entry(held, value) {
+                Some(entry) => {
+                    if let Some(union) = &mut profile {
+                        union.add(&self.entries[entry].profile);
+                    }
+                    self.stage_cells.push(entry as u32);
+                }
+                None => {
+                    profile = None;
+                    self.stage_cells.push(NONE);
+                }
+            }
+        }
+        self.copies = copies;
+        self.stages.push(Stage {
+            cells: cells as u32,
+            profile,
+            marks: None,
+            steps: NONE,
+        });
+        if self.roots.len() <= number {
+            self.roots.resize(number + 1, NONE);
+        }
+        self.roots[number] = self.stages.len() as u32 - 1;
+        Some(self.stages.len() - 1)
+    }
+
+    /// The stage `transformation` (known by `key`, reacting to `reacts`)
+    /// makes of stage `from` of the values `listed`: every value's entry
+    /// taken a step ([`step`](Self::step)) unless its own profile holds none
+    /// of the bytes the transformation reacts to; `from` itself when no
+    /// value's entry changed. `None` when the cache is full.
+    #[inline(never)]
+    fn stage_step(
+        &mut self,
+        from: usize,
+        transformation: &dyn Transformation,
+        (name, map): (usize, usize),
+        reacts: Option<&crate::bytes::ByteSet>,
+        listed: std::ops::Range<usize>,
+    ) -> Option<usize> {
+        let mut at = self.stages[from].steps;
+        while let Some(step) = self.stage_steps.get(at as usize) {
+            if step.name == name && step.map == map {
+                return Some(step.to as usize);
+            }
+            at = step.next;
+        }
+        if self.stage_cells.len() + listed.len() > MAX_CELLS {
+            return None;
+        }
+        let copies = std::mem::take(&mut self.copies);
+        let (source, cells) = (self.stages[from].cells as usize, self.stage_cells.len());
+        let mut profile = Profile::default();
+        let mut changed = false;
+        let mut kept = true;
+        for (k, i) in listed.enumerate() {
+            let entry = self.stage_cells[source + k] as usize;
+            let to = match reacts.is_some_and(|set| !self.entries[entry].profile.holds_any(set)) {
+                true => Some(entry),
+                false => {
+                    let value = copied(&copies, &self.values[self.listed[i] as usize]);
+                    self.step(value, entry, transformation, (name, map))
+                }
+            };
+            let Some(to) = to else {
+                kept = false;
+                break;
+            };
+            changed |= to != entry;
+            profile.add(&self.entries[to].profile);
+            self.stage_cells.push(to as u32);
+        }
+        self.copies = copies;
+        if !kept {
+            self.stage_cells.truncate(cells);
+            return None;
+        }
+        let to = if changed {
+            self.stages.push(Stage {
+                cells: cells as u32,
+                profile: Some(profile),
+                marks: None,
+                steps: NONE,
+            });
+            self.stages.len() - 1
+        } else {
+            self.stage_cells.truncate(cells);
+            from
+        };
+        if self.stage_steps.len() < MAX_STEPS {
+            self.stage_steps.push(Step {
+                name,
+                map,
+                to: to as u32,
+                next: self.stages[from].steps,
+            });
+            self.stages[from].steps = self.stage_steps.len() as u32 - 1;
+        }
+        Some(to)
+    }
+
+    /// Where in [`marks`](Self::marks) the marks of stage `stage` of the
+    /// values `listed` are, OR'd, every word of the phase of `literals`:
+    /// worked out the first time a summary asks.
+    fn stage_marks(
+        &mut self,
+        stage: usize,
+        listed: std::ops::Range<usize>,
+        literals: &ChainLiterals,
+    ) -> usize {
+        let phase = literals.phase();
+        if let Some((strings, at)) = self.stages[stage].marks {
+            if strings == phase.id() {
+                return at as usize;
+            }
+        }
+        let at = self.marks.len();
+        self.marks.resize(at + phase.words(), 0);
+        let copies = std::mem::take(&mut self.copies);
+        let cells = self.stages[stage].cells as usize;
+        for (k, i) in listed.enumerate() {
+            let entry = self.stage_cells[cells + k] as usize;
+            let marks = match self.entries[entry].marks {
+                Some((strings, start, end)) if strings == phase.id() => {
+                    start as usize..end as usize
+                }
+                _ => {
+                    let value = copied(&copies, &self.values[self.listed[i] as usize]);
+                    self.mark(entry, value, phase)
+                }
+            };
+            for &(word, bits) in &self.found[marks] {
+                self.marks[at + word as usize] |= bits;
+            }
+        }
+        self.copies = copies;
+        self.stages[stage].marks = Some((phase.id(), at as u32));
+        at
+    }
+
+    /// [`sum_listed`](Self::sum_listed) of the values `visit` hands over, as
+    /// for a variable whose values are not listed.
+    fn sum_visited(
+        &mut self,
+        visit: impl Fn(&mut dyn FnMut(Cow<'_, str>)),
+        pipeline: &TransformationPipeline,
+        literals: &ChainLiterals,
+        at: usize,
+        columns: Option<(usize, usize)>,
+    ) -> Option<Profile> {
+        let mut profile = Some(Profile::default());
+        visit(&mut |value| {
+            let entry = match (value, columns) {
+                (Cow::Borrowed(value), Some((column, plain))) => self
+                    .entry_in(value, pipeline, column, plain)
+                    .map(|e| (e, value)),
+                (Cow::Borrowed(value), None) => self.entry_of(value, pipeline).map(|e| (e, value)),
+                (Cow::Owned(_), _) => None,
+            };
+            let Some((entry, value)) = entry else {
+                profile = None;
+                return;
+            };
+            if let Some(union) = &mut profile {
+                union.add(&self.entries[entry].profile);
+            }
+            self.or_marks(entry, value, literals, at);
+        });
+        profile
+    }
+
+    /// OR the marks of entry `index`, made of `value`, among `literals`
+    /// into `marks[at..]`.
+    #[inline(always)]
+    fn or_marks(&mut self, index: usize, value: &str, literals: &ChainLiterals, at: usize) {
+        let (offset, words) = (literals.offset(), literals.words());
+        for i in self.marks_at(index, value, literals) {
+            let (word, bits) = self.found[i];
+            if let Some(word) = (word as usize).checked_sub(offset).filter(|&w| w < words) {
+                self.marks[at + word] |= bits;
+            }
+        }
     }
 
     /// The entry of `value`, a value the request holds, transformed by
@@ -1041,6 +1416,12 @@ impl ValueCache {
         };
         (text, &entry.profile)
     }
+}
+
+/// The copy of `value` in `copies` ([`ValueCache::copies`]).
+#[inline]
+fn copied<'c>(copies: &'c str, value: &Value) -> &'c str {
+    &copies[value.copy as usize..value.copy as usize + value.len]
 }
 
 /// A hasher for [`Key`]s: addresses, lengths and chain numbers, none of
@@ -1416,6 +1797,156 @@ mod tests {
         let values: Vec<String> = values.into_iter().collect();
         assert!(values.len() > 1_000, "{} values", values.len());
         transforms_as_each_chain_alone(&values, &pipelines, 200);
+    }
+
+    /// A variable's summaries by stages (`ValueCache::staged`), its values
+    /// listed once and walked a transformation at a time for all of them,
+    /// are what its values hold together each transformed by the chain on
+    /// its own: random chains of rules with strings, random values, the
+    /// chains asking in any order, some values transformed by rules first,
+    /// and a value the request does not hold leaving the summary empty.
+    /// Each round forgets the values (`start`, or `clear` as when the
+    /// request's data changes mid-phase), and new values, which may sit
+    /// where the old ones were, get summaries of their own.
+    #[test]
+    fn staged_summaries_are_those_of_each_value_alone() {
+        use crate::engine::phase::Phase;
+        use crate::engine::ruleset::CompiledRuleset;
+        let names = [
+            "lowercase",
+            "urlDecodeUni",
+            "htmlEntityDecode",
+            "jsDecode",
+            "removeWhitespace",
+            "compressWhitespace",
+            "removeNulls",
+            "replaceComments",
+            "cmdLine",
+            "utf8toUnicode",
+            "normalizePath",
+            "trim",
+            "hexEncode",
+        ];
+        let words = [
+            "select", "script", "evil", "union", "abc", "x41", "zz", "lt", "%41", "a", "/",
+        ];
+        let pieces: &[&str] = &[
+            "a", "B", "7", " ", "\t", "%41", "%20", "+", "&lt;", "&#65;", "\\x41", "/*", "*/",
+            "./", "..", "Select", "UNION", "evil", "<script>", "\u{e9}", "\u{2003}", "zz", "/",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut rules = String::new();
+        for chain in 0..24 {
+            let chain_names: String = (0..1 + next() % 4)
+                .map(|_| format!(",t:{}", names[(next() % names.len() as u64) as usize]))
+                .collect();
+            for rule in 0..3 {
+                let (a, b) = (
+                    words[(next() % words.len() as u64) as usize],
+                    words[(next() % words.len() as u64) as usize],
+                );
+                rules += &format!(
+                    "SecRule ARGS \"@pm {a} {b}\" \"id:{},phase:2,pass,t:none{chain_names}\"\n",
+                    1000 + chain * 3 + rule
+                );
+            }
+        }
+        let ruleset = CompiledRuleset::from_string(&rules).unwrap();
+        let asks: Vec<(&TransformationPipeline, &ChainLiterals)> = ruleset
+            .rules_for_phase(Phase::RequestBody)
+            .iter()
+            .zip(ruleset.plans_for_phase(Phase::RequestBody))
+            .filter_map(|(rule, plan)| {
+                let (group, _) = plan.literal_slot?;
+                Some((&rule.transformations, ruleset.chain_literals(group)?))
+            })
+            .collect();
+        assert!(asks.len() > 40, "{} rules with strings", asks.len());
+        let mut cache = ValueCache::default();
+        let mut scratch = Vec::new();
+        for round in 0..200 {
+            if round % 2 == 0 {
+                cache.start(ruleset.chains());
+            } else {
+                cache.clear();
+            }
+            let values: Vec<String> = (0..next() % 14)
+                .map(|_| {
+                    (0..next() % 8)
+                        .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                        .collect::<String>()
+                })
+                .collect();
+            let unheld = round % 9 == 4 && !values.is_empty();
+            let visit = |visit: &mut dyn FnMut(Cow<'_, str>)| {
+                for (i, value) in values.iter().enumerate() {
+                    match unheld && i == 0 {
+                        true => visit(Cow::Owned(value.clone())),
+                        false => visit(Cow::Borrowed(value)),
+                    }
+                }
+            };
+            // Some values transformed as a rule transforms them first.
+            if round % 3 == 0 {
+                for value in &values {
+                    let held = cache.held(value).unwrap();
+                    let (pipeline, _) = asks[(next() % asks.len() as u64) as usize];
+                    let _ = cache.transform(held, value, pipeline);
+                }
+            }
+            let start = (next() % asks.len() as u64) as usize;
+            for k in 0..asks.len() {
+                let (pipeline, literals) = asks[(start + k) % asks.len()];
+                let words = literals.words();
+                let mut profile = Some(Profile::default());
+                let mut marks = vec![0u64; words];
+                for (i, value) in values.iter().enumerate() {
+                    let text = pipeline.apply(value);
+                    let of = Profile::of(&text);
+                    let mut found = Vec::new();
+                    literals
+                        .phase()
+                        .mark(&of.bytes(&text), &mut scratch, &mut found);
+                    for (word, bits) in found {
+                        if let Some(word) = (word as usize)
+                            .checked_sub(literals.offset())
+                            .filter(|&w| w < words)
+                        {
+                            marks[word] |= bits;
+                        }
+                    }
+                    match unheld && i == 0 {
+                        true => profile = None,
+                        false => profile.iter_mut().for_each(|p| p.add(&of)),
+                    }
+                }
+                let names: Vec<_> = pipeline.names().collect();
+                let summary = cache
+                    .summary(
+                        VariableName::Args,
+                        pipeline.id() as u16,
+                        pipeline,
+                        Some(literals),
+                        visit,
+                    )
+                    .unwrap();
+                assert_eq!(summary.profile, profile.as_ref(), "{names:?} on {values:?}");
+                match profile {
+                    Some(_) => assert_eq!(
+                        &summary.marks.unwrap()[..words],
+                        &marks[..],
+                        "{names:?} on {values:?}"
+                    ),
+                    None => assert!(summary.marks.is_none()),
+                }
+            }
+        }
     }
 
     #[test]

@@ -2323,6 +2323,7 @@ impl Transaction {
             .literal_slot
             .and_then(|(group, slot)| Some((self.ruleset.chain_literals(group)?, slot)));
         let summary = values.summary(
+            gate.variable,
             gate.union,
             &rule.transformations,
             literal_slot.map(|(literals, _)| literals),

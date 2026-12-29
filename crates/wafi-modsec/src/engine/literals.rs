@@ -100,6 +100,12 @@ impl PhaseLiterals {
     pub(crate) fn id(&self) -> u32 {
         self.id
     }
+
+    /// How many words the marks of a text take.
+    #[inline]
+    pub(crate) fn words(&self) -> usize {
+        self.words
+    }
 }
 
 /// The strings of the rules with one transformation chain in one phase: a
