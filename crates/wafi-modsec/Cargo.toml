@@ -59,7 +59,6 @@ default = []
 libmodsec-compare = []
 
 [dev-dependencies]
-tempfile = "3"
 bytes = "1"
 # Reading the OWASP CRS regression corpus in tests/crs_conformance.rs (YAML
 # read by wafi-common, our own reader).

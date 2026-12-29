@@ -27,7 +27,7 @@ fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
 
 fn waf() -> Waf {
     let crs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/coreruleset");
-    let conf = std::env::temp_dir().join(format!("wafi-bench-waf-{}.conf", std::process::id()));
+    let conf = wafi_common::scratch::Scratch::file("wafi-bench-waf", "conf");
     std::fs::write(
         &conf,
         format!(
@@ -41,11 +41,10 @@ fn waf() -> Waf {
     .unwrap();
     let waf = Waf::load(&WafConfig {
         mode: WafMode::Block,
-        rules: vec![conf.clone()],
+        rules: vec![conf.to_path_buf()],
     })
     .unwrap()
     .unwrap();
-    std::fs::remove_file(&conf).unwrap();
     waf
 }
 

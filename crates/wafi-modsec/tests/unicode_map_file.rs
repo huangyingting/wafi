@@ -40,7 +40,7 @@ SecRule ARGS:q \"@streq .\" \"id:4,phase:1,pass,t:urlDecodeUni\"
 /// relative to the rule file, and load the rule file from another
 /// directory.
 fn try_load(map: Option<&str>, code_page: &str) -> (wafi_modsec::Result<ModSecurity>, String) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     if let Some(map) = map {
         std::fs::write(dir.path().join("unicode.mapping"), map).unwrap();
     }
@@ -153,7 +153,7 @@ fn a_directive_without_a_numeric_code_page_fails_the_load() {
 /// `src/rule_with_actions.cc`).
 #[test]
 fn a_url_decode_uni_added_by_an_update_uses_the_map() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     std::fs::write(dir.path().join("unicode.mapping"), MAP).unwrap();
     let rules = dir.path().join("rules.conf");
     std::fs::write(

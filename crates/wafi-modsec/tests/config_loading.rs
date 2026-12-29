@@ -23,7 +23,7 @@ fn continued_loading_after_comments_and_indented_lines() {
 
 #[test]
 fn sibling_includes_are_not_limited() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let entry = dir.path().join("entry.conf");
     for vhost in 0..150 {
         fs::write(
@@ -43,7 +43,7 @@ fn sibling_includes_are_not_limited() {
 #[test]
 fn include_nesting_is_limited_to_100_levels() {
     use wafi_modsec::parser::Parser;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let root = dir.path().join("level-0.conf");
     for level in 0..100 {
         fs::write(
@@ -70,7 +70,7 @@ fn include_nesting_is_limited_to_100_levels() {
 
 #[test]
 fn include_cycles_are_reported() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let entry = dir.path().join("entry.conf");
     fs::write(&entry, "Include entry.conf").unwrap();
     let error = ModSecurity::from_file(entry.to_str().unwrap()).expect_err("self include");
@@ -90,7 +90,7 @@ fn relative_includes_try_the_working_directory_before_the_declaring_directory() 
     // Tests share the process working directory, so place the fixtures below
     // it instead of changing it.
     let cwd = std::env::current_dir().unwrap();
-    let below_cwd = tempfile::tempdir_in(&cwd).unwrap();
+    let below_cwd = wafi_common::scratch::Scratch::dir_in(&cwd, "wafi-modsec-test");
     let given = below_cwd.path().strip_prefix(&cwd).unwrap();
     let conf = below_cwd.path().join("conf");
     let beside = conf.join(given);
@@ -126,7 +126,7 @@ fn relative_includes_try_the_working_directory_before_the_declaring_directory() 
 
 #[test]
 fn missing_literal_include_fails_the_load() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let entry = dir.path().join("entry.conf");
     fs::write(&entry, "Include removed.conf").unwrap();
     let error = ModSecurity::from_file(entry.to_str().unwrap()).expect_err("missing include");
@@ -136,7 +136,7 @@ fn missing_literal_include_fails_the_load() {
 #[cfg(unix)]
 #[test]
 fn glob_match_with_an_unavailable_target_is_skipped_with_a_warning() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let root = dir.path().join("entry");
     fs::write(&root, "Include *.conf").unwrap();
     fs::write(
@@ -156,7 +156,7 @@ fn glob_match_with_an_unavailable_target_is_skipped_with_a_warning() {
 
 #[test]
 fn relative_globs_treat_the_declaring_directory_as_literal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let literal = dir.path().join("tenant-[12]");
     let sibling = dir.path().join("tenant-1");
     for (parent, id) in [(&literal, 17), (&sibling, 18)] {
@@ -179,7 +179,7 @@ fn relative_globs_treat_the_declaring_directory_as_literal() {
 #[test]
 fn failed_glob_append_restores_prior_rules_and_defaults() {
     use wafi_modsec::{engine::CompiledRuleset, parser::Parser};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     fs::write(dir.path().join("leaf"), "# shared settings").unwrap();
     fs::write(
         dir.path().join("a.conf"),

@@ -17,8 +17,8 @@ fn denied_by(rules: &str, uri: &str, client: Option<&str>) -> bool {
     tx.has_intervention()
 }
 
-fn phrase_file() -> (tempfile::TempDir, String) {
-    let dir = tempfile::tempdir().unwrap();
+fn phrase_file() -> (wafi_common::scratch::Scratch, String) {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let path = dir.path().join("phrases.txt");
     std::fs::write(&path, "evilphrase\n").unwrap();
     let p = path.to_string_lossy().into_owned();
@@ -56,7 +56,7 @@ fn pmf_does_not_match_its_own_file_name() {
 
 #[test]
 fn pmf_relative_path_resolves_next_to_rule_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     std::fs::write(dir.path().join("phrases.txt"), "evilphrase\n").unwrap();
     let conf = dir.path().join("rules.conf");
     std::fs::write(
@@ -77,7 +77,7 @@ fn pmf_relative_path_resolves_next_to_rule_file() {
 
 #[test]
 fn ipmatchf_denies_address_from_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let path = dir.path().join("ips.txt");
     std::fs::write(&path, "203.0.113.0/24\n").unwrap();
     let p = path.to_string_lossy();
@@ -90,7 +90,7 @@ fn ipmatchf_denies_address_from_file() {
 
 #[test]
 fn a_phrase_file_without_phrases_loads_and_matches_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let path = dir.path().join("phrases.txt");
     std::fs::write(&path, "# filled at deployment\n\n").unwrap();
     let p = path.to_string_lossy();
@@ -107,7 +107,7 @@ fn a_phrase_file_without_phrases_loads_and_matches_nothing() {
 
 #[test]
 fn a_phrase_file_without_phrases_is_reported_at_load() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let empty = dir.path().join("empty.txt");
     std::fs::write(&empty, "# filled at deployment\n").unwrap();
     let (_d, filled) = phrase_file();

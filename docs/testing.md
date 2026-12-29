@@ -202,6 +202,18 @@ Jobs under the floor are never throttled, and the gateway's integration
 tests all connect from the loopback address, one key, which alone is never
 over its share.
 
+### Scratch files
+
+A test's scratch directory or file is a `wafi_common::scratch::Scratch`
+(`Scratch::dir`, `Scratch::dir_in`, `Scratch::file`): a fresh name under
+the temp directory, removed when the guard drops, so also when the test
+panics. Keep the guard alive while anything reads the path (a gateway
+started on it, a child process). It is the one helper (tempfile is not a
+dependency); checked 2026-12-29 by running the workspace's tests with
+`TMPDIR` set to an empty directory, which was empty again afterwards. The
+v3 regression suite's uploads stay under `/tmp` whatever `TMPDIR` says:
+its cases match `FILES_TMPNAMES` against `/tmp/`.
+
 ## 4. Oracles
 
 Where a reference implementation exists, run it beside ours:

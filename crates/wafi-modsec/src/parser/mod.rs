@@ -5046,7 +5046,7 @@ mod tests {
     fn test_relative_include_glob_resolves() {
         // `Include rules/*.conf` must resolve relative to the including file,
         // not the process CWD.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
         let sub = dir.path().join("rules");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(
@@ -5075,7 +5075,7 @@ mod tests {
     #[test]
     fn test_pmfromfile_relative_path_resolves() {
         // `@pmFromFile patterns.data` must resolve next to the rule file.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
         std::fs::write(dir.path().join("patterns.data"), "evilword\n").unwrap();
         let conf = dir.path().join("rules.conf");
         std::fs::write(

@@ -264,9 +264,9 @@ fn main() {
     config.edge.requests_per_minute_per_ip = u32::MAX;
     config.edge.max_connections_per_ip = 1 << 20;
     let cert = rcgen::generate_simple_self_signed(vec!["shop.example".to_string()]).unwrap();
-    if tls {
-        let dir = std::env::temp_dir().join(format!("alloc-tls-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    // Kept until main returns: the gateway reads the files as it starts.
+    let tls_dir = tls.then(|| wafi_common::scratch::Scratch::dir("alloc-tls"));
+    if let Some(dir) = &tls_dir {
         std::fs::write(dir.join("cert.pem"), cert.cert.pem()).unwrap();
         std::fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
         config.tls = Some(wafi_core::config::Tls::Files {

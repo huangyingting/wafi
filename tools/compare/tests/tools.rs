@@ -188,8 +188,7 @@ fn glob_matching_agrees() {
 /// `glob::glob` over a directory tree, against `glob::glob`.
 #[test]
 fn glob_walking_agrees() {
-    let root = std::env::temp_dir().join(format!("wafi-compare-glob-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = wafi_common::scratch::Scratch::dir("wafi-compare-glob");
     for path in [
         "rules/a.conf",
         "rules/b.conf",
@@ -243,7 +242,6 @@ fn glob_walking_agrees() {
         .filter(|p| p.is_file() && !p.starts_with(format!("{base}/rules/link")))
         .collect();
     assert_eq!(below, files);
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// Uniform in every range (a chi-squared test at 0.1%, as `fastrand`

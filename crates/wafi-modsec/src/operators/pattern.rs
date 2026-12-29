@@ -1246,7 +1246,7 @@ mod tests {
 
     #[test]
     fn phrase_file_widths_use_only_entries_in_each_alphabet() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = wafi_common::scratch::Scratch::file("wafi-modsec-test", "data");
         std::fs::write(file.path(), "x y\nab.cd\nlongword\nÉ\n").unwrap();
         let op = PmOperator::from_file(file.path().to_str().unwrap()).unwrap();
         assert_eq!(op.minimum_match_widths(), Some((5, 5, 8)));
@@ -1257,7 +1257,7 @@ mod tests {
 
     #[test]
     fn a_phrase_file_without_phrases_matches_nothing() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = wafi_common::scratch::Scratch::file("wafi-modsec-test", "data");
         std::fs::write(file.path(), "# no phrase yet\n\n").unwrap();
         let op = PmOperator::from_file(file.path().to_str().unwrap()).unwrap();
         assert!(!op.execute("").matched);
@@ -1300,8 +1300,8 @@ mod tests {
     /// v3.0.19's pm_from_file: several files, lines as they are
     #[test]
     fn phrase_files_are_read_as_bytes() {
-        let a = tempfile::NamedTempFile::new().unwrap();
-        let b = tempfile::NamedTempFile::new().unwrap();
+        let a = wafi_common::scratch::Scratch::file("wafi-modsec-test", "data");
+        let b = wafi_common::scratch::Scratch::file("wafi-modsec-test", "data");
         std::fs::write(a.path(), b"\xffraw\n  # comment\nx#y\n").unwrap();
         std::fs::write(b.path(), b"two words \r\n").unwrap();
         let op = PmOperator::from_file(&format!("{} {}", a.path().display(), b.path().display()))

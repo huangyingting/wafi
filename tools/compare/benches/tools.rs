@@ -66,7 +66,7 @@ fn glob(c: &mut Criterion) {
         g.finish();
     }
     // A rules directory: 100 files, and 100 more below.
-    let root = std::env::temp_dir().join(format!("wafi-bench-glob-{}", std::process::id()));
+    let root = wafi_common::scratch::Scratch::dir("wafi-bench-glob");
     for i in 0..100 {
         for dir in ["rules", "rules/sub"] {
             let p = root.join(dir);
@@ -85,7 +85,6 @@ fn glob(c: &mut Criterion) {
         });
         g.finish();
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn rand(c: &mut Criterion) {

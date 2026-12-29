@@ -3,16 +3,16 @@
 //! every request, so a phase 2 rule over the method, the query string or a
 //! header decides it.
 
-use std::io::Write;
 use std::process::Command;
 
 #[test]
 fn a_phase_two_rule_blocks_a_request_without_a_body() {
-    let mut rules = tempfile::NamedTempFile::new().unwrap();
-    writeln!(
-        rules,
+    let rules = wafi_common::scratch::Scratch::file("wafi-modsec-test", "conf");
+    std::fs::write(
+        &rules,
         r#"SecRuleEngine On
-SecRule REQUEST_METHOD "@streq GET" "id:12,phase:2,deny,status:403""#
+SecRule REQUEST_METHOD "@streq GET" "id:12,phase:2,deny,status:403"
+"#,
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_wafi-modsec"))

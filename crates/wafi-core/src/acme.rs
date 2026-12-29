@@ -1241,15 +1241,12 @@ mod tests {
         // On timeout, the whole process group (including grandchildren) is killed.
         #[cfg(unix)]
         {
-            let pid_file =
-                std::env::temp_dir().join(format!("wafi-acme-pgrp-{}.pid", std::process::id()));
-            let _ = std::fs::remove_file(&pid_file);
+            let pid_file = wafi_common::scratch::Scratch::file("wafi-acme-pgrp", "pid");
             let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
             let err =
                 run_until(sh(&script), Instant::now() + Duration::from_millis(250)).unwrap_err();
             assert!(err.to_string().contains("timed out"), "{err}");
             let pid_str = std::fs::read_to_string(&pid_file).unwrap_or_default();
-            let _ = std::fs::remove_file(&pid_file);
             if let Ok(gpid) = pid_str.trim().parse::<libc::pid_t>() {
                 let mut dead = false;
                 for _ in 0..40 {

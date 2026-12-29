@@ -55,7 +55,7 @@ impl ParserHost for Files {
 
 #[test]
 fn host_paths_and_errors_follow_nested_includes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     std::fs::create_dir(dir.path().join("conf")).unwrap();
     std::fs::write(dir.path().join("root.conf"), "Include conf/child.conf").unwrap();
     let child = dir.path().join("conf/child.conf");
@@ -122,7 +122,7 @@ fn directive_only_host_inherits_file_resolution() {
             Ok(())
         }
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = wafi_common::scratch::Scratch::dir("wafi-modsec-test");
     let child = dir.path().join("child.conf");
     let data = dir.path().join("words.data");
     std::fs::write(&data, "attack").unwrap();

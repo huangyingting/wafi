@@ -327,11 +327,15 @@ fn audit_log_path(rules: &str) -> Option<PathBuf> {
     })
 }
 
-/// Where the cases' uploads go: a directory of this process's.
+thread_local! {
+    /// The running suite's upload directory (`run_suite` owns it).
+    static UPLOADS: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+}
+
+/// Where the cases' uploads go: a directory of the running suite's (the
+/// suites run at once, each on its own thread).
 fn upload_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafi-v3-uploads-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    UPLOADS.with_borrow(Clone::clone)
 }
 
 /// One directive's words, quotes and escapes kept as written.
@@ -828,14 +832,10 @@ fn run_suite(suite: &str) {
         eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
         return;
     };
-    // The uploads the cases kept, removed once the suite is over.
-    struct Cleanup;
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(upload_dir());
-        }
-    }
-    let _cleanup = Cleanup;
+    // The uploads the cases keep, removed once the suite is over (or fails);
+    // under /tmp whatever TMPDIR says, as the cases' rules expect.
+    let uploads = wafi_common::scratch::Scratch::dir_in(Path::new("/tmp"), "wafi-v3-uploads");
+    UPLOADS.set(uploads.to_path_buf());
     let dir = root.join(suite).join("test/test-cases/regression");
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}: run scripts/testdata/fetch.sh", dir.display()))

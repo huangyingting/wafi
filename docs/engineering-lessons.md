@@ -116,7 +116,10 @@ something that went wrong or nearly did.
 8. **Tests must remove what they create.** About forty test files make
    directories under the system temp directory and do not all remove them,
    and 2,183 had piled up in `/tmp`. A test's scratch directory belongs to
-   a guard that deletes it on drop, so it goes even when the test fails.
+   a guard that deletes it on drop, so it goes even when the test fails:
+   `wafi_common::scratch::Scratch`, for every test (docs/testing.md §3).
+   A shared one per process is a race as well: two suites running at once
+   in one test binary removed each other's upload directory.
 9. **A fix that fails closed still runs after the rules.** An engine-level
    backstop (a body over a limit refused) that acted before phase 2 took
    the decision from the operator's own rule (200002's 400 became a 403)
