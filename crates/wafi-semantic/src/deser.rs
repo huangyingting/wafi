@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use crate::profile::{
-    ByteClass, ByteProfile, contains_ci, find, find_byte, find_ci, head_tail_slices,
+    ByteClass, ByteProfile, contains_ci, find, find_byte, find_ci, find_each_ci, head_tail_slices,
 };
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
@@ -480,7 +480,7 @@ fn check_yaml_tags(slice: &[u8]) -> Option<Finding> {
     if !slice.contains(&b'!') {
         return None;
     }
-    const DANGEROUS_TAGS: &[&[u8]] = &[
+    const DANGEROUS_TAGS: [&[u8]; 19] = [
         b"!!python/object",
         b"!!python/module",
         b"!!python/name",
@@ -501,8 +501,11 @@ fn check_yaml_tags(slice: &[u8]) -> Option<Finding> {
         b"!<tag:yaml.org,2002:java.",
         b"!<tag:ruby.yaml.org,2002:object:",
     ];
-    for tag in DANGEROUS_TAGS {
-        if let Some(pos) = find_ci(slice, tag) {
+    for (tag, pos) in DANGEROUS_TAGS
+        .iter()
+        .zip(find_each_ci(slice, &DANGEROUS_TAGS))
+    {
+        if let Some(pos) = pos {
             return Some(Finding {
                 tier: Tier::High,
                 construct: "deser.yaml_tag",
@@ -898,7 +901,7 @@ fn check_python_pickle(
     if profile.has(ByteClass::Paren)
         && (profile.has(ByteClass::Newline) || profile.has(ByteClass::Backslash))
     {
-        for pat in [
+        const PROTO0: [&[u8]; 10] = [
             b"cos\nsystem".as_slice(),
             b"cos\\nsystem",
             b"cposix\nsystem",
@@ -909,8 +912,9 @@ fn check_python_pickle(
             b"cbuiltins\\neval",
             b"c__builtin__\neval",
             b"c__builtin__\\neval",
-        ] {
-            if let Some(pos) = find_ci(slice, pat)
+        ];
+        for (pat, pos) in PROTO0.iter().zip(find_each_ci(slice, &PROTO0)) {
+            if let Some(pos) = pos
                 && (slice[pos..].contains(&b'(')
                     && (contains_ci(&slice[pos..], b"tr") || slice[pos..].contains(&b'R')))
             {

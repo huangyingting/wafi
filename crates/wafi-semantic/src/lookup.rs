@@ -4,7 +4,7 @@
 //! JVM/OGNL code-execution gadgets.
 
 use crate::decode::decode_base64_slice;
-use crate::profile::{ByteClass, ByteProfile, find_byte2, find_ci, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, find_byte, find_byte2, find_ci, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -236,6 +236,11 @@ fn check_jndi(buf: &[u8]) -> Option<(Tier, &'static str, usize, usize)> {
     ];
     let mut i = 0;
     while i + 7 <= buf.len() {
+        // Only a `{` at `i + 1` starts a candidate: jump to the next one.
+        match find_byte(&buf[i + 1..buf.len() - 5], b'{') {
+            Some(k) => i += k,
+            None => break,
+        }
         if buf[i] == b'$' && buf[i + 1] == b'{' && buf[i + 2..i + 7].eq_ignore_ascii_case(b"jndi:")
         {
             let body_start = i + 2;
@@ -284,6 +289,10 @@ fn check_el_gadgets(buf: &[u8]) -> Option<(Tier, &'static str, usize, usize)> {
 
     let mut i = 0;
     while i + 3 < buf.len() {
+        match find_byte(&buf[i + 1..buf.len() - 2], b'{') {
+            Some(k) => i += k,
+            None => break,
+        }
         let is_delim = (buf[i] == b'$' || buf[i] == b'#' || buf[i] == b'%') && buf[i + 1] == b'{';
         if !is_delim {
             i += 1;
@@ -325,6 +334,10 @@ fn check_text4shell(buf: &[u8]) -> Option<(Tier, &'static str, usize, usize)> {
     const PREFIXES: &[&[u8]] = &[b"script:", b"dns:", b"url:"];
     let mut i = 0;
     while i + 6 <= buf.len() {
+        match find_byte(&buf[i + 1..buf.len() - 4], b'{') {
+            Some(k) => i += k,
+            None => break,
+        }
         if buf[i] == b'$' && buf[i + 1] == b'{' {
             let body_start = i + 2;
             let body_end = buf[body_start..]

@@ -424,6 +424,45 @@ pub(crate) fn find_byte2(hay: &[u8], a: u8, b: u8) -> Option<usize> {
         .map(|p| i + p)
 }
 
+/// The first position of each needle in `haystack`, ignoring ASCII case,
+/// as [`find_ci`] per needle would give, in one pass: every needle starts
+/// with the same byte (either case), so only that byte's positions are
+/// tried. Needles must be non-empty.
+pub(crate) fn find_each_ci<const N: usize>(
+    haystack: &[u8],
+    needles: &[&[u8]; N],
+) -> [Option<usize>; N] {
+    let mut found = [None; N];
+    let Some(lead) = needles.first().and_then(|n| n.first()) else {
+        return found;
+    };
+    debug_assert!(
+        needles
+            .iter()
+            .all(|n| n.first().is_some_and(|b| b.eq_ignore_ascii_case(lead)))
+    );
+    let mut left = N;
+    let mut from = 0usize;
+    while left > 0
+        && from < haystack.len()
+        && let Some(k) = find_byte_ci(&haystack[from..], *lead)
+    {
+        let at = from + k;
+        let rest = &haystack[at..];
+        for (slot, needle) in found.iter_mut().zip(needles) {
+            if slot.is_none()
+                && rest.len() >= needle.len()
+                && rest[..needle.len()].eq_ignore_ascii_case(needle)
+            {
+                *slot = Some(at);
+                left -= 1;
+            }
+        }
+        from = at + 1;
+    }
+    found
+}
+
 /// Exact substring search ([`find_ci`] without case folding); `None` for
 /// an empty needle.
 pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {

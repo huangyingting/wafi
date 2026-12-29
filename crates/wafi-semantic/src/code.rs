@@ -6,7 +6,9 @@
 //! repeated unclosed tags (`<?php `, `<%@ page `, `<!--#exec `) never amplify
 //! CPU (#157).
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, find_ci, scan_with_head_tail};
+use crate::profile::{
+    ByteClass, ByteProfile, contains_ci, find_byte, find_ci, scan_with_head_tail,
+};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -141,6 +143,10 @@ fn body_has_php_sink(body: &[u8]) -> bool {
 fn find_php_tag(slice: &[u8]) -> Option<Finding> {
     let mut i = 0usize;
     while i + 4 < slice.len() {
+        match find_byte(&slice[i..slice.len() - 4], b'<') {
+            Some(k) => i += k,
+            None => break,
+        }
         if slice[i] == b'<' && slice[i + 1] == b'?' {
             let after = &slice[i + 2..];
             let body_start = if after.len() >= 3
@@ -185,6 +191,10 @@ fn find_jsp_aspnet_directive(slice: &[u8]) -> Option<Finding> {
     let mut i = 0usize;
     let mut next_close: Option<usize> = None;
     while i + 8 < slice.len() {
+        match find_byte(&slice[i..slice.len() - 8], b'<') {
+            Some(k) => i += k,
+            None => break,
+        }
         if slice[i] == b'<' && slice[i + 1] == b'%' && slice[i + 2] == b'@' {
             let mut j = i + 3;
             while j < slice.len() && slice[j].is_ascii_whitespace() {
@@ -239,6 +249,10 @@ fn find_ssi_directive(slice: &[u8]) -> Option<Finding> {
     let mut i = 0usize;
     let mut next_close: Option<usize> = None;
     while i + 8 < slice.len() {
+        match find_byte(&slice[i..slice.len() - 8], b'<') {
+            Some(k) => i += k,
+            None => break,
+        }
         if slice[i..].starts_with(b"<!--#") {
             let body_start = i + 5;
             let pos = match next_close {
