@@ -8,6 +8,8 @@
 # round; one line per run.
 #   gw-cpu.sh <out file> <rounds> <secs> <binary>...
 # MODES (default: plain tls tls-new h2 waf-get waf-form waf-json),
+# WAF_EXTRA (rule files added after the CRS, for the binaries named in
+# WAF_EXTRA_BIN: e.g. a copy of one binary, to measure what rules cost),
 # GW_CPU (2), LOAD_CPUS (0,1). Needs nginx, wrk, h2load (nghttp2-client)
 # and openssl; the WAF configuration comes from this checkout.
 set -euo pipefail
@@ -44,7 +46,7 @@ NPID=$!
 cat > "$W/form.lua" < "$REPO/scripts/profile/post_form.lua"
 sed "s|os.getenv(\"WAFI_PROFILE_WORK\")|\"$W\"|" "$REPO/scripts/profile/post_json.lua" > "$W/json.lua"
 
-conf() { # <tls 0|1> <waf 0|1>
+conf() { # <tls 0|1> <waf 0|1> [extra rule files]
   cat <<CONF
 listen = "127.0.0.1:$PORT"
 admin_listen = "127.0.0.1:$((PORT + 1))"
@@ -60,9 +62,11 @@ kind = "proxy"
 upstreams = ["http://127.0.0.1:$UP"]
 CONF
   if [ "$2" = 1 ]; then
-    printf '[waf]\nmode = "block"\nrules = ["%s", "%s", "%s", "%s"]\n' \
+    printf '[waf]\nmode = "block"\nrules = ["%s", "%s", "%s", "%s"' \
       "$REPO/deploy/gateway/waf/wafi-engine.conf" "$REPO/third_party/coreruleset/crs-setup.conf.example" \
       "$REPO/deploy/gateway/waf/wafi-before-crs.conf" "$REPO/third_party/coreruleset/rules/*.conf"
+    for f in $3; do printf ', "%s"' "$f"; done
+    printf ']\n'
   else
     printf 'waf = "off"\n'
   fi
@@ -72,7 +76,9 @@ CONF
 
 cpu() { awk '{ print $14 + 0, $15 + 0 }' /proc/$1/stat; }
 
-# load <mode> <secs>: prints the requests answered
+# load <mode> <secs>: prints the requests answered and how many were not
+# 2xx/3xx (blocked by the WAF: a cheaper request, so a run with any is
+# reported as such)
 load() {
   local u=http://localhost:$PORT
   case $1 in
@@ -83,7 +89,9 @@ load() {
     waf-get) taskset -c "$LOAD_CPUS" wrk -t1 -c16 -d"$2"s -s "$REPO/scripts/profile/get_query.lua" "$u" ;;
     waf-form) taskset -c "$LOAD_CPUS" wrk -t1 -c16 -d"$2"s -s "$W/form.lua" "$u" ;;
     waf-json) taskset -c "$LOAD_CPUS" wrk -t1 -c16 -d"$2"s -s "$W/json.lua" "$u" ;;
-  esac | awk '/requests in/ { n = $1 } /^requests:/ { n = $8 } END { print n + 0 }'
+  esac | awk '/requests in/ { n = $1 } /^requests:/ { n = $8 }
+    /Non-2xx or 3xx responses:/ { bad = $NF } /^status codes:/ { bad = $7 + $9 }
+    END { print n + 0, bad + 0 }'
 }
 
 "$1" keys --file "$W/keys.json" create --name cpu > /dev/null
@@ -91,8 +99,9 @@ for r in $(seq 1 "$ROUNDS"); do
   for m in $MODES; do
     tls=0; case $m in tls*|h2) tls=1 ;; esac
     waf=0; case $m in waf-*) waf=1 ;; esac
-    conf $tls $waf > "$W/gw.toml"
     for bin in "$@"; do
+      extra=; for b in ${WAF_EXTRA_BIN:-}; do [ "$b" = "$bin" ] && extra=${WAF_EXTRA:-}; done
+      conf $tls $waf "$extra" > "$W/gw.toml"
       taskset -c "$GW_CPU" "$bin" serve --config "$W/gw.toml" > "$W/gw.log" 2>&1 &
       GPID=$!
       for _ in $(seq 600); do
@@ -100,12 +109,13 @@ for r in $(seq 1 "$ROUNDS"); do
       done
       load $m 3 > /dev/null # warm-up
       read -r u0 s0 < <(cpu $GPID)
-      n=$(load $m "$SECS")
+      read -r n bad < <(load $m "$SECS")
       read -r u1 s1 < <(cpu $GPID)
       kill -TERM $GPID; wait $GPID 2>/dev/null || true; GPID=
-      awk -v b="$bin" -v m=$m -v r=$r -v n=$n -v u=$((u1 - u0)) -v s=$((s1 - s0)) -v t=$TICK -v secs=$SECS 'BEGIN {
-        printf "%s round %d %s: %d req/s, user %.2f us/req, sys %.2f us/req, total %.2f us/req\n",
-          m, r, b, n / secs, u / t * 1e6 / n, s / t * 1e6 / n, (u + s) / t * 1e6 / n }' | tee -a "$OUT"
+      awk -v b="$bin" -v m=$m -v r=$r -v n=$n -v bad=$bad -v u=$((u1 - u0)) -v s=$((s1 - s0)) -v t=$TICK -v secs=$SECS 'BEGIN {
+        printf "%s round %d %s: %d req/s, user %.2f us/req, sys %.2f us/req, total %.2f us/req%s\n",
+          m, r, b, n / secs, u / t * 1e6 / n, s / t * 1e6 / n, (u + s) / t * 1e6 / n,
+          (bad > 0 ? sprintf(", %d not 2xx/3xx", bad) : "") }' | tee -a "$OUT"
     done
   done
 done
