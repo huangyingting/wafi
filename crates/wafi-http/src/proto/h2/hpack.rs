@@ -22,7 +22,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 /// Default HPACK dynamic table maximum size (RFC 9113 §6.5.2 `SETTINGS_HEADER_TABLE_SIZE`).
 pub const DEFAULT_HEADER_TABLE_SIZE: usize = 4096;
@@ -687,10 +687,39 @@ impl Decoder {
         })
     }
 
+    /// Like [`Decoder::decode_fields`], for a block held in `Bytes`: a plain
+    /// string literal is a slice of `block` and the Huffman-coded ones share
+    /// one buffer, instead of an allocation per string. The dynamic table
+    /// still gets copies, so that an entry never keeps a block alive.
+    pub fn decode_fields_shared(
+        &mut self,
+        block: &Bytes,
+        max_header_list_size: usize,
+        out: &mut Vec<HeaderField>,
+    ) -> Result<(), HpackError> {
+        self.decode_inner(block, Some(block), max_header_list_size, |name, value| {
+            out.push(HeaderField { name, value });
+        })
+    }
+
     /// Core streaming HPACK decoder invoking `on_header` for each decoded field.
     pub fn decode_with<F>(
         &mut self,
         block: &[u8],
+        max_header_list_size: usize,
+        on_header: F,
+    ) -> Result<(), HpackError>
+    where
+        F: FnMut(Bytes, Bytes),
+    {
+        self.decode_inner(block, None, max_header_list_size, on_header)
+    }
+
+    /// `shared`, when given, is `block` itself (`decode_fields_shared`).
+    fn decode_inner<F>(
+        &mut self,
+        block: &[u8],
+        shared: Option<&Bytes>,
         max_header_list_size: usize,
         mut on_header: F,
     ) -> Result<(), HpackError>
@@ -701,6 +730,10 @@ impl Decoder {
         let mut allow_size_update = true;
         let mut header_list_size = 0usize;
         let mut huff_scratch: Vec<u8> = Vec::new();
+        let mut strings = Strings {
+            shared,
+            arena: BytesMut::new(),
+        };
 
         while pos < block.len() {
             let b = block[pos];
@@ -719,15 +752,25 @@ impl Decoder {
             } else if (b & 0x40) != 0 {
                 // 6.2.1. Literal Header Field with Incremental Indexing: 01xxxxxx (6-bit prefix)
                 allow_size_update = false;
-                let (name, value) = self.decode_literal(
+                let (name, value, literal_name) = self.decode_literal(
                     block,
                     &mut pos,
                     6,
                     max_header_list_size,
                     &mut header_list_size,
                     &mut huff_scratch,
+                    &mut strings,
                 )?;
-                self.table.insert(name.clone(), value.clone());
+                if strings.shared.is_some() {
+                    let name = if literal_name {
+                        Bytes::copy_from_slice(&name)
+                    } else {
+                        name.clone()
+                    };
+                    self.table.insert(name, Bytes::copy_from_slice(&value));
+                } else {
+                    self.table.insert(name.clone(), value.clone());
+                }
                 on_header(name, value);
             } else if (b & 0x20) != 0 {
                 // 6.3. Dynamic Table Size Update: 001xxxxx (5-bit prefix)
@@ -743,13 +786,14 @@ impl Decoder {
                 // 6.2.2. Literal without Indexing (0000xxxx) or
                 // 6.2.3. Literal Never Indexed (0001xxxx) — both use 4-bit prefix.
                 allow_size_update = false;
-                let (name, value) = self.decode_literal(
+                let (name, value, _) = self.decode_literal(
                     block,
                     &mut pos,
                     4,
                     max_header_list_size,
                     &mut header_list_size,
                     &mut huff_scratch,
+                    &mut strings,
                 )?;
                 on_header(name, value);
             }
@@ -789,6 +833,8 @@ impl Decoder {
         Err(HpackError::InvalidIndex)
     }
 
+    /// The field, and whether its name was a literal (not from a table).
+    #[allow(clippy::too_many_arguments)]
     fn decode_literal(
         &self,
         block: &[u8],
@@ -797,7 +843,8 @@ impl Decoder {
         max_header_list_size: usize,
         header_list_size: &mut usize,
         huff_scratch: &mut Vec<u8>,
-    ) -> Result<(Bytes, Bytes), HpackError> {
+        strings: &mut Strings<'_>,
+    ) -> Result<(Bytes, Bytes, bool), HpackError> {
         let name_idx = decode_int(block, pos, prefix_bits)?;
 
         // Check overhead budget upfront before allocating name/value.
@@ -808,7 +855,7 @@ impl Decoder {
         let max_name_len = max_header_list_size - base_size;
 
         let name = if name_idx == 0 {
-            decode_string(block, pos, max_name_len, huff_scratch)?
+            decode_string(block, pos, max_name_len, huff_scratch, strings)?
         } else {
             let n = self.lookup_name(name_idx)?;
             if n.len() > max_name_len {
@@ -819,11 +866,19 @@ impl Decoder {
 
         let after_name = base_size.saturating_add(name.len());
         let max_value_len = max_header_list_size - after_name;
-        let value = decode_string(block, pos, max_value_len, huff_scratch)?;
+        let value = decode_string(block, pos, max_value_len, huff_scratch, strings)?;
 
         *header_list_size = after_name.saturating_add(value.len());
-        Ok((name, value))
+        Ok((name, value, name_idx == 0))
     }
+}
+
+/// Where a block's decoded strings go (`Decoder::decode_fields_shared`).
+struct Strings<'a> {
+    /// The block, when held in `Bytes`: plain literals are sliced from it.
+    shared: Option<&'a Bytes>,
+    /// Huffman-decoded strings of a shared block, split off one buffer.
+    arena: BytesMut,
 }
 
 /// Decodes an RFC 7541 §5.2 string literal with bounded output length.
@@ -832,6 +887,7 @@ fn decode_string(
     pos: &mut usize,
     max_decoded_len: usize,
     huff_scratch: &mut Vec<u8>,
+    strings: &mut Strings<'_>,
 ) -> Result<Bytes, HpackError> {
     if *pos >= block.len() {
         return Err(HpackError::UnexpectedEof);
@@ -842,19 +898,33 @@ fn decode_string(
     if encoded_len > remaining {
         return Err(HpackError::UnexpectedEof);
     }
-    let raw = &block[*pos..*pos + encoded_len];
+    let start = *pos;
+    let raw = &block[start..start + encoded_len];
     *pos += encoded_len;
 
     if !is_huffman {
         if encoded_len > max_decoded_len {
             return Err(HpackError::HeaderListTooLarge);
         }
-        return Ok(Bytes::copy_from_slice(raw));
+        return Ok(match strings.shared {
+            Some(shared) => shared.slice(start..start + encoded_len),
+            None => Bytes::copy_from_slice(raw),
+        });
     }
 
     huff_scratch.clear();
     huffman_decode_bounded(raw, max_decoded_len, huff_scratch)?;
-    Ok(Bytes::copy_from_slice(huff_scratch))
+    if strings.shared.is_none() {
+        return Ok(Bytes::copy_from_slice(huff_scratch));
+    }
+    if strings.arena.capacity() - strings.arena.len() < huff_scratch.len() {
+        // Room for every Huffman string left in the block: a code is at
+        // least 5 bits, so n octets decode to at most 8n/5.
+        let rest = block.len() - start;
+        strings.arena = BytesMut::with_capacity((rest / 5 * 8 + 8).max(huff_scratch.len()));
+    }
+    strings.arena.extend_from_slice(huff_scratch);
+    Ok(strings.arena.split().freeze())
 }
 
 // ---------------------------------------------------------------------------
@@ -1507,6 +1577,57 @@ mod tests {
     // -----------------------------------------------------------------------
     // RFC 7541 Appendix C.4: Request Examples with Huffman Coding
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn shared_decoding_matches_copying_and_tables_own_their_entries() {
+        // RFC 7541 C.3 (plain) and C.4 (Huffman) requests, then a block of
+        // literals never indexed and indexed, plain and Huffman.
+        let mut enc = Encoder::new();
+        let mut mixed = Vec::new();
+        enc.encode(
+            [
+                (&b":method"[..], &b"GET"[..]),
+                (b":path", b"/products?category=books&page=2"),
+                (b"cookie", b"session=8f3a2c1d9e7b6a5f"),
+                (b"x-custom", b"a value that huffman codes"),
+            ],
+            &mut mixed,
+        );
+        let mut raw = vec![0x00];
+        for s in [&b"x-plain-name"[..], b"plain value"] {
+            raw.push(s.len() as u8);
+            raw.extend_from_slice(s);
+        }
+        let blocks = [
+            hex("8286 8441 0f77 7777 2e65 7861 6d70 6c65 2e63 6f6d"),
+            hex("8286 84be 5808 6e6f 2d63 6163 6865"),
+            hex("8287 85bf 400a 6375 7374 6f6d 2d6b 6579 0c63 7573 746f 6d2d 7661 6c75 65"),
+            hex("8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff"),
+            hex("8286 84be 5886 a8eb 1064 9cbf"),
+            hex("8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf"),
+            mixed,
+            raw,
+        ];
+        let (mut copying, mut sharing) = (Decoder::new(), Decoder::new());
+        for block in blocks {
+            let shared = Bytes::from(block.clone());
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            copying.decode_fields(&block, usize::MAX, &mut a).unwrap();
+            sharing
+                .decode_fields_shared(&shared, usize::MAX, &mut b)
+                .unwrap();
+            assert_eq!(a, b);
+            assert_eq!(copying.dynamic_table_size(), sharing.dynamic_table_size());
+            // No table entry points into the block.
+            let range = shared.as_ptr_range();
+            for i in 0..sharing.dynamic_table_len() {
+                let (n, v) = sharing.table.get(i).unwrap();
+                for s in [n, v] {
+                    assert!(!range.contains(&s.as_ptr()), "entry {i} shares the block");
+                }
+            }
+        }
+    }
 
     #[test]
     fn rfc7541_c4_requests_with_huffman() {

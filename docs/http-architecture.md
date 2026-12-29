@@ -135,6 +135,12 @@ with a response channel:
 - The chunk semaphore of a streamed response, and the queued-chunk counter
   of a streamed request body, are made only for those.
 
+Header blocks are decoded without a copy per string
+(`hpack::Decoder::decode_fields_shared`): a plain literal is a slice of the
+frame's payload, Huffman-coded ones share one buffer per block, and only
+what enters the dynamic table is copied (so that no table entry keeps a
+block alive). The fields are dropped as soon as the request head is built.
+
 Flow control, the write queue's fairness, every limit and the flood
 defences are unchanged. Per request (`alloc_per_request h2`, one stream at
 a time, callgrind on the build VM, three runs each):
@@ -143,15 +149,10 @@ a time, callgrind on the build VM, three runs each):
 | --- | ---: | ---: |
 | before (b6a9f3c) | 57.0 | 81,654–82,088 |
 | streams in the connection's task | 53.0 | 75,786–76,517 |
+| and header strings sliced, not copied | 33.0 | 73,775–74,975 |
 
-A handler that never completes holds its stream as a spawned task did:
-it counts against `max_concurrent_streams` until the client resets the
-stream or the connection ends (keepalive timeout, drain deadline, GOAWAY),
-which drops it; the server sets no per-stream handler timeout, before or
-after, and the gateway's own timeouts (upstream first byte, total) run
-inside the handler as before. Control frames (PING, SETTINGS, WINDOW_UPDATE)
-are answered while handlers are pending, and a pending or slow stream
-holds up no other (`stream_drivers_interleave_contain_panics_and_cancel_on_reset`).
+(The benchmark's client sends its 11 fields as literals never indexed; a
+browser indexes most of them, so it saves fewer copies there.)
 
 A handler that never completes holds its stream as a spawned task did:
 it counts against `max_concurrent_streams` until the client resets the

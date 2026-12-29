@@ -2059,7 +2059,7 @@ where
                 pending.end_stream,
                 pending.is_trailers,
                 pending.discard_after_decode,
-                &pending.buf,
+                &Bytes::from(std::mem::take(&mut pending.buf)),
             );
         } else {
             self.pending_headers = Some(pending);
@@ -2072,12 +2072,14 @@ where
         end_stream: bool,
         is_trailers: bool,
         discard_after_decode: bool,
-        block: &[u8],
+        block: &Bytes,
     ) {
         // ALWAYS HPACK-decode first so the dynamic table remains synchronized
         // with the peer even if the stream is refused or reset.
         self.decoded_fields.clear();
-        if let Err(err) = self.hpack_decoder.decode_fields(
+        // Plain literals are sliced from the block, not copied (the fields
+        // are cleared once the request head or trailers are built).
+        if let Err(err) = self.hpack_decoder.decode_fields_shared(
             block,
             self.config.max_header_list_size,
             &mut self.decoded_fields,
@@ -2104,15 +2106,15 @@ where
             return;
         }
 
-        if discard_after_decode {
-            return;
+        if !discard_after_decode {
+            if is_trailers {
+                self.handle_decoded_trailers(stream_id, end_stream);
+            } else {
+                self.handle_decoded_request(stream_id, end_stream);
+            }
         }
-
-        if is_trailers {
-            self.handle_decoded_trailers(stream_id, end_stream);
-        } else {
-            self.handle_decoded_request(stream_id, end_stream);
-        }
+        // The fields slice the block: drop them now, not with the next block.
+        self.decoded_fields.clear();
     }
 
     fn handle_decoded_trailers(&mut self, stream_id: u32, end_stream: bool) {
