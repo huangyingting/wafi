@@ -5022,12 +5022,12 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
                     };
                     let check_pair = |sz: usize, off: usize| -> bool {
                         (off < value.len() && has_valid_cd_header(off))
-                            || (sz > 0 && cand.checked_sub(sz).is_some_and(&has_valid_cd_header))
+                            || (sz > 0 && cand.checked_sub(sz).is_some_and(has_valid_cd_header))
                             || [marker_pos_7z, marker_pos_7z_span]
                                 .into_iter()
                                 .flatten()
                                 .any(|mp| {
-                                    mp > 0 && mp.checked_add(off).is_some_and(&has_valid_cd_header)
+                                    mp > 0 && mp.checked_add(off).is_some_and(has_valid_cd_header)
                                 })
                     };
                     if check_pair(z_sz, z_off) {
@@ -5035,7 +5035,7 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
                     }
                     let sfx_base = (cand as i128) - ((z64_rel as u64) as i64 as i128);
                     let start_u64 = (sfx_base as u64).wrapping_add(z_off as u64);
-                    if usize::try_from(start_u64).is_ok_and(&has_valid_cd_header) {
+                    if usize::try_from(start_u64).is_ok_and(has_valid_cd_header) {
                         return true;
                     }
                     let mix_sz = if e32_size == U32_MAX { z_sz } else { e32_size };
