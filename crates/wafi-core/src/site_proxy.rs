@@ -4085,8 +4085,13 @@ mod tests {
 
     /// Offload on the compute pool from `below` bytes.
     fn test_offload(below: usize) -> crate::compute::Offload {
+        // A fairness key of its own for every call: the compute pool is the
+        // process's, shared by every test running at once, and a key over its
+        // fair share is throttled (Busy(Throttled)) while others wait.
+        static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let key = NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let compute = crate::compute::Compute::global(&crate::config::Edge::default());
-        crate::compute::Offload::new(&compute.waf, below, 0)
+        crate::compute::Offload::new(&compute.waf, below, key)
     }
 
     fn message_headers() -> HeaderMap {
