@@ -6,7 +6,10 @@
 //! - `OnlyArgs`: each leaf element is in `ARGS`, and `XML:` is empty.
 //!
 //! An argument is named `xml.` and the local names of the leaf's path, its
-//! value the leaf's text as written. Attributes never reach `ARGS`.
+//! value the leaf's text as written; an element with children is one too
+//! when its own text is more than blanks (mixed content, joined around the
+//! children). Each attribute, namespace declarations included, is an
+//! argument `<path>.@<name>`, counted against SecArgumentsLimit.
 //! `REQUEST_BODY` stays the raw body in every mode.
 
 use wafi_modsec::ModSecurity;
@@ -58,8 +61,9 @@ fn on_adds_the_leaf_elements_to_args_and_keeps_xml() {
     assert!(sees("On", "ARGS:xml.order.item", "@rx ^ widget $"));
     // An empty leaf is an argument with an empty value.
     assert!(sees("On", "&ARGS:xml.order.note", "@eq 1"));
-    // Only leaves: `order` has children; `id` is an attribute.
-    assert!(sees("On", "&ARGS", "@eq 2"));
+    // The leaves and the attribute; `order` has children and no text.
+    assert!(sees("On", "&ARGS", "@eq 3"));
+    assert!(sees("On", "ARGS:xml.order.@id", "@streq 7"));
     assert!(sees("On", "XML:/*", "@contains widget"));
     assert!(sees("On", "XML://@*", "@streq 7"));
 }
@@ -67,7 +71,7 @@ fn on_adds_the_leaf_elements_to_args_and_keeps_xml() {
 #[test]
 fn only_args_fills_args_and_leaves_xml_empty() {
     assert!(sees("OnlyArgs", "ARGS:xml.order.item", "@rx ^ widget $"));
-    assert!(sees("OnlyArgs", "&ARGS", "@eq 2"));
+    assert!(sees("OnlyArgs", "&ARGS", "@eq 3"));
     assert!(!sees("OnlyArgs", "&XML", "@gt 0"));
 }
 
@@ -83,7 +87,7 @@ fn request_body_stays_raw_in_every_mode() {
 
 #[test]
 fn the_directive_is_case_insensitive_and_checked() {
-    assert!(sees("onlyargs", "&ARGS", "@eq 2"));
+    assert!(sees("onlyargs", "&ARGS", "@eq 3"));
     let err = ModSecurity::from_string("SecParseXmlIntoArgs Yes").err();
     assert!(err.is_some(), "an invalid value must fail the load");
 }
@@ -113,4 +117,52 @@ fn cdata_and_entities_reach_the_argument() {
     let rules = "SecParseXmlIntoArgs On\n\
                  SecRule ARGS:xml.o.q \"@streq 1 UNION SELECT & x\" \"id:1,phase:2,deny\"";
     assert!(blocked(rules, body));
+}
+
+/// An attribute, a namespace declaration and the text of an element with
+/// children are arguments as v3 adds them: a payload there reaches the
+/// backend, so it must reach the rules on ARGS too.
+#[test]
+fn attributes_namespaces_and_mixed_text_are_arguments() {
+    let body = br#"<r xmlns:p="urn:x" xmlns="urn:a&amp;b"><a p:k="v&amp;w" j="1">at<c>z</c>tack<b/></a><q xmlns=""/></r>"#;
+    for mode in ["On", "OnlyArgs"] {
+        for (target, operator) in [
+            ("ARGS:xml.r.a.@p:k", "@streq v&w"),
+            ("ARGS:xml.r.a.@j", "@streq 1"),
+            ("ARGS:xml.r.@xmlns:p", "@streq urn:x"),
+            ("ARGS:xml.r.@xmlns", "@streq urn:a&b"),
+            ("&ARGS:xml.r.q.@xmlns", "@eq 1"),
+            ("ARGS:xml.r.a", "@streq attack"),
+            ("ARGS:xml.r.a.c", "@streq z"),
+        ] {
+            let rules = format!(
+                "SecParseXmlIntoArgs {mode}\nSecRule {target} \"{operator}\" \"id:1,phase:2,deny\""
+            );
+            assert!(blocked(&rules, body), "{mode}: {target} {operator}");
+        }
+        // Blanks between tags are no argument.
+        let rules = format!(
+            "SecParseXmlIntoArgs {mode}\nSecRule &ARGS:xml.r \"@eq 0\" \"id:1,phase:2,deny\""
+        );
+        assert!(blocked(&rules, b"<r>\n  <a>1</a>\n</r>"), "{mode}");
+    }
+}
+
+/// Attributes and namespace declarations count against SecArgumentsLimit:
+/// a body with more of them than the limit is a body error, not a body
+/// whose arguments past the limit go uninspected.
+#[test]
+fn attributes_count_against_the_arguments_limit() {
+    for body in [
+        &br#"<r a="1" b="2" c="3"/>"#[..],
+        br#"<r xmlns:a="u" xmlns:b="v" xmlns:c="w"/>"#,
+    ] {
+        let rules = "SecParseXmlIntoArgs OnlyArgs\nSecArgumentsLimit 2\n\
+                     SecRule REQBODY_ERROR \"@eq 1\" \"id:1,phase:2,deny\"";
+        assert!(blocked(rules, body), "{}", String::from_utf8_lossy(body));
+    }
+    // Three attributes and the empty leaf: four arguments.
+    let rules = "SecParseXmlIntoArgs OnlyArgs\nSecArgumentsLimit 4\n\
+                 SecRule REQBODY_ERROR \"@eq 1\" \"id:1,phase:2,deny\"";
+    assert!(!blocked(rules, br#"<r a="1" b="2" c="3"/>"#));
 }

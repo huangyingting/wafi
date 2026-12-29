@@ -706,11 +706,13 @@ impl CompiledRuleset {
                 Directive::SecResponseBodyLimitAction(value) => {
                     ruleset.body_config.response_limit_action = Some(value)
                 }
-                Directive::SecResponseBodyMimeType(values) => {
-                    ruleset.body_config.response_mime_types.extend(values)
-                }
+                Directive::SecResponseBodyMimeType(values) => ruleset
+                    .body_config
+                    .response_mime_types
+                    .get_or_insert_with(Vec::new)
+                    .extend(values),
                 Directive::SecResponseBodyMimeTypesClear => {
-                    ruleset.body_config.response_mime_types.clear()
+                    ruleset.body_config.response_mime_types = Some(Vec::new())
                 }
                 Directive::SecParseXmlIntoArgs(mode) => ruleset.body_config.xml_args = mode,
                 Directive::SecJsonArgNames(v2) => ruleset.body_config.json_v2_names = v2,
@@ -1904,15 +1906,19 @@ fn ineffective_control_targets(actions: &[crate::parser::Action]) -> Vec<(String
 /// express.
 ///
 /// `XML:/*` and `XML://@*` are answered from the flattened body and cover every
-/// `XML:` target in the stock OWASP CRS. Anything richer needs a real XPath
-/// evaluator, and a rule asking for one inspects nothing through that target --
-/// worth saying at load time rather than leaving to be inferred from traffic.
+/// `XML:` target in the stock OWASP CRS; other expressions are evaluated over
+/// the document's tree (crate::variables::xpath). One outside that subset
+/// inspects nothing through that target -- worth saying at load time rather
+/// than leaving to be inferred from traffic.
 fn report_unsupported_xml_selectors(variables: &[VariableSpec], rule_id: &Option<String>) {
     for var in variables {
         if !matches!(var.name, VariableName::Xml | VariableName::RequestXml) {
             continue;
         }
-        if XmlTarget::from_selection(var.selection.as_ref()).is_some() {
+        if XmlTarget::from_selection(var.selection.as_ref()).is_some()
+            || matches!(&var.selection, Some(Selection::Key(k))
+                if crate::variables::xpath::XPath::parse(k).is_some())
+        {
             continue;
         }
         let selector = match &var.selection {
@@ -1923,9 +1929,8 @@ fn report_unsupported_xml_selectors(variables: &[VariableSpec], rule_id: &Option
         tracing::warn!(
             rule_id = %rule_id.as_deref().unwrap_or("(no id)"),
             selector = %selector,
-            "rule selects XML with an XPath expression this engine cannot \
-             evaluate; only XML:/* and XML://@* are supported, and this target \
-             will match nothing"
+            "rule selects XML with an XPath expression outside the subset this \
+             engine evaluates; this target will match nothing"
         );
     }
 }

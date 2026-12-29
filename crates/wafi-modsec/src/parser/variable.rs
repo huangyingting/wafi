@@ -436,8 +436,9 @@ pub enum VariableName {
 /// every `XML:` target in the stock rule set. Resolving those two costs nothing
 /// at request time and needs no XPath engine.
 ///
-/// Anything else is genuinely unsupported and is reported when the rules load,
-/// rather than resolving to nothing and leaving the rule silently dead.
+/// Any other expression is evaluated over the document's tree when it is read
+/// (`variables::xpath`); one outside the subset evaluated there is reported
+/// when the rules load, rather than resolving to nothing silently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XmlTarget {
     /// `XML:/*` -- element text.
@@ -1032,8 +1033,12 @@ pub(crate) fn parse_single_variable(input: &str) -> Result<VariableSpec> {
         (false, input)
     };
 
-    // Find colon for selection (use memchr-style search)
-    let colon_pos = input.bytes().position(|b| b == b':');
+    // Find colon for selection (use memchr-style search). v3's scanner
+    // also takes a `.` after the name of a collection (`TX.score`).
+    let colon_pos = input.bytes().position(|b| b == b':').or_else(|| {
+        let dot = input.bytes().position(|b| b == b'.')?;
+        dot_selects(&input[..dot]).then_some(dot)
+    });
 
     let (name_str, selection) = match colon_pos {
         Some(pos) => {
@@ -1070,9 +1075,58 @@ pub(crate) fn parse_single_variable(input: &str) -> Result<VariableSpec> {
     })
 }
 
+/// Whether v3's scanner reads `NAME.key` as `NAME:key` for this variable
+/// (the collections its scanner lists with `[:.]`).
+fn dot_selects(name: &str) -> bool {
+    [
+        "ARGS",
+        "ARGS_GET",
+        "ARGS_POST",
+        "ARGS_NAMES",
+        "ARGS_GET_NAMES",
+        "ARGS_POST_NAMES",
+        "ENV",
+        "FILES",
+        "FILES_NAMES",
+        "FILES_SIZES",
+        "FILES_TMP_CONTENT",
+        "FILES_TMPNAMES",
+        "GEO",
+        "GLOBAL",
+        "IP",
+        "MATCHED_VARS",
+        "MATCHED_VARS_NAMES",
+        "MULTIPART_FILENAME",
+        "MULTIPART_NAME",
+        "MULTIPART_PART_HEADERS",
+        "REQUEST_COOKIES",
+        "REQUEST_COOKIES_NAMES",
+        "REQUEST_HEADERS",
+        "REQUEST_HEADERS_NAMES",
+        "RESOURCE",
+        "RESPONSE_HEADERS",
+        "RESPONSE_HEADERS_NAMES",
+        "RULE",
+        "SESSION",
+        "TX",
+        "USER",
+    ]
+    .iter()
+    .any(|n| n.eq_ignore_ascii_case(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dot_selects_a_key_of_a_collection_as_v3_reads_it() {
+        let vars = parse_variables("TX.partial|&ARGS.id|REQUEST_HEADERS.x.y").unwrap();
+        assert!(matches!(&vars[0].selection, Some(Selection::Key(k)) if k == "partial"));
+        assert!(vars[1].count_mode && vars[1].name == VariableName::Args);
+        assert!(matches!(&vars[2].selection, Some(Selection::Key(k)) if k == "x.y"));
+        assert!(parse_variables("REQUEST_URI.x").is_err());
+    }
 
     #[test]
     fn counted_names_are_the_target_without_its_ampersand() {

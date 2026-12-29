@@ -852,33 +852,27 @@ impl Transaction {
     }
 
     /// Whether the response body is inspected: SecResponseBodyAccess, and
-    /// a media type SecResponseBodyMimeType lists (or none listed, or one
+    /// a media type SecResponseBodyMimeType lists (or no list set, or one
     /// that cannot be told: several Content-Types, or one not UTF-8).
     fn inspects_response_body(&self) -> bool {
         let config = self.ruleset.body_config();
-        let mime_allowed = config.response_mime_types.is_empty()
+        let listed = |media: &str| {
+            config
+                .response_mime_types
+                .as_ref()
+                .is_some_and(|types| types.iter().any(|t| t.eq_ignore_ascii_case(media)))
+        };
+        let mime_allowed = config.response_mime_types.is_none()
             || self.response.has_invalid_content_type
             || self.response.content_types.len() > 1
             || self.response.content_types.iter().any(|ct| {
-                if has_ambiguous_or_malformed_response_content_type(ct) {
-                    return true;
-                }
-                let media = media_type_essence(ct);
-                config
-                    .response_mime_types
-                    .iter()
-                    .any(|t| t.eq_ignore_ascii_case(&media))
+                has_ambiguous_or_malformed_response_content_type(ct)
+                    || listed(&media_type_essence(ct))
             })
             || (self.response.content_types.is_empty()
                 && !self.response.content_type.is_empty()
                 && (has_ambiguous_or_malformed_response_content_type(&self.response.content_type)
-                    || {
-                        let media = media_type_essence(&self.response.content_type);
-                        config
-                            .response_mime_types
-                            .iter()
-                            .any(|t| t.eq_ignore_ascii_case(&media))
-                    }));
+                    || listed(&media_type_essence(&self.response.content_type))));
         self.controls
             .response_body_access_with_default(config.response_access)
             && (mime_allowed || self.controls.force_response_body_variable())
@@ -2109,6 +2103,24 @@ impl Transaction {
                 return;
             }
 
+            // `@validateDTD` validates the XML document the body processor
+            // read, whatever the value (as v3: no document, or one read
+            // with an error, is a match).
+            if let Some(dtd) = operator.as_validate_dtd() {
+                let body = &self.request.body;
+                let document = self
+                    .request
+                    .xml_document
+                    .then(|| body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body));
+                let result = if dtd.rejects(document) {
+                    crate::operators::OperatorResult::whole(true, &value)
+                } else {
+                    crate::operators::OperatorResult::no_match()
+                };
+                record(&value, result);
+                return;
+            }
+
             // A value the request holds is transformed once per chain in a
             // phase, and the profile of what that made of it answers the
             // operator's checks for every rule with the chain
@@ -2264,6 +2276,7 @@ impl Transaction {
         let filter_by_msg = removes && self.controls.has_msg_target_removals(owner_msg);
         let rule_has_removals = filter_by_id || filter_by_tag || filter_by_msg;
 
+        let validates_dtd = rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd;
         for (position, spec) in rule.variables.iter().enumerate().skip(first) {
             // An exclusion reduces the count, which is what a rule like
             // `SecRule &ARGS:x "@eq 0"` is asking about.
@@ -2293,7 +2306,7 @@ impl Transaction {
                     spec,
                 );
             let cacheable = chain != 0 && super::values::holds_request_data(spec.name);
-            let each = |name: ResolvedName<'_>, value: Cow<'_, str>| {
+            let mut each = |name: ResolvedName<'_>, value: Cow<'_, str>| {
                 // Rendered only for a target a `ctl:` exclusion can concern.
                 if filter_targets && self.removes_value(owner, spec, &name.rendered()) {
                     return;
@@ -2304,6 +2317,22 @@ impl Transaction {
                     test(TargetName::Value(name), spec.name, value, cacheable, values);
                 }
             };
+            // v3's bare `XML` is one value, the document tree, which
+            // `@validateDTD` validates (there may be no document).
+            if validates_dtd
+                && matches!(
+                    spec.name,
+                    crate::parser::VariableName::Xml | crate::parser::VariableName::RequestXml
+                )
+                && spec.selection.is_none()
+                && !spec.count_mode
+            {
+                each(
+                    ResolvedName::scalar("XML"),
+                    Cow::Borrowed("[XML document tree]"),
+                );
+                continue;
+            }
             // A target the plan prepared is read where the plan says; the
             // resolver finds any other, and every target without a plan.
             match plan.map(|plan| plan.target(position)) {

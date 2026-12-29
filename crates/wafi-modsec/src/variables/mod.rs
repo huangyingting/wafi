@@ -10,6 +10,7 @@ mod key_regex;
 mod resolver;
 mod response;
 mod tx;
+pub(crate) mod xpath;
 pub use wafi_inspect::model::uploads;
 
 pub use collection::{Collection, HashMapCollection, MutableCollection};

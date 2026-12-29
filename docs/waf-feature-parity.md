@@ -2,7 +2,7 @@
 
 What wafi-modsec supports of the SecLang features that ModSecurity v3.0.19
 (libmodsecurity, the reference) and Coraza v3.9.0 implement, what is
-missing, and what differs on purpose. Status as of 2026-12-26 (`a941ccc`);
+missing, and what differs on purpose. Status as of 2026-12-29 (#107's suite gaps, #104's `@validateDTD`);
 the work is tracked in #109, one issue per gap below.
 Speed against the two is in [waf-comparison.md](waf-comparison.md); the
 request-body processors and the strictness rules the gateway loads in
@@ -31,7 +31,7 @@ rules in [azure-waf-coverage.md](azure-waf-coverage.md).
 | directives | 22 (+11 the probe gave a bad argument) | 55 | 0 |
 
 Suites:
-- **ModSecurity v3.0.19 regression:** 885 cases pass, 561 pass in part, 127 are known failures (mostly deviations and log-text differences, below), and 163 are unsupported.
+- **ModSecurity v3.0.19 regression:** 965 cases pass, 583 pass in part, 100 are known failures (all but one deviations and log-text differences, below), and 88 are unsupported (Lua, remote rules, legacy GeoIP, v3's XML Schema). v3.0.14's: 287 pass, 266 in part, 61 known failures.
 - **ModSecurity unit tests:** 4,508 pass.
 - **CRS corpus:** 5463/5463.
 
@@ -55,7 +55,13 @@ Suites:
 | `@fuzzyHash` (ssdeep, in-house) | `c0d0c35` |
 | PCRE-only patterns on a backtracking matcher, `SecPcreMatchLimit`, MSC_PCRE_LIMITS_EXCEEDED (#106); the verify operators step as v3 for `\K` and `\G` | `b7579ce` |
 | The audit log (#105): SecAuditEngine and the other SecAuditLog directives, native and JSON, serial and concurrent; `redirect:'...'` without its quotes | this change |
-| Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | this change |
+| Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | earlier |
+| Configuration errors v3 reports (#107): SecDefaultAction without a disruptive action (or only `block`), with `id`/`rev`/`ver`/`maturity`/`accuracy`/`chain` or `t:none`, or twice for a phase; `xmlns` not `prefix=http://...`; a `!` with no operator after it | this change |
+| Response bodies as v3 (#107): SecResponseBodyAccess off unless On; SecResponseBodyLimit 512 KiB and SecRequestBodyLimit 128 MiB when not set (they were unbounded); SecResponseBodyMimeTypesClear inspects no type; OUTBOUND_DATA_ERROR empty for a body not inspected | this change |
+| XML into ARGS as v3 (#107): attributes and namespace declarations (`xml.r.@xmlns:p`), and the text of an element with children, are arguments, counted against SecArgumentsLimit and the argument budget; with OnlyArgs a parse error reads `Failed to parse document for ARGS.` | this change |
+| `@validateDTD` (#104): an in-house DTD reader and validator, content models run as automata (linear) | this change |
+| XPath in `XML:` targets (#107): location paths, predicates, unions and the common functions, over a tree built for the rule (`variables/xpath.rs`), bounded | this change |
+| `COLLECTION.key` as `COLLECTION:key` (`TX.score`), as v3's scanner reads it | this change |
 
 ## Missing
 
@@ -93,7 +99,7 @@ and unused (v3 uses it only for its own temporary files).
 ### 4. Validation and fuzzy hashing (#104)
 
 - **`@validateSchema`:** Coraza's JSON Schema form is done: a `.json` operand is a schema file, compiled at load by `wafi_common::json_schema` (drafts 4 to 2020-12, `$ref`s to files, none fetched); a value that is not JSON, repeats a member name, or violates the schema matches. v3's form, an XML Schema (`.xsd`), is not implemented (the operator does not match).
-- **`@validateDTD`:** v3 only; not implemented. It, v3's XML Schema `@validateSchema`, `@validateHash`, `@gsbLookup` and `@rsub` never match, and say so in a warning when the rules load.
+- **`@validateDTD`:** done, as v3 (`operators/validate_dtd.rs`): the DTD file is read when the rules load (a missing one fails the load), and the XML body the processor read as a tree is validated against it as libxml2's `xmlValidateDtd` does: elements declared, content models (`EMPTY`, `ANY`, mixed, element content run as an automaton over the children, linear whatever the model), attributes declared and of their type (`ID` unique, `IDREF` to an `ID`, enumerations, `#REQUIRED`, `#FIXED`). As v3, the rule matches when there is no tree (no XML body, a body with an error, SecParseXmlIntoArgs OnlyArgs) or the DTD cannot be read; a parameter entity reference or a conditional section in the DTD is not expanded, so such a DTD cannot be read (fails closed). v3's XML Schema `@validateSchema`, `@validateHash`, `@gsbLookup` and `@rsub` never match, and say so in a warning when the rules load.
 - **`@fuzzyHash`:** done, as v3 (`<file of ssdeep digests> <threshold>`): the value's digest (`wafi_common::ssdeep`, written from the algorithm and checked against libfuzzy digest for digest and score for score, `scripts/testdata/ssdeep-ref.sh`) scores at least the threshold against one of the file's.
 - **SecXmlExternalEntity:** not planned. This engine never fetches external entities, and that stays so.
 
@@ -107,15 +113,15 @@ Done: a pattern the linear-time engine refuses for a construct only PCRE's backt
 
 ### 7. Configuration errors and remaining v3.0.19 suite gaps (#107)
 
+Done: the configuration errors the suite checks, response bodies, XML
+into ARGS, nested Include paths (the suite's runner now resolves them from
+v3's `test/` directory, as v3's runner does), XPath. Left:
+
 | Gap | Suite cases |
 | --- | --- |
-| Directives v3 refuses at load ("not yet supported"), which this engine accepts and ignores: SecConnEngine, SecHash\*, SecGsbLookupDb, SecGuardianLog, SecContentInjection, SecStream\*BodyInspection, SecRuleInheritance, SecRulePerfTime, SecSensorId, SecServerSignature, SecCacheTransformations, SecChrootDir, SecCookieV0Separator, SecStatusEngine, SecInterceptOnError, SecConn\*StateLimit, SecDisableBackendCompression | part of 14 |
-| Other configuration errors v3 reports | rest of 14 |
-| Multipart strictness flags (Content-Disposition syntax, quoting, boundaries, charsets) | 8 |
-| XML into ARGS (`SecParseXmlIntoArgs`): attributes, namespace declarations, mixed text, SecArgumentsLimit | 9 |
-| Response bodies: default SecResponseBodyLimit (512 KiB) and its action, buffering with access or MIME types off | 5 |
-| JSON depth directive, empty XML, nested Include paths, non-UTF-8 phrase files, XPath | 5 |
-| SecArgumentsLimit / NoFilesLimit for multipart fields, JSON and part headers | 1 |
+| Directives v3 refuses at load ("not yet supported"), which this engine accepts and ignores: SecConnEngine, SecHash\*, SecGsbLookupDb, SecGuardianLog, SecContentInjection, SecStream\*BodyInspection, SecRuleInheritance, SecRulePerfTime, SecSensorId, SecServerSignature, SecCacheTransformations, SecChrootDir, SecCookieV0Separator, SecStatusEngine, SecInterceptOnError, SecConn\*StateLimit, SecDisableBackendCompression | none fails |
+| A quoted operator argument that spans lines (a CR LF inside the quotes) | 1 |
+| XPath: the rule's `xmlns` prefixes (a prefix matches as written), axes other than child, descendant, self, parent and attribute, arithmetic | none fails |
 
 ### 8. Not planned without a need
 
@@ -140,6 +146,9 @@ Each is in the `.known` ratchets with its reason.
 | A malformed response Content-Type has its body inspected | v3 skips it | fails closed |
 | A lone `%` in an action's text is kept | v3's scanner drops it | a lexer quirk |
 | `drop` reports 444 | v3 reports 403 | nginx's close-the-connection status |
+| With no SecRuleEngine the engine is On (its rules block) | v3 runs disruptive actions only with SecRuleEngine On | a rule set loaded to protect should protect |
+| An XPath name without a prefix matches the local name in any namespace | libxml2 matches elements in no namespace only | a default namespace (`xmlns="urn:x"`) would hide the document from every `XML:/a/b` rule |
+| ARGS_COMBINED_SIZE is an integer (`22`) | v3 writes a double (`22.000000`) | as Coraza |
 | A quoted string a rule file never closes is refused | v3 reads to the end of the file | a silent half-rule is worse |
 | Exclusions match argument keys exactly | v3 ignores case | never widens past what was written |
 | A negated `@rx` reads `^` and `$` as the start and end of the whole value (unless the pattern writes `(?m)`) | v3 compiles every `@rx` multi-line | an allowlist (`!@rx ^[0-9]+$`) would pass `12\nattack` on its clean first line (as Coraza) |

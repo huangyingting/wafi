@@ -96,16 +96,19 @@ count (the crate's README), update docs/waf-feature-parity.md, and delete the ro
 `SecRequestBodyLimit` and `SecResponseBodyLimit` and their limit actions follow
 `Transaction::appendRequestBody` and `appendResponseBody` in v3's
 `src/transaction.cc` (reference revision `475aece84b0823a4318cf31c558a9584d660dc47`).
-A limit of zero is unbounded, and a body exactly at its limit is accepted.
-On overflow, ProcessPartial retains only the prefix that fits. Reject discards
-the overflowing chunk and records a 403 intervention only in enabled mode.
-Without an explicit limit action the overflowing chunk is discarded without a
-limit-generated intervention. The corresponding data-error variable becomes 1.
+A limit of zero is unbounded, and a body exactly at its limit is accepted;
+without the directive the limit is v3's, 128 MiB for requests and 512 KiB
+for responses. On overflow the prefix that fits is kept; Reject, or no limit
+action (v3.0.19's `bodyLimitAction`), records a 403 intervention in enabled
+mode, ProcessPartial inspects the prefix. The corresponding data-error
+variable becomes 1; OUTBOUND_DATA_ERROR is empty when the response body is
+not inspected.
 Callers must check `intervention()` after appending a body, before forwarding it.
 
-Request access can be overridden by `ctl:requestBodyAccess`. Response MIME
-lists accumulate; `SecResponseBodyMimeTypesClear` clears them. An empty list
-imposes no filter, as in v3. Limits do not retroactively shrink an acquired body.
+Request access can be overridden by `ctl:requestBodyAccess`. A response body
+is buffered only with `SecResponseBodyAccess On` (off when not set, as in v3).
+Response MIME lists accumulate; without any, every type is inspected;
+`SecResponseBodyMimeTypesClear` sets the list empty, so none is, as in v3. Limits do not retroactively shrink an acquired body.
 `SecRequestBodyNoFilesLimit` is as in v3.0.19: a urlencoded, JSON or XML body
 over it is a request body error and is not parsed; for a multipart body, the
 part header lines, the form fields' content and the part names
@@ -115,12 +118,6 @@ skipped, a request body error for multipart, JSON and XML (as `ARGS`), not
 for the query string or a urlencoded body.
 `SecRequestBodyInMemoryLimit` remains unsupported: v3 rejects it and delegates
 buffering to the connector (`src/parser/seclang-parser.yy`).
-
-When setting a body limit, explicitly set the corresponding limit action to
-`Reject` or `ProcessPartial`. With no action, overflow discards the entire
-incoming chunk without a limit-generated intervention. A caller appending an
-entire over-limit request body in one call therefore inspects no body, and the
-limit alone allows the request. This is v3 behavior, not a safe default policy.
 
 Previously ignored body access and response MIME directives now take effect:
 `Off` disables inspection, and a MIME allowlist can reduce response inspection

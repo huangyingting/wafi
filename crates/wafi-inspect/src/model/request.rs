@@ -111,6 +111,10 @@ pub struct RequestData {
     /// that the origin application happily accepts is a bypass when it
     /// happens quietly.
     pub body_error: Option<String>,
+    /// The XML processor read the body as a document tree, without an
+    /// error (v3 builds one unless SecParseXmlIntoArgs is OnlyArgs):
+    /// `@validateDTD` has a document to validate.
+    pub xml_document: bool,
     /// Request body.
     pub body: Vec<u8>,
     /// Phase 2 has begun: `Some(whether the body is part of FULL_REQUEST)`
@@ -1127,7 +1131,7 @@ impl RequestData {
                         // REQBODY_ERROR. For permitted non-UTF-8 single-byte
                         // encodings (e.g. ISO-8859-1), normalize via stand-in
                         // text consistently with `Event::Text`.
-                        let value = match attr.normalized_value() {
+                        let mut value = match attr.normalized_value() {
                             // The document's own text (crate::bytes)
                             Ok(value) => crate::bytes::text_str(&value).into_owned(),
                             Err(ValueError::NotUtf8) => {
@@ -1159,12 +1163,33 @@ impl RequestData {
                             }
                         };
                         parsed_keys.push(attr_name.clone());
+                        // Every attribute, namespace declarations included,
+                        // is an argument `<path>.@<name>` (`.@xmlns:p`), as
+                        // v3's SAX handler adds them: a backend reads them,
+                        // so they count against SecArgumentsLimit and the
+                        // budget like any other.
+                        if into_args {
+                            if room == 0 {
+                                self.arguments_limit_reached = true;
+                                let msg = "XML parsing error: XML: SecArgumentsLimit exceeded";
+                                self.body_error = Some(msg.into());
+                                return Err(msg.into());
+                            }
+                            room -= 1;
+                            let name = format!("xml.{}.@{}", local_path.join("."), attr_name);
+                            let value = if into_xml {
+                                value.clone()
+                            } else {
+                                std::mem::take(&mut value)
+                            };
+                            cap!(args_post, args_budget, name, value);
+                        }
                         // A namespace declaration (`xmlns`, `xmlns:p`) is
                         // document structure, not data (Namespaces in XML
-                        // 1.0, section 3). Flattening it put `xmlns` into
-                        // ARGS_NAMES, which CRS 941130 reads as an XSS
-                        // attribute vector, blocking any namespaced document.
-                        // The declaration stays visible in REQUEST_BODY.
+                        // 1.0, section 3). Flattening it into the XML
+                        // collection put it in front of XML:/* and XML://@*
+                        // rules (CRS 941130 reads `xmlns` as an XSS vector),
+                        // blocking any namespaced document.
                         if is_namespace_declaration(&attr_name) {
                             continue;
                         }
@@ -1191,7 +1216,11 @@ impl RequestData {
                             let name = format!("xml.{}", path.join("."));
                             cap!(xml, xml_budget, name, trimmed.to_string());
                         }
-                        if into_args && has_child.last() == Some(&false) {
+                        // A leaf, or an element whose own text (mixed
+                        // content, joined around its children) is more than
+                        // the blanks between tags, as v3 adds it.
+                        if into_args && (has_child.last() == Some(&false) || !is_blank(&collected))
+                        {
                             // Over SecArgumentsLimit the parse stops, an
                             // error, as v3's SAX handler stops it
                             if room == 0 {
@@ -1366,7 +1395,11 @@ impl RequestData {
             refuse!(r);
         }
 
-        if let Some(msg) = first_error {
+        if let Some(mut msg) = first_error {
+            // With OnlyArgs v3 parses the body for ARGS alone, and says so.
+            if mode == crate::model::XmlArgsMode::OnlyArgs {
+                msg = "XML parsing error: XML: Failed to parse document for ARGS.".into();
+            }
             self.body_error = Some(msg.clone());
             return Err(msg);
         }
@@ -1383,6 +1416,7 @@ impl RequestData {
             return Err(msg);
         }
 
+        self.xml_document = into_xml;
         Ok(())
     }
 
@@ -2220,7 +2254,11 @@ fn flush_open_xml_elements(
             let name = format!("xml.{}", path.join("."));
             let _ = salvage_add(xml, xml_budget, name, trimmed.to_string());
         }
-        if into_args && has_child.last() == Some(&false) && *room > 0 && !collected.is_empty() {
+        if into_args
+            && (has_child.last() == Some(&false) || !is_blank(&collected))
+            && *room > 0
+            && !collected.is_empty()
+        {
             let name = format!("xml.{}", local_path.join("."));
             if salvage_add(args_post, args_budget, name, collected) {
                 *room -= 1;
@@ -2833,6 +2871,12 @@ fn decode_name(raw: &[u8]) -> String {
 
 /// Whether an attribute's qualified name declares a namespace: `xmlns` itself
 /// or an `xmlns:<prefix>`.
+/// Only the white space between two tags (v3's `isBlank`).
+fn is_blank(text: &str) -> bool {
+    text.bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
 fn is_namespace_declaration(name: &str) -> bool {
     name == "xmlns" || name.starts_with("xmlns:")
 }

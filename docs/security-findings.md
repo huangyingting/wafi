@@ -128,24 +128,20 @@ it found, with tests (the commit messages list each finding):
 
 ## 4. Open
 
-All low severity, each listed with its reason in
-`crates/wafi-modsec/tests/data/ext_modsec_regression.known` (21 low
-entries; the other 76 entries there are documented deviations):
+Low severity, listed with its reason in
+`crates/wafi-modsec/tests/data/ext_modsec_regression.known` (one low entry;
+the others there are documented deviations):
 
-- **Configuration errors** v3 reports at load are not all reported (7 entries).
-- **Directives and body corners:** the JSON depth directive, empty XML
-  bodies, response body access, nested `Include` paths, non-UTF-8 phrase
-  files in one test, XPath (5).
-- **Multipart strictness flags** (Content-Disposition syntax, quoting,
-  boundaries, charsets) not set in some cases; they matter only to rules on
-  `MULTIPART_STRICT_ERROR` / `REQBODY_ERROR` (3).
-- **XML into ARGS** (`SecParseXmlIntoArgs On|OnlyArgs`): attributes,
-  namespace declarations and mixed text are not arguments, so they are not
-  charged to the budget either (3).
-- `SecArgumentsLimit` / `SecRequestBodyNoFilesLimit` not applied to
-  multipart fields, JSON or part headers (1).
-- The default `SecResponseBodyLimit` (512 KiB) and its action (1).
 - A quoted operator argument spanning lines (1).
+
+Closed 2026-12-29 (#107): configuration errors v3 reports at load, nested
+`Include` paths, response body access and the default
+`SecResponseBodyLimit` (512 KiB) and `SecRequestBodyLimit` (128 MiB; both
+were unbounded when not set), XML into ARGS (attributes, namespace
+declarations and mixed text are arguments, charged to SecArgumentsLimit
+and the budget), XPath in `XML:` targets. Re-triaged as deviations: the
+multipart strictness and arguments-limit entries (engine On by default,
+v3.0.14-only expectations, ARGS_COMBINED_SIZE as an integer).
 
 Owner: the security machine.
 

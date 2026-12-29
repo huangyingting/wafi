@@ -861,6 +861,8 @@ fn presence_source(spec: &VariableSpec) -> u64 {
         Args | ArgsNames => QUERY | BODY,
         ArgsGet | ArgsGetNames => QUERY,
         ArgsPost | ArgsPostNames => BODY,
+        // Bare, v3's one value: the document tree.
+        Xml | RequestXml if spec.selection.is_none() => ALWAYS,
         Xml | RequestXml => XML,
         RequestCookies | RequestCookiesNames => COOKIE,
         Files | FilesNames => FILE,

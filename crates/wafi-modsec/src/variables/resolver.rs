@@ -106,7 +106,7 @@ impl<'a> ResolvedName<'a> {
         }
     }
 
-    fn scalar(name: &'static str) -> Self {
+    pub(crate) fn scalar(name: &'static str) -> Self {
         Self {
             collection: name,
             member: None,
@@ -545,13 +545,17 @@ impl<'a> VariableResolver<'a> {
                 "INBOUND_DATA_ERROR",
                 if request.inbound_data_error { "1" } else { "0" },
             ),
+            // `1` once the body went over its limit, `0` from phase 4 on
+            // when the body is inspected, empty otherwise (v3).
             VariableName::OutboundDataError => scalar(
                 visit,
                 "OUTBOUND_DATA_ERROR",
                 if response.outbound_data_error {
                     "1"
-                } else {
+                } else if response.inspected_length.is_some() {
                     "0"
+                } else {
+                    ""
                 },
             ),
             VariableName::RequestBody if !request.body_variable_hidden => {
@@ -1061,8 +1065,30 @@ impl<'a> VariableResolver<'a> {
         'a: 's,
     {
         let Some(target) = XmlTarget::from_selection(selection.as_ref()) else {
-            // An XPath expression this engine cannot express. Reported when the
-            // rules load, so there is nothing to say per request.
+            // Any other XPath expression is evaluated over the document's
+            // tree, built for it (super::xpath); one outside the subset read
+            // there was reported when the rules loaded.
+            let Some(Selection::Key(expression)) = selection else {
+                return;
+            };
+            let request: &'a RequestData = self.request;
+            // As v3: no tree without the XML processor, or with OnlyArgs
+            // (whose XML collection is empty).
+            if request.body_processor != "XML"
+                || (!request.xml_document && request.xml.iter().next().is_none())
+            {
+                return;
+            }
+            let Some(xpath) = super::xpath::XPath::parse(expression) else {
+                return;
+            };
+            let document = super::xpath::Document::parse(&request.body);
+            for value in xpath.select(&document) {
+                visit(
+                    ResolvedName::member(variable, expression.clone()),
+                    Cow::Owned(value),
+                );
+            }
             return;
         };
 

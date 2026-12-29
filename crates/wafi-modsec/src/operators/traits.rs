@@ -155,6 +155,12 @@ pub trait Operator: Send + Sync {
         None
     }
 
+    /// The operator as `@validateDTD`, which the engine runs against the
+    /// transaction's XML document.
+    fn as_validate_dtd(&self) -> Option<&super::validate_dtd::ValidateDtdOperator> {
+        None
+    }
+
     /// The operator as `@restpath`, which the engine runs itself: it stores
     /// into the transaction.
     fn as_rest_path(&self) -> Option<&super::restpath::RestPathOperator> {

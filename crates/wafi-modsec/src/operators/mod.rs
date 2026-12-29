@@ -12,6 +12,7 @@ pub(crate) mod restpath;
 mod schema;
 pub(crate) use requirements::{is_dotted, is_token};
 mod traits;
+mod validate_dtd;
 mod validation;
 mod verify;
 
@@ -26,6 +27,7 @@ pub(crate) use geo::geo_lookup;
 pub use network::{IpMatchOperator, RblOperator};
 pub use pattern::{PmOperator, RxOperator};
 pub use traits::{Operator, OperatorResult};
+pub use validate_dtd::ValidateDtdOperator;
 pub use validation::{ValidateUrlEncodingOperator, ValidateUtf8EncodingOperator};
 pub use verify::{VerifyCcOperator, VerifyCpfOperator, VerifySsnOperator};
 
@@ -162,10 +164,11 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::ValidateSchema if schema::JsonSchemaOperator::takes(argument) => {
             Ok(Arc::new(schema::JsonSchemaOperator::new(argument)?))
         }
-        // v3's XML Schema and DTD validation is not implemented, nor
-        // `@validateHash` (neither v3 nor Coraza has it): such a rule never
-        // matches, which is said when it loads rather than passed over.
-        OperatorName::ValidateHash | OperatorName::ValidateDtd | OperatorName::ValidateSchema => {
+        OperatorName::ValidateDtd => Ok(Arc::new(ValidateDtdOperator::new(argument)?)),
+        // v3's XML Schema validation is not implemented, nor `@validateHash`
+        // (neither v3 nor Coraza has it): such a rule never matches, which
+        // is said when it loads rather than passed over.
+        OperatorName::ValidateHash | OperatorName::ValidateSchema => {
             tracing::warn!(
                 operator = ?spec.name,
                 argument = %argument,

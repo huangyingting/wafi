@@ -253,7 +253,6 @@ fn unsupported(case: &Case, rules: &str) -> Option<String> {
         ("secremoterules", "remote rules"),
         ("@rbl", "@rbl"),
         ("@gsblookup", "@gsbLookup"),
-        ("@validatedtd", "@validateDTD"),
         ("@validateschema", "@validateSchema"),
         ("@rsub", "@rsub"),
         ("@validatehash", "@validateHash"),
