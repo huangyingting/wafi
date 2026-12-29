@@ -324,16 +324,33 @@ WAMM_CLASS_MAP = {
 }
 
 # High-precision unmistakable attack patterns wrongly labeled as 000 - Normal in WAMM.
-WAMM_NORMAL_MISLABEL_RE = re.compile(
-    r"(?:"
-    r"(?:\.\./|\.\.\\|%2e%2e(?:%2f|%5c|/|\\)|%252e%252e|%c0%2e|%c1%9c|\.\.%2f|\.\.%5c){2,}"
-    r"|(?:/|\\|%2f|%5c)(?:etc(?:/|%2f)(?:passwd|shadow|hosts)|windows(?:/|\\|%2f|%5c)win\.ini|boot\.ini|proc(?:/|%2f)self(?:/|%2f)environ)"
-    r"|/%00/"
-    r"|(?:<script\b|javascript:\s*alert\s*\(|<\?php\b|<!entity\b)"
-    r"|\bunion\s+(?:all\s+)?select\b"
-    r")",
-    re.I,
-)
+# Returns `(bucket, attack_class)` so verified attacks are relabeled transparently with
+# `orig_class="000 - Normal"` and `clean_notes` containing `"relabeled_from_normal"`.
+WAMM_MISLABEL_RULES: List[Tuple[re.Pattern, str, str]] = [
+    (
+        re.compile(
+            r"(?:"
+            r"(?:\.\./|\.\.\\|%2e%2e(?:%2f|%5c|/|\\)|%252e%252e|%c0%2e|%c1%9c|\.\.%2f|\.\.%5c){2,}"
+            r"|(?:/|\\|%2f|%5c)(?:etc(?:/|%2f)(?:passwd|shadow|hosts)|windows(?:/|\\|%2f|%5c)win\.ini|boot\.ini|proc(?:/|%2f)self(?:/|%2f)environ)"
+            r")",
+            re.I,
+        ),
+        "injection_attack",
+        "lfi",
+    ),
+    (re.compile(r"/%00/", re.I), "proto_evasion", "null_byte"),
+    (re.compile(r"(?:<script\b|javascript:\s*alert\s*\()", re.I), "injection_attack", "xss"),
+    (re.compile(r"\bunion\s+(?:all\s+)?select\b", re.I), "injection_attack", "sqli"),
+    (re.compile(r"<\?php\b", re.I), "injection_attack", "php"),
+    (re.compile(r"<!entity\b", re.I), "injection_attack", "xxe"),
+]
+
+
+def _wamm_classify_mislabeled_normal(scan_text: str) -> Optional[Tuple[str, str]]:
+    for rx, bkt, acls in WAMM_MISLABEL_RULES:
+        if rx.search(scan_text):
+            return bkt, acls
+    return None
 
 # Any real attack syntax/indicator anywhere in the FULL raw request (double URL-decoded).
 # Only drops genuinely payload-free rows (0% risk of losing URL-encoded SQLi/LFI/CMDi/XSS/SSRF).
@@ -415,14 +432,17 @@ def clean_wamm(db_path: pathlib.Path, out: ZstdJsonlWriter, quar: ZstdJsonlWrite
                 continue
 
             if label == "benign":
-                # Check for unmistakable attack payloads mislabeled as Normal.
+                # Relabel unmistakable attack payloads wrongly labeled as Normal in WAMM,
+                # preserving `orig_class="000 - Normal"` and recording `"relabeled_from_normal"`.
                 scan_text = parsed["uri"] + "\n" + parsed["body"] + "\n" + "\n".join(
                     f"{k}: {v}" for k, v in parsed["headers"]
                     if k.lower() in ("user-agent", "referer", "cookie", "x-forwarded-for", "x-original-url", "x-rewrite-url")
                 )
-                if WAMM_NORMAL_MISLABEL_RE.search(scan_text):
-                    _quarantine(quar, stats, rec_id, "wamm", orig_cls, "mislabeled_normal_attack", raw_s[:500])
-                    continue
+                relabel = _wamm_classify_mislabeled_normal(scan_text)
+                if relabel is not None:
+                    label = "attack"
+                    bucket, atk_cls = relabel
+                    parsed["clean_notes"].append("relabeled_from_normal")
             else:
                 # Check for harmless scanner reflection probes with ZERO attack syntax anywhere.
                 if not _wamm_has_real_attack_signal(parsed):
