@@ -1035,10 +1035,13 @@ pub(crate) fn parse_single_variable(input: &str) -> Result<VariableSpec> {
 
     // Find colon for selection (use memchr-style search). v3's scanner
     // also takes a `.` after the name of a collection (`TX.score`).
-    let colon_pos = input.bytes().position(|b| b == b':').or_else(|| {
-        let dot = input.bytes().position(|b| b == b'.')?;
-        dot_selects(&input[..dot]).then_some(dot)
-    });
+    let colon_pos = match input.bytes().position(|b| b == b':' || b == b'.') {
+        Some(dot) if input.as_bytes()[dot] == b'.' && !dot_selects(&input[..dot]) => input[dot..]
+            .bytes()
+            .position(|b| b == b':')
+            .map(|colon| dot + colon),
+        found => found,
+    };
 
     let (name_str, selection) = match colon_pos {
         Some(pos) => {

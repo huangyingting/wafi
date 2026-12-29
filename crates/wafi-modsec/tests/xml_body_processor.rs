@@ -148,8 +148,10 @@ fn elements_are_named_by_their_path() {
     ));
 }
 
+/// An attribute is in XML://@* and, as v3 adds it, an argument
+/// `<path>.@<name>`.
 #[test]
-fn attributes_are_in_xml_not_args() {
+fn attributes_are_in_xml_and_args() {
     let attribute = |target: &str| {
         let rules = format!(
             "SecRuleEngine On\nSecParseXmlIntoArgs On\nSecRule {target} \"@streq 7\" \"id:1,phase:2,deny\""
@@ -161,18 +163,30 @@ fn attributes_are_in_xml_not_args() {
         )
     };
     assert!(attribute("XML://@*"));
-    assert!(!attribute("ARGS"));
+    assert!(attribute("ARGS:xml.order.item.@id"));
 }
 
+/// An element with children is an argument only for its own text (mixed
+/// content, joined around the children), as v3 adds it; blanks between
+/// tags are none.
 #[test]
-fn an_element_with_a_child_is_not_an_argument() {
-    let rules = "SecRuleEngine On\n\
-         SecParseXmlIntoArgs On\n\
-         SecRule ARGS_NAMES \"@streq xml.order\" \"id:1,phase:2,deny\"";
+fn an_element_with_a_child_is_an_argument_for_its_own_text() {
+    let rules = |operator: &str| {
+        format!(
+            "SecRuleEngine On\n\
+             SecParseXmlIntoArgs On\n\
+             SecRule ARGS:xml.order \"{operator}\" \"id:1,phase:2,deny\""
+        )
+    };
+    let body = br#"<order>pre<item>widget</item>post</order>"#;
+    assert!(run(&rules("@streq prepost"), "application/xml", body));
+    let blank = br#"<order>
+  <item>widget</item>
+</order>"#;
     assert!(!run(
-        rules,
+        &rules("@unconditionalMatch"),
         "application/xml",
-        br#"<order>pre<item>widget</item></order>"#
+        blank
     ));
 }
 

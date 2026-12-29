@@ -137,9 +137,10 @@ the others there are documented deviations):
 Closed 2026-12-29 (#107): configuration errors v3 reports at load, nested
 `Include` paths, response body access and the default
 `SecResponseBodyLimit` (512 KiB) and `SecRequestBodyLimit` (128 MiB; both
-were unbounded when not set), XML into ARGS (attributes, namespace
-declarations and mixed text are arguments, charged to SecArgumentsLimit
-and the budget), XPath in `XML:` targets. Re-triaged as deviations: the
+were unbounded when not set), XML into ARGS (attributes
+and mixed text are arguments, charged to SecArgumentsLimit and the budget;
+namespace declarations are charged but, as before, not arguments), XPath
+in `XML:` targets. Re-triaged as deviations: the
 multipart strictness and arguments-limit entries (engine On by default,
 v3.0.14-only expectations, ARGS_COMBINED_SIZE as an integer).
 

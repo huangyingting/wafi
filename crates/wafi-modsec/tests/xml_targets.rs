@@ -161,10 +161,26 @@ fn an_unsupported_xpath_expression_still_loads_the_ruleset() {
     }
 }
 
+/// An XPath expression is evaluated over the document's tree.
+#[test]
+fn an_xpath_expression_selects_its_nodes() {
+    let body = format!("<order><item>ok</item><item>{SQLI}</item></order>");
+    assert!(blocks(
+        "SecRuleEngine On\nSecRule XML:/order/item[2] \"@detectSQLi\" \"id:1,phase:2,deny\"",
+        body.as_bytes()
+    ));
+    assert!(!blocks(
+        "SecRuleEngine On\nSecRule XML:/order/item[1] \"@detectSQLi\" \"id:1,phase:2,deny\"",
+        body.as_bytes()
+    ));
+}
+
+/// One outside the subset evaluated matches nothing (and is reported when
+/// the rules load).
 #[test]
 fn an_unsupported_xpath_expression_matches_nothing() {
     assert!(!blocks(
-        "SecRuleEngine On\nSecRule XML:/order/item[1] \"@detectSQLi\" \"id:1,phase:2,deny\"",
+        "SecRuleEngine On\nSecRule XML:/order/following::item \"@detectSQLi\" \"id:1,phase:2,deny\"",
         format!("<order><item>{SQLI}</item></order>").as_bytes()
     ));
 }

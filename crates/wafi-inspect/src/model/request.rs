@@ -1163,11 +1163,19 @@ impl RequestData {
                             }
                         };
                         parsed_keys.push(attr_name.clone());
-                        // Every attribute, namespace declarations included,
-                        // is an argument `<path>.@<name>` (`.@xmlns:p`), as
-                        // v3's SAX handler adds them: a backend reads them,
-                        // so they count against SecArgumentsLimit and the
-                        // budget like any other.
+                        // Every attribute is an argument `<path>.@<name>`, as
+                        // v3's SAX handler adds it: a backend reads it, so
+                        // it counts against SecArgumentsLimit and the budget
+                        // like any other. A namespace declaration (`xmlns`,
+                        // `xmlns:p`) is document structure, not data
+                        // (Namespaces in XML 1.0, section 3): it is charged
+                        // as v3 charges it, but not added, nor to the XML
+                        // collection. As a name it put `xmlns` into
+                        // ARGS_NAMES and XML://@*, which CRS 941130 reads as
+                        // an XSS vector, blocking any namespaced document
+                        // (zentinelproxy/zentinel-modsec#60). Its value
+                        // stays visible in REQUEST_BODY.
+                        let declaration = is_namespace_declaration(&attr_name);
                         if into_args {
                             if room == 0 {
                                 self.arguments_limit_reached = true;
@@ -1177,20 +1185,25 @@ impl RequestData {
                             }
                             room -= 1;
                             let name = format!("xml.{}.@{}", local_path.join("."), attr_name);
-                            let value = if into_xml {
-                                value.clone()
+                            if declaration {
+                                if !args_budget.charge(name.len(), value.len()) {
+                                    let msg = format!(
+                                        "XML parsing error: XML: {}",
+                                        args_budget.message()
+                                    );
+                                    self.body_error = Some(msg.clone());
+                                    return Err(msg);
+                                }
                             } else {
-                                std::mem::take(&mut value)
-                            };
-                            cap!(args_post, args_budget, name, value);
+                                let value = if into_xml {
+                                    value.clone()
+                                } else {
+                                    std::mem::take(&mut value)
+                                };
+                                cap!(args_post, args_budget, name, value);
+                            }
                         }
-                        // A namespace declaration (`xmlns`, `xmlns:p`) is
-                        // document structure, not data (Namespaces in XML
-                        // 1.0, section 3). Flattening it into the XML
-                        // collection put it in front of XML:/* and XML://@*
-                        // rules (CRS 941130 reads `xmlns` as an XSS vector),
-                        // blocking any namespaced document.
-                        if is_namespace_declaration(&attr_name) {
+                        if declaration {
                             continue;
                         }
                         if into_xml {

@@ -8,8 +8,9 @@
 //! An argument is named `xml.` and the local names of the leaf's path, its
 //! value the leaf's text as written; an element with children is one too
 //! when its own text is more than blanks (mixed content, joined around the
-//! children). Each attribute, namespace declarations included, is an
-//! argument `<path>.@<name>`, counted against SecArgumentsLimit.
+//! children). Each attribute is an argument `<path>.@<name>`, counted
+//! against SecArgumentsLimit; a namespace declaration is counted too, as v3
+//! counts it, but is not an argument (xml_namespace_declarations.rs).
 //! `REQUEST_BODY` stays the raw body in every mode.
 
 use wafi_modsec::ModSecurity;
@@ -119,9 +120,9 @@ fn cdata_and_entities_reach_the_argument() {
     assert!(blocked(rules, body));
 }
 
-/// An attribute, a namespace declaration and the text of an element with
-/// children are arguments as v3 adds them: a payload there reaches the
-/// backend, so it must reach the rules on ARGS too.
+/// An attribute and the text of an element with children are arguments as
+/// v3 adds them: a payload there reaches the backend, so it must reach the
+/// rules on ARGS too. A namespace declaration is not.
 #[test]
 fn attributes_namespaces_and_mixed_text_are_arguments() {
     let body = br#"<r xmlns:p="urn:x" xmlns="urn:a&amp;b"><a p:k="v&amp;w" j="1">at<c>z</c>tack<b/></a><q xmlns=""/></r>"#;
@@ -129,9 +130,8 @@ fn attributes_namespaces_and_mixed_text_are_arguments() {
         for (target, operator) in [
             ("ARGS:xml.r.a.@p:k", "@streq v&w"),
             ("ARGS:xml.r.a.@j", "@streq 1"),
-            ("ARGS:xml.r.@xmlns:p", "@streq urn:x"),
-            ("ARGS:xml.r.@xmlns", "@streq urn:a&b"),
-            ("&ARGS:xml.r.q.@xmlns", "@eq 1"),
+            ("&ARGS:xml.r.@xmlns:p", "@eq 0"),
+            ("&ARGS:xml.r.q.@xmlns", "@eq 0"),
             ("ARGS:xml.r.a", "@streq attack"),
             ("ARGS:xml.r.a.c", "@streq z"),
         ] {
@@ -148,7 +148,8 @@ fn attributes_namespaces_and_mixed_text_are_arguments() {
     }
 }
 
-/// Attributes and namespace declarations count against SecArgumentsLimit:
+/// Attributes and namespace declarations count against SecArgumentsLimit
+/// (as v3 counts them):
 /// a body with more of them than the limit is a body error, not a body
 /// whose arguments past the limit go uninspected.
 #[test]

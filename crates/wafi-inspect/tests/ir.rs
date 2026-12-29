@@ -113,7 +113,10 @@ fn every_body_type() {
         },
         request("/", &[("Content-Type", "text/xml")], xml_body),
     );
-    assert_eq!(args(&xml_on), pairs(&[("xml.order.item", "widget")]));
+    assert_eq!(
+        args(&xml_on),
+        pairs(&[("xml.order.item.@id", "7"), ("xml.order.item", "widget")])
+    );
 
     let mp = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\n\r\nfile\r\n--b--\r\n";
     let multipart = ir(

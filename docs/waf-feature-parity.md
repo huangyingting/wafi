@@ -31,7 +31,7 @@ rules in [azure-waf-coverage.md](azure-waf-coverage.md).
 | directives | 22 (+11 the probe gave a bad argument) | 55 | 0 |
 
 Suites:
-- **ModSecurity v3.0.19 regression:** 965 cases pass, 583 pass in part, 100 are known failures (all but one deviations and log-text differences, below), and 88 are unsupported (Lua, remote rules, legacy GeoIP, v3's XML Schema). v3.0.14's: 287 pass, 266 in part, 61 known failures.
+- **ModSecurity v3.0.19 regression:** 964 cases pass, 583 pass in part, 101 are known failures (all but one deviations and log-text differences, below), and 88 are unsupported (Lua, remote rules, legacy GeoIP, v3's XML Schema). v3.0.14's: 287 pass, 266 in part, 61 known failures.
 - **ModSecurity unit tests:** 4,508 pass.
 - **CRS corpus:** 5463/5463.
 
@@ -58,7 +58,7 @@ Suites:
 | Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | earlier |
 | Configuration errors v3 reports (#107): SecDefaultAction without a disruptive action (or only `block`), with `id`/`rev`/`ver`/`maturity`/`accuracy`/`chain` or `t:none`, or twice for a phase; `xmlns` not `prefix=http://...`; a `!` with no operator after it | this change |
 | Response bodies as v3 (#107): SecResponseBodyAccess off unless On; SecResponseBodyLimit 512 KiB and SecRequestBodyLimit 128 MiB when not set (they were unbounded); SecResponseBodyMimeTypesClear inspects no type; OUTBOUND_DATA_ERROR empty for a body not inspected | this change |
-| XML into ARGS as v3 (#107): attributes and namespace declarations (`xml.r.@xmlns:p`), and the text of an element with children, are arguments, counted against SecArgumentsLimit and the argument budget; with OnlyArgs a parse error reads `Failed to parse document for ARGS.` | this change |
+| XML into ARGS as v3 (#107): attributes (`xml.r.a.@id`) and the text of an element with children are arguments, counted against SecArgumentsLimit and the argument budget (namespace declarations are counted, not added: below); with OnlyArgs a parse error reads `Failed to parse document for ARGS.` | this change |
 | `@validateDTD` (#104): an in-house DTD reader and validator, content models run as automata (linear) | this change |
 | XPath in `XML:` targets (#107): location paths, predicates, unions and the common functions, over a tree built for the rule (`variables/xpath.rs`), bounded | this change |
 | `COLLECTION.key` as `COLLECTION:key` (`TX.score`), as v3's scanner reads it | this change |
@@ -149,6 +149,7 @@ Each is in the `.known` ratchets with its reason.
 | With no SecRuleEngine the engine is On (its rules block) | v3 runs disruptive actions only with SecRuleEngine On | a rule set loaded to protect should protect |
 | An XPath name without a prefix matches the local name in any namespace | libxml2 matches elements in no namespace only | a default namespace (`xmlns="urn:x"`) would hide the document from every `XML:/a/b` rule |
 | ARGS_COMBINED_SIZE is an integer (`22`) | v3 writes a double (`22.000000`) | as Coraza |
+| With SecParseXmlIntoArgs, a namespace declaration is not an argument (it is charged to SecArgumentsLimit and the budget) | v3 adds `xml.r.@xmlns:p` | as a name it put `xmlns` into ARGS_NAMES, which CRS 941130 reads as an XSS vector: every namespaced body was blocked |
 | A quoted string a rule file never closes is refused | v3 reads to the end of the file | a silent half-rule is worse |
 | Exclusions match argument keys exactly | v3 ignores case | never widens past what was written |
 | A negated `@rx` reads `^` and `$` as the start and end of the whole value (unless the pattern writes `(?m)`) | v3 compiles every `@rx` multi-line | an allowlist (`!@rx ^[0-9]+$`) would pass `12\nattack` on its clean first line (as Coraza) |

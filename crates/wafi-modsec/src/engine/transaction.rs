@@ -2034,91 +2034,104 @@ impl Transaction {
                 hit
             };
 
-            // `@restpath` reads the variable's value with the request's raw
-            // target and stores what its placeholders took (ARGS_PATH).
-            if let Some(rest_path) = (rule.operator_spec.name
-                == crate::parser::OperatorName::RestPath)
-                .then(|| operator.as_rest_path())
-                .flatten()
-            {
-                let transformed = rule.transformations.apply(&value);
-                let found = rest_path.evaluate(
-                    variable,
-                    &transformed,
-                    &self.request.uri_raw,
-                    &self.request.method,
-                );
-                let result = match found {
-                    Some(args) => {
-                        self.pending_effects
-                            .borrow_mut()
-                            .extend(args.into_iter().map(|(k, v)| Effect::PathArgument(k, v)));
+            // The operators the engine runs itself, tested for once per value.
+            if matches!(
+                rule.operator_spec.name,
+                crate::parser::OperatorName::RestPath
+                    | crate::parser::OperatorName::Rbl
+                    | crate::parser::OperatorName::GeoLookup
+                    | crate::parser::OperatorName::ValidateDtd
+            ) {
+                // `@restpath` reads the variable's value with the request's raw
+                // target and stores what its placeholders took (ARGS_PATH).
+                if let Some(rest_path) = (rule.operator_spec.name
+                    == crate::parser::OperatorName::RestPath)
+                    .then(|| operator.as_rest_path())
+                    .flatten()
+                {
+                    let transformed = rule.transformations.apply(&value);
+                    let found = rest_path.evaluate(
+                        variable,
+                        &transformed,
+                        &self.request.uri_raw,
+                        &self.request.method,
+                    );
+                    let result = match found {
+                        Some(args) => {
+                            self.pending_effects
+                                .borrow_mut()
+                                .extend(args.into_iter().map(|(k, v)| Effect::PathArgument(k, v)));
+                            crate::operators::OperatorResult::whole(true, &transformed)
+                        }
+                        None => crate::operators::OperatorResult::no_match(),
+                    };
+                    record(&transformed, result);
+                    return;
+                }
+
+                // `@rbl` asks the engine's resolver whether the value is listed
+                // (as v3: no answer, no match; TX:0 the value with `capture`).
+                if let Some(rbl) = (rule.operator_spec.name == crate::parser::OperatorName::Rbl)
+                    .then(|| operator.as_rbl())
+                    .flatten()
+                {
+                    let transformed = rule.transformations.apply(&value);
+                    let listed = rbl
+                        .query(&transformed, self.ruleset.httpbl_key())
+                        .zip(self.ruleset.dns())
+                        .is_some_and(|(name, dns)| dns.resolve_ipv4(&name).is_some());
+                    let result = if listed {
                         crate::operators::OperatorResult::whole(true, &transformed)
-                    }
-                    None => crate::operators::OperatorResult::no_match(),
-                };
-                record(&transformed, result);
-                return;
-            }
+                    } else {
+                        crate::operators::OperatorResult::no_match()
+                    };
+                    record(&transformed, result);
+                    return;
+                }
 
-            // `@rbl` asks the engine's resolver whether the value is listed
-            // (as v3: no answer, no match; TX:0 the value with `capture`).
-            if let Some(rbl) = (rule.operator_spec.name == crate::parser::OperatorName::Rbl)
-                .then(|| operator.as_rbl())
-                .flatten()
-            {
-                let transformed = rule.transformations.apply(&value);
-                let listed = rbl
-                    .query(&transformed, self.ruleset.httpbl_key())
-                    .zip(self.ruleset.dns())
-                    .is_some_and(|(name, dns)| dns.resolve_ipv4(&name).is_some());
-                let result = if listed {
-                    crate::operators::OperatorResult::whole(true, &transformed)
-                } else {
-                    crate::operators::OperatorResult::no_match()
-                };
-                record(&transformed, result);
-                return;
-            }
+                // `@geoLookup` finds the value, an address, in the
+                // SecGeoLookupDb database and fills GEO (as v3: no database, no
+                // match).
+                if rule.operator_spec.name == crate::parser::OperatorName::GeoLookup {
+                    let transformed = rule.transformations.apply(&value);
+                    let found = self
+                        .ruleset
+                        .geo_db()
+                        .and_then(|db| crate::operators::geo_lookup(db, &transformed));
+                    let result = match found {
+                        Some(fields) => {
+                            self.pending_effects
+                                .borrow_mut()
+                                .extend(fields.into_iter().map(|(k, v)| Effect::Geo(k, v)));
+                            crate::operators::OperatorResult::whole(true, &transformed)
+                        }
+                        None => crate::operators::OperatorResult::no_match(),
+                    };
+                    record(&transformed, result);
+                    return;
+                }
 
-            // `@geoLookup` finds the value, an address, in the
-            // SecGeoLookupDb database and fills GEO (as v3: no database, no
-            // match).
-            if rule.operator_spec.name == crate::parser::OperatorName::GeoLookup {
-                let transformed = rule.transformations.apply(&value);
-                let found = self
-                    .ruleset
-                    .geo_db()
-                    .and_then(|db| crate::operators::geo_lookup(db, &transformed));
-                let result = match found {
-                    Some(fields) => {
-                        self.pending_effects
-                            .borrow_mut()
-                            .extend(fields.into_iter().map(|(k, v)| Effect::Geo(k, v)));
-                        crate::operators::OperatorResult::whole(true, &transformed)
-                    }
-                    None => crate::operators::OperatorResult::no_match(),
-                };
-                record(&transformed, result);
-                return;
-            }
-
-            // `@validateDTD` validates the XML document the body processor
-            // read, whatever the value (as v3: no document, or one read
-            // with an error, is a match).
-            if let Some(dtd) = operator.as_validate_dtd() {
-                let body = &self.request.body;
-                let document = self
-                    .request
-                    .xml_document
-                    .then(|| body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body));
-                let result = if dtd.rejects(document) {
-                    crate::operators::OperatorResult::whole(true, &value)
-                } else {
-                    crate::operators::OperatorResult::no_match()
-                };
-                record(&value, result);
-                return;
+                // `@validateDTD` validates the XML document the body processor
+                // read, whatever the value (as v3: no document, or one read
+                // with an error, is a match).
+                if let Some(dtd) = (rule.operator_spec.name
+                    == crate::parser::OperatorName::ValidateDtd)
+                    .then(|| operator.as_validate_dtd())
+                    .flatten()
+                {
+                    let body = &self.request.body;
+                    let document = self
+                        .request
+                        .xml_document
+                        .then(|| body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body));
+                    let result = if dtd.rejects(document) {
+                        crate::operators::OperatorResult::whole(true, &value)
+                    } else {
+                        crate::operators::OperatorResult::no_match()
+                    };
+                    record(&value, result);
+                    return;
+                }
             }
 
             // A value the request holds is transformed once per chain in a
@@ -2276,7 +2289,6 @@ impl Transaction {
         let filter_by_msg = removes && self.controls.has_msg_target_removals(owner_msg);
         let rule_has_removals = filter_by_id || filter_by_tag || filter_by_msg;
 
-        let validates_dtd = rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd;
         for (position, spec) in rule.variables.iter().enumerate().skip(first) {
             // An exclusion reduces the count, which is what a rule like
             // `SecRule &ARGS:x "@eq 0"` is asking about.
@@ -2319,13 +2331,12 @@ impl Transaction {
             };
             // v3's bare `XML` is one value, the document tree, which
             // `@validateDTD` validates (there may be no document).
-            if validates_dtd
-                && matches!(
-                    spec.name,
-                    crate::parser::VariableName::Xml | crate::parser::VariableName::RequestXml
-                )
-                && spec.selection.is_none()
+            if matches!(
+                spec.name,
+                crate::parser::VariableName::Xml | crate::parser::VariableName::RequestXml
+            ) && spec.selection.is_none()
                 && !spec.count_mode
+                && rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd
             {
                 each(
                     ResolvedName::scalar("XML"),
