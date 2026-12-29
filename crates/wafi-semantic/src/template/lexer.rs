@@ -102,12 +102,20 @@ fn find_close_quote_aware(src: &[u8], start: usize, close: &[u8]) -> Option<usiz
     None
 }
 
-/// Find balanced `)` starting from `open_pos` (pointing at `(`).
-fn find_balanced_paren(src: &[u8], open_pos: usize) -> Option<usize> {
+/// Find balanced `close_ch` starting from `open_pos` (pointing at `open_ch`), consuming from
+/// a shared per-input lookahead `budget` so unclosed runs like `@{@{...` stay strictly O(n).
+fn find_balanced_delim(
+    src: &[u8],
+    open_pos: usize,
+    open_ch: u8,
+    close_ch: u8,
+    budget: &mut usize,
+) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = open_pos;
     let mut in_quote: Option<u8> = None;
-    while i < src.len() {
+    while i < src.len() && *budget > 0 {
+        *budget -= 1;
         let b = src[i];
         if let Some(q) = in_quote {
             if b == b'\\' && i + 1 < src.len() {
@@ -120,16 +128,15 @@ fn find_balanced_paren(src: &[u8], open_pos: usize) -> Option<usize> {
             i += 1;
             continue;
         }
-        match b {
-            b'\'' | b'"' => in_quote = Some(b),
-            b'(' => depth += 1,
-            b')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(i);
-                }
+        if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+        } else if b == open_ch {
+            depth += 1;
+        } else if b == close_ch {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
             }
-            _ => {}
         }
         i += 1;
     }
@@ -141,6 +148,7 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
     let input = &input[..input.len().min(MAX_SCAN_BYTES)];
     let mut out = BlockScan::default();
     let mut i = 0usize;
+    let mut lookahead_budget = input.len().max(4096) * 2;
 
     while i + 1 < input.len() {
         if out.blocks.len() >= MAX_BLOCKS {
@@ -148,9 +156,12 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
             break;
         }
 
-        // Jinja2 / Twig / Handlebars / Angular: `{{ ... }}`
+        // Jinja2 / Twig / Handlebars / Angular / doT.js: `{{ ... }}` and `{{= ... }}`
         if input[i] == b'{' && input[i + 1] == b'{' {
-            let body_start = i + 2;
+            let mut body_start = i + 2;
+            if matches!(input.get(body_start), Some(b'=' | b'-')) {
+                body_start += 1;
+            }
             let body_end = find_close_quote_aware(input, body_start, b"}}")
                 .or_else(|| find_bytes(&input[body_start..], b"}}").map(|r| body_start + r))
                 .unwrap_or(input.len());
@@ -196,6 +207,48 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
                     span: i..body_end + 1,
                 });
                 i = body_end + 1;
+                continue;
+            }
+        }
+
+        // Smarty / Latte single-brace PHP block: `{php ...}`
+        if input[i] == b'{'
+            && input[i + 1..].len() >= 4
+            && input[i + 1..i + 4].eq_ignore_ascii_case(b"php")
+            && input[i + 4].is_ascii_whitespace()
+            && let Some(close) = find_balanced_delim(input, i, b'{', b'}', &mut lookahead_budget)
+        {
+            out.blocks.push(TemplateBlock {
+                kind: BlockKind::Directive,
+                engine: "smarty_php",
+                body: i + 5..close,
+                span: i..close + 1,
+            });
+            i = close + 1;
+            continue;
+        }
+
+        // Smarty / Latte static method call block: `{ClassName::method(...)}`
+        if input[i] == b'{' && (input[i + 1].is_ascii_alphabetic() || input[i + 1] == b'_') {
+            let mut k = i + 1;
+            while k < input.len() && (input[k].is_ascii_alphanumeric() || input[k] == b'_') {
+                k += 1;
+            }
+            if k + 2 < input.len()
+                && input[k] == b':'
+                && input[k + 1] == b':'
+                && input[k + 2].is_ascii_alphabetic()
+                && let Some(close) =
+                    find_balanced_delim(input, i, b'{', b'}', &mut lookahead_budget)
+                && input[k + 2..close].contains(&b'(')
+            {
+                out.blocks.push(TemplateBlock {
+                    kind: BlockKind::Expr { strong_delim: true },
+                    engine: "smarty",
+                    body: i + 1..close,
+                    span: i..close + 1,
+                });
+                i = close + 1;
                 continue;
             }
         }
@@ -307,14 +360,29 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
             continue;
         }
 
-        // Razor: `@( ... )`
+        // Razor: `@( ... )` and `@{ ... }`
         if input[i] == b'@'
             && input[i + 1] == b'('
-            && let Some(close) = find_balanced_paren(input, i + 1)
+            && let Some(close) =
+                find_balanced_delim(input, i + 1, b'(', b')', &mut lookahead_budget)
         {
             out.blocks.push(TemplateBlock {
                 kind: BlockKind::Expr { strong_delim: true },
                 engine: "razor",
+                body: i + 2..close,
+                span: i..close + 1,
+            });
+            i = close + 1;
+            continue;
+        }
+        if input[i] == b'@'
+            && input[i + 1] == b'{'
+            && let Some(close) =
+                find_balanced_delim(input, i + 1, b'{', b'}', &mut lookahead_budget)
+        {
+            out.blocks.push(TemplateBlock {
+                kind: BlockKind::Directive,
+                engine: "razor_code",
                 body: i + 2..close,
                 span: i..close + 1,
             });
@@ -342,7 +410,8 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
             }
             if is_vel_kw
                 && input.get(p) == Some(&b'(')
-                && let Some(close) = find_balanced_paren(input, p)
+                && let Some(close) =
+                    find_balanced_delim(input, p, b'(', b')', &mut lookahead_budget)
             {
                 out.blocks.push(TemplateBlock {
                     kind: BlockKind::Directive,

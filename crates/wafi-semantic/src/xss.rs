@@ -61,7 +61,8 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
     }
     if profile.has(ByteClass::Paren)
         && profile.has_alpha()
-        && profile.has_any(ByteClass::Dot as u32 | ByteClass::Bracket as u32)
+        && profile
+            .has_any(ByteClass::Dot as u32 | ByteClass::Bracket as u32 | ByteClass::Nul as u32)
     {
         return true;
     }
@@ -401,6 +402,14 @@ fn check_dangerous_uri(val: &[u8]) -> Option<(Tier, &'static str)> {
         }
         if b == b'\t' || b == b'\r' || b == b'\n' || b == 0 {
             idx += 1;
+            continue;
+        }
+        // Strip inline HTML comments inside scheme (`javas<!-- -->cript:alert(1)`).
+        if b == b'<'
+            && val[idx..].starts_with(b"<!--")
+            && let Some(end_rel) = val[idx + 4..].windows(3).position(|w| w == b"-->")
+        {
+            idx += 4 + end_rel + 3;
             continue;
         }
         if b == b'%'
@@ -765,12 +774,65 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                     Some(val)
                 }
             } else {
+                // Malformed `<svg alert(document.domain)>`: attribute name immediately
+                // followed by `(` containing an executable JS sink call.
+                if tag_name.eq_ignore_ascii_case(b"svg")
+                    && i < input.len()
+                    && input[i] == b'('
+                    && let Some(gt_rel) = input[attr_start..].iter().position(|&b| b == b'>')
+                {
+                    let expr = &input[attr_start..attr_start + gt_rel];
+                    if crate::js::analyze_breakout(expr, None).is_breakout_executable() {
+                        update_best(
+                            best,
+                            Finding {
+                                tier: Tier::High,
+                                construct: "xss.event_handler",
+                                context,
+                                span: tag_start..attr_start + gt_rel + 1,
+                            },
+                        );
+                    }
+                    i = attr_start + gt_rel;
+                    break;
+                }
                 None
             };
 
             if let Some(val) = attr_val {
                 if attr_name.eq_ignore_ascii_case(b"src") && !val.is_empty() {
                     has_src = true;
+                }
+                // AngularJS execution directives (`ng-focus="..."`, `ng-init="..."`, etc.):
+                // require a real DOM/XSS sink so benign `ng-click="submit()"` never FPs.
+                if attr_name.len() >= 6
+                    && attr_name[..3].eq_ignore_ascii_case(b"ng-")
+                    && matches!(
+                        attr_name[3..].to_ascii_lowercase().as_slice(),
+                        b"focus"
+                            | b"click"
+                            | b"init"
+                            | b"mouseover"
+                            | b"mouseenter"
+                            | b"keydown"
+                            | b"keyup"
+                            | b"change"
+                            | b"submit"
+                            | b"bind-html"
+                    )
+                {
+                    let parsed = crate::js::analyze_script(val);
+                    if parsed.has_sink_assign || parsed.has_high_call {
+                        update_best(
+                            best,
+                            Finding {
+                                tier: Tier::High,
+                                construct: "xss.event_handler",
+                                context,
+                                span: tag_start..i.min(input.len()),
+                            },
+                        );
+                    }
                 }
                 // Event handler attribute: `onerror=...`, `onload=...`, etc.
                 if is_known_event_handler(attr_name) {
@@ -1223,6 +1285,66 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
             },
         );
     }
+
+    // Standalone high-confidence JS XSS payloads:
+    // 1. `eval(...)` / `Function(...)` at the start of the value (`eval('ale'+'rt(0)')`).
+    let trimmed = input.trim_ascii_start();
+    let starts_with_eval_or_fn =
+        (trimmed.len() >= 6 && trimmed[..4].eq_ignore_ascii_case(b"eval") && trimmed[4] == b'(')
+            || (trimmed.len() >= 10 && trimmed.starts_with(b"Function("));
+    if starts_with_eval_or_fn && crate::js::analyze_breakout(trimmed, None).is_breakout_executable()
+    {
+        update_best(
+            best,
+            Finding {
+                tier: Tier::High,
+                construct: "xss.js_breakout",
+                context: "js_standalone",
+                span: 0..input.len(),
+            },
+        );
+    }
+
+    // 2. Standalone DOM script-element injection (`script=document.createElement('script');...`):
+    // require a compact payload with `document.createElement` near the start so legitimate
+    // multi-KB analytics/IIFE JS blobs (`pageContent`, `SurveyEngine.addOnload`) do not FP.
+    if trimmed.len() <= 512
+        && contains_ci(&trimmed[..trimmed.len().min(64)], b"document.createelement")
+        && contains_ci(trimmed, b"script")
+        && crate::js::analyze_script(trimmed).is_xss_executable()
+    {
+        update_best(
+            best,
+            Finding {
+                tier: Tier::High,
+                construct: "xss.js_breakout",
+                context: "js_dom_script",
+                span: 0..input.len(),
+            },
+        );
+    }
+
+    // 3. Null-byte smuggled JS sink (`/%00alert(1)`, `/%00document.location=1`).
+    if let Some(nul_pos) = input.iter().position(|&b| b == 0) {
+        let after = &input[nul_pos + 1..];
+        let end = after
+            .iter()
+            .position(|&b| matches!(b, b'/' | b'\r' | b'\n'))
+            .unwrap_or(after.len())
+            .min(256);
+        let cand = &after[..end];
+        if !cand.is_empty() && crate::js::analyze_breakout(cand, None).is_breakout_executable() {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct: "xss.js_breakout",
+                    context: "js_nul",
+                    span: nul_pos..nul_pos + 1 + end,
+                },
+            );
+        }
+    }
 }
 
 /// Detect XSS in `input` across HTML text, attribute, URL, and JS breakout contexts.
@@ -1251,9 +1373,24 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
         }
     }
 
-    // 2. HTML text context.
+    // 2. HTML text context (plus CDATA-unwrapped mXSS re-scan when `<![CDATA[` is present).
     if profile.has(ByteClass::Lt) {
         scan_html(slice, "html", true, &mut best);
+        if best.as_ref().is_none_or(|f| f.tier < Tier::High) && contains_ci(slice, b"<![cdata[") {
+            let mut unwrapped = Vec::with_capacity(slice.len());
+            let mut k = 0usize;
+            while k < slice.len() {
+                if slice[k..].len() >= 9 && slice[k..k + 9].eq_ignore_ascii_case(b"<![cdata[") {
+                    k += 9;
+                } else if slice[k..].starts_with(b"]]>") {
+                    k += 3;
+                } else {
+                    unwrapped.push(slice[k]);
+                    k += 1;
+                }
+            }
+            scan_html(&unwrapped, "html_cdata", false, &mut best);
+        }
     }
 
     // 2b. Embedded `javascript:` URI fallback (e.g. `location=?javascript:alert(1)`),
@@ -1311,8 +1448,9 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
         scan_attr_breakout(slice, &mut best);
     }
 
-    // 4. JS string / template / bracket / constructor breakout context.
+    // 4. JS string / template / bracket / constructor / NUL breakout context.
     if profile.has_quote()
+        || profile.has(ByteClass::Nul)
         || (profile.has(ByteClass::Dollar) && profile.has(ByteClass::Brace))
         || (profile.has(ByteClass::Dot) && profile.has(ByteClass::Paren))
     {

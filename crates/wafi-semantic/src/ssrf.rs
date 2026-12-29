@@ -247,6 +247,10 @@ fn classify_ipv4(ip: [u8; 4]) -> Option<(Tier, &'static str)> {
         return Some((Tier::High, "ssrf.cloud_metadata"));
     }
     // Loopback (127.0.0.0/8) and unspecified 0.0.0.0 (not 0.0.0.1 shard paths).
+    // Oracle Cloud Infrastructure (OCI) metadata IP: 192.0.0.192
+    if ip == [192, 0, 0, 192] {
+        return Some((Tier::High, "ssrf.cloud_metadata"));
+    }
     if ip[0] == 127 || ip == [0, 0, 0, 0] {
         return Some((Tier::High, "ssrf.loopback"));
     }
@@ -312,6 +316,7 @@ fn classify_hostname(host: &[u8]) -> Option<(Tier, &'static str)> {
         b"metadata.goog",
         b"metadata.azure.com",
         b"metadata.tencentyun.com",
+        b"rancher-metadata",
         b"instance-data",
     ];
     if METADATA_HOSTS
@@ -473,7 +478,23 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
             || (after_colon.len() >= 3
                 && after_colon[1].is_ascii_alphabetic()
                 && after_colon[2] == b':'));
-    if is_dangerous_scheme(scheme) && (after_colon.starts_with(b"//") || single_slash_file_system) {
+    // Java `jar:http://...!/`, `jar:https://...!/`, `jar:file:/...!/` nested URL scheme.
+    let jar_nested = scheme.eq_ignore_ascii_case(b"jar")
+        && (after_colon
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+            || after_colon
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+            || after_colon
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"))
+            || after_colon
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"ftp://")));
+    if is_dangerous_scheme(scheme)
+        && (after_colon.starts_with(b"//") || single_slash_file_system || jar_nested)
+    {
         update_best(
             best,
             Finding {
@@ -486,11 +507,34 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
         return;
     }
 
-    if !is_http_like_scheme(scheme) || !after_colon.starts_with(b"//") {
+    if !is_http_like_scheme(scheme) {
         return;
     }
-
-    let auth_slice = &after_colon[2..];
+    let auth_slice = if let Some(rest) = after_colon.strip_prefix(b"//") {
+        rest
+    } else if !after_colon.starts_with(b"/") && !after_colon.is_empty() {
+        // WHATWG / Go / curl normalize `http:127.0.0.1/` (without `//`) to `http://127.0.0.1/`.
+        // Restrict slashless authority checks to high-confidence loopback/metadata hosts.
+        let auth_end = after_colon
+            .iter()
+            .position(|&b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n'))
+            .unwrap_or(after_colon.len());
+        let host = extract_host(&after_colon[..auth_end]);
+        if let Some((Tier::High, construct)) = classify_hostname(host) {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct,
+                    context: "url",
+                    span: start..start + colon + 1 + auth_end,
+                },
+            );
+        }
+        return;
+    } else {
+        return;
+    };
     let auth_end = auth_slice
         .iter()
         .position(|&b| {

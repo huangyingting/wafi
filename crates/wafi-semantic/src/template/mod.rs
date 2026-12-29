@@ -113,5 +113,29 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
         }
     }
 
+    // Pug / Jade unbuffered code lines (`- var r = global.process.mainModule.require\n= r('child_process')...`)
+    if best.as_ref().is_none_or(|b| b.tier < Tier::High)
+        && slice.len() <= 2048
+        && (slice
+            .windows(18)
+            .any(|w| w.eq_ignore_ascii_case(b"process.mainmodule"))
+            || slice
+                .windows(13)
+                .any(|w| w.eq_ignore_ascii_case(b"child_process")))
+    {
+        let verdict = parser::analyze_expr(slice, false, "pug");
+        if let Some(tier) = verdict.best_tier {
+            update_best(
+                &mut best,
+                Finding {
+                    tier,
+                    construct: verdict.construct,
+                    context: "pug",
+                    span: 0..slice.len(),
+                },
+            );
+        }
+    }
+
     best
 }

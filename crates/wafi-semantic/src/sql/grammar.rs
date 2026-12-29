@@ -82,6 +82,7 @@ enum Statement {
     Show,
     Call,
     Begin,
+    Copy,
 }
 
 fn keyword(word: &[u8]) -> Option<Keyword> {
@@ -136,6 +137,7 @@ fn keyword(word: &[u8]) -> Option<Keyword> {
         b"show" => K::Statement(S::Show),
         b"call" => K::Statement(S::Call),
         b"begin" => K::Statement(S::Begin),
+        b"copy" => K::Statement(S::Copy),
         _ => return None,
     })
 }
@@ -624,6 +626,11 @@ impl<'a> Walk<'a> {
                     self.seen.dangerous |= dangerous;
                     dangerous || is_one_of(text, &["declare"])
                 }
+                // PostgreSQL `COPY <table> TO/FROM '...'` or `COPY (...) TO PROGRAM '...'`.
+                Statement::Copy => {
+                    (is_word || matches!(kind, Some(Kind::Name | Kind::Open)))
+                        && self.reaches_copy_dir()?
+                }
             },
             _ => false,
         };
@@ -683,6 +690,26 @@ impl<'a> Walk<'a> {
                 }
                 Some(t) if matches!(t.kind, Kind::Dot | Kind::Word | Kind::Name) => {}
                 _ => break,
+            }
+        }
+        Ok(false)
+    }
+
+    /// PostgreSQL `COPY <table> [(cols)] TO/FROM '...'` or `COPY (SELECT ...) TO PROGRAM '...'`.
+    fn reaches_copy_dir(&mut self) -> Result<bool, Stop> {
+        let mut depth = 0u32;
+        for _ in 0..32 {
+            let Some(t) = self.next()? else {
+                break;
+            };
+            match t.kind {
+                Kind::Open => depth += 1,
+                Kind::Close if depth > 0 => depth -= 1,
+                Kind::Word if depth == 0 && is_one_of(self.lexer.text(t), &["to", "from"]) => {
+                    return Ok(true);
+                }
+                Kind::Terminator | Kind::Semicolon => break,
+                _ => {}
             }
         }
         Ok(false)

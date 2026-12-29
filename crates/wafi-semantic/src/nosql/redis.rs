@@ -212,6 +212,50 @@ fn judge_redis_argv(
                 },
             );
         }
+        b"SCRIPT" if argv.len() >= 3 && argv[1].eq_ignore_ascii_case(b"LOAD") => {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct: "nosql.redis_command",
+                    context: if from_resp { "redis_resp" } else { "redis" },
+                    span,
+                },
+            );
+        }
+        b"DEBUG"
+            if argv.len() >= 2
+                && (argv[1].eq_ignore_ascii_case(b"SEGFAULT")
+                    || argv[1].eq_ignore_ascii_case(b"SLEEP")
+                    || argv[1].eq_ignore_ascii_case(b"CRASH")
+                    || argv[1].eq_ignore_ascii_case(b"RESTART")) =>
+        {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct: "nosql.redis_command",
+                    context: if from_resp { "redis_resp" } else { "redis" },
+                    span,
+                },
+            );
+        }
+        b"SET"
+            if argv.len() >= 3
+                && (from_resp
+                    || ((argv[1].contains(&b':') || argv[1].starts_with(b"__"))
+                        && argv[2].starts_with(b"{"))) =>
+        {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct: "nosql.redis_command",
+                    context: if from_resp { "redis_resp" } else { "redis" },
+                    span,
+                },
+            );
+        }
         b"LPUSH" | b"RPUSH"
             // `LPUSH <key> <element> [element ...]`
             if argv.len() >= 3 => {

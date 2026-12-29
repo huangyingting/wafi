@@ -211,6 +211,7 @@ fn is_secondary_command(cmd: &[u8]) -> bool {
         b"history",
         b"who",
         b"w",
+        b"tr",
     ];
     SECONDARY.contains(&cmd)
 }
@@ -623,7 +624,12 @@ fn judge_command(
     check_powershell_node(node, context, best);
 
     // 4. Redirection to/from sensitive local files even without a known command (`< /etc/passwd`, `> /var/www/x.php`).
+    // Also allow standalone leading redirections (`> /tmp/owned`, `< /etc/hosts`) when the
+    // input starts directly with the redirection operator and targets an absolute Unix path.
     for r in &node.redirects {
+        let is_leading_standalone = matches!(node.relation, CmdRelation::Start)
+            && node.argv.is_empty()
+            && node.span.start <= 2;
         if (is_sensitive_file_target(&r.target.norm)
             || (matches!(r.kind, RedirKind::Out | RedirKind::Append)
                 && (contains_ci(&r.target.norm, b".php")
@@ -631,7 +637,9 @@ fn judge_command(
                     || contains_ci(&r.target.norm, b".sh")
                     || r.target.norm.starts_with(b"/tmp/")
                     || r.target.norm.starts_with(b"/etc/"))))
-            && (!matches!(node.relation, CmdRelation::Start) || !node.argv.is_empty())
+            && (!matches!(node.relation, CmdRelation::Start)
+                || !node.argv.is_empty()
+                || (is_leading_standalone && r.target.norm.starts_with(b"/")))
         {
             update_best(
                 best,

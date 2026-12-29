@@ -281,7 +281,7 @@ pub(crate) fn analyze_directive(body: &[u8], engine: &'static str) -> ExprVerdic
                     verdict.record(Tier::High, "template.directive_exec");
                 }
             }
-            "erb" => {
+            "erb" | "razor_code" | "smarty_php" => {
                 let inner = analyze_expr(body, true, engine);
                 if let Some(t) = inner.best_tier {
                     verdict.record(t, inner.construct);
@@ -453,6 +453,26 @@ impl<'a> ExprParser<'a> {
             };
             match &tok.kind {
                 ExprTokKind::Dot => {
+                    self.bump();
+                    if let Some(ExprTok {
+                        kind: ExprTokKind::Ident(prop),
+                    }) = self.peek()
+                    {
+                        let p = strip_dollar(prop).to_vec();
+                        self.bump();
+                        state.push_member(&p, self.strong_delim, self.engine, self.verdict);
+                    } else {
+                        break;
+                    }
+                }
+                ExprTokKind::Colon
+                    if self
+                        .tokens
+                        .get(self.pos + 1)
+                        .is_some_and(|t| t.kind == ExprTokKind::Colon) =>
+                {
+                    // PHP / Smarty static method access `Class::method(...)`.
+                    self.bump();
                     self.bump();
                     if let Some(ExprTok {
                         kind: ExprTokKind::Ident(prop),
@@ -671,6 +691,20 @@ impl ChainState {
         if prop.eq_ignore_ascii_case(b"mainmodule") || prop.eq_ignore_ascii_case(b"child_process") {
             verdict.record(Tier::High, "template.gadget_chain");
         }
+        // ASP.NET Razor `System.Diagnostics.Process` / `ProcessStartInfo`
+        if (self.prev.eq_ignore_ascii_case(b"diagnostics") && prop.eq_ignore_ascii_case(b"process"))
+            || prop.eq_ignore_ascii_case(b"processstartinfo")
+        {
+            verdict.record(Tier::High, "template.gadget_chain");
+        }
+        // Smarty `Smarty_Internal_Write_File::writeFile(...)`
+        if self.root.len() >= 15
+            && self.root[..15].eq_ignore_ascii_case(b"smarty_internal")
+            && (prop.eq_ignore_ascii_case(b"writefile")
+                || prop.eq_ignore_ascii_case(b"getstreamvariable"))
+        {
+            verdict.record(Tier::High, "template.gadget_chain");
+        }
         // Twig `_self.env` / Symfony `app.request.*` / Flask `request.application`
         if self.prev.eq_ignore_ascii_case(b"_self") && prop.eq_ignore_ascii_case(b"env") {
             self.saw_self_env = true;
@@ -765,6 +799,11 @@ impl ChainState {
         engine: &'static str,
         verdict: &mut ExprVerdict,
     ) {
+        // Direct execution sink filter (`{{"id" | system}}`, `{{'id' | passthru}}`).
+        if is_exec_sink_fn(filter_name) {
+            verdict.record(Tier::High, "template.gadget_chain");
+            return;
+        }
         // `|attr('__class__')` resolves directly into a member access step!
         if filter_name.eq_ignore_ascii_case(b"attr") {
             if let Some(arg) = first_str_arg {

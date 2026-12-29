@@ -144,6 +144,9 @@ pub(crate) fn lex(src: &[u8]) -> LexResult {
     let mut tokens = Vec::with_capacity(32);
     let mut i = 0usize;
     let mut pending_ifs = false;
+    // Total byte budget for speculative `$(...)` / `` `...` `` lookahead so adversarial
+    // unclosed runs like `b"$(".repeat(20_000)` stay strictly O(n).
+    let mut lookahead_budget = src.len().max(4096) * 2;
 
     while i < src.len() {
         if tokens.len() >= MAX_TOKENS {
@@ -322,7 +325,7 @@ pub(crate) fn lex(src: &[u8]) -> LexResult {
         // Standalone command substitution `$(...)` or `` `...` ``
         if b == b'$' && src.get(i + 1) == Some(&b'(') && src.get(i + 2) != Some(&b'(') {
             let start = i;
-            if let Some((inner, end)) = scan_dollar_subshell(src, i) {
+            if let Some((inner, end)) = scan_dollar_subshell(src, i, &mut lookahead_budget) {
                 tokens.push(Token {
                     kind: TokKind::Subshell {
                         inner,
@@ -337,7 +340,7 @@ pub(crate) fn lex(src: &[u8]) -> LexResult {
         }
         if b == b'`' {
             let start = i;
-            if let Some((inner, end)) = scan_backtick_subshell(src, i) {
+            if let Some((inner, end)) = scan_backtick_subshell(src, i, &mut lookahead_budget) {
                 tokens.push(Token {
                     kind: TokKind::Subshell {
                         inner,
@@ -353,7 +356,7 @@ pub(crate) fn lex(src: &[u8]) -> LexResult {
 
         // Otherwise lex a shell Word (which may also emit embedded `$(...)`/`` `...` `` subshells).
         let wstart = i;
-        let (word, embedded_subs) = lex_word(src, &mut i, pending_ifs);
+        let (word, embedded_subs) = lex_word(src, &mut i, pending_ifs, &mut lookahead_budget);
         pending_ifs = false;
         if !word.norm.is_empty() || word.unclosed_quote {
             tokens.push(Token {
@@ -416,12 +419,17 @@ fn lex_redir_op(src: &[u8], i: &mut usize) -> RedirKind {
 }
 
 /// Scan `$( ... )` respecting nested parens and quotes; returns `(inner_span, end_pos)`.
-fn scan_dollar_subshell(src: &[u8], start: usize) -> Option<(Range<usize>, usize)> {
+fn scan_dollar_subshell(
+    src: &[u8],
+    start: usize,
+    budget: &mut usize,
+) -> Option<(Range<usize>, usize)> {
     let mut i = start + 2;
     let mut depth = 1usize;
     let mut in_single = false;
     let mut in_double = false;
-    while i < src.len() && i - start < 4096 {
+    while i < src.len() && i - start < 4096 && *budget > 0 {
+        *budget -= 1;
         let b = src[i];
         if in_single {
             if b == b'\'' {
@@ -469,9 +477,14 @@ fn scan_dollar_subshell(src: &[u8], start: usize) -> Option<(Range<usize>, usize
 }
 
 /// Scan `` ` ... ` `` respecting `\` escapes; returns `(inner_span, end_pos)`.
-fn scan_backtick_subshell(src: &[u8], start: usize) -> Option<(Range<usize>, usize)> {
+fn scan_backtick_subshell(
+    src: &[u8],
+    start: usize,
+    budget: &mut usize,
+) -> Option<(Range<usize>, usize)> {
     let mut i = start + 1;
-    while i < src.len() && i - start < 4096 {
+    while i < src.len() && i - start < 4096 && *budget > 0 {
+        *budget -= 1;
         if src[i] == b'\\' && i + 1 < src.len() {
             i += 2;
             continue;
@@ -590,7 +603,12 @@ type EmbeddedSubshell = (Range<usize>, bool, Range<usize>);
 /// Lex a single shell word, normalizing quotes, ANSI-C escapes, backslashes,
 /// Windows carets, and empty-variable splices, while extracting any embedded
 /// `$(...)` or `` `...` `` command substitutions.
-fn lex_word(src: &[u8], i: &mut usize, after_ifs: bool) -> (Word, Vec<EmbeddedSubshell>) {
+fn lex_word(
+    src: &[u8],
+    i: &mut usize,
+    after_ifs: bool,
+    budget: &mut usize,
+) -> (Word, Vec<EmbeddedSubshell>) {
     let mut norm = Vec::with_capacity(24);
     let mut embedded_subs = Vec::new();
     let mut obfuscated = false;
@@ -727,14 +745,14 @@ fn lex_word(src: &[u8], i: &mut usize, after_ifs: bool) -> (Word, Vec<EmbeddedSu
                 if c == b'$'
                     && src.get(*i + 1) == Some(&b'(')
                     && src.get(*i + 2) != Some(&b'(')
-                    && let Some((inner, end)) = scan_dollar_subshell(src, *i)
+                    && let Some((inner, end)) = scan_dollar_subshell(src, *i, budget)
                 {
                     embedded_subs.push((inner, false, *i..end));
                     *i = end;
                     continue;
                 }
                 if c == b'`'
-                    && let Some((inner, end)) = scan_backtick_subshell(src, *i)
+                    && let Some((inner, end)) = scan_backtick_subshell(src, *i, budget)
                 {
                     embedded_subs.push((inner, true, *i..end));
                     *i = end;
@@ -762,7 +780,7 @@ fn lex_word(src: &[u8], i: &mut usize, after_ifs: bool) -> (Word, Vec<EmbeddedSu
         if b == b'$'
             && src.get(*i + 1) == Some(&b'(')
             && src.get(*i + 2) != Some(&b'(')
-            && let Some((inner, end)) = scan_dollar_subshell(src, *i)
+            && let Some((inner, end)) = scan_dollar_subshell(src, *i, budget)
         {
             if inner.is_empty() {
                 // Empty `$()` splice obfuscation (`c$()at`).
@@ -774,7 +792,7 @@ fn lex_word(src: &[u8], i: &mut usize, after_ifs: bool) -> (Word, Vec<EmbeddedSu
             continue;
         }
         if b == b'`' {
-            if let Some((inner, end)) = scan_backtick_subshell(src, *i) {
+            if let Some((inner, end)) = scan_backtick_subshell(src, *i, budget) {
                 if inner.is_empty() {
                     obfuscated = true;
                 } else {

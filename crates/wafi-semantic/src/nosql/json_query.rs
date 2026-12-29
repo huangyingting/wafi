@@ -109,11 +109,35 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
     }
 }
 
+/// MongoDB update operators specific to MongoDB (never used in Mixpanel/Amplitude telemetry).
+fn is_mongo_specific_update_op(op: &[u8]) -> bool {
+    const OPS: &[&[u8]] = &[
+        b"$pull",
+        b"$rename",
+        b"$currentDate",
+        b"$addToSet",
+        b"$pop",
+        b"$mul",
+        b"$bit",
+        b"$setOnInsert",
+    ];
+    OPS.iter().any(|o| op.eq_ignore_ascii_case(o))
+}
+
+/// MongoDB update operators also used in Mixpanel/Amplitude analytics event batches
+/// (`events: [{"user_properties": {"$set": {...}}}]`). Only flagged in a top-level
+/// update document (not inside a JSON array `[...]` and at object depth ≤ 2).
+fn is_generic_update_op(op: &[u8]) -> bool {
+    const OPS: &[&[u8]] = &[b"$set", b"$unset", b"$inc", b"$push"];
+    OPS.iter().any(|o| op.eq_ignore_ascii_case(o))
+}
+
 fn record_operator(
     op: &[u8],
     span: Range<usize>,
     context: &'static str,
     after_colon: Option<&[u8]>,
+    in_update_doc: bool,
     best: &mut Option<Finding>,
 ) {
     if is_exec_operator(op) {
@@ -126,6 +150,24 @@ fn record_operator(
                 span,
             },
         );
+        return;
+    }
+    if is_mongo_specific_update_op(op) || is_generic_update_op(op) {
+        let allowed = is_mongo_specific_update_op(op) || in_update_doc;
+        if allowed
+            && let Some(val) = after_colon
+            && val.trim_ascii_start().starts_with(b"{")
+        {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct: "nosql.operator_injection",
+                    context,
+                    span,
+                },
+            );
+        }
         return;
     }
     if !is_query_operator(op) {
@@ -246,7 +288,7 @@ pub(crate) fn parse_structured_operators(input: &[u8], best: &mut Option<Finding
                         k += 1;
                     }
                     if k < input.len() && input[k] == b']' {
-                        record_operator(op, start..k + 1, "bracket_param", None, best);
+                        record_operator(op, start..k + 1, "bracket_param", None, false, best);
                         tokens += 1;
                         i = k + 1;
                         continue;
@@ -322,11 +364,15 @@ pub(crate) fn parse_structured_operators(input: &[u8], best: &mut Option<Finding
                     if after < input.len() && input[after] == b':' {
                         let decoded = decode_js_string(&input[start..i]);
                         if decoded.starts_with(b"$") {
+                            let in_update_doc =
+                                !stack.iter().any(|c| matches!(c, Container::Array))
+                                    && stack.len() <= 2;
                             record_operator(
                                 &decoded,
                                 start..after + 1,
                                 "json_object",
                                 Some(&input[after + 1..]),
+                                in_update_doc,
                                 best,
                             );
                         }
@@ -369,11 +415,15 @@ pub(crate) fn parse_structured_operators(input: &[u8], best: &mut Option<Finding
                                     .find(|c| !(c.is_ascii_alphanumeric() || **c == b'_'))
                                     .is_some_and(|&c| matches!(c, b'!' | b')' | b',' | b'='));
                         if !looks_graphql_type {
+                            let in_update_doc =
+                                !stack.iter().any(|c| matches!(c, Container::Array))
+                                    && stack.len() <= 2;
                             record_operator(
                                 op,
                                 start..after + 1,
                                 "json_object",
                                 Some(after_colon),
+                                in_update_doc,
                                 best,
                             );
                         }

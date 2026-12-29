@@ -268,6 +268,49 @@ on both held-out XSS (+2.7%) and SQLi (+14.0%) while covering seven
 additional attack languages, and maintains **0.09% FP on BlazeHTTP**
 (0.054% combined across 55,530 benign requests) vs CRS PL1's 15.10% FP.
 
+### Large-scale Dev / Locked Holdout evaluation & OWASP CRS 4.32.0 PL1 head-to-head (`semantic_eval` / `crs_vs_semantic`)
+
+Evaluated on the stratified multi-source corpus (`/data/wafi-datasets/semantic-eval/`: `wamm`, `modsec30d`, `waftester`, `nuclei-cves`, `openappsec-legit`) with strict Dev/Holdout separation (Holdout raw samples never inspected during tuning).
+
+#### v1 → v2 → v2.1 progression (with bounded decode, 40 threads)
+
+| Split / slice | Records | v1 (`M` / `H`) | v2 (`M` / `H`) | **v2.1 (`M` / `H`)** |
+| --- | ---: | --- | --- | --- |
+| Dev `strong_construct` recall | 155,625 | 82.65% / 68.09% | 92.72% / 83.89% | **92.81% / 83.98%** |
+| Dev `benign_hard` FPR (`openappsec-legit`) | 272,340 (267,069) | 1.69% / 0.80% | 0.20% / 0.17% (0.18% / 0.15%) | **0.20% / 0.17%** (**0.18% / 0.15%**) |
+| Dev `benign_full` FPR (`openappsec-legit`) | 876,585 (771,255) | 0.84% / 0.42% | 0.20% / 0.07% (0.08% / 0.06%) | **0.20% / 0.07%** (**0.08% / 0.06%**) |
+| **Holdout `strong_construct` recall** | **37,734** | 84.71% / 69.82% | 94.89% / 85.70% | **94.97% / 85.79%** |
+| **Holdout `benign_hard` FPR** (`openappsec`) | **75,110** (73,768) | 1.38% / 0.72% | 0.23% / 0.11% (0.21% / 0.10%) | **0.23% / 0.11%** (**0.22% / 0.10%**) |
+| **Holdout `benign_full` FPR** (`openappsec`) | **217,634** (192,753) | 0.77% / 0.36% | 0.19% / 0.05% (0.09% / 0.04%) | **0.19% / 0.05%** (**0.09% / 0.04%**) |
+
+v2.1 closes grammar blind spots across XSS (`ng-*` sink directives, HTML-comment URI schemes, CDATA-split mXSS, standalone `eval`/`Function`/DOM script, NUL-smuggled JS), Template (`{{=}}`, `| system` sink filters, Razor `@{...}`, Smarty `{php ...}` / `Class::method(...)`, Pug), NoSQL (MongoDB top-level update operators, Redis `SCRIPT LOAD`/`DEBUG`/`SET`), Shell (leading standalone redirections, `tr`), SSRF (OCI `192.0.0.192`, `rancher-metadata`, `jar:`, slashless `http:127.0.0.1/`), and SQL (PostgreSQL `COPY ... TO/FROM`), and adds strict O(N) lookahead budgets to `shell/lexer.rs` and `template/lexer.rs`.
+
+#### Locked Holdout head-to-head: `wafi-semantic` v2.1 vs OWASP CRS 4.32.0 PL1 (`crs_vs_semantic`)
+
+Measured on the exact same 258,326 locked Holdout requests (40,692 attacks + 217,634 benign). `CRS-App` loads only CRS application-attack rules (`901`, `905`, `930–944`, `949` + XML/JSON body processors, excluding `911/913/920/921/922` protocol/method/scanner rules); `CRS-Full` loads all `REQUEST-*.conf`.
+
+| Slice (Locked Holdout) | `n` | `wafi-semantic` M | `wafi-semantic` H | CRS 4.32 PL1 App | CRS 4.32 PL1 Full | Union (`App ∪ SemM`) | Strict Confirm (`App ∩ SemM`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Attack `strong_construct`** | 37,734 | **94.97%** | 85.80% | 48.20% | 48.78% | **97.18%** | 45.99% |
+| **Attack `payload_unique`** | 16,590 | **91.94%** | 75.17% | 61.75% | 62.56% | **97.20%** | 56.50% |
+| — `sql` (`strong_construct`) | 26,153 | **98.32%** | 91.27% | 33.36% | 33.52% | **99.65%** | 32.03% |
+| — `path` (`strong_construct`) | 7,495 | 95.81% | 74.81% | **98.72%** | 98.75% | **99.75%** | 94.78% |
+| — `shell` (`strong_construct`) | 3,188 | **74.59%** | 74.40% | 46.71% | 50.78% | **77.01%** | 44.29% |
+| — `ssrf` (`strong_construct`) | 300 | 40.67% | 34.00% | **44.67%** | 48.33% | **51.67%** | 33.67% |
+| — `xss` (`strong_construct`) | 241 | 83.40% | 82.16% | **92.53%** | 95.44% | **93.36%** | 82.57% |
+| — `template` (`strong_construct`) | 87 | **78.16%** | 70.11% | 47.13% | 62.07% | **83.91%** | 41.38% |
+| — `xml` (`strong_construct`) | 18 | **100.00%** | 94.44% | 22.22% | 22.22% | **100.00%** | 22.22% |
+| — `nosql` (`strong_construct`) | 16 | **75.00%** | 75.00% | 68.75% | 68.75% | **75.00%** | 68.75% |
+| — `lookup` (`strong_construct`) | 9 | **100.00%** | 100.00% | 100.00% | 100.00% | **100.00%** | 100.00% |
+| **Benign `benign_hard` FPR** | 75,110 | **0.23%** | **0.11%** | 42.72% | 59.27% | 42.82% | **0.14%** |
+| **Benign `benign_full` FPR** | 217,634 | **0.19%** | **0.05%** | 17.78% | 27.59% | 17.82% | **0.14%** |
+| — `openappsec-legit` FPR | 192,753 | **0.09%** | **0.04%** | 19.87% | 30.62% | 19.91% | **0.05%** |
+| **CPU cost (attacks / benign_full)** | — | **106 / 665 µs** | — | 188 / 904 µs (1.76× / 1.36×) | 220 / 988 µs (2.07× / 1.48×) | — | — |
+
+Key takeaways:
+- **FPR advantage:** On untuned real-world browsing traffic (`openappsec-legit`), `wafi-semantic` Medium+ has **220× lower FPR** than CRS 4.32.0 PL1 App-Attack (**0.09% vs 19.87%**, driven on CRS by `942550`, `932270`, `932330`, `942100`, `932130`, `941100`); High tier is **496× lower** (**0.04%**).
+- **Recall complementarity:** `wafi-semantic` dominates path-embedded SQLi (CRS `942xxx` skips `REQUEST_FILENAME`), XML/XXE (100% vs 22.2%), SSTI (78.2% vs 47.1%), Shell/RCE (74.6% vs 46.7%), and NoSQL (75.0% vs 68.8%). CRS PL1 catches more regex-heavy XSS (92.5% vs 83.4%), LFI/path probes (98.7% vs 95.8%), and `minimal_probe` (58.1% vs 14.7%) at high FP cost; `CRS App ∩ Semantic M` cuts CRS `openappsec-legit` FPs by **430×** (38,294 → 89).
+
 ### Reproducible A/B evaluation & FTW regression export
 
 The canonical blocking SecLang ruleset (`scripts/bench/eval/semantic-rules.conf`,
