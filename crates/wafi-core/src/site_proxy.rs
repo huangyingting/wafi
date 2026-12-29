@@ -2332,7 +2332,29 @@ async fn handle_inner(
                         }
                         _ => None,
                     };
-                    if let Some(ref json_bytes) = resp_bytes_opt {
+                    if let Some(ref raw_json_bytes) = resp_bytes_opt {
+                        // Decompress `gzip`/`deflate`/`br`/`zstd` upstream JSON responses
+                        // within the 256 KiB budget before Provenance & `writeOnly` checks.
+                        let (_api_resp_permit, decoded_json): (
+                            Option<crate::bulkhead::MemoryPermit>,
+                            std::borrow::Cow<'_, [u8]>,
+                        ) = if !crate::coding::codings(&headers).is_empty() {
+                            match crate::coding::decoded_prefix_with_budget(
+                                &headers,
+                                raw_json_bytes,
+                                MAX_API_RESP_JSON_BYTES,
+                                true,
+                                Some(&app.body_budget),
+                            ) {
+                                Ok((cow, permit)) => (permit, cow),
+                                Err(_) => {
+                                    (None, std::borrow::Cow::Borrowed(raw_json_bytes.as_ref()))
+                                }
+                            }
+                        } else {
+                            (None, std::borrow::Cow::Borrowed(raw_json_bytes.as_ref()))
+                        };
+                        let json_bytes: &[u8] = decoded_json.as_ref();
                         // 1. Feed per-session Object Provenance Bloom with issued IDs.
                         if let Some(bola) = &api.bola
                             && bola.config.provenance

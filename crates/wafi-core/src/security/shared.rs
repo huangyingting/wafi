@@ -135,6 +135,10 @@ pub enum Message {
         version: u64,
         stage: super::distribution::Stage,
     },
+    /// A site's runtime API contract changed in Redis (`api_contracts` hash).
+    ApiContract {
+        site: String,
+    },
 }
 
 /// Everything the instances enforce together.
@@ -573,6 +577,35 @@ impl Shared {
             crate::redis::Value::Int(n) => Ok(n.max(0) as u64),
             other => Ok(other.text()?.unwrap_or_default().parse().unwrap_or(0)),
         }
+    }
+
+    /// Persist a site's updated OpenAPI contract JSON in Redis and notify peer
+    /// gateway instances to hot-reload it.
+    pub async fn put_api_contract(&self, site: &str, doc_json: &str) -> anyhow::Result<()> {
+        let conn = self.connection().await?;
+        conn.hset(&self.key("api_contracts"), site, doc_json)
+            .await?;
+        self.publish(
+            &conn,
+            &Message::ApiContract {
+                site: site.to_string(),
+            },
+        )
+        .await
+    }
+
+    /// Fetch one site's shared OpenAPI contract JSON from Redis.
+    pub async fn get_api_contract(&self, site: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.connection().await?;
+        conn.hget(&self.key("api_contracts"), site).await
+    }
+
+    /// Fetch all shared per-site OpenAPI contracts from Redis (startup catch-up).
+    pub async fn all_api_contracts(
+        &self,
+    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let conn = self.connection().await?;
+        conn.hgetall(&self.key("api_contracts")).await
     }
 
     /// A pub/sub subscription to changes.

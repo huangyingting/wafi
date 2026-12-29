@@ -873,6 +873,19 @@ pub async fn api_get_contract(
 /// Maximum OpenAPI contract body size accepted by `PUT /admin/v1/api/contract` (4 MiB).
 const MAX_API_CONTRACT_BYTES: usize = 4 * 1024 * 1024;
 
+async fn sync_api_contract_to_redis(app: &crate::App, site: &str, api: &crate::api::SiteApi) {
+    if let (Some(shared), Some(doc)) = (&app.security.state.shared, api.current_doc())
+        && let Ok(raw) = wafi_common::json::to_string(&doc)
+    {
+        let _ = crate::security::shared::attempt(
+            shared,
+            "api_contract_put",
+            shared.put_api_contract(site, &raw),
+        )
+        .await;
+    }
+}
+
 /// Hot-replace a site's entire OpenAPI 3.x contract (JSON or YAML) at runtime.
 pub async fn api_put_contract(
     State(gw): State<Arc<Gateway>>,
@@ -899,6 +912,7 @@ pub async fn api_put_contract(
     };
     match api.replace_contract(doc) {
         Ok(operations) => {
+            sync_api_contract_to_redis(&gw.app, &q.site, &api).await;
             record(
                 &gw.app,
                 "api_contract_put",
@@ -936,6 +950,7 @@ pub async fn api_upsert_endpoint(
     };
     match api.upsert_endpoint(&endpoint) {
         Ok(operations) => {
+            sync_api_contract_to_redis(&gw.app, &q.site, &api).await;
             record(
                 &gw.app,
                 "api_endpoint_upsert",
@@ -977,6 +992,7 @@ pub async fn api_delete_endpoint(
     };
     match api.remove_endpoint(&q.method, &q.path) {
         Ok(true) => {
+            sync_api_contract_to_redis(&gw.app, &q.site, &api).await;
             record(
                 &gw.app,
                 "api_endpoint_delete",

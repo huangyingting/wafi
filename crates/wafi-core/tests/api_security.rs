@@ -1392,3 +1392,134 @@ paths:
     assert!(sp2.find_operation("POST", "/v1/custom").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue_141_typed_scalars_sqli_rejection_and_array_styles() {
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: params141, version: "1"}
+paths:
+  /users:
+    get:
+      parameters:
+        - name: id
+          in: query
+          schema: {type: integer, minimum: 1}
+        - name: tag
+          in: query
+          style: form
+          explode: true
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 3
+            items: {type: string, enum: [vip, beta, staff]}
+        - name: ids
+          in: query
+          style: form
+          explode: false
+          schema:
+            type: array
+            items: {type: integer, minimum: 1}
+        - name: pipe_tags
+          in: query
+          style: pipeDelimited
+          explode: false
+          schema:
+            type: array
+            items: {type: string, minLength: 2}
+        - name: filter_obj
+          in: query
+          schema: {type: object}
+        - name: json_q
+          in: query
+          content:
+            application/json:
+              schema: {type: object}
+  /users/{id}:
+    get:
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: integer, minimum: 1}
+"##,
+    );
+
+    // Exact #141 acceptance examples: SQLi in typed integer query & path params rejected 400!
+    assert_eq!(
+        spec.check("GET", "/users", "id=1%20or%201%3D1")
+            .unwrap_err()
+            .status,
+        400
+    );
+    assert_eq!(
+        spec.check("GET", "/users/1'--", "").unwrap_err().status,
+        400
+    );
+
+    // Valid scalar + exploded repeated array (`?tag=vip&tag=beta`) MUST pass and NOT
+    // trigger false-positive HPP `ParamLocationConflict`!
+    assert!(
+        spec.check(
+            "GET",
+            "/users",
+            "id=42&tag=vip&tag=beta&ids=1,2,3&pipe_tags=ab|cd"
+        )
+        .is_ok()
+    );
+
+    // Optional params omitted -> OK.
+    assert!(spec.check("GET", "/users", "").is_ok());
+
+    // Array constraint violations rejected: invalid item enum, > maxItems, bad integer item!
+    assert_eq!(
+        spec.check("GET", "/users", "tag=vip&tag=invalid")
+            .unwrap_err()
+            .status,
+        400
+    );
+    assert_eq!(
+        spec.check("GET", "/users", "tag=vip&tag=beta&tag=staff&tag=vip")
+            .unwrap_err()
+            .status,
+        400
+    );
+    assert_eq!(
+        spec.check("GET", "/users", "ids=1,notint")
+            .unwrap_err()
+            .status,
+        400
+    );
+    assert_eq!(
+        spec.check("GET", "/users", "pipe_tags=a|bc")
+            .unwrap_err()
+            .status,
+        400
+    );
+
+    // Scalar duplicate query param STILL flagged as HPP ParamLocationConflict!
+    let claims = BTreeMap::new();
+    let dup = spec.evaluate_request(&ContractRequest {
+        method: "GET",
+        path: "/users",
+        query: "id=1&id=2",
+        headers: &[],
+        principal_id: None,
+        principal_scopes: &[],
+        claims: &claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        dup.deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::ParamLocationConflict)
+    );
+
+    // Unsupported object/content params load with warning without crashing and accept string values.
+    assert!(
+        spec.check("GET", "/users", "filter_obj=x&json_q=%7B%7D")
+            .is_ok()
+    );
+}

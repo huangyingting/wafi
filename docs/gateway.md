@@ -1968,28 +1968,61 @@ refresh_secs = 300
 seed_ip_sets = { partner = 30 }                # clients in it start at 30
 ```
 
-**APIs** (`[sites.api]`, per site): discovery records the endpoints
-clients call, as method and path template (numbers, UUIDs, long hex and
-token segments become `{id}`, `{uuid}`, `{hex}`, `{token}`), with calls,
-status classes, query parameters and content types. Calls answered 404,
-405 or 501 are not recorded (scanners would fill the inventory), and a
-full inventory (`max_endpoints`) forgets an endpoint seen only once to make
-room; validation holds
-requests to an OpenAPI 3 description (YAML or JSON): unknown paths (404),
-methods (405), undeclared or missing query parameters (400), JSON bodies
-against their schema (400, 415). Violations are audited (`source = "api"`)
-and signalled (`api_violation`); `detect` only records them.
+**APIs** (`[sites.api]`, per site — full design in
+[api-security-contract.md](api-security-contract.md)): unified contract-driven
+discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
+
+- **Discovery & reconciliation (`discover = true`)**: records endpoints clients
+  call as method and path templates (`{id}`, `{uuid}`, `{hex}`, `{token}`),
+  infers parameter scalar types and high-cardinality `x-wafi-object-id` slots,
+  filters out 404/405/501 scanner noise, detects zero-spec **Auth Posture
+  Regressions** (historically authenticated endpoints suddenly returning
+  unauthenticated 2xx), and reconciles traffic against the active OpenAPI 3
+  contract into `documented_active`, `drifted`, `shadow`, and `zombie`
+  (`deprecated: true`, inactivity TTL `zombie_after_secs`, or `/v1` vs active
+  `/v2` coexistence).
+- **Contract validation (`schema` and/or inline `[[sites.api.endpoints]]`)**:
+  O(path depth) `PathTrie` routing; OpenAPI `security` and scopes (API2/BFLA,
+  401/403); `x-wafi-bind` 1-shot identity-to-object claim binding (403);
+  cross-location **Parameter Location Conflict** / HPP BOLA pollution (400);
+  **typed `path`, `query`, `header`, and `cookie` parameter validation** (#141,
+  coercing `integer`, `number`, `boolean`, `format: uuid`, `enum`, ranges,
+  patterns, and `type: array` with OpenAPI `style` `form`/`simple`/
+  `spaceDelimited`/`pipeDelimited` and `explode`); JSON / `*+json` request body
+  validation (400, 415) with duplicate-key rejection and BOPLA `readOnly: true`
+  Mass Assignment protection; and bounded response contract checks (status,
+  `Content-Type`, and `writeOnly: true` Excessive Data Exposure, including
+  `gzip`/`deflate`/`br`/`zstd` decoded JSON responses). Unsupported OpenAPI
+  parameter encodings (`type: object` query/path parameters and `content:`
+  parameter maps) emit a load-time warning rather than failing silently.
+- **BOLA / IDOR (`[sites.api.bola]`)**: bounded 64-byte `MiniHll` cardinality,
+  per-endpoint online Welford baseline outlier detection, sequential numeric
+  stepping (`1 <= |Δ| <= 2`), `401/403/404` probing ratio, optional per-session
+  128-byte `ProvenanceBloom` and `x-wafi-requires` sequence bitmask, service-
+  account allowlists, and Redis HLL cross-instance sync (`bola_suspect`).
+- **Granular enforcement (`[sites.api.policy]`)**: override any `DeviationKind`
+  independently to `ignore`, `detect`, or `block`.
 
 ```toml
 [[sites]]
 hosts = ["api.example.com"]
 upstreams = ["http://10.0.0.5:8080"]
-api = { discover = true, schema = "/etc/wafi/shop-openapi.yaml", enforce = "block" }
+[sites.api]
+discover = true
+schema = "/etc/wafi/shop-openapi.yaml"
+enforce = "block"
+[sites.api.bola]
+enabled = true
+enforce = "detect"
 ```
 
-`GET /admin/v1/api/inventory?site=api.example.com` lists what was seen;
-`GET /admin/v1/api/openapi?site=...` exports it as an OpenAPI draft to
-start a description from.
+Admin API governance (writes audited and persisted to `state_dir/api-contracts/`
+and synced across Redis-connected instances):
+- `GET /admin/v1/api/inventory?site=...` — four-state reconciled inventory & BOLA summary;
+- `GET /admin/v1/api/openapi?site=...` / `GET /admin/v1/api/openapi/patch?site=...` — full draft or shadow/drift OpenAPI patch;
+- `GET / PUT /admin/v1/api/contract?site=...` — inspect or hot-swap the full OpenAPI 3 contract (≤ 4 MiB);
+- `POST / DELETE /admin/v1/api/endpoints?site=...` — dynamically add/promote or retire individual custom endpoints;
+- `POST /admin/v1/api/inventory/block?site=...` — install a live reload-free virtual patch blocking a shadow/zombie route.
 
 ### Operators, policy versions, false positives, virtual patches
 

@@ -190,3 +190,20 @@ both SIMD and `WAFI_SIMD=portable`, `wafi-auth` 17/17, `wafi-gateway`
 `edge_security` `api_*` 4/4, `api_cve_eval` 2,153/2,157 positive contract & 8/8
 IDOR traversal at 0.00% FPR, and `api_contract` 60s ASan libFuzzer 40,079 runs
 with 0 failures).
+
+### Round 2 production polish & #141 closure (PR #170, 2026-12-29)
+
+- **#141 array parameters & HPP compatibility**: added OpenAPI `type: array`
+  coercion & schema validation (`style`: `form`, `simple`, `spaceDelimited`,
+  `pipeDelimited`; `explode: true/false`), exempted declared exploded array
+  parameters (`?tag=vip&tag=beta`) from `ParamLocationConflict` while keeping
+  strict HPP checks on scalar parameters, added load-time `tracing::warn!` for
+  unsupported `type: object` / `content:` parameters, and updated
+  `docs/gateway.md`.
+- **Compressed JSON response inspection**: decompressed `gzip`/`deflate`/`br`/
+  `zstd` JSON responses (`<= 256 KiB` via `coding::decoded_prefix_with_budget`)
+  before `writeOnly` BOPLA checks and `ProvenanceBloom` feeding in `site_proxy.rs`.
+- **Multi-node Redis contract sync**: added `shared::Message::ApiContract` and
+  `api_contracts` Redis hash (`put_api_contract` / `get_api_contract` /
+  `all_api_contracts`) so runtime `PUT /admin/v1/api/contract` and
+  `POST/DELETE /admin/v1/api/endpoints` replicate across every gateway instance.

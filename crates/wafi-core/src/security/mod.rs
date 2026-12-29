@@ -311,6 +311,7 @@ pub struct Security {
     pub requests: counter::Sharded,
     pub refusals: counter::Sharded,
     dns: Current<DnsChecks>,
+    api_contract_tx: tokio::sync::broadcast::Sender<String>,
     metrics: SecurityMetrics,
 }
 
@@ -423,6 +424,7 @@ impl Security {
             requests: counter::Sharded::default(),
             refusals: counter::Sharded::default(),
             dns: Current::from_pointee(DnsChecks::new(Dns::system())),
+            api_contract_tx: tokio::sync::broadcast::channel(64).0,
             policy: Current::from_pointee(loaded.policy),
             waf: CurrentOption::new(loaded.waf.flatten().map(Arc::new)),
             tuning: Mutex::new(loaded.tuning),
@@ -1010,6 +1012,9 @@ impl Security {
                                         let this = this.clone();
                                         tokio::spawn(async move { this.sync_policy().await });
                                     }
+                                }
+                                Ok(shared::Message::ApiContract { site }) => {
+                                    let _ = this.api_contract_tx.send(site);
                                 }
                                 Ok(change) => this.state.apply(change),
                                 Err(e) => {
@@ -1796,6 +1801,11 @@ impl Security {
             ..Default::default()
         });
         self.signal_points(ip, alert.signal, alert.points).await;
+    }
+
+    /// Subscribe to peer-announced API contract update notifications (Redis pub/sub).
+    pub fn subscribe_api_contracts(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.api_contract_tx.subscribe()
     }
 
     /// Record an asynchronous post-response API contract deviation (such as

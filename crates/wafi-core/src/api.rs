@@ -1459,6 +1459,53 @@ enum ScalarType {
     Any,
 }
 
+/// OpenAPI 3.0 parameter serialization styles for `type: array` (#141).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayStyle {
+    Form,
+    SpaceDelimited,
+    PipeDelimited,
+    Simple,
+}
+
+/// Compiled OpenAPI array parameter metadata (`style`, `explode`, item type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArrayMeta {
+    style: ArrayStyle,
+    explode: bool,
+    item_scalar: ScalarType,
+    item_is_uuid: bool,
+}
+
+fn coerce_scalar(raw: &str, scalar: ScalarType) -> Value {
+    match scalar {
+        ScalarType::Integer => {
+            if let Ok(n) = raw.parse::<i64>() {
+                json!(n)
+            } else if let Ok(n) = raw.parse::<u64>() {
+                json!(n)
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        ScalarType::Number => {
+            if let Ok(n) = raw.parse::<f64>()
+                && n.is_finite()
+            {
+                json!(n)
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        ScalarType::Boolean => match raw {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(raw.to_string()),
+        },
+        ScalarType::String | ScalarType::Any => Value::String(raw.to_string()),
+    }
+}
+
 /// Compiled OpenAPI parameter contract (`path`, `query`, `header`, `cookie`).
 pub struct ParamSpec {
     pub name: String,
@@ -1466,6 +1513,7 @@ pub struct ParamSpec {
     pub required: bool,
     scalar: ScalarType,
     is_uuid_format: bool,
+    array: Option<ArrayMeta>,
     validator: Option<crate::json_schema::Validator>,
     pub object_slot: bool,
     pub pagination: bool,
@@ -1473,9 +1521,89 @@ pub struct ParamSpec {
 }
 
 impl ParamSpec {
-    /// Coerce a wire string to a typed JSON scalar matching the parameter's
-    /// OpenAPI schema and validate all constraints (`type`, `format: uuid`,
-    /// `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `pattern`).
+    /// Whether repeated query occurrences (`?tag=a&tag=b`) are valid OpenAPI
+    /// exploded array syntax rather than HPP parameter pollution.
+    fn allows_repeated_query(&self) -> bool {
+        self.array
+            .is_some_and(|a| a.explode && a.style == ArrayStyle::Form)
+    }
+
+    /// Coerce one or more wire values (`raws`) according to the parameter's
+    /// OpenAPI `schema`, `style`, and `explode`, and validate all JSON Schema
+    /// constraints (`type`, `format: uuid`, `enum`, `minimum`/`maximum`,
+    /// `minItems`/`maxItems`, `uniqueItems`, `pattern`).
+    fn validate_values(&self, raws: &[&str]) -> Result<(), String> {
+        let Some(meta) = self.array else {
+            return match raws.first() {
+                Some(&raw) => self.validate_value(raw),
+                None => Ok(()),
+            };
+        };
+        let mut items_str: Vec<&str> = Vec::new();
+        if meta.explode && meta.style == ArrayStyle::Form {
+            for &raw in raws {
+                items_str.push(raw);
+            }
+        } else {
+            let delim = match meta.style {
+                ArrayStyle::SpaceDelimited => ' ',
+                ArrayStyle::PipeDelimited => '|',
+                ArrayStyle::Form | ArrayStyle::Simple => ',',
+            };
+            for &raw in raws {
+                if raw.is_empty() {
+                    continue;
+                }
+                for part in raw.split(delim) {
+                    items_str.push(part);
+                }
+            }
+        }
+        if meta.item_is_uuid {
+            for item in &items_str {
+                if !is_uuid(item) {
+                    return Err(format!(
+                        "{} array parameter {:?} contains invalid UUID {:?}",
+                        location_label(self.location),
+                        self.name,
+                        item
+                    ));
+                }
+            }
+        }
+        let Some(validator) = &self.validator else {
+            return Ok(());
+        };
+        let coerced: Vec<Value> = items_str
+            .into_iter()
+            .map(|s| coerce_scalar(s, meta.item_scalar))
+            .collect();
+        let instance = Value::Array(coerced);
+        let json_bytes = wafi_common::json::to_vec(&instance).unwrap_or_default();
+        let errors = match validator.errors_json(&json_bytes, 2) {
+            Ok(e) => e,
+            Err(e) => {
+                return Err(format!(
+                    "{} parameter {:?}: {e}",
+                    location_label(self.location),
+                    self.name
+                ));
+            }
+        };
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} parameter {:?}: {}",
+                location_label(self.location),
+                self.name,
+                errors[0]
+            ))
+        }
+    }
+
+    /// Coerce a single wire string to a typed JSON scalar matching the
+    /// parameter's OpenAPI schema and validate all constraints.
     fn validate_value(&self, raw: &str) -> Result<(), String> {
         if self.is_uuid_format && !is_uuid(raw) {
             return Err(format!(
@@ -1487,32 +1615,7 @@ impl ParamSpec {
         let Some(validator) = &self.validator else {
             return Ok(());
         };
-        let instance = match self.scalar {
-            ScalarType::Integer => {
-                if let Ok(n) = raw.parse::<i64>() {
-                    json!(n)
-                } else if let Ok(n) = raw.parse::<u64>() {
-                    json!(n)
-                } else {
-                    Value::String(raw.to_string())
-                }
-            }
-            ScalarType::Number => {
-                if let Ok(n) = raw.parse::<f64>()
-                    && n.is_finite()
-                {
-                    json!(n)
-                } else {
-                    Value::String(raw.to_string())
-                }
-            }
-            ScalarType::Boolean => match raw {
-                "true" => Value::Bool(true),
-                "false" => Value::Bool(false),
-                _ => Value::String(raw.to_string()),
-            },
-            ScalarType::String | ScalarType::Any => Value::String(raw.to_string()),
-        };
+        let instance = coerce_scalar(raw, self.scalar);
         let json_bytes = wafi_common::json::to_vec(&instance).unwrap_or_default();
         let errors = match validator.errors_json(&json_bytes, 2) {
             Ok(e) => e,
@@ -2097,7 +2200,63 @@ impl Spec {
                         let (sv, sat) = resolve_at(doc, &p["schema"], format!("{p_at}/schema"));
                         (Some(sv), Some(sat))
                     } else {
+                        if p.get("content").is_some_and(|v| v.is_object()) {
+                            tracing::warn!(
+                                method,
+                                path = %full,
+                                param = %name,
+                                "OpenAPI `content`-encoded parameter values are not validated by schema; see docs/gateway.md"
+                            );
+                        }
                         (None, None)
+                    };
+                    let raw_type = schema_val.and_then(|s| s["type"].as_str());
+                    if raw_type == Some("object") {
+                        tracing::warn!(
+                            method,
+                            path = %full,
+                            param = %name,
+                            "OpenAPI `type: object` parameter values are not validated by schema; see docs/gateway.md"
+                        );
+                    }
+                    let array_meta = if raw_type == Some("array") {
+                        let default_style = match loc {
+                            ParamLocation::Query | ParamLocation::Cookie => ArrayStyle::Form,
+                            ParamLocation::Path | ParamLocation::Header => ArrayStyle::Simple,
+                        };
+                        let style = match p["style"].as_str() {
+                            Some("form") => ArrayStyle::Form,
+                            Some("spaceDelimited") => ArrayStyle::SpaceDelimited,
+                            Some("pipeDelimited") => ArrayStyle::PipeDelimited,
+                            Some("simple") => ArrayStyle::Simple,
+                            Some(other) => {
+                                tracing::warn!(
+                                    method,
+                                    path = %full,
+                                    param = %name,
+                                    style = other,
+                                    "unsupported OpenAPI array parameter style; falling back to default"
+                                );
+                                default_style
+                            }
+                            None => default_style,
+                        };
+                        let explode = p["explode"].as_bool().unwrap_or(style == ArrayStyle::Form);
+                        let items_schema = schema_val
+                            .and_then(|s| s.get("items"))
+                            .map(|it| resolve(doc, it));
+                        let item_scalar = items_schema.map_or(ScalarType::Any, parse_scalar_type);
+                        let item_is_uuid = items_schema
+                            .and_then(|s| s["format"].as_str())
+                            .is_some_and(|f| f.eq_ignore_ascii_case("uuid"));
+                        Some(ArrayMeta {
+                            style,
+                            explode,
+                            item_scalar,
+                            item_is_uuid,
+                        })
+                    } else {
+                        None
                     };
                     let scalar = schema_val.map_or(ScalarType::Any, parse_scalar_type);
                     let is_uuid_format = schema_val
@@ -2117,17 +2276,25 @@ impl Spec {
 
                     // Contract-native ObjectSlot derivation:
                     // - explicit `x-wafi-object-id: true/false` always wins
-                    // - `in: path` parameters are object slots unless marked pagination/enum
+                    // - `in: path` parameters are object slots unless marked pagination/enum/array
                     // - `in: query` parameters with `format: uuid` or `x-wafi-bind` are object slots
                     let object_slot = match explicit_obj {
                         Some(flag) => flag,
-                        None if pagination || is_enum || scalar == ScalarType::Boolean => false,
+                        None if pagination
+                            || is_enum
+                            || scalar == ScalarType::Boolean
+                            || array_meta.is_some() =>
+                        {
+                            false
+                        }
                         None => {
                             loc == ParamLocation::Path || is_uuid_format || claim_bind.is_some()
                         }
                     };
 
-                    let root = if let Some(sat) = schema_at {
+                    let root = if let Some(sat) = schema_at
+                        && raw_type != Some("object")
+                    {
                         Some(schemas.add(&sat).map_err(|e| {
                             anyhow::anyhow!("{method} {template} param {name}: {e:#}")
                         })?)
@@ -2142,6 +2309,7 @@ impl Spec {
                             || p["required"].as_bool().unwrap_or(false),
                         scalar,
                         is_uuid_format,
+                        array: array_meta,
                         validator: None,
                         object_slot,
                         pagination,
@@ -2179,6 +2347,7 @@ impl Spec {
                             required: true,
                             scalar: ScalarType::Any,
                             is_uuid_format: false,
+                            array: None,
                             validator: None,
                             object_slot: true,
                             pagination: false,
@@ -2649,9 +2818,17 @@ impl Spec {
                 }
             }
         }
-        //    (b) Case-insensitive duplicate query parameter conflict (`?id=1&ID=2`).
+        //    (b) Case-insensitive duplicate query parameter conflict (`?id=1&ID=2`),
+        //        skipping declared exploded array parameters (`?tag=a&tag=b`, #141).
         'hpp: for (i, (k1, v1)) in query_values.iter().enumerate() {
+            let is_exploded_array = op
+                .query_params
+                .iter()
+                .any(|qp| qp.name == *k1 && qp.allows_repeated_query());
             for (k2, v2) in &query_values[i + 1..] {
+                if is_exploded_array && k1 == k2 {
+                    continue;
+                }
                 if k1.eq_ignore_ascii_case(k2) && v1 != v2 {
                     deviations.push(ContractDeviation::new(
                         DeviationKind::ParamLocationConflict,
@@ -2718,7 +2895,7 @@ impl Spec {
         // 4. Typed Path parameter validation + ClaimBinding (`x-wafi-bind`).
         for ps in &op.path_params {
             if let Some((_, val)) = path_values.iter().find(|(n, _)| n == &ps.name) {
-                if let Err(msg) = ps.validate_value(val) {
+                if let Err(msg) = ps.validate_values(&[val.as_str()]) {
                     deviations.push(ContractDeviation::new(
                         DeviationKind::ParamValidation,
                         400,
@@ -2733,7 +2910,7 @@ impl Spec {
             }
         }
 
-        // 5. Query parameter presence, schema drift, typed validation, and ClaimBinding.
+        // 5. Query parameter presence, schema drift, typed scalar/array validation, and ClaimBinding.
         for (qk, _) in &query_values {
             if !op.query_params.iter().any(|qp| qp.name == *qk) {
                 deviations.push(ContractDeviation::new(
@@ -2744,30 +2921,32 @@ impl Spec {
             }
         }
         for qp in &op.query_params {
-            let found = query_values.iter().find(|(k, _)| k == &qp.name);
-            match found {
-                None if qp.required => {
+            let vals: Vec<&str> = query_values
+                .iter()
+                .filter(|(k, _)| k == &qp.name)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            if vals.is_empty() {
+                if qp.required {
                     deviations.push(ContractDeviation::new(
                         DeviationKind::ParamValidation,
                         400,
                         format!("query parameter {:?} is required", qp.name),
                     ));
                 }
-                Some((_, val)) => {
-                    if let Err(msg) = qp.validate_value(val) {
-                        deviations.push(ContractDeviation::new(
-                            DeviationKind::ParamValidation,
-                            400,
-                            msg,
-                        ));
-                    }
-                    if let Some(bind) = &qp.claim_bind
-                        && let Err(d) = check_claim_binding(bind, &qp.name, val, req)
-                    {
-                        deviations.push(d);
-                    }
+            } else {
+                if let Err(msg) = qp.validate_values(&vals) {
+                    deviations.push(ContractDeviation::new(
+                        DeviationKind::ParamValidation,
+                        400,
+                        msg,
+                    ));
                 }
-                None => {}
+                if let Some(bind) = &qp.claim_bind
+                    && let Err(d) = check_claim_binding(bind, &qp.name, vals[0], req)
+                {
+                    deviations.push(d);
+                }
             }
         }
 
@@ -2787,7 +2966,7 @@ impl Spec {
                 }
                 Some((_, val)) => {
                     let v = val.trim();
-                    if let Err(msg) = hp.validate_value(v) {
+                    if let Err(msg) = hp.validate_values(&[v]) {
                         deviations.push(ContractDeviation::new(
                             DeviationKind::ParamValidation,
                             400,
@@ -2817,7 +2996,7 @@ impl Spec {
                     ));
                 }
                 Some(v) => {
-                    if let Err(msg) = cp.validate_value(v) {
+                    if let Err(msg) = cp.validate_values(&[v]) {
                         deviations.push(ContractDeviation::new(
                             DeviationKind::ParamValidation,
                             400,
