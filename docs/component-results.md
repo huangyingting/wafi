@@ -681,3 +681,81 @@ GET), the summaries' first look at each variable (`rules_out_by_values`,
 about 140k with the transforming and marking it starts), and
 `CtlDirective::parse` of a `ctl:` text each time its rule matches (about
 600 each).
+
+Fifth round (measured apart from the fourth, on its base): what a JSON
+body's values cost. After the third round the
+summaries (`ValueCache::summary`) and the transformations they set off
+were about 64% of the 1.8 KB JSON POST: the summary of a (variable, chain)
+looks at every value of the variable through the chain, about 1,840
+(value, chain) pairs a transaction, and each chain that a value's profile
+did not rule out ran from the value as it is, on its own: `t:lowercase`,
+`t:urlDecodeUni,t:lowercase` and `t:lowercase,t:removeWhitespace` each
+lowercased the value again, each made an entry of its own for the same
+text, with its own `Profile::of`, and each such entry was searched for the
+phase's strings again.
+- A chain is taken a transformation at a time, from text to text
+  (`ValueCache::walk`), and each step (an entry's text and a
+  transformation) is remembered with the entry it made (`Step`, a short
+  list per entry): a step that another chain took already of the same
+  text is found, not taken again, and chains that make the same text of a
+  value share its entry, its profile and its marks. A transformation none
+  of whose trigger bytes (`Transformation::reacts_to`) the text so far
+  holds is passed over, read from that text's own profile, so a
+  transformation after one that changed the value is still ruled out
+  without a scan (before, only the value's profile ruled out, and only
+  until the first change). What tells transformations apart is what tells
+  chains apart (`TransformationPipeline::identity`): the name, and the
+  unicode map for `t:urlDecodeUni`. On the 1.8 KB JSON POST: 153 steps
+  taken and 65 texts made a transaction, against 191 texts before (one
+  per changed (value, chain) pair).
+- The chain keeps each transformation's trigger bytes and step key
+  (`ChainStep`), so a step costs no virtual call until it runs.
+- `t:cmdLine` and `t:removeWhitespace` work on bytes for ASCII text (the
+  usual value): `t:removeWhitespace` copies the runs between whitespace,
+  `t:cmdLine` copies the runs between the bytes it acts on and lower-cases
+  them together (`cmd_line_ascii`); non-ASCII text takes the character
+  paths as before.
+- A summary looks up the chain's column and the values' own column once,
+  not three times per value (`ValueCache::entry_in`).
+
+The tests: `chains_sharing_steps_transform_random_values_as_each_alone`
+(40 random chains, each with and without the unicode map, on 2,000 random
+values) and `..._the_crs_corpus_as_each_alone` (every chain of the CRS
+rules on the values of its regression corpus: each test line, its pieces
+between `&` and `=`, and those URL-decoded) check that the shared steps
+give each chain the text and profile it gives alone, half the pairs made
+as a rule makes them and half as a summary does;
+`ascii_paths_make_what_the_character_paths_make` checks the byte paths.
+
+Instructions per transaction (callgrind, `crs_transaction`,
+`CRS_TX_ITERS=20`, preset, portable; before is 402bfd0):
+
+| Request | before | shared steps | + step triggers, ASCII paths | + summary columns | + step keys, cmdLine runs | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET with a query (profile) | 404,076 | 396,792 | 396,201 | 393,511 | 392,720 | −2.8% |
+| 1.8 KB JSON POST (profile) | 1,262,107 | 1,090,139 | 1,080,941 | 1,028,301 | 1,016,851 | −19.4% |
+| form POST (profile) | 346,361 | 345,734 | 345,702 | 343,739 | 343,349 | −0.9% |
+| blocked SQL injection (profile) | 359,847 | 344,598 | 344,301 | 345,391 | 344,630 | −4.2% |
+| `wc_get` | 384,743 | 380,655 | 379,908 | 378,651 | 379,621 | −1.3% |
+| `wc_form` | 422,869 | 407,398 | 407,648 | 404,026 | 402,891 | −4.7% |
+| `wc_json` | 334,283 | 334,668 | 334,886 | 333,587 | 333,410 | −0.3% |
+| `wc_json_2k` | 901,279 | 818,331 | 815,320 | 783,232 | 776,723 | −13.8% |
+| `wc_multipart` | 458,453 | 446,056 | 445,864 | 445,578 | 445,388 | −2.8% |
+| `wc_sqli` | 404,338 | 389,776 | 388,891 | 389,377 | 388,301 | −4.0% |
+| `wc_xss` | 418,758 | 415,828 | 416,946 | 417,484 | 417,760 | −0.2% |
+
+Allocations per transaction are unchanged (the texts go into the cache's
+buffers as before). What is left of the JSON POST's values: the summaries'
+look at each (value, chain) pair, about 160 instructions each in
+`summary` (`held`, the column cells, the profile added, the marks OR'd,
+with the resolver's walk to the value around it), 29% of the transaction,
+against about 10% for the transformations (`walk`, `take_step`, the
+transformations and their scans, the new texts; `t:cmdLine` 26k → 15k
+instructions with the runs) and 5% for the literal search (`mark`). Fewer
+pairs needs the summary to know its variable, so that a variable's values
+are looked up once a phase rather than walked again for every chain (the
+call is in `rules_out_by_values`). Not done: a text's profile worked out
+from its source's (`t:lowercase` moves the upper-case bits,
+`t:removeWhitespace` drops the whitespace bits) instead of `Profile::of`,
+which needs a constructor in `wafi_inspect::bytes`; `new_text`, copy and
+profile of the 65 new texts together, is 1.1% of the JSON POST.

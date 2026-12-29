@@ -37,6 +37,9 @@ const MAX_ENTRIES: usize = 1 << 14;
 /// past them values are transformed by each rule.
 const MAX_VALUES: usize = 1 << 14;
 const MAX_CELLS: usize = 1 << 20;
+/// The most steps (an entry and a transformation) a phase remembers the
+/// text of: past them a step is taken again each time a chain takes it.
+const MAX_STEPS: usize = 1 << 16;
 /// The most transformed text a phase keeps, in bytes. Room for the stages
 /// of a long value (a body of a few MiB), which the multiMatch rules
 /// otherwise each make again; a thread evaluates one phase at a time, and
@@ -48,6 +51,7 @@ const RETAIN_ENTRIES: usize = 1 << 12;
 const RETAIN_CELLS: usize = 1 << 16;
 const RETAIN_TEXT: usize = 1 << 16;
 const RETAIN_MARKS: usize = 1 << 15;
+const RETAIN_STEPS: usize = 1 << 12;
 
 /// Whether the values of `variable` are stored in the request or the
 /// response, unchanged while a phase runs.
@@ -129,6 +133,23 @@ struct Entry {
     /// end)`. Tagged with the phase's strings, so an entry never gives marks
     /// laid out for others.
     marks: Option<(u32, u32, u32)>,
+    /// The first of the steps taken from this text ([`ValueCache::steps`];
+    /// [`NONE`]: none yet).
+    steps: u32,
+}
+
+/// What a transformation made of an entry's text: the entry of the text
+/// made. Chains share their steps, so that a value is lowercased once
+/// for every chain that lowercases it after transformations that left it
+/// as it was (`t:urlDecodeUni,t:lowercase` and `t:lowercase`), and the
+/// text shares its entry, searched for the phase's strings once.
+struct Step {
+    /// The transformation, by its key (`transformations::ChainStep::key`).
+    name: usize,
+    map: usize,
+    to: u32,
+    /// The next step from the same entry ([`NONE`]: the last).
+    next: u32,
 }
 
 /// No entry: a chain the value was not transformed by yet.
@@ -155,6 +176,8 @@ pub(crate) struct ValueCache {
     /// The cells of the columns, together.
     cells: usize,
     entries: Vec<Entry>,
+    /// The steps taken from the entries' texts, a list for each entry.
+    steps: Vec<Step>,
     text: String,
     /// The words of entries' marks that are not empty, as (word, bits).
     found: Vec<(u32, u64)>,
@@ -258,6 +281,7 @@ impl ValueCache {
         self.used = 0;
         self.cells = 0;
         self.entries.clear();
+        self.steps.clear();
         self.text.clear();
         self.out.clear();
         self.scratch_text.clear();
@@ -339,18 +363,8 @@ impl ValueCache {
     /// [`set`](Self::set), in a column not yet long enough or not yet made.
     #[inline(never)]
     fn set_growing(&mut self, held: Held, chain: u32, entry: usize) {
-        let column = self.column_of[chain as usize];
-        let column = if column != NONE {
-            column as usize
-        } else {
-            let column = self.used;
-            if column == self.columns.len() {
-                self.columns.push(Vec::new());
-            }
-            self.columns[column].clear();
-            self.used += 1;
-            self.column_of[chain as usize] = column as u32;
-            column
+        let Some(column) = self.column(chain) else {
+            return;
         };
         let cells = &mut self.columns[column];
         let at = held.0 as usize;
@@ -365,6 +379,23 @@ impl ValueCache {
             cells.resize(len, NONE);
         }
         cells[at] = entry as u32;
+    }
+
+    /// The column of chain `chain` in `columns`, made if it has none yet;
+    /// `None` for a chain past the ruleset's.
+    fn column(&mut self, chain: u32) -> Option<usize> {
+        let column = *self.column_of.get(chain as usize)?;
+        if column != NONE {
+            return Some(column as usize);
+        }
+        let column = self.used;
+        if column == self.columns.len() {
+            self.columns.push(Vec::new());
+        }
+        self.columns[column].clear();
+        self.used += 1;
+        self.column_of[chain as usize] = column as u32;
+        Some(column)
     }
 
     /// The entry of `value`, held as `held`, in the cache across requests,
@@ -486,6 +517,7 @@ impl ValueCache {
             cross.give_back();
         }
         if self.entries.capacity() > RETAIN_ENTRIES
+            || self.steps.capacity() > RETAIN_STEPS
             || self.values.capacity() > RETAIN_ENTRIES
             || self.columns.iter().map(Vec::capacity).sum::<usize>() > RETAIN_CELLS
             || self.text.capacity() > RETAIN_TEXT
@@ -548,10 +580,18 @@ impl ValueCache {
     /// Keep `text`, what chain `chain` made of value `held`. `None` when the
     /// cache is full.
     fn keep_text(&mut self, held: Held, chain: u32, text: &str) -> Option<usize> {
-        if chain as usize >= self.column_of.len()
-            || self.entries.len() >= MAX_ENTRIES
-            || self.text.len() + text.len() > MAX_TEXT
-        {
+        if chain as usize >= self.column_of.len() {
+            return None;
+        }
+        let index = self.new_text(text)?;
+        self.set(held, chain, index);
+        Some(index)
+    }
+
+    /// A new entry of `text`, a value transformed. `None` when the cache is
+    /// full.
+    fn new_text(&mut self, text: &str) -> Option<usize> {
+        if self.entries.len() >= MAX_ENTRIES || self.text.len() + text.len() > MAX_TEXT {
             return None;
         }
         let start = self.text.len();
@@ -561,14 +601,13 @@ impl ValueCache {
             text: Some((start as u32, text.len() as u32)),
             profile: Profile::of(text),
             marks: None,
+            steps: NONE,
         });
-        self.set(held, chain, index);
         Some(index)
     }
 
-    /// The entry of `value` (`held`) transformed by `pipeline`, made now:
-    /// the text written into buffers the cache keeps, and copied into the
-    /// cache. Gives the text back when the cache is full.
+    /// The entry of `value` (`held`) transformed by `pipeline`, made now
+    /// and kept. Gives the text back when the cache is full.
     pub(crate) fn transform<'v>(
         &mut self,
         held: Held,
@@ -579,21 +618,37 @@ impl ValueCache {
         let Some(index) = self.untransformed_entry(held, value) else {
             return Err(pipeline.apply(value));
         };
-        let profile = self.entries[index].profile;
-        // The value as it is, which most chains leave most values: the
-        // chain shares its entry, its profile worked out once, so that a long
-        // value (a request body) is not read again for each of the dozens of
-        // chains that leave it alone, nor searched for strings again.
-        let unchanged = |cache: &mut Self| {
-            if chain as usize >= cache.column_of.len() {
-                return Err(Cow::Borrowed(value));
+        if (chain as usize) < self.column_of.len() {
+            // The value as it is, which most chains leave most values: the
+            // chain shares its entry, its profile worked out once, so that a
+            // long value (a request body) is not read again for each of the
+            // dozens of chains that leave it alone, nor searched for strings
+            // again.
+            let entry = match pipeline.leaves_profile(&self.entries[index].profile) {
+                true => Some(index),
+                false => self.walk(value, index, pipeline),
+            };
+            if let Some(entry) = entry {
+                self.set(held, chain, entry);
+                return Ok(entry);
             }
-            cache.set(held, chain, index);
-            Ok(index)
-        };
-        if pipeline.leaves_profile(&profile) {
-            return unchanged(self);
         }
+        self.transform_unkept(held, value, index, pipeline)
+    }
+
+    /// [`transform`](Self::transform) of a chain past the ruleset's, or
+    /// into a full cache: the text made in the buffers the cache keeps, and
+    /// kept if there is room.
+    #[inline(never)]
+    fn transform_unkept<'v>(
+        &mut self,
+        held: Held,
+        value: &'v str,
+        index: usize,
+        pipeline: &TransformationPipeline,
+    ) -> Result<usize, Cow<'v, str>> {
+        let chain = pipeline.id();
+        let profile = self.entries[index].profile;
         let (mut out, mut scratch) = (
             std::mem::take(&mut self.out),
             std::mem::take(&mut self.scratch_text),
@@ -601,7 +656,12 @@ impl ValueCache {
         let kept = if !pipeline.apply_profiled_into(value, &profile, &mut out, &mut scratch)
             || out == value
         {
-            unchanged(self)
+            if chain as usize >= self.column_of.len() {
+                Err(Cow::Borrowed(value))
+            } else {
+                self.set(held, chain, index);
+                Ok(index)
+            }
         } else {
             self.keep_text(held, chain, &out)
                 .ok_or_else(|| Cow::Owned(out.clone()))
@@ -609,6 +669,95 @@ impl ValueCache {
         self.out = out;
         self.scratch_text = scratch;
         kept
+    }
+
+    /// The entry of what `pipeline` makes of `value`, whose entry as it is
+    /// is `index`: the chain taken a transformation at a time, from text to
+    /// text, each step that another chain took already of the same text
+    /// found rather than taken again ([`Step`]). A transformation none of
+    /// whose trigger bytes the text so far holds is passed over, known from
+    /// that text's profile. `None` when the cache is full.
+    #[inline(never)]
+    fn walk(
+        &mut self,
+        value: &str,
+        index: usize,
+        pipeline: &TransformationPipeline,
+    ) -> Option<usize> {
+        let mut at = index;
+        for (transformation, stage) in pipeline.steps() {
+            if stage
+                .reacts
+                .is_some_and(|set| !self.entries[at].profile.holds_any(set))
+            {
+                continue;
+            }
+            at = self.step(value, at, transformation, stage.key)?;
+        }
+        Some(at)
+    }
+
+    /// The entry of what `transformation` makes of the text of entry
+    /// `from`, made of `value`: `from` itself when it leaves the text as it
+    /// is. `key` tells the transformation from others
+    /// (`transformations::ChainStep::key`). `None` when the cache is full.
+    #[inline]
+    fn step(
+        &mut self,
+        value: &str,
+        from: usize,
+        transformation: &dyn Transformation,
+        (name, map): (usize, usize),
+    ) -> Option<usize> {
+        let mut at = self.entries[from].steps;
+        while let Some(step) = self.steps.get(at as usize) {
+            if step.name == name && step.map == map {
+                return Some(step.to as usize);
+            }
+            at = step.next;
+        }
+        self.take_step(value, from, transformation, name, map)
+    }
+
+    /// [`step`](Self::step), taken: the text made, and kept as a step of
+    /// `from`'s while there is room.
+    #[inline(never)]
+    fn take_step(
+        &mut self,
+        value: &str,
+        from: usize,
+        transformation: &dyn Transformation,
+        name: usize,
+        map: usize,
+    ) -> Option<usize> {
+        let current = match self.entries[from].text {
+            Some((start, len)) => &self.text[start as usize..(start + len) as usize],
+            None => value,
+        };
+        let to = if transformation.leaves_unchanged(current) {
+            from
+        } else {
+            let mut out = std::mem::take(&mut self.out);
+            out.clear();
+            let changed = transformation.transform_into(current, &mut out) && out != current;
+            let to = if changed {
+                self.new_text(&out)
+            } else {
+                Some(from)
+            };
+            self.out = out;
+            to?
+        };
+        if self.steps.len() < MAX_STEPS {
+            self.steps.push(Step {
+                name,
+                map,
+                to: to as u32,
+                next: self.entries[from].steps,
+            });
+            self.entries[from].steps = self.steps.len() as u32 - 1;
+        }
+        Some(to)
     }
 
     /// The entry of `value` (`held`) transformed by chain `chain`, which is
@@ -694,6 +843,7 @@ impl ValueCache {
             text: None,
             profile: Profile::of(value),
             marks: None,
+            steps: NONE,
         });
         self.set(held, UNTRANSFORMED, index);
         Some(index)
@@ -790,10 +940,18 @@ impl ValueCache {
                 let at = self.marks.len();
                 self.marks.resize(at + words, 0);
                 let mut profile = Some(Profile::default());
+                // The chain's column and that of the values as they are,
+                // looked up once for every value.
+                let columns = self.column(pipeline.id()).zip(self.column(UNTRANSFORMED));
                 visit(&mut |value| {
-                    let entry = match value {
-                        Cow::Borrowed(value) => self.entry_of(value, pipeline).map(|e| (e, value)),
-                        Cow::Owned(_) => None,
+                    let entry = match (value, columns) {
+                        (Cow::Borrowed(value), Some((column, plain))) => self
+                            .entry_in(value, pipeline, column, plain)
+                            .map(|e| (e, value)),
+                        (Cow::Borrowed(value), None) => {
+                            self.entry_of(value, pipeline).map(|e| (e, value))
+                        }
+                        (Cow::Owned(_), _) => None,
                     };
                     let Some((entry, value)) = entry else {
                         profile = None;
@@ -837,6 +995,40 @@ impl ValueCache {
             Some(index) => Some(index),
             None => self.transform(held, value, pipeline).ok(),
         }
+    }
+
+    /// [`entry_of`](Self::entry_of), for a chain whose column is `column`,
+    /// that of the values as they are being `plain`.
+    #[inline(always)]
+    fn entry_in(
+        &mut self,
+        value: &str,
+        pipeline: &TransformationPipeline,
+        column: usize,
+        plain: usize,
+    ) -> Option<usize> {
+        let held = self.held(value)?;
+        let at = held.0 as usize;
+        if let Some(&entry) = self.columns[column].get(at).filter(|&&e| e != NONE) {
+            return Some(entry as usize);
+        }
+        let index = match self.columns[plain].get(at).filter(|&&e| e != NONE) {
+            Some(&entry) => entry as usize,
+            None => self.new_untransformed(held, value)?,
+        };
+        // As `transform` makes it.
+        let entry = match pipeline.leaves_profile(&self.entries[index].profile) {
+            true => index,
+            false => match self.walk(value, index, pipeline) {
+                Some(entry) => entry,
+                None => return self.transform_unkept(held, value, index, pipeline).ok(),
+            },
+        };
+        match self.columns[column].get_mut(at) {
+            Some(cell) => *cell = entry as u32,
+            None => self.set_growing(held, pipeline.id(), entry),
+        }
+        Some(entry)
     }
 
     /// The text of entry `index`, made of `value`, and its profile.
@@ -978,6 +1170,244 @@ mod tests {
         assert!(cache
             .insert(last, value, chains as u32, Cow::Owned("x".into()))
             .is_err());
+    }
+
+    /// Chains numbered as a ruleset numbers them, each also with the unicode
+    /// map the CRS corpus runs with (`t:urlDecodeUni` consults it), so that
+    /// a cache sees chains that differ only in the map.
+    fn numbered_chains(chains: &[Vec<String>]) -> Vec<TransformationPipeline> {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/unicode.mapping");
+        let map = crate::transformations::UnicodeMap::load(&path, 20127.0)
+            .unwrap()
+            .map
+            .map(std::sync::Arc::new)
+            .unwrap();
+        let mut pipelines = Vec::new();
+        for names in chains {
+            for map in [None, Some(&map)] {
+                let mut pipeline =
+                    TransformationPipeline::from_names_with_unicode_map(names, map).unwrap();
+                pipeline.set_id(UNTRANSFORMED + 1 + pipelines.len() as u32);
+                pipelines.push(pipeline);
+            }
+        }
+        pipelines
+    }
+
+    /// What the cache makes of each value under every chain, the chains
+    /// sharing their steps (`ValueCache::walk`), is what each chain makes of
+    /// the value on its own, and so is the text's profile; the cache emptied
+    /// every `batch` values.
+    fn transforms_as_each_chain_alone(
+        values: &[String],
+        pipelines: &[TransformationPipeline],
+        batch: usize,
+    ) {
+        let mut cache = ValueCache::default();
+        for (i, value) in values.iter().enumerate() {
+            if i % batch == 0 {
+                cache.start(UNTRANSFORMED + 1 + pipelines.len() as u32);
+            }
+            let held = cache.held(value).unwrap();
+            for (j, pipeline) in pipelines.iter().enumerate() {
+                let alone = pipeline.apply(value);
+                let names: Vec<_> = pipeline.names().collect();
+                // Half the pairs as a rule makes them, half as a summary.
+                let made = match (i + j) % 2 {
+                    0 => cache.transform(held, value, pipeline),
+                    _ => {
+                        let column = cache.column(pipeline.id()).unwrap();
+                        let plain = cache.column(UNTRANSFORMED).unwrap();
+                        Ok(cache.entry_in(value, pipeline, column, plain).unwrap())
+                    }
+                };
+                let (text, profile) = match made {
+                    Ok(entry) => {
+                        assert_eq!(cache.find(held, pipeline.id()), Some(entry));
+                        let (text, profile) = cache.get(entry, value);
+                        (text.to_string(), *profile)
+                    }
+                    Err(text) => (text.to_string(), Profile::of(&text)),
+                };
+                assert_eq!(text, alone, "{names:?} on {value:?}");
+                assert_eq!(profile, Profile::of(&alone), "{names:?} on {value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn chains_sharing_steps_transform_random_values_as_each_alone() {
+        let names = [
+            "lowercase",
+            "urlDecode",
+            "urlDecodeUni",
+            "htmlEntityDecode",
+            "jsDecode",
+            "cssDecode",
+            "removeWhitespace",
+            "compressWhitespace",
+            "removeNulls",
+            "replaceComments",
+            "removeComments",
+            "removeCommentsChar",
+            "cmdLine",
+            "utf8toUnicode",
+            "base64Decode",
+            "normalizePath",
+            "normalizePathWin",
+            "trim",
+            "sqlHexDecode",
+            "escapeSeqDecode",
+            "replaceNulls",
+            "hexEncode",
+            "length",
+        ];
+        let mut seed = 0x0123_4567_89ab_cdef_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let pieces: &[&[u8]] = &[
+            b"a",
+            b"B",
+            b"7",
+            b" ",
+            b"  ",
+            b"\t",
+            b"\n",
+            b"\0",
+            b"%41",
+            b"%20",
+            b"+",
+            b"&lt;",
+            b"&#65;",
+            b"\\x41",
+            b"\\",
+            b"/*",
+            b"*/",
+            b"--",
+            b"#",
+            b"/",
+            b"./",
+            b"..",
+            b"QUJD",
+            b"0x41",
+            b"'",
+            b"\"",
+            b"^",
+            b",",
+            b";",
+            b"(",
+            "\u{e9}".as_bytes(),
+            "\u{a0}".as_bytes(),
+            "\u{2003}".as_bytes(),
+            b"\xff",
+            b"%u0041",
+            b"%uff0e",
+            b"%ff",
+            b"\xef\x9e\x80",
+            b"\\u0041",
+        ];
+        let chains: Vec<Vec<String>> = (0..40)
+            .map(|_| {
+                (0..1 + next() % 5)
+                    .map(|_| names[(next() % names.len() as u64) as usize].to_string())
+                    .collect()
+            })
+            .collect();
+        let pipelines = numbered_chains(&chains);
+        let values: Vec<String> = (0..2_000)
+            .map(|_| {
+                let mut bytes = Vec::new();
+                let alphabet = 1 + (next() % pieces.len() as u64) as usize;
+                for _ in 0..(next() % 30) {
+                    bytes.extend_from_slice(pieces[(next() % alphabet as u64) as usize]);
+                }
+                crate::bytes::text(&bytes)
+            })
+            .collect();
+        transforms_as_each_chain_alone(&values, &pipelines, 50);
+    }
+
+    /// The same on the values of the CRS regression corpus (each line of
+    /// its tests, the pieces of it between `&` and `=`, and those
+    /// URL-decoded), under every chain of the CRS's rules. Skipped as
+    /// `tests/crs_conformance.rs` is, with `SKIP_CRS_CONFORMANCE=1`.
+    #[test]
+    fn chains_sharing_steps_transform_the_crs_corpus_as_each_alone() {
+        if std::env::var_os("SKIP_CRS_CONFORMANCE").is_some() {
+            return;
+        }
+        let dir = std::env::var_os("CRS_DIR").map_or_else(
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-rules/crs"),
+            std::path::PathBuf::from,
+        );
+        fn files(dir: &std::path::Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "{}: {e} (the CRS checkout, see tests/crs_conformance.rs)",
+                        dir.display()
+                    )
+                })
+                .map(|e| e.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    files(&path, ext, out);
+                } else if path.extension().is_some_and(|e| e == ext) {
+                    out.push(path);
+                }
+            }
+        }
+        // Every chain of the rules: the `t:` actions of each directive.
+        let mut confs = Vec::new();
+        files(&dir.join("rules"), "conf", &mut confs);
+        let mut chains = std::collections::BTreeSet::new();
+        for path in confs {
+            let text = std::fs::read_to_string(path).unwrap().replace("\\\n", " ");
+            for line in text.lines() {
+                let mut names = Vec::new();
+                for (at, _) in line.match_indices("t:") {
+                    if at > 0 && !matches!(line.as_bytes()[at - 1], b',' | b'"' | b'\'' | b' ') {
+                        continue;
+                    }
+                    let name: String = line[at + 2..]
+                        .chars()
+                        .take_while(char::is_ascii_alphanumeric)
+                        .collect();
+                    names.push(name);
+                }
+                if !names.is_empty() {
+                    chains.insert(names);
+                }
+            }
+        }
+        let chains: Vec<Vec<String>> = chains.into_iter().collect();
+        assert!(chains.len() > 20, "{} chains", chains.len());
+        let pipelines = numbered_chains(&chains);
+        let mut tests = Vec::new();
+        files(&dir.join("tests/regression/tests"), "yaml", &mut tests);
+        let decode = crate::transformations::create_transformation("urlDecodeUni").unwrap();
+        let mut values = std::collections::BTreeSet::new();
+        for path in tests {
+            for line in std::fs::read_to_string(path).unwrap().lines() {
+                let line = line.trim().trim_start_matches("- ");
+                let line = line.split_once(": ").map_or(line, |(_, value)| value);
+                let line = line.trim_matches(|c| c == '"' || c == '\'');
+                for piece in std::iter::once(line).chain(line.split(['&', '='])) {
+                    values.insert(piece.to_string());
+                    values.insert(decode.transform(piece).into_owned());
+                }
+            }
+        }
+        let values: Vec<String> = values.into_iter().collect();
+        assert!(values.len() > 1_000, "{} values", values.len());
+        transforms_as_each_chain_alone(&values, &pipelines, 200);
     }
 
     #[test]

@@ -18,6 +18,36 @@ pub struct TransformationPipeline {
     /// (`Transformation::reacts_to`), if each tells: a value holding none of
     /// them is left as it is by the whole chain.
     triggers: Option<crate::bytes::ByteSet>,
+    /// Each transformation's trigger bytes and key ([`ChainStep`]), kept so
+    /// that a text is checked against them without a call each.
+    steps: Vec<ChainStep>,
+}
+
+/// What the value cache (`engine::values`) reads of a transformation of a
+/// chain as it takes it a step at a time.
+#[derive(Clone, Copy)]
+pub(crate) struct ChainStep {
+    /// The bytes it reacts to (`Transformation::reacts_to`), if it tells.
+    pub(crate) reacts: Option<&'static crate::bytes::ByteSet>,
+    /// What tells it from another transformation, as
+    /// [`TransformationPipeline::identity`] does: the address of its name,
+    /// and the unicode map it consults (`t:urlDecodeUni`'s; 0 for none and
+    /// for every other transformation).
+    pub(crate) key: (usize, usize),
+}
+
+impl ChainStep {
+    fn of(transformation: &dyn Transformation, unicode_map: usize) -> Self {
+        let name = transformation.name();
+        let map = match name == "urlDecodeUni" {
+            true => unicode_map,
+            false => 0,
+        };
+        Self {
+            reacts: transformation.reacts_to(),
+            key: (name.as_ptr() as usize, map),
+        }
+    }
 }
 
 /// The bytes any of `transformations` reacts to, if each tells.
@@ -38,6 +68,7 @@ impl TransformationPipeline {
             unicode_map: 0,
             id: 0,
             triggers: Some([0; 4]),
+            steps: Vec::new(),
         }
     }
 
@@ -77,12 +108,22 @@ impl TransformationPipeline {
             unicode_map: self.unicode_map,
             id: 0,
             triggers: triggers(&self.transformations[..len]),
+            steps: self.steps[..len].to_vec(),
         }
     }
 
     /// The transformations, in order.
     pub(crate) fn transformations(&self) -> impl Iterator<Item = &dyn Transformation> {
         self.transformations.iter().map(|t| &**t)
+    }
+
+    /// The transformations, in order, each with its [`ChainStep`].
+    #[inline]
+    pub(crate) fn steps(&self) -> impl Iterator<Item = (&dyn Transformation, ChainStep)> {
+        self.transformations
+            .iter()
+            .zip(&self.steps)
+            .map(|(t, &stage)| (&**t, stage))
     }
 
     /// The names of the transformations, in order.
@@ -116,18 +157,25 @@ impl TransformationPipeline {
             transformations.push(t);
         }
 
+        let unicode_map = unicode_map
+            .filter(|_| uses_map)
+            .map_or(0, |map| Arc::as_ptr(map) as usize);
         Ok(Self {
             triggers: triggers(&transformations),
+            steps: transformations
+                .iter()
+                .map(|t| ChainStep::of(&**t, unicode_map))
+                .collect(),
             transformations,
-            unicode_map: unicode_map
-                .filter(|_| uses_map)
-                .map_or(0, |map| Arc::as_ptr(map) as usize),
+            unicode_map,
             id: 0,
         })
     }
 
     /// Add a transformation to the pipeline.
     pub fn add(&mut self, transformation: Arc<dyn Transformation>) {
+        self.steps
+            .push(ChainStep::of(&*transformation, self.unicode_map));
         self.transformations.push(transformation);
         // Another chain now, which no ruleset numbered.
         self.id = 0;
