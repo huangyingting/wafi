@@ -216,8 +216,8 @@ pub(crate) struct ValueCache {
     /// all of them ([`list`](Self::list)), so that the summaries of its
     /// other chains and its misses read the list rather than visit the
     /// variable again: a range of `listed`, by variable (its number as a
-    /// `VariableName`; [`NONE`]: not listed yet, [`UNLISTED`]: a value
-    /// could not be kept).
+    /// `VariableName`; [`NONE`]: not listed yet, [`UNHELD`] and
+    /// [`UNLISTED`]: not listed, as [`Listed`] tells).
     lists: Vec<(u32, u32)>,
     /// The values of the lists, by number ([`Held`]).
     listed: Vec<u32>,
@@ -245,6 +245,21 @@ const NO_CROSS: u32 = u32::MAX;
 const UNASKED: u32 = u32::MAX - 1;
 /// A variable whose values are not listed: one of them could not be kept.
 const UNLISTED: u32 = u32::MAX - 1;
+/// A variable whose values are not listed: one of them the request does
+/// not hold.
+const UNHELD: u32 = u32::MAX - 2;
+
+/// The values of a variable ([`ValueCache::list`]).
+enum Listed {
+    /// Listed, at this range of [`ValueCache::listed`].
+    Values(std::ops::Range<usize>),
+    /// A value is one the request does not hold (made for the visit, as a
+    /// body's text), which no summary or miss across requests is kept for.
+    Unheld,
+    /// A value could not be kept, past the cache's room: the values are
+    /// visited instead.
+    Unkept,
+}
 
 /// The summary of the values of a variable transformed by a chain.
 struct Union {
@@ -532,7 +547,7 @@ impl ValueCache {
                 let at = self.misses.len();
                 self.misses.resize(at + words, u64::MAX);
                 match self.list(variable, &visit) {
-                    Some(listed) => {
+                    Listed::Values(listed) => {
                         let copies = std::mem::take(&mut self.copies);
                         for i in listed {
                             let held = Held(self.listed[i]);
@@ -546,7 +561,10 @@ impl ValueCache {
                         }
                         self.copies = copies;
                     }
-                    None => {
+                    Listed::Unheld => {
+                        self.and_misses(at, words, None);
+                    }
+                    Listed::Unkept => {
                         let mut any = true;
                         visit(&mut |value| {
                             if !any {
@@ -596,8 +614,7 @@ impl ValueCache {
     /// The values of `variable`, a variable the request holds
     /// ([`holds_request_data`]), as a range of `listed`: listed and copied
     /// the first time a phase asks, from `visit`, which hands over every
-    /// value of the variable. `None` when a value cannot be kept (one the
-    /// request does not hold, or past the cache's room).
+    /// value of the variable.
     ///
     /// Such a variable has the same values for the whole phase, as the
     /// summaries and misses kept by variable already take it, and
@@ -607,34 +624,39 @@ impl ValueCache {
         &mut self,
         variable: VariableName,
         visit: &impl Fn(&mut dyn FnMut(Cow<'_, str>)),
-    ) -> Option<std::ops::Range<usize>> {
+    ) -> Listed {
         debug_assert!(holds_request_data(variable));
         let number = variable as usize;
         match self.lists.get(number) {
-            Some(&(UNLISTED, _)) => return None,
-            Some(&(start, end)) if start != NONE => return Some(start as usize..end as usize),
+            Some(&(UNHELD, _)) => return Listed::Unheld,
+            Some(&(UNLISTED, _)) => return Listed::Unkept,
+            Some(&(start, end)) if start != NONE => {
+                return Listed::Values(start as usize..end as usize)
+            }
             _ => {}
         }
         let start = self.listed.len();
-        let mut kept = true;
-        visit(&mut |value| {
-            kept = kept
-                && match value {
-                    Cow::Borrowed(value) => self.list_value(value),
-                    Cow::Owned(_) => false,
-                };
+        let (mut kept, mut held) = (true, true);
+        visit(&mut |value| match value {
+            Cow::Borrowed(value) => kept = kept && self.list_value(value),
+            Cow::Owned(_) => held = false,
         });
         if self.lists.len() <= number {
             self.lists.resize(number + 1, (NONE, NONE));
         }
-        if !kept {
+        let (listed, range) = match (held, kept) {
+            (true, true) => {
+                let end = self.listed.len();
+                (Listed::Values(start..end), (start as u32, end as u32))
+            }
+            (false, _) => (Listed::Unheld, (UNHELD, UNHELD)),
+            (true, false) => (Listed::Unkept, (UNLISTED, UNLISTED)),
+        };
+        if !matches!(listed, Listed::Values(_)) {
             self.listed.truncate(start);
-            self.lists[number] = (UNLISTED, UNLISTED);
-            return None;
         }
-        let end = self.listed.len();
-        self.lists[number] = (start as u32, end as u32);
-        Some(start..end)
+        self.lists[number] = range;
+        listed
     }
 
     /// Add `value` to the list being made, copied unless it was already:
@@ -1090,8 +1112,14 @@ impl ValueCache {
             _ => {
                 let literals = literals?;
                 let union = match self.list(variable, &visit) {
-                    Some(listed) => self.staged(variable, listed, pipeline, literals),
-                    None => None,
+                    Listed::Values(listed) => self.staged(variable, listed, pipeline, literals),
+                    // As a value not held leaves the summary of visited
+                    // values.
+                    Listed::Unheld => Some(Union {
+                        profile: None,
+                        marks: None,
+                    }),
+                    Listed::Unkept => None,
                 };
                 let union = match union {
                     Some(union) => union,
