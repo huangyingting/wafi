@@ -882,19 +882,17 @@ impl Dns {
     }
 }
 
-/// Run a DNS hook: `<command...> <action> <fqdn> <value>`.
+/// Run a DNS hook: `<command...> <action> <fqdn> <value>`, killed after two
+/// minutes.
 async fn exec(command: &[String], action: &str, fqdn: &str, value: &str) -> anyhow::Result<()> {
     let (program, args) = command.split_first().context("empty dns command")?;
-    let output = tokio::time::timeout(
-        Duration::from_secs(120),
-        tokio::process::Command::new(program)
-            .args(args)
-            .args([action, fqdn, value])
-            .kill_on_drop(true)
-            .output(),
-    )
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).args([action, fqdn, value]);
+    let output = tokio::task::spawn_blocking(move || {
+        run_until(cmd, Instant::now() + Duration::from_secs(120))
+    })
     .await
-    .context("dns command timed out")??;
+    .context("dns command")??;
     ensure!(
         output.status.success(),
         "dns command {action} failed ({}): {}",
@@ -902,6 +900,52 @@ async fn exec(command: &[String], action: &str, fqdn: &str, value: &str) -> anyh
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())
+}
+
+/// Run `cmd` to its end on this (blocking) thread, or kill it at `deadline`;
+/// its output, read meanwhile so that a full pipe cannot stall it. Not
+/// tokio's process support: its driver reaps exited children on every park
+/// of every runtime, a few atomic operations per request for a hook that
+/// runs at certificate renewals (docs/performance-tuning.md §26).
+fn run_until(
+    mut cmd: std::process::Command,
+    deadline: Instant,
+) -> anyhow::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut out);
+            }
+            out
+        })
+    }
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // The readers end when the pipes close (a grandchild may hold
+            // them): not waited for.
+            bail!("dns command timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 /// The certificate groups: one per site with hostnames, plus `[tls]
@@ -945,6 +989,34 @@ pub fn http01_token(path: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_hooks_report_output_failure_and_time_out() {
+        let sh = |script: &str| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let later = || Instant::now() + Duration::from_secs(30);
+        let out = run_until(sh("echo out; echo err >&2"), later()).unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            (&out.stdout[..], &out.stderr[..]),
+            (&b"out\n"[..], &b"err\n"[..])
+        );
+        // More than a pipe holds, before it exits: read meanwhile.
+        let out = run_until(sh("head -c 1000000 /dev/zero"), later()).unwrap();
+        assert_eq!(out.stdout.len(), 1_000_000);
+        assert!(!run_until(sh("exit 3"), later()).unwrap().status.success());
+        let started = Instant::now();
+        let err = run_until(
+            sh("exec sleep 30"),
+            Instant::now() + Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn names_and_patterns() {
