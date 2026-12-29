@@ -464,6 +464,7 @@ fn c_symbols_are_ours() {
         fn bcmp(a: *const c_void, b: *const c_void, n: usize) -> c_int;
     }
     use wafi_mem::export;
+    assert!(wafi_mem::c_symbols_are_ours!());
     assert_eq!(
         memcpy as *const () as usize,
         export::memcpy as *const () as usize
@@ -504,4 +505,11 @@ fn c_symbols_are_ours() {
         memmove(buf.as_mut_ptr().add(1).cast(), buf.as_ptr().cast(), 299);
         assert_eq!(buf[10], 0xff);
     }
+}
+
+/// Where the crate defines no C symbols, the check says so.
+#[cfg(not(target_env = "musl"))]
+#[test]
+fn c_symbols_are_libc_s_elsewhere() {
+    assert!(!wafi_mem::c_symbols_are_ours!());
 }

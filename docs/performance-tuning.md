@@ -1234,13 +1234,17 @@ baseline, so no CPU check:
 `memcpy` is `memmove` (as glibc's x86-64 one is), so a caller passing
 overlapping regions gets a move, not corruption. The C symbols are defined
 only for `target_env = "musl"` on x86-64; glibc builds keep glibc's.
-`wafi-gateway` and `wafi-edge` link it (`use wafi_mem as _;`); with the
-crate's object in the static link, a second definition from `libc.a` would
-fail the link, so ours is the only one. The release binaries are stripped,
-so `scripts/package-gateway.sh` checks for `wafi_mem::export::MARK`; an
-unstripped build shows `T memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`
-from the crate, with no call and no `rep movsq`/`stosq` inside them. The
-PGO build (`scripts/build/pgo.sh`) builds the same binary and so uses them
+`wafi-gateway` and `wafi-edge` link it. With the crate's object in the
+static link, a second definition from `libc.a` would fail the link, and
+the binaries check it themselves: `wafi-gateway mem-check` (not listed)
+compares the addresses `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp`
+resolve to, declared in the binary's own code
+(`wafi_mem::c_symbols_are_ours!`), with the crate's functions, and prints
+`mem: wafi-mem` (or `mem: libc`, exit 1). `scripts/package-gateway.sh` runs
+it on the stripped release binaries, gateway and edge, after the PGO
+build. An unstripped build shows `T memcpy`, `memmove`, `memset`,
+`memcmp`, `bcmp` from the crate, with no call and no `rep movsq`/`stosq`
+inside them. The PGO build (`scripts/build/pgo.sh`) builds the same binary and so uses them
 too.
 
 **Correctness** (every copy in the process goes through these):
@@ -1263,8 +1267,8 @@ too.
 - The tests of wafi-common, wafi-http-types, wafi-http, wafi-inspect,
   wafi-modsec, wafi-core and wafi-runtime built for musl with these
   functions linked first (a linker wrapper puts the crate's object ahead of
-  `libc.a`; all 161 test binaries carry the marker): 2,144 passed, 0
-  failed; the CRS corpus on the same build 5463/5463.
+  `libc.a`; all 161 test binaries carry the crate's code): 2,144 passed,
+  0 failed; the CRS corpus on the same build 5463/5463.
 
 **Native CPU** (`scripts/profile/gw-cpu.sh`, the real binary pinned to one
 CPU, user µs per request, median of three alternating rounds of 10 s;

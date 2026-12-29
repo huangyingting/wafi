@@ -41,14 +41,6 @@ pub use x86_64::{compare, copy, equal, fill};
 pub mod export {
     use core::ffi::{c_int, c_void};
 
-    /// What scripts/package-gateway.sh looks for in the release binaries,
-    /// which are stripped (no symbols for `nm`): this crate's code is in
-    /// the binary, so these definitions are (one object with codegen-units
-    /// = 1 or LTO), and libc's are not (a second definition of a symbol
-    /// would fail the static link).
-    #[used]
-    pub static MARK: [u8; 50] = *b"wafi-mem: memcpy memmove memset memcmp bcmp (musl)";
-
     /// # Safety
     /// C's `memcpy`: `src` readable and `dst` writable for `n` bytes.
     /// Overlapping regions are moved correctly (as by `memmove`).
@@ -96,5 +88,59 @@ pub mod export {
     pub unsafe extern "C" fn bcmp(a: *const c_void, b: *const c_void, n: usize) -> c_int {
         // SAFETY: the caller's contract is `equal`'s.
         unsafe { crate::equal(a.cast(), b.cast(), n) }
+    }
+}
+
+/// Whether the binary's `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp`
+/// are this crate's: the addresses the C names resolve to, declared in the
+/// crate that expands the macro (the binary's own code, not this crate's),
+/// against these functions'. The gateway binaries answer it (`mem-check`),
+/// and scripts/package-gateway.sh asks the stripped release binaries.
+/// Always false where the crate defines no symbols (glibc builds).
+#[macro_export]
+macro_rules! c_symbols_are_ours {
+    () => {{
+        #[cfg(all(target_env = "musl", target_arch = "x86_64"))]
+        let ours = {
+            unsafe extern "C" {
+                fn memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
+                fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
+                fn memset(d: *mut u8, c: i32, n: usize) -> *mut u8;
+                fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+                fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+            }
+            $crate::resolved_to_ours(::core::hint::black_box([
+                memcpy as *const () as usize,
+                memmove as *const () as usize,
+                memset as *const () as usize,
+                memcmp as *const () as usize,
+                bcmp as *const () as usize,
+            ]))
+        };
+        #[cfg(not(all(target_env = "musl", target_arch = "x86_64")))]
+        let ours = false;
+        ours
+    }};
+}
+
+/// [`c_symbols_are_ours!`]'s comparison: `resolved` are the addresses of
+/// `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp` as the binary's
+/// linker resolved them.
+pub fn resolved_to_ours(resolved: [usize; 5]) -> bool {
+    #[cfg(all(target_env = "musl", target_arch = "x86_64"))]
+    {
+        resolved
+            == [
+                export::memcpy as *const () as usize,
+                export::memmove as *const () as usize,
+                export::memset as *const () as usize,
+                export::memcmp as *const () as usize,
+                export::bcmp as *const () as usize,
+            ]
+    }
+    #[cfg(not(all(target_env = "musl", target_arch = "x86_64")))]
+    {
+        let _ = resolved;
+        false
     }
 }
