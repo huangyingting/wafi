@@ -122,6 +122,8 @@ pub enum OperatorName {
     DetectCode,
     /// WaFi: unified multi-language semantic engine (`@detectSemantic [tier] [decode] [langs=...]`).
     DetectSemantic,
+    /// WaFi: response-side leakage and DLP scanner (`@detectResponseLeak [tier] [pii]`).
+    DetectResponseLeak,
 
     // Validation
     /// Validate URL encoding.
@@ -222,6 +224,7 @@ fn operator_named(name: &str) -> Option<OperatorName> {
         "detectxpath" => Some(OperatorName::DetectXpath),
         "detectcode" => Some(OperatorName::DetectCode),
         "detectsemantic" => Some(OperatorName::DetectSemantic),
+        "detectresponseleak" => Some(OperatorName::DetectResponseLeak),
         "validateurlencoding" => Some(OperatorName::ValidateUrlEncoding),
         "validateutf8encoding" => Some(OperatorName::ValidateUtf8Encoding),
         "validatebyterange" => Some(OperatorName::ValidateByteRange),
@@ -292,6 +295,7 @@ impl OperatorName {
                 | Self::DetectXpath
                 | Self::DetectCode
                 | Self::DetectSemantic
+                | Self::DetectResponseLeak
                 | Self::ValidateUrlEncoding
                 | Self::ValidateUtf8Encoding
                 | Self::NoMatch

@@ -462,6 +462,7 @@ fn cacheable_verdict(rule: &CompiledRule) -> bool {
                 | DetectXpath
                 | DetectCode
                 | DetectSemantic
+                | DetectResponseLeak
                 | ValidateUrlEncoding
                 | ValidateUtf8Encoding
                 | ValidateByteRange

@@ -1,0 +1,1508 @@
+//! Streaming HTTP Response-side leakage, DLP, and Request–Response L2 semantic
+//! correlation engine (`wafi-semantic::response`, issue #147).
+//!
+//! Design boundaries:
+//! - Pure Rust, zero I/O, `#![forbid(unsafe_code)]`, O(1) memory (`256 B` rolling
+//!   tail overlap across TCP/body chunks), bounded prefix scan (`64 KiB` default).
+//! - Never runs the Request-side attack grammars blindly on responses.
+//! - L0 gate skips binary/media/font/SSE responses in nanoseconds.
+//! - L1 detects high-signal leakage (DB errors, multi-frame stack traces, raw
+//!   server source/`.env`, OS files, cloud metadata) and structured secrets DLP
+//!   (PEM private keys, high-entropy cloud credentials with placeholder filtering;
+//!   PII opt-in with mandatory context anchors; no default JWT alerting).
+//! - L2 activates only when a lightweight `RequestTrace` is present, confirming
+//!   SQLi/LFI/RCE/SSRF/reflected-XSS exploits (with a streaming HTML context
+//!   state machine tracked from byte 0 — never blind `±256 B` slicing and never
+//!   low-entropy `{{7*7}} -> 49` arithmetic probes).
+
+use std::ops::Range;
+
+use crate::{Language, LanguageSet, Tier, make_snippet};
+
+const TAIL_OVERLAP: usize = 256;
+
+/// Configuration for [`ResponseScanner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseConfig {
+    /// Maximum prefix bytes inspected per response (default: 64 KiB).
+    pub max_scan_bytes: usize,
+    /// Detect DB errors, multi-frame stack traces, raw source/`.env`, OS files, cloud metadata.
+    pub enable_error_leak: bool,
+    /// Detect PEM private keys, cloud API keys, and credential-bearing DB URIs.
+    pub enable_dlp_secrets: bool,
+    /// Detect context-anchored credit card PANs (Luhn + BIN + context) and national IDs (default: false).
+    pub enable_dlp_pii: bool,
+    /// Enable L2 request–response confirmation when a [`RequestTrace`] is provided.
+    pub enable_correlation: bool,
+    /// Minimum tier reported (default: `Tier::Medium`).
+    pub min_tier: Tier,
+}
+
+impl Default for ResponseConfig {
+    fn default() -> Self {
+        Self {
+            max_scan_bytes: 64 * 1024,
+            enable_error_leak: true,
+            enable_dlp_secrets: true,
+            enable_dlp_pii: false,
+            enable_correlation: true,
+            min_tier: Tier::Medium,
+        }
+    }
+}
+
+/// Lightweight (`< 256 B`) request-side suspicion summary carried into Phase 3/4
+/// for L2 attack confirmation (#147 §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTrace<'a> {
+    /// Languages that produced a `Low`/`Medium` suspicious signal on the request.
+    pub languages: LanguageSet,
+    /// Highest tier observed on the request side.
+    pub max_tier: Tier,
+    /// Optional bounded (`<= 128 B`) XSS probe payload from the request for
+    /// streaming HTML-context reflection confirmation.
+    pub xss_probe: Option<&'a [u8]>,
+}
+
+impl<'a> RequestTrace<'a> {
+    pub const fn new(languages: LanguageSet, max_tier: Tier) -> Self {
+        Self {
+            languages,
+            max_tier,
+            xss_probe: None,
+        }
+    }
+
+    pub fn with_xss_probe(mut self, probe: &'a [u8]) -> Self {
+        self.xss_probe = Some(&probe[..probe.len().min(128)]);
+        self
+    }
+}
+
+/// High-level category of a response-side finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ResponseCategory {
+    SqlError = 0,
+    StackTrace = 1,
+    SourceLeak = 2,
+    OsFileLeak = 3,
+    CloudMetadata = 4,
+    PrivateKey = 5,
+    CloudSecret = 6,
+    PiiCard = 7,
+    PiiId = 8,
+    ConfirmedSqli = 9,
+    ConfirmedLfi = 10,
+    ConfirmedRce = 11,
+    ConfirmedSsrf = 12,
+    ConfirmedReflectedXss = 13,
+    HeaderLeak = 14,
+}
+
+impl ResponseCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SqlError => "sql_error",
+            Self::StackTrace => "stack_trace",
+            Self::SourceLeak => "source_leak",
+            Self::OsFileLeak => "os_file_leak",
+            Self::CloudMetadata => "cloud_metadata",
+            Self::PrivateKey => "private_key",
+            Self::CloudSecret => "cloud_secret",
+            Self::PiiCard => "pii_card",
+            Self::PiiId => "pii_id",
+            Self::ConfirmedSqli => "confirmed_sqli",
+            Self::ConfirmedLfi => "confirmed_lfi",
+            Self::ConfirmedRce => "confirmed_rce",
+            Self::ConfirmedSsrf => "confirmed_ssrf",
+            Self::ConfirmedReflectedXss => "confirmed_reflected_xss",
+            Self::HeaderLeak => "header_leak",
+        }
+    }
+
+    #[inline]
+    const fn bit(self) -> u32 {
+        1u32 << (self as u8)
+    }
+}
+
+/// A finding emitted by [`ResponseScanner`] or [`inspect_headers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseFinding {
+    pub category: ResponseCategory,
+    pub tier: Tier,
+    pub construct: &'static str,
+    pub span: Range<usize>,
+    pub matched_snippet: String,
+}
+
+/// L0 gate: return `true` when `content_type` is an inspectable text/structured
+/// payload (rejecting binary downloads, images, media, fonts, PDFs, and SSE).
+pub fn is_inspectable_content_type(content_type: &[u8]) -> bool {
+    let ct = content_type
+        .split(|&b| b == b';')
+        .next()
+        .unwrap_or(&[])
+        .trim_ascii();
+    if ct.is_empty() {
+        return true;
+    }
+    if ct.eq_ignore_ascii_case(b"text/event-stream") {
+        return false;
+    }
+    if ct.len() >= 5 && ct[..5].eq_ignore_ascii_case(b"text/") {
+        return true;
+    }
+    if ct.eq_ignore_ascii_case(b"application/json")
+        || ct.eq_ignore_ascii_case(b"application/xml")
+        || ct.eq_ignore_ascii_case(b"application/xhtml+xml")
+        || ct.eq_ignore_ascii_case(b"application/javascript")
+        || ct.eq_ignore_ascii_case(b"application/x-javascript")
+        || ct.eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+        || ct.eq_ignore_ascii_case(b"application/problem+json")
+        || ct.eq_ignore_ascii_case(b"application/problem+xml")
+    {
+        return true;
+    }
+    // Generic `+json` / `+xml` media subtypes (e.g. `application/vnd.api+json`, `application/soap+xml`).
+    (ct.len() >= 5 && ct[ct.len() - 5..].eq_ignore_ascii_case(b"+json"))
+        || (ct.len() >= 4 && ct[ct.len() - 4..].eq_ignore_ascii_case(b"+xml"))
+}
+
+fn is_html_content_type(content_type: &[u8]) -> bool {
+    let ct = content_type
+        .split(|&b| b == b';')
+        .next()
+        .unwrap_or(&[])
+        .trim_ascii();
+    ct.eq_ignore_ascii_case(b"text/html") || ct.eq_ignore_ascii_case(b"application/xhtml+xml")
+}
+
+/// Phase 3 response-header inspection (server/runtime version disclosure and CRLF injection).
+pub fn inspect_headers(headers: &[(&str, &[u8])], min_tier: Tier) -> Vec<ResponseFinding> {
+    let mut out = Vec::new();
+    for &(name, val) in headers {
+        if val.contains(&b'\r') || val.contains(&b'\n') {
+            if Tier::High >= min_tier {
+                out.push(ResponseFinding {
+                    category: ResponseCategory::HeaderLeak,
+                    tier: Tier::High,
+                    construct: "resp.header_crlf",
+                    span: 0..val.len(),
+                    matched_snippet: make_snippet(val, 0..val.len()),
+                });
+            }
+            continue;
+        }
+        if name.eq_ignore_ascii_case("x-powered-by")
+            && val.iter().any(u8::is_ascii_digit)
+            && Tier::Low >= min_tier
+        {
+            out.push(ResponseFinding {
+                category: ResponseCategory::HeaderLeak,
+                tier: Tier::Low,
+                construct: "resp.version_header",
+                span: 0..val.len(),
+                matched_snippet: make_snippet(val, 0..val.len()),
+            });
+        }
+    }
+    out
+}
+
+/// Streaming HTML5 context state tracked monotonically from byte 0 so L2
+/// reflected-XSS confirmation never loses outer `<script>` or `<!--` state (#147).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtmlState {
+    Data,
+    TagOpen,
+    TagName,
+    BeforeAttr,
+    AttrValQuoted(u8),
+    Comment,
+    ScriptData,
+    StyleData,
+}
+
+#[derive(Debug, Clone)]
+struct StreamingHtmlState {
+    state: HtmlState,
+    tag_buf: [u8; 16],
+    tag_len: usize,
+    closing_tag: bool,
+    recent: [u8; 12],
+    recent_len: usize,
+}
+
+impl Default for StreamingHtmlState {
+    fn default() -> Self {
+        Self {
+            state: HtmlState::Data,
+            tag_buf: [0; 16],
+            tag_len: 0,
+            closing_tag: false,
+            recent: [0; 12],
+            recent_len: 0,
+        }
+    }
+}
+
+impl StreamingHtmlState {
+    fn push_recent(&mut self, b: u8) {
+        if self.recent_len < self.recent.len() {
+            self.recent[self.recent_len] = b;
+            self.recent_len += 1;
+        } else {
+            self.recent.copy_within(1.., 0);
+            self.recent[self.recent.len() - 1] = b;
+        }
+    }
+
+    fn recent_ends_ci(&self, pat: &[u8]) -> bool {
+        self.recent_len >= pat.len()
+            && self.recent[self.recent_len - pat.len()..self.recent_len].eq_ignore_ascii_case(pat)
+    }
+
+    fn advance_byte(&mut self, b: u8) {
+        self.push_recent(b);
+        match self.state {
+            HtmlState::Data => {
+                if b == b'<' {
+                    self.state = HtmlState::TagOpen;
+                    self.tag_len = 0;
+                    self.closing_tag = false;
+                }
+            }
+            HtmlState::TagOpen => {
+                if b == b'!' {
+                    // Check for `<!--` once enough bytes arrive in `recent`.
+                    self.state = HtmlState::BeforeAttr;
+                } else if b == b'/' {
+                    self.closing_tag = true;
+                    self.state = HtmlState::TagName;
+                } else if b.is_ascii_alphabetic() {
+                    self.tag_buf[0] = b.to_ascii_lowercase();
+                    self.tag_len = 1;
+                    self.state = HtmlState::TagName;
+                } else {
+                    self.state = HtmlState::Data;
+                }
+            }
+            HtmlState::TagName => {
+                if b.is_ascii_alphanumeric() || b == b'-' {
+                    if self.tag_len < self.tag_buf.len() {
+                        self.tag_buf[self.tag_len] = b.to_ascii_lowercase();
+                        self.tag_len += 1;
+                    }
+                } else if b == b'>' {
+                    let name = &self.tag_buf[..self.tag_len];
+                    self.state = if !self.closing_tag && name == b"script" {
+                        HtmlState::ScriptData
+                    } else if !self.closing_tag && name == b"style" {
+                        HtmlState::StyleData
+                    } else {
+                        HtmlState::Data
+                    };
+                } else {
+                    self.state = HtmlState::BeforeAttr;
+                }
+            }
+            HtmlState::BeforeAttr => {
+                if self.recent_ends_ci(b"<!--") {
+                    self.state = HtmlState::Comment;
+                } else if b == b'\'' || b == b'"' {
+                    self.state = HtmlState::AttrValQuoted(b);
+                } else if b == b'>' {
+                    let name = &self.tag_buf[..self.tag_len];
+                    self.state = if !self.closing_tag && name == b"script" {
+                        HtmlState::ScriptData
+                    } else if !self.closing_tag && name == b"style" {
+                        HtmlState::StyleData
+                    } else {
+                        HtmlState::Data
+                    };
+                }
+            }
+            HtmlState::AttrValQuoted(q) => {
+                if b == q {
+                    self.state = HtmlState::BeforeAttr;
+                }
+            }
+            HtmlState::Comment => {
+                if self.recent_ends_ci(b"-->") {
+                    self.state = HtmlState::Data;
+                }
+            }
+            HtmlState::ScriptData => {
+                if self.recent_ends_ci(b"</script>") {
+                    self.state = HtmlState::Data;
+                }
+            }
+            HtmlState::StyleData => {
+                if self.recent_ends_ci(b"</style>") {
+                    self.state = HtmlState::Data;
+                }
+            }
+        }
+    }
+
+    fn is_inert_comment(&self) -> bool {
+        self.state == HtmlState::Comment
+    }
+}
+
+/// Bounded streaming response-body scanner with constant `256 B` tail overlap.
+pub struct ResponseScanner<'a> {
+    cfg: &'a ResponseConfig,
+    status: u16,
+    is_html: bool,
+    trace: Option<RequestTrace<'a>>,
+    tail: [u8; TAIL_OVERLAP],
+    tail_len: usize,
+    total_seen: usize,
+    emitted_mask: u32,
+    html_state: StreamingHtmlState,
+    /// Cross-chunk evidence accumulator for multi-part L1 signatures (e.g. `win.ini`
+    /// having `[extensions]` in chunk 1 and `[fonts]` in chunk 2).
+    seen_flags: u32,
+}
+
+const FLAG_WIN_EXT: u32 = 1 << 0;
+const FLAG_WIN_FONTS: u32 = 1 << 1;
+const FLAG_AWS_ACCESS: u32 = 1 << 2;
+const FLAG_AWS_SECRET: u32 = 1 << 3;
+const FLAG_AWS_TOKEN: u32 = 1 << 4;
+const FLAG_ENV_DB_PASS: u32 = 1 << 5;
+const FLAG_ENV_APP_KEY: u32 = 1 << 6;
+const FLAG_PYTHON_TB: u32 = 1 << 7;
+const FLAG_GO_PANIC: u32 = 1 << 8;
+const FLAG_PHPINFO_TITLE: u32 = 1 << 9;
+const FLAG_INDEX_OF: u32 = 1 << 10;
+const FLAG_IMDS_AMI: u32 = 1 << 11;
+
+impl<'a> ResponseScanner<'a> {
+    /// Construct a scanner after running the L0 Content-Type gate.
+    /// Returns `None` immediately (zero allocation) for binary/media/SSE responses.
+    pub fn new(
+        cfg: &'a ResponseConfig,
+        status: u16,
+        content_type: &[u8],
+        trace: Option<RequestTrace<'a>>,
+    ) -> Option<Self> {
+        if cfg.max_scan_bytes == 0 || !is_inspectable_content_type(content_type) {
+            return None;
+        }
+        Some(Self {
+            cfg,
+            status,
+            is_html: is_html_content_type(content_type),
+            trace,
+            tail: [0u8; TAIL_OVERLAP],
+            tail_len: 0,
+            total_seen: 0,
+            emitted_mask: 0,
+            html_state: StreamingHtmlState::default(),
+            seen_flags: 0,
+        })
+    }
+
+    /// Total response body bytes inspected so far (capped at `cfg.max_scan_bytes`).
+    pub fn scanned_bytes(&self) -> usize {
+        self.total_seen
+    }
+
+    /// Feed the next response body chunk; any newly confirmed findings are appended to `out`.
+    pub fn feed(&mut self, chunk: &[u8], out: &mut Vec<ResponseFinding>) {
+        if chunk.is_empty() || self.total_seen >= self.cfg.max_scan_bytes {
+            return;
+        }
+        let budget_left = self.cfg.max_scan_bytes - self.total_seen;
+        let slice = &chunk[..chunk.len().min(budget_left)];
+        let chunk_base = self.total_seen;
+        self.total_seen += slice.len();
+
+        // Stitch previous `tail_len` bytes before `slice` so boundary-split tokens match.
+        let mut combined_buf;
+        let (window, win_base): (&[u8], usize) = if self.tail_len > 0 {
+            combined_buf = Vec::with_capacity(self.tail_len + slice.len());
+            combined_buf.extend_from_slice(&self.tail[..self.tail_len]);
+            combined_buf.extend_from_slice(slice);
+            (&combined_buf, chunk_base - self.tail_len)
+        } else {
+            (slice, chunk_base)
+        };
+
+        // Track streaming HTML context from byte 0 only when L2 XSS confirmation is active.
+        let track_html = self.cfg.enable_correlation
+            && self.is_html
+            && self.trace.is_some_and(|t| {
+                t.languages.contains(Language::Xss) && t.xss_probe.is_some_and(|p| p.len() >= 5)
+            });
+
+        if track_html
+            && let Some(probe) = self.trace.and_then(|t| t.xss_probe)
+            && !self.already_emitted(ResponseCategory::ConfirmedReflectedXss)
+        {
+            self.scan_reflected_xss_streaming(window, slice, chunk_base, win_base, probe, out);
+        }
+
+        if self.cfg.enable_error_leak {
+            self.scan_error_and_file_leaks(window, win_base, out);
+        }
+        if self.cfg.enable_dlp_secrets {
+            self.scan_secrets_dlp(window, win_base, out);
+        }
+        if self.cfg.enable_dlp_pii {
+            self.scan_pii_dlp(window, win_base, out);
+        }
+        if self.cfg.enable_correlation
+            && let Some(trace) = self.trace
+        {
+            self.scan_l2_correlation(window, win_base, trace, out);
+        }
+
+        // Update rolling 256-byte tail overlap buffer in O(1) space.
+        if slice.len() >= TAIL_OVERLAP {
+            self.tail
+                .copy_from_slice(&slice[slice.len() - TAIL_OVERLAP..]);
+            self.tail_len = TAIL_OVERLAP;
+        } else {
+            let keep = self.tail_len.min(TAIL_OVERLAP - slice.len());
+            if keep > 0 && keep < self.tail_len {
+                self.tail
+                    .copy_within(self.tail_len - keep..self.tail_len, 0);
+            }
+            self.tail[keep..keep + slice.len()].copy_from_slice(slice);
+            self.tail_len = keep + slice.len();
+        }
+    }
+
+    /// Finalize scanning after EOF.
+    pub fn finish(self, _out: &mut Vec<ResponseFinding>) {}
+
+    #[inline]
+    fn already_emitted(&self, cat: ResponseCategory) -> bool {
+        (self.emitted_mask & cat.bit()) != 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &mut self,
+        category: ResponseCategory,
+        tier: Tier,
+        construct: &'static str,
+        window: &[u8],
+        local_span: Range<usize>,
+        win_base: usize,
+        out: &mut Vec<ResponseFinding>,
+    ) {
+        if tier < self.cfg.min_tier || self.already_emitted(category) {
+            return;
+        }
+        self.emitted_mask |= category.bit();
+        let raw_snippet = make_snippet(window, local_span.clone());
+        let snippet = if matches!(
+            category,
+            ResponseCategory::PrivateKey
+                | ResponseCategory::CloudSecret
+                | ResponseCategory::PiiCard
+                | ResponseCategory::PiiId
+        ) {
+            let mut prefix_len = raw_snippet.len().min(6);
+            while prefix_len > 0 && !raw_snippet.is_char_boundary(prefix_len) {
+                prefix_len -= 1;
+            }
+            format!("{}***[redacted]", &raw_snippet[..prefix_len])
+        } else {
+            raw_snippet
+        };
+        out.push(ResponseFinding {
+            category,
+            tier,
+            construct,
+            span: (win_base + local_span.start)..(win_base + local_span.end),
+            matched_snippet: snippet,
+        });
+    }
+
+    fn scan_reflected_xss_streaming(
+        &mut self,
+        window: &[u8],
+        new_slice: &[u8],
+        chunk_base: usize,
+        win_base: usize,
+        probe: &[u8],
+        out: &mut Vec<ResponseFinding>,
+    ) {
+        // Require the probe itself to contain active unescaped HTML/JS syntax.
+        let probe_is_active = probe.contains(&b'<')
+            || contains_ci(probe, b"javascript:")
+            || contains_ci(probe, b"onerror=")
+            || contains_ci(probe, b"onload=")
+            || contains_ci(probe, b"alert(");
+        if !probe_is_active {
+            for &b in new_slice {
+                self.html_state.advance_byte(b);
+            }
+            return;
+        }
+
+        // Advance streaming HTML state byte-by-byte across `new_slice` and check
+        // whenever the window ending at the current byte matches `probe` outside an HTML comment.
+        let overlap = chunk_base - win_base;
+        for (idx, &b) in new_slice.iter().enumerate() {
+            let state_before_match = self.html_state.clone();
+            self.html_state.advance_byte(b);
+            let win_end = overlap + idx + 1;
+            if win_end >= probe.len() {
+                let win_start = win_end - probe.len();
+                if &window[win_start..win_end] == probe {
+                    // Check whether the HTML state at the reflection point is active (not inside `<!-- ... -->`).
+                    let in_active_ctx = !state_before_match.is_inert_comment()
+                        && (!self.html_state.is_inert_comment()
+                            || self.html_state.state == HtmlState::ScriptData);
+                    // If the probe has no `<` (e.g. `alert(1)`), require `<script>` or attribute context.
+                    let ctx_ok = probe.contains(&b'<')
+                        || matches!(
+                            state_before_match.state,
+                            HtmlState::ScriptData
+                                | HtmlState::BeforeAttr
+                                | HtmlState::AttrValQuoted(_)
+                        );
+                    if in_active_ctx && ctx_ok {
+                        self.emit(
+                            ResponseCategory::ConfirmedReflectedXss,
+                            Tier::High,
+                            "resp.reflected_xss_confirmed",
+                            window,
+                            win_start..win_end,
+                            win_base,
+                            out,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_error_and_file_leaks(
+        &mut self,
+        window: &[u8],
+        win_base: usize,
+        out: &mut Vec<ResponseFinding>,
+    ) {
+        // 1. Database syntax/driver errors.
+        if !self.already_emitted(ResponseCategory::SqlError)
+            && let Some(span) = find_sql_error(window)
+        {
+            self.emit(
+                ResponseCategory::SqlError,
+                Tier::High,
+                "resp.sql_error",
+                window,
+                span,
+                win_base,
+                out,
+            );
+        }
+
+        // 2. Multi-frame server stack traces.
+        if !self.already_emitted(ResponseCategory::StackTrace) {
+            if contains_ci(window, b"traceback (most recent call last):") {
+                self.seen_flags |= FLAG_PYTHON_TB;
+            }
+            if contains_ci(window, b"panic:") {
+                self.seen_flags |= FLAG_GO_PANIC;
+            }
+            if let Some(span) = find_stack_trace(window, self.seen_flags) {
+                self.emit(
+                    ResponseCategory::StackTrace,
+                    Tier::High,
+                    "resp.stack_trace",
+                    window,
+                    span,
+                    win_base,
+                    out,
+                );
+            }
+        }
+
+        // 3. OS sensitive file disclosures (`/etc/passwd`, `/etc/shadow`, `win.ini`, `/proc/self/environ`).
+        if !self.already_emitted(ResponseCategory::OsFileLeak) {
+            if contains_ci(window, b"[extensions]") {
+                self.seen_flags |= FLAG_WIN_EXT;
+            }
+            if contains_ci(window, b"[fonts]")
+                || contains_ci(window, b"[mci extensions]")
+                || contains_ci(window, b"; for 16-bit app support")
+            {
+                self.seen_flags |= FLAG_WIN_FONTS;
+            }
+            if let Some(span) = find_etc_passwd_or_shadow(window) {
+                self.emit(
+                    ResponseCategory::OsFileLeak,
+                    Tier::High,
+                    "resp.os_file_leak",
+                    window,
+                    span,
+                    win_base,
+                    out,
+                );
+            } else if (self.seen_flags & (FLAG_WIN_EXT | FLAG_WIN_FONTS))
+                == (FLAG_WIN_EXT | FLAG_WIN_FONTS)
+            {
+                let span = find_ci(window, b"[extensions]")
+                    .or_else(|| find_ci(window, b"[fonts]"))
+                    .map(|p| p..(p + 12).min(window.len()))
+                    .unwrap_or(0..window.len().min(32));
+                self.emit(
+                    ResponseCategory::OsFileLeak,
+                    Tier::High,
+                    "resp.os_file_leak",
+                    window,
+                    span,
+                    win_base,
+                    out,
+                );
+            } else if window.contains(&0)
+                && contains_ci(window, b"path=/")
+                && (contains_ci(window, b"home=/") || contains_ci(window, b"user="))
+            {
+                self.emit(
+                    ResponseCategory::OsFileLeak,
+                    Tier::High,
+                    "resp.os_file_leak",
+                    window,
+                    0..window.len().min(64),
+                    win_base,
+                    out,
+                );
+            }
+        }
+
+        // 4. Raw server source / `.env` / `phpinfo()` / directory listing leaks.
+        if !self.already_emitted(ResponseCategory::SourceLeak) {
+            if contains_ci(window, b"db_password=") || contains_ci(window, b"database_url=") {
+                self.seen_flags |= FLAG_ENV_DB_PASS;
+            }
+            if contains_ci(window, b"app_key=")
+                || contains_ci(window, b"aws_secret_access_key=")
+                || contains_ci(window, b"redis_password=")
+                || contains_ci(window, b"jwt_secret=")
+            {
+                self.seen_flags |= FLAG_ENV_APP_KEY;
+            }
+            if contains_ci(window, b"<title>phpinfo()</title>") {
+                self.seen_flags |= FLAG_PHPINFO_TITLE;
+            }
+            if contains_ci(window, b"<title>index of /") {
+                self.seen_flags |= FLAG_INDEX_OF;
+            }
+            if (self.seen_flags & (FLAG_ENV_DB_PASS | FLAG_ENV_APP_KEY))
+                == (FLAG_ENV_DB_PASS | FLAG_ENV_APP_KEY)
+            {
+                let pos = find_ci(window, b"db_password=")
+                    .or_else(|| find_ci(window, b"app_key="))
+                    .unwrap_or(0);
+                self.emit(
+                    ResponseCategory::SourceLeak,
+                    Tier::High,
+                    "resp.dotenv_leak",
+                    window,
+                    pos..(pos + 32).min(window.len()),
+                    win_base,
+                    out,
+                );
+            } else if (self.seen_flags & FLAG_PHPINFO_TITLE) != 0
+                && contains_ci(window, b"php version")
+            {
+                let pos = find_ci(window, b"phpinfo()").unwrap_or(0);
+                self.emit(
+                    ResponseCategory::SourceLeak,
+                    Tier::High,
+                    "resp.phpinfo_leak",
+                    window,
+                    pos..(pos + 32).min(window.len()),
+                    win_base,
+                    out,
+                );
+            } else if (self.seen_flags & FLAG_INDEX_OF) != 0
+                && contains_ci(window, b"parent directory")
+            {
+                let pos = find_ci(window, b"index of /").unwrap_or(0);
+                self.emit(
+                    ResponseCategory::SourceLeak,
+                    Tier::Medium,
+                    "resp.directory_listing",
+                    window,
+                    pos..(pos + 32).min(window.len()),
+                    win_base,
+                    out,
+                );
+            } else if let Some(span) = find_raw_source_leak(window) {
+                self.emit(
+                    ResponseCategory::SourceLeak,
+                    Tier::High,
+                    "resp.source_leak",
+                    window,
+                    span,
+                    win_base,
+                    out,
+                );
+            }
+        }
+
+        // 5. Cloud IMDS metadata JSON disclosure.
+        if !self.already_emitted(ResponseCategory::CloudMetadata) {
+            if contains_ci(window, b"\"accesskeyid\"") {
+                self.seen_flags |= FLAG_AWS_ACCESS;
+            }
+            if contains_ci(window, b"\"secretaccesskey\"") {
+                self.seen_flags |= FLAG_AWS_SECRET;
+            }
+            if contains_ci(window, b"\"token\"") {
+                self.seen_flags |= FLAG_AWS_TOKEN;
+            }
+            if (self.seen_flags & (FLAG_AWS_ACCESS | FLAG_AWS_SECRET | FLAG_AWS_TOKEN))
+                == (FLAG_AWS_ACCESS | FLAG_AWS_SECRET | FLAG_AWS_TOKEN)
+                || (contains_ci(window, b"\"azenvironment\"")
+                    && contains_ci(window, b"\"subscriptionid\"")
+                    && contains_ci(window, b"\"vmid\""))
+            {
+                let pos = find_ci(window, b"accesskeyid")
+                    .or_else(|| find_ci(window, b"azenvironment"))
+                    .unwrap_or(0);
+                self.emit(
+                    ResponseCategory::CloudMetadata,
+                    Tier::High,
+                    "resp.cloud_metadata",
+                    window,
+                    pos..(pos + 48).min(window.len()),
+                    win_base,
+                    out,
+                );
+            }
+        }
+    }
+
+    fn scan_secrets_dlp(&mut self, window: &[u8], win_base: usize, out: &mut Vec<ResponseFinding>) {
+        if !self.already_emitted(ResponseCategory::PrivateKey)
+            && let Some(span) = find_pem_private_key(window)
+        {
+            self.emit(
+                ResponseCategory::PrivateKey,
+                Tier::High,
+                "resp.private_key",
+                window,
+                span,
+                win_base,
+                out,
+            );
+        }
+        if !self.already_emitted(ResponseCategory::CloudSecret)
+            && let Some((construct, span)) = find_cloud_secret(window)
+        {
+            self.emit(
+                ResponseCategory::CloudSecret,
+                Tier::High,
+                construct,
+                window,
+                span,
+                win_base,
+                out,
+            );
+        }
+    }
+
+    fn scan_pii_dlp(&mut self, window: &[u8], win_base: usize, out: &mut Vec<ResponseFinding>) {
+        if !self.already_emitted(ResponseCategory::PiiCard)
+            && let Some(span) = find_context_anchored_card(window)
+        {
+            self.emit(
+                ResponseCategory::PiiCard,
+                Tier::Medium,
+                "resp.pii_card",
+                window,
+                span,
+                win_base,
+                out,
+            );
+        }
+        if !self.already_emitted(ResponseCategory::PiiId)
+            && let Some(span) = find_context_anchored_cn_id(window)
+        {
+            self.emit(
+                ResponseCategory::PiiId,
+                Tier::Medium,
+                "resp.pii_national_id",
+                window,
+                span,
+                win_base,
+                out,
+            );
+        }
+    }
+
+    fn scan_l2_correlation(
+        &mut self,
+        window: &[u8],
+        win_base: usize,
+        trace: RequestTrace<'_>,
+        out: &mut Vec<ResponseFinding>,
+    ) {
+        // SQLi confirmation: request had SQL signal + response shows DB error (or 500 + SQL error).
+        if trace.languages.contains(Language::Sql)
+            && !self.already_emitted(ResponseCategory::ConfirmedSqli)
+            && (self.already_emitted(ResponseCategory::SqlError)
+                || find_sql_error(window).is_some()
+                || (self.status >= 500
+                    && (contains_ci(window, b"sqlstate[") || contains_ci(window, b"jdbc"))))
+        {
+            let span = find_sql_error(window).unwrap_or(0..window.len().min(64));
+            self.emit(
+                ResponseCategory::ConfirmedSqli,
+                Tier::High,
+                "resp.sqli_error_confirmed",
+                window,
+                span,
+                win_base,
+                out,
+            );
+        }
+
+        // LFI confirmation: request had Path signal + response leaks OS file or server source/`.env`.
+        if trace.languages.contains(Language::Path)
+            && !self.already_emitted(ResponseCategory::ConfirmedLfi)
+            && (self.already_emitted(ResponseCategory::OsFileLeak)
+                || self.already_emitted(ResponseCategory::SourceLeak)
+                || find_etc_passwd_or_shadow(window).is_some())
+        {
+            let span = find_etc_passwd_or_shadow(window).unwrap_or(0..window.len().min(64));
+            self.emit(
+                ResponseCategory::ConfirmedLfi,
+                Tier::High,
+                "resp.lfi_confirmed",
+                window,
+                span,
+                win_base,
+                out,
+            );
+        }
+
+        // RCE confirmation: request had Shell/Code/Template/Lookup/Deser signal + command output echo.
+        let rce_langs = trace.languages.contains(Language::Shell)
+            || trace.languages.contains(Language::Code)
+            || trace.languages.contains(Language::Template)
+            || trace.languages.contains(Language::Lookup)
+            || trace.languages.contains(Language::Deser);
+        if rce_langs
+            && !self.already_emitted(ResponseCategory::ConfirmedRce)
+            && let Some(span) = find_rce_command_echo(window)
+        {
+            self.emit(
+                ResponseCategory::ConfirmedRce,
+                Tier::High,
+                "resp.rce_confirmed",
+                window,
+                span,
+                win_base,
+                out,
+            );
+        }
+
+        // SSRF confirmation: request had SSRF signal + cloud metadata or internal service banner.
+        if trace.languages.contains(Language::Ssrf)
+            && !self.already_emitted(ResponseCategory::ConfirmedSsrf)
+        {
+            if contains_ci(window, b"ami-id") {
+                self.seen_flags |= FLAG_IMDS_AMI;
+            }
+            let imds_listing =
+                (self.seen_flags & FLAG_IMDS_AMI) != 0 && contains_ci(window, b"instance-id");
+            let internal_banner = find_ci(window, b"redis_version:")
+                .or_else(|| find_ci(window, b"ssh-2.0-"))
+                .or_else(|| find_ci(window, b"\"cluster_name\""));
+            if self.already_emitted(ResponseCategory::CloudMetadata)
+                || imds_listing
+                || internal_banner.is_some()
+            {
+                let pos = internal_banner
+                    .or_else(|| find_ci(window, b"instance-id"))
+                    .unwrap_or(0);
+                self.emit(
+                    ResponseCategory::ConfirmedSsrf,
+                    Tier::High,
+                    "resp.ssrf_confirmed",
+                    window,
+                    pos..(pos + 48).min(window.len()),
+                    win_base,
+                    out,
+                );
+            }
+        }
+    }
+}
+
+/// Convenience one-shot response-body inspector (e.g. for `@detectResponseLeak`).
+pub fn inspect_body(
+    cfg: &ResponseConfig,
+    status: u16,
+    content_type: &[u8],
+    body: &[u8],
+    trace: Option<RequestTrace<'_>>,
+) -> Vec<ResponseFinding> {
+    let mut out = Vec::new();
+    let Some(mut scanner) = ResponseScanner::new(cfg, status, content_type, trace) else {
+        return out;
+    };
+    scanner.feed(body, &mut out);
+    scanner.finish(&mut out);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// High-precision L1 / L2 detectors
+// ---------------------------------------------------------------------------
+
+fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    find_ci(haystack, needle).is_some()
+}
+
+fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn find_sql_error(window: &[u8]) -> Option<Range<usize>> {
+    const SIGNATURES: &[&[u8]] = &[
+        b"you have an error in your sql syntax",
+        b"mysqlsyntaxerrorexception",
+        b"com.mysql.jdbc.exceptions",
+        b"warning: mysql_",
+        b"warning: mysqli_",
+        b"error:  syntax error at or near",
+        b"pg::syntaxerror",
+        b"org.postgresql.util.psqlexception",
+        b"unterminated quoted string at or near",
+        b"unclosed quotation mark after the character string",
+        b"microsoft ole db provider for sql server",
+        b"odbc sql server driver",
+        b"ora-00933:",
+        b"ora-00936:",
+        b"ora-00942:",
+        b"ora-01756:",
+        b"ora-00904:",
+        b"sqlite3::sqlexception",
+        b"sqlite3.operationalerror:",
+        b"sqlite_error:",
+    ];
+    for sig in SIGNATURES {
+        if let Some(pos) = find_ci(window, sig) {
+            return Some(pos..(pos + sig.len()).min(window.len()));
+        }
+    }
+    None
+}
+
+/// Multi-frame stack trace detector requiring genuine runtime frame structure (#147).
+fn find_stack_trace(window: &[u8], seen_flags: u32) -> Option<Range<usize>> {
+    // Python: `Traceback (most recent call last):` + `File "...", line <N>`
+    if (seen_flags & FLAG_PYTHON_TB) != 0
+        && let Some(pos) = find_ci(window, b"file \"")
+        && contains_ci(&window[pos..window.len().min(pos + 256)], b"\", line ")
+    {
+        return Some(pos..(pos + 64).min(window.len()));
+    }
+    // PHP: `Fatal error:` / `Parse error:` / `Uncaught Error:` + ` in /... on line <N>`
+    for marker in [
+        b"fatal error:".as_slice(),
+        b"parse error:",
+        b"uncaught error:",
+    ] {
+        if let Some(pos) = find_ci(window, marker) {
+            let tail = &window[pos..window.len().min(pos + 320)];
+            if (contains_ci(tail, b" in /") || contains_ci(tail, b" in c:\\"))
+                && contains_ci(tail, b" on line ")
+            {
+                return Some(pos..(pos + 96).min(window.len()));
+            }
+        }
+    }
+    // Java: >= 2 stack frames `\tat <pkg>.<Cls>(<File>.java:<digits>)`
+    let mut java_frames = 0usize;
+    let mut first_java = None;
+    for (idx, w) in window.windows(4).enumerate() {
+        if (w == b"\tat " || w == b"\nat ") && idx + 8 < window.len() {
+            let line_end = window[idx + 4..]
+                .iter()
+                .position(|&b| b == b'\n' || b == b'\r')
+                .map(|r| idx + 4 + r)
+                .unwrap_or(window.len());
+            let frame = &window[idx + 4..line_end.min(idx + 200)];
+            if contains_ci(frame, b".java:") {
+                if first_java.is_none() {
+                    first_java = Some(idx);
+                }
+                java_frames += 1;
+                if java_frames >= 2 {
+                    let s = first_java.unwrap_or(idx);
+                    return Some(s..(line_end).min(window.len()));
+                }
+            }
+        }
+    }
+    // .NET: `Server Error in '/' Application.`
+    if let Some(pos) = find_ci(window, b"server error in '/' application.") {
+        return Some(pos..(pos + 32).min(window.len()));
+    }
+    // Go: `panic:` + `goroutine <N> [running]:`
+    if (seen_flags & FLAG_GO_PANIC) != 0
+        && let Some(pos) = find_ci(window, b"goroutine ")
+        && contains_ci(&window[pos..window.len().min(pos + 40)], b"[running]:")
+    {
+        return Some(pos..(pos + 40).min(window.len()));
+    }
+    None
+}
+
+/// Strict 7-field `/etc/passwd` (`root:x:0:0:root:/root:/bin/bash`) or `/etc/shadow` check.
+fn find_etc_passwd_or_shadow(window: &[u8]) -> Option<Range<usize>> {
+    if let Some(pos) = find_ci(window, b"root:x:0:0:") {
+        let line_end = window[pos..]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+            .map(|r| pos + r)
+            .unwrap_or(window.len());
+        let line = &window[pos..line_end.min(pos + 160)];
+        if line.iter().filter(|&&b| b == b':').count() >= 6 && line.contains(&b'/') {
+            return Some(pos..line_end.min(pos + 160));
+        }
+    }
+    for shadow in [
+        b"root:$6$".as_slice(),
+        b"root:$5$",
+        b"root:$y$",
+        b"root:$2b$",
+        b"root:$2a$",
+    ] {
+        if let Some(pos) = window.windows(shadow.len()).position(|w| w == shadow) {
+            return Some(pos..(pos + 48).min(window.len()));
+        }
+    }
+    None
+}
+
+/// Uninterpreted server-side source code (`<?php ...`, `<%@ page ... %>`) in response.
+fn find_raw_source_leak(window: &[u8]) -> Option<Range<usize>> {
+    if let Some(pos) = find_ci(window, b"<?php")
+        && window.get(pos + 5).is_some_and(u8::is_ascii_whitespace)
+    {
+        let tail = &window[pos + 5..window.len().min(pos + 256)];
+        let looks_like_code = contains_ci(tail, b"function ")
+            || contains_ci(tail, b"$_post")
+            || contains_ci(tail, b"$_get")
+            || contains_ci(tail, b"require_once")
+            || contains_ci(tail, b"include_once")
+            || contains_ci(tail, b"mysqli_")
+            || contains_ci(tail, b"new pdo(")
+            || contains_ci(tail, b"define(");
+        if looks_like_code {
+            return Some(pos..(pos + 64).min(window.len()));
+        }
+    }
+    if let Some(pos) = find_ci(window, b"<%@ page ")
+        && contains_ci(&window[pos..window.len().min(pos + 160)], b"import=")
+    {
+        return Some(pos..(pos + 48).min(window.len()));
+    }
+    None
+}
+
+/// PEM private key block with verified Base64 body (excluding placeholder docs).
+fn find_pem_private_key(window: &[u8]) -> Option<Range<usize>> {
+    let mut i = 0usize;
+    while i + 27 <= window.len() {
+        if &window[i..i + 11] == b"-----BEGIN "
+            && let Some(rel_end) = window[i + 11..window.len().min(i + 56)]
+                .windows(16)
+                .position(|w| w == b"PRIVATE KEY-----")
+        {
+            let hdr_end = i + 11 + rel_end + 16;
+            let body = window[hdr_end..window.len().min(hdr_end + 128)].trim_ascii_start();
+            // Verify >= 32 valid Base64 chars follow (or encrypted Proc-Type header) and no doc placeholder.
+            let b64_run = body
+                .iter()
+                .take_while(|&&b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n')
+                })
+                .filter(|&&b| !matches!(b, b'\r' | b'\n'))
+                .count();
+            let is_placeholder = contains_ci(body, b"your_")
+                || contains_ci(body, b"example")
+                || contains_ci(body, b"...");
+            if !is_placeholder && (b64_run >= 32 || contains_ci(body, b"proc-type: 4,encrypted")) {
+                return Some(i..hdr_end);
+            }
+            i = hdr_end;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Shannon entropy in scaled hundredths of bits/byte (e.g. `300` == `3.00` bits/byte).
+fn shannon_entropy_x100(bytes: &[u8]) -> u32 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut counts = [0u32; 256];
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut ent = 0.0f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = (c as f64) / len;
+            ent -= p * p.log2();
+        }
+    }
+    (ent * 100.0) as u32
+}
+
+fn is_placeholder_secret(token: &[u8]) -> bool {
+    contains_ci(token, b"example")
+        || contains_ci(token, b"000000")
+        || contains_ci(token, b"111111")
+        || contains_ci(token, b"xxxxxx")
+        || contains_ci(token, b"abcdef")
+        || contains_ci(token, b"yourkey")
+        || contains_ci(token, b"dummy")
+        || contains_ci(token, b"testkey")
+}
+
+#[inline]
+fn is_token_boundary(b: Option<&u8>) -> bool {
+    b.is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
+}
+
+/// High-entropy cloud/platform API credentials & credential-bearing DB URIs.
+fn find_cloud_secret(window: &[u8]) -> Option<(&'static str, Range<usize>)> {
+    let mut i = 0usize;
+    while i < window.len() {
+        let b = window[i];
+        // AWS Access Key ID: `AKIA` / `ASIA` + 16 uppercase alphanumerics.
+        if (b == b'A')
+            && i + 20 <= window.len()
+            && (&window[i..i + 4] == b"AKIA" || &window[i..i + 4] == b"ASIA")
+            && is_token_boundary(i.checked_sub(1).and_then(|p| window.get(p)))
+            && is_token_boundary(window.get(i + 20))
+        {
+            let tok = &window[i..i + 20];
+            if tok[4..]
+                .iter()
+                .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && !is_placeholder_secret(tok)
+                && shannon_entropy_x100(&tok[4..]) >= 280
+            {
+                return Some(("resp.cloud_secret", i..i + 20));
+            }
+        }
+        // GitHub tokens: `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` + 36 alnum, or `github_pat_`.
+        if b == b'g' && is_token_boundary(i.checked_sub(1).and_then(|p| window.get(p))) {
+            if i + 40 <= window.len()
+                && matches!(
+                    &window[i..i + 4],
+                    b"ghp_" | b"gho_" | b"ghu_" | b"ghs_" | b"ghr_"
+                )
+                && is_token_boundary(window.get(i + 40))
+            {
+                let tok = &window[i..i + 40];
+                if tok[4..].iter().all(u8::is_ascii_alphanumeric)
+                    && !is_placeholder_secret(tok)
+                    && shannon_entropy_x100(&tok[4..]) >= 300
+                {
+                    return Some(("resp.cloud_secret", i..i + 40));
+                }
+            } else if i + 33 <= window.len() && &window[i..i + 11] == b"github_pat_" {
+                let mut end = i + 11;
+                while end < window.len()
+                    && (window[end].is_ascii_alphanumeric() || window[end] == b'_')
+                {
+                    end += 1;
+                }
+                let tok = &window[i..end];
+                if tok.len() >= 33
+                    && !is_placeholder_secret(tok)
+                    && shannon_entropy_x100(&tok[11..]) >= 300
+                {
+                    return Some(("resp.cloud_secret", i..end));
+                }
+            }
+        }
+        // Stripe live keys: `sk_live_` / `rk_live_` + >= 24 alnum.
+        if matches!(b, b's' | b'r')
+            && i + 32 <= window.len()
+            && (&window[i..i + 8] == b"sk_live_" || &window[i..i + 8] == b"rk_live_")
+            && is_token_boundary(i.checked_sub(1).and_then(|p| window.get(p)))
+        {
+            let mut end = i + 8;
+            while end < window.len() && window[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            let tok = &window[i..end];
+            if tok.len() >= 32
+                && !is_placeholder_secret(tok)
+                && shannon_entropy_x100(&tok[8..]) >= 300
+            {
+                return Some(("resp.cloud_secret", i..end));
+            }
+        }
+        // GCP API key: `AIza` + 35 `[0-9A-Za-z_-]`.
+        if b == b'A'
+            && i + 39 <= window.len()
+            && &window[i..i + 4] == b"AIza"
+            && is_token_boundary(i.checked_sub(1).and_then(|p| window.get(p)))
+            && is_token_boundary(window.get(i + 39))
+        {
+            let tok = &window[i..i + 39];
+            if tok[4..]
+                .iter()
+                .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                && !is_placeholder_secret(tok)
+                && shannon_entropy_x100(&tok[4..]) >= 300
+            {
+                return Some(("resp.cloud_secret", i..i + 39));
+            }
+        }
+        // Credential-bearing database URI (`postgres://user:secret@host`, `mysql://...`, `mongodb://...`, `redis://...`).
+        if b == b':' && i + 3 < window.len() && &window[i..i + 3] == b"://" {
+            let mut s = i;
+            while s > 0
+                && i - s < 14
+                && (window[s - 1].is_ascii_alphabetic() || window[s - 1] == b'+')
+            {
+                s -= 1;
+            }
+            let scheme = &window[s..i];
+            if scheme.eq_ignore_ascii_case(b"postgres")
+                || scheme.eq_ignore_ascii_case(b"postgresql")
+                || scheme.eq_ignore_ascii_case(b"mysql")
+                || scheme.eq_ignore_ascii_case(b"mongodb")
+                || scheme.eq_ignore_ascii_case(b"mongodb+srv")
+                || scheme.eq_ignore_ascii_case(b"redis")
+            {
+                let auth_start = i + 3;
+                let auth_end = window[auth_start..window.len().min(auth_start + 160)]
+                    .iter()
+                    .position(|&c| {
+                        c.is_ascii_whitespace()
+                            || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'/' | b')')
+                    })
+                    .map(|r| auth_start + r)
+                    .unwrap_or(window.len().min(auth_start + 160));
+                let auth = &window[auth_start..auth_end];
+                if let Some(at) = auth.iter().rposition(|&c| c == b'@')
+                    && let Some(colon) = auth[..at].iter().position(|&c| c == b':')
+                {
+                    let pass = &auth[colon + 1..at];
+                    let host = &auth[at + 1..];
+                    let is_dummy = pass.eq_ignore_ascii_case(b"password")
+                        || pass.eq_ignore_ascii_case(b"pass")
+                        || pass.eq_ignore_ascii_case(b"secret")
+                        || pass.eq_ignore_ascii_case(b"root")
+                        || host.starts_with(b"localhost")
+                        || is_placeholder_secret(pass);
+                    if pass.len() >= 6
+                        && host.len() >= 3
+                        && !is_dummy
+                        && shannon_entropy_x100(pass) >= 240
+                    {
+                        return Some(("resp.db_credential_uri", s..auth_end));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn luhn_valid(digits: &[u8]) -> bool {
+    let mut sum = 0u32;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut v = (d - b'0') as u32;
+        if double {
+            v *= 2;
+            if v > 9 {
+                v -= 9;
+            }
+        }
+        sum += v;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn known_card_bin(digits: &[u8]) -> bool {
+    match digits.len() {
+        15 => digits.starts_with(b"34") || digits.starts_with(b"37"), // Amex
+        16 => {
+            digits[0] == b'4' // Visa
+                || (digits[0] == b'5' && matches!(digits[1], b'1'..=b'5')) // MC
+                || digits.starts_with(b"6011")
+                || digits.starts_with(b"65")
+                || digits.starts_with(b"62") // UnionPay
+        }
+        _ => false,
+    }
+}
+
+/// Context-anchored credit card PAN detection (#147: prevents 10% Luhn collisions on order IDs).
+fn find_context_anchored_card(window: &[u8]) -> Option<Range<usize>> {
+    const CARD_CONTEXT: &[&[u8]] = &[
+        b"card",
+        b"pan",
+        b"credit",
+        b"visa",
+        b"mastercard",
+        b"amex",
+        b"cvv",
+        b"expir",
+    ];
+    let mut i = 0usize;
+    while i + 15 <= window.len() {
+        if window[i].is_ascii_digit() && (i == 0 || !window[i - 1].is_ascii_digit()) {
+            let mut digits = [0u8; 20];
+            let mut dlen = 0usize;
+            let mut groups = 1usize;
+            let mut j = i;
+            while j < window.len() && dlen < 20 {
+                if window[j].is_ascii_digit() {
+                    digits[dlen] = window[j];
+                    dlen += 1;
+                    j += 1;
+                } else if matches!(window[j], b'-' | b' ')
+                    && j + 1 < window.len()
+                    && window[j + 1].is_ascii_digit()
+                    && dlen > 0
+                    && dlen.is_multiple_of(4)
+                {
+                    groups += 1;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let right_ok = window.get(j).is_none_or(|c| !c.is_ascii_digit());
+            if right_ok
+                && matches!(dlen, 15 | 16)
+                && known_card_bin(&digits[..dlen])
+                && luhn_valid(&digits[..dlen])
+            {
+                let formatted_4x4 = dlen == 16 && groups == 4;
+                let ctx_start = i.saturating_sub(64);
+                let ctx_end = (j + 64).min(window.len());
+                let ctx = &window[ctx_start..ctx_end];
+                let has_ctx = CARD_CONTEXT.iter().any(|kw| contains_ci(ctx, kw));
+                if formatted_4x4 || has_ctx {
+                    return Some(i..j);
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Context-anchored 18-char Chinese Resident ID (ISO 7064 MOD 11-2 + valid date + context).
+fn find_context_anchored_cn_id(window: &[u8]) -> Option<Range<usize>> {
+    const WEIGHTS: [u32; 17] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+    const CHECK: [u8; 11] = *b"10X98765432";
+    const ID_CONTEXT: &[&[u8]] = &[
+        b"id_card",
+        b"idcard",
+        b"id_no",
+        b"identity",
+        b"citizen",
+        b"sfz",
+        "身份证".as_bytes(),
+    ];
+
+    let mut i = 0usize;
+    while i + 18 <= window.len() {
+        if matches!(window[i], b'1'..=b'8')
+            && (i == 0 || !window[i - 1].is_ascii_alphanumeric())
+            && window
+                .get(i + 18)
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            let cand = &window[i..i + 18];
+            let digits_ok = cand[..17].iter().all(u8::is_ascii_digit)
+                && (cand[17].is_ascii_digit() || matches!(cand[17], b'X' | b'x'));
+            if digits_ok {
+                let year = ((cand[6] - b'0') as u32) * 1000
+                    + ((cand[7] - b'0') as u32) * 100
+                    + ((cand[8] - b'0') as u32) * 10
+                    + ((cand[9] - b'0') as u32);
+                let month = (cand[10] - b'0') * 10 + (cand[11] - b'0');
+                let day = (cand[12] - b'0') * 10 + (cand[13] - b'0');
+                if (1900..=2029).contains(&year)
+                    && (1..=12).contains(&month)
+                    && (1..=31).contains(&day)
+                {
+                    let sum: u32 = cand[..17]
+                        .iter()
+                        .zip(WEIGHTS.iter())
+                        .map(|(&b, &w)| ((b - b'0') as u32) * w)
+                        .sum();
+                    if cand[17].to_ascii_uppercase() == CHECK[(sum % 11) as usize] {
+                        let ctx = &window[i.saturating_sub(64)..(i + 82).min(window.len())];
+                        if ID_CONTEXT.iter().any(|kw| contains_ci(ctx, kw)) {
+                            return Some(i..i + 18);
+                        }
+                    }
+                }
+            }
+            i += 18;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// L2 RCE command-output confirmation (`uid=0(root) gid=0(root)`, `uname -a`, `ipconfig`).
+fn find_rce_command_echo(window: &[u8]) -> Option<Range<usize>> {
+    // POSIX `id`: `uid=<digits>(<user>) gid=<digits>(<group>)`
+    if let Some(pos) = find_ci(window, b"uid=") {
+        let tail = &window[pos..window.len().min(pos + 96)];
+        if tail.len() >= 14
+            && tail[4].is_ascii_digit()
+            && tail.contains(&b'(')
+            && contains_ci(tail, b") gid=")
+        {
+            return Some(pos..(pos + 40).min(window.len()));
+        }
+    }
+    // Windows `ipconfig` / `dir`
+    if let Some(pos) = find_ci(window, b"windows ip configuration")
+        && contains_ci(&window[pos..window.len().min(pos + 256)], b"ipv4 address")
+    {
+        return Some(pos..(pos + 48).min(window.len()));
+    }
+    if let Some(pos) = find_ci(window, b"volume serial number is ") {
+        return Some(pos..(pos + 36).min(window.len()));
+    }
+    None
+}

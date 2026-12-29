@@ -19,8 +19,8 @@ pub use crate::bytes::Profile;
 pub use comparison::{BeginsWithOperator, ContainsOperator, EndsWithOperator, StreqOperator};
 pub use comparison::{EqOperator, GeOperator, GtOperator, LeOperator, LtOperator};
 pub use detection::{
-    DetectSemanticOperator, DetectSqli2Operator, DetectSqliOperator, DetectXssOperator,
-    SemanticLanguageOperator,
+    DetectResponseLeakOperator, DetectSemanticOperator, DetectSqli2Operator, DetectSqliOperator,
+    DetectXssOperator, SemanticLanguageOperator,
 };
 pub(crate) use geo::geo_lookup;
 pub use network::{IpMatchOperator, RblOperator};
@@ -136,6 +136,9 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
             argument,
         )?)),
         OperatorName::DetectSemantic => Ok(Arc::new(DetectSemanticOperator::new(argument)?)),
+        OperatorName::DetectResponseLeak => {
+            Ok(Arc::new(DetectResponseLeakOperator::new(argument)?))
+        }
         OperatorName::ValidateUrlEncoding => Ok(Arc::new(ValidateUrlEncodingOperator)),
         OperatorName::ValidateUtf8Encoding => Ok(Arc::new(ValidateUtf8EncodingOperator)),
         OperatorName::IpMatch => Ok(Arc::new(

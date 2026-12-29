@@ -450,12 +450,13 @@ impl<'a> Walk<'a> {
             Kind::Str { terminated } => {
                 let unterminated_prose = !terminated && {
                     let body = text.get(1..).unwrap_or(&[]);
-                    (body.len() > 8
-                        && matches!(
-                            body[0],
-                            b';' | b',' | b'.' | b':' | b')' | b']' | b' ' | b'\t'
-                        ))
-                        || (body.len() > 24 && body.contains(&b' '))
+                    !body.contains(&0)
+                        && ((body.len() > 8
+                            && matches!(
+                                body[0],
+                                b';' | b',' | b'.' | b':' | b')' | b']' | b' ' | b'\t'
+                            ))
+                            || (body.len() > 24 && body.contains(&b' ')))
                 };
                 self.operand_with_meta(Operand::Text, unterminated_prose);
             }

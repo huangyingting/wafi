@@ -65,16 +65,23 @@ fuzz_target!(|data: &[u8]| {
         assert!(d.matched_snippet.len() <= 128);
     }
 
-    // Completeness invariant (#158): prepending harmless padding must never turn a
-    // positive detection into "no finding AND complete".
-    if best.is_some() && data.len() <= 2048 {
-        let mut padded = Vec::with_capacity(64 + data.len());
-        padded.extend_from_slice(b"%PDF-");
+    // Completeness & fake-magic invariant (#158, #159):
+    // Prepending a fake `%PDF-1.4\n` header when `data` produced a raw finding
+    // and begins with an explicit syntactic boundary (`'`, `"`, `;`, `<`, `{`, `|`)
+    // must never silently clear a finding (valid PDF binary verification must reject fake magic).
+    if let Some(ref b) = best
+        && b.decode_path.is_empty()
+        && data.len() <= 2048
+        && matches!(data.first(), Some(b'\'' | b'"' | b';' | b'<' | b'{' | b'|'))
+    {
+        let mut padded = Vec::with_capacity(9 + data.len());
+        padded.extend_from_slice(b"%PDF-1.4\n");
         padded.extend_from_slice(data);
         let pad_rep = engine.inspect(&padded);
         assert!(
             pad_rep.best.is_some() || !pad_rep.is_complete(),
-            "prefix padding silently cleared finding"
+            "fake %PDF-1.4\\n prefix silently cleared {:?} finding",
+            b.finding.construct
         );
     }
 

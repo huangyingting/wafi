@@ -289,7 +289,62 @@ fn semantic_phase_operators_detect_and_capture_constructs() {
         r#"SecRule ARGS "@detectSemantic unknownopt" "id:2,pass""#,
         r#"SecRule ARGS "@detectSemantic langs=" "id:3,pass""#,
         r#"SecRule ARGS "@detectSemantic langs=bogus" "id:4,pass""#,
+        r#"SecRule RESPONSE_BODY "@detectResponseLeak bogus" "id:5,phase:4,pass""#,
+        r#"SecRule RESPONSE_BODY "@detectResponseLeak max_bytes=0" "id:6,phase:4,pass""#,
     ] {
         assert!(ModSecurity::from_string(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn detect_response_leak_operator_phase4_captures_and_redaction() {
+    let rules = r#"
+        SecRuleEngine On
+        SecResponseBodyAccess On
+        SecResponseBodyMimeType text/plain text/html application/json
+        SecRule RESPONSE_BODY "@detectResponseLeak medium" "id:301,phase:4,pass,capture"
+        SecRule TX:1 "@streq cloud_secret" "id:302,phase:4,pass"
+        SecRule TX:2 "@streq high" "id:303,phase:4,pass"
+        SecRule TX:3 "@contains ***[redacted]" "id:304,phase:4,pass"
+        SecRule TX:3 "@contains 7k9m2p4q8r5s3t6u" "id:305,phase:4,pass"
+        SecRule RESPONSE_BODY "@detectResponseLeak medium pii" "id:306,phase:4,pass"
+    "#;
+    let run_resp = |body: &str| -> Vec<String> {
+        let m = ModSecurity::from_string(rules).expect("rules load");
+        let mut tx = m.new_transaction();
+        tx.process_uri("/api/data", "GET", "HTTP/1.1").unwrap();
+        tx.add_request_header("Host", "example.com").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        tx.add_response_header("Content-Type", "application/json")
+            .unwrap();
+        tx.process_response_headers().unwrap();
+        tx.append_response_body(body.as_bytes()).unwrap();
+        tx.process_response_body().unwrap();
+        tx.matched_rules().to_vec()
+    };
+
+    // High-entropy GitHub token leaked in response body: detected & redacted in TX.3.
+    let secret_hits = run_resp(r#"{"token":"ghp_7k9m2p4q8r5s3t6u1v0w2x4y6z8A9B1C3D5E"}"#);
+    assert!(
+        has(&secret_hits, "301")
+            && has(&secret_hits, "302")
+            && has(&secret_hits, "303")
+            && has(&secret_hits, "304")
+            && !has(&secret_hits, "305"),
+        "expected redacted secret capture without raw token, got {secret_hits:?}"
+    );
+
+    // PII card triggers only the opt-in `pii` rule (306), not the default rule (301).
+    let pii_hits = run_resp(r#"{"credit_card":"4532015112830366"}"#);
+    assert!(
+        !has(&pii_hits, "301") && has(&pii_hits, "306"),
+        "expected opt-in PII only, got {pii_hits:?}"
+    );
+
+    // Normal OAuth JWT response triggers nothing.
+    let jwt_hits = run_resp(
+        r#"{"access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.sig"}"#,
+    );
+    assert!(jwt_hits.is_empty(), "JWT must not FP: {jwt_hits:?}");
 }

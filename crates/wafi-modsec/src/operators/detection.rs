@@ -293,6 +293,89 @@ impl Operator for DetectSemanticOperator {
     }
 }
 
+/// Response-side leakage and DLP detection operator (`@detectResponseLeak`, #147).
+///
+/// Designed for Phase 4 (`RESPONSE_BODY`) rules. Optional whitespace-separated arguments:
+/// - `low` | `medium` | `high` (or `tier=…`): minimum tier (default: `medium`)
+/// - `pii` | `nopii`: opt-in context-anchored PII detection (default: off)
+/// - `max_bytes=<N>`: bounded response prefix scan limit (default: 262144)
+///
+/// Captures when `capture` is set:
+/// - `TX.0`: construct (e.g. `resp.sql_error`, `resp.cloud_secret`)
+/// - `TX.1`: category (`sql_error`, `stack_trace`, `private_key`, `cloud_secret`, …)
+/// - `TX.2`: risk tier (`low`, `medium`, `high`)
+/// - `TX.3`: bounded matched snippet (redacted for secrets and PII)
+pub struct DetectResponseLeakOperator {
+    config: wafi_semantic::response::ResponseConfig,
+}
+
+impl DetectResponseLeakOperator {
+    /// Parse an optional `@detectResponseLeak` argument (`[low|medium|high] [pii] [max_bytes=N]`).
+    pub fn new(argument: &str) -> Result<Self> {
+        let mut config = wafi_semantic::response::ResponseConfig::default();
+        for token in argument.split_whitespace() {
+            if let Some(tier) = Tier::parse(token) {
+                config.min_tier = tier;
+            } else if let Some(val) = token.strip_prefix("tier=") {
+                config.min_tier = Tier::parse(val).ok_or_else(|| Error::Config {
+                    message: format!(
+                        "invalid @detectResponseLeak tier '{val}': expected low, medium or high"
+                    ),
+                })?;
+            } else if token.eq_ignore_ascii_case("pii") {
+                config.enable_dlp_pii = true;
+            } else if token.eq_ignore_ascii_case("nopii") {
+                config.enable_dlp_pii = false;
+            } else if let Some(n) = token.strip_prefix("max_bytes=") {
+                let parsed: usize = n.parse().map_err(|_| Error::Config {
+                    message: format!("invalid @detectResponseLeak max_bytes '{n}'"),
+                })?;
+                if parsed == 0 {
+                    return Err(Error::Config {
+                        message: "@detectResponseLeak max_bytes must be > 0".to_string(),
+                    });
+                }
+                config.max_scan_bytes = parsed;
+            } else {
+                return Err(Error::Config {
+                    message: format!(
+                        "invalid @detectResponseLeak option '{token}': expected low|medium|high, pii, or max_bytes=<N>"
+                    ),
+                });
+            }
+        }
+        Ok(Self { config })
+    }
+}
+
+impl Operator for DetectResponseLeakOperator {
+    fn execute(&self, value: &str) -> OperatorResult {
+        let bytes = crate::bytes::request_bytes(value);
+        let findings =
+            wafi_semantic::response::inspect_body(&self.config, 200, b"text/plain", &bytes, None);
+        let best = findings.into_iter().max_by_key(|f| f.tier);
+        match best {
+            Some(f) => OperatorResult::matched_with_captures(
+                f.construct.to_string(),
+                vec![
+                    f.category.as_str().to_string(),
+                    f.tier.as_str().to_string(),
+                    f.matched_snippet,
+                ],
+            ),
+            None => OperatorResult::no_match(),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "detectResponseLeak"
+    }
+
+    fn supports_capture(&self) -> bool {
+        true
+    }
+}
+
 /// SQL injection detection operator (@detectSQLi).
 pub struct DetectSqliOperator;
 

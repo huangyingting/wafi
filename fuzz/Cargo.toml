@@ -314,3 +314,10 @@ path = "fuzz_targets/semantic_detect.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "response_detect"
+path = "fuzz_targets/response_detect.rs"
+test = false
+doc = false
+bench = false

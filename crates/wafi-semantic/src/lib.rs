@@ -18,6 +18,7 @@ pub mod lookup;
 pub mod nosql;
 pub mod path;
 pub mod profile;
+pub mod response;
 pub mod shell;
 pub mod sql;
 pub mod ssrf;

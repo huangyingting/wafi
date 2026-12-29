@@ -271,9 +271,9 @@ fn main() -> io::Result<()> {
     let mut decode_ns: u128 = 0;
     let mut variants_total: usize = 0;
     let mut variants_bytes: usize = 0;
-    let mut lang_ns = [0u128; 9];
-    let mut lang_calls = [0usize; 9];
-    let mut lang_hits = [0usize; 9];
+    let mut lang_ns = [0u128; Language::ALL.len()];
+    let mut lang_calls = [0usize; Language::ALL.len()];
+    let mut lang_hits = [0usize; Language::ALL.len()];
     let mut total_slices = 0usize;
 
     let mut inspect_one = |slice: &[u8], prof: &ByteProfile| {
@@ -343,7 +343,7 @@ fn main() -> io::Result<()> {
         100.0 * decode_ns as f64 / measured_ns as f64,
         decode_ns as f64 / 1e3 / total_reqs as f64,
     );
-    let mut rows: Vec<(usize, u128)> = (0..9).map(|i| (i, lang_ns[i])).collect();
+    let mut rows: Vec<(usize, u128)> = (0..Language::ALL.len()).map(|i| (i, lang_ns[i])).collect();
     rows.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (idx, ns) in rows {
         let lang = Language::ALL[idx];

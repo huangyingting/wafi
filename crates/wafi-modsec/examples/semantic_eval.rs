@@ -583,14 +583,14 @@ fn eval_one(
 
     let mut expected_set = LanguageSet::EMPTY;
     for s in &rec.expected_langs {
-        if let Some(lang) = Language::parse(s) {
-            expected_set = expected_set.with(lang);
+        if let Some((langs, _)) = Language::parse_compat(s) {
+            expected_set = expected_set.union(langs);
         }
     }
 
     let mut max_any: Option<Tier> = None;
     let mut max_exact: Option<Tier> = None;
-    let mut lang_med_seen = [false; 9];
+    let mut lang_med_seen = [false; Language::ALL.len()];
     let mut surface_med_seen = [false; 6];
     let mut best_finding: Option<(Surface, String, DetailedFinding, String)> = None;
     let mut med_constructs: Vec<&'static str> = Vec::new();

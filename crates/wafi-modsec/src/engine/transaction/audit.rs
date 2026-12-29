@@ -51,6 +51,7 @@ fn operator_name(name: OperatorName) -> String {
         OperatorName::DetectXpath => "DetectXPath".into(),
         OperatorName::DetectCode => "DetectCode".into(),
         OperatorName::DetectSemantic => "DetectSemantic".into(),
+        OperatorName::DetectResponseLeak => "DetectResponseLeak".into(),
         OperatorName::ValidateDtd => "ValidateDTD".into(),
         OperatorName::VerifyCc => "VerifyCC".into(),
         OperatorName::VerifySsn => "VerifySSN".into(),

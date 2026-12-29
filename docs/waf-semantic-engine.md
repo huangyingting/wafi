@@ -43,10 +43,40 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
   transitional legacy `langs=` expansion with `!lang` exclusion, surface/RFC-header-aware
   `detect_field` (`ContentKind::Plain`/`Url`/`RichText`/`Code`/`QueryDsl`), and
   deterministic cross-surface HPP `detect_request` (`context.rs`).
+- **Response-side leakage, DLP & L2 correlation (`response.rs`, `@detectResponseLeak [tier] [pii] [max_bytes=N]`, #147)**:
+  strictly separate from request-side `Language::ALL`; L0 Content-Type gate
+  (skips binary media/archives/SSE), Phase 3 `inspect_headers` (CRLF injection,
+  version disclosure), O(1) memory (`256 B` rolling tail overlap) streaming
+  `ResponseScanner`, streaming HTML5 context state machine from byte 0 for L2
+  reflected-XSS confirmation, L1 SQL errors / multi-frame stack traces / raw
+  source / `.env` / OS files / cloud metadata / PEM private keys / entropy+placeholder-filtered
+  cloud secrets & DB URIs (JWT login tokens explicitly excluded; secret/PII snippets
+  redacted to `prefix***[redacted]`), opt-in context-anchored Luhn PAN & ISO 7064 CN ID,
+  and L2 confirmed SQLi/LFI/RCE/SSRF/reflected-XSS.
+- **CVE sync pipeline (`scripts/bench/eval/sync_cves.py`)**: pulls upstream
+  `projectdiscovery/nuclei-templates` (`http/cves/2020..2026`) + CISA KEV, filters out
+  passive version-fingerprint and non-payload templates, and emits Schema v2 JSONL
+  corpora (`cves_usable_in_scope`, `cves_usable_kev`, `cves_usable_2025_2026`).
 - **Tests & fuzz targets**: `tests/sql.rs`, `tests/framework.rs`, `tests/linearity.rs`
   (universal atom linearity across all 13 analysers + decoder + `detect_request` on 2 MiB stack),
   `tests/robustness.rs` (budget/exemption/mutation-retention invariants + business-context benign checks),
-  and `fuzz/fuzz_targets/{sql_detect,semantic_detect}.rs` (with pathological seeds in `fuzz/seeds/semantic_detect/`).
+  `tests/response.rs` (chunk-boundary invariance, L0/L1/L2, redaction, opt-in PII),
+  and `fuzz/fuzz_targets/{sql_detect,semantic_detect,response_detect}.rs` (verified under ASan + libFuzzer).
+
+### v2.5 hardened evaluation (2026-12-29, canonical `scripts/bench/eval/semantic-rules.conf` & Locked Holdout)
+
+| Corpus | `n` | v2.4 (M+ / H) | **v2.5 (M+ / H)** | FPR (M+ / H) |
+| --- | ---: | ---: | ---: | ---: |
+| E7 BlazeHTTP (canonical `semantic-rules.conf`) | 33,877 (658 atk / 33,219 ben) | 75.8% shipped / 86.02% full | **91.03% (599/658) / 81.16%** | **0.084% (28) / 0.066% (22)** |
+| E9 Payloads (canonical `semantic-rules.conf`) | 5,548 | 60.67% (3,366) | **62.44% (3,464)** (+98) | n/a |
+| E10 CVE PoCs (canonical `semantic-rules.conf`) | 41 (35 atk / 6 ben) | 85.71% (30/35) | **85.71% (30/35) / 82.86%** | **0.000% (0/6)** |
+| E5 Evasion (canonical `semantic-rules.conf`) | 198 (165 atk / 33 ben) | 89.09% (147/165) | **90.91% (150/165)** all 5 classes | 9.09% (3) / 6.06% (2) |
+| Locked Holdout Attacks (`semantic_eval`) | 40,692 | 90.544% / 82.127% | **90.811% / 82.434%** | — |
+| Locked Holdout `benign_hard` (`semantic_eval`) | 75,110 | 0.218% / 0.099% | **0.237% / 0.113%** (CRS PL1 App: 42.72%) | — |
+| Locked Holdout `benign_full` (`semantic_eval`) | 217,634 | 0.181% / 0.045% | **0.193% / 0.051%** | — |
+| Dev Attacks (`semantic_eval`) | 176,660 | 85.303% / 77.728% | **85.821% / 78.289%** | — |
+| Dev `benign_hard` (`semantic_eval`) | 272,340 | 0.145% / 0.118% | **0.173% / 0.143%** | — |
+| 2020–2026 Synced Nuclei CVEs (blind, 2,541 CVEs) | 3,327 reqs | — | **75.53% / 68.47%** (KEV 256 CVEs: **64.07%**) | — |
 
 ### Compiler-frontend parser evaluation (v1 → v2)
 
