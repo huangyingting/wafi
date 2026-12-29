@@ -22,7 +22,7 @@ use crate::transformations::{TransformationPipeline, UnicodeMap};
 
 use super::operand_macro;
 use super::phase::Phase;
-use super::plan::RulePlan;
+use super::plan::{PhaseHeads, RulePlan};
 use super::transaction::InitialState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -383,6 +383,9 @@ pub struct CompiledRuleset {
     presets: Box<[Box<str>]>,
     /// A plan for every rule, by phase and position.
     plans: HashMap<Phase, Vec<RulePlan>>,
+    /// What the loop over each phase's rules reads of every rule, from the
+    /// rules and their final plans, by phase number.
+    heads: [PhaseHeads; 5],
     /// The strings the operators of each group of rules need, a group being
     /// the rules of a phase with one transformation chain (super::literals).
     chain_literals: Vec<Option<ChainLiterals>>,
@@ -478,6 +481,7 @@ impl CompiledRuleset {
             initial_states: Box::new([None]),
             presets: Box::default(),
             plans: HashMap::new(),
+            heads: [const { PhaseHeads::EMPTY }; 5],
             chain_literals: Vec::new(),
             chains: 0,
             components: Vec::new(),
@@ -1006,6 +1010,7 @@ impl CompiledRuleset {
                 .iter_mut()
                 .map(|(phase, plans)| (rules.for_phase(*phase), plans.as_mut_slice())),
         );
+        ruleset.heads = ruleset.phase_heads();
 
         Ok(ruleset)
     }
@@ -1018,6 +1023,17 @@ impl CompiledRuleset {
     /// The plans of a phase's rules, by position.
     pub(super) fn plans_for_phase(&self, phase: Phase) -> &[RulePlan] {
         self.plans.get(&phase).map_or(&[], Vec::as_slice)
+    }
+
+    /// What the loop over a phase's rules reads of every rule, by position.
+    #[inline]
+    pub(super) fn heads_for_phase(&self, phase: Phase) -> &PhaseHeads {
+        &self.heads[phase as usize - 1]
+    }
+
+    fn phase_heads(&self) -> [PhaseHeads; 5] {
+        Phase::ALL
+            .map(|phase| PhaseHeads::new(self.rules.for_phase(phase), self.plans_for_phase(phase)))
     }
 
     /// The ruleset's identity and slot count for the cache of verdicts
@@ -1047,6 +1063,7 @@ impl CompiledRuleset {
     #[cfg(test)]
     pub(super) fn without_plans(mut self) -> Self {
         self.plans.clear();
+        self.heads = self.phase_heads();
         self
     }
 

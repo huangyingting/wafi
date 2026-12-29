@@ -887,3 +887,81 @@ listing, rather than by every summary and miss that asked. What is left of the J
 (`run_rules_from`, 10%), `rules_out_by_values` (12%: the misses' and the
 lists' loops over the values, about 180 calls), `stage_step` (7%), the
 literal search (`mark`, 6%) and the JSON body's parsing.
+
+Seventh round (on the sixth's base, 8648e2d): the rule loop's data
+layout. Simulated caches (callgrind `--cache-sim`, per instruction with
+`--dump-instr` and `objdump --inlines`) showed what the loop over a
+phase's rules read of every rule, whether or not it evaluated it: the
+`CompiledRule` (its preset; its numeric id, tag bloom, tags and message
+for `ctl:` removals; `is_chain`, `chain_next`; the operator's name),
+the `RulePlan` (its shared comparisons, `possible_sources`,
+`all_width_sources`, `too_short`), the plan's own allocation of gates,
+and, for every rule that matched, a scan of its `actions` for `capture`
+(the largest single source: about 355 of Zen 3's L2 misses a JSON POST).
+Each of those sits on its own cache line, so a transaction touched four
+to six lines a rule.
+
+`PhaseHeads` (engine/plan.rs), built when the plans are final, holds for
+each phase, in the order it runs its rules:
+- a 32-byte `RuleHead` a rule: `possible_sources`, the too-short bounds
+  (`TooShort::shortest`, now `u16`, saturating: a lower bound only rules
+  out less), the rule's range of gates, its preset, `all_width_sources`
+  and flags (planned, passable, shared comparison, chain, linked,
+  `capture`, macro in the operand, `@restPath`/`@geoLookup`);
+- the gates of all its rules in one array;
+- the rules' numeric ids and tag blooms, apart, read only by a
+  transaction whose `ctl:`s remove rules or targets (`removes_rule` now
+  asks for the tags and message only when it needs them).
+
+The loop reads the plan only for a rule with a shared comparison or one
+its head does not rule out, and the rule itself only for a rule it
+evaluates or that matches. The heads are kept by phase number, so the
+phase's lookup is an index, not a hash. Nothing in the layout depends on
+the ruleset beyond the order it runs in.
+
+Simulated misses a transaction (`crs_transaction`, preset, portable;
+the difference of 20 and 60 transactions; Zen 3: L1D 32K 8-way, L2 512K;
+Ice Lake: L1D 48K, L2 1.25M; Zen 4: L2 1M; Neoverse N2: L1D 64K, L2 1M):
+
+| Request | Zen 3 L1D | Zen 3 L2 | Ice Lake L1D | Zen 4 L1D | N2 L1D |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `wc_get` | 6,009 → 5,088 | 1,950 → 1,149 | 5,648 → 4,684 | 6,088 → 4,999 | 5,455 → 4,394 |
+| JSON POST (profile) | 7,523 → 6,388 | 3,337 → 2,014 | 6,850 → 5,528 | 7,630 → 6,439 | 6,392 → 5,253 |
+| `wc_json` | 5,913 → 4,656 | 2,146 → 1,042 | 5,559 → 4,327 | 5,885 → 4,674 | 5,435 → 4,173 |
+| GET with a query (profile) | 6,186 → 5,233 | 1,930 → 1,271 | 5,692 → 4,715 | 6,149 → 5,217 | 5,611 → 4,568 |
+
+L2 misses on Ice Lake, Zen 4 and N2 were 0–240 before and after (the
+bench runs transactions back to back; in the gateway, the HTTP work in
+between evicts more).
+
+Instructions per transaction (callgrind, median of three, as above):
+−0.4% to +0.1% on all eleven fixtures, within the run-to-run range
+(`wc_get` 366,863 → 366,816, JSON POST 738,414 → 737,931, `wc_json_2k`
+618,198 → 616,497); allocations unchanged. A first version that built
+the plan's view (`Planned`) for every rule cost 1.5% more instructions:
+the plan is now looked at only for the rules that get that far.
+
+Native, the gateway thread's user time a request (`alloc_per_request`,
+`scripts/profile/native-cpu.sh`, the gateway alone on a core, base and
+new alternating, 40,000 requests a round; medians):
+
+| Machine | WAF GET | WAF JSON |
+| --- | ---: | ---: |
+| Xeon 8370C (Ice Lake, rig 2), 13 rounds | 85.75 → 82.75 µs (−3.5%) | 99.75 → 98.00 µs (−1.8%) |
+| EPYC 9V74 (Zen 4, D4as_v5), 5 rounds | 95.50 → 92.25 µs (−3.4%) | 107.25 → 105.25 µs (−1.9%) |
+| EPYC 7763 (Zen 3, D4as_v4), 12 rounds | 106.00 → 105.88 µs (−0.1%) | 117.38 → 115.12 µs (−1.9%) |
+
+On Zen 3 the GET is unchanged where the simulator counted 800 fewer L2
+misses, probably because the old layout's lines were read in rule order
+too, which a hardware prefetcher can follow and callgrind does not
+model; the JSON POST, with more rules evaluated between them, gains
+there as elsewhere.
+
+The verdicts: wafi-modsec's tests (also `WAFI_SIMD=portable`), the CRS
+corpus and `passing_over_targets_changes_no_outcome_on_the_corpus`,
+which compares every outcome with the gates on and off.
+What is left: the literal search's DFA (`ValueCache::mark`, 180–320 of
+Zen 3's L2 misses a request, its transitions by state), the evaluated
+rules' own fields (`evaluate_rule` reads `rule.variables`, the
+transformations and the plan's targets and slots), and `memcpy` of
+values on the JSON path.

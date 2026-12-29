@@ -1014,7 +1014,9 @@ What it says:
   misses a request). A denser layout of what the rule loop reads (hot
   fields of each rule together, in rule order) is the data-layout step;
   a SIMD literal prefilter (Teddy) would save instructions in `mark`
-  (8–15k a request, 2–4%), not cache misses.
+  (8–15k a request, 2–4%), not cache misses. The layout step is done
+  since (`PhaseHeads`: docs/component-results.md, the WAF engine's
+  seventh round).
 - **Atomics are 110–240 a request**, about 20 cycles each uncontended:
   5–8% of a plain or HTTP/2 request's cycles, 1% of a WAF request's. The
   largest groups: `bytes::Bytes` reference counts (`shared_drop`,

@@ -84,6 +84,15 @@ impl Gate {
         }
     }
 
+    /// Whether no value of the target can match, going by the presence and
+    /// widths of the request's collections, for a rule whose operator needs
+    /// values of the lengths `shortest` ([`TooShort::shortest`]).
+    #[inline]
+    pub(super) fn rules_out(&self, shortest: &[u16; 4], widths: &Widths) -> bool {
+        self.presence & widths.present == 0
+            || self.widths != 0 && widths.all_too_short(self.widths, shortest)
+    }
+
     /// Whether the values' summary may pass over the target.
     #[inline]
     pub(super) fn by_summary(&self) -> bool {
@@ -319,9 +328,9 @@ pub(super) struct TooShort {
     dotted: usize,
     alphanumeric: usize,
     /// For each [`Alphabet`], by its number, the length below which no value
-    /// of a collection written in it can match ([`rules_out_all`]
-    /// (Self::rules_out_all)).
-    shortest: [usize; 4],
+    /// of a collection written in it can match, at most `u16::MAX`: a shorter
+    /// bound rules out less, and keeps a rule's [`RuleHead`] small.
+    shortest: [u16; 4],
 }
 
 impl TooShort {
@@ -347,10 +356,11 @@ impl TooShort {
     }
 
     fn new(token: usize, dotted: usize, alphanumeric: usize) -> Self {
+        let bound = |length: usize| u16::try_from(length).unwrap_or(u16::MAX);
         let mut shortest = [0; 4];
-        shortest[Alphabet::Alphanumeric as usize] = token.max(dotted).max(alphanumeric);
-        shortest[Alphabet::Dotted as usize] = token.max(dotted);
-        shortest[Alphabet::Token as usize] = token;
+        shortest[Alphabet::Alphanumeric as usize] = bound(token.max(dotted).max(alphanumeric));
+        shortest[Alphabet::Dotted as usize] = bound(token.max(dotted));
+        shortest[Alphabet::Token as usize] = bound(token);
         shortest[Alphabet::Any as usize] = 0;
         Self {
             token,
@@ -358,12 +368,6 @@ impl TooShort {
             alphanumeric,
             shortest,
         }
-    }
-
-    /// Whether no value of a collection as wide as `width` can match.
-    #[inline]
-    fn rules_out_all(&self, width: Width) -> bool {
-        width.longest < self.shortest[width.alphabet as usize]
     }
 
     fn of(rule: &CompiledRule) -> Option<Self> {
@@ -491,42 +495,20 @@ impl RulePlan {
         }
     }
 
-    /// Whether presence or width rules out every target before evaluation.
-    pub(super) fn rules_out_rule(&self, widths: &Widths) -> bool {
-        self.possible_sources & widths.present == 0
-            || (self.all_width_sources != 0
-                && self
-                    .too_short
-                    .as_ref()
-                    .is_some_and(|bounds| widths.all_too_short(self.all_width_sources, bounds)))
-    }
-
     /// Whether no value of the target at `position` can match, going by the
     /// presence and widths of the request's collections.
     #[cfg(test)]
     pub(super) fn rules_out_target(&self, position: usize, widths: &Widths) -> bool {
         self.gates
             .get(position)
-            .is_some_and(|gate| self.rules_out_gate(gate, widths))
+            .is_some_and(|gate| gate.rules_out(&self.shortest(), widths))
     }
 
-    /// Whether no value of the target whose gate is `gate` can match, going
-    /// by the presence and widths of the request's collections.
-    #[inline]
-    pub(super) fn rules_out_gate(&self, gate: &Gate, widths: &Widths) -> bool {
-        if gate.presence & widths.present == 0 {
-            return true;
-        }
-        let Some(bounds) = &self.too_short else {
-            return false;
-        };
-        gate.widths != 0 && widths.all_too_short(gate.widths, bounds)
-    }
-
-    /// What can rule out each target, in rule order.
-    #[inline]
-    pub(super) fn gates(&self) -> &[Gate] {
-        &self.gates
+    /// [`TooShort::shortest`], or no bound at all.
+    fn shortest(&self) -> [u16; 4] {
+        self.too_short
+            .as_ref()
+            .map_or([0; 4], |bounds| bounds.shortest)
     }
 
     /// The comparison of the shared TX default of initial state `state`.
@@ -538,6 +520,255 @@ impl RulePlan {
     /// The plan of the target at `position` in the rule.
     pub(super) fn target(&self, position: usize) -> &TargetPlan {
         self.targets.get(position).unwrap_or(&TargetPlan::Resolver)
+    }
+}
+
+/// What the loop over a phase's rules reads of every rule before it
+/// evaluates one, for each rule in the order the phase runs them: the
+/// rules' heads, 32 bytes each, and their gates, one after the other. A
+/// transaction streams through these instead of visiting each rule's
+/// [`CompiledRule`] and [`RulePlan`], which it reads only for a rule it
+/// evaluates or that matches. Built when the plans are final.
+pub(super) struct PhaseHeads {
+    heads: Vec<RuleHead>,
+    gates: Vec<Gate>,
+    /// What removes a rule, read only for a transaction whose `ctl:`s remove
+    /// rules or targets.
+    keys: Vec<RuleKey>,
+}
+
+/// A rule's plan, with its head and gates in [`PhaseHeads`].
+#[derive(Clone, Copy)]
+pub(super) struct Planned<'a> {
+    pub(super) plan: &'a RulePlan,
+    pub(super) head: &'a RuleHead,
+    pub(super) gates: &'a [Gate],
+}
+
+/// One rule's [`PhaseHeads`] entry.
+#[derive(Clone, Copy)]
+pub(super) struct RuleHead {
+    /// [`RulePlan`]'s `possible_sources`, or every source without a plan.
+    possible_sources: u64,
+    /// [`TooShort::shortest`], zero without bounds.
+    shortest: [u16; 4],
+    /// The rule's gates in [`PhaseHeads::gates`], from and to.
+    gates: u32,
+    gates_end: u32,
+    /// The rule's preset, with [`PRESET`].
+    preset: u16,
+    flags: u16,
+    all_width_sources: u8,
+}
+
+/// The rule has a plan.
+const PLANNED: u16 = 1;
+/// [`RulePlan::passable`].
+const PASSABLE: u16 = 1 << 1;
+/// The plan has a shared comparison for some initial state.
+const SHARED: u16 = 1 << 2;
+/// `CompiledRule::is_chain`.
+const CHAIN: u16 = 1 << 3;
+/// A link follows the rule (`CompiledRule::chain_next`).
+const LINKED: u16 = 1 << 4;
+/// The rule's actions include `capture`.
+const CAPTURE: u16 = 1 << 5;
+/// `CompiledRule::operand_has_macro`.
+const MACRO: u16 = 1 << 6;
+/// The operator has effects of its own (`@restPath`, `@geoLookup`).
+const EFFECTS: u16 = 1 << 7;
+/// The rule belongs to a preset (`CompiledRule::preset`).
+const PRESET: u16 = 1 << 8;
+
+/// What `ctl:ruleRemoveById` and `ctl:ruleRemoveByTag` check of a rule first.
+#[derive(Clone, Copy)]
+pub(super) struct RuleKey {
+    pub(super) id_number: Option<u64>,
+    pub(super) tag_bloom: u64,
+}
+
+impl PhaseHeads {
+    /// The heads of no rules.
+    pub(super) const EMPTY: Self = Self {
+        heads: Vec::new(),
+        gates: Vec::new(),
+        keys: Vec::new(),
+    };
+
+    /// The heads of `rules`, whose plans by position are `plans`: a rule
+    /// past its end has none.
+    pub(super) fn new(rules: &[CompiledRule], plans: &[RulePlan]) -> Self {
+        use crate::parser::{Action, DataAction};
+        let mut heads = Vec::with_capacity(rules.len());
+        let mut gates = Vec::new();
+        let mut keys = Vec::with_capacity(rules.len());
+        for (index, rule) in rules.iter().enumerate() {
+            let plan = plans.get(index);
+            let mut flags = 0;
+            let mut set = |flag, on: bool| {
+                if on {
+                    flags |= flag;
+                }
+            };
+            set(PLANNED, plan.is_some());
+            set(PASSABLE, plan.is_some_and(|plan| plan.passable));
+            set(
+                SHARED,
+                plan.is_some_and(|plan| !plan.shared_comparisons.is_empty()),
+            );
+            set(CHAIN, rule.is_chain);
+            set(LINKED, rule.chain_next.is_some());
+            set(
+                CAPTURE,
+                rule.actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Data(DataAction::Capture))),
+            );
+            set(MACRO, rule.operand_has_macro);
+            set(
+                EFFECTS,
+                matches!(
+                    rule.operator_spec.name,
+                    OperatorName::RestPath | OperatorName::GeoLookup
+                ),
+            );
+            set(PRESET, rule.preset.is_some());
+            let start = gates.len();
+            if let Some(plan) = plan {
+                gates.extend_from_slice(&plan.gates);
+            }
+            heads.push(RuleHead {
+                possible_sources: plan.map_or(u64::MAX, |plan| plan.possible_sources),
+                shortest: plan.map_or([0; 4], RulePlan::shortest),
+                gates: u32::try_from(start).expect("gates of a phase"),
+                gates_end: u32::try_from(gates.len()).expect("gates of a phase"),
+                preset: rule.preset.unwrap_or(0),
+                flags,
+                all_width_sources: plan.map_or(0, |plan| plan.all_width_sources),
+            });
+            keys.push(RuleKey {
+                id_number: rule.id_number,
+                tag_bloom: rule.tag_bloom,
+            });
+        }
+        Self { heads, gates, keys }
+    }
+
+    /// The head of the rule at `index`.
+    #[inline]
+    pub(super) fn head(&self, index: usize) -> &RuleHead {
+        &self.heads[index]
+    }
+
+    /// What removes the rule at `index`.
+    #[inline]
+    pub(super) fn key(&self, index: usize) -> &RuleKey {
+        &self.keys[index]
+    }
+
+    /// The gates of the rule whose head is `head`, in rule order.
+    #[inline]
+    pub(super) fn gates(&self, head: &RuleHead) -> &[Gate] {
+        &self.gates[head.gates as usize..head.gates_end as usize]
+    }
+
+    /// Whether a link follows the rule at `index`.
+    #[inline]
+    pub(super) fn linked(&self, index: usize) -> bool {
+        self.heads[index].flags & LINKED != 0
+    }
+
+    /// The plan of the rule at `index`, among `plans`, with its head and
+    /// gates, if it has one.
+    #[inline]
+    pub(super) fn planned<'a>(
+        &'a self,
+        plans: &'a [RulePlan],
+        index: usize,
+    ) -> Option<Planned<'a>> {
+        let head = &self.heads[index];
+        head.planned().then(|| Planned {
+            plan: &plans[index],
+            head,
+            gates: self.gates(head),
+        })
+    }
+}
+
+impl RuleHead {
+    #[inline]
+    fn has(&self, flag: u16) -> bool {
+        self.flags & flag != 0
+    }
+
+    /// Whether the rule has a plan.
+    #[inline]
+    pub(super) fn planned(&self) -> bool {
+        self.has(PLANNED)
+    }
+
+    /// [`RulePlan::passable`].
+    #[inline]
+    pub(super) fn passable(&self) -> bool {
+        self.has(PASSABLE)
+    }
+
+    /// Whether the plan holds a shared comparison for some initial state.
+    #[inline]
+    pub(super) fn shares(&self) -> bool {
+        self.has(SHARED)
+    }
+
+    /// `CompiledRule::is_chain`.
+    #[inline]
+    pub(super) fn is_chain(&self) -> bool {
+        self.has(CHAIN)
+    }
+
+    /// Whether a link follows the rule (`CompiledRule::chain_next`).
+    #[inline]
+    pub(super) fn linked(&self) -> bool {
+        self.has(LINKED)
+    }
+
+    /// Whether the rule's actions include `capture`.
+    #[inline]
+    pub(super) fn captures(&self) -> bool {
+        self.has(CAPTURE)
+    }
+
+    /// `CompiledRule::operand_has_macro`.
+    #[inline]
+    pub(super) fn operand_has_macro(&self) -> bool {
+        self.has(MACRO)
+    }
+
+    /// Whether the operator has effects of its own (`@restPath`,
+    /// `@geoLookup`).
+    #[inline]
+    pub(super) fn operator_effects(&self) -> bool {
+        self.has(EFFECTS)
+    }
+
+    /// `CompiledRule::preset`.
+    #[inline]
+    pub(super) fn preset(&self) -> Option<u16> {
+        self.has(PRESET).then_some(self.preset)
+    }
+
+    /// Whether presence or width rules out every target before evaluation.
+    #[inline]
+    pub(super) fn rules_out_rule(&self, widths: &Widths) -> bool {
+        self.possible_sources & widths.present == 0
+            || self.all_width_sources != 0
+                && widths.all_too_short(self.all_width_sources, &self.shortest)
+    }
+
+    /// Whether no value of the target whose gate is `gate` can match, going
+    /// by the presence and widths of the request's collections.
+    #[inline]
+    pub(super) fn rules_out_gate(&self, gate: &Gate, widths: &Widths) -> bool {
+        gate.rules_out(&self.shortest, widths)
     }
 }
 
@@ -765,11 +996,12 @@ pub(super) fn set_target_gates(on: bool) {
 }
 
 impl Widths {
-    /// Check only the collections selected by the mask.
-    fn all_too_short(&self, mut mask: u8, bounds: &TooShort) -> bool {
+    /// Whether no value of the collections selected by the mask can match,
+    /// by the lengths below which none can ([`TooShort::shortest`]).
+    fn all_too_short(&self, mut mask: u8, shortest: &[u16; 4]) -> bool {
         while mask != 0 {
-            let index = mask.trailing_zeros() as usize;
-            if !bounds.rules_out_all(self.collections[index]) {
+            let width = self.collections[mask.trailing_zeros() as usize];
+            if width.longest >= usize::from(shortest[width.alphabet as usize]) {
                 return false;
             }
             mask &= mask - 1;

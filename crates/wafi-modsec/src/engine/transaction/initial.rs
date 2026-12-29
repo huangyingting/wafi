@@ -36,6 +36,7 @@ use crate::actions::{DisruptiveOutcome, FlowOutcome, SetVarOperation};
 use crate::engine::control::{CtlDirective, TransactionControls};
 use crate::engine::operand_macro;
 use crate::engine::phase::Phase;
+use crate::engine::plan::PhaseHeads;
 use crate::engine::ruleset::CompiledRule;
 use crate::engine::values::ValueCache;
 use crate::parser::{OperatorName, VariableName};
@@ -92,6 +93,8 @@ impl InitialState {
         let mut controls = Vec::new();
         let mut matches = Vec::new();
         let mut values = ValueCache::default();
+        // The rules run here without plans.
+        let heads = PhaseHeads::new(rules, &[]);
         let mine = |rule: &CompiledRule| rule.preset.is_none() || rule.preset == preset;
         let mut index = 0;
         while let Some(rule) = rules.get(index) {
@@ -119,8 +122,8 @@ impl InitialState {
                 && scratch.controls.removes_rule(
                     rule.id_number,
                     rule.tag_bloom,
-                    rule.tags(),
-                    rule.metadata.msg.as_deref(),
+                    || rule.tags(),
+                    || rule.metadata.msg.as_deref(),
                 );
             // A rule that does not match does nothing, whatever its actions.
             matches.clear();
@@ -146,6 +149,7 @@ impl InitialState {
                 .run_rules_from(
                     &rules[..index + 1],
                     &[],
+                    &heads,
                     index,
                     Phase::RequestHeaders,
                     &mut open_record,
@@ -336,7 +340,7 @@ fn independent(chain: &[CompiledRule], later: &[CompiledRule], preset: Option<u1
             .filter(|rule| decides_on_tx(rule))
             .any(|rule| {
                 let msg = rule.metadata.msg.as_deref();
-                removals.removes_rule(rule.id_number, rule.tag_bloom, rule.tags(), msg)
+                removals.removes_rule(rule.id_number, rule.tag_bloom, || rule.tags(), || msg)
                     || removals.removes_targets()
                         && (removals.has_target_removals(rule.id.as_deref())
                             || removals.has_tag_target_removals(rule.tags())

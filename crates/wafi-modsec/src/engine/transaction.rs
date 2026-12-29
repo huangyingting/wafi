@@ -16,7 +16,7 @@ use super::control::{CtlDirective, TransactionControls};
 use super::intervention::{Intervention, RuleMessage};
 use super::operand_macro::{self, OperandMacro};
 use super::phase::Phase;
-use super::plan::{RulePlan, TargetPlan, Widths};
+use super::plan::{PhaseHeads, Planned, RulePlan, TargetPlan, Widths};
 use super::ruleset::{CompiledRule, CompiledRuleset, RuleEngineMode};
 use super::scoring::ANOMALY_SCORE;
 use super::values::ValueCache;
@@ -25,7 +25,7 @@ use crate::actions::{
 };
 use crate::error::Result;
 use crate::operators::{compile_operator, Operator};
-use crate::parser::{Action, DataAction, DisruptiveAction, OperatorSpec, VariableSpec};
+use crate::parser::{Action, DisruptiveAction, OperatorSpec, VariableSpec};
 use crate::transformations::TransformationPipeline;
 use crate::variables::{
     since_epoch, Collection, MutableCollection, RequestData, ResolvedName, ResponseData,
@@ -1104,6 +1104,7 @@ impl Transaction {
         let ruleset = Arc::clone(&self.ruleset);
         let rules = ruleset.rules_for_phase(phase);
         let plans = ruleset.plans_for_phase(phase);
+        let heads = ruleset.heads_for_phase(phase);
         self.widths = Widths::of(&self.request);
 
         // The leading rules of phase 1 that read only TX leave the same state
@@ -1119,13 +1120,24 @@ impl Transaction {
         if let Some((generation, slots)) = ruleset.cross_cache() {
             values.start_cross(generation, slots);
         }
-        let result = self.run_rules_from(rules, plans, 0, phase, open_record, &mut values, initial);
+        let result = self.run_rules_from(
+            rules,
+            plans,
+            heads,
+            0,
+            phase,
+            open_record,
+            &mut values,
+            initial,
+        );
         values.give_back();
         result
     }
 
     /// Run `rules`, the rules of `phase`, from the one at `start`. `plans`
-    /// holds their plans by position; a rule past its end runs without one.
+    /// holds their plans by position, and `heads` what the loop reads of
+    /// each rule (one per rule; a rule whose head has no plan runs without
+    /// one).
     ///
     /// `initial`, the state prepared for phase 1, stands for the prepared
     /// rules: each run of them is taken over where it begins, instead of
@@ -1135,6 +1147,7 @@ impl Transaction {
         &mut self,
         rules: &[CompiledRule],
         plans: &[RulePlan],
+        heads: &PhaseHeads,
         start: usize,
         phase: Phase,
         open_record: &mut Option<OpenRecord>,
@@ -1176,7 +1189,7 @@ impl Transaction {
             if skip_count > 0 {
                 skip_count -= 1;
                 idx += 1;
-                while idx < rules.len() && rules[idx - 1].chain_next.is_some() {
+                while idx < rules.len() && heads.linked(idx - 1) {
                     idx += 1;
                 }
                 continue;
@@ -1217,6 +1230,7 @@ impl Transaction {
             }
 
             let rule = &rules[idx];
+            let head = heads.head(idx);
 
             // ctl:ruleRemoveById or ctl:ruleRemoveByTag excluded this rule for
             // this transaction. Skip it as though it were not in the ruleset --
@@ -1226,24 +1240,26 @@ impl Transaction {
             // rule of another preset (super::ruleset::PRESET_TAG) is not in
             // this transaction's rules either.
             if !chain_state.in_chain
-                && (rule
-                    .preset
+                && (head
+                    .preset()
                     .is_some_and(|preset| usize::from(preset) + 1 != self.state)
-                    || self.controls.removes_rules()
-                        && self.controls.removes_rule(
-                            rule.id_number,
-                            rule.tag_bloom,
-                            rule.tags(),
-                            rule.metadata.msg.as_deref(),
-                        ))
+                    || self.controls.removes_rules() && {
+                        let key = heads.key(idx);
+                        self.controls.removes_rule(
+                            key.id_number,
+                            key.tag_bloom,
+                            || rule.tags(),
+                            || rule.metadata.msg.as_deref(),
+                        )
+                    })
             {
-                if rule.is_chain {
+                if head.is_chain() {
                     chain_state.reset();
                     pending_chain_links.clear();
                     pending_chain_data.clear();
                     open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
                     idx += 1;
-                    while idx < rules.len() && rules[idx - 1].chain_next.is_some() {
+                    while idx < rules.len() && heads.linked(idx - 1) {
                         idx += 1;
                     }
                     continue;
@@ -1253,7 +1269,7 @@ impl Transaction {
             }
 
             // Handle chain continuation
-            if chain_state.in_chain && !rule.is_chain && rule.chain_next.is_none() {
+            if chain_state.in_chain && !head.is_chain() && !head.linked() {
                 // End of chain, check if previous rules in chain matched
                 if !chain_state.chain_matched {
                     chain_state.reset();
@@ -1264,9 +1280,12 @@ impl Transaction {
             }
 
             // Evaluate rule
-            let plan = plans.get(idx);
-            let comparison = plan
-                .and_then(|plan| plan.shared_comparison(self.state))
+            // The plan is read only for a rule that has a shared comparison
+            // or that its head does not rule out.
+            let comparison = head
+                .shares()
+                .then(|| plans[idx].shared_comparison(self.state))
+                .flatten()
                 .filter(|comparison| {
                     !chain_state.in_chain
                         && self
@@ -1277,31 +1296,34 @@ impl Transaction {
                             })
                         && !(self.controls.removes_targets()
                             && (self.controls.has_target_removals(rule.id.as_deref())
-                                || self.controls.may_remove_targets_by_tag(rule.tag_bloom)
+                                || self
+                                    .controls
+                                    .may_remove_targets_by_tag(heads.key(idx).tag_bloom)
                                     && self.controls.has_tag_target_removals(rule.tags())
                                 || self
                                     .controls
                                     .has_msg_target_removals(rule.metadata.msg.as_deref())))
                 });
-            if comparison.is_none() && !plan.is_some_and(|plan| plan.rules_out_rule(&self.widths)) {
+            if comparison.is_none() && !(head.planned() && head.rules_out_rule(&self.widths)) {
                 // A rule none of whose targets can matter, by its gates, is
                 // passed over before anything is set up for it, if it leaves
                 // nothing behind (`RulePlan::passable`): what the steps
                 // after the evaluation do for a rule that did not match.
                 // Otherwise the evaluation starts at the first target that
                 // may matter.
+                let planned = heads.planned(plans, idx);
                 let mut first = None;
-                if let Some(plan) = plan
-                    .filter(|plan| plan.passable && !chain_state.in_chain && !self.widths.ungated)
-                {
-                    first = self.first_target(rule, plan, values);
+                if let Some(planned) = planned.filter(|planned| {
+                    planned.head.passable() && !chain_state.in_chain && !self.widths.ungated
+                }) {
+                    first = self.first_target(rule, &planned, values);
                     if first.is_none() {
-                        if rule.is_chain {
+                        if head.is_chain() {
                             chain_state.reset();
                             pending_chain_links.clear();
                             pending_chain_data.clear();
                             open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
-                            while idx < rules.len() && rules[idx].chain_next.is_some() {
+                            while idx < rules.len() && heads.linked(idx) {
                                 idx += 1;
                             }
                         }
@@ -1311,7 +1333,7 @@ impl Transaction {
                 }
                 // `%{rule.*}` in the operator's argument names this rule; a
                 // match records the acting rule itself (below).
-                if rule.operand_has_macro {
+                if head.operand_has_macro() {
                     self.running_rule = Some(RuleAt { phase, index: idx });
                 }
                 // A link's exclusions are its starter's.
@@ -1319,14 +1341,11 @@ impl Transaction {
                     Some(start) if chain_state.in_chain => &rules[start],
                     _ => rule,
                 };
-                self.evaluate_rule(rule, owner, plan, first, &mut matches, values)?;
-                if matches!(
-                    rule.operator_spec.name,
-                    crate::parser::OperatorName::RestPath | crate::parser::OperatorName::GeoLookup
-                ) {
+                self.evaluate_rule(rule, owner, planned.as_ref(), first, &mut matches, values)?;
+                if head.operator_effects() {
                     self.store_effects(values);
                 }
-                if rule.operand_has_macro && self.vars.regex_error.get() {
+                if head.operand_has_macro() && self.vars.regex_error.get() {
                     self.tx.set_str("MSC_PCRE_ERROR", "1".to_string());
                 }
                 // A backtracking search that stopped without an answer (v3's
@@ -1363,10 +1382,7 @@ impl Transaction {
 
                 // What a match does was worked out when the rules loaded.
                 let on_match = &rule.on_match;
-                let capture = rule
-                    .actions
-                    .iter()
-                    .any(|a| matches!(a, Action::Data(DataAction::Capture)));
+                let capture = head.captures();
                 let link_rule_id = rule.id.as_deref().or_else(|| {
                     pending_chain_links
                         .first()
@@ -1476,15 +1492,19 @@ impl Transaction {
                     if !on_match.collection_ops.is_empty() {
                         self.name_collections(&on_match.collection_ops);
                     }
-                    let setvars = plan.map_or(&[][..], |plan| &plan.setvars);
+                    let setvars = if head.planned() {
+                        &plans[idx].setvars[..]
+                    } else {
+                        &[]
+                    };
                     for (n, op) in on_match.setvar_ops.iter().enumerate() {
                         self.apply_setvar(op, setvars.get(n), link_rule_id);
                     }
                     captures = m.captures;
                 }
 
-                if rule.is_chain {
-                    if rule.chain_next.is_some() {
+                if head.is_chain() {
+                    if head.linked() {
                         // A link that expects more links after it. Hold the
                         // starter's remaining actions: nothing else may fire until
                         // the whole chain has matched. The starter's id is held
@@ -1545,9 +1565,11 @@ impl Transaction {
                 // An update's setvar runs once the rule has matched, before
                 // its message is expanded (`executeActionsAfterFullMatch`,
                 // `src/rule_with_actions.cc`).
-                let setvars = plans
-                    .get(acting_index)
-                    .map_or(&[][..], |plan| &plan.full_match_setvars);
+                let setvars = if heads.head(acting_index).planned() {
+                    &plans[acting_index].full_match_setvars[..]
+                } else {
+                    &[]
+                };
                 for (n, op) in acting_rule.full_match_setvars.iter().enumerate() {
                     self.apply_setvar(op, setvars.get(n), acting_rule.id.as_deref());
                 }
@@ -1704,12 +1726,12 @@ impl Transaction {
                 // whole cannot match: drop the starter's held actions and skip
                 // past the remaining links so they are never evaluated on
                 // their own.
-                if chain_state.in_chain || rule.is_chain {
+                if chain_state.in_chain || head.is_chain() {
                     chain_state.reset();
                     pending_chain_links.clear();
                     pending_chain_data.clear();
                     open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
-                    while idx < rules.len() && rules[idx].chain_next.is_some() {
+                    while idx < rules.len() && heads.linked(idx) {
                         idx += 1;
                     }
                     idx += 1;
@@ -1718,7 +1740,7 @@ impl Transaction {
             }
 
             // End chain if this is the last rule in chain
-            if chain_state.in_chain && !rule.is_chain {
+            if chain_state.in_chain && !head.is_chain() {
                 chain_state.end_chain();
             }
 
@@ -1738,7 +1760,7 @@ impl Transaction {
         &self,
         rule: &CompiledRule,
         owner: &CompiledRule,
-        plan: Option<&RulePlan>,
+        planned: Option<&Planned<'_>>,
         first: Option<usize>,
         matches: &mut Vec<RuleMatch>,
         values: &mut ValueCache,
@@ -1769,9 +1791,10 @@ impl Transaction {
         // is asked what the loop below asks of it (`rules_out_by_gate`), at
         // the same point: no value of the rule was visited before.
         // `first` when the caller found it already.
-        let first = match (first, plan.filter(|_| !self.widths.ungated)) {
+        let plan = planned.map(|planned| planned.plan);
+        let first = match (first, planned.filter(|_| !self.widths.ungated)) {
             (Some(first), _) => first,
-            (None, Some(plan)) => match self.first_target(rule, plan, values) {
+            (None, Some(planned)) => match self.first_target(rule, planned, values) {
                 Some(first) => first,
                 None => return Ok(()),
             },
@@ -2174,10 +2197,11 @@ impl Transaction {
             // them (super::cross), or by what the values hold together. The
             // first target that may matter was found above.
             if position > first
-                && plan.is_some_and(|plan| {
-                    plan.gates()
+                && planned.is_some_and(|planned| {
+                    planned
+                        .gates
                         .get(position)
-                        .is_some_and(|gate| self.rules_out_by_gate(rule, plan, gate, values))
+                        .is_some_and(|gate| self.rules_out_by_gate(rule, planned, gate, values))
                 })
             {
                 continue;
@@ -2259,14 +2283,14 @@ impl Transaction {
     fn rules_out_by_gate(
         &self,
         rule: &CompiledRule,
-        plan: &RulePlan,
+        planned: &Planned<'_>,
         gate: &super::plan::Gate,
         values: &mut ValueCache,
     ) -> bool {
-        plan.rules_out_gate(gate, &self.widths)
+        planned.head.rules_out_gate(gate, &self.widths)
             || !self.widths.ungated
                 && gate.by_misses()
-                && self.rules_out_by_values(rule, plan, gate, values)
+                && self.rules_out_by_values(rule, planned.plan, gate, values)
     }
 
     /// The first target of `rule` that may matter, by its gates.
@@ -2274,12 +2298,13 @@ impl Transaction {
     fn first_target(
         &self,
         rule: &CompiledRule,
-        plan: &RulePlan,
+        planned: &Planned<'_>,
         values: &mut ValueCache,
     ) -> Option<usize> {
-        plan.gates()
+        planned
+            .gates
             .iter()
-            .position(|gate| !self.rules_out_by_gate(rule, plan, gate, values))
+            .position(|gate| !self.rules_out_by_gate(rule, planned, gate, values))
     }
 
     /// [`rules_out_by_gate`](Self::rules_out_by_gate), by what the phase
