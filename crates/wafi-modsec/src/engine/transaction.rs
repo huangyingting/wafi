@@ -2313,7 +2313,9 @@ impl Transaction {
     /// it: the request's in phase 1, the response's up to phase 3.
     fn apply_control(&mut self, directive: CtlDirective) {
         let too_late = match directive {
-            CtlDirective::RequestBodyLimit(_) => self.phase > Phase::RequestHeaders,
+            CtlDirective::RequestBodyAccess(_)
+            | CtlDirective::RequestBodyLimit(_)
+            | CtlDirective::RequestBodyProcessor(_) => self.phase > Phase::RequestHeaders,
             CtlDirective::ResponseBodyAccess(_)
             | CtlDirective::ResponseBodyLimit(_)
             | CtlDirective::ResponseBodyProcessor(_) => self.phase > Phase::ResponseHeaders,
