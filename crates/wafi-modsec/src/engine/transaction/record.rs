@@ -139,6 +139,19 @@ impl<R: Record> Records<R> {
     }
 }
 
+/// What of its value a match hit, as [`MatchedData::matched_portion`]
+/// reports it.
+#[derive(Debug, Clone)]
+pub(in crate::engine) enum Portion {
+    /// Nothing the operator reported.
+    None,
+    /// The whole value (a comparison, `@rx ^.*$`): copied only if the
+    /// records are read.
+    Value,
+    /// Part of it.
+    Part(String),
+}
+
 /// What a rule matched, as [`MatchedData`] reports it, with the rule held by
 /// its position: its id is copied only if the records are read.
 #[derive(Debug, Clone)]
@@ -147,16 +160,21 @@ pub(in crate::engine) struct DataRecord {
     pub(super) rule: Option<RuleAt>,
     pub(super) variable: String,
     pub(super) value: String,
-    pub(super) matched_portion: Option<String>,
+    pub(super) matched_portion: Portion,
 }
 
 impl DataRecord {
     fn publish(self, ruleset: &CompiledRuleset) -> MatchedData {
+        let matched_portion = match self.matched_portion {
+            Portion::None => None,
+            Portion::Value => Some(self.value.clone()),
+            Portion::Part(portion) => Some(portion),
+        };
         MatchedData {
             rule_id: self.rule.and_then(|at| at.rule(ruleset)?.id.clone()),
             variable: self.variable,
             value: self.value,
-            matched_portion: self.matched_portion,
+            matched_portion,
         }
     }
 }
@@ -251,6 +269,12 @@ impl MatchDataLog {
         }
     }
 
+    /// Whether the records were read, so that one added now is published at
+    /// once, its variable and value still to be filled in (`get_mut`).
+    pub(super) fn is_published(&self) -> bool {
+        self.published.get().is_some()
+    }
+
     /// Whether the transaction recorded anything yet, of its own or shared.
     pub(super) fn is_empty(&mut self) -> bool {
         self.prefix_len == 0
@@ -308,6 +332,13 @@ impl MatchDataLog {
         ruleset: &CompiledRuleset,
     ) {
         let shared = range.start..range.end - usize::from(last_is_open && !range.is_empty());
+        if self.published.get().is_none() {
+            self.suffix
+                .get_mut()
+                .unwrap()
+                .prepared
+                .reserve(shared.len());
+        }
         for i in shared.clone() {
             self.push_shared(Shared::Initial(i), ruleset);
         }

@@ -384,17 +384,22 @@ made 297, of which the records of the rules a site's preset prepared made
 - a shared TX comparison that matched (the paranoia-level `@lt` rules of
   every CRS file) copied its variable and value for `MATCHED_VAR`; only a
   rule whose actions name a matched variable gets them now.
+- then, about 20 more: a match whose portion is its whole value (a
+  comparison, `@rx ^.*$`) keeps one text for both (`record::Portion`); a
+  `setvar` name a macro made (`tx.header_name_920450_%{tx.0}`, a header at
+  a time) goes to TX as it is instead of being copied; the shared records'
+  list is sized once.
 
 | Request | allocations | instructions |
 | --- | ---: | ---: |
-| GET with a query (profile) | 297 → 178 | 585,551 → 547,803 (−6.4%) |
-| 1.8 KB JSON POST (profile) | 843 → 723 | 2,073,722 → 2,039,263 (−1.7%) |
-| form POST (profile) | 308 → 189 | 512,941 → 477,988 (−6.8%) |
-| blocked SQL injection (profile) | 306 → 192 | 484,132 → 452,106 (−6.6%) |
-| `wc_get` | 309 → 190 | 513,027 → 476,913 (−7.0%) |
-| `wc_json_2k` | 612 → 492 | 1,478,372 → 1,443,458 (−2.4%) |
-| `wc_multipart` | 409 → 290 | 621,740 → 585,996 (−5.7%) |
-| `wc_xss` | 372 → 258 | 572,021 → 540,200 (−5.6%) |
+| GET with a query (profile) | 297 → 178 → 160 | 585,551 → 543,895 (−7.1%) |
+| 1.8 KB JSON POST (profile) | 843 → 723 → 704 | 2,073,722 → 2,034,135 (−1.9%) |
+| form POST (profile) | 308 → 189 → 172 | 512,941 → 473,136 (−7.8%) |
+| blocked SQL injection (profile) | 306 → 192 → 177 | 484,132 → 449,141 (−7.2%) |
+| `wc_get` | 309 → 190 → 170 | 513,027 → 472,727 (−7.9%) |
+| `wc_json_2k` | 612 → 492 → 471 | 1,478,372 → 1,439,692 (−2.6%) |
+| `wc_multipart` | 409 → 290 → 270 | 621,740 → 578,991 (−6.9%) |
+| `wc_xss` | 372 → 258 → 238 | 572,021 → 534,302 (−6.6%) |
 
 Through the gateway, the four changes of #134 together
 (`crates/wafi-gateway/examples/alloc_per_request.rs`, mimalloc, CRS 4.32
@@ -402,9 +407,10 @@ PL1): `waf-get` 329 → 210 allocations and 536,118 → 502,991 instructions
 per request (−6.2%, callgrind), `waf-json` 382 → 262 and 622,020 →
 566,878 (−8.9%).
 
-What is left of a GET's 178 (DHAT): `setvar`s with macros in the name or
-value (CRS 920450's `tx.header_name_920450_%{tx.0}`, one per header) and
-TX taking new keys, about 35; the variable, value and matched text of each
-match (about 40); the request's headers and arguments. A 2 KB JSON body adds
+What is left of a GET's 160 (DHAT): the texts `setvar` macros make (CRS
+920450's `tx.header_name_920450_%{tx.0}=/%{tx.0}/`, two per header) and TX
+keys, about 30; the variable name and value of each match and the text a
+regex matched (about 35); TX:0 and its key per capture; the request's
+headers and arguments. A 2 KB JSON body adds
 about 200 in the JSON reader (`wafi_inspect::model::json`) and 80 in
 transformations whose text the value cache then copies.

@@ -30,7 +30,7 @@
 //! preset and one for each preset, and each treats the other presets' rules
 //! as absent.
 
-use super::record::{DataRecord, MessageRecord, RuleAt};
+use super::record::{DataRecord, MessageRecord, Portion, RuleAt};
 use super::{OpenRecord, Transaction};
 use crate::actions::{DisruptiveOutcome, FlowOutcome, SetVarOperation};
 use crate::engine::control::{CtlDirective, TransactionControls};
@@ -181,6 +181,19 @@ impl InitialState {
             return None;
         }
         let (tx, capture_slots) = scratch.tx.into_shared();
+        let mut matched_data = scratch.matched_data.take_owned();
+        // The open last record's value is filled in later, by the
+        // transaction: a portion that is that value is copied now, so that
+        // the record reads the same however soon it is published.
+        if let (Some(OpenRecord::Recorded(at)), Some((_, value))) =
+            (open_record, scratch.matched_vars.first())
+        {
+            if let Some(record) = matched_data.get_mut(at) {
+                if matches!(record.matched_portion, Portion::Value) {
+                    record.matched_portion = Portion::Part(value.clone());
+                }
+            }
+        }
         Some(Self {
             segments,
             tx,
@@ -189,7 +202,7 @@ impl InitialState {
             matched_vars: scratch.matched_vars,
             messages: scratch.messages.into_pending(),
             captures: scratch.captures,
-            matched_data: scratch.matched_data.take_owned(),
+            matched_data,
             controls,
             prepared: count,
             open_record,

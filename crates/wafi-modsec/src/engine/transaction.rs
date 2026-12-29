@@ -9,7 +9,7 @@ mod initial;
 mod record;
 
 pub(super) use initial::InitialState;
-use record::{DataRecord, MatchDataLog, MessageRecord, Records, RuleAt};
+use record::{DataRecord, MatchDataLog, MessageRecord, Portion, Records, RuleAt};
 
 use super::chain::ChainState;
 use super::control::{CtlDirective, TransactionControls};
@@ -116,7 +116,7 @@ pub struct Transaction {
 struct MatchedVariable {
     name: String,
     value: String,
-    portion: Option<String>,
+    portion: Portion,
 }
 
 /// What an operator that stores into the transaction found, kept until
@@ -1364,9 +1364,21 @@ impl Transaction {
                 // Every other action waits for the whole chain. A continuation
                 // link has no id; its effects belong to the chain's starter.
                 for (n, m) in matches.drain(..).enumerate() {
+                    // What the match hit, for TX:0.
                     let mut whole = None;
                     if let Some(var) = m.matched_variable {
-                        whole = var.portion;
+                        // The record keeps the first match's portion; TX:0
+                        // takes the text, a copy only of one the record keeps.
+                        let (portion, hit) = match (var.portion, capture) {
+                            (portion, false) => (portion, None),
+                            (Portion::Value, true) => (Portion::Value, Some(var.value.clone())),
+                            (Portion::Part(part), true) if n == 0 => {
+                                (Portion::Part(part.clone()), Some(part))
+                            }
+                            (Portion::Part(part), true) => (Portion::None, Some(part)),
+                            (Portion::None, true) => (Portion::None, None),
+                        };
+                        whole = hit;
                         // The audit record keeps the first match only: one
                         // entry per rule, however many values it hit. A rule's
                         // or a chain starter's variable and value stay in
@@ -1387,7 +1399,14 @@ impl Transaction {
                                 } else {
                                     String::new()
                                 },
-                                matched_portion: if capture { whole.clone() } else { whole.take() },
+                                // Records read already publish this one
+                                // now, before its value is filled in.
+                                matched_portion: match portion {
+                                    Portion::Value if !link && self.matched_data.is_published() => {
+                                        Portion::Part(var.value.clone())
+                                    }
+                                    portion => portion,
+                                },
                             };
                             if link {
                                 pending_chain_data.push(entry);
@@ -1819,15 +1838,21 @@ impl Transaction {
             let mut record = |transformed: &str, result: crate::operators::OperatorResult| {
                 let hit = result.matched != rule.operator_negated;
                 if hit {
+                    // ModSecurity's MATCHED_VAR is the *variable's* value,
+                    // not the portion the operator hit. The portion is
+                    // reported separately, since an audit log wants both:
+                    // the value to judge the match, the portion to see
+                    // what triggered it. A portion that is the whole value
+                    // (a comparison, `@rx ^.*$`) is that text, made once.
+                    let (value, portion) = match result.matched_value {
+                        Some(portion) if portion == transformed => (portion, Portion::Value),
+                        Some(portion) => (transformed.to_owned(), Portion::Part(portion)),
+                        None => (transformed.to_owned(), Portion::None),
+                    };
                     let matched = MatchedVariable {
                         name: name.rendered(),
-                        // ModSecurity's MATCHED_VAR is the *variable's* value,
-                        // not the portion the operator hit. The portion is
-                        // reported separately, since an audit log wants both:
-                        // the value to judge the match, the portion to see
-                        // what triggered it.
-                        value: transformed.to_owned(),
-                        portion: result.matched_value,
+                        value,
+                        portion,
                     };
                     matches.push(RuleMatch {
                         captures: result.captures,
@@ -2602,7 +2627,11 @@ impl Transaction {
         }
         // The rule's own text is copied only where TX has to own it.
         match change {
-            SetVarChange::Set(value) => self.tx.set_str(&name, value),
+            // A name a macro made is TX's to keep, not to copy.
+            SetVarChange::Set(value) => match name {
+                Cow::Owned(name) => self.tx.set(name, value),
+                Cow::Borrowed(name) => self.tx.set_str(name, value),
+            },
             SetVarChange::Increment(n) => self.tx.increment(&name, n),
             SetVarChange::Decrement(n) => self.tx.decrement(&name, n),
             SetVarChange::Delete => self.tx.delete(&name),

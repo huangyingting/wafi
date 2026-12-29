@@ -453,3 +453,56 @@ fn shared_comparisons_give_their_actions_the_matched_variable() {
         ]
     );
 }
+
+/// A match whose portion is the whole value (a comparison, `@streq`, a
+/// capture of all of it) reports that value as its portion, for a rule, a
+/// chain's starter and link, and TX:0, whether the records were read before
+/// the phase or not.
+#[test]
+fn a_portion_that_is_the_whole_value_is_reported_as_it() {
+    let rules = r#"
+        SecRuleEngine On
+        SecRule ARGS:a "@streq banana" "id:1,phase:2,pass,nolog,chain"
+            SecRule ARGS:b "@rx ^.*$" "capture,setvar:'tx.seen=%{tx.0}'"
+        SecRule &ARGS "@eq 2" "id:2,phase:2,pass,nolog"
+        SecRule ARGS "@rx ^(.*)o$" "id:3,phase:2,pass,nolog,capture,setvar:'tx.last=%{tx.0}/%{tx.1}'"
+    "#;
+    let expected = [
+        entry("1", "ARGS:a", "banana", Some("banana")),
+        entry("", "ARGS:b", "avocado", Some("avocado")),
+        entry("2", "ARGS", "2", Some("2")),
+        entry("3", "ARGS:b", "avocado", Some("avocado")),
+    ];
+    for read_first in [false, true] {
+        let mut tx = transaction(rules, "/?a=banana&b=avocado");
+        tx.process_request_headers().unwrap();
+        if read_first {
+            assert!(tx.matched_data().is_empty());
+        }
+        tx.process_request_body().unwrap();
+        let data: Vec<_> = tx
+            .matched_data()
+            .iter()
+            .map(|d| {
+                (
+                    d.variable.as_str(),
+                    d.value.as_str(),
+                    d.matched_portion.as_deref(),
+                )
+            })
+            .collect();
+        let want: Vec<_> = expected
+            .iter()
+            .map(|d| {
+                (
+                    d.variable.as_str(),
+                    d.value.as_str(),
+                    d.matched_portion.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(data, want, "read first: {read_first}");
+        assert_eq!(tx_value(&tx, "seen").as_deref(), Some("avocado"));
+        assert_eq!(tx_value(&tx, "last").as_deref(), Some("avocado/avocad"));
+    }
+}
