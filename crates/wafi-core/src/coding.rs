@@ -226,6 +226,7 @@ fn decode_prefix(
         }
         "br" => decode_brotli_prefix(data, limit, complete, budget),
         "zstd" => {
+            validate_zstd_stream(data, complete)?;
             let mut decoder =
                 zstd::stream::read::Decoder::with_buffer(data).map_err(|_| CodingError::Corrupt)?;
             // For prefix inspection of potentially large upstream responses,
@@ -457,6 +458,7 @@ fn decode(
         }
         "br" => decode_brotli(data, limit, budget),
         "zstd" => {
+            validate_zstd_stream(data, true)?;
             let mut decoder =
                 zstd::stream::read::Decoder::with_buffer(data).map_err(|_| CodingError::Corrupt)?;
             // Cap the zstd decompression window relative to `limit` (1 KiB..=4 MiB)
@@ -567,6 +569,323 @@ fn read_all(
         out.extend_from_slice(&buf[..n]);
     }
     Ok((out, permit))
+}
+
+/// Walks RFC 8878 frame and 3-byte block headers before handing a zstd stream
+/// to `libzstd`, closing two denial-of-service vectors that `libzstd` alone
+/// does not bound:
+/// 1. Defense-in-depth rejection of legacy pre-v0.8 magic numbers
+///    (`0xFD2FB521..=0xFD2FB527`), whose C decoders bypass `window_log_max`.
+/// 2. Bounds on consecutive/total empty blocks, concatenated frame counts, and
+///    per-block Huffman/FSE entropy-table rebuilds (`Literals_Block_Type == 2`
+///    and `FSE_Compressed_Mode == 2`), preventing tiny stacked frames from
+///    burning hundreds of milliseconds of CPU inside `libzstd`.
+fn validate_zstd_stream(data: &[u8], complete: bool) -> Result<(), CodingError> {
+    const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+    const LEGACY_MAGIC_MIN: u32 = 0xFD2F_B521;
+    const LEGACY_MAGIC_MAX: u32 = 0xFD2F_B527;
+    const SKIPPABLE_MASK: u32 = 0xFFFF_FFF0;
+    const SKIPPABLE_MAGIC: u32 = 0x184D_2A50;
+    const MAX_BLOCK_SIZE: usize = 128 * 1024;
+    const MAX_CONSECUTIVE_EMPTY: usize = 64;
+
+    if data.is_empty() {
+        return Ok(());
+    }
+
+    let max_rebuild_weight = (data.len() / 512).saturating_add(96).min(8_192);
+    let max_frames = (data.len() / 256).saturating_add(64).min(2_048);
+    let max_total_empty = (data.len() / 1024).saturating_add(64).min(1_024);
+
+    let mut pos = 0usize;
+    let mut frames = 0usize;
+    let mut rebuild_weight = 0usize;
+    let mut consecutive_empty = 0usize;
+    let mut total_empty = 0usize;
+
+    let count_empty = |consecutive: &mut usize, total: &mut usize| -> Result<(), CodingError> {
+        *consecutive += 1;
+        *total += 1;
+        if *consecutive > MAX_CONSECUTIVE_EMPTY || *total > max_total_empty {
+            return Err(CodingError::Corrupt);
+        }
+        Ok(())
+    };
+
+    while pos < data.len() {
+        if pos + 4 > data.len() {
+            return if complete {
+                Err(CodingError::Corrupt)
+            } else {
+                Ok(())
+            };
+        }
+        let magic = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        if (LEGACY_MAGIC_MIN..=LEGACY_MAGIC_MAX).contains(&magic) {
+            return Err(CodingError::Corrupt);
+        }
+        frames += 1;
+        if frames > max_frames {
+            return Err(CodingError::Corrupt);
+        }
+
+        if (magic & SKIPPABLE_MASK) == SKIPPABLE_MAGIC {
+            count_empty(&mut consecutive_empty, &mut total_empty)?;
+            if pos + 8 > data.len() {
+                return if complete {
+                    Err(CodingError::Corrupt)
+                } else {
+                    Ok(())
+                };
+            }
+            let skip_len =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                    as usize;
+            let Some(next) = pos.checked_add(8).and_then(|p| p.checked_add(skip_len)) else {
+                return Err(CodingError::Corrupt);
+            };
+            if next > data.len() {
+                return if complete {
+                    Err(CodingError::Corrupt)
+                } else {
+                    Ok(())
+                };
+            }
+            pos = next;
+            continue;
+        }
+
+        if magic != ZSTD_MAGIC {
+            return Err(CodingError::Corrupt);
+        }
+
+        if pos + 5 > data.len() {
+            return if complete {
+                Err(CodingError::Corrupt)
+            } else {
+                Ok(())
+            };
+        }
+        let fhd = data[pos + 4];
+        if (fhd & 0x18) != 0 {
+            return Err(CodingError::Corrupt);
+        }
+        let fcs_flag = (fhd >> 6) & 3;
+        let single_segment = (fhd & 0x20) != 0;
+        let content_checksum = (fhd & 0x04) != 0;
+        let did_size = [0usize, 1, 2, 4][(fhd & 3) as usize];
+        let fcs_size = match (fcs_flag, single_segment) {
+            (0, false) => 0,
+            (0, true) => 1,
+            (1, _) => 2,
+            (2, _) => 4,
+            _ => 8,
+        };
+        let hdr_len = 5 + usize::from(!single_segment) + did_size + fcs_size;
+        if pos + hdr_len > data.len() {
+            return if complete {
+                Err(CodingError::Corrupt)
+            } else {
+                Ok(())
+            };
+        }
+        pos += hdr_len;
+
+        loop {
+            if pos + 3 > data.len() {
+                return if complete {
+                    Err(CodingError::Corrupt)
+                } else {
+                    Ok(())
+                };
+            }
+            let bh =
+                (data[pos] as u32) | ((data[pos + 1] as u32) << 8) | ((data[pos + 2] as u32) << 16);
+            let last = (bh & 1) != 0;
+            let btype = (bh >> 1) & 3;
+            let bsize = (bh >> 3) as usize;
+            pos += 3;
+
+            if bsize > MAX_BLOCK_SIZE {
+                return Err(CodingError::Corrupt);
+            }
+
+            match btype {
+                0 => {
+                    let Some(end) = pos.checked_add(bsize) else {
+                        return Err(CodingError::Corrupt);
+                    };
+                    if end > data.len() {
+                        return if complete {
+                            Err(CodingError::Corrupt)
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    if bsize == 0 {
+                        count_empty(&mut consecutive_empty, &mut total_empty)?;
+                    } else {
+                        consecutive_empty = 0;
+                    }
+                    pos = end;
+                }
+                1 => {
+                    if pos + 1 > data.len() {
+                        return if complete {
+                            Err(CodingError::Corrupt)
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    if bsize == 0 {
+                        count_empty(&mut consecutive_empty, &mut total_empty)?;
+                    } else {
+                        consecutive_empty = 0;
+                    }
+                    pos += 1;
+                }
+                2 => {
+                    let Some(end) = pos.checked_add(bsize) else {
+                        return Err(CodingError::Corrupt);
+                    };
+                    if end > data.len() {
+                        return if complete {
+                            Err(CodingError::Corrupt)
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    let blk = &data[pos..end];
+                    pos = end;
+                    if blk.is_empty() {
+                        return Err(CodingError::Corrupt);
+                    }
+                    let b0 = blk[0];
+                    let lit_type = b0 & 3;
+                    let size_fmt = (b0 >> 2) & 3;
+                    let (lit_hdr_len, regen_size, lit_payload_len) = if lit_type <= 1 {
+                        let (hlen, regen) = match size_fmt {
+                            0 | 2 => (1usize, (b0 >> 3) as usize),
+                            1 => {
+                                if blk.len() < 2 {
+                                    return Err(CodingError::Corrupt);
+                                }
+                                (2, (u16::from_le_bytes([blk[0], blk[1]]) >> 4) as usize)
+                            }
+                            _ => {
+                                if blk.len() < 3 {
+                                    return Err(CodingError::Corrupt);
+                                }
+                                let v = (blk[0] as usize)
+                                    | ((blk[1] as usize) << 8)
+                                    | ((blk[2] as usize) << 16);
+                                (3, v >> 4)
+                            }
+                        };
+                        let plen = if lit_type == 0 { regen } else { 1 };
+                        (hlen, regen, plen)
+                    } else {
+                        if lit_type == 2 {
+                            rebuild_weight += 4;
+                        }
+                        match size_fmt {
+                            0 | 1 => {
+                                if blk.len() < 3 {
+                                    return Err(CodingError::Corrupt);
+                                }
+                                let v = (blk[0] as usize)
+                                    | ((blk[1] as usize) << 8)
+                                    | ((blk[2] as usize) << 16);
+                                (3, (v >> 4) & 0x3FF, (v >> 14) & 0x3FF)
+                            }
+                            2 => {
+                                if blk.len() < 4 {
+                                    return Err(CodingError::Corrupt);
+                                }
+                                let v =
+                                    u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]) as usize;
+                                (4, (v >> 4) & 0x3FFF, (v >> 18) & 0x3FFF)
+                            }
+                            _ => {
+                                if blk.len() < 5 {
+                                    return Err(CodingError::Corrupt);
+                                }
+                                let v = (blk[0] as u64)
+                                    | ((blk[1] as u64) << 8)
+                                    | ((blk[2] as u64) << 16)
+                                    | ((blk[3] as u64) << 24)
+                                    | ((blk[4] as u64) << 32);
+                                (
+                                    5,
+                                    ((v >> 4) & 0x3_FFFF) as usize,
+                                    ((v >> 22) & 0x3_FFFF) as usize,
+                                )
+                            }
+                        }
+                    };
+                    let Some(seq_off) = lit_hdr_len.checked_add(lit_payload_len) else {
+                        return Err(CodingError::Corrupt);
+                    };
+                    if seq_off >= blk.len() {
+                        return Err(CodingError::Corrupt);
+                    }
+                    let seq = &blk[seq_off..];
+                    let (num_seq, seq_hdr) = match seq[0] {
+                        0 => (0usize, 1usize),
+                        n @ 1..=127 => (n as usize, 1),
+                        n @ 128..=254 => {
+                            if seq.len() < 2 {
+                                return Err(CodingError::Corrupt);
+                            }
+                            ((((n as usize) - 128) << 8) + seq[1] as usize, 2)
+                        }
+                        255 => {
+                            if seq.len() < 3 {
+                                return Err(CodingError::Corrupt);
+                            }
+                            ((seq[1] as usize) + ((seq[2] as usize) << 8) + 0x7F00, 3)
+                        }
+                    };
+                    if num_seq > 0 {
+                        if seq_hdr >= seq.len() {
+                            return Err(CodingError::Corrupt);
+                        }
+                        let modes = seq[seq_hdr];
+                        for shift in [6u8, 4, 2] {
+                            if ((modes >> shift) & 3) == 2 {
+                                rebuild_weight += 1;
+                            }
+                        }
+                    }
+                    if rebuild_weight > max_rebuild_weight {
+                        return Err(CodingError::Corrupt);
+                    }
+                    if regen_size == 0 && num_seq == 0 {
+                        count_empty(&mut consecutive_empty, &mut total_empty)?;
+                    } else {
+                        consecutive_empty = 0;
+                    }
+                }
+                _ => return Err(CodingError::Corrupt),
+            }
+
+            if last {
+                if content_checksum {
+                    if pos + 4 > data.len() {
+                        return if complete {
+                            Err(CodingError::Corrupt)
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    pos += 4;
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -682,6 +1001,73 @@ mod tests {
         // 128 MiB (libzstd's default cap) is over 1 KiB's.
         assert_eq!(
             decoded(&headers("zstd"), &frame(27), 1024),
+            Err(CodingError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn zstd_legacy_frames_and_table_churn_are_refused() {
+        // Pass-48 #1: legacy v0.4-v0.7 magic frames must be refused before
+        // libzstd can allocate a 64-128 MiB legacy window outside window_log_max.
+        let v06_valid: &[u8] = &[
+            0x26, 0xB5, 0x2F, 0xFD, 0x0F, 0x40, 0x00, 0x03, b'a', b'b', b'c', 0xC0, 0x00, 0x00,
+        ];
+        let v07_valid: &[u8] = &[
+            0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x40, 0x00, 0x03, b'a', b'b', b'c', 0xC0, 0x00,
+            0x00,
+        ];
+        for legacy in [
+            &[0x24, 0xB5, 0x2F, 0xFD, 0x0F][..],
+            &[0x25, 0xB5, 0x2F, 0xFD, 0x0F][..],
+            v06_valid,
+            v07_valid,
+        ] {
+            assert_eq!(
+                decoded(&headers("zstd"), legacy, 1024),
+                Err(CodingError::Corrupt)
+            );
+            assert!(matches!(
+                decoded_prefix_with_budget(&headers("zstd"), legacy, 1024, true, None),
+                Err(CodingError::Corrupt)
+            ));
+        }
+
+        // Pass-48 #2: FSE table-churn stream and empty-block runs are refused
+        // before libzstd executes per-block table rebuilds.
+        let mut churn = 0xFD2F_B528u32.to_le_bytes().to_vec();
+        churn.extend_from_slice(&[0x00, 0x00]); // fhd=0, window_desc=0 (1 KiB)
+        // Raw seed block ("abcdefgh", 8 B, non-last).
+        churn.extend_from_slice(&[(8u32 << 3) as u8, 0x00, 0x00]);
+        churn.extend_from_slice(b"abcdefgh");
+        // 2,000 tiny 16-byte FSE-churn compressed blocks (3 FSE rebuilds each).
+        let churn_blk: [u8; 16] = [
+            0x6c, 0x00, 0x00, 0x00, 0x01, 0xa8, 0xf4, 0x3f, 0xf3, 0x1f, 0xf4, 0x3f, 0x00, 0x00,
+            0x00, 0x04,
+        ];
+        for _ in 0..2_000 {
+            churn.extend_from_slice(&churn_blk);
+        }
+        churn.extend_from_slice(&[0x01, 0x00, 0x00]); // last empty raw block
+        assert_eq!(
+            decoded(&headers("zstd"), &churn, 1024 * 1024),
+            Err(CodingError::Corrupt)
+        );
+        // Also refused inside a 4-layer stacked Content-Encoding request.
+        let stacked = zstd::encode_all(&churn[..], 3).unwrap();
+        assert_eq!(
+            decoded(&headers("zstd, zstd"), &stacked, 1024 * 1024),
+            Err(CodingError::Corrupt)
+        );
+
+        // Consecutive empty raw blocks (> 64) are refused.
+        let mut empty_run = 0xFD2F_B528u32.to_le_bytes().to_vec();
+        empty_run.extend_from_slice(&[0x00, 0x00]);
+        for _ in 0..70 {
+            empty_run.extend_from_slice(&[0x00, 0x00, 0x00]);
+        }
+        empty_run.extend_from_slice(&[0x01, 0x00, 0x00]);
+        assert_eq!(
+            decoded(&headers("zstd"), &empty_run, 1024),
             Err(CodingError::Corrupt)
         );
     }

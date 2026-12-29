@@ -46,7 +46,10 @@ brotli-decompressor = "6"
 # libzstd: decodes zstd request bodies (coding.rs) and encodes responses
 # (compress.rs). wafi_common::zstd is not used for decoding: it is slower
 # (owner's decision of 2026-12-29, docs/decisions.md).
-zstd = "0.14"
+# Default features are disabled so ZSTD_LEGACY_SUPPORT (v0.4-v0.7 decoders,
+# which bypass window_log_max and allocate up to 128 MiB on 5-byte headers)
+# is never compiled in.
+zstd = { version = "0.14", default-features = false }
 brotli = "9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
