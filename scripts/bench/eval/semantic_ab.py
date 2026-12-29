@@ -28,12 +28,18 @@ import concurrent.futures
 import json
 import os
 import pathlib
+import random
+import re
 import resource
 import shutil
+import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 import zipfile
 
 EVAL_DIR = pathlib.Path(__file__).resolve().parent
@@ -50,7 +56,70 @@ MP_HEAD = (
 MP_TAIL = "\r\n------WebKitFormBoundaryMix7a--\r\n"
 
 SUPPORTED_PROFILES = ("crs", "semantic", "semantic-decode", "crs+semantic", "libinjection")
-SUPPORTED_SETS = ("mix", "cve", "payloads", "csic", "httpparams", "blazehttp", "openappsec")
+SUPPORTED_SETS = (
+    "mix",
+    "cve",
+    "payloads",
+    "csic",
+    "httpparams",
+    "blazehttp",
+    "openappsec",
+    "openappsec-legit",
+    "wamm",
+    "modsec30d",
+    "waftester",
+    "nuclei-cves",
+)
+
+WAMM_CLASS_MAP = {
+    "000 - Normal": ("benign", "normal"),
+    "66 - SQL Injection": ("attack", "sqli"),
+    "88 - OS Command Injection": ("attack", "os_cmdi"),
+    "126 - Path Traversal": ("attack", "path_traversal"),
+    "79 - Cross-Site Scripting": ("attack", "xss"),
+    "918 - SSRF": ("attack", "ssrf"),
+    "248 - Command Injection": ("attack", "cmdi"),
+    "1336 - SSTI": ("attack", "ssti"),
+    "94 - Code Injection": ("attack", "code_injection"),
+}
+
+CRS_PREFIX_CLASS = {
+    "942": "sqli",
+    "941": "xss",
+    "932": "rce",
+    "930": "lfi",
+    "931": "rfi",
+    "933": "php",
+    "934": "nodejs",
+    "944": "java",
+    "921": "proto_attack",
+    "920": "proto_anomaly",
+    "913": "scanner",
+    "911": "method",
+}
+
+NUCLEI_INJ_TAGS = {
+    "sqli",
+    "xss",
+    "rce",
+    "lfi",
+    "ssti",
+    "xxe",
+    "traversal",
+    "cmdi",
+    "command-injection",
+    "path-traversal",
+    "code-injection",
+    "nosqli",
+    "ldap",
+    "ognl",
+    "jndi",
+    "ssrf",
+    "injection",
+}
+
+NUCLEI_VAR_RE = re.compile(r"\{\{([^{}]+)\}\}")
+HTTP_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
 
 
 def ensure_replay_bin(bin_path: pathlib.Path) -> pathlib.Path:
@@ -162,13 +231,155 @@ def parse_raw_http(raw: bytes):
     return method, path, headers, body
 
 
-def prepare_dataset(
-    name: str, args, work_dir: pathlib.Path
-) -> tuple[list[pathlib.Path], dict[str, dict]]:
-    """Return (list of raw .req file paths, metadata keyed by path string)."""
-    req_dir = work_dir / "reqs" / name
-    meta: dict[str, dict] = {}
-    files: list[pathlib.Path] = []
+def _subst_nuclei_vars(text: str) -> str:
+    """Replace Nuclei template variables without touching SSTI exploit expressions like {{7*7}}."""
+
+    def repl(m: re.Match) -> str:
+        inner = m.group(1).strip()
+        low = inner.lower()
+        # Preserve actual SSTI exploit expressions (arithmetic, attribute/index access, quotes).
+        if any(ch in inner for ch in ("*", "+", "'", '"', "[", "]", "__", "config", "self", "request", "lipsum")):
+            return m.group(0)
+        if low in ("baseurl", "rooturl"):
+            return ""
+        if low in ("hostname", "host", "domain", "dn"):
+            return "bench.test"
+        if "interactsh" in low or "oast" in low:
+            return "oast.example.com"
+        if "int" in low or low.startswith("num") or "port" in low:
+            return "1337"
+        if "rand" in low or "marker" in low or "str" in low or "user" in low or "pass" in low:
+            return "rand1234"
+        if low.startswith("url_encode(") or low.startswith("base64(") or low.startswith("md5("):
+            return "rand1234"
+        # Simple identifier placeholder like {{path}} or {{token}}
+        if re.fullmatch(r"[A-Za-z0-9_.\-]+", inner):
+            return "placeholder"
+        return m.group(0)
+
+    return NUCLEI_VAR_RE.sub(repl, text)
+
+
+def _format_waftester_item(item: dict) -> bytes:
+    payload = str(item.get("payload", ""))
+    method = str(item.get("method") or "GET").upper()
+    extra_headers = item.get("headers") or {}
+    body_field = item.get("body")
+
+    if any(payload.startswith(m + " ") for m in HTTP_METHODS):
+        norm = payload.replace("\r\n", "\n")
+        if "\n" not in norm:
+            first = norm if " HTTP/" in norm else f"{norm} HTTP/1.1"
+            hdrs = [("Host", "bench.test")]
+            if isinstance(extra_headers, dict):
+                hdrs.extend(extra_headers.items())
+            body_b = str(body_field).encode("utf-8", "replace") if body_field else b""
+            head = first + "\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs) + "\r\n"
+            return head.encode("utf-8", "replace") + body_b
+        head, body_s = norm.split("\n\n", 1) if "\n\n" in norm else (norm, "")
+        lines = head.split("\n")
+        if " HTTP/" not in lines[0]:
+            lines[0] = f"{lines[0]} HTTP/1.1"
+        has_host = any(ln.lower().startswith("host:") for ln in lines[1:])
+        if not has_host:
+            lines.insert(1, "Host: bench.test")
+        return ("\r\n".join(lines) + "\r\n\r\n" + body_s).encode("utf-8", "replace")
+
+    hdrs = [("Host", "bench.test")]
+    if isinstance(extra_headers, dict):
+        hdrs.extend(extra_headers.items())
+
+    if payload.startswith("/"):
+        body_b = str(body_field).encode("utf-8", "replace") if body_field else b""
+        if body_b and not any(k.lower() == "content-type" for k, _ in hdrs):
+            ct = "application/json" if body_b.lstrip().startswith(b"{") else "application/x-www-form-urlencoded"
+            hdrs.append(("Content-Type", ct))
+        return format_raw_request(method, payload, hdrs, body_b)
+
+    stripped = payload.lstrip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        hdrs.append(("Content-Type", "application/json"))
+        return format_raw_request("POST", "/api/submit", hdrs, payload.encode("utf-8", "replace"))
+    if stripped.startswith("<?xml") or stripped.startswith("<!DOCTYPE"):
+        hdrs.append(("Content-Type", "application/xml"))
+        return format_raw_request("POST", "/api/xml", hdrs, payload.encode("utf-8", "replace"))
+
+    if method == "POST":
+        hdrs.append(("Content-Type", "application/x-www-form-urlencoded"))
+        body_b = ("q=" + urllib.parse.quote_plus(payload)).encode("ascii")
+        return format_raw_request("POST", "/submit", hdrs, body_b)
+
+    # Preserve already-encoded evasion sequences while escaping bare spaces/newlines.
+    if "%20" in payload or "%3" in payload or "%2" in payload:
+        q = payload.replace(" ", "%20").replace("\r", "%0d").replace("\n", "%0a")
+    else:
+        q = urllib.parse.quote(payload, safe="/:?=&'\"<>()[]{}$;|,-_.~")
+    return format_raw_request(method, f"/search?q={q}", hdrs, b"")
+
+
+def iter_cleaned_jsonl_zst(zst_path: pathlib.Path, sname: str, buckets: set[str] | None, dedup: bool, limit: int = 0):
+    """Stream `(req_id, raw_bytes, meta)` directly from a unified cleaned `.jsonl.zst` file."""
+    proc = subprocess.Popen(
+        ["zstd", "-dc", str(zst_path)],
+        stdout=subprocess.PIPE,
+        bufsize=1 << 20,
+    )
+    assert proc.stdout is not None
+    emitted = 0
+    try:
+        for line in proc.stdout:
+            rec = json.loads(line)
+            if dedup and rec.get("is_exact_dup"):
+                continue
+            if buckets is not None and rec.get("bucket") not in buckets:
+                continue
+            if rec.get("body_b64") is not None:
+                body_b = base64.b64decode(rec["body_b64"])
+            else:
+                body_b = (rec.get("body") or "").encode("utf-8")
+            head_lines = [f"{rec['method']} {rec['uri']} {rec.get('http_version') or 'HTTP/1.1'}"]
+            for k, v in rec.get("headers") or ():
+                head_lines.append(f"{k}: {v}")
+            raw = ("\r\n".join(head_lines) + "\r\n\r\n").encode("latin-1", "replace") + body_b
+            meta = {
+                "id": rec["id"],
+                "set": sname,
+                "class": rec.get("attack_class") or rec.get("orig_class") or "-",
+                "position": rec.get("bucket") or "-",
+                "label": rec["label"],
+            }
+            if sname == "nuclei-cves" and rec.get("group_id"):
+                meta["cve_id"] = rec["group_id"]
+            yield rec["id"], raw, meta
+            emitted += 1
+            if limit and emitted >= limit:
+                break
+    finally:
+        proc.stdout.close()
+        if limit and emitted >= limit:
+            proc.terminate()
+        proc.wait()
+
+
+def iter_dataset(name: str, args, work_dir: pathlib.Path):
+    """Yield `(req_id, raw_bytes, meta_dict)` tuples without creating temp `.req` files."""
+    if getattr(args, "cleaned_dir", None):
+        cpath = pathlib.Path(args.cleaned_dir).expanduser() / f"{name}.jsonl.zst"
+        if cpath.exists():
+            buckets = (
+                {b.strip() for b in args.buckets.split(",") if b.strip()}
+                if getattr(args, "buckets", None)
+                else None
+            )
+            limit = 0
+            if name == "openappsec-legit":
+                limit = args.openappsec_legit_sample
+            elif name == "wamm":
+                limit = args.wamm_sample
+            elif name == "modsec30d":
+                limit = args.modsec30d_sample
+            yield from iter_cleaned_jsonl_zst(cpath, name, buckets, bool(getattr(args, "dedup", False)), limit=limit)
+            return
 
     if name == "blazehttp":
         bdir = pathlib.Path(args.blazehttp_dir).expanduser() / "testcases"
@@ -183,24 +394,25 @@ def prepare_dataset(
                 label = "benign"
             else:
                 continue
-            files.append(p)
-            meta[str(p)] = {
-                "id": f"blazehttp-{p.stem}",
+            rid = f"blazehttp-{p.stem}"
+            yield rid, p.read_bytes(), {
+                "id": rid,
                 "set": "blazehttp",
                 "class": "blazehttp",
                 "position": "-",
                 "label": label,
-                "raw_path": str(p),
             }
-        return files, meta
+        return
 
-    if name == "openappsec":
-        zpath = pathlib.Path(args.openappsec_zip).expanduser()
+    if name in ("openappsec", "openappsec-legit"):
+        is_legit = name == "openappsec-legit"
+        zpath = pathlib.Path(args.openappsec_legit_zip if is_legit else args.openappsec_zip).expanduser()
         if not zpath.exists():
-            sys.exit(f"openappsec zip not found at {zpath}; pass --openappsec-zip")
-        req_dir.mkdir(parents=True, exist_ok=True)
+            flag = "--openappsec-legit-zip" if is_legit else "--openappsec-zip"
+            sys.exit(f"{name} zip not found at {zpath}; pass {flag}")
+        limit = args.openappsec_legit_sample if is_legit else 0
+        idx = 0
         with zipfile.ZipFile(zpath) as zf:
-            idx = 0
             for zi in zf.infolist():
                 if zi.is_dir() or not zi.filename.endswith(".json"):
                     continue
@@ -214,21 +426,242 @@ def prepare_dataset(
                     body_s = item.get("body") or item.get("data") or ""
                     body_b = body_s.encode("latin-1", "replace") if isinstance(body_s, str) else b""
                     raw = format_raw_request(method, url, hdrs, body_b)
-                    p = req_dir / f"{idx:06d}.req"
-                    p.write_bytes(raw)
-                    files.append(p)
-                    meta[str(p)] = {
-                        "id": f"openappsec-{cls}-{idx}",
-                        "set": "openappsec",
+                    rid = f"{name}-{cls}-{idx}"
+                    yield rid, raw, {
+                        "id": rid,
+                        "set": name,
                         "class": cls,
                         "position": "-",
-                        "label": "attack",
-                        "raw_path": str(p),
+                        "label": "benign" if is_legit else "attack",
                     }
                     idx += 1
-        return files, meta
+                    if limit and idx >= limit:
+                        return
+        return
 
-    req_dir.mkdir(parents=True, exist_ok=True)
+    if name == "wamm":
+        db_path = pathlib.Path(args.wamm_db).expanduser()
+        if not db_path.exists():
+            sys.exit(f"WAMM sqlite db not found at {db_path}; pass --wamm-db")
+        conn = sqlite3.connect(str(db_path))
+        limit = args.wamm_sample
+        try:
+            if limit and limit > 0:
+                # Stratified sample: up to `limit` benign + all attacks (or proportional).
+                cur = conn.execute(
+                    "SELECT rowid, col1, col2 FROM combined_data WHERE col2 = '000 - Normal' LIMIT ?",
+                    (limit,),
+                )
+                for rowid, col1, col2 in cur:
+                    label, cls = WAMM_CLASS_MAP.get(col2, ("benign", col2))
+                    rid = f"wamm-{rowid}"
+                    yield rid, col1.encode("latin-1", "replace"), {
+                        "id": rid, "set": "wamm", "class": cls, "position": "-", "label": label,
+                    }
+                cur = conn.execute(
+                    "SELECT rowid, col1, col2 FROM combined_data WHERE col2 != '000 - Normal' LIMIT ?",
+                    (limit,),
+                )
+                for rowid, col1, col2 in cur:
+                    label, cls = WAMM_CLASS_MAP.get(col2, ("attack", col2))
+                    rid = f"wamm-{rowid}"
+                    yield rid, col1.encode("latin-1", "replace"), {
+                        "id": rid, "set": "wamm", "class": cls, "position": "-", "label": label,
+                    }
+            else:
+                cur = conn.execute("SELECT rowid, col1, col2 FROM combined_data")
+                for rowid, col1, col2 in cur:
+                    label, cls = WAMM_CLASS_MAP.get(col2, ("attack", col2))
+                    rid = f"wamm-{rowid}"
+                    yield rid, col1.encode("latin-1", "replace"), {
+                        "id": rid, "set": "wamm", "class": cls, "position": "-", "label": label,
+                    }
+        finally:
+            conn.close()
+        return
+
+    if name == "modsec30d":
+        zpath = pathlib.Path(args.modsec30d_zip).expanduser()
+        if not zpath.exists():
+            sys.exit(f"modsec30d zip not found at {zpath}; pass --modsec30d-zip")
+        limit = args.modsec30d_sample
+        sec_re = re.compile(rb"^--([0-9a-fA-F]+)-([A-Z])--\r?$", re.M)
+        id_re = re.compile(rb'\[id "(\d+)"\]')
+        idx = 0
+        with zipfile.ZipFile(zpath) as zf:
+            for zi in sorted(zf.infolist(), key=lambda x: x.filename):
+                if not zi.filename.endswith(".log"):
+                    continue
+                day = pathlib.Path(zi.filename).parent.name
+                blob = zf.read(zi.filename)
+                matches = list(sec_re.finditer(blob))
+                cur_tx = None
+                sec_b = b""
+                sec_c = b""
+                sec_h = b""
+
+                def flush_tx():
+                    nonlocal idx
+                    if not sec_b:
+                        return None
+                    # Infer primary attack class from triggered CRS rule prefixes in section H.
+                    cls = "other"
+                    ids = [m.decode("ascii", "ignore") for m in id_re.findall(sec_h)]
+                    for pref in ("942", "941", "932", "930", "931", "933", "934", "944", "921", "913", "920", "911"):
+                        if any(rid_s.startswith(pref) for rid_s in ids):
+                            cls = CRS_PREFIX_CLASS[pref]
+                            break
+                    raw = sec_b.rstrip(b"\r\n") + b"\r\n\r\n" + sec_c
+                    rid = f"modsec30d-{day}-{cur_tx}-{idx}"
+                    idx += 1
+                    return rid, raw, {
+                        "id": rid, "set": "modsec30d", "class": cls, "position": day, "label": "attack",
+                    }
+
+                for mi, m in enumerate(matches):
+                    txid = m.group(1).decode("ascii", "ignore")
+                    part = m.group(2).decode("ascii", "ignore")
+                    start = m.end() + (1 if blob[m.end() : m.end() + 1] == b"\n" else 0)
+                    end = matches[mi + 1].start() if mi + 1 < len(matches) else len(blob)
+                    if cur_tx is not None and txid != cur_tx:
+                        emitted = flush_tx()
+                        sec_b = sec_c = sec_h = b""
+                        if emitted is not None:
+                            yield emitted
+                            if limit and idx >= limit:
+                                return
+                    cur_tx = txid
+                    if part == "B":
+                        sec_b = blob[start:end]
+                    elif part == "C":
+                        sec_c = blob[start:end].rstrip(b"\r\n")
+                    elif part == "H":
+                        sec_h = blob[start:end]
+                if cur_tx is not None:
+                    emitted = flush_tx()
+                    if emitted is not None:
+                        yield emitted
+                        if limit and idx >= limit:
+                            return
+        return
+
+    if name == "waftester":
+        wt_root = pathlib.Path(args.waftester_dir).expanduser()
+        if not wt_root.is_dir():
+            sys.exit(f"waftester payloads dir not found at {wt_root}; pass --waftester-dir")
+        idx = 0
+        for p in sorted(wt_root.rglob("*.json")):
+            if p.name in ("ids-map.json", "version.json"):
+                continue
+            try:
+                data = json.loads(p.read_text(errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(data, list):
+                continue
+            rel = str(p.relative_to(wt_root))
+            parts = rel.split("/")
+            cls = parts[1] if len(parts) > 2 else p.stem
+            for item in data:
+                if not isinstance(item, dict) or item.get("expected_block") is not True:
+                    continue
+                if "payload" not in item:
+                    continue
+                raw = _format_waftester_item(item)
+                rid = f"waftester-{item.get('id', idx)}-{idx}"
+                yield rid, raw, {
+                    "id": rid,
+                    "set": "waftester",
+                    "class": cls,
+                    "position": rel,
+                    "label": "attack",
+                }
+                idx += 1
+        return
+
+    if name == "nuclei-cves":
+        try:
+            import yaml as pyyaml
+        except ImportError:
+            sys.exit("PyYAML is required for nuclei-cves dataset")
+        nc_root = pathlib.Path(args.nuclei_dir).expanduser()
+        if not nc_root.is_dir():
+            sys.exit(f"nuclei-cves dir not found at {nc_root}; pass --nuclei-dir")
+        idx = 0
+        for p in sorted(nc_root.rglob("*.yaml")):
+            try:
+                doc = pyyaml.safe_load(p.read_text(errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            cve_id = str(doc.get("id") or p.stem)
+            tags_raw = (doc.get("info") or {}).get("tags", "")
+            tags = {
+                t.strip().lower()
+                for t in (tags_raw.split(",") if isinstance(tags_raw, str) else (tags_raw or []))
+            }
+            matched_tags = sorted(tags & NUCLEI_INJ_TAGS)
+            if not matched_tags:
+                continue
+            # Pick most specific primary class.
+            cls = matched_tags[0]
+            for pref in ("sqli", "xss", "ssti", "xxe", "cmdi", "command-injection", "lfi", "traversal", "path-traversal", "rce", "ssrf", "nosqli", "ldap", "ognl", "jndi", "code-injection", "injection"):
+                if pref in tags:
+                    cls = pref
+                    break
+            step_reqs = []
+            for block in doc.get("http") or []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("raw"):
+                    for rtxt in block["raw"]:
+                        if not isinstance(rtxt, str):
+                            continue
+                        sub = _subst_nuclei_vars(rtxt).replace("\r\n", "\n").lstrip("\n")
+                        head, body_s = sub.split("\n\n", 1) if "\n\n" in sub else (sub, "")
+                        lines = [ln for ln in head.split("\n") if ln.strip()]
+                        if not lines:
+                            continue
+                        if " HTTP/" not in lines[0]:
+                            lines[0] = f"{lines[0]} HTTP/1.1"
+                        raw = ("\r\n".join(lines) + "\r\n\r\n" + body_s).encode("utf-8", "replace")
+                        step_reqs.append(raw)
+                elif block.get("path"):
+                    method = str(block.get("method") or "GET").upper()
+                    hdrs = [("Host", "bench.test")]
+                    if isinstance(block.get("headers"), dict):
+                        for hk, hv in block["headers"].items():
+                            hdrs.append((str(hk), _subst_nuclei_vars(str(hv))))
+                    body_s = _subst_nuclei_vars(str(block.get("body") or ""))
+                    for ptxt in block["path"]:
+                        if not isinstance(ptxt, str):
+                            continue
+                        uri = _subst_nuclei_vars(ptxt)
+                        if not uri.startswith("/"):
+                            uri = "/" + uri
+                        raw = format_raw_request(method, uri, hdrs, body_s.encode("utf-8", "replace"))
+                        step_reqs.append(raw)
+            # Filter bare setup probes ("GET / HTTP/1.1" with no query and no body) if later steps exist.
+            if len(step_reqs) > 1:
+                filtered = [
+                    r for r in step_reqs
+                    if not (r.startswith(b"GET / HTTP/") and b"\r\n\r\n" in r and r.endswith(b"\r\n\r\n"))
+                ]
+                if filtered:
+                    step_reqs = filtered
+            for si, raw in enumerate(step_reqs):
+                rid = f"nuclei-{cve_id}-s{si}-{idx}"
+                yield rid, raw, {
+                    "id": rid,
+                    "set": "nuclei-cves",
+                    "class": cls,
+                    "cve_id": cve_id,
+                    "position": p.parent.name,
+                    "label": "attack",
+                }
+                idx += 1
+        return
 
     if name == "mix":
         mix_dir = work_dir / "mix"
@@ -254,20 +687,17 @@ def prepare_dataset(
             if "upload" in r:
                 body_s = MP_HEAD + ("u" * r["upload"]) + MP_TAIL
             raw = format_raw_request(r["method"], r["path"], r["headers"], body_s.encode("utf-8", "replace"))
-            p = req_dir / f"{i:06d}.req"
-            p.write_bytes(raw)
             is_attack = r["kind"] == "attack"
-            files.append(p)
-            meta[str(p)] = {
-                "id": f"mix-{i:06d}",
+            rid = f"mix-{i:06d}"
+            yield rid, raw, {
+                "id": rid,
                 "set": "mix",
                 "class": r.get("cls", r["kind"]),
                 "position": r.get("where", r["kind"]),
                 "label": "attack" if is_attack else "benign",
                 "method": r["method"],
-                "raw_path": str(p),
             }
-        return files, meta
+        return
 
     # Remaining sets (cve, payloads, csic, httpparams) reuse attackset.py.
     data_dir = pathlib.Path(args.data).expanduser()
@@ -297,81 +727,212 @@ def prepare_dataset(
         sys.exit(f"unknown dataset: {name}")
     subprocess.run(cmd, check=True)
 
-    for i, line in enumerate(set_jsonl.read_text().splitlines()):
+    for line in set_jsonl.read_text().splitlines():
         r = json.loads(line)
         body_b = r.get("body", "").encode("latin-1", "replace")
         raw = format_raw_request(r["method"], r["path"], r.get("headers", []), body_b)
-        p = req_dir / f"{i:06d}.req"
-        p.write_bytes(raw)
-        files.append(p)
-        meta[str(p)] = {
+        yield r["id"], raw, {
             "id": r["id"],
             "set": r["set"],
             "class": r["class"],
             "position": r.get("position", "-"),
             "label": r["label"],
             "method": r["method"],
-            "raw_path": str(p),
         }
-    return files, meta
 
 
-def run_replay_parallel(
+def run_replay_stream(
     replay_bin: pathlib.Path,
     conf_path: pathlib.Path,
-    files: list[pathlib.Path],
+    item_iter,
     threads: int,
-) -> tuple[dict[str, tuple[bool, list[str]]], float, int]:
-    """Replay `files` across `threads` worker batches; return (verdicts, wall_s, peak_rss_kib)."""
-    if not files:
-        return {}, 0.0, 0
-    chunk_size = max(1, min(1500, (len(files) + threads * 2 - 1) // (threads * 2)))
-    chunks = [files[i : i + chunk_size] for i in range(0, len(files), chunk_size)]
-
+    verdict_path: pathlib.Path,
+    sname: str,
+    prof: str,
+    compact_threshold: int = 100_000,
+) -> dict:
+    """Stream `(id, raw_bytes, meta)` into `threads` persistent `replay_raw --stream` workers."""
     has_gnu_time = pathlib.Path("/usr/bin/time").exists()
-
-    def run_chunk(batch: list[pathlib.Path]) -> tuple[list[str], int]:
-        if has_gnu_time:
-            with tempfile.NamedTemporaryFile(mode="r", prefix="wafi-rss-", delete=False) as tf:
-                rss_file = tf.name
-            try:
-                proc = subprocess.run(
-                    ["/usr/bin/time", "-f", "%M", "-o", rss_file, str(replay_bin), str(conf_path), *(str(p) for p in batch)],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                rss_txt = pathlib.Path(rss_file).read_text().strip()
-                rss_kib = int(rss_txt.splitlines()[-1]) if rss_txt else 0
-            finally:
-                pathlib.Path(rss_file).unlink(missing_ok=True)
-            return proc.stdout.splitlines(), rss_kib
-        proc = subprocess.run(
-            [str(replay_bin), str(conf_path), *(str(p) for p in batch)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return proc.stdout.splitlines(), 0
+    n_workers = max(1, threads)
+    workers = []
+    rss_files = []
 
     t0 = time.monotonic()
-    verdicts: dict[str, tuple[bool, list[str]]] = {}
-    peak_rss_kib = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as ex:
-        for lines, rss_kib in ex.map(run_chunk, chunks):
-            if rss_kib > peak_rss_kib:
-                peak_rss_kib = rss_kib
-            for ln in lines:
-                cols = ln.split("\t")
-                if len(cols) < 4:
-                    continue
-                blocked = cols[0] == "1"
-                rules = [r for r in cols[2].split(",") if r]
-                verdicts[cols[3]] = (blocked, rules)
+    for _ in range(n_workers):
+        if has_gnu_time:
+            tf = tempfile.NamedTemporaryFile(mode="r", prefix="wafi-rss-", delete=False)
+            rss_file = tf.name
+            tf.close()
+            rss_files.append(rss_file)
+            cmd = ["/usr/bin/time", "-f", "%M", "-o", rss_file, str(replay_bin), str(conf_path), "--stream"]
+        else:
+            cmd = [str(replay_bin), str(conf_path), "--stream"]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=1 << 20)
+        workers.append(proc)
+
+    # Round-robin batches to workers while reading verdicts asynchronously to avoid pipe deadlock.
+    meta_by_worker: list[dict[str, tuple[dict, bytes]]] = [{} for _ in range(n_workers)]
+    meta_locks = [threading.Lock() for _ in range(n_workers)]
+    inflight_sems = [threading.Semaphore(512) for _ in range(n_workers)]
+    write_lock = threading.Lock()
+
+    stats = {
+        "n_total": 0,
+        "atk_n": 0,
+        "atk_blk": 0,
+        "ben_n": 0,
+        "ben_blk": 0,
+        "ben_non_method_blk": 0,
+    }
+    by_class: dict[str, dict[str, int]] = collections.defaultdict(
+        lambda: {"atk_n": 0, "atk_blk": 0, "ben_n": 0, "ben_blk": 0}
+    )
+    cve_seen: dict[str, bool] = {}
+
+    vf = verdict_path.open("w")
+
+    def reader(wi: int) -> None:
+        proc = workers[wi]
+        assert proc.stdout is not None
+        local_lines = []
+        for raw_ln in proc.stdout:
+            ln = raw_ln.decode("utf-8", "replace").rstrip("\r\n")
+            cols = ln.split("\t")
+            if len(cols) < 4:
+                continue
+            blocked = cols[0] == "1"
+            rules = [r for r in cols[2].split(",") if r]
+            rid = cols[3]
+            with meta_locks[wi]:
+                entry = meta_by_worker[wi].pop(rid, None)
+            inflight_sems[wi].release()
+            if entry is None:
+                continue
+            m, raw_req = entry
+            cls = m["class"]
+            is_err = (m["label"] == "attack" and not blocked) or (m["label"] == "benign" and blocked)
+            with write_lock:
+                stats["n_total"] += 1
+                if m["label"] == "attack":
+                    stats["atk_n"] += 1
+                    by_class[cls]["atk_n"] += 1
+                    if blocked:
+                        stats["atk_blk"] += 1
+                        by_class[cls]["atk_blk"] += 1
+                    if "cve_id" in m:
+                        cid = m["cve_id"]
+                        cve_seen[cid] = cve_seen.get(cid, False) or blocked
+                else:
+                    stats["ben_n"] += 1
+                    by_class[cls]["ben_n"] += 1
+                    if blocked:
+                        stats["ben_blk"] += 1
+                        by_class[cls]["ben_blk"] += 1
+                        if not (sname == "mix" and m.get("method") in ("PUT", "DELETE") and rules == ["911100"]):
+                            stats["ben_non_method_blk"] += 1
+                include_full = is_err or stats["n_total"] <= compact_threshold
+                rec = {
+                    "id": rid,
+                    "set": sname,
+                    "profile": prof,
+                    "class": cls,
+                    "position": m["position"],
+                    "label": m["label"],
+                    "blocked": blocked,
+                    "rules": rules,
+                }
+                if "cve_id" in m:
+                    rec["cve_id"] = m["cve_id"]
+                if include_full:
+                    method, path, headers, body = parse_raw_http(raw_req)
+                    rec["method"] = method
+                    rec["path"] = path
+                    rec["headers"] = headers
+                    rec["body"] = body if len(body) <= 8192 else body[:8192]
+                    rec["body_truncated"] = len(body) > 8192
+                local_lines.append(json.dumps(rec, ensure_ascii=False) + "\n")
+                if len(local_lines) >= 512:
+                    vf.writelines(local_lines)
+                    local_lines.clear()
+        if local_lines:
+            with write_lock:
+                vf.writelines(local_lines)
+
+    rthreads = [threading.Thread(target=reader, args=(i,), daemon=True) for i in range(n_workers)]
+    for t in rthreads:
+        t.start()
+
+    try:
+        wi = 0
+        for rid, raw_req, m in item_iter:
+            inflight_sems[wi].acquire()
+            id_b = rid.encode("utf-8", "replace")
+            with meta_locks[wi]:
+                meta_by_worker[wi][rid] = (m, raw_req)
+            stdin = workers[wi].stdin
+            assert stdin is not None
+            stdin.write(struct.pack("<I", len(id_b)))
+            stdin.write(id_b)
+            stdin.write(struct.pack("<I", len(raw_req)))
+            stdin.write(raw_req)
+            if len(meta_by_worker[wi]) % 128 == 0:
+                stdin.flush()
+            wi = (wi + 1) % n_workers
+    finally:
+        for p in workers:
+            if p.stdin:
+                p.stdin.close()
+        for t in rthreads:
+            t.join()
+        for p in workers:
+            rc = p.wait()
+            if rc != 0:
+                vf.close()
+                raise RuntimeError(f"replay_raw worker exited with code {rc}")
+        vf.close()
+
     wall_s = time.monotonic() - t0
+    peak_rss_kib = 0
+    for rf in rss_files:
+        try:
+            txt = pathlib.Path(rf).read_text().strip()
+            if txt:
+                v = int(txt.splitlines()[-1])
+                if v > peak_rss_kib:
+                    peak_rss_kib = v
+        finally:
+            pathlib.Path(rf).unlink(missing_ok=True)
     if peak_rss_kib == 0:
         peak_rss_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    return verdicts, wall_s, peak_rss_kib
+
+    n_total = stats["n_total"]
+    atk_n = stats["atk_n"]
+    atk_blk = stats["atk_blk"]
+    ben_n = stats["ben_n"]
+    ben_blk = stats["ben_blk"]
+    row = {
+        "kind": "semantic_ab",
+        "set": sname,
+        "profile": prof,
+        "requests": n_total,
+        "attack_total": atk_n,
+        "attack_blocked": atk_blk,
+        "recall_pct": round(100.0 * atk_blk / atk_n, 2) if atk_n else None,
+        "benign_total": ben_n,
+        "benign_blocked": ben_blk,
+        "benign_blocked_excl_method": stats["ben_non_method_blk"],
+        "fp_pct": round(100.0 * ben_blk / ben_n, 4) if ben_n else None,
+        "wall_s": round(wall_s, 3),
+        "req_per_s": round(n_total / wall_s, 1) if wall_s > 0 else 0.0,
+        "peak_rss_kib": peak_rss_kib,
+        "by_class": dict(by_class),
+    }
+    if cve_seen:
+        cve_blk = sum(1 for v in cve_seen.values() if v)
+        row["cve_total"] = len(cve_seen)
+        row["cve_blocked"] = cve_blk
+        row["cve_recall_pct"] = round(100.0 * cve_blk / len(cve_seen), 2)
+    return row
 
 
 def cmd_ab(args) -> None:
@@ -400,75 +961,20 @@ def cmd_ab(args) -> None:
     with tempfile.TemporaryDirectory(prefix="wafi-semantic-ab-") as tmp:
         work_dir = pathlib.Path(tmp)
         for sname in sets:
-            print(f"[{sname}] preparing dataset...", file=sys.stderr)
-            files, meta = prepare_dataset(sname, args, work_dir)
+            # Cache smaller datasets in memory so multi-profile runs only parse once;
+            # stream multi-hundred-thousand-row corpora directly from disk/zip/sqlite.
+            stream_from_disk = sname in ("openappsec-legit", "wamm", "modsec30d")
+            cached_items = None
+            if not stream_from_disk:
+                print(f"[{sname}] loading dataset...", file=sys.stderr)
+                cached_items = list(iter_dataset(sname, args, work_dir))
             for prof in profiles:
-                verdicts, wall_s, peak_rss_kib = run_replay_parallel(
-                    replay_bin, profile_confs[prof], files, args.threads
-                )
-                atk_n = atk_blk = ben_n = ben_blk = 0
-                ben_non_method_blk = 0
-                by_class: dict[str, dict[str, int]] = collections.defaultdict(
-                    lambda: {"atk_n": 0, "atk_blk": 0, "ben_n": 0, "ben_blk": 0}
-                )
+                print(f"[{sname}] running profile `{prof}`...", file=sys.stderr)
+                it = iter(cached_items) if cached_items is not None else iter_dataset(sname, args, work_dir)
                 vpath = verdict_dir / f"{prof}-{sname}.jsonl"
-                with vpath.open("w") as vf:
-                    for fp in files:
-                        key = str(fp)
-                        m = meta[key]
-                        blocked, rules = verdicts.get(key, (False, []))
-                        cls = m["class"]
-                        if m["label"] == "attack":
-                            atk_n += 1
-                            by_class[cls]["atk_n"] += 1
-                            if blocked:
-                                atk_blk += 1
-                                by_class[cls]["atk_blk"] += 1
-                        else:
-                            ben_n += 1
-                            by_class[cls]["ben_n"] += 1
-                            if blocked:
-                                ben_blk += 1
-                                by_class[cls]["ben_blk"] += 1
-                                # Track CRS default PUT/DELETE method-policy refusals separately for mix.
-                                if not (sname == "mix" and m.get("method") in ("PUT", "DELETE") and rules == ["911100"]):
-                                    ben_non_method_blk += 1
-                        method, path, headers, body = parse_raw_http(fp.read_bytes())
-                        rec = {
-                            "id": m["id"],
-                            "set": sname,
-                            "profile": prof,
-                            "class": cls,
-                            "position": m["position"],
-                            "label": m["label"],
-                            "blocked": blocked,
-                            "rules": rules,
-                            "method": method,
-                            "path": path,
-                            "headers": headers,
-                            "body": body if len(body) <= 8192 else body[:8192],
-                            "body_truncated": len(body) > 8192,
-                        }
-                        vf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-                n_total = len(files)
-                row = {
-                    "kind": "semantic_ab",
-                    "set": sname,
-                    "profile": prof,
-                    "requests": n_total,
-                    "attack_total": atk_n,
-                    "attack_blocked": atk_blk,
-                    "recall_pct": round(100.0 * atk_blk / atk_n, 2) if atk_n else None,
-                    "benign_total": ben_n,
-                    "benign_blocked": ben_blk,
-                    "benign_blocked_excl_method": ben_non_method_blk,
-                    "fp_pct": round(100.0 * ben_blk / ben_n, 3) if ben_n else None,
-                    "wall_s": round(wall_s, 3),
-                    "req_per_s": round(n_total / wall_s, 1) if wall_s > 0 else 0.0,
-                    "peak_rss_kib": peak_rss_kib,
-                    "by_class": dict(by_class),
-                }
+                row = run_replay_stream(
+                    replay_bin, profile_confs[prof], it, args.threads, vpath, sname, prof
+                )
                 summary_rows.append(row)
 
     summary_path = out_dir / "summary.jsonl"
@@ -498,7 +1004,9 @@ def render_markdown(rows: list[dict], profiles: list[str], sets: list[str]) -> s
             if not r:
                 continue
             rec_s = f"{r['attack_blocked']}/{r['attack_total']} ({r['recall_pct']:.2f}%)" if r["attack_total"] else "-"
-            fp_s = f"{r['benign_blocked']}/{r['benign_total']} ({r['fp_pct']:.2f}%)" if r["benign_total"] else "-"
+            if "cve_total" in r:
+                rec_s += f" [CVE: {r['cve_blocked']}/{r['cve_total']} ({r['cve_recall_pct']:.2f}%)]"
+            fp_s = f"{r['benign_blocked']}/{r['benign_total']} ({r['fp_pct']:.3f}%)" if r["benign_total"] else "-"
             if p == base_prof or not base:
                 drec = "-"
                 dfp = "-"
@@ -700,6 +1208,23 @@ def main() -> None:
     p_ab.add_argument("--data", default=str(pathlib.Path.home() / "wafi-work/testdata/attackset"))
     p_ab.add_argument("--blazehttp-dir", default=str(pathlib.Path.home() / "wafi-work/testdata/blazehttp"))
     p_ab.add_argument("--openappsec-zip", default=str(pathlib.Path.home() / "wafi-work/testdata/openappsec/malicious.zip"))
+    p_ab.add_argument("--openappsec-legit-zip", default=str(pathlib.Path.home() / "wafi-work/testdata/openappsec/legitimate.zip"))
+    p_ab.add_argument("--openappsec-legit-sample", type=int, default=0,
+                      help="Max requests from openappsec-legit (0 = all ~1.04M)")
+    p_ab.add_argument("--wamm-db", default=str(pathlib.Path.home() / "wafi-work/testdata/wamm/DS_Augmented_v2.db"))
+    p_ab.add_argument("--wamm-sample", type=int, default=0,
+                      help="Max requests per WAMM split (0 = all 704,665)")
+    p_ab.add_argument("--modsec30d-zip", default=str(pathlib.Path.home() / "wafi-work/testdata/modsec30d/owasp.zip"))
+    p_ab.add_argument("--modsec30d-sample", type=int, default=0,
+                      help="Max requests from modsec30d (0 = all 142,705)")
+    p_ab.add_argument("--waftester-dir", default=str(pathlib.Path.home() / "wafi-work/testdata/waftester/repo/payloads"))
+    p_ab.add_argument("--nuclei-dir", default=str(pathlib.Path.home() / "wafi-work/testdata/nuclei-cves/repo/http/cves"))
+    p_ab.add_argument("--cleaned-dir", default="",
+                      help="Directory of unified cleaned `.jsonl.zst` datasets (e.g. /data/wafi-datasets/cleaned)")
+    p_ab.add_argument("--buckets", default="",
+                      help="Optional comma-separated bucket filter for --cleaned-dir (e.g. benign,injection_attack,proto_evasion)")
+    p_ab.add_argument("--dedup", action="store_true",
+                      help="Skip rows marked is_exact_dup=true when reading from --cleaned-dir")
     p_ab.add_argument("--crs-dir", default=str(DEFAULT_CRS_DIR))
     p_ab.add_argument("--replay-bin", default=str(DEFAULT_REPLAY))
     p_ab.add_argument("--threads", type=int, default=os.cpu_count() or 4)
