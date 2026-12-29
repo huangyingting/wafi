@@ -980,4 +980,35 @@ mod tests {
             assert!(XPath::parse(xpath).is_none(), "{xpath}");
         }
     }
+
+    /// Hostile documents (any bytes of XML's alphabet) build a tree and
+    /// evaluate without a panic.
+    #[test]
+    fn hostile_documents_do_not_panic() {
+        let alphabet = b"<>/=\"'&;#x:ab!?[]- \n\xc3\xa9";
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let paths: Vec<XPath> = [
+            "//a",
+            "/a/b[@x='1']",
+            "//*[local-name()='b']/..",
+            "//text()",
+            "count(//b)",
+        ]
+        .iter()
+        .map(|x| XPath::parse(x).unwrap())
+        .collect();
+        for _ in 0..3000 {
+            let mut doc = Vec::new();
+            for _ in 0..(seed % 64) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                doc.push(alphabet[(seed % alphabet.len() as u64) as usize]);
+            }
+            let tree = Document::parse(&doc);
+            for path in &paths {
+                let _ = path.select(&tree);
+            }
+        }
+    }
 }

@@ -835,4 +835,24 @@ mod tests {
             assert!(Dtd::parse(dtd.as_bytes()).is_err(), "{dtd}");
         }
     }
+
+    /// Hostile documents (any bytes of XML's alphabet) are validated
+    /// without a panic.
+    #[test]
+    fn hostile_documents_do_not_panic() {
+        let dtd = Dtd::parse(b"<!ELEMENT a (b*,(a|c)?)><!ELEMENT b (#PCDATA|a)*><!ELEMENT c EMPTY><!ATTLIST a x ID #IMPLIED y IDREFS #IMPLIED>").unwrap();
+        let alphabet = b"<>/=\"'&;#xabcy:! \n\xc3\xa9";
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..3000 {
+            let mut doc = Vec::new();
+            for _ in 0..(seed % 64) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                doc.push(alphabet[(seed % alphabet.len() as u64) as usize]);
+            }
+            let _ = dtd.validates(&doc);
+            let _ = Dtd::parse(&doc);
+        }
+    }
 }
