@@ -260,15 +260,16 @@ impl InitialState {
         transaction
             .messages
             .extend(&self.messages[messages_from..run.messages_to], &ruleset);
-        let records = &self.matched_data[data_from..run.data_to];
         if segment == 0 && transaction.matched_data.is_empty() {
             // The records lead: the transaction shares them with the
             // ruleset, all but an open last one.
+            let records = &self.matched_data[data_from..run.data_to];
             transaction.matched_data.restore(records, open);
         } else {
+            // Shared as well, after the transaction's own.
             transaction
                 .matched_data
-                .append(&mut records.to_vec(), &ruleset);
+                .append_initial(data_from..run.data_to, open, &ruleset);
         }
         if open {
             *open_record = Some(OpenRecord::Recorded(transaction.matched_data.len() - 1));

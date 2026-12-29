@@ -178,7 +178,32 @@ struct MatchDataSuffix {
     owned: Vec<DataRecord>,
     /// Prepared records interleave with owned ones. The index is the number
     /// of owned records preceding this one.
-    prepared: Vec<(usize, RuleAt)>,
+    prepared: Vec<(usize, Shared)>,
+}
+
+/// A record the ruleset holds, which a transaction refers to instead of
+/// copying it.
+#[derive(Clone, Copy)]
+enum Shared {
+    /// That of a shared comparison (super::super::plan::SharedComparison).
+    Comparison(RuleAt),
+    /// Record `i` of the transaction's initial state, past those it begins
+    /// with ([`MatchDataLog::restore`]).
+    Initial(usize),
+}
+
+impl Shared {
+    fn publish(self, ruleset: &CompiledRuleset, state: usize) -> MatchedData {
+        match self {
+            Self::Comparison(at) => at.prepared_data(ruleset, state).clone(),
+            Self::Initial(i) => ruleset
+                .initial_state(state)
+                .expect("prepared match data")
+                .matched_data[i]
+                .clone()
+                .publish(ruleset),
+        }
+    }
 }
 
 impl RuleAt {
@@ -270,11 +295,38 @@ impl MatchDataLog {
     }
 
     pub(super) fn push_prepared(&mut self, at: RuleAt, ruleset: &CompiledRuleset) {
+        self.push_shared(Shared::Comparison(at), ruleset);
+    }
+
+    /// Add the records `range` of the transaction's initial state after the
+    /// others, as a run of its prepared rules left them; the last one copied
+    /// when it is open, for the transaction to complete.
+    pub(super) fn append_initial(
+        &mut self,
+        range: std::ops::Range<usize>,
+        last_is_open: bool,
+        ruleset: &CompiledRuleset,
+    ) {
+        let shared = range.start..range.end - usize::from(last_is_open && !range.is_empty());
+        for i in shared.clone() {
+            self.push_shared(Shared::Initial(i), ruleset);
+        }
+        if shared.end < range.end {
+            let record = ruleset
+                .initial_state(self.state)
+                .expect("prepared match data")
+                .matched_data[shared.end]
+                .clone();
+            self.push(record, ruleset);
+        }
+    }
+
+    fn push_shared(&mut self, shared: Shared, ruleset: &CompiledRuleset) {
         if let Some(records) = self.published.get_mut() {
-            records.push(at.prepared_data(ruleset, self.state).clone());
+            records.push(shared.publish(ruleset, self.state));
         } else {
             let suffix = self.suffix.get_mut().unwrap();
-            suffix.prepared.push((suffix.owned.len(), at));
+            suffix.prepared.push((suffix.owned.len(), shared));
         }
     }
 
@@ -300,9 +352,9 @@ impl MatchDataLog {
                 .into_iter()
                 .map(|record| record.publish(ruleset));
             let mut consumed = 0;
-            for (before, at) in suffix.prepared {
+            for (before, shared) in suffix.prepared {
                 records.extend(owned.by_ref().take(before - consumed));
-                records.push(at.prepared_data(ruleset, self.state).clone());
+                records.push(shared.publish(ruleset, self.state));
                 consumed = before;
             }
             records.extend(owned);

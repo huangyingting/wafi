@@ -1318,8 +1318,12 @@ impl Transaction {
                 if let Some(record) = prepared {
                     self.matched_data
                         .push_prepared(RuleAt { phase, index: idx }, &self.ruleset);
-                    self.matched_vars
-                        .push((record.variable.clone(), record.value.clone()));
+                    // Read by none but the rule's own actions: the rule is no
+                    // chain, and they are emptied once it is over.
+                    if comparison.is_some_and(|comparison| comparison.reads_matched) {
+                        self.matched_vars
+                            .push((record.variable.clone(), record.value.clone()));
+                    }
                 }
 
                 // What a match does was worked out when the rules loaded.

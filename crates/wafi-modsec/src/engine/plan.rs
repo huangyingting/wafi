@@ -44,6 +44,10 @@ struct TargetSources {
 pub(super) struct SharedComparison {
     pub(super) position: usize,
     pub(super) record: Option<super::transaction::MatchedData>,
+    /// Whether the rule's actions name `MATCHED_VAR` or its relatives (in a
+    /// macro): only then does a match put its variable and value where they
+    /// read them, for the rest of the rule.
+    pub(super) reads_matched: bool,
 }
 
 impl SharedComparison {
@@ -86,7 +90,16 @@ impl SharedComparison {
                 value: value.clone(),
                 matched_portion: result.matched_value,
             });
-        Some(Box::new(Self { position, record }))
+        // Every text an action holds is in its debug form: a name of the
+        // matched variables anywhere in it, in any case, counts.
+        let reads_matched = format!("{:?}", rule.actions)
+            .to_ascii_lowercase()
+            .contains("matched_var");
+        Some(Box::new(Self {
+            position,
+            record,
+            reads_matched,
+        }))
     }
 }
 

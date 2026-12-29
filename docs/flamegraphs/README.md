@@ -36,5 +36,8 @@ What they show:
   takes 18%, X25519 14%.
 
 Follow-ups: issue #134 (WAF value-cache and allocation hot spots, TLS
-key-schedule cost). How these are made and read: docs/performance-practices.md
+key-schedule cost). The value cache and the allocations were reworked
+since these graphs (docs/component-results.md, "The WAF engine": one
+literal search per text, entries shared by chains, prepared rules'
+records shared). How these are made and read: docs/performance-practices.md
 §3, scripts/profile/profile.sh (the local variant).
