@@ -8,7 +8,10 @@ with a fast local feedback loop (no VM required) covering:
               `crs+semantic`, `libinjection`) across `mix` (production mixed
               traffic with configurable --attack-share, e.g. 0.10), `cve`,
               `payloads`, `csic` (--csic-sample 0 = all 61,065 requests),
-              `httpparams`, `blazehttp`, and optional held-out `openappsec`.
+              `httpparams`, `blazehttp`, optional held-out `openappsec`,
+              and the semantic-eval slices `semeval-<split>-<slice>`
+              (e.g. `semeval-dev-attacks_in_scope`; Holdout only with
+              --holdout, under docs/evaluation.md's rule).
               Reports recall %, benign FP %, deltas, req/s, and peak RSS.
   diff        Compare two per-request verdict JSONL files (baseline vs
               candidate): newly caught attacks, newly missed attacks, newly
@@ -56,6 +59,7 @@ MP_HEAD = (
 MP_TAIL = "\r\n------WebKitFormBoundaryMix7a--\r\n"
 
 SUPPORTED_PROFILES = ("crs", "semantic", "semantic-decode", "crs+semantic", "libinjection")
+SEMEVAL_SLICES = ("attacks_in_scope", "benign_hard", "benign_full")
 SUPPORTED_SETS = (
     "mix",
     "cve",
@@ -361,8 +365,25 @@ def iter_cleaned_jsonl_zst(zst_path: pathlib.Path, sname: str, buckets: set[str]
         proc.wait()
 
 
+def semeval_slice(name: str) -> tuple[str, str] | None:
+    """`semeval-<split>-<slice>` -> (split, slice), else None."""
+    if not name.startswith("semeval-"):
+        return None
+    split, _, slc = name[len("semeval-"):].partition("-")
+    if split in ("dev", "holdout") and slc in SEMEVAL_SLICES:
+        return split, slc
+    return None
+
+
 def iter_dataset(name: str, args, work_dir: pathlib.Path):
     """Yield `(req_id, raw_bytes, meta_dict)` tuples without creating temp `.req` files."""
+    sem = semeval_slice(name)
+    if sem:
+        path = pathlib.Path(args.semeval_dir).expanduser() / sem[0] / f"{sem[1]}.jsonl.zst"
+        if not path.exists():
+            sys.exit(f"{path} not found; pass --semeval-dir (scripts/bench/eval/semantic-eval.sh builds it)")
+        yield from iter_cleaned_jsonl_zst(path, name, None, False)
+        return
     if getattr(args, "cleaned_dir", None):
         cpath = pathlib.Path(args.cleaned_dir).expanduser() / f"{name}.jsonl.zst"
         if cpath.exists():
@@ -942,8 +963,16 @@ def cmd_ab(args) -> None:
         if p not in SUPPORTED_PROFILES:
             sys.exit(f"unknown profile {p!r}; choose from {', '.join(SUPPORTED_PROFILES)}")
     for s in sets:
-        if s not in SUPPORTED_SETS:
-            sys.exit(f"unknown set {s!r}; choose from {', '.join(SUPPORTED_SETS)}")
+        sem = semeval_slice(s)
+        if sem is None and s not in SUPPORTED_SETS:
+            sys.exit(f"unknown set {s!r}; choose from {', '.join(SUPPORTED_SETS)}, semeval-<split>-<slice>")
+        if sem and sem[0] == "holdout":
+            if not args.holdout:
+                sys.exit(f"{s}: the Holdout gives a release's final numbers only; pass --holdout '<reason>'")
+            uses = pathlib.Path(args.semeval_dir).expanduser() / "holdout" / "USES.log"
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            with uses.open("a") as f:
+                f.write(f"{stamp}\tsemantic_ab {s}\t{os.environ.get('USER', '?')}\t{args.holdout}\n")
 
     replay_bin = ensure_replay_bin(pathlib.Path(args.replay_bin))
     out_dir = pathlib.Path(args.out).expanduser()
@@ -963,7 +992,7 @@ def cmd_ab(args) -> None:
         for sname in sets:
             # Cache smaller datasets in memory so multi-profile runs only parse once;
             # stream multi-hundred-thousand-row corpora directly from disk/zip/sqlite.
-            stream_from_disk = sname in ("openappsec-legit", "wamm", "modsec30d")
+            stream_from_disk = sname in ("openappsec-legit", "wamm", "modsec30d") or semeval_slice(sname)
             cached_items = None
             if not stream_from_disk:
                 print(f"[{sname}] loading dataset...", file=sys.stderr)
@@ -1225,6 +1254,10 @@ def main() -> None:
                       help="Optional comma-separated bucket filter for --cleaned-dir (e.g. benign,injection_attack,proto_evasion)")
     p_ab.add_argument("--dedup", action="store_true",
                       help="Skip rows marked is_exact_dup=true when reading from --cleaned-dir")
+    p_ab.add_argument("--semeval-dir", default=str(pathlib.Path.home() / "wafi-work/datasets/wafi-datasets/semantic-eval"),
+                      help="semantic-eval slices for the semeval-<split>-<slice> sets")
+    p_ab.add_argument("--holdout", default="",
+                      help="Allow semeval-holdout-* sets: the reason, logged in holdout/USES.log")
     p_ab.add_argument("--crs-dir", default=str(DEFAULT_CRS_DIR))
     p_ab.add_argument("--replay-bin", default=str(DEFAULT_REPLAY))
     p_ab.add_argument("--threads", type=int, default=os.cpu_count() or 4)

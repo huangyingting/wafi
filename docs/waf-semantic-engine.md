@@ -64,7 +64,16 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
   `tests/response.rs` (chunk-boundary invariance, L0/L1/L2, redaction, opt-in PII),
   and `fuzz/fuzz_targets/{sql_detect,semantic_detect,response_detect}.rs` (verified under ASan + libFuzzer).
 
-### v2.5 hardened evaluation (2026-12-29, canonical `scripts/bench/eval/semantic-rules.conf` & Locked Holdout)
+### v2.5 hardened evaluation (2026-12-29)
+
+Two kinds of rows. The E7, E9, E10 and E5 rows are the shipped rule file
+(`scripts/bench/eval/semantic-rules.conf`) through `wafi-modsec`
+(`replay_raw`). The Dev and Holdout rows are `semantic_eval`: the engine on
+the evaluator's own field extraction, not the rule file (docs/evaluation.md,
+"Semantic engine evaluation"). On Dev benign traffic the rule file refuses
+two to three times as many requests ("Reproducing the numbers" below). The Holdout has
+been reported for every version since v1, so its rows are "seen Holdout"
+under the Holdout rule.
 
 | Corpus | `n` | v2.4 (M+ / H) | **v2.5 (M+ / H)** | FPR (M+ / H) |
 | --- | ---: | ---: | ---: | ---: |
@@ -72,12 +81,119 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
 | E9 Payloads (canonical `semantic-rules.conf`) | 5,548 | 60.67% (3,366) | **62.44% (3,464)** (+98) | n/a |
 | E10 CVE PoCs (canonical `semantic-rules.conf`) | 41 (35 atk / 6 ben) | 85.71% (30/35) | **85.71% (30/35) / 82.86%** | **0.000% (0/6)** |
 | E5 Evasion (canonical `semantic-rules.conf`) | 198 (165 atk / 33 ben) | 89.09% (147/165) | **90.91% (150/165)** all 5 classes | 9.09% (3) / 6.06% (2) |
-| Locked Holdout Attacks (`semantic_eval`) | 40,692 | 90.544% / 82.127% | **90.811% / 82.434%** | — |
-| Locked Holdout `benign_hard` (`semantic_eval`) | 75,110 | 0.218% / 0.099% | **0.237% / 0.113%** (CRS PL1 App: 42.72%) | — |
-| Locked Holdout `benign_full` (`semantic_eval`) | 217,634 | 0.181% / 0.045% | **0.193% / 0.051%** | — |
+| Holdout (seen) Attacks (`semantic_eval`) | 40,692 | 90.544% / 82.127% | **90.811% / 82.434%** | — |
+| Holdout (seen) `benign_hard` (`semantic_eval`) | 75,110 | 0.218% / 0.099% | **0.237% / 0.113%** (CRS PL1 App: 42.72%) | — |
+| Holdout (seen) `benign_full` (`semantic_eval`) | 217,634 | 0.181% / 0.045% | **0.193% / 0.051%** | — |
 | Dev Attacks (`semantic_eval`) | 176,660 | 85.303% / 77.728% | **85.821% / 78.289%** | — |
 | Dev `benign_hard` (`semantic_eval`) | 272,340 | 0.145% / 0.118% | **0.173% / 0.143%** | — |
 | 2020–2026 Synced Nuclei CVEs (blind, 2,541 CVEs) | 3,327 reqs | — | **75.53% / 68.47%** (KEV 256 CVEs: **64.07%**) | — |
+
+### Reproducing the numbers (Dev, 2026-12-29)
+
+`scripts/bench/eval/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full`:
+the build VM (Xeon 8370C, 48 vCPU, 24 threads), engine at `a20ac36`, decode on.
+It prints every table below (`semantic_report.py`); docs/evaluation.md
+has the report's fields and the Holdout rule. The evaluator's raw-body
+check of a parsed body now runs rule 210003's languages (`xml`, `xpath`,
+`nosql`, `deser`, `code`) instead of `xml` and `nosql` only: +20 M+ / +23 H
+attacks, no benign request.
+
+| Dev slice | `n` | engine (`semantic_eval`) M+ / H | rule file (`semantic-rules.conf`), refused |
+| --- | ---: | ---: | ---: |
+| `attacks_in_scope` (recall) | 176,660 | 85.833% / 78.301% | 85.829% (151,625) |
+| `benign_hard` (FPR) | 272,340 | 0.170% / 0.140% | **0.502% (1,368)** |
+| `benign_full` (FPR) | 876,585 | 0.192% / 0.065% | **0.349% (3,059)** |
+
+The rule file catches the same attacks as the engine but refuses about
+twice to three times as much benign traffic. Of the 1,368 `benign_hard`
+requests it refuses, the engine passes 925:
+- 877 send a body as `text/plain` (592) or without a Content-Type (285),
+  mostly bot-manager telemetry (`{"sensor_data":"…"}`) and CSP reports.
+  wafi-modsec parses a body of an unknown type as a form
+  (`SecRequestBodyUnknownArgs On`, its default), so the JSON blob reaches
+  rule 210002 cut at every `&` and `=` into fragments that no longer look
+  like telemetry: `sql.comment_truncation` (about 490), `xss.attr_breakout`
+  (78), `sql.tautology` (55), `ssrf.loopback` (33). The evaluator parses
+  the same bodies as JSON.
+- 185 are rule 210003's structural budget `scan_bytes_truncated` (xml) on
+  a large `REQUEST_BODY`, which matches as Medium by default since #158.
+  The rule for a structural budget is below 0.001% of Dev benign traffic;
+  through the rule file it is 0.068% of `benign_hard`.
+
+Until one of the two changes (the rule file, or wafi-modsec's handling of
+a JSON body of an unknown type), quote the rule file's row for what a
+deployment sees, and the engine's for the analysers.
+
+Per language (strict single-language `strong_construct` attacks, engine):
+
+| Language | `n` | M+ recall | 95% CI | H recall |
+| --- | ---: | ---: | --- | ---: |
+| `sql` | 108,665 | 98.49% | 98.41–98.56% | 91.98% |
+| `path` | 28,814 | 97.48% | 97.29–97.65% | 77.16% |
+| `ssrf` | 1,651 | 97.52% | 96.65–98.21% | 93.70% |
+| `xss` | 747 | 70.01% | 66.59–73.28% | 68.01% |
+| `shell` | 583 | 95.88% | 93.94–97.34% | 94.17% |
+| `template` | 514 | 70.62% | 66.48–74.53% | 64.40% |
+| `xml` | 106 | 97.17% | 91.95–99.41% | 97.17% |
+| `lookup` | 80 | 100.00% | 95.49–100.00% | 100.00% |
+| `nosql` | 60 | 100.00% | 94.04–100.00% | 98.33% |
+| micro (141,220) | | 98.01% | 97.93–98.08% | 88.77% |
+| **macro** (9 languages) | | **91.91%** | | **87.21%** |
+
+#### `detect_request` on Dev (#165)
+
+Requests at M+ / H, each step added to the one before (`semantic_eval
+--detect-request`, the same fields; fields with their own language set,
+the structured raw body and raw-query smuggling, count alike in every
+column):
+
+| Dev slice | per-field | + field context | + HPP assembly | + cross-field promotion | CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `attacks_in_scope` | 151,633 / 138,326 | +18 / +18 | +1 / +1 | +0 / +2 | +7.9% |
+| `benign_hard` | 463 / 380 | +0 / +0 | +14 / +0 | +0 / +3 | +7.9% |
+| `benign_full` | 1,686 / 570 | +1 / +1 | +25 / +0 | +0 / +3 | +6.5% |
+
+- Field context (the key and `key=value` checks) is a gain: 18 attacks
+  whose key carries the injection (`-1' OR 5*5` = `25`), one benign (a form
+  key that is a whole JSON telemetry blob).
+- HPP assembly gains one attack (at High) and adds 14 (`benign_hard`) or
+  25 (`benign_full`) benign requests at Medium: GA4 batches whose
+  duplicate `ep.link_url=javascript:void(0)` is exempt alone and not once
+  joined.
+- Cross-field promotion gains 2 attacks and adds 3 benign at High
+  (relative `../../assets/*.png` paths in several JSON fields).
+
+Neither promotion nor a Medium HPP assembly is a net gain on Dev. The
+proposed change (#165, `context.rs`): drop the promotion and report an HPP
+assembly only when it reaches High; on Dev that keeps +19 / +19 attacks
+for +0 / +0 `benign_hard` and +1 / +1 `benign_full`.
+
+#### Mutation retention on Dev (#160)
+
+Of the attack requests detected at M+ before a transform, the share still
+detected after it (`semantic_eval --mutations`; the transforms are
+defined in docs/evaluation.md):
+
+| Transform | Class | Applies to | M+ retained | H retained |
+| --- | --- | ---: | ---: | ---: |
+| `arg_pct_all` | wire | 16,619 | 100.00% | 100.00% |
+| `arg_plus_space` | wire | 6,573 | 100.00% | 100.00% |
+| `json_unicode_escape` | wire | 435 | 100.00% | 100.00% |
+| `query_to_form` | surface | 12,119 | 99.95% | 99.97% |
+| `query_to_json` | surface | 12,089 | 99.88% | 99.88% |
+| `sql_inline_comment` | language | 4,353 | **98.01%** (81 lost) | 97.99% |
+| `sql_keyword_case` | language | 4,284 | 100.00% | 100.00% |
+| `xss_tag_case` | language | 397 | 100.00% | 100.00% |
+| `path_dot_segment` | language | 728 | 100.00% | 100.00% |
+| `shell_tab` | language | 310 | 100.00% | 100.00% |
+| `arg_double_pct` | decode | 10,060 | 99.99% | 99.99% |
+| all | | | 99.84% (62,955 / 63,057) | |
+
+The SQL losses are payloads such as `1-1);/**/waitfor/**/delay/**/'0:0:15'/**/--/**/`
+and `1-1)/**/OR/**/406=(SELECT/**/406/**/FROM/**/PG_SLEEP(15))--`. The
+surface losses are mostly `&`-smuggled commands (`q=&&id`), which only
+the evaluator's raw-query check catches, and which a form or JSON body
+splits the same way.
 
 ### Compiler-frontend parser evaluation (v1 → v2)
 
@@ -405,6 +521,7 @@ than copying the whole value) is the next step.
 | BlazeHTTP (E7), GoTestWAF false-positive texts, CSIC normal | false positives, the main gain expected |
 | PayloadsAllTheThings/SecLists (E9), nemesida (E13), HttpParams (E16), CVE PoCs (E10) | detection, per language and per position |
 | AutoSpear and WAF-A-MoLE (E15) | adversarial robustness: bypasses found per query budget |
+| `semantic-eval` Dev (and, once per release, a Holdout): `scripts/bench/eval/semantic-eval.sh` | recall per language with intervals, micro and macro; FPR per traffic type; the rule file against the engine; `detect_request`; mutation retention (docs/evaluation.md) |
 | CRS regression corpus | confirmation mode's cost in CRS detections, counted and listed |
 | shadow mode (#118) | disagreements on live traffic before switching on |
 
@@ -514,9 +631,9 @@ Evaluated on the stratified multi-source corpus (`/data/wafi-datasets/semantic-e
   5. **Verified v2.5 end-to-end numbers via shipped `scripts/bench/eval/semantic-rules.conf`** (`replay_raw`):
      - **BlazeHTTP E7** (`n = 33,877`): **599/658 (91.03%) attack recall** (+15.2 pp vs v2.4 shipped rules `75.8%`, +5.0 pp vs v2.4 eval `86.0%`), **28/33,219 (0.084%) benign FPR** (web browsing corpus; lower than SafeLine Strict `0.099%`).
      - **Payloads E9** (`n = 5,548`): **3,464/5,548 (62.44%, +98 attacks vs v2.4)** — LDAP **38.28%** (49/128, 2.04× vs v2.4), RCE **51.38%** (616/1199, +5.17 pp), LFI **53.42%**, NoSQL **82.69%**, SQLi **73.96%**, SSTI **98.10%**, XSS **58.56%**, XXE **71.57%**.
-     - **Dev `benign_hard`** (`n = 272,340`, browsing/telemetry traffic): **0.173% M+ / 0.143% H** (Dev `attacks_in_scope` `n = 176,660`: **85.82% M+ / 78.29% H**, +914 M+ / +989 H attacks vs v2.4; `detect_request` net positive: +36 H attacks vs +3 H benign).
+     - **Dev `benign_hard`** (`n = 272,340`, browsing/telemetry traffic): **0.173% M+ / 0.143% H** (Dev `attacks_in_scope` `n = 176,660`: **85.82% M+ / 78.29% H**, +914 M+ / +989 H attacks vs v2.4). `detect_request` against the per-field verdict: see "`detect_request` on Dev" below (the earlier "+36 H attacks against +3 H benign" was not reproducible).
 
-> **Reporting note (#160):** On the Locked Holdout table below, micro-averaged recall (`96.47%`) is heavily weighted toward SQL (69.3% of samples) and Path (19.9%); the unweighted 9-language macro average is **90.37%**, and classes with `n < 100` (`template` `n=87`, `xml` `n=18`, `nosql` `n=16`, `lookup` `n=9`) have wide 95% Clopper-Pearson confidence intervals (`lookup` 66%–100%, `nosql` 48%–93%, `xml` 82%–100%, `template` 69%–87%). Benign FPR figures from `openappsec-legit` and BlazeHTTP reflect general web-browsing traffic; developer UGC, query-DSL APIs, and CMS editors should configure per-field `ContentKind` policies (`context.rs`) or rule exclusions (#166).
+> **Reporting note (#160):** On the Holdout table below, micro-averaged recall (`96.47%`) is heavily weighted toward SQL (69.3% of samples) and Path (19.9%). On the strict single-language `strong_construct` attacks (34,831, the per-language rows of `semantic_eval`'s v2.4 Holdout report) the micro average is 97.98% M / 88.31% H and the unweighted 9-language macro average **92.18% M / 85.99% H** (v1 78.84% / 72.77%, v2 83.63% / 77.31%, v2.1 85.29% / 79.06%, v2.2 85.53% / 79.30%, v2.3 92.12% / 85.92%, v2.5 92.20% / 86.00%, from each version's stored report; the 90.37% quoted here before was the competitor bench's stratified sample, not a macro average). Classes with `n < 100` (`template` `n=87`, `xml` `n=18`, `nosql` `n=16`, `lookup` `n=9`) have wide 95% Clopper-Pearson confidence intervals (`lookup` 66%–100%, `nosql` 48%–93%, `xml` 82%–100%, `template` 69%–87%). Benign FPR figures from `openappsec-legit` and BlazeHTTP reflect general web-browsing traffic; developer UGC, query-DSL APIs, and CMS editors should configure per-field `ContentKind` policies (`context.rs`) or rule exclusions (#166).
 
 #### Locked Holdout head-to-head: `wafi-semantic` v2.4 vs OWASP CRS 4.32.0 PL1 (`crs_vs_semantic`)
 
@@ -560,6 +677,10 @@ LOCAL=1 scripts/bench/eval/semantic.sh \
   --profiles crs,semantic,crs+semantic \
   --sets mix,cve,payloads,csic,blazehttp \
   --mix-count 1000 --attack-share 0.10
+
+# The rule file on the semantic-eval slices (semantic-eval.sh runs this too):
+LOCAL=1 scripts/bench/eval/semantic.sh --profiles semantic \
+  --sets semeval-dev-attacks_in_scope,semeval-dev-benign_hard
 
 # Inspect per-class and per-rule verdict deltas between two profiles:
 python3 -I scripts/bench/eval/semantic_ab.py diff \

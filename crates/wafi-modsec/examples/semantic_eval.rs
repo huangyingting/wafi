@@ -6,13 +6,14 @@
 //! evaluates all 9 semantic languages across Low/Medium/High tiers in a single
 //! multi-threaded pass.
 //!
-//! The numbers are the engine's on the evaluator's own field extraction (an
-//! upper bound for the shipped rule file, which inspects fewer headers and
-//! runs only rule 210003's languages on an unstructured body). The raw-body
-//! check of a structured body runs the languages rule 210003 of
+//! The numbers are the engine's on the evaluator's own field extraction, not
+//! the shipped rule file's: the rule file inspects every header, and a body
+//! as wafi-modsec's body processors parse it (the evaluator also parses a
+//! JSON body sent as `text/plain` or without a Content-Type as JSON). The
+//! raw-body check of a structured body runs the languages rule 210003 of
 //! `scripts/bench/eval/semantic-rules.conf` runs (read from that file).
-//! `scripts/bench/eval/semantic-eval.sh` runs it over the Dev slices and
-//! prints the tables docs/waf-semantic-engine.md quotes.
+//! `scripts/bench/eval/semantic-eval.sh` runs it, and the rule file, over
+//! the Dev slices and prints the tables docs/waf-semantic-engine.md quotes.
 //!
 //! Usage:
 //!   # Evaluate one JSONL / .jsonl.zst slice (multi-threaded):

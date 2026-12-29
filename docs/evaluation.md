@@ -115,6 +115,101 @@ HTTP/2, so engines see identical sequences.
 | E15 | Adversarial mutation of SQL injection: AutoSpear (MIT, semantic-tree mutation with Monte-Carlo search) and WAF-A-MoLE (MIT, guided mutation) against each engine's block/pass verdict, fixed query budget and seed | share of payloads with a bypass found; queries needed |
 | E16 | Further public HTTP attack datasets beyond CSIC 2010, where their licence allows | attacks stopped, benign blocked |
 
+### Semantic engine evaluation (wafi-semantic)
+
+The semantic engine (docs/waf-semantic-engine.md) is measured on its own
+corpus besides the sets above: `semantic-eval/`, built by
+`build_semantic_eval.py` from the five cleaned sources under
+`~/wafi-work/datasets/wafi-datasets/cleaned/` (never in the repo), split
+into Dev and Holdout by group (site, day, CVE, payload skeleton, endpoint)
+so no group is in both.
+
+One command builds the slices if they are missing, checks them against
+their manifest, runs `semantic_eval` and the shipped rule file on them, and
+prints the report:
+
+```bash
+scripts/bench/eval/semantic-eval.sh                       # Dev: attacks_in_scope, benign_hard
+scripts/bench/eval/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full
+scripts/bench/eval/semantic-eval.sh --holdout "v2.6 release numbers"   # see the rule below
+```
+
+`semantic_eval` measures the engine on the evaluator's own field
+extraction (`wafi-inspect`'s parser; path, query, body arguments, cookies,
+User-Agent, Referer and custom `X-*` headers, the raw body; a JSON body
+sent as `text/plain` or without a Content-Type is parsed as JSON). Those
+are not the shipped rule file's (`semantic-rules.conf`) values: it
+inspects every header, and a body as wafi-modsec's body processors parse
+it. So the script also runs the rule file through `wafi-modsec`
+(`semantic_ab.py`, sets `semeval-<split>-<slice>`) on the same slices, and
+the report puts the two side by side; quote the rule file's row for what
+a deployment sees. On Dev (2026-12-29) they agree on attacks but not on
+benign traffic: the rule file refuses two to three times as many
+requests, mostly telemetry beacons sent as `text/plain` or without a
+Content-Type (docs/waf-semantic-engine.md, "Reproducing the numbers").
+The raw-body check of a parsed body runs exactly rule 210003's languages
+(read from the rule file). The rule file is also measured on BlazeHTTP,
+E9 and E10 (`LOCAL=1 semantic.sh`).
+
+**The report every release gives** (`semantic_report.py`, from the JSON
+reports):
+1. the run: date, commit, machine, decode, the raw-body languages, the
+   data manifest;
+2. headline: recall on the attack slice, FPR on each benign slice, at
+   Medium+ and High, for the engine, and the rule file's refusals on the
+   same slices;
+3. per language, on strict single-language `strong_construct` attacks: `n`,
+   recall with a 95% Clopper-Pearson interval, and both averages: micro
+   (pooled, dominated by SQL and path) and macro (the unweighted mean over
+   languages). Quote the macro average and the intervals of the small
+   classes next to the micro one;
+4. FPR per benign source with the kind of traffic it is (web browsing,
+   application traffic, production log): a rate on browsing traffic says
+   little about developer content, query-DSL APIs or CMS editors;
+5. `detect_request` against the per-field verdict, per tier and step
+   (field context, HPP assembly, cross-field promotion), with the time of
+   each path (#165);
+6. mutation retention.
+
+**Mutation retention** (#160) is a per-release metric: of the attack
+requests detected before a transform, the share still detected after it.
+The mutation set is derived from the attack slice by the transforms
+`semantic_eval` defines (`Mutation`), each keeping what the attack does:
+- `wire` (only the encoding the parser removes changes): every byte of a
+  query or form value percent-encoded; values re-encoded with `+` for
+  spaces; JSON string punctuation as `\u00XX`;
+- `surface` (the arguments move to another place the application reads):
+  a body-less request's query as a form body, and as a JSON object;
+- `language` (an equivalent payload in its own language): SQL spaces as
+  `/**/`, SQL keywords in alternating case, HTML tag names in alternating
+  case, `../` as `.././`, shell spaces as tabs;
+- `decode` (the application decodes twice): values percent-encoded twice.
+
+A transform that does not apply to a request (no query, not SQL, ...) is
+not counted; the report gives how many requests each applies to.
+`--mutations-out` writes the set, to run it through other WAFs. It
+complements E15, which searches for bypasses of SQL injection adaptively.
+
+**Holdout rule.**
+1. Dev is for development: look at any Dev record, miss or false
+   positive, and tune on them.
+2. The Holdout gives a release's final numbers, once, after tuning has
+   stopped: `semantic-eval.sh --holdout "<release and why>"`, from a clean,
+   committed tree. The script records each use (date, commit, user, reason)
+   in `semantic-eval/holdout/USES.log` and keeps no sample records, only
+   counts.
+3. Nobody looks at Holdout records, misses or false positives, and no
+   change is made because of a Holdout result. If one is (a regression
+   seen there and fixed), that Holdout is spent.
+4. A Holdout serves one release report. After that, and once it is spent,
+   its numbers are labelled "seen Holdout", and the next release cuts a new
+   one from data the engine has not been tuned on (new sources or later
+   dates), with a new split salt in `build_semantic_eval.py`.
+
+The current Holdout (salt `wafi-semantic-eval-v1`) was reported for every
+version from v1 to v2.5, so its numbers are "seen Holdout". A new one is
+still to be cut.
+
 ### 3. Protocol correctness and smuggling
 
 | ID | Scenario | Metric |
