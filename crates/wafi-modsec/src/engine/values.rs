@@ -169,16 +169,19 @@ pub(crate) struct ValueCache {
     /// What the values of a variable transformed by a chain hold together
     /// ([`summary`](Self::summary)).
     unions: Vec<Union>,
-    /// Where the summary of a variable and chain is in `unions`.
-    union_index: HashMap<(VariableName, u32), u32, BuildHasherDefault<KeyHasher>>,
+    /// Where the summary of a variable and chain is in `unions`, by the
+    /// number the ruleset gave the pair (`plan::number_unions`; [`NONE`]:
+    /// not worked out yet).
+    union_at: Vec<u32>,
     /// What rules concluded of values in earlier requests (super::cross),
     /// while a phase runs.
     cross: Option<CrossCache>,
     /// The rules known from earlier requests not to match any value of a
     /// variable ([`every_value_missed`](Self::every_value_missed)): the
     /// values' bits of the cache across requests ANDed, `words` of them at
-    /// `misses[at..]`, by variable, as `(variable, at)`.
-    all_missed: Vec<(VariableName, u32)>,
+    /// `misses[at..]`, by variable (its number as a `VariableName`;
+    /// [`NONE`]: not worked out yet).
+    all_missed: Vec<u32>,
     misses: Vec<u64>,
     /// The verdict cache filled up during this phase: a request of more
     /// values than it keeps (a form of thousands of arguments) gains nothing
@@ -261,7 +264,7 @@ impl ValueCache {
         self.found.clear();
         self.marks.clear();
         self.unions.clear();
-        self.union_index.clear();
+        self.union_at.clear();
         self.all_missed.clear();
         self.misses.clear();
         self.cross_full = false;
@@ -429,9 +432,10 @@ impl ValueCache {
         slot: u32,
         visit: impl Fn(&mut dyn FnMut(Cow<'_, str>)),
     ) -> bool {
-        let at = match self.all_missed.iter().find(|(v, _)| *v == variable) {
-            Some(&(_, at)) => at as usize,
-            None => {
+        let number = variable as usize;
+        let at = match self.all_missed.get(number) {
+            Some(&at) if at != NONE => at as usize,
+            _ => {
                 let Some(words) = self.cross.as_ref().map(CrossCache::words) else {
                     return false;
                 };
@@ -463,7 +467,10 @@ impl ValueCache {
                         }
                     }
                 });
-                self.all_missed.push((variable, at as u32));
+                if self.all_missed.len() <= number {
+                    self.all_missed.resize(number + 1, NONE);
+                }
+                self.all_missed[number] = at as u32;
                 at
             }
         };
@@ -752,8 +759,9 @@ impl ValueCache {
         start..end
     }
 
-    /// What every value of `variable`, transformed by `pipeline`, holds
-    /// together ([`Summary`]): worked out the first time a rule with a slot
+    /// What every value of a variable, transformed by `pipeline`, holds
+    /// together ([`Summary`]), the pair being number `union` of the
+    /// ruleset's (`plan::number_unions`): worked out the first time a rule with a slot
     /// among `literals`, the strings of the chain's group, asks in a phase,
     /// and kept with the values transformed, for the rules after; `None`
     /// before.
@@ -764,19 +772,19 @@ impl ValueCache {
     /// out.
     pub(crate) fn summary(
         &mut self,
-        variable: VariableName,
+        union: u16,
         pipeline: &TransformationPipeline,
         literals: Option<&ChainLiterals>,
         visit: impl Fn(&mut dyn FnMut(Cow<'_, str>)),
     ) -> Option<Summary<'_>> {
-        let chain = pipeline.id();
-        let index = match self.union_index.get(&(variable, chain)) {
-            Some(&index) => index as usize,
+        let number = usize::from(union);
+        let index = match self.union_at.get(number) {
+            Some(&index) if index != NONE => index as usize,
             // Worth working out only for a rule whose strings may rule the
             // target out: the profile alone seldom does, as the values hold
             // most bytes together, and it would transform every value of a
             // target the rule's own checks pass over cheaply.
-            None => {
+            _ => {
                 let literals = literals?;
                 let (offset, words) = (literals.offset(), literals.words());
                 let at = self.marks.len();
@@ -807,8 +815,10 @@ impl ValueCache {
                     marks: profile.is_some().then_some(at as u32),
                     profile,
                 });
-                self.union_index
-                    .insert((variable, chain), self.unions.len() as u32 - 1);
+                if self.union_at.len() <= number {
+                    self.union_at.resize(number + 1, NONE);
+                }
+                self.union_at[number] = self.unions.len() as u32 - 1;
                 self.unions.len() - 1
             }
         };

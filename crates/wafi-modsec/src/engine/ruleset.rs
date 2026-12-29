@@ -990,6 +990,13 @@ impl CompiledRuleset {
             }
         }
         ruleset.cross_slots = slots;
+        let rules = &ruleset.rules;
+        super::plan::number_unions(
+            ruleset
+                .plans
+                .iter_mut()
+                .flat_map(|(phase, plans)| rules.for_phase(*phase).iter().zip(plans.iter_mut())),
+        );
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         ruleset.cross_generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let rules = &ruleset.rules;

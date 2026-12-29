@@ -483,3 +483,79 @@ Allocations per transaction (same bench): get_query 157 → 152, attack
   with the same strings and made of the values' own entries: the 1.8 KB
   JSON POST −1.9%, every other fixture +0.2% to +1.3% (the added look at
   each variable's values, and code moved out of `evaluate_rule`).
+
+Third round: what a rule pays for each target before it reaches a value.
+On a GET, 331 rules a transaction reaches, 73 answered by a shared TX
+comparison and 31 by the presence of what they read; 226 went into
+`evaluate_rule`, which set up a resolver, the operator's state and the
+`ctl:` checks and then asked of every target in turn whether it could
+matter: 571 targets were passed over by the request's collections
+(presence, width), 51 by earlier requests' misses, 174 by what the values
+hold together, and 127 visited, 43 of them empty. 118 of the 226 rules
+visited no value at all.
+- Each target has a gate in the rule's plan (`plan::Gate`, 16 bytes, the
+  rule's gates together): the collections whose presence and widths can
+  rule it out, whether the values' summary and their misses across
+  requests can (a target that reads every value of a variable the request
+  holds, as it is, for a rule whose operand has no macro; the summary
+  also needs a rule that is not negated and not multiMatch), its variable,
+  and the number the ruleset gave the pair of its variable and the rule's
+  chain. All of it is derived from the rule's targets, operator and
+  transformations at load.
+- `evaluate_rule` first finds the first target that may matter, by the
+  gates alone, before anything is set up; a rule with none ends there.
+  The loop then starts at that target, asking the same of each later one
+  at the point it asked before: no value of the rule is visited earlier
+  than it was, and what the phase learns of a variable is worked out by
+  the same rule as before.
+- Summaries and the ANDed misses are kept by number (the pair's, the
+  variable's) instead of a hash map and a list searched per target; the
+  presence and width test stays inline and the look at the values goes
+  out of line (`rules_out_by_values`); a rule's bounds hold the shortest
+  length per alphabet, a table look instead of a `match` per collection.
+- An operator argument that is one `%{tx.<key>}` (`@within`, `@eq`,
+  `@ge`, ...) reads the variable where the shared TX holds it, as a
+  `TX:key` target does, instead of expanding the macro; texts are searched
+  for `%{` by their `%` (`operand_macro::find_open`) rather than by a
+  substring searcher set up for each text (messages, `setvar` names and
+  operands). A rule's operator macros were already expanded once per
+  transaction (a rule runs once a phase), and what they read (TX) can
+  change between any two rules, so nothing is kept across rules.
+
+The differential (`tests/crs_conformance.rs`,
+`passing_over_targets_changes_no_outcome_on_the_corpus`): every corpus
+stage, twice with the gates (the second meets the verdicts across requests
+the first left) and once with none of them, nor any of the earlier
+rounds' skips (`engine::set_target_gates(false)`: every collection present
+and of any width, no summary, no misses); the rules matched, messages,
+matched data, TX and intervention must be the same.
+
+| Request | before | gates | + out of line, bounds table | + `%{tx.*}` operands, `%{` search | |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GET with a query (profile) | 460,445 | 428,533 | 412,082 | 404,527 | −12.1% |
+| 1.8 KB JSON POST (profile) | 1,349,817 | 1,321,059 | 1,304,008 | 1,298,831 | −3.8% |
+| form POST (profile) | 398,554 | 368,093 | 352,193 | 346,452 | −13.1% |
+| blocked SQL injection (profile) | 412,443 | 384,585 | 369,361 | 359,552 | −12.8% |
+| `wc_get` | 438,888 | 416,523 | 396,550 | 387,408 | −11.7% |
+| `wc_form` | 478,984 | 450,951 | 434,490 | 426,858 | −10.9% |
+| `wc_json` | 387,625 | 364,072 | 346,721 | 339,291 | −12.5% |
+| `wc_json_2k` | 982,253 | 950,156 | 935,247 | 928,623 | −5.5% |
+| `wc_multipart` | 513,756 | 481,870 | 465,621 | 458,324 | −10.8% |
+| `wc_sqli` | 457,953 | 431,212 | 415,859 | 404,425 | −11.7% |
+| `wc_xss` | 477,905 | 449,943 | 433,892 | 419,933 | −12.1% |
+
+Through the gateway (`crates/wafi-gateway/examples/alloc_per_request.rs`,
+mimalloc, CRS 4.32 PL1, callgrind over 300 requests, each build in its own
+target directory): `waf-get` 474,965 → 417,471 instructions per request
+(−12.1%), `waf-json` 475,108 → 414,914 (−12.7%); 187 and 235 allocations
+either way.
+
+Allocations per transaction are unchanged. The JSON bodies gain least:
+their cost is in the values (transforming, marking), not in passing
+targets over. What is left of a GET: `evaluate_rule` for the rules with a
+value to test (about 230 instructions of its own each), the loop over a
+phase's rules (`run_rules_from`, about 130 per rule reached, most of it
+the bookkeeping of chains, skips and prepared runs), the summaries'
+first look at each variable (transforming and marking every value), and
+`setvar` macros (`%{tx.critical_anomaly_score}`, a dozen a transaction,
+read through `TxCollection::values`).

@@ -11,6 +11,13 @@ mod cross;
 pub fn clear_verdict_cache() {
     cross::clear_thread();
 }
+/// Whether this thread's transactions pass over rules and targets no value
+/// of which can matter, before visiting the values (on by default): for
+/// tests that compare outcomes with and without.
+#[doc(hidden)]
+pub fn set_target_gates(on: bool) {
+    plan::set_target_gates(on);
+}
 pub mod dns;
 pub mod intervention;
 mod literals;

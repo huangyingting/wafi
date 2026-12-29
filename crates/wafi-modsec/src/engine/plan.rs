@@ -34,10 +34,90 @@ pub(super) enum TargetPlan {
     HeaderKey { key: String, lowered: String },
 }
 
-/// Request collections whose presence or width can rule out one target.
-struct TargetSources {
+/// What can rule out one target of a rule before its values are visited,
+/// laid out together for all the rule's targets: the request collections
+/// whose presence or width can, and whether what the phase learns of the
+/// variable's values as a whole can (the values' summary of the rule's
+/// chain, their misses across requests), which holds for a target that
+/// reads every value of a variable the request holds, as it is, for a rule
+/// that tests each value on its own.
+#[derive(Clone, Copy)]
+pub(super) struct Gate {
     presence: u64,
     widths: u8,
+    /// [`SUMMARY`] and [`CROSS`].
+    flags: u8,
+    pub(super) variable: VariableName,
+    /// The number of the target's variable and the rule's transformation
+    /// chain among the ruleset's ([`number_unions`]), for its summary.
+    pub(super) union: u16,
+}
+
+/// The target may be passed over by the summary of its values
+/// (`ValueCache::summary`).
+const SUMMARY: u8 = 1;
+/// The target may be passed over by its values' misses across requests
+/// (`ValueCache::every_value_missed`), if the rule has a slot there.
+const CROSS: u8 = 2;
+
+impl Gate {
+    fn of(rule: &CompiledRule, spec: &VariableSpec) -> Self {
+        let expands_operand = !rule.operand_unresolvable && rule.operand_has_macro;
+        let whole = rule.transformations.id() != 0
+            && super::values::holds_request_data(spec.name)
+            && spec.selection.is_none()
+            && !spec.count_mode
+            && !expands_operand;
+        let mut flags = 0;
+        if whole {
+            flags |= CROSS;
+            if !rule.operator_negated && !rule.multi_match {
+                flags |= SUMMARY;
+            }
+        }
+        Self {
+            presence: presence_source(spec),
+            widths: sources(spec),
+            flags,
+            variable: spec.name,
+            union: u16::MAX,
+        }
+    }
+
+    /// Whether the values' summary may pass over the target.
+    #[inline]
+    pub(super) fn by_summary(&self) -> bool {
+        self.flags & SUMMARY != 0 && self.union != u16::MAX
+    }
+
+    /// Whether the values' misses across requests may pass over the target.
+    #[inline]
+    pub(super) fn by_misses(&self) -> bool {
+        self.flags & CROSS != 0
+    }
+}
+
+/// Number each pair of a variable and a transformation chain whose summary
+/// a target may ask for, so that a phase keeps summaries by number
+/// (`ValueCache::summary`). Pairs past `u16::MAX - 1` get none, and their
+/// targets are not passed over by summary.
+pub(super) fn number_unions<'a>(
+    plans: impl Iterator<Item = (&'a CompiledRule, &'a mut RulePlan)>,
+) -> u32 {
+    let mut numbers = std::collections::HashMap::new();
+    for (rule, plan) in plans {
+        for gate in plan.gates.iter_mut() {
+            if gate.flags & SUMMARY == 0 {
+                continue;
+            }
+            let next = numbers.len();
+            let number = *numbers
+                .entry((gate.variable, rule.transformations.id()))
+                .or_insert(next);
+            gate.union = u16::try_from(number).unwrap_or(u16::MAX);
+        }
+    }
+    numbers.len().min(usize::from(u16::MAX)) as u32
 }
 
 /// The result of comparing a shared TX default, valid while the transaction
@@ -111,19 +191,59 @@ impl SharedComparison {
     }
 }
 
+/// A `%{tx.<key>}` operator argument: the key, lowercased as `TX` stores
+/// it, and where the variables a transaction shares hold it, if they do,
+/// for each initial state (as [`TargetPlan::TxKey`]).
+pub(super) struct OperandTx {
+    pub(super) lowered: Box<str>,
+    positions: Box<[Option<usize>]>,
+}
+
+impl OperandTx {
+    fn of(rule: &CompiledRule, shared_txs: &[Option<&HashMapCollection>]) -> Option<Self> {
+        use OperatorName::{Eq, Ge, Gt, Le, Lt, Within};
+        if !matches!(rule.operator_spec.name, Within | Eq | Gt | Lt | Ge | Le) {
+            return None;
+        }
+        let lowered =
+            super::operand_macro::tx_key(&rule.operator_spec.argument)?.to_ascii_lowercase();
+        let positions = shared_txs
+            .iter()
+            .map(|shared| {
+                shared
+                    .and_then(|tx| tx.find(&lowered))
+                    .map(|(position, _)| position)
+            })
+            .collect();
+        Some(Self {
+            lowered: lowered.into_boxed_str(),
+            positions,
+        })
+    }
+
+    /// Where the variables initial state `state` shares hold the key.
+    #[inline]
+    pub(super) fn position(&self, state: usize) -> Option<usize> {
+        self.positions.get(state).copied().flatten()
+    }
+}
+
 /// The plan of one rule.
 pub(super) struct RulePlan {
     /// For each initial state, the comparison of its shared TX default;
     /// empty when there is none in any.
     shared_comparisons: Box<[Option<Box<SharedComparison>>]>,
     possible_sources: u64,
-    pub(super) within_tx_key: Option<Box<str>>,
+    /// The TX variable an operator argument that is one `%{tx.<key>}`
+    /// names, for `@within` and the numeric comparisons: what the argument
+    /// expands to is that variable's first value.
+    pub(super) operand_tx: Option<OperandTx>,
     /// Union of the width sources for every target. Zero if any target
     /// cannot be ruled out by width, including count and scalar targets.
     all_width_sources: u8,
     targets: Vec<TargetPlan>,
-    /// The presence and width tests available for each target, in rule order.
-    sources: Vec<TargetSources>,
+    /// What can rule out each target, in rule order.
+    gates: Box<[Gate]>,
     /// Lengths below which a value of a narrow alphabet cannot match, as it
     /// stands before the rule's transformations.
     pub(super) too_short: Option<TooShort>,
@@ -143,6 +263,10 @@ pub(super) struct TooShort {
     token: usize,
     dotted: usize,
     alphanumeric: usize,
+    /// For each [`Alphabet`], by its number, the length below which no value
+    /// of a collection written in it can match ([`rules_out_all`]
+    /// (Self::rules_out_all)).
+    shortest: [usize; 4],
 }
 
 impl TooShort {
@@ -167,16 +291,24 @@ impl TooShort {
             || len < self.alphanumeric && profile.within(&ALPHANUMERIC)
     }
 
-    /// Whether no value of a collection as wide as `width` can match.
-    fn rules_out_all(&self, width: Width) -> bool {
-        match width.alphabet {
-            Alphabet::Alphanumeric => {
-                width.longest < self.token.max(self.dotted).max(self.alphanumeric)
-            }
-            Alphabet::Dotted => width.longest < self.token.max(self.dotted),
-            Alphabet::Token => width.longest < self.token,
-            Alphabet::Any => false,
+    fn new(token: usize, dotted: usize, alphanumeric: usize) -> Self {
+        let mut shortest = [0; 4];
+        shortest[Alphabet::Alphanumeric as usize] = token.max(dotted).max(alphanumeric);
+        shortest[Alphabet::Dotted as usize] = token.max(dotted);
+        shortest[Alphabet::Token as usize] = token;
+        shortest[Alphabet::Any as usize] = 0;
+        Self {
+            token,
+            dotted,
+            alphanumeric,
+            shortest,
         }
+    }
+
+    /// Whether no value of a collection as wide as `width` can match.
+    #[inline]
+    fn rules_out_all(&self, width: Width) -> bool {
+        width.longest < self.shortest[width.alphabet as usize]
     }
 
     fn of(rule: &CompiledRule) -> Option<Self> {
@@ -190,11 +322,12 @@ impl TooShort {
                 .all(|name| kept.iter().any(|k| k.eq_ignore_ascii_case(name)))
         };
         let keeps_dotted_words = keeps(KEEP_ALPHANUMERICS);
-        let bounds = Self {
-            token: if keeps(KEEP_TOKENS) { token } else { 0 },
-            dotted: if keeps_dotted_words { dotted } else { 0 },
-            alphanumeric: if keeps_dotted_words { alphanumeric } else { 0 },
-        };
+        let (token, dotted, alphanumeric) = (
+            if keeps(KEEP_TOKENS) { token } else { 0 },
+            if keeps_dotted_words { dotted } else { 0 },
+            if keeps_dotted_words { alphanumeric } else { 0 },
+        );
+        let bounds = Self::new(token, dotted, alphanumeric);
         (bounds.token > 1 || bounds.dotted > 1 || bounds.alphanumeric > 1).then_some(bounds)
     }
 }
@@ -263,37 +396,27 @@ impl RulePlan {
         if shared_comparisons.iter().all(Option::is_none) {
             shared_comparisons = Box::default();
         }
-        let sources: Vec<_> = rule
+        let gates: Box<[_]> = rule
             .variables
             .iter()
-            .map(|spec| TargetSources {
-                presence: presence_source(spec),
-                widths: sources(spec),
-            })
+            .map(|spec| Gate::of(rule, spec))
             .collect();
-        let all_width_sources = sources
+        let all_width_sources = gates
             .iter()
             .try_fold(0, |mask, source| {
                 (source.widths != 0).then_some(mask | source.widths)
             })
             .unwrap_or(0);
         Self {
-            within_tx_key: if rule.operator_spec.name == OperatorName::Within {
-                super::operand_macro::tx_key(&rule.operator_spec.argument)
-                    .map(|key| key.to_ascii_lowercase().into_boxed_str())
-            } else {
-                None
-            },
+            operand_tx: OperandTx::of(rule, shared_txs),
             all_width_sources,
             shared_comparisons,
-            possible_sources: if sources.is_empty() {
+            possible_sources: if gates.is_empty() {
                 ALWAYS
             } else {
-                sources
-                    .iter()
-                    .fold(0, |mask, source| mask | source.presence)
+                gates.iter().fold(0, |mask, gate| mask | gate.presence)
             },
-            sources,
+            gates,
             too_short: TooShort::of(rule),
             literal_slot: None,
             cross_slot: None,
@@ -317,22 +440,30 @@ impl RulePlan {
 
     /// Whether no value of the target at `position` can match, going by the
     /// presence and widths of the request's collections.
-    #[inline]
+    #[cfg(test)]
     pub(super) fn rules_out_target(&self, position: usize, widths: &Widths) -> bool {
-        let Some(source) = self.sources.get(position) else {
-            return false;
-        };
-        if source.presence & widths.present == 0 {
+        self.gates
+            .get(position)
+            .is_some_and(|gate| self.rules_out_gate(gate, widths))
+    }
+
+    /// Whether no value of the target whose gate is `gate` can match, going
+    /// by the presence and widths of the request's collections.
+    #[inline]
+    pub(super) fn rules_out_gate(&self, gate: &Gate, widths: &Widths) -> bool {
+        if gate.presence & widths.present == 0 {
             return true;
         }
         let Some(bounds) = &self.too_short else {
             return false;
         };
-        let sources = source.widths;
-        sources != 0
-            && (0..SOURCES)
-                .filter(|source| sources & (1 << source) != 0)
-                .all(|source| bounds.rules_out_all(widths.collections[source]))
+        gate.widths != 0 && widths.all_too_short(gate.widths, bounds)
+    }
+
+    /// What can rule out each target, in rule order.
+    #[inline]
+    pub(super) fn gates(&self) -> &[Gate] {
+        &self.gates
     }
 
     /// The comparison of the shared TX default of initial state `state`.
@@ -554,6 +685,20 @@ impl Width {
 pub(super) struct Widths {
     collections: [Width; SOURCES],
     present: u64,
+    /// No target is passed over before its values are visited
+    /// ([`set_target_gates`]).
+    pub(super) ungated: bool,
+}
+
+thread_local! {
+    static TARGET_GATES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether this thread's transactions pass over targets and rules before
+/// visiting their values, by what can rule them out ([`Gate`]): on unless
+/// a test that compares outcomes with and without turns it off.
+pub(super) fn set_target_gates(on: bool) {
+    TARGET_GATES.with(|gates| gates.set(on));
 }
 
 impl Widths {
@@ -570,6 +715,16 @@ impl Widths {
     }
 
     pub(super) fn of(request: &RequestData) -> Self {
+        if !TARGET_GATES.with(std::cell::Cell::get) {
+            return Self {
+                collections: [Width {
+                    longest: usize::MAX,
+                    alphabet: Alphabet::Any,
+                }; SOURCES],
+                present: u64::MAX,
+                ungated: true,
+            };
+        }
         let values = |c: &'_ HashMapCollection| Width::of(c.iter().map(|(_, value)| value));
         // Bound the work for requests with many headers by treating every
         // header key as potentially present.
@@ -607,6 +762,7 @@ impl Widths {
         }
         Self {
             present,
+            ungated: false,
             collections: [
                 Width::of(
                     request
@@ -1037,11 +1193,7 @@ mod tests {
 
     #[test]
     fn bounds_rule_out_short_values_of_a_narrow_alphabet_only() {
-        let bounds = TooShort {
-            token: 4,
-            dotted: 4,
-            alphanumeric: 6,
-        };
+        let bounds = TooShort::new(4, 4, 6);
         for (value, out) in [
             ("", true),
             ("abc", true),
@@ -1057,11 +1209,7 @@ mod tests {
         }
         // A long value is not scanned.
         assert!(!bounds.rules_out("a".repeat(65).as_bytes()));
-        let letters_only = TooShort {
-            token: 0,
-            dotted: 0,
-            alphanumeric: 80,
-        };
+        let letters_only = TooShort::new(0, 0, 80);
         assert!(letters_only.rules_out("a".repeat(64).as_bytes()));
     }
 
