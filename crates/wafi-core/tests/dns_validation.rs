@@ -76,6 +76,19 @@ async fn server() -> (UdpSocket, SocketAddr) {
     (udp, addr)
 }
 
+/// A UDP and a TCP socket on one port number. The TCP one may be taken by
+/// another test running alongside (a connection's local port), so pairs are
+/// tried until both bind, as `dns.rs`'s own tests do.
+async fn server_pair() -> (UdpSocket, SocketAddr, TcpListener) {
+    for _ in 0..50 {
+        let (udp, addr) = server().await;
+        if let Ok(tcp) = TcpListener::bind(addr).await {
+            return (udp, addr, tcp);
+        }
+    }
+    panic!("no port free for both UDP and TCP");
+}
+
 fn resolver(addr: SocketAddr, timeout_ms: u64) -> Resolver {
     Resolver::new(vec![addr])
         .with_timeout(Duration::from_millis(timeout_ms))
@@ -127,8 +140,7 @@ async fn takes_only_the_answer_to_its_question() {
 #[tokio::test]
 async fn truncation_goes_to_tcp_which_is_checked_too() {
     for tcp_reply in ["good", "wrong id", "cut short", "closed"] {
-        let (udp, addr) = server().await;
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        let (udp, addr, tcp) = server_pair().await;
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             let (n, from) = udp.recv_from(&mut buf).await.unwrap();
