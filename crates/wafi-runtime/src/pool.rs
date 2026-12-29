@@ -433,6 +433,9 @@ struct Incoming {
 
 struct Sched {
     classes: [ClassQueue; 3],
+    /// Pool-wide `(held_jobs, held_cost)` per key across all priority classes,
+    /// so global `over_bounds` checks stay O(1) and cross-class accurate.
+    key_totals: HashMap<u64, (usize, u64), FastState>,
     /// Submissions made while the lock was busy, admitted by the next
     /// worker to take it.
     inbox: mpsc::Receiver<Incoming>,
@@ -489,22 +492,31 @@ impl Sched {
         ) {
             return Err((Rejected::Throttled, job));
         }
-        // Past the bounds, only a key still within its fair slice of the
-        // nominal bounds (or holding no jobs yet) may use the overflow
-        // reserve (up to twice the bounds, checked on submission): a key
-        // that filled the queue alone must not lock out keys after it, and
-        // two keys cannot collude to exhaust the overflow reserve.
+        // Past the global bounds, evaluate key totals across all priority
+        // classes so lower-priority saturation cannot lock out `Interactive`
+        // work, a single key cannot evade bounds by switching classes, and a
+        // first job cannot swallow the entire cost overflow reserve.
         let (held_jobs, held_cost) = shared.counts.held();
-        let over_bounds = held_jobs > limits.max_jobs || held_cost > limits.max_cost;
-        if over_bounds {
-            let under_job_slice = mine_jobs == 0
-                || ((mine_jobs + 1).saturating_mul(active) <= limits.max_jobs
-                    && (mine_jobs as u64) < job_floor);
-            let under_cost_slice = mine_cost == 0
-                || (u128::from(mine_cost.saturating_add(cost)) * (active as u128)
+        let over_jobs = held_jobs > limits.max_jobs;
+        let over_cost = held_cost > limits.max_cost;
+        if over_jobs || over_cost {
+            let (mine_pool_jobs, mine_pool_cost, pool_known) = self
+                .key_totals
+                .get(&job.key)
+                .map_or((0, 0, false), |&(j, c)| (j, c, true));
+            let pool_active = self.key_totals.len() + usize::from(!pool_known);
+            let under_job_slice = !over_jobs
+                || mine_pool_jobs == 0
+                || ((mine_pool_jobs + 1).saturating_mul(pool_active) <= limits.max_jobs
+                    && (mine_pool_jobs as u64) < job_floor);
+            let after_pool_cost = mine_pool_cost.saturating_add(cost);
+            let first_cost_cap = limits.key_floor_cost.min((limits.max_cost / 2).max(1));
+            let under_cost_slice = !over_cost
+                || (mine_pool_cost == 0 && cost <= first_cost_cap)
+                || (u128::from(after_pool_cost) * (pool_active as u128)
                     <= u128::from(limits.max_cost)
-                    && mine_cost.saturating_add(cost) <= limits.key_floor_cost);
-            if active <= 1 || !under_job_slice || !under_cost_slice {
+                    && after_pool_cost <= limits.key_floor_cost);
+            if pool_active <= 1 || !under_job_slice || !under_cost_slice {
                 return Err((Rejected::Overloaded, job));
             }
         }
@@ -520,6 +532,9 @@ impl Sched {
             entry.in_ring = true;
             queue.ring.push_back(job.key);
         }
+        let total = self.key_totals.entry(job.key).or_default();
+        total.0 += 1;
+        total.1 = total.1.saturating_add(cost);
         Ok(())
     }
 
@@ -549,6 +564,13 @@ impl Sched {
             queue.held_cost -= done.cost;
             if queue.held_jobs == 0 {
                 class.keys.remove(&done.key);
+            }
+        }
+        if let Some((jobs, cost)) = self.key_totals.get_mut(&done.key) {
+            *jobs = jobs.saturating_sub(1);
+            *cost = cost.saturating_sub(done.cost);
+            if *jobs == 0 {
+                self.key_totals.remove(&done.key);
             }
         }
     }
@@ -587,6 +609,7 @@ impl Sched {
             class.held_jobs = 0;
             class.held_cost = 0;
         }
+        self.key_totals.clear();
         while let Ok(job) = self.inbox.try_recv() {
             out.push(job.queued);
         }
@@ -1072,6 +1095,7 @@ impl ComputePool {
         let shared = Arc::new(Shared {
             sched: Mutex::new(Sched {
                 classes: [ClassQueue::new(), ClassQueue::new(), ClassQueue::new()],
+                key_totals: HashMap::with_hasher(FastState::default()),
                 inbox: inbox_rx,
                 since_bulk: 0,
             }),
@@ -1746,5 +1770,102 @@ mod tests {
             ),
             "{out}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_job_cannot_exhaust_cost_overflow_and_background_cannot_lock_out_interactive() {
+        // 1. Finite max_cost: Key 2 with mine_cost == 0 submitting cost == max_cost
+        //    must be rejected rather than swallowing the entire cost overflow band.
+        let pool = ComputePool::new(PoolConfig {
+            threads: 1,
+            max_jobs: 32,
+            max_cost: 64,
+            key_floor_cost: 4,
+            max_jobs_per_key: 32,
+            ..PoolConfig::default()
+        });
+        let m = module(&pool);
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let k1_gate = {
+            let m = m.clone();
+            tokio::spawn(async move {
+                m.run(
+                    Job::new(move || {
+                        let _ = gate.recv();
+                    })
+                    .key(1)
+                    .cost(64),
+                )
+                .await
+            })
+        };
+        settle().await;
+        // Key 2 tries to grab an entire `max_cost` (64) on its first job.
+        let huge = m.run(Job::new(|| 1).key(2).cost(64)).await;
+        assert_eq!(huge, Err(Rejected::Overloaded));
+        // Honest Key 3 with small cost <= key_floor_cost (4) is admitted into overflow.
+        let honest = {
+            let m = m.clone();
+            tokio::spawn(async move { m.run(Job::new(|| 7).key(3).cost(4)).await })
+        };
+        settle().await;
+        open.send(()).unwrap();
+        assert_eq!(k1_gate.await.unwrap(), Ok(()));
+        assert_eq!(honest.await.unwrap(), Ok(7));
+
+        // 2. Background filling max_jobs must NOT lock out Interactive from a different key.
+        let pool2 = ComputePool::new(PoolConfig {
+            threads: 1,
+            max_jobs: 4,
+            max_jobs_per_key: 4,
+            key_floor_cost: 4,
+            ..PoolConfig::default()
+        });
+        let m2 = module(&pool2);
+        let (open2, gate2) = std::sync::mpsc::channel::<()>();
+        let bg0 = {
+            let m = m2.clone();
+            tokio::spawn(async move {
+                m.run(
+                    Job::new(move || {
+                        let _ = gate2.recv();
+                    })
+                    .class(Class::Background)
+                    .key(10),
+                )
+                .await
+            })
+        };
+        settle().await;
+        let mut bgs = Vec::new();
+        for _ in 0..3 {
+            let m = m2.clone();
+            bgs.push(tokio::spawn(async move {
+                m.run(Job::new(|| ()).class(Class::Background).key(10))
+                    .await
+            }));
+        }
+        settle().await;
+        // Same key (10) jumping to Interactive while alone pool-wide is rejected.
+        assert_eq!(
+            m2.run(Job::new(|| 0).class(Class::Interactive).key(10))
+                .await,
+            Err(Rejected::Overloaded)
+        );
+        // Honest key (20) submitting Interactive while Interactive class is empty is admitted.
+        let interactive = {
+            let m = m2.clone();
+            tokio::spawn(async move {
+                m.run(Job::new(|| 42).class(Class::Interactive).key(20))
+                    .await
+            })
+        };
+        settle().await;
+        open2.send(()).unwrap();
+        assert_eq!(bg0.await.unwrap(), Ok(()));
+        assert_eq!(interactive.await.unwrap(), Ok(42));
+        for h in bgs {
+            assert_eq!(h.await.unwrap(), Ok(()));
+        }
     }
 }

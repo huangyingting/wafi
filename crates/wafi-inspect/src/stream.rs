@@ -58,6 +58,18 @@ impl Default for StreamLimits {
     }
 }
 
+/// Pending multipart delimiter whose trailing RFC 2046 §5.1.1 LWSP transport
+/// padding exceeded `max_chunk`, consumed incrementally in O(1) memory until
+/// its terminating `\r\n` / `\n` (or non-LWSP fallback).
+#[derive(Debug)]
+struct MpDelimLwsp {
+    is_close: bool,
+    saw_cr: bool,
+    /// Original line-start delimiter prefix (e.g. `\r\n--boundary `), kept in
+    /// case a non-LWSP byte proves this line is ordinary body content.
+    raw_prefix: Bytes,
+}
+
 /// Cuts a byte stream into [`Chunk`]s, holding at most one unfinished chunk
 /// (bounded by `max_chunk`).
 #[derive(Debug)]
@@ -69,12 +81,21 @@ pub struct Splitter {
     in_part: bool,
     /// Multipart: whether the closing `--boundary--` delimiter was seen.
     mp_done: bool,
-    /// Multipart: whether the current part's header block was already emitted
-    /// by an over-long flush.
-    mp_part_continued: bool,
-    /// SSE: where the search for the end of the pending event resumes, so a
-    /// long event arriving in many pieces is scanned once, not once per
-    /// piece.
+    /// Multipart: whether `pending[0]` begins at byte 0 or immediately after `\n`.
+    mp_at_line_start: bool,
+    /// Multipart: whether the current part's blank-line header terminator has
+    /// not yet been seen.
+    mp_in_headers: bool,
+    /// Multipart: while `mp_in_headers` is true, whether the previous flush
+    /// ended right after a line break (or at start of part), so a leading
+    /// `\r\n` or `\n` in `pending` terminates the header block.
+    mp_header_ended_nl: bool,
+    /// Multipart: precomputed `--{boundary}` SIMD/KMP finder.
+    mp_finder: Option<wafi_common::find::Finder>,
+    /// Multipart: active candidate delimiter currently draining >`max_chunk` LWSP.
+    mp_delim_lwsp: Option<MpDelimLwsp>,
+    /// Cursor where boundary scanning resumes so multi-piece input is scanned
+    /// once rather than `O(N^2)` per `push()`.
     scanned: usize,
     /// SSE: carried `event:` name across `max_chunk` flushes of one event.
     sse_event: String,
@@ -89,13 +110,23 @@ pub struct Splitter {
 
 impl Splitter {
     pub fn new(framing: Framing, max_chunk: usize) -> Self {
+        let mp_finder = match &framing {
+            Framing::Multipart(b) if !b.is_empty() => {
+                Some(wafi_common::find::Finder::new(format!("--{b}").as_bytes()))
+            }
+            _ => None,
+        };
         Splitter {
             framing,
             max_chunk: max_chunk.max(1),
             pending: BytesMut::new(),
             in_part: false,
             mp_done: false,
-            mp_part_continued: false,
+            mp_at_line_start: true,
+            mp_in_headers: true,
+            mp_header_ended_nl: true,
+            mp_finder,
+            mp_delim_lwsp: None,
             scanned: 0,
             sse_event: String::new(),
             sse_mid_line: false,
@@ -115,12 +146,61 @@ impl Splitter {
         if self.mp_done {
             return Vec::new();
         }
-        self.pending.extend_from_slice(bytes);
+        let mut slice = bytes;
+        if let Some(mut state) = self.mp_delim_lwsp.take() {
+            let mut i = 0;
+            if !state.saw_cr {
+                while i < slice.len() && matches!(slice[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                if i == slice.len() {
+                    self.mp_delim_lwsp = Some(state);
+                    return Vec::new();
+                }
+                if slice[i] == b'\r' {
+                    state.saw_cr = true;
+                    i += 1;
+                    if i == slice.len() {
+                        self.mp_delim_lwsp = Some(state);
+                        return Vec::new();
+                    }
+                }
+            }
+            if slice[i] == b'\n' {
+                i += 1;
+                self.mp_at_line_start = true;
+                self.mp_in_headers = true;
+                self.mp_header_ended_nl = true;
+                self.scanned = 0;
+                if !self.in_part {
+                    self.in_part = true;
+                }
+                if state.is_close {
+                    self.mp_done = true;
+                    self.pending.clear();
+                    return Vec::new();
+                }
+                slice = &slice[i..];
+            } else {
+                // Non-LWSP byte after trailing spaces: not a valid delimiter.
+                if self.in_part {
+                    self.pending.extend_from_slice(&state.raw_prefix);
+                    if state.saw_cr {
+                        self.pending.extend_from_slice(b"\r");
+                    }
+                    self.scanned = self.pending.len();
+                    self.mp_at_line_start = false;
+                }
+                slice = &slice[i..];
+            }
+        }
+        self.pending.extend_from_slice(slice);
         let mut out = Vec::new();
         while let Some((end, skip)) = self.boundary() {
             let piece = self.pending.split_to(end).freeze();
             let _ = self.pending.split_to(skip);
             self.scanned = 0;
+            self.mp_at_line_start = true;
             if let Some(chunk) = self.chunk(piece) {
                 out.push(chunk);
             }
@@ -133,22 +213,10 @@ impl Splitter {
         // without tearing delimiters or dropping field continuations.
         while self.pending.len() > self.max_chunk {
             match &self.framing {
-                Framing::Multipart(boundary) => {
-                    // Keep enough trailing bytes so a delimiter line
-                    // (`\r\n--{boundary}--\r\n`) straddling the flush is never torn.
-                    let keep = boundary
-                        .len()
-                        .saturating_add(8)
-                        .min(self.max_chunk.saturating_sub(1));
-                    let cut = (self.pending.len() - keep).min(self.max_chunk).max(1);
-                    let piece = self.pending.split_to(cut).freeze();
-                    self.scanned = 0;
-                    if self.in_part
-                        && let Some(chunk) = self.multipart_piece(piece, false)
-                    {
-                        out.push(chunk);
+                Framing::Multipart(_) => {
+                    if !self.flush_multipart_partial(&mut out) {
+                        break;
                     }
-                    // Otherwise still in preamble before first boundary: drop.
                 }
                 Framing::Sse => {
                     if let Some(chunk) = self.flush_sse_partial() {
@@ -166,10 +234,132 @@ impl Splitter {
         out
     }
 
+    /// Flush one `<= max_chunk` slice of an over-long multipart preamble/part
+    /// without tearing a straddling delimiter (even with arbitrary trailing
+    /// LWSP) and while tracking `mp_at_line_start` and `mp_in_headers`.
+    /// Returns `false` when `pending` transitioned into `mp_delim_lwsp`.
+    fn flush_multipart_partial(&mut self, out: &mut Vec<Chunk>) -> bool {
+        let Some(finder) = &self.mp_finder else {
+            let cut = self.max_chunk.min(self.pending.len());
+            let piece = self.pending.split_to(cut).freeze();
+            self.mp_at_line_start = piece.ends_with(b"\n");
+            self.scanned = 0;
+            if self.in_part
+                && let Some(chunk) = self.multipart_piece(piece, false)
+            {
+                out.push(chunk);
+            }
+            return true;
+        };
+        let d = finder.needle();
+        let d_len = d.len();
+        let p = &self.pending[..];
+
+        // Check whether `self.scanned` points to an incomplete line-start
+        // candidate delimiter `--{boundary}[--][ \t]*\r?` awaiting EOL.
+        let mut cand_start: Option<(usize, usize)> = None;
+        if self.scanned + d_len <= p.len() {
+            let at = self.scanned;
+            let line_start = (at == 0 && self.mp_at_line_start) || (at > 0 && p[at - 1] == b'\n');
+            if line_start && &p[at..at + d_len] == d {
+                let mut delim_start = at;
+                if p[..delim_start].ends_with(b"\r\n") {
+                    delim_start -= 2;
+                } else if p[..delim_start].ends_with(b"\n") {
+                    delim_start -= 1;
+                }
+                cand_start = Some((delim_start, at));
+            }
+        }
+
+        if let Some((delim_start, at)) = cand_start {
+            if delim_start > 0 {
+                // Flush strictly before the candidate delimiter so it stays
+                // intact in `pending` (including its preceding CRLF and LWSP).
+                let mut cut = delim_start.min(self.max_chunk);
+                if self.in_part && self.mp_in_headers && cut > 1 && p[cut - 1] == b'\r' {
+                    cut -= 1;
+                }
+                let piece = self.pending.split_to(cut).freeze();
+                self.mp_at_line_start = piece.ends_with(b"\n");
+                self.scanned = self.scanned.saturating_sub(cut);
+                if self.in_part
+                    && let Some(chunk) = self.multipart_piece(piece, false)
+                {
+                    out.push(chunk);
+                }
+                return true;
+            }
+            // The candidate delimiter itself plus its trailing LWSP exceeds
+            // `max_chunk`: switch into O(1)-memory LWSP-draining state.
+            let rest = &p[at + d_len..];
+            let (is_close, mut k) = if rest.starts_with(b"--") {
+                (true, 2)
+            } else {
+                (false, 0)
+            };
+            while rest.get(k).is_some_and(|&b| b == b' ' || b == b'\t') {
+                k += 1;
+            }
+            let saw_cr = rest.get(k) == Some(&b'\r');
+            let consumed_all = k == rest.len() || (saw_cr && k + 1 == rest.len());
+            if consumed_all && (is_close || k > 0 || saw_cr) {
+                let prefix_len = at + d_len + if is_close { 2 } else { 0 };
+                let mut raw = BytesMut::with_capacity(prefix_len + 1);
+                raw.extend_from_slice(&p[..prefix_len]);
+                if k > usize::from(is_close) * 2 {
+                    raw.extend_from_slice(b" ");
+                }
+                self.pending.clear();
+                self.scanned = 0;
+                self.mp_delim_lwsp = Some(MpDelimLwsp {
+                    is_close,
+                    saw_cr,
+                    raw_prefix: raw.freeze(),
+                });
+                return false;
+            }
+        }
+
+        // No active candidate delimiter at `self.scanned`: retain enough tail
+        // bytes so a `\r\n--{boundary}--\r` starting near the end cannot be torn.
+        let keep = d_len
+            .saturating_add(8)
+            .min(self.max_chunk.saturating_sub(1));
+        let mut cut = (self.pending.len() - keep).min(self.max_chunk).max(1);
+        if self.in_part && self.mp_in_headers && cut > 1 && self.pending[cut - 1] == b'\r' {
+            cut -= 1;
+        }
+        let piece = self.pending.split_to(cut).freeze();
+        self.mp_at_line_start = piece.ends_with(b"\n");
+        self.scanned = self.scanned.saturating_sub(cut);
+        if self.in_part
+            && let Some(chunk) = self.multipart_piece(piece, false)
+        {
+            out.push(chunk);
+        }
+        true
+    }
+
     /// What is left at the end of the stream.
     pub fn finish(&mut self) -> Vec<Chunk> {
         if self.mp_done {
             self.pending.clear();
+            self.mp_delim_lwsp = None;
+            return Vec::new();
+        }
+        if let Some(state) = self.mp_delim_lwsp.take() {
+            if state.is_close {
+                self.mp_done = true;
+                self.pending.clear();
+                return Vec::new();
+            }
+            if self.in_part {
+                return self
+                    .multipart_piece(state.raw_prefix, true)
+                    .into_iter()
+                    .collect();
+            }
             return Vec::new();
         }
         let mut rest = std::mem::take(&mut self.pending).freeze();
@@ -186,7 +376,9 @@ impl Splitter {
             }
             if trimmed_end >= cd.len() && &rest[trimmed_end - cd.len()..trimmed_end] == cd {
                 let start = trimmed_end - cd.len();
-                if start == 0 || rest[start - 1] == b'\n' {
+                let at_line_start = (start == 0 && self.mp_at_line_start)
+                    || (start > 0 && rest[start - 1] == b'\n');
+                if at_line_start {
                     let mut end = start;
                     if rest[..end].ends_with(b"\r\n") {
                         end -= 2;
@@ -316,34 +508,51 @@ impl Splitter {
     }
 
     fn multipart_piece(&mut self, piece: Bytes, complete: bool) -> Option<Chunk> {
-        let was_continued = self.mp_part_continued;
-        if complete {
-            self.mp_part_continued = false;
-        }
-        if was_continued {
+        if !self.mp_in_headers {
+            if complete {
+                self.mp_in_headers = true;
+                self.mp_header_ended_nl = true;
+            }
             return Some(Chunk::Part {
                 headers: Bytes::new(),
                 content: piece,
             });
         }
-        let split = piece
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|i| (i, 4))
-            .or_else(|| piece.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
-        if !complete {
-            self.mp_part_continued = true;
+        let split = find_header_end(&piece, self.mp_header_ended_nl);
+        match split {
+            Some((headers_end, body_start)) => {
+                if complete {
+                    self.mp_in_headers = true;
+                    self.mp_header_ended_nl = true;
+                } else {
+                    self.mp_in_headers = false;
+                    self.mp_header_ended_nl = false;
+                }
+                Some(Chunk::Part {
+                    headers: piece.slice(..headers_end),
+                    content: piece.slice(body_start..),
+                })
+            }
+            None if complete => {
+                self.mp_in_headers = true;
+                self.mp_header_ended_nl = true;
+                Some(Chunk::Part {
+                    headers: Bytes::new(),
+                    content: piece,
+                })
+            }
+            None => {
+                // Header block exceeds `max_chunk`: keep `mp_in_headers = true`
+                // and emit these lines as `headers` so later headers (such as
+                // `Content-Disposition: ... filename=...`) are still classified
+                // as headers when they arrive.
+                self.mp_header_ended_nl = piece.ends_with(b"\n");
+                Some(Chunk::Part {
+                    headers: piece,
+                    content: Bytes::new(),
+                })
+            }
         }
-        Some(match split {
-            Some((i, n)) => Chunk::Part {
-                headers: piece.slice(..i),
-                content: piece.slice(i + n..),
-            },
-            None => Chunk::Part {
-                headers: Bytes::new(),
-                content: piece,
-            },
-        })
     }
 
     /// Where the next complete unit ends in `pending`, and how many bytes
@@ -370,24 +579,35 @@ impl Splitter {
                 self.scanned = resume;
                 end
             }
-            Framing::Ndjson => p.iter().position(|&b| b == b'\n').map(|i| (i, 1)),
-            Framing::Multipart(boundary) => {
-                if self.mp_done || boundary.is_empty() {
+            Framing::Ndjson => {
+                let start = self.scanned.min(p.len());
+                if let Some(rel) = wafi_common::find::byte(b'\n', &p[start..]) {
+                    Some((start + rel, 1))
+                } else {
+                    self.scanned = p.len();
+                    None
+                }
+            }
+            Framing::Multipart(_) => {
+                if self.mp_done {
                     return None;
                 }
-                let delimiter = format!("--{boundary}");
-                let d = delimiter.as_bytes();
-                let mut search = 0;
-                while search + d.len() <= p.len() {
-                    let rel = p[search..].windows(d.len()).position(|w| w == d)?;
+                let finder = self.mp_finder.as_ref()?;
+                let d_len = finder.needle().len();
+                let mut search = self.scanned.min(p.len());
+                while search + d_len <= p.len() {
+                    let Some(rel) = finder.find(&p[search..]) else {
+                        self.scanned = p.len().saturating_sub(d_len.saturating_sub(1));
+                        return None;
+                    };
                     let at = search + rel;
                     // RFC 2046 §5.1.1: a boundary delimiter line must begin at
-                    // byte 0 or immediately after a line break (LF/CRLF).
-                    if at > 0 && p[at - 1] != b'\n' {
+                    // byte 0 of the stream or immediately after a line break.
+                    if (at > 0 && p[at - 1] != b'\n') || (at == 0 && !self.mp_at_line_start) {
                         search = at + 1;
                         continue;
                     }
-                    let after = at + d.len();
+                    let after = at + d_len;
                     let rest = &p[after..];
                     let (is_close, line_end) = if rest.starts_with(b"--") {
                         let mut k = 2;
@@ -399,6 +619,7 @@ impl Splitter {
                         } else if rest[k..].starts_with(b"\n") {
                             (true, k + 1)
                         } else if k == rest.len() || (k + 1 == rest.len() && rest[k] == b'\r') {
+                            self.scanned = at;
                             return None;
                         } else {
                             // Non-LWSP text after `--{boundary}--` is not a valid close delimiter.
@@ -418,6 +639,7 @@ impl Splitter {
                             || (k + 1 == rest.len()
                                 && (rest[k] == b'\r' || (k == 0 && rest[k] == b'-')))
                         {
+                            self.scanned = at;
                             return None;
                         } else {
                             // E.g. `--boundaryX` or inline text: not a delimiter.
@@ -436,6 +658,10 @@ impl Splitter {
                     if !self.in_part {
                         // The preamble: dropped.
                         self.in_part = true;
+                        self.mp_in_headers = true;
+                        self.mp_header_ended_nl = true;
+                        self.mp_at_line_start = true;
+                        self.scanned = 0;
                         if is_close {
                             self.mp_done = true;
                             self.pending.clear();
@@ -449,6 +675,7 @@ impl Splitter {
                     }
                     return Some((end, skip));
                 }
+                self.scanned = p.len().saturating_sub(d_len.saturating_sub(1));
                 None
             }
             Framing::Raw => None,
@@ -507,6 +734,40 @@ fn sse_event_end(buf: &[u8], from: usize) -> (Option<(usize, usize)>, usize) {
         }
         i = next;
     }
+}
+
+/// Locate the earliest blank line separating MIME part headers from body
+/// content, handling `\r\n\r\n`, `\n\n`, `\r\n\n`, and `\n\r\n` uniformly.
+/// When `at_line_start` is true (start of a part or right after a `\n`-ended
+/// header flush), a leading `\r\n` or `\n` also closes the header block.
+fn find_header_end(buf: &[u8], at_line_start: bool) -> Option<(usize, usize)> {
+    if at_line_start {
+        if buf.starts_with(b"\r\n") {
+            return Some((0, 2));
+        }
+        if buf.starts_with(b"\n") {
+            return Some((0, 1));
+        }
+    }
+    let mut i = 0;
+    while i < buf.len() {
+        let rel = wafi_common::find::byte(b'\n', &buf[i..])?;
+        let lf = i + rel;
+        let headers_end = if lf > 0 && buf[lf - 1] == b'\r' {
+            lf - 1
+        } else {
+            lf
+        };
+        let next = lf + 1;
+        if buf[next..].starts_with(b"\r\n") {
+            return Some((headers_end, next + 2));
+        }
+        if buf[next..].starts_with(b"\n") {
+            return Some((headers_end, next + 1));
+        }
+        i = next;
+    }
+    None
 }
 
 /// An SSE event's lines, split on CRLF, LF or CR.
@@ -964,5 +1225,140 @@ mod tests {
                 .iter()
                 .any(|f| f.kind == "stream:buffer_overflow")
         );
+    }
+
+    #[test]
+    fn multipart_midline_flush_lwsp_padding_and_mixed_or_long_headers() {
+        // Alert #1: `--b--\r\n` aligned right at a mid-line flush boundary must NOT
+        // prematurely close the multipart stream (neither in push nor in finish).
+        let mut mid = b"--b\r\nContent-Disposition: form-data; name=\"p\"\r\n\r\n".to_vec();
+        // Flush body mid-line so `--b--` lands at pending[0] without a preceding `\n`.
+        mid.extend_from_slice(&[b'A'; 40]);
+        mid.extend_from_slice(b"--b--\r\nREAL_TAIL_PAYLOAD\r\n--b--\r\n");
+        let mut s = Splitter::new(Framing::Multipart("b".into()), 32);
+        let mut got = Vec::new();
+        for piece in mid.chunks(7) {
+            got.extend(s.push(piece));
+        }
+        got.extend(s.finish());
+        let joined: String = got
+            .iter()
+            .map(|c| match c {
+                Chunk::Part { content, .. } => String::from_utf8_lossy(content).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(
+            joined.contains("REAL_TAIL_PAYLOAD"),
+            "mid-line `--b--` closed stream early: {got:?}"
+        );
+
+        // Alert #1 (finish path): mid-line `--b--` at EOF must NOT be stripped as close delimiter.
+        let mut eof_mid = b"--b\r\n\r\n".to_vec();
+        eof_mid.extend_from_slice(&[b'Z'; 32]);
+        eof_mid.extend_from_slice(b"--b--");
+        let mut s = Splitter::new(Framing::Multipart("b".into()), 16);
+        let mut got = s.push(&eof_mid);
+        got.extend(s.finish());
+        let joined: String = got
+            .iter()
+            .map(|c| match c {
+                Chunk::Part { content, .. } => String::from_utf8_lossy(content).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(
+            joined.ends_with("--b--"),
+            "mid-line `--b--` at EOF was stripped: {joined:?}"
+        );
+
+        // Alert #2: RFC 2046 §5.1.1 trailing LWSP padding > max_chunk on delimiter
+        // must still recognize the boundary and inspect the part (and close delimiter).
+        let mut padded = b"--b".to_vec();
+        padded.extend_from_slice(&[b' '; 256]);
+        padded.extend_from_slice(
+            b"\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nSMUGGLED_PAYLOAD\r\n--b--",
+        );
+        padded.extend_from_slice(&[b'\t'; 256]);
+        padded.extend_from_slice(b"\r\nEPILOGUE");
+        let mut s = Splitter::new(Framing::Multipart("b".into()), 32);
+        let mut got = Vec::new();
+        for piece in padded.chunks(13) {
+            got.extend(s.push(piece));
+        }
+        got.extend(s.finish());
+        let joined: String = got
+            .iter()
+            .map(|c| match c {
+                Chunk::Part { content, .. } => String::from_utf8_lossy(content).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            joined, "SMUGGLED_PAYLOAD",
+            "LWSP-padded delimiter failed: {got:?}"
+        );
+
+        // Alert #9a: LF-only header separator (`\n\n`) must take precedence over a
+        // later `\r\n\r\n` inside the part body.
+        let mixed = b"--b\r\nContent-Disposition: form-data; name=\"f\"\n\nBODY_SQLI\r\n\r\nTAIL\r\n--b--\r\n";
+        let mut s = Splitter::new(Framing::Multipart("b".into()), 256);
+        let mut got = s.push(mixed);
+        got.extend(s.finish());
+        assert_eq!(got.len(), 1);
+        match &got[0] {
+            Chunk::Part { headers, content } => {
+                assert_eq!(&headers[..], b"Content-Disposition: form-data; name=\"f\"");
+                assert_eq!(&content[..], b"BODY_SQLI\r\n\r\nTAIL");
+            }
+            other => panic!("expected Part, got {other:?}"),
+        }
+
+        // Alert #9b: Headers longer than max_chunk must keep later header lines
+        // in `Chunk::Part.headers` until the blank line arrives.
+        let mut long_hdr = b"--b\r\nX-Pad: ".to_vec();
+        long_hdr.extend_from_slice(&[b'P'; 64]);
+        long_hdr.extend_from_slice(
+            b"\r\nContent-Disposition: form-data; name=\"u\"; filename=\"shell.php\"\r\n\r\nPHP_BODY\r\n--b--\r\n",
+        );
+        let mut s = Splitter::new(Framing::Multipart("b".into()), 32);
+        let mut got = Vec::new();
+        for piece in long_hdr.chunks(11) {
+            got.extend(s.push(piece));
+        }
+        got.extend(s.finish());
+        let all_headers: String = got
+            .iter()
+            .map(|c| match c {
+                Chunk::Part { headers, .. } => String::from_utf8_lossy(headers).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        let all_content: String = got
+            .iter()
+            .map(|c| match c {
+                Chunk::Part { content, .. } => String::from_utf8_lossy(content).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(
+            all_headers.contains("filename=\"shell.php\""),
+            "late header after max_chunk was misclassified as content: hdrs={all_headers:?} body={all_content:?}"
+        );
+        assert_eq!(all_content, "PHP_BODY");
+
+        // Alert #11: Multipart and NDJSON scans stay O(N) across 1-byte pushes.
+        let mut s = Splitter::new(Framing::Multipart("bound".into()), 1 << 20);
+        assert!(s.push(b"--bound\r\n\r\n").is_empty());
+        let chunk = vec![b'x'; 256];
+        for _ in 0..200 {
+            assert!(s.push(&chunk).is_empty());
+            assert!(s.scanned + 16 >= s.pending.len());
+        }
+        let mut nd = Splitter::new(Framing::Ndjson, 1 << 20);
+        for _ in 0..200 {
+            assert!(nd.push(&chunk).is_empty());
+            assert_eq!(nd.scanned, nd.pending.len());
+        }
     }
 }

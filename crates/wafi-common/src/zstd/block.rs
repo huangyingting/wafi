@@ -4,7 +4,7 @@
 use super::Error;
 use super::bits::Backward;
 use super::fse::{LL_DEFAULT, ML_DEFAULT, OF_DEFAULT, Table as FseTable, read_ncount};
-use super::huffman::{Table as HufTable, read_table};
+use super::huffman::{Table as HufTable, read_table_into};
 
 const LL_BASE: [u32; 36] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
@@ -37,6 +37,8 @@ pub(super) struct FrameState {
     /// The block's sequences, decoded before they are executed: (literal
     /// length, match length, offset).
     seqs: Vec<(u32, u32, usize)>,
+    /// Cumulative Huffman table cells written since last read by `Decoder`.
+    table_work: u64,
 }
 
 impl FrameState {
@@ -47,7 +49,12 @@ impl FrameState {
             reps: [1, 4, 8],
             literals: Vec::new(),
             seqs: Vec::new(),
+            table_work: 0,
         }
+    }
+
+    pub(super) fn take_table_work(&mut self) -> u64 {
+        std::mem::take(&mut self.table_work)
     }
 }
 
@@ -155,8 +162,8 @@ fn literals(src: &[u8], state: &mut FrameState, block_max: usize) -> Result<usiz
                 .get(header..header + csize)
                 .ok_or(Error::Corrupt("compressed literals past the block"))?;
             let streams = if kind == 2 {
-                let (table, used) = read_table(body)?;
-                state.huffman = Some(table);
+                let (used, log) = read_table_into(body, &mut state.huffman)?;
+                state.table_work = state.table_work.saturating_add(1u64 << log);
                 &body[used..]
             } else {
                 if state.huffman.is_none() {

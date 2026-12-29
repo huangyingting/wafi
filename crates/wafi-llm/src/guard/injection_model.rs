@@ -1165,13 +1165,14 @@ impl InjectionModel {
                 // `Unavailable("queue full")`.
                 if state.jobs.len() >= QUEUE_LIMIT {
                     let mine_jobs = state.jobs.iter().filter(|j| j.client == *client).count();
+                    let over_slice =
+                        mine_jobs > 0 && (mine_jobs + 1).saturating_mul(active) > QUEUE_LIMIT;
                     let overflow_ok = active > 1
                         && state.jobs.len() < 2 * QUEUE_LIMIT
                         && mine.saturating_add(added_windows) <= floor
-                        && (mine_jobs == 0
-                            || (mine_jobs + 1).saturating_mul(active) <= QUEUE_LIMIT);
+                        && !over_slice;
                     if !overflow_ok {
-                        if active <= 1 || mine.saturating_add(added_windows) > floor {
+                        if active <= 1 || mine.saturating_add(added_windows) > floor || over_slice {
                             GUARD_RESULTS.with_label_values(&["throttled"]).inc();
                             return Verdict::Throttled;
                         }
@@ -1670,6 +1671,62 @@ mod tests {
                 lat[lat.len() * 99 / 100]
             );
         }
+    }
+
+    /// A client within `client_floor_windows` that exceeds its fair job slice
+    /// in the overflow band must be `Throttled` (fail-closed), never
+    /// `Unavailable("queue full")` (which fails open under `fail_open: true`).
+    #[tokio::test]
+    async fn overflow_fair_slice_rejection_throttles_instead_of_failing_open() {
+        let model = slow_model();
+        // Keep receivers alive so `prune_closed_jobs` does not discard queued jobs.
+        let mut _receivers = Vec::with_capacity(QUEUE_LIMIT);
+        // Fill queue to QUEUE_LIMIT across 33 active clients: 32 others hold
+        // 993 jobs total and `attacker` holds 31 jobs (mine + 1 = 32 <= floor,
+        // while (31 + 1) * 33 = 1056 > QUEUE_LIMIT = 1024 -> `over_slice = true`).
+        {
+            let mut state = model.queue.state.lock().unwrap();
+            let mut add_dummy = |client: &str, count: usize, base: usize| {
+                let c: Arc<str> = Arc::from(client);
+                for i in 0..count {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    _receivers.push(rx);
+                    let mut key = [0u8; 32];
+                    key[..8].copy_from_slice(&((base + i) as u64).to_le_bytes());
+                    state.jobs.push_back(Job {
+                        key,
+                        tokens: vec![1; 4],
+                        est_windows: 1,
+                        model_tokens: 6,
+                        client: Arc::clone(&c),
+                        replies: vec![(None, tx)],
+                    });
+                }
+            };
+            for c in 0..32 {
+                let n = if c == 0 { 32 } else { 31 };
+                add_dummy(&format!("other-{c}"), n, (c + 1) * 1000);
+            }
+            add_dummy("attacker", 31, 999_000);
+            assert_eq!(state.jobs.len(), QUEUE_LIMIT);
+        }
+        let attacker: Arc<str> = Arc::from("attacker");
+        let verdict = model
+            .enqueue_prepared(
+                vec![1; 4],
+                [0xAA; 32],
+                1,
+                6,
+                0,
+                None,
+                &attacker,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+        assert!(
+            matches!(verdict, Verdict::Throttled),
+            "expected Throttled (fail-closed), got {verdict:?}"
+        );
     }
 
     /// One client alone, within the floor, is scored as before.

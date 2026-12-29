@@ -519,11 +519,16 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         let mut freed = 0;
         if let Some(i) = slab.find(hash, &key) {
             let old = slab.slot(i).weight;
-            if weight <= old || seen + weight <= self.capacity + old {
+            if weight <= self.capacity
+                && (weight <= old
+                    || seen.saturating_add(weight) <= self.capacity.saturating_add(old))
+            {
                 // In place, if it fits as it is: its queue and uses stay.
+                // Update `self.weight` before releasing the shard lock so a
+                // concurrent removal cannot subtract `weight` before it is added.
                 let value = slab.replace(i, value, weight, expires);
-                drop(slab);
                 self.add_weight(weight, old);
+                drop(slab);
                 // The old value (and the key, not needed) freed unlocked.
                 drop((key, value));
                 return;
@@ -533,12 +538,14 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
             dropped.push(old);
         }
         if weight > self.capacity {
+            if freed > 0 {
+                self.weight.fetch_sub(freed, Relaxed);
+            }
             drop(slab);
-            self.weight.fetch_sub(freed, Relaxed);
             return;
         }
         // From this shard first, while the weight (as seen) is over.
-        while seen + weight > self.capacity + freed {
+        while seen.saturating_add(weight) > self.capacity.saturating_add(freed) {
             let Some(slot) = slab.evict() else { break };
             freed += slot.weight;
             dropped.push(slot);
@@ -554,8 +561,11 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
             expires,
             uses: AtomicU8::new(0),
         });
+        // Update `self.weight` while still holding the shard lock so no other
+        // thread can evict or clear this slot before its weight is accounted.
+        let after = self.add_weight(weight, freed);
         drop(slab);
-        if self.add_weight(weight, freed) > self.capacity {
+        if after > self.capacity {
             // This shard ran dry, or other insertions came between: the
             // other shards in turn, one lock at a time.
             self.evict_elsewhere(shard, &mut dropped);
@@ -567,8 +577,14 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
     fn add_weight(&self, arrived: u64, left: u64) -> u64 {
         match arrived.cmp(&left) {
             Ordering::Equal => self.weight.load(Relaxed),
-            Ordering::Greater => self.weight.fetch_add(arrived - left, Relaxed) + (arrived - left),
-            Ordering::Less => self.weight.fetch_sub(left - arrived, Relaxed) - (left - arrived),
+            Ordering::Greater => {
+                let d = arrived - left;
+                self.weight.fetch_add(d, Relaxed).saturating_add(d)
+            }
+            Ordering::Less => {
+                let d = left - arrived;
+                self.weight.fetch_sub(d, Relaxed).saturating_sub(d)
+            }
         }
     }
 
@@ -1049,5 +1065,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn concurrent_insert_and_clear_never_underflow_weight() {
+        use std::sync::Arc;
+        let capacity = 1_000u64;
+        let cache: Arc<Cache<u32, u32>> = Arc::new(Cache::with_shards(capacity, 4));
+        std::thread::scope(|s| {
+            for t in 0..4u32 {
+                let c = Arc::clone(&cache);
+                s.spawn(move || {
+                    for i in 0..5_000u32 {
+                        c.insert(i % 16, i, capacity, None);
+                        // Also test replacing with oversized weight (must not overflow).
+                        if i % 64 == 0 {
+                            c.insert(i % 16, i, u64::MAX, None);
+                        }
+                        let w = c.weight();
+                        assert!(
+                            w <= capacity * 8,
+                            "weight underflowed/corrupted on thread {t} iter {i}: {w}"
+                        );
+                    }
+                });
+            }
+            let c = Arc::clone(&cache);
+            s.spawn(move || {
+                for i in 0..2_000u32 {
+                    if i % 2 == 0 {
+                        c.clear();
+                    } else {
+                        c.retain(|k, _| k % 2 == 0);
+                    }
+                    let w = c.weight();
+                    assert!(
+                        w <= capacity * 8,
+                        "weight underflowed during clear/retain: {w}"
+                    );
+                }
+            });
+        });
+        cache.clear();
+        assert_eq!(cache.weight(), 0);
+        assert!(cache.is_empty());
     }
 }

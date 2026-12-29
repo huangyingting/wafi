@@ -129,6 +129,10 @@ struct Frame {
 /// reference decoder returns it. A truncated input ends with
 /// [`io::ErrorKind::UnexpectedEof`], anything else invalid with
 /// [`io::ErrorKind::InvalidData`] (the [`Error`] inside).
+/// Maximum consecutive zero-output blocks, empty frames, or skippable frames
+/// allowed before refusing a stream as a zero-output CPU/table-churn bomb.
+const MAX_EMPTY_STEPS: usize = 64;
+
 pub struct Decoder<'a> {
     input: &'a [u8],
     pos: usize,
@@ -143,6 +147,12 @@ pub struct Decoder<'a> {
     /// A whole frame (or skippable frame) has been read: input without one
     /// is truncated, as for libzstd.
     whole: bool,
+    /// Consecutive blocks/frames producing zero output bytes.
+    empty_steps: usize,
+    /// Total output bytes produced across all frames.
+    total_produced: u64,
+    /// Cumulative Huffman table cells written across all frames.
+    table_work: u64,
 }
 
 impl<'a> Decoder<'a> {
@@ -156,6 +166,9 @@ impl<'a> Decoder<'a> {
             pending: 0,
             error: None,
             whole: false,
+            empty_steps: 0,
+            total_produced: 0,
+            table_work: 0,
         }
     }
 
@@ -259,6 +272,10 @@ impl<'a> Decoder<'a> {
                     }
                     self.pos += 8 + size;
                     self.whole = true;
+                    self.empty_steps += 1;
+                    if self.empty_steps > MAX_EMPTY_STEPS {
+                        return Err(Error::Corrupt("too many empty blocks"));
+                    }
                 } else {
                     return Err(Error::UnknownFrame);
                 }
@@ -344,7 +361,26 @@ impl<'a> Decoder<'a> {
             }
             frame.hasher.update(new);
             frame.produced = produced;
-            self.pending += new.len();
+            let added = new.len();
+            let block_table_work = frame.state.take_table_work();
+            self.pending += added;
+            self.total_produced = self.total_produced.saturating_add(added as u64);
+            self.table_work = self.table_work.saturating_add(block_table_work);
+            if added == 0 {
+                self.empty_steps += 1;
+                if self.empty_steps > MAX_EMPTY_STEPS {
+                    return Err(Error::Corrupt("too many empty blocks"));
+                }
+            } else {
+                self.empty_steps = 0;
+            }
+            let table_budget = self
+                .total_produced
+                .saturating_add(65_536)
+                .saturating_mul(64);
+            if self.table_work > table_budget {
+                return Err(Error::Corrupt("excessive Huffman table churn"));
+            }
             if truncated {
                 self.error = Some(Error::Truncated);
             } else if last {

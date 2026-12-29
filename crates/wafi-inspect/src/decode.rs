@@ -437,7 +437,7 @@ fn json_text(value: &[u8], max: usize) -> Option<Vec<u8>> {
     use std::borrow::Cow;
     use std::fmt;
 
-    const MAX_JSON_DEPTH: usize = 64;
+    const MAX_JSON_DEPTH: usize = 128;
 
     fn push_line(out: &mut Vec<u8>, max: usize, bytes: &[u8]) {
         let room = max.saturating_sub(out.len());
@@ -500,8 +500,8 @@ fn json_text(value: &[u8], max: usize) -> Option<Vec<u8>> {
             Ok(())
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-            if self.depth >= MAX_JSON_DEPTH {
-                return Err(serde::de::Error::custom("json depth limit"));
+            if self.out.len() >= self.max || self.depth >= MAX_JSON_DEPTH {
+                return Err(serde::de::Error::custom("json limit"));
             }
             while seq
                 .next_element_seed(Seed {
@@ -510,15 +510,22 @@ fn json_text(value: &[u8], max: usize) -> Option<Vec<u8>> {
                     depth: self.depth + 1,
                 })?
                 .is_some()
-            {}
+            {
+                if self.out.len() >= self.max {
+                    return Err(serde::de::Error::custom("json output limit"));
+                }
+            }
             Ok(())
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            if self.depth >= MAX_JSON_DEPTH {
-                return Err(serde::de::Error::custom("json depth limit"));
+            if self.out.len() >= self.max || self.depth >= MAX_JSON_DEPTH {
+                return Err(serde::de::Error::custom("json limit"));
             }
             while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                 push_line(self.out, self.max, key.as_bytes());
+                if self.out.len() >= self.max {
+                    return Err(serde::de::Error::custom("json output limit"));
+                }
                 map.next_value_seed(Seed {
                     out: self.out,
                     max: self.max,
@@ -534,16 +541,21 @@ fn json_text(value: &[u8], max: usize) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::new();
-    wafi_common::json::from_slice_seed(
+    let res = wafi_common::json::from_slice_seed(
         trimmed,
         Seed {
             out: &mut out,
             max,
             depth: 0,
         },
-    )
-    .ok()?;
-    Some(out)
+    );
+    // Preserve any text already extracted before hitting depth/output limits
+    // so deep trailing nesting cannot discard earlier payloads.
+    if res.is_ok() || !out.is_empty() {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// Resolve an XML entity or character reference name (without `&` and `;`).
@@ -574,8 +586,10 @@ fn resolve_xml_ref(name: &[u8], dst: &mut Vec<u8>, limit: usize) {
 fn unescape_xml_attr(raw: &[u8], out: &mut Vec<u8>, max: usize) {
     let mut i = 0;
     while i < raw.len() && out.len() < max {
+        // Bound the `;` scan to 32 bytes so repeated bare `&` stays strictly O(N).
+        let end = (i + 1 + 32).min(raw.len());
         if raw[i] == b'&'
-            && let Some(semi) = raw[i + 1..].iter().position(|&b| b == b';')
+            && let Some(semi) = raw[i + 1..end].iter().position(|&b| b == b';')
         {
             let name = &raw[i + 1..i + 1 + semi];
             let before = out.len();
@@ -667,17 +681,69 @@ fn gzip(value: &[u8], max: usize) -> Option<Vec<u8>> {
         .filter(|o| !o.is_empty())
 }
 
+/// Parse ZIP64 Extended Information Extra Field (`0x0001`, APPNOTE §4.5.3)
+/// returning `(compressed_size, local_header_offset)` for sentinel fields.
+fn parse_zip64_extra(
+    extra: &[u8],
+    need_uncomp: bool,
+    need_comp: bool,
+    need_offset: bool,
+) -> (Option<usize>, Option<usize>) {
+    let mut p = 0;
+    while p + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[p], extra[p + 1]]);
+        let len = u16::from_le_bytes([extra[p + 2], extra[p + 3]]) as usize;
+        let Some(end) = p.checked_add(4).and_then(|s| s.checked_add(len)) else {
+            break;
+        };
+        if end > extra.len() {
+            break;
+        }
+        if id == 0x0001 {
+            let mut q = p + 4;
+            let mut comp = None;
+            let mut off = None;
+            if need_uncomp {
+                if q + 8 > end {
+                    break;
+                }
+                q += 8;
+            }
+            if need_comp {
+                if q + 8 > end {
+                    break;
+                }
+                comp =
+                    usize::try_from(u64::from_le_bytes(extra[q..q + 8].try_into().unwrap())).ok();
+                q += 8;
+            }
+            if need_offset {
+                if q + 8 > end {
+                    break;
+                }
+                off = usize::try_from(u64::from_le_bytes(extra[q..q + 8].try_into().unwrap())).ok();
+            }
+            return (comp, off);
+        }
+        p = end;
+    }
+    (None, None)
+}
+
 /// The entries of a zip archive (stored or deflated), inflated up to `max`
 /// bytes in all, joined by newlines.
 ///
 /// Prefers the authoritative End-of-Central-Directory + Central Directory
-/// (handling bit-3 Data Descriptors, SFX preambles, gaps, and trailing fake
-/// local headers), falling back to a resilient local-header scan when no
-/// Central Directory is present.
+/// (handling ZIP64, bit-3 Data Descriptors, SFX preambles, trailing bytes,
+/// under-reported EOCD counts, gaps, and CD aliasing), falling back to a
+/// resilient local-header scan when no Central Directory is present.
 fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
     const LOCAL: &[u8] = b"PK\x03\x04";
     const CD: &[u8] = b"PK\x01\x02";
     const EOCD: &[u8] = b"PK\x05\x06";
+    const Z64_LOC: &[u8] = b"PK\x06\x07";
+    const Z64_EOCD: &[u8] = b"PK\x06\x06";
+    const U32_MAX: usize = u32::MAX as usize;
     const MAX_ENTRIES: usize = 4096;
 
     let u16_at = |at: usize| {
@@ -690,104 +756,195 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
             .get(at..at.checked_add(4)?)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
     };
+    let u64_at = |at: usize| {
+        value
+            .get(at..at.checked_add(8)?)
+            .and_then(|b| usize::try_from(u64::from_le_bytes(b.try_into().ok()?)).ok())
+    };
 
-    // 1. Authoritative Central Directory path (EOCD lives in the last 65,557 B).
+    // Resolve `(cd_start, cd_end, sfx_base)` from a candidate EOCD position,
+    // supporting ZIP64 EOCD Locator/Record and SFX preambles.
+    let resolve_cd = |eocd_at: usize| -> Option<(usize, usize, usize)> {
+        let mut cd_size = u32_at(eocd_at + 12)?;
+        let mut cd_offset = u32_at(eocd_at + 16)?;
+        let mut cd_limit = eocd_at;
+
+        if let Some(loc_at) = eocd_at.checked_sub(20)
+            && value.get(loc_at..loc_at + 4) == Some(Z64_LOC)
+            && let Some(z64_rel) = u64_at(loc_at + 8)
+        {
+            let mut z64_at = None;
+            if let Some(at) = loc_at.checked_sub(56)
+                && value.get(at..at + 4) == Some(Z64_EOCD)
+            {
+                z64_at = Some(at);
+            } else if z64_rel + 56 <= loc_at && value.get(z64_rel..z64_rel + 4) == Some(Z64_EOCD) {
+                z64_at = Some(z64_rel);
+            } else {
+                let scan_min = loc_at.saturating_sub(4096);
+                for cand in (scan_min..=loc_at.saturating_sub(56)).rev() {
+                    if value.get(cand..cand + 4) == Some(Z64_EOCD)
+                        && let Some(rec_sz) = u64_at(cand + 4)
+                        && cand.checked_add(12).and_then(|p| p.checked_add(rec_sz)) == Some(loc_at)
+                    {
+                        z64_at = Some(cand);
+                        break;
+                    }
+                }
+            }
+            if let Some(at) = z64_at {
+                if cd_size == U32_MAX {
+                    cd_size = u64_at(at + 40)?;
+                }
+                if cd_offset == U32_MAX {
+                    cd_offset = u64_at(at + 48)?;
+                }
+                cd_limit = at;
+            }
+        }
+
+        if let Some(start) = cd_limit.checked_sub(cd_size)
+            && (cd_size == 0 || value.get(start..start + 4) == Some(CD))
+            && let Some(base) = start.checked_sub(cd_offset)
+        {
+            Some((start, cd_limit, base))
+        } else if let Some(end) = cd_offset.checked_add(cd_size)
+            && end <= cd_limit
+            && (cd_size == 0 || value.get(cd_offset..cd_offset + 4) == Some(CD))
+        {
+            Some((cd_offset, end, 0))
+        } else {
+            None
+        }
+    };
+
+    // Cumulative compressed-input budget across all entries: prevents CD
+    // aliasing from re-inflating the same 0-output stream 4,096 times.
+    let max_in = value.len();
+    let mut total_in = 0usize;
+    let mut seen_ranges: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+
+    // 1. Authoritative Central Directory path (EOCD lives in the last 65,557 B,
+    //    allowing trailing bytes after the EOCD comment as Python/Go do).
     if value.len() >= 22 {
         let min_pos = value.len().saturating_sub(22 + 65_535);
-        let mut eocd = None;
+        let mut cd_found = None;
         for pos in (min_pos..=value.len() - 22).rev() {
             if value.get(pos..pos + 4) == Some(EOCD)
                 && let Some(comment_len) = u16_at(pos + 20)
-                && pos + 22 + comment_len == value.len()
+                && pos + 22 + comment_len <= value.len()
+                && let Some(loc) = resolve_cd(pos)
             {
-                eocd = Some(pos);
+                cd_found = Some(loc);
                 break;
             }
         }
-        if let Some(eocd_at) = eocd
-            && let (Some(entries), Some(cd_size), Some(cd_offset)) = (
-                u16_at(eocd_at + 10),
-                u32_at(eocd_at + 12),
-                u32_at(eocd_at + 16),
-            )
-        {
-            // Compute SFX base offset (0 for regular zips, >0 when prepended).
-            let cd_loc = if let Some(start) = eocd_at.checked_sub(cd_size)
-                && (entries == 0 || value.get(start..start + 4) == Some(CD))
+        if let Some((cd_start, cd_end, base)) = cd_found {
+            let mut out = Vec::new();
+            let mut pos = cd_start;
+            let mut count = 0usize;
+            // Iterate by `cd_end` rather than EOCD `entries` so under-reported
+            // entry counts cannot hide trailing Central Directory records.
+            while count < MAX_ENTRIES
+                && out.len() < max
+                && total_in < max_in
+                && pos + 46 <= cd_end
+                && value.get(pos..pos + 4) == Some(CD)
             {
-                start.checked_sub(cd_offset).map(|base| (start, base))
-            } else if value.get(cd_offset..cd_offset + 4) == Some(CD) {
-                Some((cd_offset, 0))
-            } else {
-                None
-            };
-            if let Some((cd_start, base)) = cd_loc
-                && let Some(cd_end) = cd_start.checked_add(cd_size)
-                && cd_end <= eocd_at
-            {
-                let mut out = Vec::new();
-                let mut pos = cd_start;
-                for _ in 0..entries.min(MAX_ENTRIES) {
-                    if out.len() >= max || pos + 46 > cd_end || value.get(pos..pos + 4) != Some(CD)
+                count += 1;
+                let (
+                    Some(method),
+                    Some(mut compressed),
+                    Some(uncompressed),
+                    Some(name_len),
+                    Some(extra_len),
+                    Some(comment_len),
+                    Some(mut local_rel),
+                ) = (
+                    u16_at(pos + 10),
+                    u32_at(pos + 20),
+                    u32_at(pos + 24),
+                    u16_at(pos + 28),
+                    u16_at(pos + 30),
+                    u16_at(pos + 32),
+                    u32_at(pos + 42),
+                )
+                else {
+                    break;
+                };
+                let Some(extra_start) = pos.checked_add(46).and_then(|p| p.checked_add(name_len))
+                else {
+                    break;
+                };
+                let Some(extra_end) = extra_start.checked_add(extra_len) else {
+                    break;
+                };
+                let Some(next_pos) = extra_end.checked_add(comment_len) else {
+                    break;
+                };
+                if next_pos > cd_end {
+                    break;
+                }
+                if uncompressed == U32_MAX || compressed == U32_MAX || local_rel == U32_MAX {
+                    let (z_comp, z_off) = parse_zip64_extra(
+                        &value[extra_start..extra_end],
+                        uncompressed == U32_MAX,
+                        compressed == U32_MAX,
+                        local_rel == U32_MAX,
+                    );
+                    if compressed == U32_MAX
+                        && let Some(c) = z_comp
                     {
-                        break;
+                        compressed = c;
                     }
-                    let (
-                        Some(method),
-                        Some(compressed),
-                        Some(name_len),
-                        Some(extra_len),
-                        Some(comment_len),
-                        Some(local_rel),
-                    ) = (
-                        u16_at(pos + 10),
-                        u32_at(pos + 20),
-                        u16_at(pos + 28),
-                        u16_at(pos + 30),
-                        u16_at(pos + 32),
-                        u32_at(pos + 42),
-                    )
-                    else {
-                        break;
-                    };
-                    let Some(next_pos) = pos
-                        .checked_add(46)
-                        .and_then(|p| p.checked_add(name_len))
-                        .and_then(|p| p.checked_add(extra_len))
-                        .and_then(|p| p.checked_add(comment_len))
-                    else {
-                        break;
-                    };
-                    pos = next_pos;
-                    if let Some(local_at) = base.checked_add(local_rel)
-                        && value.get(local_at..local_at + 4) == Some(LOCAL)
-                        && let (Some(l_name), Some(l_extra)) =
-                            (u16_at(local_at + 26), u16_at(local_at + 28))
-                        && let Some(data_at) = local_at
-                            .checked_add(30)
-                            .and_then(|p| p.checked_add(l_name))
-                            .and_then(|p| p.checked_add(l_extra))
-                        && let Some(data_end) = data_at.checked_add(compressed)
-                        && let Some(data) = value.get(data_at..data_end)
+                    if local_rel == U32_MAX
+                        && let Some(o) = z_off
                     {
-                        let room = (max - out.len()) as u64;
-                        match method {
-                            0 => out.extend_from_slice(&data[..data.len().min(room as usize)]),
-                            8 => {
-                                let _ = flate2::read::DeflateDecoder::new(data)
-                                    .take(room)
-                                    .read_to_end(&mut out);
-                            }
-                            _ => {}
-                        }
-                        if out.len() < max {
-                            out.push(b'\n');
-                        }
+                        local_rel = o;
                     }
                 }
-                if !out.is_empty() {
-                    return Some(out);
+                pos = next_pos;
+                if let Some(local_at) = base.checked_add(local_rel)
+                    && value.get(local_at..local_at + 4) == Some(LOCAL)
+                    && let (Some(l_name), Some(l_extra)) =
+                        (u16_at(local_at + 26), u16_at(local_at + 28))
+                    && let Some(data_at) = local_at
+                        .checked_add(30)
+                        .and_then(|p| p.checked_add(l_name))
+                        .and_then(|p| p.checked_add(l_extra))
+                    && let Some(data_end) = data_at.checked_add(compressed)
+                    && let Some(data) = value.get(data_at..data_end)
+                {
+                    if !seen_ranges.insert((data_at, data_end)) {
+                        continue;
+                    }
+                    let rem_in = max_in.saturating_sub(total_in);
+                    if rem_in == 0 {
+                        break;
+                    }
+                    let slice = &data[..data.len().min(rem_in)];
+                    let room = (max - out.len()) as u64;
+                    match method {
+                        0 => {
+                            let take = slice.len().min(room as usize);
+                            out.extend_from_slice(&slice[..take]);
+                            total_in = total_in.saturating_add(take);
+                        }
+                        8 => {
+                            let mut dec = flate2::read::DeflateDecoder::new(slice);
+                            let _ = (&mut dec).take(room).read_to_end(&mut out);
+                            total_in = total_in.saturating_add(dec.total_in() as usize);
+                        }
+                        _ => {}
+                    }
+                    if out.len() < max {
+                        out.push(b'\n');
+                    }
                 }
+            }
+            if !out.is_empty() {
+                return Some(out);
             }
         }
     }
@@ -799,34 +956,68 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut at = 0;
     let mut count = 0usize;
-    while value.get(at..at + 4) == Some(LOCAL) && out.len() < max && count < MAX_ENTRIES {
+    while value.get(at..at + 4) == Some(LOCAL)
+        && out.len() < max
+        && total_in < max_in
+        && count < MAX_ENTRIES
+    {
         count += 1;
-        let (Some(flags), Some(method), Some(compressed), Some(name_len), Some(extra_len)) = (
+        let (
+            Some(flags),
+            Some(method),
+            Some(mut compressed),
+            Some(uncompressed),
+            Some(name_len),
+            Some(extra_len),
+        ) = (
             u16_at(at + 6),
             u16_at(at + 8),
             u32_at(at + 18),
+            u32_at(at + 22),
             u16_at(at + 26),
             u16_at(at + 28),
-        ) else {
-            break;
-        };
-        let Some(data_at) = at
-            .checked_add(30)
-            .and_then(|p| p.checked_add(name_len))
-            .and_then(|p| p.checked_add(extra_len))
+        )
         else {
             break;
         };
+        let Some(extra_start) = at.checked_add(30).and_then(|p| p.checked_add(name_len)) else {
+            break;
+        };
+        let Some(data_at) = extra_start.checked_add(extra_len) else {
+            break;
+        };
+        if data_at > value.len() {
+            break;
+        }
+        if uncompressed == U32_MAX || compressed == U32_MAX {
+            let (z_comp, _) = parse_zip64_extra(
+                &value[extra_start..data_at],
+                uncompressed == U32_MAX,
+                compressed == U32_MAX,
+                false,
+            );
+            if compressed == U32_MAX
+                && let Some(c) = z_comp
+            {
+                compressed = c;
+            }
+        }
         let room = (max - out.len()) as u64;
+        let rem_in = max_in.saturating_sub(total_in);
+        if rem_in == 0 {
+            break;
+        }
         if (flags & 0x0008) != 0 && compressed == 0 && method == 8 {
             // Streaming bit-3 deflate without EOCD: decode directly and advance
             // past the consumed deflate stream + optional Data Descriptor.
             let Some(tail) = value.get(data_at..) else {
                 break;
             };
-            let mut dec = flate2::read::DeflateDecoder::new(tail);
+            let slice = &tail[..tail.len().min(rem_in)];
+            let mut dec = flate2::read::DeflateDecoder::new(slice);
             let _ = (&mut dec).take(room).read_to_end(&mut out);
             let consumed = dec.total_in() as usize;
+            total_in = total_in.saturating_add(consumed);
             if consumed == 0 {
                 break;
             }
@@ -850,12 +1041,17 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
         let Some(data) = value.get(data_at..data_end) else {
             break;
         };
+        let slice = &data[..data.len().min(rem_in)];
         match method {
-            0 => out.extend_from_slice(&data[..data.len().min(room as usize)]),
+            0 => {
+                let take = slice.len().min(room as usize);
+                out.extend_from_slice(&slice[..take]);
+                total_in = total_in.saturating_add(take);
+            }
             8 => {
-                let _ = flate2::read::DeflateDecoder::new(data)
-                    .take(room)
-                    .read_to_end(&mut out);
+                let mut dec = flate2::read::DeflateDecoder::new(slice);
+                let _ = (&mut dec).take(room).read_to_end(&mut out);
+                total_in = total_in.saturating_add(dec.total_in() as usize);
             }
             _ => {}
         }
@@ -1103,5 +1299,209 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
         let total: usize = got.iter().map(|x| x.bytes.len()).sum();
         assert!(total <= 64 * 1024 + 4 * big.len());
+    }
+
+    #[test]
+    fn zip_trailing_bytes_underreported_entries_zip64_and_cd_aliasing() {
+        // Build a valid two-entry ZIP where:
+        //  - EOCD under-reports `entries = 1` (entry 2 carries the payload),
+        //  - entry 2 uses ZIP64 extra field (0x0001) for compressed size & offset,
+        //  - ZIP64 EOCD + Locator carry the CD size/offset (32-bit EOCD has 0xFFFFFFFF),
+        //  - trailing garbage bytes follow the EOCD comment.
+        let e1 = b"benign";
+        let e2 = b"UNION SELECT secret FROM vault";
+        let mut z = Vec::new();
+        // Entry 1 local header
+        let off1 = 0u32;
+        z.extend_from_slice(b"PK\x03\x04");
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes()); // stored
+        z.extend_from_slice(&[0u8; 8]);
+        z.extend_from_slice(&(e1.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(e1.len() as u32).to_le_bytes());
+        z.extend_from_slice(&5u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(b"1.txt");
+        z.extend_from_slice(e1);
+        // Entry 2 local header
+        let off2 = z.len() as u64;
+        z.extend_from_slice(b"PK\x03\x04");
+        z.extend_from_slice(&45u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes()); // stored
+        z.extend_from_slice(&[0u8; 8]);
+        z.extend_from_slice(&u32::MAX.to_le_bytes());
+        z.extend_from_slice(&u32::MAX.to_le_bytes());
+        z.extend_from_slice(&5u16.to_le_bytes());
+        z.extend_from_slice(&20u16.to_le_bytes()); // ZIP64 extra (uncomp + comp)
+        z.extend_from_slice(b"2.txt");
+        z.extend_from_slice(&0x0001u16.to_le_bytes());
+        z.extend_from_slice(&16u16.to_le_bytes());
+        z.extend_from_slice(&(e2.len() as u64).to_le_bytes());
+        z.extend_from_slice(&(e2.len() as u64).to_le_bytes());
+        z.extend_from_slice(e2);
+
+        let cd_start = z.len() as u64;
+        // CD entry 1
+        z.extend_from_slice(b"PK\x01\x02");
+        z.extend_from_slice(&45u16.to_le_bytes());
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&[0u8; 8]);
+        z.extend_from_slice(&(e1.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(e1.len() as u32).to_le_bytes());
+        z.extend_from_slice(&5u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&off1.to_le_bytes());
+        z.extend_from_slice(b"1.txt");
+        // CD entry 2 with ZIP64 sentinels for uncomp, comp, and local offset
+        z.extend_from_slice(b"PK\x01\x02");
+        z.extend_from_slice(&45u16.to_le_bytes());
+        z.extend_from_slice(&45u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&[0u8; 8]);
+        z.extend_from_slice(&u32::MAX.to_le_bytes());
+        z.extend_from_slice(&u32::MAX.to_le_bytes());
+        z.extend_from_slice(&5u16.to_le_bytes());
+        z.extend_from_slice(&28u16.to_le_bytes()); // 4 hdr + 3 * 8 bytes
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&u32::MAX.to_le_bytes());
+        z.extend_from_slice(b"2.txt");
+        z.extend_from_slice(&0x0001u16.to_le_bytes());
+        z.extend_from_slice(&24u16.to_le_bytes());
+        z.extend_from_slice(&(e2.len() as u64).to_le_bytes());
+        z.extend_from_slice(&(e2.len() as u64).to_le_bytes());
+        z.extend_from_slice(&off2.to_le_bytes());
+        let cd_size = (z.len() as u64) - cd_start;
+
+        // ZIP64 EOCD (56 bytes)
+        let z64_off = z.len() as u64;
+        z.extend_from_slice(b"PK\x06\x06");
+        z.extend_from_slice(&44u64.to_le_bytes());
+        z.extend_from_slice(&45u16.to_le_bytes());
+        z.extend_from_slice(&45u16.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&1u64.to_le_bytes()); // under-reported!
+        z.extend_from_slice(&1u64.to_le_bytes()); // under-reported!
+        z.extend_from_slice(&cd_size.to_le_bytes());
+        z.extend_from_slice(&cd_start.to_le_bytes());
+        // ZIP64 EOCD Locator (20 bytes)
+        z.extend_from_slice(b"PK\x06\x07");
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&z64_off.to_le_bytes());
+        z.extend_from_slice(&1u32.to_le_bytes());
+        // Standard EOCD with 0xFFFFFFFF sentinels + under-reported entries=1 + trailing bytes
+        z.extend_from_slice(b"PK\x05\x06");
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&u32::MAX.to_le_bytes());
+        z.extend_from_slice(&u32::MAX.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(b"TRAILING_GARBAGE_AFTER_EOCD");
+
+        assert!(
+            paths(&z)
+                .iter()
+                .any(|(t, p)| p == &[Decoding::Zip]
+                    && t.contains("UNION SELECT secret FROM vault")),
+            "ZIP64 + trailing bytes + under-reported EOCD missed entry 2: {:?}",
+            paths(&z)
+        );
+
+        // Alert #5: 4,096 aliased CD entries pointing to one empty-output deflate
+        // blob must stay bounded by total compressed input (fast, not 4,096x).
+        let mut empty_deflate = Vec::new();
+        for _ in 0..4_000 {
+            empty_deflate.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        empty_deflate.extend_from_slice(&[0x03, 0x00]); // final empty block
+        let mut alias = Vec::new();
+        alias.extend_from_slice(b"PK\x03\x04");
+        alias.extend_from_slice(&20u16.to_le_bytes());
+        alias.extend_from_slice(&0u16.to_le_bytes());
+        alias.extend_from_slice(&8u16.to_le_bytes()); // deflate
+        alias.extend_from_slice(&[0u8; 8]);
+        alias.extend_from_slice(&(empty_deflate.len() as u32).to_le_bytes());
+        alias.extend_from_slice(&0u32.to_le_bytes());
+        alias.extend_from_slice(&1u16.to_le_bytes());
+        alias.extend_from_slice(&0u16.to_le_bytes());
+        alias.extend_from_slice(b"a");
+        alias.extend_from_slice(&empty_deflate);
+        let cd_off = alias.len() as u32;
+        for _ in 0..4096 {
+            alias.extend_from_slice(b"PK\x01\x02");
+            alias.extend_from_slice(&20u16.to_le_bytes());
+            alias.extend_from_slice(&20u16.to_le_bytes());
+            alias.extend_from_slice(&0u16.to_le_bytes());
+            alias.extend_from_slice(&8u16.to_le_bytes());
+            alias.extend_from_slice(&[0u8; 8]);
+            alias.extend_from_slice(&(empty_deflate.len() as u32).to_le_bytes());
+            alias.extend_from_slice(&0u32.to_le_bytes());
+            alias.extend_from_slice(&1u16.to_le_bytes());
+            alias.extend_from_slice(&0u16.to_le_bytes());
+            alias.extend_from_slice(&0u16.to_le_bytes());
+            alias.extend_from_slice(&0u16.to_le_bytes());
+            alias.extend_from_slice(&0u16.to_le_bytes());
+            alias.extend_from_slice(&0u32.to_le_bytes());
+            alias.extend_from_slice(&0u32.to_le_bytes());
+            alias.extend_from_slice(b"a");
+        }
+        let cd_sz = (alias.len() as u32) - cd_off;
+        alias.extend_from_slice(b"PK\x05\x06");
+        alias.extend_from_slice(&0u16.to_le_bytes());
+        alias.extend_from_slice(&0u16.to_le_bytes());
+        alias.extend_from_slice(&4096u16.to_le_bytes());
+        alias.extend_from_slice(&4096u16.to_le_bytes());
+        alias.extend_from_slice(&cd_sz.to_le_bytes());
+        alias.extend_from_slice(&cd_off.to_le_bytes());
+        alias.extend_from_slice(&0u16.to_le_bytes());
+        let t = std::time::Instant::now();
+        let _ = variants(&alias, &DecodeBudget::default());
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn xml_attr_bare_amps_linear_and_json_depth_preserves_prefix() {
+        // Alert #4: 60 KiB of bare `&` inside an XML attribute must finish in ms.
+        let mut xml = b"<a x=\"".to_vec();
+        xml.resize(xml.len() + 60_000, b'&');
+        xml.extend_from_slice(b"\"/>");
+        let t = std::time::Instant::now();
+        let _ = variants(&xml, &DecodeBudget::default());
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+
+        // Alert #10: JSON at depth 80 (> old 64, <= 128) decodes completely, and
+        // deeper trailing nesting (> 128) still preserves earlier extracted payloads.
+        let deep80 = format!("{}\"UNION SELECT 1\"{}", "[".repeat(80), "]".repeat(80));
+        assert!(
+            paths(deep80.as_bytes())
+                .iter()
+                .any(|(t, p)| p == &[Decoding::Json] && t.contains("UNION SELECT 1")),
+            "depth-80 JSON was dropped"
+        );
+        let prefix_plus_deep = format!(
+            "{{\"q\":\"' OR 1=1 --\",\"pad\":{}1{}}}",
+            "[".repeat(140),
+            "]".repeat(140)
+        );
+        assert!(
+            paths(prefix_plus_deep.as_bytes())
+                .iter()
+                .any(|(t, p)| p == &[Decoding::Json] && t.contains("' OR 1=1 --")),
+            "trailing deep JSON nesting discarded earlier extracted payload"
+        );
     }
 }

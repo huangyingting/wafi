@@ -401,11 +401,24 @@ impl<'r> Ir<'r> {
             if self.processor != Processor::Multipart || model.multipart_value_spans.is_empty() {
                 return Vec::new();
             }
-            let mut spans = model.multipart_value_spans.clone();
-            let mut out = vec![None; model.args_get.count()];
+            let mut by_name: std::collections::HashMap<
+                &str,
+                std::collections::VecDeque<Range<usize>>,
+            > = std::collections::HashMap::with_capacity(model.multipart_value_spans.len());
+            for (name, range) in &model.multipart_value_spans {
+                by_name
+                    .entry(name.as_str())
+                    .or_default()
+                    .push_back(range.clone());
+            }
+            let mut out = Vec::with_capacity(model.args_get.count() + model.args_post.count());
+            out.resize(model.args_get.count(), None);
             for (name, _) in model.args_post.iter() {
-                let at = spans.iter().position(|(n, _)| n == name);
-                out.push(at.map(|at| spans.remove(at).1));
+                out.push(
+                    by_name
+                        .get_mut(name)
+                        .and_then(std::collections::VecDeque::pop_front),
+                );
             }
             out
         })

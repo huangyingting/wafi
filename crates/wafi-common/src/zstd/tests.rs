@@ -288,3 +288,26 @@ fn impossible_sequence_count_and_short_literals_header_are_rejected_upfront() {
         Err(Error::Corrupt(_))
     ));
 }
+
+#[test]
+fn zero_output_huffman_block_bomb_is_rejected() {
+    // 15-byte log=12 zero-output compressed block repeated 100 times:
+    // must be rejected promptly rather than rebuilding 100 Huffman tables for 0 bytes.
+    let zero_block_log12: [u8; 15] = [
+        0x64, 0x00, 0x00, 0x02, 0x00, 0x02, 0x8b, 0x11, 0x23, 0x45, 0x67, 0x89, 0xab, 0x01, 0x00,
+    ];
+    let mut bomb = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00];
+    for _ in 0..100 {
+        bomb.extend_from_slice(&zero_block_log12);
+    }
+    // Final empty raw block (last=1, type=0, size=0).
+    bomb.extend_from_slice(&[0x01, 0x00, 0x00]);
+    assert!(matches!(
+        decode_all(&bomb, Limits::default(), 1024),
+        Err(Error::Corrupt(_))
+    ));
+
+    // A normal empty zstd frame still decodes cleanly to empty bytes.
+    let empty = zstd::encode_all(&[][..], 3).unwrap();
+    assert_eq!(decode_all(&empty, Limits::default(), 1024), Ok(Vec::new()));
+}

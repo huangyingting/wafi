@@ -471,11 +471,14 @@ fn salvage_json_body<'a>(
         // dedicated Pass-2 ArgumentBudget (body-wide for NDJSON) so neither
         // pass can starve the other when keys contain `\x00:` while total
         // allocation stays bounded across the entire body.
-        let existing: std::collections::HashSet<(String, String)> = flattener
-            .args
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+        let mut existing: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        for (k, v) in flattener.args.iter() {
+            existing
+                .entry(k.to_string())
+                .or_default()
+                .insert(v.to_string());
+        }
         let pass1_over_room = flattener.over_room;
         flattener.room = initial_room;
         std::mem::swap(&mut flattener.budget, &mut salvage_pass2_budget);
@@ -496,7 +499,7 @@ fn salvage_json_body_pass(
     flattener: &mut Flattener<'_>,
     nul_colon_mode: NulColonMode,
     skip_existing: usize,
-    existing: Option<&std::collections::HashSet<(String, String)>>,
+    existing: Option<&std::collections::HashMap<String, std::collections::HashSet<String>>>,
 ) -> bool {
     enum ObjState {
         KeyOrEnd,
@@ -544,15 +547,19 @@ fn salvage_json_body_pass(
             return false;
         }
         let name_len = flattener.current_name_len();
-        let name = flattener.current_name();
-        if let Some(set) = existing {
-            if set.contains(&(name.clone(), value.clone())) {
-                *seen += 1;
-                return true;
-            }
-        }
+        // Enforce budget BEFORE allocating `current_name()` or hashing in
+        // Pass-2 dedup so huge v2 paths and repeated keys stay bounded.
         if !flattener.budget.charge(name_len, value.len()) {
             return false;
+        }
+        let name = flattener.current_name();
+        if let Some(map) = existing
+            && map
+                .get(name.as_str())
+                .is_some_and(|vals| vals.contains(value.as_str()))
+        {
+            *seen += 1;
+            return true;
         }
         flattener.room -= 1;
         flattener.args.add(name, value);

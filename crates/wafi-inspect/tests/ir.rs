@@ -337,6 +337,62 @@ fn issue126_malformed_bodies_flag_error_and_salvage_values() {
 }
 
 #[test]
+fn json_salvage_pass2_budget_and_multipart_spans_stay_linear() {
+    // Alert #6: Pass-2 JSON salvage with `\x00:` key and thousands of repeated
+    // deep keys must respect the argument budget and stay fast (no O(N*D) clones).
+    let mut body = b"{\"trigger\x00:\"1\"".to_vec();
+    body.extend_from_slice(b",\"deep\":");
+    for i in 0..40 {
+        body.extend_from_slice(format!("{{\"k{i}_{}\":", "x".repeat(40)).as_bytes());
+    }
+    body.push(b'[');
+    for i in 0..2000 {
+        if i > 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(b"\"v\"");
+    }
+    body.push(b']');
+    body.extend_from_slice(&[b'}'; 41]);
+    let t = Instant::now();
+    let j_ir = ir("/json", &[("Content-Type", "application/json")], &body);
+    assert!(j_ir.model().body_error.is_some());
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "JSON salvage Pass-2 took {:?}",
+        t.elapsed()
+    );
+
+    // Alert #12: Ir::spans() with many multipart fields stays O(N) and maps spans accurately.
+    let mut mp = Vec::new();
+    for i in 0..2000 {
+        mp.extend_from_slice(
+            format!("--b\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\nval{i}\r\n")
+                .as_bytes(),
+        );
+    }
+    mp.extend_from_slice(b"--b--\r\n");
+    let mp_ir = ir(
+        "/mp",
+        &[("Content-Type", "multipart/form-data; boundary=b")],
+        &mp,
+    );
+    let t = Instant::now();
+    let mut count = 0usize;
+    for v in mp_ir.values_from(Source::Multipart) {
+        let span = v.span().expect("multipart value must have body span");
+        assert_eq!(&mp[span], v.text.as_bytes());
+        count += 1;
+    }
+    assert_eq!(count, 2000);
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "multipart span lookup took {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
 fn pua_standin_codepoints_preserve_utf8_and_with_model_keeps_processor() {
     use wafi_inspect::decode::{DecodeBudget, Decoding};
 

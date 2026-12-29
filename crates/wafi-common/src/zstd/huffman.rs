@@ -20,9 +20,10 @@ pub(super) struct Table {
     cells: Box<[(u8, u8); CELLS]>,
 }
 
-/// Reads a Huffman tree description at the start of `src`: the decoding
-/// table and the bytes it took. As libzstd's `HUF_readStats`.
-pub(super) fn read_table(src: &[u8]) -> Result<(Table, usize), Error> {
+/// Reads a Huffman tree description at the start of `src` into `slot`
+/// (reusing its heap table buffer across blocks), returning the bytes read
+/// and the table's `log`. As libzstd's `HUF_readStats`.
+pub(super) fn read_table_into(src: &[u8], slot: &mut Option<Table>) -> Result<(usize, u32), Error> {
     let &header = src.first().ok_or(Error::Corrupt("missing Huffman tree"))?;
     let mut weights = [0u8; 256];
     let (count, used) = if header >= 128 {
@@ -75,13 +76,19 @@ pub(super) fn read_table(src: &[u8]) -> Result<(Table, usize), Error> {
     }
     let symbols = count + 1;
     // Cells by weight, lightest (longest code) first, symbols in order.
+    // Every cell in `0..(1 << log)` is overwritten below because the tree is
+    // complete, so reusing `slot`'s buffer needs no 8 KiB zero-fill.
     let mut start = [0u32; MAX_LOG as usize + 2];
     let mut next = 0u32;
     for w in 1..=log as usize {
         start[w] = next;
         next += rank[w] << (w - 1);
     }
-    let mut cells = Box::new([(0u8, 0u8); CELLS]);
+    let table = slot.get_or_insert_with(|| Table {
+        log,
+        cells: Box::new([(0u8, 0u8); CELLS]),
+    });
+    table.log = log;
     for (s, &w) in weights[..symbols].iter().enumerate() {
         if w == 0 {
             continue;
@@ -89,12 +96,12 @@ pub(super) fn read_table(src: &[u8]) -> Result<(Table, usize), Error> {
         let len = (1u32 << w) >> 1;
         let bits = (log + 1 - w as u32) as u8;
         let from = start[w as usize] as usize;
-        for c in &mut cells[from..from + len as usize] {
+        for c in &mut table.cells[from..from + len as usize] {
             *c = (s as u8, bits);
         }
         start[w as usize] += len;
     }
-    Ok((Table { log, cells }, used))
+    Ok((used, log))
 }
 
 /// Errors of one of four Huffman streams: the start marker is named, as it
