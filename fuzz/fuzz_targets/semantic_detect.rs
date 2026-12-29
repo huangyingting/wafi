@@ -5,6 +5,9 @@
 //! - `detect`, `detect_with_profile`, and `inspect_with_profile` agree,
 //! - `decode_variants` and `decode_variants_with_profile` produce identical variants,
 //!   and each variant's returned profile is its `ByteProfile`,
+//! - replaying a variant's path makes the same variant, its span map covers
+//!   the input, copied bytes map to equal input bytes, and every finding's
+//!   raw span lies within the input (#167),
 //! - `Engine::detect` and `Engine::inspect` agree on presence and max tier,
 //! - every `DetailedFinding.matched_snippet` is bounded to `<= 128` bytes,
 //! - `detect_request` is deterministic across repeated calls,
@@ -15,7 +18,9 @@
 
 use libfuzzer_sys::fuzz_target;
 use wafi_semantic::context::{Field, Surface};
-use wafi_semantic::decode::{DecodeConfig, decode_variants, decode_variants_with_profile};
+use wafi_semantic::decode::{
+    DecodeConfig, decode_variants, decode_variants_with_profile, span_map,
+};
 use wafi_semantic::profile::ByteProfile;
 use wafi_semantic::{Config, Engine, Language, analyser};
 
@@ -56,6 +61,25 @@ fuzz_target!(|data: &[u8]| {
     for (v, p) in d1.variants.iter().zip(&d1.profiles) {
         assert_eq!(*p, ByteProfile::of(&v.bytes));
     }
+    // Each variant maps back to the input: whole to whole, and every byte a
+    // step copied unchanged equals the raw byte it came from (#167).
+    if data.len() <= 8192 {
+        for v in &d1.variants {
+            let (bytes, map) = span_map(data, &v.path, &dcfg).expect("a variant's path replays");
+            assert_eq!(
+                bytes, v.bytes,
+                "replaying {:?} made another variant",
+                v.path
+            );
+            assert_eq!(map.steps().len(), v.path.len());
+            assert_eq!(map.to_raw(0..v.bytes.len()), 0..data.len());
+            for (pos, &b) in v.bytes.iter().enumerate() {
+                if let Some(r) = map.copied_from(pos) {
+                    assert_eq!(data[r], b, "copied byte {pos} maps to raw {r}");
+                }
+            }
+        }
+    }
 
     let engine = Engine::new(
         Config::default()
@@ -72,6 +96,12 @@ fuzz_target!(|data: &[u8]| {
     );
     for d in &report.findings {
         assert!(d.matched_snippet.len() <= 128);
+        // Every finding's span maps back into the input (#167).
+        let raw = d.raw_span.clone().expect("raw span of an engine finding");
+        assert!(raw.start <= raw.end && raw.end <= data.len());
+        if d.decode_path.is_empty() {
+            assert_eq!(raw, d.finding.span);
+        }
     }
 
     // Completeness & fake-magic invariant (#158, #159):
@@ -103,9 +133,19 @@ fuzz_target!(|data: &[u8]| {
         && !b.finding.is_over_budget()
         && data.len() <= 4096
     {
-        const PADS: &[&[u8]] = &[b" ", b"a ", b"1;", b"1+", b"\"aaa\",", b"http://a.com/ ", b"%41"];
+        const PADS: &[&[u8]] = &[
+            b" ",
+            b"a ",
+            b"1;",
+            b"1+",
+            b"\"aaa\",",
+            b"http://a.com/ ",
+            b"%41",
+        ];
         const LENGTHS: &[usize] = &[600, 1100, 2100, 4200, 17_500];
-        let sel = data.iter().fold(0usize, |h, &c| h.wrapping_mul(31).wrapping_add(c as usize));
+        let sel = data
+            .iter()
+            .fold(0usize, |h, &c| h.wrapping_mul(31).wrapping_add(c as usize));
         let unit = PADS[sel % PADS.len()];
         // Past the 128 KiB scan windows only now and then: it is slow.
         let len = if sel % 16 == 0 {

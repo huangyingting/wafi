@@ -286,6 +286,11 @@ pub struct DetailedFinding {
     pub matched_snippet: String,
     /// True when `finding.span` indexes directly into the original raw input bytes.
     pub span_is_raw: bool,
+    /// `finding.span` in the raw input: the span itself for a raw finding,
+    /// mapped back through the decoder's splices for a decoded one (bounds
+    /// inside a decoded region widen to the region). `None` only for
+    /// caller-supplied variants, whose origin is unknown (#167).
+    pub raw_span: Option<std::ops::Range<usize>>,
     /// Other languages that also produced a finding at the same tier on this value.
     pub also_matched: LanguageSet,
 }
@@ -584,7 +589,23 @@ impl Engine {
                 }
             }
         }
+        if let Some(ref mut b) = best {
+            self.fill_raw_span(input, b);
+        }
         best
+    }
+
+    /// Map a decoded finding's span back to `input` by replaying its decode
+    /// path with splices recorded (`decode::span_map`, #167).
+    fn fill_raw_span(&self, input: &[u8], d: &mut DetailedFinding) {
+        if d.raw_span.is_some() || d.decode_path.is_empty() {
+            return;
+        }
+        if let Some(ref dcfg) = self.config.decode
+            && let Some((_, map)) = decode::span_map(input, &d.decode_path, dcfg)
+        {
+            d.raw_span = Some(map.to_raw(d.finding.span.clone()));
+        }
     }
 
     pub(crate) fn inspect_with_languages(
@@ -620,6 +641,7 @@ impl Engine {
             decode_path: path.to_vec(),
             matched_snippet: make_snippet(bytes, 0..bytes.len()),
             span_is_raw: path.is_empty(),
+            raw_span: path.is_empty().then_some(0..bytes.len()),
             also_matched: LanguageSet::EMPTY,
         }
     }
@@ -709,6 +731,13 @@ impl Engine {
             );
         }
 
+        // Caller-supplied variants have no known origin in `input`.
+        if external_variants.is_none() {
+            for d in per_lang.iter_mut().flatten() {
+                self.fill_raw_span(input, d);
+            }
+        }
+
         // Choose primary `best` in `DETECT_ORDER` and populate `also_matched` (#167).
         let mut best: Option<DetailedFinding> = None;
         for lang in DETECT_ORDER {
@@ -763,6 +792,9 @@ impl Engine {
         if bytes.is_empty() || languages.is_empty() {
             return;
         }
+        // A span on a decoded variant is mapped back once the result is
+        // known (`fill_raw_span`): only for findings, not on every variant.
+        let raw_span = |span: &std::ops::Range<usize>| path.is_empty().then(|| span.clone());
         for lang in DETECT_ORDER {
             let a = ALL_ANALYSERS[lang as usize];
             if !languages.contains(lang) {
@@ -798,6 +830,7 @@ impl Engine {
                         decode_path: path.to_vec(),
                         matched_snippet: make_snippet(bytes, 0..bytes.len()),
                         span_is_raw: path.is_empty(),
+                        raw_span: raw_span(&(0..bytes.len())),
                         also_matched: LanguageSet::EMPTY,
                     };
                     if let Some(slots) = per_lang.as_deref_mut() {
@@ -831,12 +864,14 @@ impl Engine {
                 continue;
             }
             let matched_snippet = make_snippet(bytes, finding.span.clone());
+            let raw_span = raw_span(&finding.span);
             let detailed = DetailedFinding {
                 language: lang,
                 finding,
                 decode_path: path.to_vec(),
                 matched_snippet,
                 span_is_raw: path.is_empty(),
+                raw_span,
                 also_matched: LanguageSet::EMPTY,
             };
             if let Some(slots) = per_lang.as_deref_mut() {

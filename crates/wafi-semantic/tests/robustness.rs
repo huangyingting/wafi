@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use wafi_semantic::context::{ContentKind, Field, FieldContext, Surface};
-use wafi_semantic::decode::{DecodeConfig, DecodeStep, Variant, decode_variants};
+use wafi_semantic::decode::{DecodeConfig, DecodeStep, Variant, decode_variants, span_map};
 use wafi_semantic::{Config, Engine, Language, LanguageSet, Tier};
 
 fn encode_b64(input: &[u8]) -> String {
@@ -326,6 +326,64 @@ fn decoder_gaps_and_external_variants_api() {
         syn_rep.best.as_ref().map(|d| d.finding.construct),
         Some("sql.union_select")
     );
+}
+
+/// #167: a finding on a decoded variant carries its span in the raw value,
+/// mapped back through each decoding step's splices.
+#[test]
+fn decoded_finding_spans_map_to_the_raw_value() {
+    let engine = Engine::new(Config::default().with_decode());
+    let payload = b"<script>alert(1)</script>";
+    // One layer (URL), two layers (URL over Base64), and a Base64 run
+    // between plain text, each with plain text around the encoded part.
+    let url = format!("id=7&q={}&lang=en", encode_url(payload));
+    let b64 = encode_b64(payload);
+    let url_b64 = format!("next=1&data={}&x=y", encode_url(b64.as_bytes()));
+    let plain_b64 = format!("token {b64} end");
+    for (value, encoded) in [
+        (url.as_str(), encode_url(payload)),
+        (url_b64.as_str(), encode_url(b64.as_bytes())),
+        (plain_b64.as_str(), b64.clone()),
+    ] {
+        let report = engine.inspect(value.as_bytes());
+        let best = report.best.expect("decoded payload detected");
+        assert!(!best.decode_path.is_empty(), "{value}: found on a variant");
+        let raw = best.raw_span.clone().expect("internal variants map back");
+        assert!(raw.start <= raw.end && raw.end <= value.len());
+        // The raw span lies within the encoded part, never in the plain text.
+        let at = value.find(encoded.as_str()).unwrap();
+        assert!(
+            raw.start >= at && raw.end <= at + encoded.len() && raw.start < raw.end,
+            "{value}: raw span {raw:?} outside the encoded part at {at}"
+        );
+        for f in &report.findings {
+            let r = f.raw_span.clone().expect("every finding maps back");
+            assert!(r.start <= r.end && r.end <= value.len());
+        }
+    }
+
+    // Copied bytes map to equal raw bytes; the whole variant maps to the whole value.
+    let cfg = DecodeConfig::default();
+    let decoded = decode_variants(url_b64.as_bytes(), &cfg);
+    assert!(decoded.variants.len() >= 2);
+    for v in &decoded.variants {
+        let (bytes, map) = span_map(url_b64.as_bytes(), &v.path, &cfg).expect("replays");
+        assert_eq!(bytes, v.bytes, "replaying the path makes the same variant");
+        assert_eq!(map.steps().len(), v.path.len());
+        assert_eq!(map.to_raw(0..v.bytes.len()), 0..url_b64.len());
+        for (pos, &b) in v.bytes.iter().enumerate() {
+            if let Some(r) = map.copied_from(pos) {
+                assert_eq!(url_b64.as_bytes()[r], b);
+            }
+        }
+    }
+    // Caller-supplied variants have no known origin.
+    let ext = [Variant {
+        bytes: payload.to_vec(),
+        path: vec![DecodeStep::Url],
+    }];
+    let rep = Engine::new(Config::default()).inspect_with_variants(b"opaque", &ext);
+    assert_eq!(rep.best.expect("detected").raw_span, None);
 }
 
 /// #162: SQL doc-vs-code alignment and all 17 verified SQL grammar misses.

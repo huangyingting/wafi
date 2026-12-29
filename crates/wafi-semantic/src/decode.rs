@@ -80,6 +80,123 @@ pub struct DecodeResult {
     pub over_budget: bool,
 }
 
+/// One region a decoding step replaced: `src_start..src_end` of the step's
+/// input became `dst_start..dst_end` of its output. The bytes between two
+/// splices are copied unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Splice {
+    pub src_start: usize,
+    pub src_end: usize,
+    pub dst_start: usize,
+    pub dst_end: usize,
+}
+
+/// How a variant was made from the raw input: the splices of each decoding
+/// step, in `Variant::path` order, each in ascending order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpanMap {
+    steps: Vec<Vec<Splice>>,
+}
+
+impl SpanMap {
+    /// The splices of each step, outermost (first decoded) first.
+    pub fn steps(&self) -> &[Vec<Splice>] {
+        &self.steps
+    }
+
+    /// Map `span` of the variant to the raw input. A bound inside a decoded
+    /// region moves out to that region's edge, so the raw span covers every
+    /// encoded byte the variant span came from.
+    pub fn to_raw(&self, span: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let (mut start, mut end) = (span.start, span.end.max(span.start));
+        for splices in self.steps.iter().rev() {
+            start = map_back(splices, start, false);
+            end = map_back(splices, end, true).max(start);
+        }
+        start..end
+    }
+
+    /// The raw offset variant byte `pos` was copied from, when every step
+    /// copied it unchanged (`None` when a step decoded it).
+    pub fn copied_from(&self, pos: usize) -> Option<usize> {
+        let mut pos = pos;
+        for splices in self.steps.iter().rev() {
+            let k = splices.partition_point(|sp| sp.dst_end <= pos);
+            if let Some(sp) = splices.get(k)
+                && sp.dst_start <= pos
+            {
+                return None;
+            }
+            pos = map_back(splices, pos, false);
+        }
+        Some(pos)
+    }
+}
+
+/// Map an offset of a step's output back to its input. An offset inside a
+/// decoded region maps to the region's start, or its end for an end bound.
+fn map_back(splices: &[Splice], pos: usize, is_end: bool) -> usize {
+    // The first splice not wholly before `pos`.
+    let k = splices.partition_point(|sp| sp.dst_end <= pos);
+    if let Some(sp) = splices.get(k)
+        && sp.dst_start < pos
+    {
+        return if is_end { sp.src_end } else { sp.src_start };
+    }
+    match k.checked_sub(1).map(|p| splices[p]) {
+        Some(prev) => prev.src_end + (pos - prev.dst_end),
+        None => pos,
+    }
+}
+
+/// A step's output and the splices it made.
+pub(crate) struct Decoded {
+    bytes: Vec<u8>,
+    splices: Vec<Splice>,
+}
+
+/// A step's output, made at the first replacement (a step that replaces
+/// nothing returns `None`), recording each replacement as a [`Splice`].
+#[derive(Default)]
+struct Out {
+    buf: Option<Vec<u8>>,
+    splices: Vec<Splice>,
+    /// Keep the splices (off while searching for variants).
+    record: bool,
+}
+
+impl Out {
+    #[inline]
+    fn as_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.buf.as_mut()
+    }
+
+    /// Replace `input[src]` by `bytes`; everything before `src` not yet in
+    /// the output is copied first.
+    fn put(&mut self, input: &[u8], src: std::ops::Range<usize>, bytes: &[u8]) {
+        let buf = self.buf.get_or_insert_with(|| {
+            let mut v = Vec::with_capacity(input.len());
+            v.extend_from_slice(&input[..src.start]);
+            v
+        });
+        let dst_start = buf.len();
+        buf.extend_from_slice(bytes);
+        if self.record {
+            self.splices.push(Splice {
+                src_start: src.start,
+                src_end: src.end,
+                dst_start,
+                dst_end: buf.len(),
+            });
+        }
+    }
+
+    fn finish(self) -> Option<Decoded> {
+        let splices = self.splices;
+        self.buf.map(|bytes| Decoded { bytes, splices })
+    }
+}
+
 /// Decode `input` iteratively under `config`.
 pub fn decode_variants(input: &[u8], config: &DecodeConfig) -> DecodeResult {
     if input.is_empty() || config.max_depth == 0 || config.max_variants == 0 {
@@ -165,8 +282,8 @@ pub fn decode_variants_with_profile(
         if !step_maybe_applicable(step, raw_profile, config.min_encoded_run) {
             continue;
         }
-        let Some(decoded) =
-            apply_step_with_profile(step, input, raw_profile, config.min_encoded_run)
+        let Some(Decoded { bytes: decoded, .. }) =
+            apply_step_with_profile(step, input, raw_profile, config.min_encoded_run, false)
         else {
             continue;
         };
@@ -212,8 +329,15 @@ pub fn decode_variants_with_profile(
                 break;
             }
             work_left -= plen;
-            let Some(next_dec) =
-                apply_step_with_profile(step, &out[cur_idx].bytes, &pprof, config.min_encoded_run)
+            let Some(Decoded {
+                bytes: next_dec, ..
+            }) = apply_step_with_profile(
+                step,
+                &out[cur_idx].bytes,
+                &pprof,
+                config.min_encoded_run,
+                false,
+            )
             else {
                 break;
             };
@@ -284,11 +408,12 @@ pub fn decode_variants_with_profile(
             if !step_maybe_applicable(step, &parent_profile, config.min_encoded_run) {
                 continue;
             }
-            let Some(decoded) = apply_step_with_profile(
+            let Some(Decoded { bytes: decoded, .. }) = apply_step_with_profile(
                 step,
                 &out[idx].bytes,
                 &parent_profile,
                 config.min_encoded_run,
+                false,
             ) else {
                 continue;
             };
@@ -355,7 +480,8 @@ fn leaf_has_further_decode(
             return true;
         }
         *work_left -= leaf.len();
-        if let Some(more) = apply_step_with_profile(probe_step, leaf, lprof, min_encoded_run)
+        if let Some(Decoded { bytes: more, .. }) =
+            apply_step_with_profile(probe_step, leaf, lprof, min_encoded_run, false)
             && !more.is_empty()
             && more != leaf
         {
@@ -365,19 +491,46 @@ fn leaf_has_further_decode(
     false
 }
 
+/// Apply one decoding step; `record` keeps its [`Splice`]s (only
+/// [`span_map`] needs them, so the search does not pay for them).
 fn apply_step_with_profile(
     step: DecodeStep,
     input: &[u8],
     profile: &ByteProfile,
     min_run: usize,
-) -> Option<Vec<u8>> {
+    record: bool,
+) -> Option<Decoded> {
+    let out = Out {
+        record,
+        ..Out::default()
+    };
     match step {
-        DecodeStep::Url => decode_url(input),
-        DecodeStep::HtmlEntity => decode_html_entities(input),
-        DecodeStep::UnicodeEscape => decode_unicode_escapes_with_profile(input, profile),
-        DecodeStep::Base64 => decode_base64_runs(input, min_run),
-        DecodeStep::Hex => decode_hex_runs(input, min_run),
+        DecodeStep::Url => decode_url(input, out),
+        DecodeStep::HtmlEntity => html_entities(input, out),
+        DecodeStep::UnicodeEscape => decode_unicode_escapes_with_profile(input, profile, out),
+        DecodeStep::Base64 => decode_base64_runs(input, min_run, out),
+        DecodeStep::Hex => decode_hex_runs(input, min_run, out),
     }
+}
+
+/// Replay `path` on `input`, recording where each step's output came from:
+/// the variant the decoder made for that path, with its [`SpanMap`]. A
+/// finding's span on a variant maps back to the raw value with it (#167);
+/// the replay runs only for findings, so the search stays as cheap.
+pub fn span_map(
+    input: &[u8],
+    path: &[DecodeStep],
+    config: &DecodeConfig,
+) -> Option<(Vec<u8>, SpanMap)> {
+    let mut bytes = input.to_vec();
+    let mut steps = Vec::with_capacity(path.len());
+    for &step in path {
+        let profile = ByteProfile::of(&bytes);
+        let d = apply_step_with_profile(step, &bytes, &profile, config.min_encoded_run, true)?;
+        steps.push(d.splices);
+        bytes = d.bytes;
+    }
+    Some((bytes, SpanMap { steps }))
 }
 
 #[inline]
@@ -415,8 +568,7 @@ fn hex_val(b: u8) -> Option<u8> {
     if v == 0xff { None } else { Some(v) }
 }
 
-fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out: Option<Vec<u8>> = None;
+fn decode_url(input: &[u8], mut out: Out) -> Option<Decoded> {
     let mut i = 0;
     while i < input.len() {
         // Bytes up to the next `%` or `+` pass through unchanged.
@@ -430,7 +582,7 @@ fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
         }
         match input[i] {
             b'+' => {
-                ensure_out(&mut out, input, i).push(b' ');
+                out.put(input, i..i + 1, b" ");
                 i += 1;
             }
             b'%' if i + 5 < input.len()
@@ -446,8 +598,7 @@ fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
                     ((d0 as u32) << 12) | ((d1 as u32) << 8) | ((d2 as u32) << 4) | (d3 as u32);
                 if let Some(ch) = char::from_u32(cp) {
                     let mut buf = [0u8; 4];
-                    ensure_out(&mut out, input, i)
-                        .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    out.put(input, i..i + 6, ch.encode_utf8(&mut buf).as_bytes());
                     i += 6;
                 } else {
                     if let Some(v) = out.as_mut() {
@@ -458,7 +609,7 @@ fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
             }
             b'%' if i + 2 < input.len() => match (hex_val(input[i + 1]), hex_val(input[i + 2])) {
                 (Some(hi), Some(lo)) => {
-                    ensure_out(&mut out, input, i).push((hi << 4) | lo);
+                    out.put(input, i..i + 3, &[(hi << 4) | lo]);
                     i += 3;
                 }
                 _ => {
@@ -476,11 +627,14 @@ fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    out
+    out.finish()
 }
 
 pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out: Option<Vec<u8>> = None;
+    html_entities(input, Out::default()).map(|d| d.bytes)
+}
+
+fn html_entities(input: &[u8], mut out: Out) -> Option<Decoded> {
     let mut i = 0;
     while i < input.len() {
         // Bytes up to the next `&` pass through unchanged.
@@ -543,8 +697,7 @@ pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
                 }
                 if !overflowed && let Some(ch) = char::from_u32(val) {
                     let mut buf = [0u8; 4];
-                    ensure_out(&mut out, input, i)
-                        .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    out.put(input, i..j, ch.encode_utf8(&mut buf).as_bytes());
                     i = j;
                     continue;
                 }
@@ -644,8 +797,9 @@ pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
                     None
                 };
                 if let Some(rep) = decoded {
-                    ensure_out(&mut out, input, i).extend_from_slice(rep);
-                    i = if has_semi { j + 1 } else { j };
+                    let end = if has_semi { j + 1 } else { j };
+                    out.put(input, i..end, rep);
+                    i = end;
                     continue;
                 }
             }
@@ -655,7 +809,18 @@ pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
         }
         i += 1;
     }
-    out
+    out.finish()
+}
+
+/// The bytes an escaped code point decodes to: its ASCII confusable, else UTF-8.
+fn escaped_bytes(cp: u32, ch: char, buf: &mut [u8; 4]) -> &[u8] {
+    match map_confusable_cp(cp) {
+        Some(ascii) => {
+            buf[0] = ascii;
+            &buf[..1]
+        }
+        None => ch.encode_utf8(buf).as_bytes(),
+    }
 }
 
 fn map_confusable_cp(cp: u32) -> Option<u8> {
@@ -706,7 +871,11 @@ fn nul_interleaved_run_end(input: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Vec<u8>> {
+fn decode_unicode_escapes_with_profile(
+    input: &[u8],
+    profile: &ByteProfile,
+    mut out: Out,
+) -> Option<Decoded> {
     let has_bs = profile.has(ByteClass::Backslash);
     let has_nul = profile.has(ByteClass::Nul);
     let has_high = profile.has(ByteClass::High);
@@ -719,21 +888,21 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
     // found per segment rather than by the share of NULs in the whole value, so
     // ASCII padding around a segment cannot switch the decoding off (#158).
     if has_nul && input.len() >= 8 {
-        let mut out = Vec::with_capacity(input.len());
-        let mut changed = false;
         let mut i = 0usize;
         while i < input.len() {
             if let Some(end) = nul_interleaved_run_end(input, i) {
-                out.extend(input[i..end].iter().copied().filter(|&b| b != 0));
-                changed = true;
+                let text: Vec<u8> = input[i..end].iter().copied().filter(|&b| b != 0).collect();
+                out.put(input, i..end, &text);
                 i = end;
             } else {
-                out.push(input[i]);
+                if let Some(v) = out.as_mut() {
+                    v.push(input[i]);
+                }
                 i += 1;
             }
         }
-        if changed {
-            return Some(out);
+        if out.buf.is_some() {
+            return out.finish();
         }
     }
 
@@ -757,7 +926,6 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
         oct_count >= 3
     };
 
-    let mut out: Option<Vec<u8>> = None;
     let mut i = 0;
     while i < input.len() {
         let b = input[i];
@@ -769,7 +937,7 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
             && is_b64_data_char(input[i + 1])
             && let Some((utf7_bytes, next_i)) = decode_utf7_segment(input, i)
         {
-            ensure_out(&mut out, input, i).extend_from_slice(&utf7_bytes);
+            out.put(input, i..next_i, &utf7_bytes);
             i = next_i;
             continue;
         }
@@ -781,7 +949,7 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
         {
             let cp = ((b as u32 & 0x1f) << 6) | (input[i + 1] as u32 & 0x3f);
             if (0x20..=0x7e).contains(&cp) {
-                ensure_out(&mut out, input, i).push(cp as u8);
+                out.put(input, i..i + 2, &[cp as u8]);
                 i += 2;
                 continue;
             }
@@ -796,7 +964,7 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
         {
             let cp = ((input[i + 2] as u32 & 0x3f) << 6) | (input[i + 3] as u32 & 0x3f);
             if (0x20..=0x7e).contains(&cp) {
-                ensure_out(&mut out, input, i).push(cp as u8);
+                out.put(input, i..i + 4, &[cp as u8]);
                 i += 4;
                 continue;
             }
@@ -807,7 +975,7 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
             if b0 == 0xe0 && (b1 == 0x80 || b1 == 0x81) && (b2 & 0xc0) == 0x80 {
                 let cp = ((b1 as u32 & 0x3f) << 6) | (b2 as u32 & 0x3f);
                 if (0x20..=0x7e).contains(&cp) {
-                    ensure_out(&mut out, input, i).push(cp as u8);
+                    out.put(input, i..i + 3, &[cp as u8]);
                     i += 3;
                     continue;
                 }
@@ -816,7 +984,7 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
                 let cp =
                     ((b0 as u32 & 0x0f) << 12) | ((b1 as u32 & 0x3f) << 6) | (b2 as u32 & 0x3f);
                 if let Some(ch) = map_confusable_cp(cp) {
-                    ensure_out(&mut out, input, i).push(ch);
+                    out.put(input, i..i + 3, &[ch]);
                     i += 3;
                     continue;
                 }
@@ -826,7 +994,7 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
             match input[i + 1] {
                 b'x' | b'X' if i + 3 < input.len() => {
                     if let (Some(hi), Some(lo)) = (hex_val(input[i + 2]), hex_val(input[i + 3])) {
-                        ensure_out(&mut out, input, i).push((hi << 4) | lo);
+                        out.put(input, i..i + 4, &[(hi << 4) | lo]);
                         i += 4;
                         continue;
                     }
@@ -856,13 +1024,8 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
                             && input[j] == b'}'
                             && let Some(ch) = char::from_u32(cp)
                         {
-                            let dst = ensure_out(&mut out, input, i);
-                            if let Some(ascii) = map_confusable_cp(cp) {
-                                dst.push(ascii);
-                            } else {
-                                let mut buf = [0u8; 4];
-                                dst.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                            }
+                            let mut buf = [0u8; 4];
+                            out.put(input, i..j + 1, escaped_bytes(cp, ch, &mut buf));
                             i = j + 1;
                             continue;
                         }
@@ -879,13 +1042,8 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
                             | ((d2 as u32) << 4)
                             | (d3 as u32);
                         if let Some(ch) = char::from_u32(cp) {
-                            let dst = ensure_out(&mut out, input, i);
-                            if let Some(ascii) = map_confusable_cp(cp) {
-                                dst.push(ascii);
-                            } else {
-                                let mut buf = [0u8; 4];
-                                dst.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                            }
+                            let mut buf = [0u8; 4];
+                            out.put(input, i..i + 6, escaped_bytes(cp, ch, &mut buf));
                             i += 6;
                             continue;
                         }
@@ -900,7 +1058,7 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
                     let val = ((input[i + 1] - b'0') << 6)
                         | ((input[i + 2] - b'0') << 3)
                         | (input[i + 3] - b'0');
-                    ensure_out(&mut out, input, i).push(val);
+                    out.put(input, i..i + 4, &[val]);
                     i += 4;
                     continue;
                 }
@@ -912,7 +1070,7 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
         }
         i += 1;
     }
-    out
+    out.finish()
 }
 
 const B64_LUT: [u8; 256] = {
@@ -1348,11 +1506,10 @@ fn decode_mime_wrapped_base64(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
     }
 }
 
-fn decode_base64_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
+fn decode_base64_runs(input: &[u8], min_run: usize, mut out: Out) -> Option<Decoded> {
     if input.len() < min_run || min_run == 0 {
         return None;
     }
-    let mut out: Option<Vec<u8>> = None;
     let mut i = 0usize;
 
     // Scan Base64 runs where `=` is ONLY allowed as 1–2 trailing padding bytes
@@ -1379,17 +1536,25 @@ fn decode_base64_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
         if run.len() >= min_run
             && let Some(decoded) = decode_b64_run_or_subruns(run, min_run)
         {
-            ensure_out(&mut out, input, start).extend_from_slice(&decoded);
+            out.put(input, start..i, &decoded);
             continue;
         }
         if let Some(v) = out.as_mut() {
             v.extend_from_slice(run);
         }
     }
-    if out.is_some() {
-        return out;
+    if out.buf.is_some() {
+        return out.finish();
     }
-    decode_mime_wrapped_base64(input, min_run)
+    // The folded lines decode as one value: one splice for all of it.
+    let bytes = decode_mime_wrapped_base64(input, min_run)?;
+    let splices = vec![Splice {
+        src_start: 0,
+        src_end: input.len(),
+        dst_start: 0,
+        dst_end: bytes.len(),
+    }];
+    Some(Decoded { bytes, splices })
 }
 
 fn decode_hex_text(run: &[u8], has_prefix: bool) -> Option<Vec<u8>> {
@@ -1458,11 +1623,10 @@ fn hex_run_has_prefix(input: &[u8], start: usize) -> bool {
 }
 
 /// Decode runs of >= 8 whitespace-separated 2-digit hex pairs (`3c 73 63 72 ...`) (#161).
-fn decode_spaced_hex_runs(input: &[u8]) -> Option<Vec<u8>> {
+fn decode_spaced_hex_runs(input: &[u8], mut out: Out) -> Option<Decoded> {
     if input.len() < 23 || !input.contains(&b' ') {
         return None;
     }
-    let mut out: Option<Vec<u8>> = None;
     let mut i = 0usize;
     while i < input.len() {
         if i + 2 < input.len()
@@ -1496,7 +1660,7 @@ fn decode_spaced_hex_runs(input: &[u8]) -> Option<Vec<u8>> {
                 }
             }
             if !bad && decoded.len() >= 8 && alpha >= 3 && printable * 20 >= decoded.len() * 19 {
-                ensure_out(&mut out, input, run_start).extend_from_slice(&decoded);
+                out.put(input, run_start..j, &decoded);
                 i = j;
                 continue;
             }
@@ -1521,14 +1685,13 @@ fn decode_spaced_hex_runs(input: &[u8]) -> Option<Vec<u8>> {
         }
         i += 1;
     }
-    out
+    out.finish()
 }
 
-fn decode_hex_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
+fn decode_hex_runs(input: &[u8], min_run: usize, mut out: Out) -> Option<Decoded> {
     if input.len() < min_run || min_run == 0 {
         return None;
     }
-    let mut out: Option<Vec<u8>> = None;
     let mut i = 0usize;
 
     // Stride-skipping fast scan while nothing has decoded yet.
@@ -1552,7 +1715,7 @@ fn decode_hex_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
             let prefix = hex_run_has_prefix(input, start);
             if let Some(decoded) = decode_hex_text(run, prefix) {
                 let copy_until = if prefix { start - 2 } else { start };
-                ensure_out(&mut out, input, copy_until).extend_from_slice(&decoded);
+                out.put(input, copy_until..end, &decoded);
                 i = end;
                 break;
             }
@@ -1560,9 +1723,9 @@ fn decode_hex_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
         i = end + 1;
     }
 
-    let Some(out_vec) = out.as_mut() else {
-        return decode_spaced_hex_runs(input);
-    };
+    if out.buf.is_none() {
+        return decode_spaced_hex_runs(input, out);
+    }
     while i < input.len() {
         let prefix = i + 2 < input.len()
             && input[i] == b'0'
@@ -1578,16 +1741,20 @@ fn decode_hex_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
                 && run.len().is_multiple_of(2)
                 && let Some(decoded) = decode_hex_text(run, prefix)
             {
-                out_vec.extend_from_slice(&decoded);
+                out.put(input, i..j, &decoded);
                 i = j;
                 continue;
             }
-            out_vec.extend_from_slice(&input[i..j]);
+            if let Some(v) = out.as_mut() {
+                v.extend_from_slice(&input[i..j]);
+            }
             i = j;
         } else {
-            out_vec.push(input[i]);
+            if let Some(v) = out.as_mut() {
+                v.push(input[i]);
+            }
             i += 1;
         }
     }
-    out
+    out.finish()
 }

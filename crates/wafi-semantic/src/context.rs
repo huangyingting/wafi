@@ -431,12 +431,14 @@ pub(crate) fn inspect_field(
         && f.tier >= min_tier
     {
         let snippet = crate::make_snippet(value, f.span.clone());
+        let raw_span = Some(f.span.clone());
         let detailed = DetailedFinding {
             language: Language::Ssrf,
             finding: f,
             decode_path: Vec::new(),
             matched_snippet: snippet,
             span_is_raw: true,
+            raw_span,
             also_matched: LanguageSet::EMPTY,
         };
         if report
