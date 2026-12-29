@@ -296,13 +296,13 @@ instructions per iteration on the build VM, portable path
 | `Uri` absolute-form `https://host:port/path?q` | 902 / 551 | 913 / 562 |
 | `Uri` authority-form `host:port` | 423 / 259 | 535 / 371 |
 | `Uri` path + query + authority read | 29 | 29 |
-| `HeaderMap` build (14 request headers) | 7,018 | 8,355 |
-| 8 lookups / iterate / 7 response inserts / clone | 1,241 / 300 / 2,207 / 2,080 | 1,711 / 298 / 3,680 / 2,238 |
+| `HeaderMap` build (14 request headers) | 6,622 | 8,355 |
+| 8 lookups / iterate / 7 response inserts / clone | 1,134 / 314 / 2,039 / 2,080 | 1,711 / 298 / 3,680 / 2,238 |
 | `HeaderName::from_bytes`, 14 names (10 standard) / 14 never-repeated | 2,001 / 3,240 | 3,019 / 5,265 |
 | A response's 7 parsed fields into a map (`HeaderMapBuilder`, one value check) | 2,315 | 4,558 |
-| `Method::from_bytes` | 256 | 315 |
+| `Method::from_bytes` | 149 | 315 |
 | `StatusCode::from_u16` + a digit of `as_str`, 500 codes | 7,507 | 7,507 |
-| `Request` / `Response` builder, 10 headers | 9,703 / 8,382 | 10,545 / 9,891 |
+| `Request` / `Response` builder, 10 headers | 8,987 / 7,665 | 10,545 / 9,891 |
 
 Standard names, any case, without a folded copy (2026-12-29): an
 open-addressed table of the 81 names in 512 slots, keyed by length and
@@ -318,38 +318,53 @@ checked in one pass with no second match. In 256 slots, clusters made
 from values packed into one `HeaderValueBlock`, checked once: see
 performance-tuning.md §25.
 
-Custom names in place (2026-12-29): on a quiet machine (D4s_v5, Xeon
-8370C, one pinned core), where the build VM's timings had been taken at
-load 240, parsing names lost to `http` on time although it ran fewer
-instructions: 14 names 245.6 against 217.3 ns, 14 never-repeated custom
-names 511 against 385 ns. A custom name was an `Arc<str>`, and dropping
-one is an atomic decrement (a locked instruction, about 20 cycles: one
-instruction to callgrind), where `http`'s unshared `Bytes` frees with
-none. A custom name of up to 22 bytes (nearly all) is now held in the
-name itself (still 32 bytes): no allocation, no reference count. Quiet
-machine after, ours against `http`: 198.8 / 221.2 ns and 350.3 /
-390.0 ns; every other `http_header` and `http_misc` case still ahead
-except `Method::from_bytes` (23.9 / 19.7 ns, a loss of its own, not a
-header). Reading a name is now a choice of three forms, which costs
-instructions where names are read (lookups 1,032 → 1,241, iterate 249 →
-300, against `http`'s 1,711 and 298) though not time (lookups 85 / 137
-ns, iterate 19.3 / 23.2 ns), and clones copy a short name instead of
-counting a reference (time 400 → 361 ns). The build-request-map case moves by about 5% between binaries
-(code placement: `http`'s own time went 774 → 679 ns between two builds
-with no change to it), so its portable run (698 / 679 ns) against the
-best (669 / 696 ns) of the same binary is that noise, not a loss.
+Custom names in place and `Method::from_bytes` (2026-12-29): on a quiet
+machine (D4s_v5, Xeon 8370C, one pinned core), where the build VM's
+timings had been taken at load 240, three cases lost to `http` on time
+although they ran fewer instructions: 14 names 245.6 against 217.3 ns,
+14 never-repeated custom names 511 against 385 ns, and
+`Method::from_bytes` 22.3 against 19.9 ns.
+- **Custom names:** a custom name was an `Arc<str>`, and dropping one is
+  an atomic decrement (a locked instruction, about 20 cycles: one
+  instruction to callgrind), where `http`'s unshared `Bytes` frees with
+  none. Every custom name of up to 22 bytes (nearly all), parsed or
+  static, is now held in the name itself (still 32 bytes), zero-padded,
+  so equality of two is a fixed-size compare: no allocation, no
+  reference count. Equality is split so the standard-name test (the tag)
+  stays inline and only custom text is compared out of line: with the
+  whole match in it, `eq` was no longer inlined, 806 instructions a
+  request in calls. The six non-standard names
+  `KnownHeader::to_header_name` hands out are now constants:
+  `from_static` called at run time looked each up and checked it on
+  every call (363 instructions a request).
+- **Methods:** the standard methods were first compared as one integer
+  of their bytes, an extension method checked as copied out of line
+  (283 → 256 instructions; 22.2 → 21.9 ns, still behind `http`'s 21 ns).
+  What was left was the call: `from_bytes` was not marked `#[inline]`,
+  so the parser and the benchmark (other crates) called it and took the
+  method back through memory. Now it is, and holds only the match of the
+  standard methods (a word of each method's first and last bytes against
+  each name of its length); an extension method is made out of line,
+  each byte copied through a table that maps a non-token byte to 0, with
+  no exit from the loop (149 instructions; 8.4 against 19.8 ns). The
+  integer match marked `#[inline]` with the extension loop exiting at a
+  bad byte measured 18.5 against 21.2 ns.
 
-`Method::from_bytes` (2026-12-29): the standard methods are now compared
-as one integer of their bytes (two overlapping loads, after the length),
-where matching the byte strings compared them one by one, and an
-extension method is checked as it is copied, out of line. 283 → 256
-instructions against `http`'s 315; time on the quiet machine 22.2–22.4 →
-21.8–22.0 ns, still behind `http`'s 20.9–21.3 ns in the same binaries
-(about 0.2 ns a call, once a request). Not closed: what is left is not in
-the instructions, and `http`'s own time moves by 1.7 ns between builds
-with no change to it. `StatusCode::from_u16` is level (536–538 ns both).
+Quiet machine after, ours against `http` (best; portable the same within
+1%): names 193.0 / 213.2 ns, never-repeated 332.0 / 386.9 ns,
+`Method::from_bytes` 8.4 / 19.8 ns; build map 611.8 / 682.9, lookups
+70.6 / 138.9, 7 inserts 148.8 / 284.3, clone 359.2 / 425.9, parsed
+response 322.1 / 380.9, `Request`/`Response::builder` 737 / 955 and 618
+/ 761 ns, `StatusCode` 538.2 / 537.6 (unchanged code, a tie). Iterate
+(about 20 ns) depends on code placement more than on either
+implementation: across seven builds each took either about 18.6 or
+about 23.3 ns (ours 23.7 / 18.5 in the last), and with loops aligned to
+64 bytes (`-C llvm-args=-align-loops=64`) ours takes 17.1 against
+20.3 ns. Build map moves by about 5% between builds the same way.
+`alloc_per_request` (plain, `UPSTREAM=nginx`): 54,566 → 54,156
+instructions (`to_header_name` constants and the inline method match).
 
-
+Where the last losses came from, and what closed them (2026-12-28):
 - **Header names:** the folded copy went to a zeroed 64-byte stack buffer
   for every name (`http`'s scratch buffer is uninitialised). The buffer
   is now sized to the name (16, 32 or 64 bytes): most names zero 16 bytes.

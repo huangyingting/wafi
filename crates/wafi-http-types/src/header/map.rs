@@ -1574,6 +1574,73 @@ mod tests {
         }
     }
 
+    /// Custom names either side of the length held in place (22 bytes),
+    /// each made three ways (parsed from uppercase, parsed from lowercase,
+    /// static), meet in one map below and past the size that keeps a hash
+    /// index: one entry per name whichever way it was made, found by any
+    /// of the others or by text in any case, equal and hashed alike.
+    #[test]
+    fn names_held_in_place_or_shared_meet_in_one_map() {
+        use std::hash::BuildHasher;
+        let state = std::collections::hash_map::RandomState::new();
+        for count in [6, 40] {
+            let texts: Vec<String> = (0..count)
+                .map(|i| {
+                    let mut t = format!("x-{i:03}-");
+                    while t.len() < 20 + i % 6 {
+                        t.push('a');
+                    }
+                    t
+                })
+                .collect();
+            let ways = |t: &str| {
+                let leaked: &'static str = Box::leak(t.to_string().into_boxed_str());
+                [
+                    HeaderName::from_bytes(t.to_ascii_uppercase().as_bytes()).unwrap(),
+                    HeaderName::from_bytes(t.as_bytes()).unwrap(),
+                    HeaderName::from_static(leaked),
+                ]
+            };
+            let mut map = HeaderMap::new();
+            for (i, t) in texts.iter().enumerate() {
+                map.append(ways(t)[i % 3].clone(), HeaderValue::from(i));
+            }
+            for (i, t) in texts.iter().enumerate() {
+                map.append(ways(t)[(i + 1) % 3].clone(), HeaderValue::from(i + 1000));
+            }
+            assert_eq!(map.keys_len(), count);
+            assert_eq!(map.len(), 2 * count);
+            for (i, t) in texts.iter().enumerate() {
+                let names = ways(t);
+                for n in &names {
+                    assert_eq!(n.as_str(), t);
+                    assert_eq!(*n, names[0]);
+                    assert_eq!(state.hash_one(n), state.hash_one(&names[0]));
+                    let all: Vec<_> = map.get_all(n).iter().cloned().collect();
+                    assert_eq!(
+                        all,
+                        [HeaderValue::from(i), HeaderValue::from(i + 1000)],
+                        "{t}"
+                    );
+                }
+                assert_eq!(
+                    map.get(t.to_ascii_uppercase().as_str()),
+                    Some(&HeaderValue::from(i))
+                );
+            }
+            let copy = map.clone();
+            assert!(copy == map);
+            assert!(copy.keys().eq(map.keys()));
+            let mut less = map.clone();
+            for t in texts.iter().step_by(2) {
+                assert!(less.remove(t.as_str()).is_some());
+            }
+            for (i, t) in texts.iter().enumerate() {
+                assert_eq!(less.contains_key(t.as_str()), i % 2 == 1, "{t}");
+            }
+        }
+    }
+
     #[test]
     fn value_block_is_checked_once_and_sliced() {
         let block =

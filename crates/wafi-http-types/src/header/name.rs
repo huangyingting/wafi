@@ -37,7 +37,10 @@ pub(super) const CUSTOM: u8 = u8::MAX;
 /// up to `INLINE` bytes (most are) is held in place: making, cloning and
 /// dropping it allocates nothing and touches no reference count (an
 /// `Arc`'s atomic decrement on every drop cost more time than its
-/// instruction count shows).
+/// instruction count shows). Every custom name that short is held in
+/// place, however it was made, with zeros after its bytes, so two such
+/// names are equal exactly when their buffers are; `Static` and `Shared`
+/// hold standard names and longer custom ones.
 #[derive(Clone)]
 enum Text {
     Static(&'static str),
@@ -211,6 +214,27 @@ impl HeaderName {
         HeaderName { text, tag: CUSTOM }
     }
 
+    /// A custom name from a static string (valid lowercase token bytes):
+    /// in place if short, as every short custom name is.
+    const fn custom_static(src: &'static str) -> HeaderName {
+        let bytes = src.as_bytes();
+        let text = if bytes.len() <= INLINE {
+            let mut buf = [0u8; INLINE];
+            let mut i = 0;
+            while i < bytes.len() {
+                buf[i] = bytes[i];
+                i += 1;
+            }
+            Text::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Text::Static(src)
+        };
+        HeaderName { text, tag: CUSTOM }
+    }
+
     /// A name from a static string, which must be a valid lowercase header
     /// name.
     ///
@@ -234,10 +258,7 @@ impl HeaderName {
             }
             i += 1;
         }
-        HeaderName {
-            text: Text::Static(src),
-            tag: CUSTOM,
-        }
+        HeaderName::custom_static(src)
     }
 
     /// A name from a static string in any case, lowercased (what
@@ -252,10 +273,7 @@ impl HeaderName {
         {
             return Some(match StandardHeader::from_lowercase(bytes) {
                 Some(std) => HeaderName::from_standard(std),
-                None => HeaderName {
-                    text: Text::Static(src),
-                    tag: CUSTOM,
-                },
+                None => HeaderName::custom_static(src),
             });
         }
         HeaderName::from_bytes(bytes).ok()
@@ -292,8 +310,9 @@ impl HeaderName {
 fn ascii(bytes: &[u8]) -> &str {
     debug_assert!(bytes.is_ascii());
     // SAFETY: every caller passes bytes that came out of `TOKEN_LOWER` (a
-    // name's folded text), which holds only ASCII token characters; ASCII
-    // is UTF-8. The crate's one unchecked conversion: names are read as
+    // name's folded text) or were checked to be their own image there (a
+    // static name), and that table holds only ASCII token characters;
+    // ASCII is UTF-8. The crate's one unchecked conversion: names are read as
     // text on every lookup and iteration, and validating them each time
     // cost a sixth of parsing a name.
     #[allow(unsafe_code)]
@@ -310,9 +329,24 @@ pub(super) fn standard_any_case(text: &[u8]) -> Option<u8> {
 }
 
 impl PartialEq for HeaderName {
+    /// Standard names by tag alone (inline at the caller); custom names
+    /// by text, out of line.
     #[inline]
     fn eq(&self, other: &HeaderName) -> bool {
-        self.tag == other.tag && (self.tag != CUSTOM || self.as_str() == other.as_str())
+        self.tag == other.tag && (self.tag != CUSTOM || self.text_eq(other))
+    }
+}
+
+impl HeaderName {
+    /// Whether two custom names have the same text.
+    fn text_eq(&self, other: &HeaderName) -> bool {
+        match (&self.text, &other.text) {
+            // A fixed-size compare: zeros follow both names' bytes.
+            (Text::Inline { len: a, buf: x }, Text::Inline { len: b, buf: y }) => a == b && x == y,
+            // A short name is only ever held in place.
+            (Text::Inline { .. }, _) | (_, Text::Inline { .. }) => false,
+            _ => self.as_str() == other.as_str(),
+        }
     }
 }
 
@@ -475,6 +509,21 @@ mod tests {
     fn custom_names_of_every_length_round_trip_in_place_or_shared() {
         use std::hash::BuildHasher;
         assert_eq!(std::mem::size_of::<HeaderName>(), 32);
+        let at_limit = HeaderName::from_bytes("X".repeat(INLINE).as_bytes()).unwrap();
+        let past_limit = HeaderName::from_bytes("X".repeat(INLINE + 1).as_bytes()).unwrap();
+        assert!(matches!(at_limit.text, Text::Inline { .. }));
+        assert!(matches!(past_limit.text, Text::Shared(_)));
+        assert_eq!(at_limit.as_str(), "x".repeat(INLINE));
+        assert_eq!(past_limit.as_str(), "x".repeat(INLINE + 1));
+        assert_ne!(at_limit, past_limit);
+        let leak = |n: usize| -> &'static str { Box::leak("x".repeat(n).into_boxed_str()) };
+        let static_at = HeaderName::from_static(leak(INLINE));
+        let static_past = HeaderName::from_static(leak(INLINE + 1));
+        assert!(matches!(static_at.text, Text::Inline { .. }));
+        assert!(matches!(static_past.text, Text::Static(_)));
+        assert_eq!(static_at, at_limit);
+        assert_eq!(static_past, past_limit);
+        assert_ne!(static_at, static_past);
         for n in 1..=STACK + 8 {
             let text: String = (0..n).map(|i| (b'a' + (i % 26) as u8) as char).collect();
             let text = format!("x{}", &text[1..]);

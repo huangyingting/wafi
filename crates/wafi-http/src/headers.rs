@@ -221,16 +221,24 @@ impl KnownHeader {
     #[inline]
     pub fn to_header_name(self) -> Option<wafi_http_types::header::HeaderName> {
         use wafi_http_types::header::{self, HeaderName};
+        // Made once, at compile time: `from_static` called here would look
+        // the name up and check it on every call.
+        const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
+        const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
+        const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+        const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+        const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+        const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
         Some(match self {
             Self::Host => header::HOST,
             Self::ContentLength => header::CONTENT_LENGTH,
             Self::TransferEncoding => header::TRANSFER_ENCODING,
             Self::Connection => header::CONNECTION,
-            Self::KeepAlive => HeaderName::from_static("keep-alive"),
+            Self::KeepAlive => KEEP_ALIVE,
             Self::Upgrade => header::UPGRADE,
             Self::Te => header::TE,
             Self::Trailer => header::TRAILER,
-            Self::ProxyConnection => HeaderName::from_static("proxy-connection"),
+            Self::ProxyConnection => PROXY_CONNECTION,
             Self::ProxyAuthenticate => header::PROXY_AUTHENTICATE,
             Self::ProxyAuthorization => header::PROXY_AUTHORIZATION,
             Self::Expect => header::EXPECT,
@@ -240,10 +248,10 @@ impl KnownHeader {
             Self::Cookie => header::COOKIE,
             Self::SetCookie => header::SET_COOKIE,
             Self::Authorization => header::AUTHORIZATION,
-            Self::XForwardedFor => HeaderName::from_static("x-forwarded-for"),
-            Self::XForwardedHost => HeaderName::from_static("x-forwarded-host"),
-            Self::XForwardedProto => HeaderName::from_static("x-forwarded-proto"),
-            Self::XRealIp => HeaderName::from_static("x-real-ip"),
+            Self::XForwardedFor => X_FORWARDED_FOR,
+            Self::XForwardedHost => X_FORWARDED_HOST,
+            Self::XForwardedProto => X_FORWARDED_PROTO,
+            Self::XRealIp => X_REAL_IP,
             Self::Forwarded => header::FORWARDED,
             Self::Date => header::DATE,
             Self::Other => return None,
