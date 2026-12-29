@@ -74,8 +74,10 @@ unchanged: BlazeHTTP 78.27% at PL1, 1,506 false positives per 10,000.
   Failures at 4,000 streams fell from 37,688 to 7,409.
 - **C5 WebSocket with the WAF blocking (wafi-wsi, wafi-wsil): 155–160
   cases failed.** permessage-deflate is now agreed, so Autobahn's
-  compression cases (12.*, 13.*) run. CRS (932370, 1008) blocks their
-  random payloads as attacks, as it should in block mode. The same cases
+  compression cases (12.*, 13.*) run. Their payloads are text: a JSON file
+  (12.1, 13.*) and an HTML file (12.4). CRS refuses them (932370 and XSS
+  rules; close code 1008): false positives of the rules, and what block
+  mode does with a refusal. The same cases
   pass in detect mode (wafi-wsid: 472), reproduced locally with the
   evaluated binary. The protocol number is wafi-wsid's.
 

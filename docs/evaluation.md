@@ -31,8 +31,8 @@ Lessons from the 2026-12-29 run:
   stream tails. The A/B alternated the binaries, two rounds each. Confirm
   a surprise this way before acting on it.
 - **WebSocket with the WAF blocking.** Once permessage-deflate is agreed,
-  Autobahn's compression cases (12.*, 13.*) carry random payloads, which
-  CRS judges attacks (1008). Each such case then waits out Autobahn's
+  Autobahn's compression cases (12.*, 13.*) carry a JSON and an HTML file
+  as text messages, which CRS refuses (1008): false positives. Each such case then waits out Autobahn's
   timeout: the scenario took about 2 hours instead of 75 minutes. Those
   cases now run only in wafi-wsid (detect mode); websocket.sh excludes
   them for wafi-wsi and wafi-wsil.

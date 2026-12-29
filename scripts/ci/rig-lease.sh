@@ -34,6 +34,7 @@ leased() { # rig -> 0 when it holds an unexpired lease
   [ -f "$f" ] && [ "$(cut -d' ' -f2 "$f")" -gt "$(now)" ]
 }
 running() { ssh -n -o ConnectTimeout=3 -o BatchMode=yes "azureuser@10.0.0.${1}0" true 2>/dev/null; }
+reachable() { ssh -n -o ConnectTimeout=3 -o BatchMode=yes "azureuser@10.0.0.${1}$2" true 2>/dev/null; }
 take() { # rig owner minutes -> 0 when taken
   exec 9> "$L/.lock"; flock 9
   leased "$1" && return 1
@@ -47,7 +48,9 @@ case ${1:-} in
     for r in $POOL; do
       if take "$r" "$owner" "$minutes"; then
         RIG=$r "$REPO/scripts/bench/proxies/up.sh" start > /dev/null 2>&1
-        for _ in $(seq 60); do running "$r" && break; sleep 5; done
+        # All three machines, not only the proxy (a client still booting
+        # failed setup.sh once).
+        for _ in $(seq 60); do running "$r" && reachable "$r" 1 && reachable "$r" 2 && break; sleep 5; done
         echo "$r"; exit 0
       fi
     done
