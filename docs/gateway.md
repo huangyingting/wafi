@@ -1554,6 +1554,15 @@ tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the cli
   one ticket saved 2–3% on the same load and kept 99.7–99.9% of returning
   clients resuming (P4), but a client opening several connections at once
   resumes only as many as it holds tickets, so the default stays 2.
+  Measured again on 2026-12-29: one ticket fewer saves 26–66k of about
+  9.4M instructions a new connection (0.3–0.7%; callgrind,
+  `alloc_per_request tls-new`, client included), and `resume.sh` (rig 2,
+  two rounds) resumed the same share with either setting (99.9% at 64
+  clients, 99.6–99.7% at 512). That harness reconnects one connection at
+  a time; a browser on HTTP/1.1 opens about six at once, TLS 1.3 tickets
+  are used once, and each connection past the tickets held pays a full
+  handshake, about twice a resumed one. The small saving does not pay for
+  that, so 2 stays (the lead's decision, 2026-12-29).
 
 * **Kernel TLS (`ktls`, off by default).** After a TLS 1.3 handshake with
   AES-GCM or ChaCha20-Poly1305, the traffic keys go to the kernel (`modprobe
