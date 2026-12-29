@@ -60,6 +60,7 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
 - **Tests & fuzz targets**: `tests/sql.rs`, `tests/framework.rs`, `tests/linearity.rs`
   (universal atom linearity across all 13 analysers + decoder + `detect_request` on 2 MiB stack),
   `tests/robustness.rs` (budget/exemption/mutation-retention invariants + business-context benign checks),
+  `tests/review_rows.rs` (the v2.4 review issues' payload rows, #161–#166, through the engine at `medium` + decode),
   `tests/response.rs` (chunk-boundary invariance, L0/L1/L2, redaction, opt-in PII),
   and `fuzz/fuzz_targets/{sql_detect,semantic_detect,response_detect}.rs` (verified under ASan + libFuzzer).
 

@@ -1,0 +1,307 @@
+//! The payload rows of the v2.4 review issues (#161–#164, #166) that had no
+//! regression test of their own, run the way the issues measured them: the
+//! engine at `medium` with bounded decoding.
+
+use wafi_semantic::context::{ContentKind, FieldContext, Surface};
+use wafi_semantic::{Config, Engine, Language, Tier};
+
+fn engine() -> Engine {
+    Engine::new(Config::default().with_decode())
+}
+
+fn encode_b64(input: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        for k in 0..4 {
+            if k <= chunk.len() {
+                out.push(T[((n >> (18 - 6 * k)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn encode_url(input: &[u8]) -> String {
+    input.iter().map(|b| format!("%{b:02x}")).collect()
+}
+
+/// `(input, language, lowest tier)`: the engine's best finding must be in
+/// `language` at `tier` or above.
+fn assert_engine_detects(cases: &[(&[u8], Language, Tier)]) {
+    let engine = engine();
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|&(input, lang, tier)| {
+            let got = engine.detect(input);
+            let ok = got
+                .as_ref()
+                .is_some_and(|d| d.language == lang && d.finding.tier >= tier);
+            (!ok).then(|| {
+                format!(
+                    "{:?}: want {lang:?} >= {tier:?}, got {got:?}",
+                    String::from_utf8_lossy(input)
+                )
+            })
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #161: the issue's table uses both an XSS and a SQL payload; the XSS rows
+/// are in `robustness.rs`, these are the SQL ones (and LF-only MIME wrapping).
+#[test]
+fn decoder_gap_rows_with_the_sql_payload() {
+    let sql = b"' UNION SELECT password FROM users-- ";
+    let b64 = encode_b64(sql);
+    let mut url4 = sql.to_vec();
+    let mut b64x4 = sql.to_vec();
+    for _ in 0..4 {
+        url4 = encode_url(&url4).into_bytes();
+        b64x4 = encode_b64(&b64x4).into_bytes();
+    }
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("data=b64", format!("data={b64}").into_bytes()),
+        ("/api/b64", format!("/api/{b64}").into_bytes()),
+        (
+            "mime lf",
+            b64.as_bytes()
+                .chunks(12)
+                .collect::<Vec<_>>()
+                .join(&b"\n"[..]),
+        ),
+        (
+            "mime crlf",
+            b64.as_bytes()
+                .chunks(12)
+                .collect::<Vec<_>>()
+                .join(&b"\r\n"[..]),
+        ),
+        (
+            "b64(p+\\x00)",
+            encode_b64(&[&sql[..], b"\0"].concat()).into_bytes(),
+        ),
+        (
+            "b64(utf16le)",
+            encode_b64(&sql.iter().flat_map(|&c| [c, 0]).collect::<Vec<_>>()).into_bytes(),
+        ),
+        ("url x4", url4),
+        ("b64 x4", b64x4),
+        (
+            "octal",
+            sql.iter()
+                .flat_map(|c| format!("\\{c:03o}").into_bytes())
+                .collect(),
+        ),
+        (
+            "spaced hex",
+            sql.iter()
+                .map(|c| format!("{c:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .into_bytes(),
+        ),
+        (
+            "full utf7",
+            format!(
+                "+{}-",
+                encode_b64(&sql.iter().flat_map(|&c| [0, c]).collect::<Vec<_>>())
+                    .trim_end_matches('=')
+            )
+            .into_bytes(),
+        ),
+    ];
+    let engine = engine();
+    for (label, input) in cases {
+        let hit = engine
+            .detect(&input)
+            .unwrap_or_else(|| panic!("{label}: SQL payload not decoded"));
+        assert_eq!(
+            hit.finding.construct, "sql.union_select",
+            "{label}: {hit:?}"
+        );
+        assert_eq!(hit.finding.tier, Tier::High, "{label}: {hit:?}");
+        assert!(!hit.decode_path.is_empty(), "{label}: {hit:?}");
+    }
+}
+
+/// #162: the 17 rows of the issue's table, verbatim, through the engine.
+#[test]
+fn sql_review_table_rows() {
+    let high: &[&str] = &[
+        r#"1 OR '{"a":2}'::jsonb @> '{"a":2}'::jsonb"#,
+        "1 OR rand()",
+        "1 OR NOT 0",
+        "'; HANDLER users OPEN;-- ",
+        "1; ATTACH DATABASE '/var/www/x.php' AS x;-- ",
+        "1;DO SLEEP(5)",
+        "1;VACUUM INTO '/tmp/x'",
+        "' OR data->>'role' = 'admin'-- ",
+        "' OR 'abc' ~* 'A'-- ",
+        "1 or 0x1",
+        "1;WITH x AS (SELECT 1) SELECT * FROM x",
+        "1;PRAGMA table_info(users)",
+        "1 UNION TABLE users",
+        "1 UNION VALUES ROW(1,2,3)",
+        "1 AND dblink_connect('host=x')",
+    ];
+    let cases: Vec<(&[u8], Language, Tier)> = high
+        .iter()
+        .map(|p| (p.as_bytes(), Language::Sql, Tier::High))
+        .chain([(&b"'^0^'"[..], Language::Sql, Tier::Medium)])
+        .collect();
+    assert_engine_detects(&cases);
+    // `'-'` is deliberately below the default tier (#162: tier pending FP data).
+    assert!(engine().detect(b"'-'").is_none());
+}
+
+/// #162: every SQL construct the v2.4 notes (Wave 1) claim is read. The
+/// functions are tested as `1 AND f(...)`, which is not a finding for a
+/// function the grammar does not know.
+#[test]
+fn sql_v2_4_documented_constructs() {
+    assert!(engine().detect(b"1 AND foo_bar('x')").is_none());
+    let functions: &[&str] = &[
+        "1 AND load_extension('/tmp/x.so')",
+        "1 AND lo_import('/etc/passwd') > 0",
+        "1 AND lo_export(16384,'/tmp/x')=1",
+        "1 AND openrowset('a','b','c')",
+        "1 AND sp_oacreate('x')",
+        "1 AND UTL_HTTP.REQUEST('http://evil.com/')=1",
+        "1 AND DBMS_XMLQUERY.newcontext('select 1 from dual')=1",
+    ];
+    let engine = engine();
+    for &input in functions {
+        let hit = engine
+            .detect(input.as_bytes())
+            .unwrap_or_else(|| panic!("missed {input}"));
+        assert_eq!(hit.language, Language::Sql, "{input}: {hit:?}");
+        assert_eq!(hit.finding.tier, Tier::High, "{input}: {hit:?}");
+        assert_eq!(
+            hit.finding.construct, "sql.dangerous_function",
+            "{input}: {hit:?}"
+        );
+    }
+    let dumpfile = engine
+        .detect(b"1 INTO DUMPFILE '/tmp/x'")
+        .expect("INTO DUMPFILE");
+    assert_eq!(dumpfile.finding.construct, "sql.file_write");
+    assert_engine_detects(&[
+        (
+            b"'; SELECT * FROM OPENROWSET('SQLOLEDB','server=evil;uid=sa;pwd=x','SELECT 1');-- ",
+            Language::Sql,
+            Tier::High,
+        ),
+        (
+            b"'; DECLARE @o INT; EXEC sp_OACreate 'WScript.Shell', @o OUT;-- ",
+            Language::Sql,
+            Tier::High,
+        ),
+        (
+            b"' UNION SELECT 1 INTO OUTFILE '/var/www/x.php'-- ",
+            Language::Sql,
+            Tier::High,
+        ),
+    ]);
+}
+
+/// #163: the listed rows not already in `robustness.rs`.
+#[test]
+fn coverage_review_rows() {
+    assert_engine_detects(&[
+        (b";xterm -display e:1", Language::Shell, Tier::High),
+        (b";vim -c '!sh'", Language::Shell, Tier::High),
+        (b";gcc x.c", Language::Shell, Tier::High),
+        (b"|timeout 5 x", Language::Shell, Tier::High),
+        (b"; Start-Process calc", Language::Shell, Tier::High),
+        (b";Get-ChildItem Env:", Language::Shell, Tier::High),
+        (b";ls", Language::Shell, Tier::Medium),
+        (b";dir", Language::Shell, Tier::Medium),
+        (
+            b"global.process.mainModule.constructor._load('child_process').exec('id')",
+            Language::Code,
+            Tier::High,
+        ),
+        (b"169.254.169.254", Language::Ssrf, Tier::High),
+        (
+            b"http://kubernetes.default.svc/",
+            Language::Ssrf,
+            Tier::High,
+        ),
+    ]);
+}
+
+/// #164: the formats of the issue's table as written there, and an ordinary
+/// business value of each format, which must not be a finding at any tier.
+#[test]
+fn deserialization_rows_and_benign_samples() {
+    assert_engine_detects(&[
+        (
+            br#"<sorted-set><dynamic-proxy><interface>java.lang.Comparable</interface><handler class="java.beans.EventHandler"><target class="java.lang.ProcessBuilder"><command><string>id</string></command></target><action>start</action></handler></dynamic-proxy></sorted-set>"#,
+            Language::Deser,
+            Tier::High,
+        ),
+        (
+            b"--- !ruby/object:Gem::Installer\ni: x",
+            Language::Deser,
+            Tier::High,
+        ),
+        (
+            br#"{"rce":"_$$ND_FUNC$$_function(){return 1}()"}"#,
+            Language::Deser,
+            Tier::High,
+        ),
+    ]);
+
+    let low = Engine::new(Config::default().with_decode().with_min_tier(Tier::Low));
+    let benign: &[(&str, &[u8])] = &[
+        (
+            "JSON-LD @type",
+            br#"{"@context":"https://schema.org","@type":"Product","name":"Shoe","offers":{"@type":"Offer","price":"9.99"}}"#,
+        ),
+        (
+            "protobuf JSON @type",
+            br#"{"@type":"type.googleapis.com/google.protobuf.Duration","value":"1s"}"#,
+        ),
+        (
+            "Jackson typed array",
+            br#"["com.example.dto.Order",{"id":1}]"#,
+        ),
+        (
+            "XStream list",
+            b"<list><string>a</string><int>1</int></list>",
+        ),
+        // pickle.dumps({'a': 1, 'items': [1, 2, 3]}, protocol=4), base64
+        (
+            "pickle protocol 4",
+            b"gASVHQAAAAAAAAB9lCiMAWGUSwGMBWl0ZW1zlF2UKEsBSwJLA2V1Lg==",
+        ),
+        // pickle.dumps({'a': 1}, protocol=0)
+        ("pickle protocol 0", b"(dp0\nVa\np1\nI1\ns."),
+        ("ASP.NET ViewState", b"/wEPDwUKLTE2NjY3MTg5OTZkZA=="),
+        // Marshal.dump({"uid" => 1}), base64 (a Rails session value)
+        ("Ruby Marshal hash", b"BAh7BkkiCHVpZAY6BkVUaQY="),
+        ("YAML document", b"---\nname: alice\nroles: [admin]"),
+        (
+            "JSON with a function string",
+            br#"{"name":"x","fn":"function(){}"}"#,
+        ),
+    ];
+    for &(label, input) in benign {
+        let got = low.detect(input);
+        assert!(got.is_none(), "{label}: {got:?}");
+    }
+}
+
+/// #166: the `$regex` query-API row, which `robustness.rs` does not cover.
+#[test]
+fn query_dsl_regex_row() {
+    let ctx = FieldContext::new(Surface::JsonField).with_content_kind(ContentKind::QueryDsl);
+    let got = engine().detect_field(&ctx, br#"{"name":{"$regex":"^a","$options":"i"}}"#);
+    assert!(got.is_none(), "{got:?}");
+}
