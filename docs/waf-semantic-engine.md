@@ -37,7 +37,7 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
   - Phase 2: `xss` (`@detectXSS2`: HTML5 tokenizer with monotonic O(N) caches, Alpine/htmx/Vue/Angular directives, `<noscript>`/`<svg><style>` mXSS, shared ECMAScript parser `js.rs` with tail-window budget coverage), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell / argument injection)
   - Phase 3: `template` (`@detectSSTI`: Jinja2/Twig/Freemarker/ERB/Velocity/Thymeleaf/Smarty/Razor/Handlebars/HFS/XWiki/Jelly/Pug), `nosql` (`@detectNoSQL`: MongoDB JSON/JS/`$where` + Redis RESP/inline/Lua), `ssrf` (`@detectSSRF`: WHATWG slash/IP spellings, K8s internal services, cloud metadata, OAST, strict per-directive W3C CSP check), `xml` (`@detectXXE`: XXE/DTD/XInclude/XSLT/Billion Laughs + W3C/Apple plist DTD allowlist)
   - Phase 4 (#164): `deser` (`@detectDeser`: Java `rO0ABX`/raw/hex with `Low` unknown-stream clue, Fastjson/Jackson `@type` & arrays, XStream/`XMLDecoder`, PHP `serialize`, Python `pickle`, .NET `$type`/`BinaryFormatter`, Ruby `Marshal`/YAML, `node-serialize`, YAML alias bombs, Prototype Pollution), `ldap` (`@detectLDAP`: RFC 4515/4526 filters + standalone distinction), `xpath` (`@detectXPath`: XPath 1.0/2.0 breakouts vs standalone queries), `code` (`@detectCode`: PHP/Python/Node.js/Java/Ruby code exec, JSP/ASP.NET & SSI directives)
-- **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [fail_open_budget] [incomplete=pass|match] [oast=...] [langs=...]`)**:
+- **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [fail_open_budget] [incomplete=pass|structural|match] [oast=...] [langs=...]`)**:
   orchestrates bounded decoding, single-pass `ByteProfile` reuse, containment-first
   attribution (`DETECT_ORDER`), `InspectionReport` (`best`, `findings`, `incomplete`),
   transitional legacy `langs=` expansion with `!lang` exclusion, surface/RFC-header-aware
@@ -273,17 +273,32 @@ Two rules, each with an invariant test in `tests/p0_invariants.rs` and the
   forged headers, control-byte, noise and CSP wrappers stay detected.
 
 `@detectSemantic` and the single-language operators (`@detectSQLi2`,
-`@detectXSS2`, ..., which take `[low|medium|high] [incomplete=pass|match]`)
-report a value with no finding and an incomplete inspection as no match by
-default (`incomplete=pass`); `incomplete=match` matches it with `TX.0`
-the reason, `TX.1` the language and `TX.2` `incomplete`. The canonical
+`@detectXSS2`, ..., which take `[low|medium|high] [incomplete=...]`)
+decide per reason what a value with no finding and an incomplete
+inspection does. `TX.0` is the reason and `TX.1` the language.
+- `incomplete=structural` (default): a structural budget matches as tier
+  (`TX.2`) `medium`, like a fail-closed over-budget finding; every other
+  reason does not match. **A reason defaults to match when its benign rate
+  is below 0.001% of Dev requests** (`benign_full`, no Medium finding) and
+  it is not seen in attacks without a finding: `xml` 256 KiB window,
+  `path:segment_budget`, `shell:shell_budget`, `template:template_budget`,
+  `sql:token_budget` (table below; `is_structural_budget` in
+  `wafi-modsec/src/operators/detection.rs`). Not under `fail_open_budget`,
+  and not when the minimum tier is `high`.
+- `incomplete=match`: every other reason matches too, as tier
+  `incomplete`.
+- `incomplete=pass`: nothing matches.
+
+The canonical
 `scripts/bench/eval/semantic-rules.conf` inspects each value once with
 `incomplete=match` and records `setvar:'tx.semantic_%{TX.2}=%{TX.0}'`:
 `tx.semantic_medium`/`tx.semantic_high` deny (210004, 210005), while
 `tx.semantic_incomplete=<reason>` is logged (audit log) and adds a warning
 (3) to `tx.inbound_anomaly_score_pl1` (210006), so it counts with other
-signals and never blocks alone. Pass is the default because of how often normal traffic is
-incomplete (requests with at least one notice, after these changes):
+signals and never blocks alone; a structural budget denies (tier
+`medium`). Only the structural reasons match by default because of how
+often normal traffic is incomplete (requests with at least one notice,
+after these changes):
 Dev `benign_hard` 1.40% (1.33% with no Medium finding; 0.016% of
 fields), Dev `benign_full` 0.81% (0.78%; 0.015% of fields), Dev
 `attacks_in_scope` 5.85% (almost all `decode_budget`). On `benign_hard`,
@@ -314,10 +329,8 @@ finding): `benign_full` / `benign_hard` / `attacks_in_scope`
 The attack figure for `decode_budget` is not a signal: 9,108 of the
 9,115 attack fields behind it are the same browser `Referer` (a Google
 sign-in URL nested five URL-encodings deep) that WAMM sends with its
-attacks. The structural budgets at the bottom of the table are rare
-enough on normal traffic to match by default, but `incomplete=` is one
-policy for all reasons today; the canonical rules score every reason
-instead (210006).
+attacks. The structural budgets at the bottom of the table are the ones
+that match by default.
 
 Effect on Dev (`semantic_eval` with decode, Medium+ per request,
 2026-12-29, v2.5 `01deda4` -> this change):

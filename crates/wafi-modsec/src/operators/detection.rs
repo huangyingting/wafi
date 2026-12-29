@@ -11,46 +11,100 @@ use crate::error::{Error, Result};
 use crate::libinjection;
 use wafi_semantic::{Config, Engine, Language, LanguageSet, Tier};
 
+/// What an operator does with an inspection that found nothing but hit a
+/// budget (`InspectionReport::incomplete`, #158, `incomplete=...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncompletePolicy {
+    /// Never match.
+    Pass,
+    /// The default: match only on a structural budget (below).
+    Structural,
+    /// Match on every reason; a non-structural one with tier `incomplete`.
+    Match,
+}
+
+/// Budgets that mean "this value has more structure than any normal input",
+/// not "this value is large": each was at most 0.001% of Dev `benign_full`
+/// requests (no Medium finding) and never seen in attacks without a finding
+/// (docs/waf-semantic-engine.md). Under the default policy they match like
+/// a fail-closed over-budget finding (tier `medium`). A reason belongs here
+/// when its Dev benign rate is below 0.001%.
+fn is_structural_budget(inc: &wafi_semantic::IncompleteInspection) -> bool {
+    matches!(
+        (inc.language, inc.reason),
+        (Some(Language::Xml), "scan_bytes_truncated")
+            | (Some(Language::Path), "segment_budget")
+            | (Some(Language::Shell), "shell_budget")
+            | (Some(Language::Template), "template_budget")
+            | (Some(Language::Sql), "token_budget")
+    )
+}
+
 /// Parse the arguments of a single-language semantic operator:
-/// `[low|medium|high] [incomplete=pass|match]` (tier `medium` when absent).
-fn parse_single_args(op_name: &str, argument: &str) -> Result<(Tier, bool)> {
+/// `[low|medium|high] [incomplete=pass|structural|match]` (tier `medium`,
+/// policy `structural` when absent).
+fn parse_single_args(op_name: &str, argument: &str) -> Result<(Tier, IncompletePolicy)> {
     let mut tier = Tier::Medium;
-    let mut match_incomplete = false;
+    let mut policy = IncompletePolicy::Structural;
     for token in argument.split_whitespace() {
-        if let Some(policy) = token.strip_prefix("incomplete=") {
-            match_incomplete = parse_incomplete_policy(op_name, policy)?;
+        if let Some(p) = token.strip_prefix("incomplete=") {
+            policy = parse_incomplete_policy(op_name, p)?;
         } else {
             tier = Tier::parse(token).ok_or_else(|| Error::Config {
                 message: format!("invalid @{op_name} tier '{token}': expected low, medium or high"),
             })?;
         }
     }
-    Ok((tier, match_incomplete))
+    Ok((tier, policy))
 }
 
-/// `incomplete=pass` (false) or `incomplete=match` (true).
-fn parse_incomplete_policy(op_name: &str, policy: &str) -> Result<bool> {
+/// `incomplete=pass`, `incomplete=structural` or `incomplete=match`.
+fn parse_incomplete_policy(op_name: &str, policy: &str) -> Result<IncompletePolicy> {
     match policy.to_ascii_lowercase().as_str() {
-        "pass" => Ok(false),
-        "match" => Ok(true),
+        "pass" => Ok(IncompletePolicy::Pass),
+        "structural" => Ok(IncompletePolicy::Structural),
+        "match" => Ok(IncompletePolicy::Match),
         _ => Err(Error::Config {
             message: format!(
-                "invalid @{op_name} incomplete policy '{policy}': expected pass or match"
+                "invalid @{op_name} incomplete policy '{policy}': expected pass, structural or match"
             ),
         }),
     }
 }
 
-/// The match for an inspection that found nothing but hit a budget (#158):
-/// `TX.0` is the reason (`decode_budget`, `scan_bytes_truncated`, ...) and
-/// `TX.2` the tier `incomplete`, so a rule can record it with
-/// `setvar:'tx.semantic_%{TX.2}=%{TX.0}'` (scripts/bench/eval/semantic-rules.conf).
-fn incomplete_match(inc: &wafi_semantic::IncompleteInspection) -> OperatorResult {
+/// The match, under `policy`, for an inspection that found nothing but hit
+/// the budgets in `incomplete` (#158). `TX.0` is the reason (`token_budget`,
+/// `decode_budget`, ...). `TX.2` is `medium` for a structural budget (it
+/// counts as a finding) and `incomplete` otherwise, so a rule can record it
+/// with `setvar:'tx.semantic_%{TX.2}=%{TX.0}'`
+/// (scripts/bench/eval/semantic-rules.conf).
+fn incomplete_match<'a>(
+    policy: IncompletePolicy,
+    structural_matches: bool,
+    incomplete: impl IntoIterator<Item = &'a wafi_semantic::IncompleteInspection>,
+) -> OperatorResult {
+    let mut other = None;
+    for inc in incomplete {
+        if structural_matches && is_structural_budget(inc) {
+            if policy == IncompletePolicy::Pass {
+                break;
+            }
+            return incomplete_result(inc, Tier::Medium.as_str());
+        }
+        other = other.or(Some(inc));
+    }
+    match other {
+        Some(inc) if policy == IncompletePolicy::Match => incomplete_result(inc, "incomplete"),
+        _ => OperatorResult::no_match(),
+    }
+}
+
+fn incomplete_result(inc: &wafi_semantic::IncompleteInspection, tier: &str) -> OperatorResult {
     OperatorResult::matched_with_captures(
         inc.reason.to_string(),
         vec![
             inc.language.map(Language::as_str).unwrap_or("").to_string(),
-            "incomplete".to_string(),
+            tier.to_string(),
             String::new(),
             inc.reason.to_string(),
             String::new(),
@@ -58,12 +112,12 @@ fn incomplete_match(inc: &wafi_semantic::IncompleteInspection) -> OperatorResult
     )
 }
 
-/// One language analyser on `value`: a finding at or above `tier`, else
-/// (under `incomplete=match`) a budget the analyser hit.
+/// One language analyser on `value`: a finding at or above `tier`, else what
+/// `policy` makes of a budget the analyser hit.
 fn single_language(
     language: Language,
     tier: Tier,
-    match_incomplete: bool,
+    policy: IncompletePolicy,
     value: &str,
 ) -> OperatorResult {
     let bytes = crate::bytes::request_bytes(value);
@@ -79,10 +133,7 @@ fn single_language(
                 snippet_from(&bytes, finding.span),
             ],
         ),
-        _ => match outcome.incomplete {
-            Some(inc) if match_incomplete => incomplete_match(&inc),
-            _ => OperatorResult::no_match(),
-        },
+        _ => incomplete_match(policy, tier <= Tier::Medium, outcome.incomplete.iter()),
     }
 }
 
@@ -90,17 +141,14 @@ fn single_language(
 /// finding at or above the argument's risk tier (`medium` when empty).
 pub struct DetectSqli2Operator {
     tier: Tier,
-    match_incomplete: bool,
+    incomplete: IncompletePolicy,
 }
 
 impl DetectSqli2Operator {
     /// `argument` is `[low|medium|high] [incomplete=pass|match]`.
     pub fn new(argument: &str) -> Result<Self> {
-        let (tier, match_incomplete) = parse_single_args("detectSQLi2", argument)?;
-        Ok(Self {
-            tier,
-            match_incomplete,
-        })
+        let (tier, incomplete) = parse_single_args("detectSQLi2", argument)?;
+        Ok(Self { tier, incomplete })
     }
 }
 
@@ -144,7 +192,7 @@ fn format_lang_set(set: LanguageSet) -> String {
 
 impl Operator for DetectSqli2Operator {
     fn execute(&self, value: &str) -> OperatorResult {
-        single_language(Language::Sql, self.tier, self.match_incomplete, value)
+        single_language(Language::Sql, self.tier, self.incomplete, value)
     }
 
     fn name(&self) -> &'static str {
@@ -164,26 +212,26 @@ pub struct SemanticLanguageOperator {
     language: Language,
     op_name: &'static str,
     tier: Tier,
-    match_incomplete: bool,
+    incomplete: IncompletePolicy,
 }
 
 impl SemanticLanguageOperator {
     /// Create a single-language semantic operator; `argument` is
     /// `[low|medium|high] [incomplete=pass|match]`.
     pub fn new(language: Language, op_name: &'static str, argument: &str) -> Result<Self> {
-        let (tier, match_incomplete) = parse_single_args(op_name, argument)?;
+        let (tier, incomplete) = parse_single_args(op_name, argument)?;
         Ok(Self {
             language,
             op_name,
             tier,
-            match_incomplete,
+            incomplete,
         })
     }
 }
 
 impl Operator for SemanticLanguageOperator {
     fn execute(&self, value: &str) -> OperatorResult {
-        single_language(self.language, self.tier, self.match_incomplete, value)
+        single_language(self.language, self.tier, self.incomplete, value)
     }
 
     fn name(&self) -> &'static str {
@@ -201,10 +249,11 @@ impl Operator for SemanticLanguageOperator {
 /// - `low` | `medium` | `high` (or `tier=…`): minimum tier (default: `medium`)
 /// - `decode` | `nodecode`: enable/disable bounded multi-layer decoding (default: off)
 /// - `fail_open_budget`: ignore `*.over_budget` findings (default: fail-closed)
-/// - `incomplete=pass` | `incomplete=match`: what a value whose inspection hit a
-///   budget (`InspectionReport::incomplete`, #158) and produced no finding does;
-///   `match` matches it with tier (`TX.2`) `incomplete` and the reason as
-///   `TX.0` (default: `pass`)
+/// - `incomplete=pass|structural|match`: what a value whose inspection hit a
+///   budget (`InspectionReport::incomplete`, #158) and produced no finding does.
+///   `structural` (default) matches a structural budget (`is_structural_budget`)
+///   as tier `medium`; `match` also matches every other reason, as tier
+///   `incomplete`; `pass` never matches. `TX.0` is the reason.
 /// - `oast=d1,d2,…`: additional SSRF OAST callback domains
 /// - `langs=sql,xss,!deser,…` (or bare language names): restrict inspected languages
 ///   (default: all 13). Legacy umbrella names (`nosql`, `lookup`, `xml`, `template`)
@@ -220,7 +269,7 @@ impl Operator for SemanticLanguageOperator {
 /// - `TX.5`: secondary languages matching at the same tier (comma-separated, if any)
 pub struct DetectSemanticOperator {
     engine: Engine,
-    match_incomplete: bool,
+    incomplete: IncompletePolicy,
 }
 
 impl DetectSemanticOperator {
@@ -230,7 +279,7 @@ impl DetectSemanticOperator {
         let mut config = Config::default();
         let mut explicit_langs: Option<LanguageSet> = None;
         let mut excluded_langs = LanguageSet::EMPTY;
-        let mut match_incomplete = false;
+        let mut incomplete = IncompletePolicy::Structural;
 
         for token in argument.split_whitespace() {
             if let Some(tier) = Tier::parse(token) {
@@ -248,7 +297,7 @@ impl DetectSemanticOperator {
             } else if token.eq_ignore_ascii_case("fail_open_budget") {
                 config.fail_closed_over_budget = false;
             } else if let Some(policy) = token.strip_prefix("incomplete=") {
-                match_incomplete = parse_incomplete_policy("detectSemantic", policy)?;
+                incomplete = parse_incomplete_policy("detectSemantic", policy)?;
             } else if let Some(domains) = token.strip_prefix("oast=") {
                 config = config.with_ssrf_oast_domains(domains.split(','));
             } else if let Some(list) = token.strip_prefix("langs=") {
@@ -305,7 +354,7 @@ impl DetectSemanticOperator {
 
         Ok(Self {
             engine: Engine::new(config),
-            match_incomplete,
+            incomplete,
         })
     }
 }
@@ -325,15 +374,19 @@ impl Operator for DetectSemanticOperator {
                     format_lang_set(detailed.also_matched),
                 ],
             ),
-            None => match report.incomplete.first() {
-                Some(inc) if self.match_incomplete => incomplete_match(inc),
-                _ => OperatorResult::no_match(),
-            },
+            // A structural budget counts as a finding only where a Medium
+            // finding would, and not under `fail_open_budget`.
+            None => incomplete_match(
+                self.incomplete,
+                self.engine.config().min_tier <= Tier::Medium
+                    && self.engine.config().fail_closed_over_budget,
+                &report.incomplete,
+            ),
         }
     }
 
     fn execute_for_rule(&self, value: &str, negated: bool) -> OperatorResult {
-        if negated && !self.match_incomplete {
+        if negated && self.incomplete == IncompletePolicy::Pass {
             let bytes = crate::bytes::request_bytes(value);
             return match self.engine.detect(&bytes) {
                 Some(detailed) => OperatorResult::matched(detailed.finding.construct.to_string()),
@@ -555,6 +608,27 @@ mod tests {
             Some("scan_bytes_truncated")
         );
         assert!(DetectSqli2Operator::new("medium incomplete=match").is_ok());
+
+        // A structural budget (5000 path segments) matches by default, as tier
+        // medium; `incomplete=pass` and a `high` minimum tier do not match it.
+        let segments = "a/".repeat(5000);
+        let path = |arg: &str| {
+            SemanticLanguageOperator::new(Language::Path, "detectPath", arg)
+                .unwrap()
+                .execute(&segments)
+        };
+        let result = path("");
+        assert_eq!(result.matched_value.as_deref(), Some("segment_budget"));
+        assert_eq!(result.captures.get(1).map(String::as_str), Some("medium"));
+        assert!(!path("incomplete=pass").matched);
+        assert!(!path("high").matched);
+        let semantic = |arg: &str| DetectSemanticOperator::new(arg).unwrap().execute(&segments);
+        assert_eq!(
+            semantic("langs=path").matched_value.as_deref(),
+            Some("segment_budget")
+        );
+        assert!(!semantic("langs=path incomplete=pass").matched);
+        assert!(!semantic("langs=path fail_open_budget").matched);
         assert!(DetectSqli2Operator::new("incomplete=no").is_err());
     }
 }
