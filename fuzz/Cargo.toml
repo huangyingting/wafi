@@ -307,3 +307,10 @@ path = "fuzz_targets/sql_detect.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "semantic_detect"
+path = "fuzz_targets/semantic_detect.rs"
+test = false
+doc = false
+bench = false

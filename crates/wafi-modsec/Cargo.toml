@@ -25,7 +25,7 @@ path = "src/main.rs"
 wafi-common = { path = "../wafi-common" }
 # The request model's parsers (one copy, shared with the inspection IR).
 wafi-inspect = { path = "../wafi-inspect" }
-# The semantic analysers behind @detectSQLi2.
+# The semantic analysers behind @detectSQLi2, @detectXSS2, @detectRCE, @detectSemantic, etc.
 wafi-semantic = { path = "../wafi-semantic" }
 # Pattern matching
 regex = "1.10"

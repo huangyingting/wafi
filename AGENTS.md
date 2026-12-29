@@ -18,7 +18,7 @@ Spot GPU LLM service for Asia (README.md).
 | `wafi-http-types` | the HTTP message model (Request, Response, Uri, headers, Method, StatusCode, Version, Extensions) and the body traits |
 | `wafi-http` | HTTP/1.1, HTTP/2 and HTTP/3 codecs and server/client drivers on shared semantics and limits, router, WHATWG URL parser, SSE, WebSocket (docs/http-architecture.md) |
 | `wafi-modsec` | the WAF engine: SecLang parser, ModSecurity v3.0.19 semantics, operators, transformations, libinjection port |
-| `wafi-semantic` | attack analysis by lexer and grammar (SQL injection), behind `@detectSQLi2`; pure, no I/O (docs/waf-semantic-engine.md) |
+| `wafi-semantic` | semantic attack analysis across 9 languages (SQL, Lookup/Log4j/EL, Path, XSS, Shell, Template/SSTI, NoSQL, SSRF, XML/XXE) with bounded decoding and byte-profile prefiltering, behind `@detectSQLi2`..`@detectSemantic`; pure, no I/O (docs/waf-semantic-engine.md) |
 | `wafi-inspect` | the request analysis IR, stages and cascade, and the request/body parsers wafi-modsec uses |
 | `wafi-runtime` | the compute pool (priorities, per-key fairness, deadlines, admission, reserved lanes, batching), the stage result cache (and re-exports the arenas) |
 | `wafi-guard` | DeBERTa prompt-injection classifier and tokenizer, with per-CPU kernels |

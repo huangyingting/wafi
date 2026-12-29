@@ -5,8 +5,51 @@
 mod grammar;
 mod lexer;
 
-use crate::{Finding, Tier};
+use crate::profile::{ByteClass, ByteProfile};
+use crate::{Analyser, Finding, Language, Tier};
 use grammar::{Before, Seen};
+
+/// Fast prefilter: any SQL injection needs at least a quote, whitespace,
+/// operator, parenthesis, comment/separator punctuation, or non-ASCII
+/// separator byte (`0xA0`). Plain alphanumeric tokens skip SQL analysis.
+pub fn maybe_matches(profile: &ByteProfile) -> bool {
+    profile.len >= 3
+        && profile.has_any(
+            ByteClass::SingleQuote as u32
+                | ByteClass::DoubleQuote as u32
+                | ByteClass::Backtick as u32
+                | ByteClass::Space as u32
+                | ByteClass::Newline as u32
+                | ByteClass::Paren as u32
+                | ByteClass::Semicolon as u32
+                | ByteClass::Equals as u32
+                | ByteClass::Lt as u32
+                | ByteClass::Gt as u32
+                | ByteClass::Pipe as u32
+                | ByteClass::Amp as u32
+                | ByteClass::Slash as u32
+                | ByteClass::Hash as u32
+                | ByteClass::OpPunct as u32
+                | ByteClass::Bang as u32
+                | ByteClass::High as u32,
+        )
+}
+
+pub struct SqlAnalyser;
+
+impl Analyser for SqlAnalyser {
+    fn language(&self) -> Language {
+        Language::Sql
+    }
+
+    fn maybe_matches(&self, profile: &ByteProfile) -> bool {
+        maybe_matches(profile)
+    }
+
+    fn detect(&self, input: &[u8]) -> Option<Finding> {
+        detect(input)
+    }
+}
 
 fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
     use Tier::{High, Low, Medium};

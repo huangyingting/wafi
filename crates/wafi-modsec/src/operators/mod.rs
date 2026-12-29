@@ -18,7 +18,10 @@ mod verify;
 pub use crate::bytes::Profile;
 pub use comparison::{BeginsWithOperator, ContainsOperator, EndsWithOperator, StreqOperator};
 pub use comparison::{EqOperator, GeOperator, GtOperator, LeOperator, LtOperator};
-pub use detection::{DetectSqli2Operator, DetectSqliOperator, DetectXssOperator};
+pub use detection::{
+    DetectSemanticOperator, DetectSqli2Operator, DetectSqliOperator, DetectXssOperator,
+    SemanticLanguageOperator,
+};
 pub(crate) use geo::geo_lookup;
 pub use network::{IpMatchOperator, RblOperator};
 pub use pattern::{PmOperator, RxOperator};
@@ -72,6 +75,47 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::DetectSqli => Ok(Arc::new(DetectSqliOperator)),
         OperatorName::DetectXss => Ok(Arc::new(DetectXssOperator)),
         OperatorName::DetectSqli2 => Ok(Arc::new(DetectSqli2Operator::new(argument)?)),
+        OperatorName::DetectXss2 => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Xss,
+            "detectXSS2",
+            argument,
+        )?)),
+        OperatorName::DetectLookup => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Lookup,
+            "detectLookup",
+            argument,
+        )?)),
+        OperatorName::DetectPath => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Path,
+            "detectPath",
+            argument,
+        )?)),
+        OperatorName::DetectRce => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Shell,
+            "detectRCE",
+            argument,
+        )?)),
+        OperatorName::DetectSsti => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Template,
+            "detectSSTI",
+            argument,
+        )?)),
+        OperatorName::DetectNosql => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::NoSql,
+            "detectNoSQL",
+            argument,
+        )?)),
+        OperatorName::DetectSsrf => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Ssrf,
+            "detectSSRF",
+            argument,
+        )?)),
+        OperatorName::DetectXxe => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Xml,
+            "detectXXE",
+            argument,
+        )?)),
+        OperatorName::DetectSemantic => Ok(Arc::new(DetectSemanticOperator::new(argument)?)),
         OperatorName::ValidateUrlEncoding => Ok(Arc::new(ValidateUrlEncodingOperator)),
         OperatorName::ValidateUtf8Encoding => Ok(Arc::new(ValidateUtf8EncodingOperator)),
         OperatorName::IpMatch => Ok(Arc::new(

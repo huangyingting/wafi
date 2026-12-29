@@ -96,6 +96,24 @@ pub enum OperatorName {
     /// WaFi: SQL injection by grammar (`@detectSQLi2 [low|medium|high]`,
     /// docs/waf-semantic-engine.md).
     DetectSqli2,
+    /// WaFi: semantic XSS (`@detectXSS2 [low|medium|high]`).
+    DetectXss2,
+    /// WaFi: semantic Log4j / EL / SpEL / OGNL lookup (`@detectLookup [low|medium|high]`).
+    DetectLookup,
+    /// WaFi: semantic path traversal (`@detectPath [low|medium|high]`).
+    DetectPath,
+    /// WaFi: semantic shell / RCE (`@detectRCE [low|medium|high]`).
+    DetectRce,
+    /// WaFi: semantic template / SSTI (`@detectSSTI [low|medium|high]`).
+    DetectSsti,
+    /// WaFi: semantic NoSQL operator injection (`@detectNoSQL [low|medium|high]`).
+    DetectNosql,
+    /// WaFi: semantic SSRF (`@detectSSRF [low|medium|high]`).
+    DetectSsrf,
+    /// WaFi: semantic XML / XXE (`@detectXXE [low|medium|high]`).
+    DetectXxe,
+    /// WaFi: unified multi-language semantic engine (`@detectSemantic [tier] [decode] [langs=...]`).
+    DetectSemantic,
 
     // Validation
     /// Validate URL encoding.
@@ -183,6 +201,15 @@ fn operator_named(name: &str) -> Option<OperatorName> {
         "detectsqli" => Some(OperatorName::DetectSqli),
         "detectxss" => Some(OperatorName::DetectXss),
         "detectsqli2" => Some(OperatorName::DetectSqli2),
+        "detectxss2" => Some(OperatorName::DetectXss2),
+        "detectlookup" => Some(OperatorName::DetectLookup),
+        "detectpath" => Some(OperatorName::DetectPath),
+        "detectrce" => Some(OperatorName::DetectRce),
+        "detectssti" => Some(OperatorName::DetectSsti),
+        "detectnosql" => Some(OperatorName::DetectNosql),
+        "detectssrf" => Some(OperatorName::DetectSsrf),
+        "detectxxe" => Some(OperatorName::DetectXxe),
+        "detectsemantic" => Some(OperatorName::DetectSemantic),
         "validateurlencoding" => Some(OperatorName::ValidateUrlEncoding),
         "validateutf8encoding" => Some(OperatorName::ValidateUtf8Encoding),
         "validatebyterange" => Some(OperatorName::ValidateByteRange),
@@ -240,6 +267,15 @@ impl OperatorName {
             Self::DetectSqli
                 | Self::DetectXss
                 | Self::DetectSqli2
+                | Self::DetectXss2
+                | Self::DetectLookup
+                | Self::DetectPath
+                | Self::DetectRce
+                | Self::DetectSsti
+                | Self::DetectNosql
+                | Self::DetectSsrf
+                | Self::DetectXxe
+                | Self::DetectSemantic
                 | Self::ValidateUrlEncoding
                 | Self::ValidateUtf8Encoding
                 | Self::NoMatch

@@ -12,7 +12,31 @@ application might hand it to, and only then: fewer false positives than CRS
 regexes (BlazeHTTP PL1 15%), and obfuscated payloads that regexes miss
 caught. Deterministic, in-process, linear time, no online learning.
 
-## Status: SQL (phase 1, first part)
+## Status: framework for Phases 1–3 implemented
+
+`crates/wafi-semantic` implements the full 4-stage pipeline (`decode` → `guess`
+→ `analyse` → `judge`) across all 9 languages from Phases 1–3:
+
+- **Step 1 (`decode.rs`, #115)**: iterative bounded BFS decoder (URL, HTML
+  entities, `\uXXXX`/`\xXX`, Base64 text runs, hex text runs) with depth,
+  variant-count, byte, and work budgets and per-variant provenance.
+- **Step 2 (`profile.rs`)**: single-pass 32-bit `ByteProfile` prefilter
+  shared by every analyser's `maybe_matches` fast path.
+- **Step 3 (analysers)** and **`wafi-modsec` operators** (each accepts an
+  optional `[low|medium|high]` tier, defaulting to `medium`, and captures the
+  construct name in `%{TX.0}`; `@detectSQLi` and `@detectXSS` are unchanged):
+  - Phase 1: `sql` (`@detectSQLi2`), `lookup` (`@detectLookup`: Log4j/EL/SpEL/OGNL static evaluator), `path` (`@detectPath`: traversal, overlong UTF-8, sensitive files)
+  - Phase 2: `xss` (`@detectXSS2`: HTML5 tag/attribute tokenizer, URI/CSS/srcdoc, breakout contexts, linear JS analyser), `shell` (`@detectRCE`: POSIX sh, cmd.exe, PowerShell, `$IFS`/quote de-obfuscation)
+  - Phase 3: `template` (`@detectSSTI`: Jinja2/Twig/ERB/Freemarker/Velocity/Thymeleaf), `nosql` (`@detectNoSQL`: JSON/bracket/bare `$` operators), `ssrf` (`@detectSSRF`: URL authority + WHATWG IPv4/IPv6 spellings + cloud metadata), `xml` (`@detectXXE`: external entities/DTDs, XInclude, entity-expansion chains)
+- **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [langs=...]`)**:
+  orchestrates optional bounded decoding, byte-profile prefiltering, selected
+  languages, and configurable `fail_closed_over_budget`.
+- **Fuzz targets**: `sql_detect` and `semantic_detect`.
+
+Quality evaluation and per-language tuning follow next, starting from the SQL
+phase 1 baseline below.
+
+### Phase 1 SQL baseline
 
 `crates/wafi-semantic` has the SQL analyser, and `wafi-modsec` the operator
 `@detectSQLi2 [low|medium|high]` (the lowest tier that matches, `medium` when

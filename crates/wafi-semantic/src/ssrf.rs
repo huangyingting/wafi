@@ -1,0 +1,498 @@
+//! Server-Side Request Forgery (SSRF): parses URL-shaped values, resolves
+//! every IPv4 spelling (dotted, single decimal integer, octal, hex,
+//! shorthand) and IPv6 literal (including IPv4-mapped `::ffff:...`), and
+//! flags dangerous schemes, loopback, private networks, and cloud metadata
+//! endpoints.
+
+use crate::profile::{ByteClass, ByteProfile};
+use crate::{Analyser, Finding, Language, Tier};
+
+const MAX_INPUT_BYTES: usize = 16 * 1024;
+
+/// Fast prefilter: URLs need `:` + `/` (`http://`, `file:/`) or `//`.
+pub fn maybe_matches(profile: &ByteProfile) -> bool {
+    if profile.len < 6 {
+        return false;
+    }
+    profile.has(ByteClass::Slash)
+        && (profile.has(ByteClass::Colon) || profile.has(ByteClass::Dot) || profile.has_alpha())
+}
+
+pub struct SsrfAnalyser;
+
+impl Analyser for SsrfAnalyser {
+    fn language(&self) -> Language {
+        Language::Ssrf
+    }
+
+    fn maybe_matches(&self, profile: &ByteProfile) -> bool {
+        maybe_matches(profile)
+    }
+
+    fn detect(&self, input: &[u8]) -> Option<Finding> {
+        detect(input)
+    }
+}
+
+fn is_dangerous_scheme(scheme: &[u8]) -> bool {
+    const SCHEMES: &[&[u8]] = &[
+        b"gopher", b"dict", b"file", b"php", b"expect", b"ldap", b"ldaps", b"tftp", b"jar",
+        b"netdoc", b"sftp", b"smb",
+    ];
+    SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
+fn is_http_like_scheme(scheme: &[u8]) -> bool {
+    scheme.eq_ignore_ascii_case(b"http")
+        || scheme.eq_ignore_ascii_case(b"https")
+        || scheme.eq_ignore_ascii_case(b"ws")
+        || scheme.eq_ignore_ascii_case(b"wss")
+        || scheme.eq_ignore_ascii_case(b"ftp")
+}
+
+/// Parse one IPv4 component in decimal, octal (`0...`), or hex (`0x...`) per
+/// WHATWG URL §3.5.
+fn parse_ipv4_number(part: &[u8]) -> Option<u64> {
+    if part.is_empty() || part.len() > 20 {
+        return None;
+    }
+    let (radix, digits) =
+        if part.len() >= 2 && part[0] == b'0' && (part[1] == b'x' || part[1] == b'X') {
+            (16u64, &part[2..])
+        } else if part.len() >= 2 && part[0] == b'0' {
+            (8u64, &part[1..])
+        } else {
+            (10u64, part)
+        };
+    if digits.is_empty() {
+        return if radix == 16 { Some(0) } else { None };
+    }
+    let mut val = 0u64;
+    for &b in digits {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u64,
+            b'a'..=b'f' if radix == 16 => (b - b'a' + 10) as u64,
+            b'A'..=b'F' if radix == 16 => (b - b'A' + 10) as u64,
+            _ => return None,
+        };
+        if d >= radix {
+            return None;
+        }
+        val = val.checked_mul(radix)?.checked_add(d)?;
+    }
+    Some(val)
+}
+
+/// WHATWG IPv4 parser: supports dotted decimal, octal, hex, single 32-bit
+/// integer (`2130706433`), and 2-/3-part shorthand (`127.1`).
+fn parse_ipv4_any_spelling(host: &[u8]) -> Option<[u8; 4]> {
+    let trimmed = host.strip_suffix(b".").unwrap_or(host);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = [0u64; 4];
+    let mut count = 0usize;
+    for seg in trimmed.split(|&b| b == b'.') {
+        if count >= 4 {
+            return None;
+        }
+        parts[count] = parse_ipv4_number(seg)?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    // All parts except the last must fit in a byte (0..=255).
+    for &p in &parts[..count - 1] {
+        if p > 255 {
+            return None;
+        }
+    }
+    let last_limit: u64 = 1u64 << ((5 - count) * 8);
+    let last = parts[count - 1];
+    if last >= last_limit {
+        return None;
+    }
+    let mut ipv4: u32 = last as u32;
+    for (idx, &p) in parts[..count - 1].iter().enumerate() {
+        ipv4 |= (p as u32) << ((3 - idx) * 8);
+    }
+    Some(ipv4.to_be_bytes())
+}
+
+/// Parse an IPv6 address literal (without enclosing `[` `]`), supporting `::`
+/// compression and embedded IPv4 tail (`::ffff:127.0.0.1`).
+fn parse_ipv6(host: &[u8]) -> Option<[u16; 8]> {
+    // Strip optional zone ID (`%eth0` or `%25eth0`).
+    let host = match host.iter().position(|&b| b == b'%') {
+        Some(p) => &host[..p],
+        None => host,
+    };
+    if host.is_empty() || host.len() > 64 {
+        return None;
+    }
+    let mut groups = [0u16; 8];
+    let mut g_idx = 0usize;
+    let mut compress_pos: Option<usize> = None;
+
+    let mut i = 0usize;
+    if host.starts_with(b"::") {
+        compress_pos = Some(0);
+        i = 2;
+        if i == host.len() {
+            return Some(groups);
+        }
+    } else if host.starts_with(b":") {
+        return None;
+    }
+
+    while i < host.len() {
+        if g_idx >= 8 {
+            return None;
+        }
+        // Check for embedded IPv4 tail (contains `.`).
+        let seg_end = host[i..]
+            .iter()
+            .position(|&b| b == b':')
+            .map(|r| i + r)
+            .unwrap_or(host.len());
+        let seg = &host[i..seg_end];
+        if seg.contains(&b'.') {
+            if seg_end != host.len() || g_idx > 6 {
+                return None;
+            }
+            let v4 = parse_ipv4_any_spelling(seg)?;
+            groups[g_idx] = u16::from_be_bytes([v4[0], v4[1]]);
+            groups[g_idx + 1] = u16::from_be_bytes([v4[2], v4[3]]);
+            g_idx += 2;
+            break;
+        }
+        if seg.is_empty() || seg.len() > 4 {
+            return None;
+        }
+        let mut val = 0u16;
+        for &b in seg {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return None,
+            };
+            val = (val << 4) | d;
+        }
+        groups[g_idx] = val;
+        g_idx += 1;
+
+        if seg_end == host.len() {
+            break;
+        }
+        i = seg_end + 1;
+        if i < host.len() && host[i] == b':' {
+            if compress_pos.is_some() {
+                return None;
+            }
+            compress_pos = Some(g_idx);
+            i += 1;
+            if i == host.len() {
+                break;
+            }
+        } else if i == host.len() {
+            return None;
+        }
+    }
+
+    match compress_pos {
+        Some(pos) => {
+            if g_idx >= 8 {
+                return None;
+            }
+            let shift = 8 - g_idx;
+            for k in (pos..g_idx).rev() {
+                groups[k + shift] = groups[k];
+                groups[k] = 0;
+            }
+            Some(groups)
+        }
+        None if g_idx == 8 => Some(groups),
+        None => None,
+    }
+}
+
+fn classify_ipv4(ip: [u8; 4]) -> Option<(Tier, &'static str)> {
+    // Cloud metadata endpoints (AWS/GCP/Azure IMDS, ECS, Alibaba).
+    if ip == [169, 254, 169, 254] || ip == [169, 254, 170, 2] || ip == [100, 100, 100, 200] {
+        return Some((Tier::High, "ssrf.cloud_metadata"));
+    }
+    // Loopback (127.0.0.0/8) and unspecified (0.0.0.0/8).
+    if ip[0] == 127 || ip[0] == 0 {
+        return Some((Tier::High, "ssrf.loopback"));
+    }
+    // Link-local (169.254.0.0/16).
+    if ip[0] == 169 && ip[1] == 254 {
+        return Some((Tier::Medium, "ssrf.private_network"));
+    }
+    // RFC 1918 private ranges: 10/8, 172.16/12, 192.168/16.
+    if ip[0] == 10 || (ip[0] == 172 && (16..=31).contains(&ip[1])) || (ip[0] == 192 && ip[1] == 168)
+    {
+        return Some((Tier::Medium, "ssrf.private_network"));
+    }
+    // Shared address space / CGNAT (100.64.0.0/10).
+    if ip[0] == 100 && (64..=127).contains(&ip[1]) {
+        return Some((Tier::Medium, "ssrf.private_network"));
+    }
+    None
+}
+
+fn classify_ipv6(g: [u16; 8]) -> Option<(Tier, &'static str)> {
+    // AWS IPv6 IMDS: fd00:ec2::254
+    if g == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+        return Some((Tier::High, "ssrf.cloud_metadata"));
+    }
+    // IPv4-mapped `::ffff:a.b.c.d` and IPv4-compatible `::a.b.c.d` (excluding :: and ::1).
+    if g[0..5] == [0, 0, 0, 0, 0] && (g[5] == 0xffff || (g[5] == 0 && (g[6] != 0 || g[7] > 1))) {
+        let hi = g[6].to_be_bytes();
+        let lo = g[7].to_be_bytes();
+        return classify_ipv4([hi[0], hi[1], lo[0], lo[1]]);
+    }
+    // Loopback `::1` and unspecified `::`.
+    if g == [0, 0, 0, 0, 0, 0, 0, 1] || g == [0; 8] {
+        return Some((Tier::High, "ssrf.loopback"));
+    }
+    // Link-local `fe80::/10` and unique-local `fc00::/7`.
+    if (g[0] & 0xffc0) == 0xfe80 || (g[0] & 0xfe00) == 0xfc00 {
+        return Some((Tier::Medium, "ssrf.private_network"));
+    }
+    None
+}
+
+fn classify_hostname(host: &[u8]) -> Option<(Tier, &'static str)> {
+    let trimmed = host.strip_suffix(b".").unwrap_or(host);
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Bracketed IPv6 literal.
+    if trimmed.starts_with(b"[") && trimmed.ends_with(b"]") {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if let Some(v6) = parse_ipv6(inner) {
+            return classify_ipv6(v6);
+        }
+        return None;
+    }
+    // Metadata hostnames.
+    const METADATA_HOSTS: &[&[u8]] = &[
+        b"metadata.google.internal",
+        b"metadata.goog",
+        b"metadata.azure.com",
+        b"metadata.tencentyun.com",
+        b"instance-data",
+    ];
+    if METADATA_HOSTS
+        .iter()
+        .any(|h| trimmed.eq_ignore_ascii_case(h))
+    {
+        return Some((Tier::High, "ssrf.cloud_metadata"));
+    }
+    // Loopback hostnames.
+    if trimmed.eq_ignore_ascii_case(b"localhost")
+        || trimmed.eq_ignore_ascii_case(b"ip6-localhost")
+        || trimmed.eq_ignore_ascii_case(b"ip6-loopback")
+        || (trimmed.len() > 10 && trimmed[trimmed.len() - 10..].eq_ignore_ascii_case(b".localhost"))
+    {
+        return Some((Tier::High, "ssrf.loopback"));
+    }
+    // IPv4 in any spelling.
+    if let Some(v4) = parse_ipv4_any_spelling(trimmed) {
+        return classify_ipv4(v4);
+    }
+    None
+}
+
+/// Extract host from an authority slice (handling `userinfo@host:port`,
+/// backslash confusion `a\@host`, and bracketed `[ipv6]:port`).
+fn extract_host(authority: &[u8]) -> &[u8] {
+    // Take part after the last `@` (standard authority host).
+    let after_at = match authority.iter().rposition(|&b| b == b'@') {
+        Some(p) => &authority[p + 1..],
+        None => authority,
+    };
+    if after_at.starts_with(b"[") {
+        if let Some(end) = after_at.iter().position(|&b| b == b']') {
+            return &after_at[..=end];
+        }
+        return after_at;
+    }
+    match after_at.iter().position(|&b| b == b':') {
+        Some(p) => &after_at[..p],
+        None => after_at,
+    }
+}
+
+fn update_best(best: &mut Option<Finding>, candidate: Finding) {
+    if best.as_ref().is_none_or(|b| candidate.tier > b.tier) {
+        *best = Some(candidate);
+    }
+}
+
+/// Inspect one URL starting at `start` inside `input`.
+fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
+    let slice = &input[start..];
+
+    // Scheme-relative URL `//host/...`
+    if slice.starts_with(b"//") {
+        let auth_start = 2;
+        let auth_end = slice[auth_start..]
+            .iter()
+            .position(|&b| matches!(b, b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n'))
+            .map(|r| auth_start + r)
+            .unwrap_or(slice.len());
+        let host = extract_host(&slice[auth_start..auth_end]);
+        if let Some((tier, construct)) = classify_hostname(host) {
+            update_best(
+                best,
+                Finding {
+                    tier,
+                    construct,
+                    context: "url",
+                    span: start..start + auth_end,
+                },
+            );
+        }
+        return;
+    }
+
+    let Some(colon) = slice.iter().position(|&b| b == b':') else {
+        return;
+    };
+    if colon == 0 || colon > 12 {
+        return;
+    }
+    let scheme = &slice[..colon];
+    if !scheme[0].is_ascii_alphabetic()
+        || !scheme[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return;
+    }
+    let after_colon = &slice[colon + 1..];
+
+    // Dangerous non-HTTP schemes (`gopher://`, `dict://`, `file:///`, `php://`, etc.).
+    if is_dangerous_scheme(scheme)
+        && (after_colon.starts_with(b"//")
+            || (scheme.eq_ignore_ascii_case(b"file") && after_colon.starts_with(b"/")))
+    {
+        update_best(
+            best,
+            Finding {
+                tier: Tier::High,
+                construct: "ssrf.dangerous_scheme",
+                context: "url",
+                span: start..input.len(),
+            },
+        );
+        return;
+    }
+
+    if !is_http_like_scheme(scheme) || !after_colon.starts_with(b"//") {
+        return;
+    }
+
+    let auth_slice = &after_colon[2..];
+    let auth_end = auth_slice
+        .iter()
+        .position(|&b| {
+            matches!(
+                b,
+                b'/' | b'\\'
+                    | b'?'
+                    | b'#'
+                    | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'"'
+                    | b'\''
+                    | b'<'
+                    | b'>'
+            )
+        })
+        .unwrap_or(auth_slice.len());
+    let authority = &auth_slice[..auth_end];
+
+    // Check both the post-`@` host and (in case of `@` parser differential) pre-`@` host.
+    let host = extract_host(authority);
+    if let Some((tier, construct)) = classify_hostname(host) {
+        update_best(
+            best,
+            Finding {
+                tier,
+                construct,
+                context: "url",
+                span: start..start + colon + 3 + auth_end,
+            },
+        );
+    }
+    if let Some(at) = authority.iter().position(|&b| b == b'@') {
+        let pre_host = extract_host(&authority[..at]);
+        if let Some((tier, construct)) = classify_hostname(pre_host) {
+            update_best(
+                best,
+                Finding {
+                    tier,
+                    construct,
+                    context: "url_userinfo",
+                    span: start..start + colon + 3 + auth_end,
+                },
+            );
+        }
+    }
+}
+
+/// Detect SSRF URLs targeting internal, loopback, metadata, or dangerous schemes.
+pub fn detect(input: &[u8]) -> Option<Finding> {
+    if input.len() > MAX_INPUT_BYTES {
+        return Some(Finding {
+            tier: Tier::Medium,
+            construct: "ssrf.over_budget",
+            context: "url",
+            span: 0..input.len(),
+        });
+    }
+    let profile = ByteProfile::of(input);
+    if !maybe_matches(&profile) {
+        return None;
+    }
+
+    let mut best: Option<Finding> = None;
+
+    // Trim leading whitespace and check if the value starts with a URL.
+    if let Some(start) = input.iter().position(|&b| !b.is_ascii_whitespace()) {
+        inspect_url_at(input, start, &mut best);
+    }
+
+    // Also scan for embedded `scheme://` or `file:/` URLs inside a parameter value.
+    let mut i = 0usize;
+    let mut scanned = 0usize;
+    while i + 3 < input.len() && scanned < 64 {
+        if input[i] == b':' && input[i + 1] == b'/' {
+            // Walk back up to 12 scheme characters.
+            let mut s = i;
+            while s > 0
+                && i - s < 12
+                && (input[s - 1].is_ascii_alphanumeric()
+                    || matches!(input[s - 1], b'+' | b'-' | b'.'))
+            {
+                s -= 1;
+            }
+            if s < i && input[s].is_ascii_alphabetic() {
+                inspect_url_at(input, s, &mut best);
+                scanned += 1;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    best
+}
