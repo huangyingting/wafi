@@ -1170,9 +1170,58 @@ impl Parser {
     fn parse_secdefaultaction(&mut self, lexer: &mut Lexer) -> Result<Directive> {
         let actions_str = self.expect_quoted_argument(lexer, "SecDefaultAction")?;
         let actions = action::parse_actions(&actions_str)?;
+        self.check_default_actions(&actions_str, &actions)?;
         self.default_actions
             .insert(phase_of(&actions).unwrap_or(DEFAULT_PHASE), actions.clone());
         Ok(Directive::SecDefaultAction(actions))
+    }
+
+    /// The errors v3 reports for a `SecDefaultAction` (`seclang-parser.yy`):
+    /// an action that configures one rule (`id`, `rev`, `ver`, `maturity`,
+    /// `accuracy`, `chain`) or `t:none` in it, no disruptive action other
+    /// than `block`, or a second one for a phase.
+    fn check_default_actions(&self, text: &str, actions: &[Action]) -> Result<()> {
+        let error = |message: String| Err(Error::parse(message, self.location.to_string()));
+        let mut disruptive = false;
+        for a in actions {
+            let unsuitable = match a {
+                Action::Metadata(MetadataAction::Id(_)) => "id",
+                Action::Metadata(MetadataAction::Rev(_)) => "rev",
+                Action::Metadata(MetadataAction::Ver(_)) => "ver",
+                Action::Metadata(MetadataAction::Maturity(_)) => "maturity",
+                Action::Metadata(MetadataAction::Accuracy(_)) => "accuracy",
+                Action::Flow(FlowAction::Chain) => "chain",
+                Action::Transformation(t) if t.eq_ignore_ascii_case("none") => {
+                    return error(
+                        "The transformation none is not suitable to be part of the SecDefaultActions"
+                            .into(),
+                    );
+                }
+                Action::Disruptive(d) => {
+                    disruptive |= *d != DisruptiveAction::Block;
+                    continue;
+                }
+                _ => continue,
+            };
+            return error(format!(
+                "The action '{unsuitable}' is not suitable to be part of the SecDefaultActions"
+            ));
+        }
+        // `proxy` and `pause` are disruptive in v3 but parse to no action.
+        disruptive |= text.split(',').any(|item| {
+            let name = item.split(':').next().unwrap_or("").trim();
+            name.eq_ignore_ascii_case("proxy") || name.eq_ignore_ascii_case("pause")
+        });
+        if !disruptive {
+            return error("SecDefaultAction must specify a disruptive action.".into());
+        }
+        let phase = phase_of(actions).unwrap_or(DEFAULT_PHASE);
+        if self.default_actions.contains_key(&phase) {
+            return error(format!(
+                "SecDefaultActions can only be placed once per phase and configuration context. Phase {phase} was informed already."
+            ));
+        }
+        Ok(())
     }
 
     /// Parse a SecRuleRemoveById directive.

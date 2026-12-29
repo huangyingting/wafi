@@ -135,3 +135,72 @@ fn a_urlencoded_prefix_is_a_form() {
         assert_eq!(tx.intervention().map(|i| i.status), Some(413), "{ct}");
     }
 }
+
+/// What v3 refuses in a SecDefaultAction (`seclang-parser.yy`): an action
+/// that configures one rule, `t:none`, no disruptive action but `block`,
+/// and a second one for a phase.
+#[test]
+fn a_default_action_v3_refuses_is_refused() {
+    for rules in [
+        "SecDefaultAction \"phase:1,log,block,status:404\"",
+        "SecDefaultAction \"phase:2,log,auditlog\"",
+        "SecDefaultAction \"phase:2,t:none,pass\"",
+        "SecDefaultAction \"phase:2,id:1,pass\"",
+        "SecDefaultAction \"phase:2,rev:1,pass\"",
+        "SecDefaultAction \"phase:2,chain,pass\"",
+        "SecDefaultAction \"phase:2,pass\"\nSecDefaultAction \"phase:2,deny\"",
+    ] {
+        assert!(ModSecurity::from_string(rules).is_err(), "{rules}");
+    }
+    for rules in [
+        "SecDefaultAction \"phase:1,log,block,deny,status:400\"",
+        "SecDefaultAction \"phase:2,t:lowercase,pass,tag:'a'\"",
+        "SecDefaultAction \"phase:1,pass\"\nSecDefaultAction \"phase:2,pass\"",
+    ] {
+        assert!(ModSecurity::from_string(rules).is_ok(), "{rules}");
+    }
+}
+
+/// `xmlns` as v3 checks it (`XmlNS::init`): `prefix=http://...`.
+#[test]
+fn an_xmlns_action_v3_refuses_is_refused() {
+    let rule = |action: &str| format!("SecRule ARGS \"@rx a\" \"id:1,pass,{action}\"");
+    for action in [
+        "xmlns:soap'http://schemas.xmlsoap.org/soap/envelope/'",
+        "xmlns:=",
+        "xmlns:soap='schemas.xmlsoap.org/soap/envelope/'",
+        "xmlns:a='\u{e9}\u{e9}'",
+    ] {
+        assert!(ModSecurity::from_string(&rule(action)).is_err(), "{action}");
+    }
+    assert!(ModSecurity::from_string(&rule(
+        "xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'"
+    ))
+    .is_ok());
+}
+
+/// A `!` with only blanks after it, or blanks and a second `!`, is a
+/// syntax error in v3; a `!` and blanks before an operator are not, nor a
+/// bare `!` (a negated empty pattern, as Coraza reads it).
+#[test]
+fn a_negation_without_an_operator_is_refused() {
+    let rule = |operator: &str| format!("SecRule REQUEST_FILENAME \"{operator}\" \"id:1,deny\"");
+    for operator in ["! ", "!\t", "! !@rx a"] {
+        assert!(
+            ModSecurity::from_string(&rule(operator)).is_err(),
+            "{operator:?}"
+        );
+    }
+    for operator in [
+        "! @beginsWith /a",
+        "!\t@streq /a",
+        "! ^/admin",
+        "!@rx a",
+        "!",
+    ] {
+        assert!(
+            ModSecurity::from_string(&rule(operator)).is_ok(),
+            "{operator:?}"
+        );
+    }
+}

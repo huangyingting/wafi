@@ -315,6 +315,18 @@ impl OperatorName {
 /// Parse an operator specification from a string.
 #[inline]
 pub fn parse_operator(input: &str) -> Result<OperatorSpec> {
+    // v3's grammar wants an operator or a pattern after `!` and blanks:
+    // blanks alone, or a second `!`, are a syntax error (a bare `!` is a
+    // negated empty pattern, as Coraza reads it).
+    if let Some(after) = input.trim_start().strip_prefix('!') {
+        let rest = after.trim_start();
+        if rest.len() < after.len() && (rest.trim_end().is_empty() || rest.starts_with('!')) {
+            return Err(Error::parse(
+                format!("syntax error: a negated operator needs an operator: {input:?}"),
+                "1:1",
+            ));
+        }
+    }
     let input = input.trim();
     let bytes = input.as_bytes();
 

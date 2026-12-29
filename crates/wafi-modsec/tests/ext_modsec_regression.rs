@@ -35,11 +35,15 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
-use wafi_modsec::ModSecurity;
+
+use wafi_modsec::error::SourceLocation;
+use wafi_modsec::parser::{Parser, ParserHost};
+use wafi_modsec::{CompiledRuleset, ModSecurity};
 
 /// Failures already reported or deliberate: per suite and file, how many
 /// cases fail, the severity (`high`, `medium`, `low`, `deviation`) and why
@@ -396,6 +400,49 @@ fn actions(list: &str) -> Vec<String> {
     out
 }
 
+/// Includes resolved as v3's runner, which runs in its `test/` directory,
+/// finds them: a relative path is tried there first (v3's `find_resource`
+/// tries the working directory first), then the parser's own way.
+struct SuiteFiles(PathBuf);
+
+/// A host that changes nothing: the parser's own resolution.
+struct Plain;
+
+impl ParserHost for Plain {
+    fn unknown_directive(&self, _: &str, _: &str, _: &SourceLocation) -> wafi_modsec::Result<()> {
+        Ok(())
+    }
+}
+
+impl ParserHost for SuiteFiles {
+    fn includes(&self, file: Option<&Path>, operand: &Path) -> wafi_modsec::Result<Vec<PathBuf>> {
+        let local = self.0.join(operand);
+        if operand.is_relative() && local.is_file() {
+            return Plain.includes(file, &local);
+        }
+        Plain.includes(file, operand)
+    }
+
+    fn unknown_directive(
+        &self,
+        name: &str,
+        argument: &str,
+        at: &SourceLocation,
+    ) -> wafi_modsec::Result<()> {
+        Plain.unknown_directive(name, argument, at)
+    }
+}
+
+/// The rules loaded as [`ModSecurity::from_string`] loads them, with the
+/// suite's includes found as v3's runner finds them.
+fn load(rules: &str, tests: &Path) -> wafi_modsec::Result<ModSecurity> {
+    let mut parser = Parser::new().with_host(Arc::new(SuiteFiles(tests.to_path_buf())));
+    parser.parse(rules)?;
+    Ok(ModSecurity::new(CompiledRuleset::compile(
+        parser.into_directives(),
+    )?))
+}
+
 /// What a probe rule records for each value it matches: the value and the
 /// variable's name, under a key that counts up (the engine's matched data
 /// keeps only a rule's first match).
@@ -673,7 +720,8 @@ fn run_case(root: &Path, suite: &str, file: &str, case: &Case, tally: &mut Tally
         return;
     }
     let started = Instant::now();
-    let outcome = catch_unwind(AssertUnwindSafe(|| check(case, &rules)));
+    let tests = root.join(suite).join("test");
+    let outcome = catch_unwind(AssertUnwindSafe(|| check(case, &rules, &tests)));
     let elapsed = started.elapsed();
     if elapsed > Duration::from_secs(1) {
         tally.slow.push(format!("{id}: {elapsed:?}"));
@@ -698,9 +746,9 @@ enum Outcome {
     Fail(String),
 }
 
-fn check(case: &Case, rules: &str) -> Outcome {
+fn check(case: &Case, rules: &str, tests: &Path) -> Outcome {
     let expected = &case.expected;
-    let engine = match ModSecurity::from_string(rules) {
+    let engine = match load(rules, tests) {
         Ok(engine) => engine,
         Err(e) if expected.parser_error.is_some() => {
             let _ = e;
@@ -743,7 +791,7 @@ fn check(case: &Case, rules: &str) -> Outcome {
     let want = expected.http_code.unwrap_or(200);
     if got.status != want {
         // What the rules saw, for the report.
-        let seen = ModSecurity::from_string(&probe_rules(rules))
+        let seen = load(&probe_rules(rules), tests)
             .map(|probe| run(&probe, case, rules).debug_log)
             .unwrap_or_default();
         let seen: Vec<&str> = seen
@@ -783,7 +831,7 @@ fn check(case: &Case, rules: &str) -> Outcome {
             let mut log = got.debug_log;
             // Every value the rules looked at.
             if pattern.contains("Target value") {
-                if let Ok(probe) = ModSecurity::from_string(&probe_rules(rules)) {
+                if let Ok(probe) = load(&probe_rules(rules), tests) {
                     log.push_str(&run(&probe, case, rules).debug_log);
                 }
             }

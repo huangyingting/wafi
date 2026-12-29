@@ -760,7 +760,11 @@ fn parse_single_action(input: &str) -> Result<Option<Action>> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let action = match name.as_str() {
-        "proxy" | "pause" | "xmlns" => None,
+        "xmlns" => {
+            check_xmlns(input.split_once(':').map_or("", |(_, v)| v))?;
+            None
+        }
+        "proxy" | "pause" => None,
         _ => Some(parse_action(input)?),
     };
     if let Some(name) = match &action {
@@ -777,6 +781,32 @@ fn parse_single_action(input: &str) -> Result<Option<Action>> {
         );
     }
     Ok(action)
+}
+
+/// An `xmlns:prefix=href` value as v3 checks it at load (`XmlNS::init`): a
+/// name, `=`, and an `http://` href, quoted or not.
+fn check_xmlns(value: &str) -> Result<()> {
+    let error = |message: &str| Err(Error::parse(message.to_string(), "1:1"));
+    let Some((scope, href)) = value.split_once('=') else {
+        return error("XMLS: Bad format, missing equals sign.");
+    };
+    if scope.is_empty() || href.is_empty() {
+        return error("XMLS: XMLNS is invalid. Expecting a name=value format.");
+    }
+    let href = match href.strip_prefix('\'') {
+        Some(inner) if href.len() > 3 => inner
+            .char_indices()
+            .last()
+            .map_or(inner, |(end, _)| &inner[..end]),
+        _ => href,
+    };
+    if !href.starts_with("http://") {
+        return Err(Error::parse(
+            format!("XMLS: Missing xmlns href for prefix: `{href}'."),
+            "1:1",
+        ));
+    }
+    Ok(())
 }
 
 /// `s` without one pair of single quotes around it.
