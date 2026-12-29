@@ -1598,7 +1598,7 @@ mod tests {
                 let n = tls.read(&mut buf).await.unwrap();
                 assert_ne!(n, 0);
                 got += n;
-                if got % (32 * 1024) == 0 {
+                if got.is_multiple_of(32 * 1024) {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             }
