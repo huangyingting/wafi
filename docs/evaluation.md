@@ -29,7 +29,8 @@ Lessons from the 2026-12-29 run:
   like regressions did not reproduce in an A/B on one rig: P4 CPU per
   handshake at 64 clients (595 µs; 400–412 µs before and after), and L1
   stream tails. The A/B alternated the binaries, two rounds each. Confirm
-  a surprise this way before acting on it.
+  a surprise this way before acting on it. `report.py --compare` marks
+  such rows (below).
 - **WebSocket with the WAF blocking.** Once permessage-deflate is agreed,
   Autobahn's compression cases (12.*, 13.*) carry a JSON and an HTML file
   as text messages, which CRS refuses (1008): false positives. Each such case then waits out Autobahn's
@@ -202,6 +203,7 @@ NRIGS=2 scripts/bench/eval/parallel.sh <bin> h2spec tls      # some scenarios on
 RIGS="4 5" scripts/bench/eval/parallel.sh <bin> h2spec tls   # on rigs already held
 DRY=1 NRIGS=4 scripts/bench/eval/parallel.sh -               # the schedule only, no rig touched
 DRY=1 NRIGS=4 DRY_ACTUAL=<run> scripts/bench/eval/parallel.sh -   # ... with a run's real minutes
+python3 scripts/bench/eval/report.py <run> --compare <older run>   # <run>/compare-<older>.md: what changed beyond the rigs' noise
 ```
 
 The rigs are a shared pool: `parallel.sh` leases `NRIGS` (6) with
@@ -236,6 +238,39 @@ in the table's syntax. `STOP=1` deallocates the rigs at the end.
 rig-minutes shared evenly). `DRY_ACTUAL=<run or durations.jsonl>` gives
 the scenarios other minutes than the ones the schedule was made from, as a
 run that does not go to plan.
+
+**Comparing two runs.** `report.py <run> --compare <older run>` writes
+`<run>/compare-<older run's name>.md`. It has every WaFi row of both runs:
+the rig each ran on, the old and new value, the change and a verdict.
+Throughput and CPU rows are also normalised, against nginx in the same row
+(same rig, same scenario) or else against the calibration of the rig each
+run's scenario ran on. A change counts only beyond the noise: for measured
+rows (rates, latencies, CPU, memory, time) the largest spread of one run's
+calibrations (19% for 12-28 and 12-29; `--noise` overrides it), for
+counts (detections, cases, findings) 5% (`--tie`). Changes beyond it get
+one of these verdicts:
+- **WaFi**: WaFi changed;
+- **lone**: worse, but the only such row of its scenario. Confirm it with
+  an A/B on one rig before acting on it;
+- **rig**: another engine in the row moved the same way at least 9/10 as
+  much;
+- **step**: within one step of the SLO ladder;
+- **noise**: within what the reference path itself moved (L1: straight to
+  the mock);
+- **saturated**: a tail or a CPU reading taken with the proxy's CPU 90% busy.
+
+On 12-29 against 12-28 it reaches the conclusions reached by hand in
+proxy-comparison.md:
+- the SLO capacities (HTTP/1.1 and HTTP/2) are a ladder step that HAProxy
+  took too;
+- P4's 64-client handshake CPU is a lone reading (the A/B did not
+  reproduce it);
+- L1's 100-stream TTFT and 1,000-stream gap are noise;
+- P5's memory, O3, O1, C6 and R5 are WaFi's.
+
+A lone row can also be the price of a change in another row: R5's
+flapping-upstream p99 rose because those requests now wait instead of
+failing.
 
 | Scenario | Script | Status |
 | --- | --- | --- |

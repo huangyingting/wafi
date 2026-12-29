@@ -6,11 +6,18 @@ trailed, and a list of every row where it did not lead. Nothing is averaged
 across axes.
 
   report.py <run dir> [--tie 0.05]      (markdown on stdout)
+  report.py <run dir> --compare <older run dir> [--noise <ratio>] [--tie 0.05]
+
+--compare writes <run dir>/compare-<older run's name>.md: every WaFi row of
+both runs, old and new and the change, flagged only beyond the noise between
+rigs (see compare()).
 """
 
 import collections
 import json
+import math
 import pathlib
+import re
 import sys
 import urllib.parse
 import urllib.request
@@ -100,9 +107,16 @@ def load(run, name):
 class Card:
     def __init__(self):
         self.axes = collections.OrderedDict()
+        # By title, for compare(): "resolution" {row label: ratio of one step
+        # of the rate ladder}, "refs" {row label: the reference path's value
+        # the row is measured against}, "saturated" {labels of latency and
+        # CPU rows taken with the proxy's CPU 90% busy or more}.
+        self.meta = {}
 
-    def table(self, axis, title, rows, unit, higher_better, source, note=""):
+    def table(self, axis, title, rows, unit, higher_better, source, note="", resolution=None, refs=None,
+              saturated=None):
         """rows: [(row label, {engine: value or None})]"""
+        self.meta[title] = {"resolution": resolution or {}, "refs": refs or {}, "saturated": saturated or set()}
         code = title.split(" ")[0]
         labels = [f"traffic: {TRAFFIC[code]}"] if code in TRAFFIC else []
         if code in RULES:
@@ -225,8 +239,15 @@ def protx_tables(card, run):
                    "guardsets.jsonl", note)
 
 
-def main():
-    run = pathlib.Path(sys.argv[1])
+def ladder_step(run, name, engine):
+    """The ratio between one rate an engine was tried at and the next (the
+    SLO ladder's step), or None: a capacity is known only to that step."""
+    rates = sorted({r["rate"] for r in load(run, name) if r.get("kind") == "point" and r.get("engine") == engine and r.get("rate")})
+    ratios = sorted(b / a for a, b in zip(rates, rates[1:]))
+    return ratios[len(ratios) // 2] if ratios else None
+
+
+def build(run):
     card = Card()
 
     # 1. Performance
@@ -240,7 +261,9 @@ def main():
     if waf:
         rows.append(("with WAF, CRS PL1 (p99 ≤ 50 ms)", waf))
     if rows:
-        card.table("1. Performance", "P1/P2 SLO capacity on the production mix", rows, "requests/s", True, "slo.jsonl")
+        card.table("1. Performance", "P1/P2 SLO capacity on the production mix", rows, "requests/s", True, "slo.jsonl",
+                   resolution={"plain proxy (p99 ≤ 10 ms)": ladder_step(run, "slo.jsonl", "wafi"),
+                               "with WAF, CRS PL1 (p99 ≤ 50 ms)": ladder_step(run, "slo.jsonl", "wafi-waf")})
     sc = collections.defaultdict(dict)
     eff = collections.defaultdict(dict)
     smt = collections.defaultdict(dict)
@@ -287,7 +310,9 @@ def main():
         if any(k.endswith("+WAF") for k in h2cap):
             rows.append(("with WAF (p99 ≤ 50 ms)", {e: h2cap[e + "+WAF"] for e in ORDER if e + "+WAF" in h2cap}))
         card.table("1. Performance", "P1/P2 SLO capacity over HTTP/2 (the mix's GET requests)", rows,
-                   "requests/s", True, "h2mix.jsonl")
+                   "requests/s", True, "h2mix.jsonl",
+                   resolution={"plain proxy (p99 ≤ 10 ms)": ladder_step(run, "h2mix.jsonl", "wafi"),
+                               "with WAF (p99 ≤ 50 ms)": ladder_step(run, "h2mix.jsonl", "wafi-waf")})
     res = collections.defaultdict(dict)
     for r in load(run, "resume.jsonl"):
         e, n = base(r["engine"]), r["clients"]
@@ -610,7 +635,7 @@ def main():
     # 6. LLM gateway (WaFi only: no other engine here has one)
     llm = load(run, "llm.jsonl")
     if llm:
-        rows = []
+        rows, refs, saturated = [], {}, set()
         for n in sorted({r["streams"] for r in llm}):
             d = next((r for r in llm if r["streams"] == n and r["path"] == "direct"), None)
             g = next((r for r in llm if r["streams"] == n and r["path"] == "gateway"), None)
@@ -621,10 +646,19 @@ def main():
                      (f"{n} streams: token gap p99 added (ms)", {"wafi": add("gap_p99_ms")}),
                      (f"{n} streams: failed through the gateway", {"wafi": g["failed"]}),
                      (f"{n} streams: proxy CPU cores busy", {"wafi": round(g.get("cpu_cores", 0), 2)})]
+            refs[f"{n} streams: TTFT p99 added (ms)"] = d.get("ttft_p99_ms")
+            refs[f"{n} streams: token gap p99 added (ms)"] = d.get("gap_p99_ms")
+            if (g.get("cpu_pct") or 0) >= 90:
+                saturated |= {f"{n} streams: TTFT p99 added (ms)", f"{n} streams: token gap p99 added (ms)",
+                              f"{n} streams: proxy CPU cores busy"}
         card.table("6. LLM gateway", "L1 streamed completions (mock upstream)", rows, "as labelled", False, "llm.jsonl",
-                   "Through the gateway (TLS, API key) against straight to the mock")
+                   "Through the gateway (TLS, API key) against straight to the mock", refs=refs, saturated=saturated)
     protx_tables(card, run)
-    out = card.render()
+    return card
+
+
+def scorecard(run):
+    out = build(run).render()
     # Several rigs (parallel.sh): their calibration and which ran what.
     calib = load(run, "calib.jsonl")
     groups = json.loads((run / "groups.json").read_text()) if (run / "groups.json").exists() else {}
@@ -639,7 +673,197 @@ def main():
             rel = f" ({c['rps'] / best:.0%})" if best else ""
             rigs.append(f"| {c['rig']} | {c['cpu']} | {c['rps']:,}{rel} | {ran} |")
         out += "\n" + "\n".join(rigs) + "\n"
-    print(out)
+    return out
+
+
+def fmt(x):
+    if x is None:
+        return "–"
+    if isinstance(x, (int, float)):
+        return f"{x:,.0f}" if abs(x) >= 100 else f"{x:g}"
+    return str(x)
+
+
+def pct(x):
+    return "–" if x is None else "∞" if math.isinf(x) else f"{x:+.1%}"
+
+
+def change(old, new):
+    """new against old, relative (None when either is not a number)."""
+    if not all(isinstance(v, (int, float)) for v in (old, new)):
+        return None
+    if old == 0:
+        return 0.0 if new == 0 else math.copysign(math.inf, new)
+    return new / old - 1
+
+
+# Measures taken with a clock (rates, latencies, CPU, memory, time): they move
+# with the rig. The rest are counts (detections, cases failed, findings),
+# which a rig does not change.
+def measured(title, label):
+    code = title.split(" ")[0]
+    return code[0] in "PRO" or code == "L1" or any(w in f" {label} " for w in (" ms ", " ms)", "µs", "a second"))
+
+
+def normal_kind(title, label, unit):
+    """"cpu" or "rate" for the rows compare() normalises, else None."""
+    if re.search(r"\bCPU\b", f"{title} {label}") or "cores busy" in label:
+        return "cpu"
+    if unit == "requests/s" or "a second" in label:
+        return "rate"
+    return None
+
+
+def rig_info(run):
+    calib = {c["rig"]: c["rps"] for c in load(run, "calib.jsonl")}
+    groups = json.loads((run / "groups.json").read_text()) if (run / "groups.json").exists() else {}
+    return calib, groups
+
+
+def scenario_of(source):
+    name = source.split(" ")[0].removesuffix(".jsonl")
+    return {"evasion-summary": "evasion"}.get(name, name)
+
+
+def compare(run, old_run):
+    """Every WaFi row of two runs, with the change and a verdict:
+    - throughput and CPU rows are normalised against nginx's value in the same
+      row (the same rig, the same scenario), or else against the calibration
+      of the rig the scenario ran on (calib.jsonl, groups.json);
+    - measured rows are flagged only beyond NOISE, the largest spread of the
+      calibrations between the rigs of one run (--noise overrides it); counts
+      beyond TIE;
+    - "step": within one step of the SLO ladder, the measure's resolution;
+    - "noise": a row measured against a reference path (L1: straight to the
+      mock) moved less than that reference itself did between the runs;
+    - "saturated": a latency tail or CPU taken with the proxy's CPU 90% busy or
+      more in either run: such tails move with any noise, and the CPU is capped;
+    - "rig": another engine in the same row moved the same way at least 9/10
+      as much: the rig (or the suite), not WaFi;
+    - "lone": the only measured row of its scenario worse beyond the noise:
+      one reading, confirm it with an A/B on one rig (docs/evaluation.md);
+    - "WaFi": better or worse, beyond all of these."""
+    new_card, old_card = build(run), build(old_run)
+    new_calib, new_groups = rig_info(run)
+    old_calib, old_groups = rig_info(old_run)
+    spreads = [max(c.values()) / min(c.values()) - 1 for c in (new_calib, old_calib) if len(c) > 1]
+    noise = (float(sys.argv[sys.argv.index("--noise") + 1]) if "--noise" in sys.argv
+             else max(spreads) if spreads else 0.20)
+    old_tables = {t[0]: t for tables in old_card.axes.values() for t in tables}
+    rows_out, only = [], collections.defaultdict(list)
+    for axis, tables in new_card.axes.items():
+        for title, rows, unit, hb, source, note in tables:
+            if "prices.json" in source:
+                continue  # P7 is P1/P2's capacity priced: compared there
+            old_t = old_tables.get(title)
+            old_rows = dict(old_t[1]) if old_t else {}
+            scen = scenario_of(source)
+            rig_o, rig_n = old_groups.get(scen), new_groups.get(scen)
+            meta_n, meta_o = new_card.meta[title], old_card.meta.get(title, {"resolution": {}, "refs": {}, "saturated": set()})
+            refs = [(meta_o["refs"].get(label), meta_n["refs"].get(label)) for label in meta_n["refs"]]
+            ref_move = max((abs(b - a) for a, b in refs if a is not None and b is not None), default=None)
+            table_rows = []
+            for label, vals in rows:
+                o, n = old_rows.get(label, {}).get("wafi"), vals.get("wafi")
+                chg = change(o, n)
+                if chg is None:
+                    if isinstance(n, (int, float)) or isinstance(o, (int, float)):
+                        only[(title, "this run" if o is None else "the older run")].append(label)
+                    continue
+                m = measured(title, label)
+                sat = label in meta_n["saturated"] | meta_o["saturated"]
+                # A saturated proxy's CPU is capped by the machine: not normalised.
+                kind = normal_kind(title, label, unit) if m and not sat else None
+                nchg, basis = None, None
+                if kind:
+                    on, nn = old_rows.get(label, {}).get("nginx"), vals.get("nginx")
+                    if all(isinstance(v, (int, float)) and v for v in (on, nn)) and o:
+                        nchg, basis = (n / nn) / (o / on) - 1, "nginx"
+                    elif rig_o in old_calib and rig_n in new_calib and o:
+                        k = new_calib[rig_n] / old_calib[rig_o]
+                        nchg, basis = ((n / k) if kind == "rate" else (n * k)) / o - 1, "calibration"
+                eff = nchg if nchg is not None else chg
+                better = eff != 0 and ((eff > 0) == hb)
+                movers = []
+                for e, v in vals.items():
+                    c = change(old_rows.get(label, {}).get(e), v)
+                    if e != "wafi" and c is not None and chg and c * chg > 0 and abs(c) >= 0.9 * abs(chg):
+                        movers.append(f"{e} {pct(c)}")
+                step = [r for r in (meta_o["resolution"].get(label), meta_n["resolution"].get(label)) if r]
+                why = []
+                if abs(eff) <= (noise if m else TIE):
+                    verdict = ""
+                elif step and o > 0 and n > 0 and max(o, n) / min(o, n) <= max(step) * 1.01:
+                    verdict = "step"
+                    why.append(f"one step of the SLO ladder (×{max(step):.2f})")
+                elif ref_move is not None and label in meta_n["refs"] and abs(n - o) <= ref_move:
+                    verdict = "noise"
+                    why.append(f"the reference path itself moved up to {ref_move:.2f} between the runs")
+                elif sat:
+                    verdict = "saturated"
+                    why.append("the proxy's CPU was 90% busy or more")
+                elif movers:
+                    verdict = "rig"
+                else:
+                    verdict = "WaFi"
+                if movers:
+                    why.append("moved as much: " + ", ".join(movers))
+                table_rows.append(dict(scenario=scen, title=title, label=label, old=o, new=n, chg=chg, nchg=nchg,
+                                       basis=basis, verdict=verdict, better=better, measured=m, why=why,
+                                       rigs=(rig_o, rig_n)))
+            rows_out += table_rows
+    for scen in {r["scenario"] for r in rows_out}:
+        rows = [r for r in rows_out if r["scenario"] == scen and r["measured"]]
+        worse = [r for r in rows if r["verdict"] == "WaFi" and not r["better"]]
+        if len(worse) == 1 and len(rows) > 1:
+            worse[0]["verdict"] = "lone"
+            worse[0]["why"].append("no other row of the scenario is worse beyond the noise")
+
+    def line(r):
+        rigs = " → ".join("?" if x is None else str(x) for x in r["rigs"])
+        norm = f"{pct(r['nchg'])} ({r['basis']})" if r["nchg"] is not None else ""
+        verdict = r["verdict"] + ((" better" if r["better"] else " worse") if r["verdict"] in ("WaFi", "lone") else "")
+        return (f"| {r['title']} | {r['label']} | {rigs} | {fmt(r['old'])} | {fmt(r['new'])} | {pct(r['chg'])} | {norm} "
+                f"| {verdict} | {'; '.join(r['why'])} |")
+
+    head = "| table | row | rig | old | new | change | normalised | verdict | why |\n| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |"
+    cal = lambda c: ", ".join(f"rig {r} {v:,}" for r, v in sorted(c.items())) or "none"
+    out = [f"# WaFi in {run.resolve().name} against {old_run.resolve().name}", "",
+           f"Noise between rigs: **{noise:.1%}** (the largest spread of one run's nginx calibrations; "
+           f"older run: {cal(old_calib)}; this run: {cal(new_calib)}). Measured rows (rates, latencies, CPU, "
+           f"memory, time) are flagged only beyond it, counted rows (detections, cases, findings) beyond {TIE:.0%}. "
+           "Throughput and CPU rows are also normalised: against nginx in the same row (same rig, same scenario), "
+           "or else against the calibration of the rig each run's scenario ran on. Verdicts:",
+           "- **WaFi**: WaFi changed, better or worse;",
+           "- **lone**: worse beyond the noise but the only such row of its scenario: one reading, "
+           "confirm it with an A/B on one rig before acting on it (docs/evaluation.md);",
+           "- **saturated**: a latency tail or CPU taken with the proxy's CPU 90% busy or more (tails move with "
+           "any noise; the CPU is capped, so it is not normalised);",
+           "- **rig**: another engine in the row moved the same way at least 9/10 as much: the rig (or the suite);",
+           "- **step**: within one step of the SLO ladder, the measure's resolution;",
+           "- **noise**: within the movement of the reference path the row is measured against;",
+           "- blank: within the noise.", ""]
+    for name, pick in (("WaFi changed", lambda r: r["verdict"] == "WaFi"),
+                       ("Lone readings: confirm with an A/B on one rig", lambda r: r["verdict"] == "lone"),
+                       ("Beyond the noise, but not WaFi's doing: the rig, a step of the ladder, the reference, saturation",
+                        lambda r: r["verdict"] in ("rig", "step", "noise", "saturated"))):
+        got = [r for r in rows_out if pick(r)]
+        out += [f"## {name} ({len(got)})", ""] + ([head] + [line(r) for r in got] if got else ["(none)"]) + [""]
+    out += [f"## Every WaFi row in both runs ({len(rows_out)})", "", head] + [line(r) for r in rows_out] + [""]
+    if only:
+        out += ["## Rows in one run only", ""] + [f"- {t}, {side} only: {', '.join(ls)}" for (t, side), ls in only.items()] + [""]
+    return "\n".join(out)
+
+
+def main():
+    run = pathlib.Path(sys.argv[1])
+    if "--compare" in sys.argv:
+        old = pathlib.Path(sys.argv[sys.argv.index("--compare") + 1])
+        path = run / f"compare-{old.resolve().name}.md"
+        path.write_text(compare(run, old))
+        print(path)
+    else:
+        print(scorecard(run))
 
 
 main()
