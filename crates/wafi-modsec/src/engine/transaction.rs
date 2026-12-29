@@ -29,7 +29,7 @@ use crate::parser::{Action, DataAction, DisruptiveAction, OperatorSpec, Variable
 use crate::transformations::TransformationPipeline;
 use crate::variables::{
     since_epoch, Collection, MutableCollection, RequestData, ResolvedName, ResponseData,
-    RuleContext, TransactionVars, TxCollection, VariableResolver, CAPTURE_KEYS,
+    RuleContext, TransactionVars, TxCollection, VariableResolver,
 };
 
 // Content-Type helpers: moved to wafi-inspect with the request model.
@@ -1374,18 +1374,19 @@ impl Transaction {
                 // Every other action waits for the whole chain. A continuation
                 // link has no id; its effects belong to the chain's starter.
                 for (n, m) in matches.drain(..).enumerate() {
-                    // What the match hit, for TX:0.
+                    // What the match hit, for TX:0: its text, or (`Some(None)`)
+                    // the value the match leaves last in `matched_vars`.
                     let mut whole = None;
                     if let Some(var) = m.matched_variable {
                         // The record keeps the first match's portion; TX:0
                         // takes the text, a copy only of one the record keeps.
                         let (portion, hit) = match (var.portion, capture) {
                             (portion, false) => (portion, None),
-                            (Portion::Value, true) => (Portion::Value, Some(var.value.clone())),
+                            (Portion::Value, true) => (Portion::Value, Some(None)),
                             (Portion::Part(part), true) if n == 0 => {
-                                (Portion::Part(part.clone()), Some(part))
+                                (Portion::Part(part.clone()), Some(Some(part)))
                             }
-                            (Portion::Part(part), true) => (Portion::None, Some(part)),
+                            (Portion::Part(part), true) => (Portion::None, Some(Some(part))),
                             (Portion::None, true) => (Portion::None, None),
                         };
                         whole = hit;
@@ -1432,9 +1433,14 @@ impl Transaction {
                         self.matched_vars.push((var.name, var.value));
                     }
                     // TX:0 (the whole match) and TX:1..TX:9, before any setvar
-                    // reads `%{tx.N}`.
+                    // reads `%{tx.N}` (`TxCollection::store_captures`).
                     if capture {
-                        self.store_captures(whole, &m.captures);
+                        let whole = match &whole {
+                            Some(Some(part)) => Some(part.as_str()),
+                            Some(None) => self.matched_vars.last().map(|(_, value)| value.as_str()),
+                            None => None,
+                        };
+                        self.tx.store_captures(whole, &m.captures);
                     }
                     if !on_match.setvar_ops.is_empty() {
                         // `%{rule.*}` in a setvar names this rule.
@@ -2423,29 +2429,6 @@ impl Transaction {
                 .map(|(_, v)| v)
                 .unwrap_or_default(),
         )
-    }
-
-    /// Publish the captures of a `capture` rule as `TX:0`..`TX:9`.
-    ///
-    /// `whole` is the text the operator matched (TX:0); `groups` are the regex
-    /// groups, in order (TX:1...). Slots the match did not fill are removed so
-    /// a stale value from an earlier rule cannot be read.
-    ///
-    /// Clearing all ten slots first is deliberate, and differs from
-    /// libmodsecurity v3: there each capture is stored on its own and nothing
-    /// is removed (`operators/rx.cc:104-113`), so a higher slot written by an
-    /// earlier rule survives a match that did not fill it. A rule that reads
-    /// `%{tx.3}` after a match with two groups then sees the old value. No
-    /// ruleset should depend on a leftover like that, so the stale read is
-    /// closed here.
-    fn store_captures(&mut self, whole: Option<String>, groups: &[String]) {
-        self.tx.delete_captures();
-        if let Some(w) = whole {
-            self.tx.set(CAPTURE_KEYS[0].to_owned(), w);
-        }
-        for (i, g) in groups.iter().take(9).enumerate() {
-            self.tx.set(CAPTURE_KEYS[i + 1].to_owned(), g.clone());
-        }
     }
 
     /// v3's actions after a full match that this engine keeps on the

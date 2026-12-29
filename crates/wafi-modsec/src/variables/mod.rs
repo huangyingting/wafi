@@ -26,4 +26,3 @@ pub use resolver::{
 };
 pub use response::ResponseData;
 pub use tx::TxCollection;
-pub(crate) use tx::CAPTURE_KEYS;

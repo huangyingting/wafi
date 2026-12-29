@@ -266,6 +266,18 @@ impl HashMapCollection {
         }
     }
 
+    /// [`delete`](Self::delete), giving back the key and its first value
+    /// for the caller to write over.
+    pub fn remove(&mut self, key: &str) -> Option<(String, String)> {
+        let (key, values) = self.data.shift_remove_entry(key)?;
+        self.php_keys -= usize::from(crate::model::may_have_php_name(&key));
+        let value = match values {
+            MemberValues::One(value) => value,
+            MemberValues::Many(mut values) => values.swap_remove(0),
+        };
+        Some((key, value))
+    }
+
     /// Every `(key, value)` pair in insertion order (`Collection::all`).
     pub fn all(&self) -> Vec<(&str, &str)> {
         self.iter().collect()

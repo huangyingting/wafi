@@ -33,7 +33,7 @@ pub struct TxCollection {
 }
 
 /// The keys of the capture slots `TX:0`..`TX:9`.
-pub(crate) const CAPTURE_KEYS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const CAPTURE_KEYS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 /// The bit of the capture slot a lowercased key names, if it names one.
 #[inline]
@@ -92,14 +92,50 @@ impl TxCollection {
         self.capture_slots = capture_slots;
     }
 
-    /// Delete the capture slots `0`..`9`. Hardly any of the ten is ever
-    /// held, so only those that may be are looked up.
-    pub(crate) fn delete_captures(&mut self) {
+    /// Publish the captures of a `capture` rule as `TX:0`..`TX:9`.
+    ///
+    /// `whole` is the text the operator matched (TX:0); `groups` are the regex
+    /// groups, in order (TX:1..., nine at most). Slots the match did not fill
+    /// are removed so a stale value from an earlier rule cannot be read.
+    ///
+    /// Clearing all ten slots first is deliberate, and differs from
+    /// libmodsecurity v3: there each capture is stored on its own and nothing
+    /// is removed (`operators/rx.cc:104-113`), so a higher slot written by an
+    /// earlier rule survives a match that did not fill it. A rule that reads
+    /// `%{tx.3}` after a match with two groups then sees the old value. No
+    /// ruleset should depend on a leftover like that, so the stale read is
+    /// closed here.
+    ///
+    /// The slots go as a `delete` and a `set` of each would put them. Hardly
+    /// any of the ten is ever held, so only those that may be are looked up,
+    /// and the key and text of one that was are written over rather than
+    /// freed and made again: a rule that captures after another allocates
+    /// nothing for them.
+    pub(crate) fn store_captures(&mut self, whole: Option<&str>, groups: &[String]) {
+        let mut spare: [Option<(String, String)>; 10] = Default::default();
         let mut held = self.capture_slots;
         while held != 0 {
             let slot = held.trailing_zeros() as usize;
             held &= held - 1;
-            self.delete(CAPTURE_KEYS[slot]);
+            let key = CAPTURE_KEYS[slot];
+            if let Some(position) = self.shared_position(key) {
+                self.change(position, Change::Deleted);
+            }
+            spare[slot] = self.data.remove(key);
+        }
+        self.capture_slots = 0;
+        let groups = groups.iter().take(9).map(String::as_str);
+        let texts = whole
+            .into_iter()
+            .map(|text| (0, text))
+            .chain((1..).zip(groups));
+        for (slot, text) in texts {
+            let (key, mut value) = spare[slot]
+                .take()
+                .unwrap_or_else(|| (CAPTURE_KEYS[slot].to_owned(), String::new()));
+            value.clear();
+            value.push_str(text);
+            self.set_lowered(Cow::Owned(key), value);
         }
     }
 
@@ -400,6 +436,51 @@ mod tests {
     }
 
     #[test]
+    fn stored_captures_read_like_captures_deleted_and_set() {
+        // The reference: what v3 does, every slot deleted, then set.
+        fn reference(tx: &mut TxCollection, whole: Option<&str>, groups: &[String]) {
+            for key in CAPTURE_KEYS {
+                tx.delete(key);
+            }
+            if let Some(whole) = whole {
+                tx.set("0".into(), whole.into());
+            }
+            for (i, group) in groups.iter().take(9).enumerate() {
+                tx.set(CAPTURE_KEYS[i + 1].into(), group.clone());
+            }
+        }
+        let groups: Vec<String> = (1..=11).map(|n| "g".repeat(n)).collect();
+        type Step = fn(&mut TxCollection);
+        let steps: [(Option<&str>, usize, Step); 6] = [
+            (Some("whole"), 2, |tx| tx.set("after".into(), "x".into())),
+            (Some("a much longer whole match"), 0, |_| {}),
+            (None, 11, |tx| tx.increment("3", 1)),
+            (Some("w"), 1, |tx| tx.delete("0")),
+            (None, 0, |tx| tx.set("1".into(), "set".into())),
+            (Some(""), 3, |_| {}),
+        ];
+        let mut prepared = TxCollection::new();
+        prepared.set("2".into(), "shared".into());
+        prepared.set("a".into(), "1".into());
+        let (variables, capture_slots) = prepared.into_shared();
+        for share in [false, true] {
+            let (mut stored, mut deleted) = (TxCollection::new(), TxCollection::new());
+            if share {
+                stored.share(&variables, capture_slots);
+                deleted.share(&variables, capture_slots);
+            }
+            for (number, (whole, n, step)) in steps.iter().enumerate() {
+                stored.store_captures(*whole, &groups[..*n]);
+                reference(&mut deleted, *whole, &groups[..*n]);
+                assert_eq!(stored.all(), deleted.all(), "share {share}, step {number}");
+                step(&mut stored);
+                step(&mut deleted);
+                assert_eq!(stored.all(), deleted.all(), "share {share}, step {number}");
+            }
+        }
+    }
+
+    #[test]
     fn only_the_capture_slots_that_are_held_are_deleted() {
         let mut prepared = TxCollection::new();
         prepared.set("1".into(), "shared".into());
@@ -412,12 +493,12 @@ mod tests {
         tx.increment("3", 2);
         tx.delete("3");
         assert_eq!(tx.capture_slots, 0b10_0000_0011);
-        tx.delete_captures();
+        tx.store_captures(None, &[]);
         assert_eq!(tx.capture_slots, 0);
         assert_eq!(tx.all(), [("10", "no slot")]);
         // A slot set again is found again.
         tx.set("1".into(), "again".into());
-        tx.delete_captures();
+        tx.store_captures(None, &[]);
         assert_eq!(tx.all(), [("10", "no slot")]);
         // Nothing is held after a clear.
         tx.set("2".into(), "two".into());
