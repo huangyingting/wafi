@@ -217,7 +217,8 @@ Behaviour that changed when h1 and h2 moved onto the shared rules
   cookies, `TE`, and field count and section size at and over the limits.
   Every version must give the same accept or refuse and, when it accepts,
   the same `Request`.
-- L3: h2spec, h3spec, Autobahn (WebSocket), smuggle.py, smuggler, HTTP
+- L3: h2spec, h3spec, Autobahn (WebSocket), smuggle.py (HTTP/1.1, and
+  the same 19 downgrade probes over HTTP/2 and HTTP/3), smuggler, HTTP
   Garden (docs/evaluation.md C1–C8), and the gateway tests.
 - Performance: instructions per request on the build VM and the rig
   scenarios (docs/proxy-comparison.md) before and after.

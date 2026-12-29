@@ -79,6 +79,58 @@ sample_stats() { # samples file, first and last second to average
           u / n, s / n, q / n, 100 - i / n, peak }' "$1"
 }
 
+# The -h3 variants of the engines that serve HTTP/3 (C6, and the HTTP/3
+# probes of C2/C3): wafi-h3 (`http3 = true`), haproxy-h3 (Ubuntu's HAProxy
+# 2.8 with `limited-quic`) and envoy-h3 (a QUIC listener beside the TCP one).
+# Caddy serves HTTP/3 as it is.
+h3_variants() {
+ssh "$PROXY" "sudo bash -s" <<'EOF'
+set -e
+cd /etc/bench
+sed 's|^\[tls\]$|http3 = true\n[tls]|' wafi.toml > wafi-h3.toml
+wafi-gateway check --config wafi-h3.toml > /dev/null
+awk '/^global$/ { print; print "  limited-quic"; next }
+     /^  bind :443 / { print; print "  bind quic4@:443 ssl crt /etc/bench/both.pem alpn h3 ssl-min-ver TLSv1.3"; print "  http-response set-header alt-svc \"h3=\\\":443\\\";ma=60\""; next }
+     { print }' haproxy.cfg > haproxy-h3.cfg
+haproxy -c -f /etc/bench/haproxy-h3.cfg > /dev/null
+mkdir -p ext
+printf '#!/bin/sh\nexec haproxy -D -f /etc/bench/haproxy-h3.cfg\n' > ext/haproxy-h3.start
+chmod +x ext/haproxy-h3.start
+up=$(sed -n 's|.*socket_address: { address: \([0-9.]*\), port_value: \([0-9]*\) }.*|\1:\2|p' envoy.yaml | tail -1)
+cat > /tmp/envoy-h3-listener.yaml <<YAML
+  - address: { socket_address: { protocol: UDP, address: 0.0.0.0, port_value: 443 } }
+    udp_listener_config: { quic_options: {}, downstream_socket_config: { prefer_gro: true } }
+    filter_chains:
+    - transport_socket:
+        name: envoy.transport_sockets.quic
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport
+          downstream_tls_context:
+            common_tls_context:
+              tls_certificates:
+              - certificate_chain: { filename: /etc/bench/cert.pem }
+                private_key: { filename: /etc/bench/key.pem }
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: h3
+          codec_type: HTTP3
+          http3_protocol_options: {}
+          route_config:
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes: [{ match: { prefix: "/" }, route: { cluster: up } }]
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router }
+YAML
+awk '/^  clusters:$/ { while ((getline line < "/tmp/envoy-h3-listener.yaml") > 0) print line } { print }' envoy.yaml > envoy-h3.yaml
+envoy --mode validate -c /etc/bench/envoy-h3.yaml > /dev/null
+EOF
+}
+
 # The engines with a WAF, and without.
 WAF_ENGINES=(wafi-waf nginx-waf envoy-waf caddy-waf)
 PLAIN_ENGINES=(wafi nginx haproxy envoy caddy)

@@ -7,6 +7,10 @@
 # normalised, pipelined, forwarded-raw, forwarded-ambiguous, or desync: a
 # smuggling vulnerability).
 #
+# The HTTP/2 and HTTP/3 probes (smuggle.py) go to every engine; HTTP/3 is
+# answered by caddy and the -h3 variants (env.sh h3_variants: wafi-h3,
+# haproxy-h3, envoy-h3), and skipped where QUIC is not.
+#
 #   [RIG=7] [OUT=dir] smuggle.sh [engine...]   (default: every plain engine)
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
@@ -14,10 +18,13 @@ ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 rig_up
 push_client
+case " ${ENGINES[*]} " in
+  *-h3\ *) h3_variants || { echo "could not make the -h3 variants" >&2; exit 1; } ;;
+esac
 REC_DIR=$(ssh -n "$BACKEND" 'mktemp -d /tmp/bench-rec.XXXXXXXXXX')
 [[ "$REC_DIR" =~ ^/tmp/bench-rec\.[a-zA-Z0-9]+$ ]] || { echo "unexpected backend temp dir: $REC_DIR" >&2; exit 1; }
 scp -q "$EVAL/recorder.py" "$BACKEND:$REC_DIR/recorder.py"
-ssh -n "$CLIENT" 'python3 -c "import h2" 2> /dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-h2' > /dev/null
+ssh -n "$CLIENT" 'python3 -c "import h2, aioquic, pylsqpack" 2> /dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-h2 python3-aioquic python3-pylsqpack' > /dev/null
 restore() {
   local cleanup_cmd
   printf -v cleanup_cmd 'sudo systemctl stop bench-recorder 2> /dev/null || true; rm -rf -- %q; sudo systemctl start nginx' "$REC_DIR"

@@ -30,53 +30,7 @@ fi
 rig_up
 trap 'ssh -n "$PROXY" "sudo bench-proxy stop < /dev/null" > /dev/null 2>&1' EXIT
 
-# The -h3 variants.
-ssh "$PROXY" "sudo bash -s" <<'EOF'
-set -e
-cd /etc/bench
-sed 's|^\[tls\]$|http3 = true\n[tls]|' wafi.toml > wafi-h3.toml
-wafi-gateway check --config wafi-h3.toml > /dev/null
-awk '/^global$/ { print; print "  limited-quic"; next }
-     /^  bind :443 / { print; print "  bind quic4@:443 ssl crt /etc/bench/both.pem alpn h3 ssl-min-ver TLSv1.3"; print "  http-response set-header alt-svc \"h3=\\\":443\\\";ma=60\""; next }
-     { print }' haproxy.cfg > haproxy-h3.cfg
-haproxy -c -f /etc/bench/haproxy-h3.cfg > /dev/null
-mkdir -p ext
-printf '#!/bin/sh\nexec haproxy -D -f /etc/bench/haproxy-h3.cfg\n' > ext/haproxy-h3.start
-chmod +x ext/haproxy-h3.start
-up=$(sed -n 's|.*socket_address: { address: \([0-9.]*\), port_value: \([0-9]*\) }.*|\1:\2|p' envoy.yaml | tail -1)
-cat > /tmp/envoy-h3-listener.yaml <<YAML
-  - address: { socket_address: { protocol: UDP, address: 0.0.0.0, port_value: 443 } }
-    udp_listener_config: { quic_options: {}, downstream_socket_config: { prefer_gro: true } }
-    filter_chains:
-    - transport_socket:
-        name: envoy.transport_sockets.quic
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.transport_sockets.quic.v3.QuicDownstreamTransport
-          downstream_tls_context:
-            common_tls_context:
-              tls_certificates:
-              - certificate_chain: { filename: /etc/bench/cert.pem }
-                private_key: { filename: /etc/bench/key.pem }
-      filters:
-      - name: envoy.filters.network.http_connection_manager
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-          stat_prefix: h3
-          codec_type: HTTP3
-          http3_protocol_options: {}
-          route_config:
-            virtual_hosts:
-            - name: all
-              domains: ["*"]
-              routes: [{ match: { prefix: "/" }, route: { cluster: up } }]
-          http_filters:
-          - name: envoy.filters.http.router
-            typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router }
-YAML
-awk '/^  clusters:$/ { while ((getline line < "/tmp/envoy-h3-listener.yaml") > 0) print line } { print }' envoy.yaml > envoy-h3.yaml
-envoy --mode validate -c /etc/bench/envoy-h3.yaml > /dev/null
-EOF
-[ $? -eq 0 ] || { echo "could not make the -h3 variants" >&2; exit 1; }
+h3_variants || { echo "could not make the -h3 variants" >&2; exit 1; }
 
 # By name (bench.test, the certificate's), as a browser would: Envoy's QUIC
 # refuses an IP address as the server name.

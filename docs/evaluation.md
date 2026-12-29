@@ -120,7 +120,7 @@ HTTP/2, so engines see identical sequences.
 | ID | Scenario | Metric |
 | --- | --- | --- |
 | C1 | h2spec (HTTP/2, RFC 9113 and HPACK) | conformance cases passed |
-| C2 | Request smuggling: CL.TE, TE.CL, TE.TE with obfuscated Transfer-Encoding, H2.CL and H2.TE downgrades, CRLF injection (smuggler and custom probes against an echo backend that records raw requests) | probes the proxy forwards ambiguously (should be 0) |
+| C2 | Request smuggling: CL.TE, TE.CL, TE.TE with obfuscated Transfer-Encoding, HTTP/2 and HTTP/3 downgrades to HTTP/1.1 (the same 19 probes over each: H2.CL/H3.CL, H2.TE/H3.TE, CR, LF and NUL in names, values and pseudo-fields, connection-specific fields, a Host other than :authority), CRLF injection (smuggler and custom probes against an echo backend that records raw requests) | probes the proxy forwards ambiguously (should be 0) |
 | C3 | HTTP/1.1 edge cases: obs-fold, NUL and bare CR in headers, oversized header lines and counts, duplicate Host and Content-Length, absolute-form targets | rejected, normalised, or passed; differences from RFC 9112 |
 | C4 | TLS (testssl.sh) | protocol and cipher grade, known vulnerabilities |
 | C5 | WebSocket conformance: Autobahn\|Testsuite (fuzzingclient) through each proxy to a conforming echo server; WaFi also with every message inspected | cases OK, NON-STRICT, UNIMPLEMENTED, FAILED |
@@ -997,6 +997,39 @@ fails `MAX_PUSH_ID goes down`. WaFi's 18:
   down, an over-long control-stream frame;
 - the draft `quic_transport_parameters` extension alone (0xffa5) is not
   refused with `missing_extension`.
+
+**C6 after WaFi's own HTTP/3 (8db9f2f; 2026-12-29, rig 3, the same
+h3spec).** WaFi fails 1 of 86, the draft-extension case: rustls 0.23's
+QUIC handshake falls back to 0xffa5 whatever the version (rustls#3562,
+#130). The six connection-specific fields are stream errors
+(H3_MESSAGE_ERROR), and the QPACK and control-stream cases connection
+errors. The other engines were not run again.
+
+**C2 over HTTP/2 and HTTP/3 (2026-12-29, rig 3; `smuggle.sh wafi-h3
+caddy haproxy-h3 envoy-h3`).** The 19 downgrade probes of `smuggle.py`,
+each over HTTP/2 (ids 1001–1019) and HTTP/3 (2001–2019), to an HTTP/1.1
+backend. No engine let a hidden request reach the backend (no desync),
+nor forwarded CR, LF, NUL, `transfer-encoding` or another host:
+
+| | WaFi | Caddy | HAProxy | Envoy |
+| --- | ---: | ---: | ---: | ---: |
+| HTTP/2: rejected / normalised | 19 / 0 | 17 / 2 | 18 / 1 | 16 / 3 |
+| HTTP/3: rejected / normalised | 19 / 0 | 15 / 4 | 19 / 0 | 19 / 0 |
+
+- Normalised: the request reached the backend without the construct.
+  Caddy forwards an HTTP/3 body longer than `content-length` (the first 5
+  bytes, then resets the stream: `H3.CL/shorter`, `/shorter-two-frames`)
+  and one with `content-length: 0` (`H3.CL/zero`, answered 200), and a
+  space in `:path` over either version. Envoy forwards the HTTP/2 body
+  longer than `content-length` in two frames and the `content-length: 0`
+  one (and resets). Caddy, HAProxy and Envoy forward an HTTP/2 `host`
+  other than `:authority` (the backend sees the authority).
+- WaFi before the change of this date (h3.rs `StreamAbort`) also rejected
+  all 19 HTTP/3 probes, but answered the five whose body disagrees with
+  `content-length` 502 (the proxy's answer to a failed body) rather than
+  resetting the stream with H3_MESSAGE_ERROR; nothing reached the backend.
+  Now every one is reset 0x10e.
+- HTTP/1.1 probes of the same run, WaFi: rejected 38, normalised 2.
 
 **C7 HTTP Garden (commit `b417e80`; 800 mutated streams, seed 1; origins:
 gunicorn, waitress, aiohttp, uvicorn, nginx, hyper, Go's net/http).** 521 of
