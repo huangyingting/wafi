@@ -92,6 +92,34 @@ Cron (the development machine):
     */5 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME <repo>/scripts/ci/vm-idle.sh
     */2 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME <repo>/scripts/ci/rig-idle.sh
 
+## Profile-guided builds (PGO, BOLT)
+
+`scripts/build/pgo.sh <out> [work dir]` builds wafi-gateway with
+profile-guided optimisation (performance-tuning.md §27: 8–26% less user CPU
+per request on Intel, AMD and Cobalt); `BOLT=1` adds BOLT (`llvm-bolt`,
+`merge-fdata`: Ubuntu's `bolt-20` package, named by `LLVM_BOLT` and
+`MERGE_FDATA`). Release packages: `PGO=1 scripts/package-gateway.sh`.
+
+- It runs where the binary will run: the instrumented binary is trained by
+  `scripts/build/pgo-train.sh` on that machine, so an aarch64 build trains
+  on an Arm VM. `PGO_TARGET` names another target of the same
+  architecture (the release's `x86_64-unknown-linux-musl`).
+- Training needs the CRS regression corpus
+  (`crates/wafi-modsec/test-rules/crs`, from `scripts/crs-conformance.sh`),
+  `python3` with PyYAML, `curl` and `openssl`.
+- Cost on the build VM: the instrumented build as long as a release build
+  (3–7 minutes, by load), 1.5–2.5 minutes of training, the optimised build
+  3 minutes; BOLT adds a release build and another training run.
+- The profile belongs to one commit and one set of flags: a build from
+  another tree warns "hash mismatch" or silently uses less of it. Retrain
+  per release.
+- `PGO_STATUS_DIR=<dir> pgo-train.sh <binary> <unused> <work>` records the
+  status of each corpus request; the same directory for two builds must
+  match line for line (an optimised build changes no verdict).
+- Measuring A/B: `scripts/profile/gw-cpu.sh` (native CPU per request, one
+  CPU) and `scripts/profile/gw-cg.sh` (callgrind instructions and cache
+  misses per request) take any number of binaries and alternate them.
+
 ## Rules that came from using it
 
 - Every worker builds on the build VM; parallel workers get their own

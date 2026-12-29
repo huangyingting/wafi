@@ -1029,3 +1029,156 @@ What it says:
   use.
 - **Copies:** `memcpy` is 3.2k instructions a plain request and 13.5k a
   WAF JSON one, with the second-most L1D and L2 misses on the JSON path.
+
+## 27. Code layout from profiles: PGO, then BOLT (2026-12-29)
+
+§26 found the gateway front-end bound: 46–49 instruction-cache misses per
+1,000 instructions on the HTTP paths, 18–21 with the WAF. Profile-guided
+optimisation (PGO) lets the compiler inline, lay out blocks and split hot
+from cold code by measured counts; BOLT then rearranges the linked binary's
+functions and blocks by a profile of its own. Both change only layout and
+optimisation decisions, never the instruction set: no `target-cpu`, no
+target features, the binary runs on every CPU the plain build runs on.
+Measured on `security/review` at `5062285`.
+
+**The build** (`scripts/build/pgo.sh <out> [work dir]`, docs/build-and-rigs.md):
+an instrumented build (`-Cprofile-generate`), the training run
+(`scripts/build/pgo-train.sh`), `llvm-profdata merge` (rustup's
+`llvm-tools`, rustc's own LLVM), the build with `-Cprofile-use`; with
+`BOLT=1` BOLT on top. Builds pass `--target`, so build scripts and proc
+macros are not instrumented (they would write profiles during the build).
+
+**The training** is the real binary, not a benchmark: the shipped WAF
+configuration (CRS PL1, blocking) and `scripts/profile/security.toml`,
+proxying to a local upstream, once over plain HTTP and once with TLS: every
+request of the CRS regression corpus (5,484, a connection each, twice),
+4,000 keep-alive GETs over HTTP/1.1 and, with TLS, HTTP/2, 400 JSON, form
+and multipart bodies and large answers, then a clean shutdown. 2.5 minutes.
+
+- **Examples cannot train the binary.** `alloc_per_request` was the
+  obvious trainer, but an example builds with the dev-dependencies, whose
+  features change the build of crates the binary shares (base64
+  `simd-unsafe`, memchr `std`, getrandom `std`, smallvec, rcgen `ring`; syn
+  `fold`/`visit` for the proc macros), and with them the `-C metadata` hash
+  of tokio, wafi-core and everything above. Function names differ, so its
+  counts would not apply. Building the shipped binary together with the
+  example would ship dev features. So the training is the binary itself,
+  and the native measurements below use it too.
+- **Checks:** no profile-mismatch warnings in the `-Cprofile-use` build; the
+  binary shrinks (x86-64 37.8 → 33.3 MB, aarch64 30.2 → 27.6 MB: cold code
+  is optimised for size); and every corpus request gets the same status
+  line from the plain, PGO and PGO+BOLT builds, on x86-64 and aarch64, over
+  plain and TLS (`PGO_STATUS_DIR`, 0 of 2 × 5,484 differ).
+- **A harness lesson:** an upstream that wrote the head and body of an
+  answer in two `send`s without `TCP_NODELAY` made every keep-alive request
+  wait 40 ms (Nagle against delayed ACKs), through the gateway or not; one
+  write per answer fixed it.
+
+**Native CPU per request** (`scripts/profile/gw-cpu.sh`): the real binary
+pinned to one CPU (one per-core runtime: `available_parallelism` follows
+the affinity mask), wrk or h2load and an nginx upstream on two other CPUs;
+the gateway's user CPU time per request (`/proc/<pid>/stat`), median of
+three alternating rounds of 10 s, µs (range). System time (loopback, 10–60
+µs) barely moves and is left out.
+
+| Mode | Intel 8370C base → PGO | AMD EPYC 9V74 (Zen 4) | Cobalt 100 (Neoverse N2) |
+| --- | --- | --- | --- |
+| plain | 5.62 → 5.12 (−9%) | 6.01 → 5.53 (−8%) | 11.42 → 8.74 (−23%) |
+| tls (keep-alive) | 7.39 → 6.25 (−15%) | 7.83 → 6.68 (−15%) | 13.54 → 10.62 (−22%) |
+| tls-new (handshake each) | 132.5 → 121.0 (−9%) | 138.1 → 120.7 (−13%) | 148.4 → 132.2 (−11%) |
+| h2 | 8.42 → 7.50 (−11%) | 8.90 → 7.67 (−14%) | 14.08 → 10.36 (−26%) |
+| WAF GET | 65.2 → 54.7 (−16%) | 71.0 → 59.2 (−17%) | 121.0 → 98.6 (−19%) |
+| WAF form | 72.6 → 55.5 (−24%) | 75.3 → 56.0 (−26%) | 122.7 → 99.7 (−19%) |
+| WAF JSON | 132.9 → 105.6 (−21%) | 141.1 → 109.6 (−22%) | 184.7 → 147.0 (−20%) |
+
+The ranges do not overlap in any mode on Intel and AMD; on Cobalt they do
+not either, though one round of its first run shared the machine with a
+build (a second run, below, agrees). AMD ran the x86-64 binaries built and
+trained on the Intel build VM (one x86-64 release); Cobalt its own
+aarch64 build, trained there.
+
+**Under load on the rig** (rig 3, 8370C, 4 vCPUs, `scripts/bench/proxies/run.sh`
+plain and waf, 15 s, two alternating rounds, median requests a second):
+
+| Workload | base | PGO | PGO/base | PGO+BOLT | BOLT/PGO |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| h1 /1k | 100,906 | 108,608 | 1.08 | 105,282 | 0.97 |
+| h1 /16k | 58,794 | 63,066 | 1.07 | 59,380 | 0.94 |
+| tls /1k (new connections) | 11,728 | 12,531 | 1.07 | 12,602 | 1.01 |
+| h2 /1k | 119,444 | 133,276 | 1.12 | 137,912 | 1.03 |
+| WAF get | 85,541 | 97,376 | 1.14 | 99,192 | 1.02 |
+| WAF form | 64,846 | 78,296 | 1.21 | 85,750 | 1.10 |
+| WAF json | 61,469 | 75,850 | 1.23 | 84,232 | 1.11 |
+| WAF json_2k | 44,510 | 56,328 | 1.27 | 59,730 | 1.06 |
+| WAF multipart | 56,213 | 70,861 | 1.26 | 71,296 | 1.01 |
+| WAF sqli | 90,402 | 108,120 | 1.20 | 112,406 | 1.04 |
+| WAF xss | 67,204 | 78,913 | 1.17 | 87,509 | 1.11 |
+
+The proxy's CPU is saturated in every case, so throughput is CPU per
+request. The two rounds of the plain HTTP/1.1 workloads spread by ±4–10%:
+PGO's gain there is about the spread, BOLT's loss is within it.
+
+**The mechanism** (`scripts/profile/gw-cg.sh`: callgrind with §26's Ice
+Lake cache model, the real binary on one CPU, a warm-up, then 3,000 plain
+or 1,000 WAF GET keep-alive requests, every thread):
+
+| | Instructions | L1I misses | per 1k instr. | L1D misses |
+| --- | ---: | ---: | ---: | ---: |
+| plain, base | 39,095 | 1,914 | 48.9 | 297 |
+| plain, PGO | 34,997 | 1,586 | 45.3 | 438 |
+| plain, PGO+BOLT | 34,798 | 1,459 | 41.9 | 451 |
+| WAF GET, base | 405,991 | 7,783 | 19.2 | 7,336 |
+| WAF GET, PGO | 354,568 | 6,066 | 17.1 | 7,288 |
+| WAF GET, PGO+BOLT | 354,426 | 5,274 | 14.9 | 7,279 |
+
+PGO executes 10–13% fewer instructions and misses the instruction cache
+17–22% less; BOLT keeps
+the instructions and removes another 8–13% of the misses (hot blocks
+packed together, cold blocks out of line). The plain path stays front-end
+bound (42 misses per 1,000): its code still spans far more than 32 KB.
+
+**BOLT on top of PGO** (`BOLT=1`: `llvm-bolt` 20 in instrumentation mode,
+because Azure VMs expose no LBR or hardware counters to sample; the PGO
+build linked with `--emit-relocs` and symbols, same `.text`; the same
+training; ext-TSP block order, `cdsort` function order, hot/cold
+splitting, identical-code folding). Native user CPU per request, PGO →
+PGO+BOLT, median of three alternating rounds:
+
+| Mode | Intel 8370C | AMD EPYC 9V74 | Cobalt 100 |
+| --- | --- | --- | --- |
+| plain | 5.45 → 5.32 (−2%, ranges overlap) | 5.75 → 5.66 (−2%, overlap) | 8.83 → 8.24 (−7%) |
+| tls | 6.42 → 6.44 (0%) | 6.90 → 6.64 (−4%, overlap) | 10.66 → 9.77 (−8%) |
+| tls-new | not measured | 122.4 → 118.3 (−3%, overlap) | 132.1 → 123.4 (−7%, overlap) |
+| h2 | 7.62 → 7.57 (−1%, overlap) | 7.99 → 7.77 (−3%) | 10.66 → 9.65 (−10%, overlap) |
+| WAF GET | 54.7 → 48.4 (−11%) | 59.6 → 55.5 (−7%) | 93.0 → 91.1 (−2%, overlap) |
+| WAF form | 54.5 → 47.1 (−14%) | 57.1 → 50.9 (−11%) | 96.8 → 84.2 (−13%, overlap) |
+| WAF JSON | 105.7 → 98.4 (−7%) | 110.5 → 104.0 (−6%) | 136.9 → 129.7 (−5%, overlap) |
+
+BOLT never measured slower outside the noise. It is a confirmed gain on
+the WAF paths on x86-64 (−6 to −14%, and +2 to +11% WAF throughput on
+the rig), and on the HTTP paths on Cobalt. On x86-64 HTTP paths it gains
+nothing measurable. The binary grows (x86-64 33.3 → 42.5 MB stripped):
+BOLT keeps the original text beside the rewritten one. It stays opt-in
+(`BOLT=1`): Alpine, where the static release is built, has no `llvm-bolt`
+package.
+
+**The static (musl) release** (`PGO=1 scripts/package-gateway.sh`;
+`PGO_TARGET=x86_64-unknown-linux-musl` on the build VM), Intel, user µs per
+request, base → PGO: plain 7.31 → 6.38 (−13%), tls 9.04 → 7.42 (−18%), h2
+9.39 → 8.63 (−8%), WAF GET 70.9 → 58.4 (−18%), form 76.0 → 56.4 (−26%), JSON
+168.5 → 123.8 (−27%). The musl binaries spend 13–27% more user CPU than the
+glibc ones at every point (plain build: plain 7.31 against 5.62, WAF JSON
+168.5 against 132.9), most on the copy-heavy WAF JSON path. A likely cause, not yet
+profiled: musl's string functions (`memcpy`, `memmove`, `memchr`) have no
+per-CPU vector variants as glibc's have, and §26 counts 3–14k instructions
+of `memcpy` per request. Worth its own look: the release ships musl.
+
+**Cost:** on the build VM the instrumented build took 3–7 minutes (by
+load), the training 1.5–2.5 minutes, the optimised build 3 minutes; BOLT
+adds a release build with relocations (3 minutes) and a second training
+run; 11 minutes in all for musl PGO, against one release build.
+
+**Not done:** `wafi-edge` (another binary with other features: it needs its
+own training, which `pgo-train.sh` can do once it takes the binary's
+configuration); BOLT for the release (an `llvm-bolt` outside the Alpine
+container); an aarch64 release package (train on an Arm machine).
