@@ -1136,12 +1136,19 @@ mod tests {
             let _ = sock.read_to_end(&mut answer);
             *seen.lock().unwrap() = answer;
         });
-        let mut tls = accept(&listener, config).await.unwrap();
-        let mut buf = [0; 16];
-        let e = tls.read(&mut buf).await.unwrap_err();
+        // The forged record may arrive with the client's Finished and be
+        // refused while the handshake completes; otherwise the read
+        // refuses it. Either way the peer gets the alert.
+        let e = match accept(&listener, config).await {
+            Err(e) => e,
+            Ok(mut tls) => {
+                let mut buf = [0; 16];
+                let e = tls.read(&mut buf).await.unwrap_err();
+                let _ = tls.shutdown().await;
+                e
+            }
+        };
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
-        let _ = tls.shutdown().await;
-        drop(tls);
         tokio::task::spawn_blocking(move || client.join().unwrap())
             .await
             .unwrap();
@@ -1165,12 +1172,18 @@ mod tests {
             let mut rest = Vec::new();
             let _ = sock.read_to_end(&mut rest);
         });
-        let mut tls = accept(&listener, config).await.unwrap();
-        let mut buf = [0; 16];
-        let e = tls.read(&mut buf).await.unwrap_err();
+        // Refused while the handshake completes (when the record arrives
+        // with the client's Finished) or by the read, without buffering it.
+        let e = match accept(&listener, config).await {
+            Err(e) => e,
+            Ok(mut tls) => {
+                let mut buf = [0; 16];
+                let e = tls.read(&mut buf).await.unwrap_err();
+                assert!(tls.incoming.capacity() <= 64 * 1024);
+                e
+            }
+        };
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
-        assert!(tls.incoming.capacity() <= 64 * 1024);
-        drop(tls);
         tokio::task::spawn_blocking(move || client.join().unwrap())
             .await
             .unwrap();

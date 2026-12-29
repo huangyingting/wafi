@@ -4548,7 +4548,15 @@ mod ws_relay_tests {
         tokio::io::DuplexStream,
         tokio::task::JoinHandle<&'static str>,
     ) {
-        let app = App::new(crate::config::Config::default(), "admin".into()).unwrap();
+        // Inspection and inflation inline: these tests are about the relay's
+        // bounds and framing. The compute pool is the process's, shared by
+        // every test, and refuses a large job while other tests hold it past
+        // its bounds (1013), which is right under load but not what these
+        // check. Offloading is tested in `tests`
+        // (websocket_messages_judged_on_the_waf_threads_as_inline).
+        let mut config = crate::config::Config::default();
+        config.edge.waf_offload_bytes = 0;
+        let app = App::new(config, "admin".into()).unwrap();
         let (client_end, relay_client) = tokio::io::duplex(64 * 1024);
         let (relay_upstream, upstream_end) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(async move {
