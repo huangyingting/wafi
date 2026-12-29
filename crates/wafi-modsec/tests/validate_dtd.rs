@@ -4,8 +4,7 @@
 //! SecParseXmlIntoArgs OnlyArgs) or the DTD cannot be read. A DTD file that
 //! does not exist fails the load.
 
-use std::io::Write as _;
-
+use wafi_common::scratch::Scratch;
 use wafi_modsec::ModSecurity;
 
 const DTD: &str = "<!ELEMENT Envelope (Header?,Body)>\n\
@@ -18,9 +17,9 @@ const DTD: &str = "<!ELEMENT Envelope (Header?,Body)>\n\
 const VALID: &str = "<?xml version=\"1.0\"?>\n<!DOCTYPE Envelope SYSTEM \"SoapEnvelope.dtd\">\n\
     <Envelope>\n  <Body><getInput><id type=\"string\">12</id></getInput></Body>\n</Envelope>";
 
-fn dtd_file(text: &str) -> tempfile::NamedTempFile {
-    let mut file = tempfile::NamedTempFile::new().unwrap();
-    file.write_all(text.as_bytes()).unwrap();
+fn dtd_file(text: &str) -> Scratch {
+    let file = Scratch::file("wafi-modsec-dtd", "dtd");
+    std::fs::write(&file, text).unwrap();
     file
 }
 
