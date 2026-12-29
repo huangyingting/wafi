@@ -13,7 +13,7 @@ docs/build-and-rigs.md); the latest results are in docs/proxy-comparison.md.
 ## Running it
 
 ```bash
-scripts/package-gateway.sh                    # or: cargo build --release -p wafi-gateway
+scripts/package-gateway.sh                    # PGO release; or: cargo build --release -p wafi-gateway (no PGO: compare like with like)
 scripts/bench/proxies/all.sh target/release/wafi-gateway ~/wafi-work/reports/proxies/<run>
 # (one step only, the rigs kept: KEEP=1 all.sh <bin> <out> campaign report)
 ```

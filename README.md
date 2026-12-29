@@ -53,7 +53,8 @@ Documentation: [architecture](docs/architecture.md),
 [gateway guide](docs/gateway.md) — the gateway also runs standalone on any
 Linux VM as a Caddy replacement (automatic HTTPS, WAF, reverse proxy, LLM API
 with API key, OAuth / OpenID Connect and Entra ID auth, and model routing). Release package:
-`scripts/package-gateway.sh`. How its performance was measured and tuned
+`scripts/package-gateway.sh` (static, built with profile-guided optimisation:
+8–27% less CPU a request). How its performance was measured and tuned
 against nginx and Caddy: [performance tuning](docs/performance-tuning.md).
 Which Azure VM sizes to run on, and the CPU instructions each gives WaFi:
 [choosing Azure VM sizes](docs/azure-vm-sizes.md). How the in-house code is
