@@ -759,3 +759,85 @@ from its source's (`t:lowercase` moves the upper-case bits,
 `t:removeWhitespace` drops the whitespace bits) instead of `Profile::of`,
 which needs a constructor in `wafi_inspect::bytes`; `new_text`, copy and
 profile of the 65 new texts together, is 1.1% of the JSON POST.
+
+Sixth round (on the fifth's base): the summaries' pairs. Instruction by
+instruction (callgrind `--dump-instr`), the 160 of a (value, chain) pair
+were mostly the pair's own work: the closure's call and spills, `held`,
+the two column cells, `leaves_profile`, the profile added (48 bytes), the
+entry's marks checked and OR'd; the resolver's walk to the value was about
+12 of them. A list of each variable's values, made once a phase and read
+by every chain after the first, removed the walk and `held`: −6% on the
+JSON POST, and the loop over the list still cost about 85 instructions a
+pair. The pairs had to go, not their overhead:
+- A variable's values are listed, and copied (`ValueCache::copies`), the
+  first time a phase asks for all of them (`ValueCache::list`: its misses
+  across requests or a summary; the summary now gets the variable).
+- A summary walks its chain over all the values together, a
+  transformation at a time (`Stage`: an entry for each value, their
+  profiles added up). A transformation none of the values reacts to, by
+  that sum, is passed over for all of them at once: each value's own
+  walk would pass it over, as its profile is part of the sum. One that
+  some value reacts to takes every value a step as its walk would (the
+  same per-value test, then `ValueCache::step`, sharing the steps the
+  rules' chains take), and is remembered from the stage it was taken
+  from, like a value's steps; when it changed no value it leads back to
+  the same stage. Chains whose transformations the values do not react
+  to reach the same stage (on JSON values without `%`, `+`, `&` or `\`:
+  `t:lowercase`, `t:urlDecodeUni,t:lowercase`,
+  `t:urlDecodeUni,t:htmlEntityDecode,t:lowercase`).
+- A stage keeps its values' marks OR'd for every word of the phase's
+  strings, worked out the first time a summary asks: each chain's group
+  reads its own words of them. So a stage is summed up once for all the
+  chains that reach it.
+- A variable whose values the request does not hold (a body's text made
+  for the visit) is remembered as such (`Listed::Unheld`): its summary is
+  the empty one and no rule is known to miss it, without visiting it
+  again and making the text again. A variable past the cache's room
+  (`MAX_VALUES`, `MAX_COPIES`, `MAX_CELLS` for the stages) is visited and
+  summed up a value at a time, as before.
+
+The values of a variable the request holds do not change while a phase
+runs. The summaries and misses kept by variable already took that, and
+`ValueCache::clear`, called when `@restpath` adds `ARGS_PATH`, forgets
+the lists and stages with them. On the JSON POST, the summaries take
+about 16 stage steps a transaction, 556 value steps at about 90
+instructions each (`stage_step`), where they looked at 1,839 pairs.
+
+The tests: `staged_summaries_are_those_of_each_value_alone` (24 random
+chains of `@pm` rules, 200 rounds of random values; the chains ask in a
+random order, some values are first transformed as a rule does, one
+round in nine holds a value the request does not hold, and the cache is
+started or cleared between rounds, so new values can sit where old ones
+were). Each summary's profile and marks are checked against the values
+transformed each by `TransformationPipeline::apply` and searched on
+their own. It fails if a stage never changes and if the lists outlive
+`clear`. `chains_summed_up_after_restpath_see_the_path_arguments_in_args`
+(`tests/coraza_extensions.rs`) lists ARGS before `@restpath` and asks a
+new chain after it; it fails if the lists outlive `@restpath`.
+
+Instructions per transaction (callgrind, `crs_transaction`,
+`CRS_TX_ITERS=20`, preset, portable, median of three; before is
+e39a495, measured again):
+
+| Request | before | stages | + values not held | |
+| --- | ---: | ---: | ---: | ---: |
+| GET with a query (profile) | 384,849 | 367,095 | 366,974 | −4.6% |
+| 1.8 KB JSON POST (profile) | 1,006,330 | 736,589 | 738,506 | −26.6% |
+| form POST (profile) | 334,231 | 318,755 | 316,395 | −5.3% |
+| blocked SQL injection (profile) | 325,438 | 324,342 | 323,277 | −0.7% |
+| `wc_get` | 371,129 | 367,333 | 367,358 | −1.0% |
+| `wc_form` | 394,699 | 375,448 | 372,594 | −5.6% |
+| `wc_json` | 324,447 | 317,359 | 317,752 | −2.1% |
+| `wc_json_2k` | 766,760 | 614,109 | 618,295 | −19.4% |
+| `wc_multipart` | 434,446 | 420,216 | 420,913 | −3.1% |
+| `wc_sqli` | 370,459 | 367,433 | 366,795 | −1.0% |
+| `wc_xss` | 397,554 | 388,483 | 386,866 | −2.7% |
+
+The third column is within the second's run-to-run range (hash seeds)
+where it is higher. Allocations per transaction are unchanged, except
+`wc_form`, `post_form` and `wc_xss`: three fewer each (174 → 171,
+153 → 150, 213 → 210), the request body's text made once a phase, by the
+listing, rather than by every summary and miss that asked. What is left of the JSON POST: the phase's rule loop
+(`run_rules_from`, 10%), `rules_out_by_values` (12%: the misses' and the
+lists' loops over the values, about 180 calls), `stage_step` (7%), the
+literal search (`mark`, 6%) and the JSON body's parsing.
