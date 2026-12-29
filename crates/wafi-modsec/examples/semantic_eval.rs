@@ -136,6 +136,56 @@ fn is_inspectable_header(lower_name: &str) -> bool {
         )
 }
 
+/// Detect unencoded `&` payload smuggling in a raw query string (e.g.
+/// `q=&&%20id`, `q=&%20net%20user...`, `q=admin'%20&&%20this.password...`)
+/// where standard `application/x-www-form-urlencoded` `&`-splitting would
+/// sever the operator before reaching the semantic engine. Returns the raw
+/// slice starting after the `=` immediately preceding the smuggled `&`,
+/// skipping benign empty query separators like `a=1&&b=2`.
+fn extract_raw_query_smuggle(qs: &str) -> Option<&[u8]> {
+    let bytes = qs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &bytes[i + 1..];
+            let smuggled = if let Some(after_double) = rest.strip_prefix(b"&") {
+                // `&&` followed by ordinary `key=val` is just an empty query parameter separator.
+                !starts_with_query_kv(after_double)
+            } else {
+                matches!(
+                    rest.first(),
+                    Some(b' ' | b'+' | b'/' | b';' | b'|' | b'$' | b'`' | b'(' | b'\'' | b'"')
+                ) || (rest.len() >= 3
+                    && rest[0] == b'%'
+                    && (rest[1..3].eq_ignore_ascii_case(b"20")
+                        || rest[1..3].eq_ignore_ascii_case(b"09")
+                        || rest[1..3].eq_ignore_ascii_case(b"0a")
+                        || rest[1..3].eq_ignore_ascii_case(b"0d")))
+            };
+            if smuggled {
+                let start = bytes[..i]
+                    .iter()
+                    .rposition(|&b| b == b'=')
+                    .map(|eq| eq + 1)
+                    .unwrap_or(0);
+                return Some(&bytes[start..]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn starts_with_query_kv(rest: &[u8]) -> bool {
+    let mut k = 0usize;
+    while k < rest.len()
+        && (rest[k].is_ascii_alphanumeric() || matches!(rest[k], b'_' | b'-' | b'.'))
+    {
+        k += 1;
+    }
+    k > 0 && rest.get(k) == Some(&b'=')
+}
+
 /// Parse an `EvalRecord` with the exact production `wafi_inspect::model::RequestData`
 /// and return all extracted `(surface, key, value, langs)` slices to inspect.
 fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
@@ -220,6 +270,14 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 langs: LanguageSet::ALL,
             });
         }
+    }
+    if let Some(smuggled) = extract_raw_query_smuggle(&req.query_string) {
+        out.push(ExtractedField {
+            surface: Surface::Query,
+            key: "raw_query".to_string(),
+            value: smuggled.to_vec(),
+            langs: LanguageSet::single(Language::Shell).with(Language::NoSql),
+        });
     }
 
     // 3. Parsed body arguments (form, JSON, multipart fields, XML text/attrs, upload filenames)
@@ -512,7 +570,13 @@ fn truncate_snippet(bytes: &[u8], max_chars: usize) -> String {
     clean
 }
 
-fn eval_one(rec: &EvalRecord, engine_all: &Engine, engine_doc: &Engine, stats: &mut EvalStats) {
+fn eval_one(
+    rec: &EvalRecord,
+    engine_all: &Engine,
+    engine_doc: &Engine,
+    engine_smuggle: &Engine,
+    stats: &mut EvalStats,
+) {
     let fields = extract_fields(rec);
     stats.total_records += 1;
     stats.total_fields_inspected += fields.len() as u64;
@@ -535,6 +599,8 @@ fn eval_one(rec: &EvalRecord, engine_all: &Engine, engine_doc: &Engine, stats: &
     for f in &fields {
         let eng = if f.langs == LanguageSet::ALL {
             engine_all
+        } else if f.langs.contains(Language::Shell) {
+            engine_smuggle
         } else {
             engine_doc
         };
@@ -816,8 +882,16 @@ fn run_eval(
         cfg_doc = cfg_doc.with_decode();
     }
 
+    let mut cfg_smuggle = Config::default()
+        .with_min_tier(Tier::Low)
+        .with_languages(LanguageSet::single(Language::Shell).with(Language::NoSql));
+    if use_decode {
+        cfg_smuggle = cfg_smuggle.with_decode();
+    }
+
     let engine_all = Engine::new(cfg_all);
     let engine_doc = Engine::new(cfg_doc);
+    let engine_smuggle = Engine::new(cfg_smuggle);
 
     let start = Instant::now();
     let mut src = LineSource::open(input)?;
@@ -852,7 +926,13 @@ fn run_eval(
                     }
                     for line in &batch {
                         match wafi_common::json::from_str::<EvalRecord>(line) {
-                            Ok(rec) => eval_one(&rec, &engine_all, &engine_doc, &mut local),
+                            Ok(rec) => eval_one(
+                                &rec,
+                                &engine_all,
+                                &engine_doc,
+                                &engine_smuggle,
+                                &mut local,
+                            ),
                             Err(_) => local.parse_errors += 1,
                         }
                     }

@@ -6,6 +6,7 @@
 //! syntactic `relation` (`Start`, `Chained`, `Subshell`, `BraceExpanded`,
 //! `Redirected`).
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use super::lexer::{self, MAX_SUBSHELL_DEPTH, RedirKind, SepKind, TokKind, Token, Word};
@@ -27,17 +28,19 @@ pub(crate) enum CmdRelation {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Redirect {
+pub(crate) struct Redirect<'a> {
     pub kind: RedirKind,
-    pub target: Word,
+    pub target: Word<'a>,
 }
 
+pub(crate) type EnvAssign<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
+
 #[derive(Debug, Clone)]
-pub(crate) struct CommandNode {
+pub(crate) struct CommandNode<'a> {
     pub relation: CmdRelation,
-    pub argv: Vec<Word>,
-    pub redirects: Vec<Redirect>,
-    pub env_assigns: Vec<(Vec<u8>, Vec<u8>)>,
+    pub argv: Vec<Word<'a>>,
+    pub redirects: Vec<Redirect<'a>>,
+    pub env_assigns: Vec<EnvAssign<'a>>,
     pub span: Range<usize>,
     /// True if followed by an explicit shell separator (`;`, `|`, `&&`, `||`, `&`, `\n`) or `)` / `}`.
     pub has_trailing_sep: bool,
@@ -46,13 +49,13 @@ pub(crate) struct CommandNode {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ParsedShell {
-    pub commands: Vec<CommandNode>,
+pub(crate) struct ParsedShell<'a> {
+    pub commands: Vec<CommandNode<'a>>,
     pub over_budget: bool,
 }
 
 /// Check if a word is a shell environment assignment `NAME=VALUE` (POSIX identifier before `=`).
-fn split_env_assign(word: &Word) -> Option<(Vec<u8>, Vec<u8>)> {
+fn split_env_assign<'a>(word: &Word<'a>) -> Option<EnvAssign<'a>> {
     if word.whole_quoted {
         return None;
     }
@@ -67,15 +70,34 @@ fn split_env_assign(word: &Word) -> Option<(Vec<u8>, Vec<u8>)> {
     if !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_') {
         return None;
     }
-    Some((name.to_vec(), word.norm[eq + 1..].to_vec()))
+    match &word.norm {
+        Cow::Borrowed(b) => Some((Cow::Borrowed(&b[..eq]), Cow::Borrowed(&b[eq + 1..]))),
+        Cow::Owned(v) => Some((
+            Cow::Owned(v[..eq].to_vec()),
+            Cow::Owned(v[eq + 1..].to_vec()),
+        )),
+    }
 }
 
 /// Parse `src` (and iteratively any nested command substitutions) into a flat
 /// bounded list of [`CommandNode`]s.
-pub(crate) fn parse(src: &[u8]) -> ParsedShell {
+pub(crate) fn parse<'a>(src: &'a [u8]) -> ParsedShell<'a> {
     let mut out = ParsedShell::default();
-    // Work queue of `(slice, base_offset, initial_relation, depth)`.
-    let mut queue: Vec<(&[u8], usize, CmdRelation, usize)> = vec![(src, 0, CmdRelation::Start, 0)];
+    let mut queue: Vec<(&'a [u8], usize, CmdRelation, usize)> = Vec::new();
+
+    let lexed = lexer::lex(src);
+    if lexed.over_budget {
+        out.over_budget = true;
+    }
+    parse_tokens(
+        src,
+        0,
+        &lexed.tokens,
+        CmdRelation::Start,
+        0,
+        &mut queue,
+        &mut out,
+    );
 
     while let Some((slice, base_off, init_rel, depth)) = queue.pop() {
         if out.commands.len() >= MAX_COMMANDS {
@@ -103,17 +125,19 @@ pub(crate) fn parse(src: &[u8]) -> ParsedShell {
 fn parse_tokens<'a>(
     slice: &'a [u8],
     base_off: usize,
-    tokens: &[Token],
+    tokens: &[Token<'a>],
     init_rel: CmdRelation,
     depth: usize,
     queue: &mut Vec<(&'a [u8], usize, CmdRelation, usize)>,
-    out: &mut ParsedShell,
+    out: &mut ParsedShell<'a>,
 ) {
     let mut rel = init_rel;
-    let mut cur: Option<CommandNode> = None;
+    let mut cur: Option<CommandNode<'a>> = None;
     let mut i = 0usize;
 
-    let flush = |cur: &mut Option<CommandNode>, trailing_sep: bool, out: &mut ParsedShell| {
+    let flush = |cur: &mut Option<CommandNode<'a>>,
+                 trailing_sep: bool,
+                 out: &mut ParsedShell<'a>| {
         if let Some(mut node) = cur.take() {
             node.has_trailing_sep = trailing_sep;
             if (!node.argv.is_empty() || !node.redirects.is_empty() || !node.env_assigns.is_empty())

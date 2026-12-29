@@ -83,6 +83,49 @@ fn decode_body(rec: &EvalRecord) -> Vec<u8> {
     }
 }
 
+fn extract_raw_query_smuggle(qs: &str) -> Option<&[u8]> {
+    let bytes = qs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &bytes[i + 1..];
+            let smuggled = if let Some(after_double) = rest.strip_prefix(b"&") {
+                !starts_with_query_kv(after_double)
+            } else {
+                matches!(
+                    rest.first(),
+                    Some(b' ' | b'+' | b'/' | b';' | b'|' | b'$' | b'`' | b'(' | b'\'' | b'"')
+                ) || (rest.len() >= 3
+                    && rest[0] == b'%'
+                    && (rest[1..3].eq_ignore_ascii_case(b"20")
+                        || rest[1..3].eq_ignore_ascii_case(b"09")
+                        || rest[1..3].eq_ignore_ascii_case(b"0a")
+                        || rest[1..3].eq_ignore_ascii_case(b"0d")))
+            };
+            if smuggled {
+                let start = bytes[..i]
+                    .iter()
+                    .rposition(|&b| b == b'=')
+                    .map(|eq| eq + 1)
+                    .unwrap_or(0);
+                return Some(&bytes[start..]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn starts_with_query_kv(rest: &[u8]) -> bool {
+    let mut k = 0usize;
+    while k < rest.len()
+        && (rest[k].is_ascii_alphanumeric() || matches!(rest[k], b'_' | b'-' | b'.'))
+    {
+        k += 1;
+    }
+    k > 0 && rest.get(k) == Some(&b'=')
+}
+
 fn extract_fields(rec: &EvalRecord, body_bytes: &[u8]) -> Vec<ExtractedField> {
     let mut req = RequestData::new();
     req.set_method(&rec.method);
@@ -152,6 +195,13 @@ fn extract_fields(rec: &EvalRecord, body_bytes: &[u8]) -> Vec<ExtractedField> {
         }
     }
 
+    if let Some(smuggled) = extract_raw_query_smuggle(&req.query_string) {
+        out.push(ExtractedField {
+            value: smuggled.to_vec(),
+            langs: LanguageSet::single(Language::Shell).with(Language::NoSql),
+        });
+    }
+
     let mut had_structured_body = false;
     for (k, v) in req.args_post.iter() {
         had_structured_body = true;
@@ -212,6 +262,7 @@ fn extract_fields(rec: &EvalRecord, body_bytes: &[u8]) -> Vec<ExtractedField> {
 fn eval_semantic(
     engine: &Engine,
     doc_engine: &Engine,
+    smuggle_engine: &Engine,
     rec: &EvalRecord,
     body_bytes: &[u8],
 ) -> (bool, bool) {
@@ -223,6 +274,8 @@ fn eval_semantic(
         }
         let eng = if f.langs == LanguageSet::ALL {
             engine
+        } else if f.langs.contains(Language::Shell) {
+            smuggle_engine
         } else {
             doc_engine
         };
@@ -565,6 +618,11 @@ fn main() {
             .with_decode()
             .with_languages(LanguageSet::single(Language::Xml).with(Language::NoSql)),
     );
+    let smuggle_engine = Engine::new(
+        Config::default()
+            .with_decode()
+            .with_languages(LanguageSet::single(Language::Shell).with(Language::NoSql)),
+    );
     eprintln!(
         "Loaded CRS App ({} rules) + CRS Full ({} rules) in {:.2}s",
         crs_app.rule_count(),
@@ -581,6 +639,7 @@ fn main() {
             let reader_ref = &reader;
             let sem_ref = &sem_engine;
             let doc_ref = &doc_engine;
+            let smuggle_ref = &smuggle_engine;
             let app_ref = &crs_app;
             let full_ref = &crs_full;
             handles.push(s.spawn(move || {
@@ -605,7 +664,8 @@ fn main() {
                         let body_bytes = decode_body(&rec);
 
                         let t0 = Instant::now();
-                        let (sem_m, sem_h) = eval_semantic(sem_ref, doc_ref, &rec, &body_bytes);
+                        let (sem_m, sem_h) =
+                            eval_semantic(sem_ref, doc_ref, smuggle_ref, &rec, &body_bytes);
                         local.sem_cpu_ns += t0.elapsed().as_nanos() as u64;
 
                         let t1 = Instant::now();

@@ -219,6 +219,10 @@ pub trait Analyser: Send + Sync {
     fn maybe_matches(&self, profile: &ByteProfile) -> bool;
     /// Steps 3–4 (analyse + judge): bounded, linear-time, non-recursive.
     fn detect(&self, input: &[u8]) -> Option<Finding>;
+    /// Steps 3–4 reusing an already-computed [`ByteProfile`] for `input`.
+    fn detect_with_profile(&self, input: &[u8], _profile: &ByteProfile) -> Option<Finding> {
+        self.detect(input)
+    }
 }
 
 /// Configuration for the multi-language semantic [`Engine`].
@@ -230,6 +234,10 @@ pub struct Config {
     pub decode: Option<DecodeConfig>,
     /// Whether `*.over_budget` findings are reported (default `true`, fail-closed).
     pub fail_closed_over_budget: bool,
+    /// Optional out-of-band (OAST) callback domains (e.g. `interact.sh`,
+    /// `oastify.com`, `burpcollaborator.net`) flagged as `Tier::High`
+    /// (`ssrf.oast_domain`) by [`Language::Ssrf`]. Empty by default.
+    pub ssrf_oast_domains: Vec<String>,
 }
 
 impl Default for Config {
@@ -239,6 +247,7 @@ impl Default for Config {
             min_tier: Tier::Medium,
             decode: None,
             fail_closed_over_budget: true,
+            ssrf_oast_domains: Vec::new(),
         }
     }
 }
@@ -259,6 +268,20 @@ impl Config {
         self.min_tier = min_tier;
         self
     }
+
+    /// Configure opt-in OAST / external callback domains for SSRF detection.
+    pub fn with_ssrf_oast_domains<I, S>(mut self, domains: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.ssrf_oast_domains = domains
+            .into_iter()
+            .map(|d| d.into().trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        self
+    }
 }
 
 /// Multi-language semantic detection pipeline (`decode -> guess -> analyse -> judge`).
@@ -277,6 +300,22 @@ static ALL_ANALYSERS: [&dyn Analyser; 9] = [
     &nosql::NoSqlAnalyser,
     &ssrf::SsrfAnalyser,
     &xml::XmlAnalyser,
+];
+
+/// Evaluation order for [`Engine::detect`]: outermost container languages first
+/// so compound payloads (e.g. XXE wrapping `file://`, JNDI wrapping `ldap://`,
+/// SSTI wrapping shell/path, shell wrapping `/etc/passwd`, SSRF wrapping paths)
+/// attribute to the outer injection language rather than an inner leaf.
+const DETECT_ORDER: [Language; 9] = [
+    Language::Xml,
+    Language::Lookup,
+    Language::Template,
+    Language::Xss,
+    Language::NoSql,
+    Language::Sql,
+    Language::Shell,
+    Language::Ssrf,
+    Language::Path,
 ];
 
 /// Return the built-in analyser for `language`.
@@ -303,15 +342,26 @@ impl Engine {
     /// configured) and return the single highest-tier finding at or above
     /// `config.min_tier`.
     pub fn detect(&self, input: &[u8]) -> Option<DetailedFinding> {
+        if input.is_empty() || self.config.languages.is_empty() {
+            return None;
+        }
+        let raw_profile = ByteProfile::of(input);
         let mut best: Option<DetailedFinding> = None;
-        self.inspect_slice(input, &[], &mut best, None);
+        self.inspect_slice_with_profile(input, &raw_profile, &[], &mut best, None);
         if best.as_ref().is_some_and(|b| b.finding.tier == Tier::High) {
             return best;
         }
         if let Some(ref dcfg) = self.config.decode {
-            let decoded = decode::decode_variants(input, dcfg);
+            let decoded = decode::decode_variants_with_profile(input, &raw_profile, dcfg);
             for variant in decoded.variants {
-                self.inspect_slice(&variant.bytes, &variant.path, &mut best, None);
+                let vprofile = ByteProfile::of(&variant.bytes);
+                self.inspect_slice_with_profile(
+                    &variant.bytes,
+                    &vprofile,
+                    &variant.path,
+                    &mut best,
+                    None,
+                );
                 if best.as_ref().is_some_and(|b| b.finding.tier == Tier::High) {
                     break;
                 }
@@ -324,14 +374,26 @@ impl Engine {
     /// configured) and return the highest-tier finding per matching language
     /// at or above `config.min_tier`.
     pub fn analyze(&self, input: &[u8]) -> Vec<DetailedFinding> {
+        if input.is_empty() || self.config.languages.is_empty() {
+            return Vec::new();
+        }
+        let raw_profile = ByteProfile::of(input);
         let mut per_lang: [Option<DetailedFinding>; 9] = Default::default();
         let mut unused_best = None;
-        self.inspect_slice(input, &[], &mut unused_best, Some(&mut per_lang));
+        self.inspect_slice_with_profile(
+            input,
+            &raw_profile,
+            &[],
+            &mut unused_best,
+            Some(&mut per_lang),
+        );
         if let Some(ref dcfg) = self.config.decode {
-            let decoded = decode::decode_variants(input, dcfg);
+            let decoded = decode::decode_variants_with_profile(input, &raw_profile, dcfg);
             for variant in decoded.variants {
-                self.inspect_slice(
+                let vprofile = ByteProfile::of(&variant.bytes);
+                self.inspect_slice_with_profile(
                     &variant.bytes,
+                    &vprofile,
                     &variant.path,
                     &mut unused_best,
                     Some(&mut per_lang),
@@ -341,9 +403,10 @@ impl Engine {
         per_lang.into_iter().flatten().collect()
     }
 
-    fn inspect_slice(
+    fn inspect_slice_with_profile(
         &self,
         bytes: &[u8],
+        profile: &ByteProfile,
         path: &[DecodeStep],
         best: &mut Option<DetailedFinding>,
         mut per_lang: Option<&mut [Option<DetailedFinding>; 9]>,
@@ -351,16 +414,27 @@ impl Engine {
         if bytes.is_empty() || self.config.languages.is_empty() {
             return;
         }
-        let profile = ByteProfile::of(bytes);
-        for &a in &ALL_ANALYSERS {
-            let lang = a.language();
+        for lang in DETECT_ORDER {
+            let a = ALL_ANALYSERS[lang as usize];
             if !self.config.languages.contains(lang) {
                 continue;
             }
-            if !a.maybe_matches(&profile) {
+            if let Some(slots) = per_lang.as_deref()
+                && slots[lang as usize]
+                    .as_ref()
+                    .is_some_and(|cur| cur.finding.tier == Tier::High)
+            {
                 continue;
             }
-            let Some(finding) = a.detect(bytes) else {
+            if !a.maybe_matches(profile) {
+                continue;
+            }
+            let finding = if lang == Language::Ssrf && !self.config.ssrf_oast_domains.is_empty() {
+                ssrf::detect_with_profile_and_oast(bytes, profile, &self.config.ssrf_oast_domains)
+            } else {
+                a.detect_with_profile(bytes, profile)
+            };
+            let Some(finding) = finding else {
                 continue;
             };
             if finding.is_over_budget() && !self.config.fail_closed_over_budget {

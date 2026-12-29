@@ -11,6 +11,7 @@
 //! - Nested command substitutions `$(...)` and `` `...` `` extracted iteratively
 //!   with strict depth and token budgets
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 pub(crate) const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -40,12 +41,12 @@ pub(crate) enum RedirKind {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Word {
+pub(crate) struct Word<'a> {
     /// De-quoted, de-escaped, splice-stripped canonical word bytes.
-    pub norm: Vec<u8>,
+    pub norm: Cow<'a, [u8]>,
     /// True if quote-splitting, backslash-escaping, ANSI-C escapes, or var splicing occurred.
     pub obfuscated: bool,
-    /// True if the word contained unquoted shell glob characters (`?`, `*`, `[`).
+    /// True if the word contained unquoted shell glob characters (`?`, `*`).
     pub has_glob: bool,
     /// True if the word contained an unclosed quote.
     pub unclosed_quote: bool,
@@ -56,8 +57,8 @@ pub(crate) struct Word {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum TokKind {
-    Word(Word),
+pub(crate) enum TokKind<'a> {
+    Word(Word<'a>),
     Sep(SepKind),
     Redir {
         kind: RedirKind,
@@ -72,18 +73,18 @@ pub(crate) enum TokKind {
         backtick: bool,
     },
     /// Brace expansion candidate `{a,b,c}` (unquoted comma-separated items, no whitespace).
-    BraceList(Vec<Word>),
+    BraceList(Vec<Word<'a>>),
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Token {
-    pub kind: TokKind,
+pub(crate) struct Token<'a> {
+    pub kind: TokKind<'a>,
     pub span: Range<usize>,
 }
 
 #[derive(Debug)]
-pub(crate) struct LexResult {
-    pub tokens: Vec<Token>,
+pub(crate) struct LexResult<'a> {
+    pub tokens: Vec<Token<'a>>,
     pub over_budget: bool,
 }
 
@@ -139,7 +140,7 @@ fn is_shell_op_start(b: u8) -> bool {
 }
 
 /// Lex a shell input slice into a bounded stream of normalized [`Token`]s.
-pub(crate) fn lex(src: &[u8]) -> LexResult {
+pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
     let src = &src[..src.len().min(MAX_SCAN_BYTES)];
     let mut tokens = Vec::with_capacity(32);
     let mut i = 0usize;
@@ -499,7 +500,7 @@ fn scan_backtick_subshell(
 
 /// Try to lex a bash brace expansion `{cmd,arg1,arg2}` (no unquoted whitespace
 /// or `;`, at least one unquoted `,`, closed by `}`).
-fn try_lex_brace_list(src: &[u8], start: usize) -> Option<(Vec<Word>, usize)> {
+fn try_lex_brace_list<'a>(src: &'a [u8], start: usize) -> Option<(Vec<Word<'a>>, usize)> {
     let mut i = start + 1;
     let mut items = Vec::new();
     let mut saw_comma = false;
@@ -587,7 +588,7 @@ fn try_lex_brace_list(src: &[u8], start: usize) -> Option<(Vec<Word>, usize)> {
             return None;
         }
         items.push(Word {
-            norm,
+            norm: Cow::Owned(norm),
             obfuscated,
             has_glob,
             unclosed_quote: false,
@@ -603,19 +604,60 @@ type EmbeddedSubshell = (Range<usize>, bool, Range<usize>);
 /// Lex a single shell word, normalizing quotes, ANSI-C escapes, backslashes,
 /// Windows carets, and empty-variable splices, while extracting any embedded
 /// `$(...)` or `` `...` `` command substitutions.
-fn lex_word(
-    src: &[u8],
+fn lex_word<'a>(
+    src: &'a [u8],
     i: &mut usize,
     after_ifs: bool,
     budget: &mut usize,
-) -> (Word, Vec<EmbeddedSubshell>) {
-    let mut norm = Vec::with_capacity(24);
+) -> (Word<'a>, Vec<EmbeddedSubshell>) {
+    // Zero-allocation fast path: scan plain unquoted/unescaped words directly as a
+    // borrowed slice (covers ~98% of words in HTTP headers, cookies, and URLs).
+    let word_start = *i;
+    let mut has_glob = false;
+    while *i < src.len() {
+        let b = src[*i];
+        if is_shell_op_start(b) || b == b'}' {
+            return (
+                Word {
+                    norm: Cow::Borrowed(&src[word_start..*i]),
+                    obfuscated: false,
+                    has_glob,
+                    unclosed_quote: false,
+                    after_ifs,
+                    whole_quoted: false,
+                },
+                Vec::new(),
+            );
+        }
+        if matches!(b, b'\'' | b'"' | b'\\' | b'^' | b'`' | b'$') {
+            break;
+        }
+        if matches!(b, b'?' | b'*') {
+            has_glob = true;
+        }
+        *i += 1;
+    }
+    if *i == src.len() {
+        return (
+            Word {
+                norm: Cow::Borrowed(&src[word_start..*i]),
+                obfuscated: false,
+                has_glob,
+                unclosed_quote: false,
+                after_ifs,
+                whole_quoted: false,
+            },
+            Vec::new(),
+        );
+    }
+
+    let mut norm = Vec::with_capacity((*i - word_start + 16).max(24));
+    norm.extend_from_slice(&src[word_start..*i]);
     let mut embedded_subs = Vec::new();
     let mut obfuscated = false;
-    let mut has_glob = false;
     let mut unclosed_quote = false;
     let mut quote_segments = 0usize;
-    let mut had_unquoted_bytes = false;
+    let mut had_unquoted_bytes = *i > word_start;
 
     while *i < src.len() {
         let b = src[*i];
@@ -875,7 +917,7 @@ fn lex_word(
     let whole_quoted = quote_segments == 1 && !had_unquoted_bytes && !obfuscated;
     (
         Word {
-            norm,
+            norm: Cow::Owned(norm),
             obfuscated,
             has_glob,
             unclosed_quote,

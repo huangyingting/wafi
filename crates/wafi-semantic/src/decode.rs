@@ -7,6 +7,8 @@
 
 use std::collections::VecDeque;
 
+use crate::profile::{ByteClass, ByteProfile};
+
 /// One decoding transformation applied to produce a variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecodeStep {
@@ -83,6 +85,42 @@ pub fn decode_variants(input: &[u8], config: &DecodeConfig) -> DecodeResult {
             over_budget: false,
         };
     }
+    let profile = ByteProfile::of(input);
+    decode_variants_with_profile(input, &profile, config)
+}
+
+#[inline]
+fn step_maybe_applicable(step: DecodeStep, profile: &ByteProfile, min_run: usize) -> bool {
+    match step {
+        DecodeStep::Url => profile.has_any(ByteClass::Percent as u32 | ByteClass::Plus as u32),
+        DecodeStep::HtmlEntity => profile.has(ByteClass::Amp),
+        DecodeStep::UnicodeEscape => profile.has_any(
+            ByteClass::Backslash as u32
+                | ByteClass::Nul as u32
+                | ByteClass::High as u32
+                | ByteClass::Plus as u32,
+        ),
+        DecodeStep::Base64 | DecodeStep::Hex => {
+            profile.len >= min_run
+                && profile.has_any(
+                    ByteClass::Lower as u32 | ByteClass::Upper as u32 | ByteClass::Digit as u32,
+                )
+        }
+    }
+}
+
+/// Decode `input` iteratively under `config`, reusing a precomputed [`ByteProfile`].
+pub fn decode_variants_with_profile(
+    input: &[u8],
+    raw_profile: &ByteProfile,
+    config: &DecodeConfig,
+) -> DecodeResult {
+    if input.is_empty() || config.max_depth == 0 || config.max_variants == 0 {
+        return DecodeResult {
+            variants: Vec::new(),
+            over_budget: false,
+        };
+    }
 
     let mut bytes_left = config
         .max_bytes
@@ -115,7 +153,12 @@ pub fn decode_variants(input: &[u8], config: &DecodeConfig) -> DecodeResult {
         }
         work_left -= input.len();
 
-        let Some(decoded) = apply_step(step, input, config.min_encoded_run) else {
+        if !step_maybe_applicable(step, raw_profile, config.min_encoded_run) {
+            continue;
+        }
+        let Some(decoded) =
+            apply_step_with_profile(step, input, raw_profile, config.min_encoded_run)
+        else {
             continue;
         };
         if decoded.is_empty() || decoded == input {
@@ -146,6 +189,7 @@ pub fn decode_variants(input: &[u8], config: &DecodeConfig) -> DecodeResult {
             continue;
         }
         let parent_len = out[idx].bytes.len();
+        let parent_profile = ByteProfile::of(&out[idx].bytes);
         for step in STEPS {
             if out.len() >= config.max_variants || bytes_left == 0 {
                 over_budget = true;
@@ -158,7 +202,15 @@ pub fn decode_variants(input: &[u8], config: &DecodeConfig) -> DecodeResult {
             }
             work_left -= parent_len;
 
-            let Some(decoded) = apply_step(step, &out[idx].bytes, config.min_encoded_run) else {
+            if !step_maybe_applicable(step, &parent_profile, config.min_encoded_run) {
+                continue;
+            }
+            let Some(decoded) = apply_step_with_profile(
+                step,
+                &out[idx].bytes,
+                &parent_profile,
+                config.min_encoded_run,
+            ) else {
                 continue;
             };
             if decoded.is_empty() || decoded == input || decoded == out[idx].bytes {
@@ -194,91 +246,119 @@ pub fn decode_variants(input: &[u8], config: &DecodeConfig) -> DecodeResult {
     }
 }
 
-fn apply_step(step: DecodeStep, input: &[u8], min_run: usize) -> Option<Vec<u8>> {
+fn apply_step_with_profile(
+    step: DecodeStep,
+    input: &[u8],
+    profile: &ByteProfile,
+    min_run: usize,
+) -> Option<Vec<u8>> {
     match step {
         DecodeStep::Url => decode_url(input),
         DecodeStep::HtmlEntity => decode_html_entities(input),
-        DecodeStep::UnicodeEscape => decode_unicode_escapes(input),
+        DecodeStep::UnicodeEscape => decode_unicode_escapes_with_profile(input, profile),
         DecodeStep::Base64 => decode_base64_runs(input, min_run),
         DecodeStep::Hex => decode_hex_runs(input, min_run),
     }
 }
 
 #[inline]
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+fn ensure_out<'a>(
+    out: &'a mut Option<Vec<u8>>,
+    input: &[u8],
+    prefix_end: usize,
+) -> &'a mut Vec<u8> {
+    out.get_or_insert_with(|| {
+        let mut v = Vec::with_capacity(input.len());
+        v.extend_from_slice(&input[..prefix_end]);
+        v
+    })
+}
+
+const HEX_LUT: [u8; 256] = {
+    let mut t = [0xffu8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0xff,
+        };
+        i += 1;
     }
+    t
+};
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    let v = HEX_LUT[b as usize];
+    if v == 0xff { None } else { Some(v) }
 }
 
 fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
-    if !input.iter().any(|&b| b == b'%' || b == b'+') {
-        return None;
-    }
-    let mut out = Vec::with_capacity(input.len());
-    let mut changed = false;
+    let mut out: Option<Vec<u8>> = None;
     let mut i = 0;
     while i < input.len() {
         match input[i] {
             b'+' => {
-                out.push(b' ');
-                changed = true;
+                ensure_out(&mut out, input, i).push(b' ');
                 i += 1;
             }
             b'%' if i + 5 < input.len()
                 && (input[i + 1] == b'u' || input[i + 1] == b'U')
-                && hex_val(input[i + 2]).is_some()
-                && hex_val(input[i + 3]).is_some()
-                && hex_val(input[i + 4]).is_some()
-                && hex_val(input[i + 5]).is_some() =>
+                && let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
+                    hex_val(input[i + 2]),
+                    hex_val(input[i + 3]),
+                    hex_val(input[i + 4]),
+                    hex_val(input[i + 5]),
+                ) =>
             {
-                let cp = ((hex_val(input[i + 2]).unwrap() as u32) << 12)
-                    | ((hex_val(input[i + 3]).unwrap() as u32) << 8)
-                    | ((hex_val(input[i + 4]).unwrap() as u32) << 4)
-                    | (hex_val(input[i + 5]).unwrap() as u32);
+                let cp =
+                    ((d0 as u32) << 12) | ((d1 as u32) << 8) | ((d2 as u32) << 4) | (d3 as u32);
                 if let Some(ch) = char::from_u32(cp) {
                     let mut buf = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    changed = true;
+                    ensure_out(&mut out, input, i)
+                        .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                     i += 6;
                 } else {
-                    out.push(b'%');
+                    if let Some(v) = out.as_mut() {
+                        v.push(b'%');
+                    }
                     i += 1;
                 }
             }
             b'%' if i + 2 < input.len() => match (hex_val(input[i + 1]), hex_val(input[i + 2])) {
                 (Some(hi), Some(lo)) => {
-                    out.push((hi << 4) | lo);
-                    changed = true;
+                    ensure_out(&mut out, input, i).push((hi << 4) | lo);
                     i += 3;
                 }
                 _ => {
-                    out.push(b'%');
+                    if let Some(v) = out.as_mut() {
+                        v.push(b'%');
+                    }
                     i += 1;
                 }
             },
             b => {
-                out.push(b);
+                if let Some(v) = out.as_mut() {
+                    v.push(b);
+                }
                 i += 1;
             }
         }
     }
-    changed.then_some(out)
+    out
 }
 
 pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
-    if !input.contains(&b'&') {
-        return None;
-    }
-    let mut out = Vec::with_capacity(input.len());
-    let mut changed = false;
+    let mut out: Option<Vec<u8>> = None;
     let mut i = 0;
     while i < input.len() {
         if input[i] != b'&' {
-            out.push(input[i]);
+            if let Some(v) = out.as_mut() {
+                v.push(input[i]);
+            }
             i += 1;
             continue;
         }
@@ -324,8 +404,8 @@ pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
                 }
                 if let Some(ch) = char::from_u32(val) {
                     let mut buf = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    changed = true;
+                    ensure_out(&mut out, input, i)
+                        .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                     i = j;
                     continue;
                 }
@@ -377,17 +457,18 @@ pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
                     None
                 };
                 if let Some(rep) = decoded {
-                    out.extend_from_slice(rep);
-                    changed = true;
+                    ensure_out(&mut out, input, i).extend_from_slice(rep);
                     i = if has_semi { j + 1 } else { j };
                     continue;
                 }
             }
         }
-        out.push(b'&');
+        if let Some(v) = out.as_mut() {
+            v.push(b'&');
+        }
         i += 1;
     }
-    changed.then_some(out)
+    out
 }
 
 fn map_confusable_cp(cp: u32) -> Option<u8> {
@@ -399,12 +480,12 @@ fn map_confusable_cp(cp: u32) -> Option<u8> {
     }
 }
 
-fn decode_unicode_escapes(input: &[u8]) -> Option<Vec<u8>> {
-    let has_bs = input.contains(&b'\\');
-    let has_nul = input.contains(&0);
-    let has_high = input.iter().any(|&b| b >= 0xc0);
-    let has_utf7 = input.windows(3).any(|w| w == b"+AD" || w == b"+AC");
-    if !has_bs && !has_nul && !has_high && !has_utf7 {
+fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Vec<u8>> {
+    let has_bs = profile.has(ByteClass::Backslash);
+    let has_nul = profile.has(ByteClass::Nul);
+    let has_high = profile.has(ByteClass::High);
+    let has_plus = profile.has(ByteClass::Plus);
+    if !has_bs && !has_nul && !has_high && !has_plus {
         return None;
     }
 
@@ -430,12 +511,12 @@ fn decode_unicode_escapes(input: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    let mut out = Vec::with_capacity(input.len());
-    let mut changed = false;
+    let mut out: Option<Vec<u8>> = None;
     let mut i = 0;
     while i < input.len() {
+        let b = input[i];
         // Common UTF-7 HTML/XML active-character shifts (`+ADw-` = `<`, `+AD4-` = `>`, etc.).
-        if has_utf7 && input[i] == b'+' && i + 4 < input.len() && input[i + 4] == b'-' {
+        if has_plus && b == b'+' && i + 4 < input.len() && input[i + 4] == b'-' {
             let mapped = match &input[i..i + 5] {
                 b"+ADw-" => Some(b'<'),
                 b"+AD4-" => Some(b'>'),
@@ -448,63 +529,56 @@ fn decode_unicode_escapes(input: &[u8]) -> Option<Vec<u8>> {
                 _ => None,
             };
             if let Some(ch) = mapped {
-                out.push(ch);
-                changed = true;
+                ensure_out(&mut out, input, i).push(ch);
                 i += 5;
                 continue;
             }
         }
         // Raw 2-byte overlong UTF-8 (`0xC0`/`0xC1` + `0x80..=0xBF` -> ASCII `0x00..=0x7F`).
         if has_high
-            && (input[i] == 0xc0 || input[i] == 0xc1)
+            && (b == 0xc0 || b == 0xc1)
             && i + 1 < input.len()
             && (input[i + 1] & 0xc0) == 0x80
         {
-            let cp = ((input[i] as u32 & 0x1f) << 6) | (input[i + 1] as u32 & 0x3f);
+            let cp = ((b as u32 & 0x1f) << 6) | (input[i + 1] as u32 & 0x3f);
             if (0x20..=0x7e).contains(&cp) {
-                out.push(cp as u8);
-                changed = true;
+                ensure_out(&mut out, input, i).push(cp as u8);
                 i += 2;
                 continue;
             }
         }
         // Raw 3-byte overlong UTF-8 (`0xE0 0x80..0x81 0x80..0xBF`) & fullwidth/slash confusables.
-        if has_high && i + 2 < input.len() {
-            let (b0, b1, b2) = (input[i], input[i + 1], input[i + 2]);
+        if has_high && b >= 0xe0 && i + 2 < input.len() {
+            let (b0, b1, b2) = (b, input[i + 1], input[i + 2]);
             if b0 == 0xe0 && (b1 == 0x80 || b1 == 0x81) && (b2 & 0xc0) == 0x80 {
                 let cp = ((b1 as u32 & 0x3f) << 6) | (b2 as u32 & 0x3f);
                 if (0x20..=0x7e).contains(&cp) {
-                    out.push(cp as u8);
-                    changed = true;
+                    ensure_out(&mut out, input, i).push(cp as u8);
                     i += 3;
                     continue;
                 }
             } else if b0 == 0xef && (b1 == 0xbc || b1 == 0xbd) && (b2 & 0xc0) == 0x80 {
                 let cp = ((0x0fu32) << 12) | ((b1 as u32 & 0x3f) << 6) | (b2 as u32 & 0x3f);
                 if let Some(ch) = map_confusable_cp(cp) {
-                    out.push(ch);
-                    changed = true;
+                    ensure_out(&mut out, input, i).push(ch);
                     i += 3;
                     continue;
                 }
             } else if [b0, b1, b2] == [0xe2, 0x88, 0x95] {
-                out.push(b'/');
-                changed = true;
+                ensure_out(&mut out, input, i).push(b'/');
                 i += 3;
                 continue;
             } else if [b0, b1, b2] == [0xe2, 0x88, 0x96] {
-                out.push(b'\\');
-                changed = true;
+                ensure_out(&mut out, input, i).push(b'\\');
                 i += 3;
                 continue;
             }
         }
-        if has_bs && input[i] == b'\\' && i + 1 < input.len() {
+        if has_bs && b == b'\\' && i + 1 < input.len() {
             match input[i + 1] {
                 b'x' | b'X' if i + 3 < input.len() => {
                     if let (Some(hi), Some(lo)) = (hex_val(input[i + 2]), hex_val(input[i + 3])) {
-                        out.push((hi << 4) | lo);
-                        changed = true;
+                        ensure_out(&mut out, input, i).push((hi << 4) | lo);
                         i += 4;
                         continue;
                     }
@@ -528,13 +602,13 @@ fn decode_unicode_escapes(input: &[u8]) -> Option<Vec<u8>> {
                             && input[j] == b'}'
                             && let Some(ch) = char::from_u32(cp)
                         {
+                            let dst = ensure_out(&mut out, input, i);
                             if let Some(ascii) = map_confusable_cp(cp) {
-                                out.push(ascii);
+                                dst.push(ascii);
                             } else {
                                 let mut buf = [0u8; 4];
-                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                dst.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                             }
-                            changed = true;
                             i = j + 1;
                             continue;
                         }
@@ -551,13 +625,13 @@ fn decode_unicode_escapes(input: &[u8]) -> Option<Vec<u8>> {
                             | ((d2 as u32) << 4)
                             | (d3 as u32);
                         if let Some(ch) = char::from_u32(cp) {
+                            let dst = ensure_out(&mut out, input, i);
                             if let Some(ascii) = map_confusable_cp(cp) {
-                                out.push(ascii);
+                                dst.push(ascii);
                             } else {
                                 let mut buf = [0u8; 4];
-                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                dst.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                             }
-                            changed = true;
                             i += 6;
                             continue;
                         }
@@ -566,43 +640,42 @@ fn decode_unicode_escapes(input: &[u8]) -> Option<Vec<u8>> {
                 _ => {}
             }
         }
-        out.push(input[i]);
+        if let Some(v) = out.as_mut() {
+            v.push(b);
+        }
         i += 1;
     }
-    changed.then_some(out)
+    out
 }
+
+const B64_LUT: [u8; 256] = {
+    let mut t = [0xffu8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => 64,
+            _ => 0xff,
+        };
+        i += 1;
+    }
+    t
+};
 
 #[inline]
 fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' | b'-' => Some(62),
-        b'/' | b'_' => Some(63),
-        _ => None,
-    }
+    let v = B64_LUT[b as usize];
+    if v < 64 { Some(v) } else { None }
 }
 
 #[inline]
 fn is_b64_char(b: u8) -> bool {
-    b64_val(b).is_some() || b == b'='
-}
-
-fn looks_like_text(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return false;
-    }
-    let mut printable = 0usize;
-    for &b in bytes {
-        if (0x20..=0x7e).contains(&b) || b == b'\t' || b == b'\r' || b == b'\n' {
-            printable += 1;
-        } else if b < 0x20 || b == 0x7f {
-            // Reject binary/control bytes (e.g. protobuf/numeric hex artifacts).
-            return false;
-        }
-    }
-    printable * 20 >= bytes.len() * 19
+    B64_LUT[b as usize] != 0xff
 }
 
 pub(crate) fn decode_base64_slice(src: &[u8]) -> Option<Vec<u8>> {
@@ -645,13 +718,142 @@ pub(crate) fn decode_base64_slice(src: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode_base64_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
-    if input.len() < min_run {
+#[inline]
+fn is_printable_text_byte(b: u8) -> bool {
+    (0x20..=0x7e).contains(&b) || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+#[inline]
+fn is_binary_ctrl_byte(b: u8) -> bool {
+    (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7f
+}
+
+fn decode_base64_text(src: &[u8]) -> Option<Vec<u8>> {
+    let end = src.iter().rposition(|&b| b != b'=')?;
+    let trimmed = &src[..=end];
+    if trimmed.len() < 4 || trimmed.len() % 4 == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(input.len());
-    let mut changed = false;
-    let mut i = 0;
+    // Zero-allocation pre-check on the first 4 groups (12 decoded bytes):
+    // rejects binary/random tokens, UUIDs, and hashes without allocating.
+    let mut stack = [0u8; 12];
+    let mut stack_len = 0usize;
+    let mut printable = 0usize;
+    let mut i = 0usize;
+    let pre_limit = trimmed.len().min(16);
+    while i + 4 <= pre_limit {
+        let a = b64_val(trimmed[i])?;
+        let b = b64_val(trimmed[i + 1])?;
+        let c = b64_val(trimmed[i + 2])?;
+        let d = b64_val(trimmed[i + 3])?;
+        let b0 = (a << 2) | (b >> 4);
+        let b1 = (b << 4) | (c >> 2);
+        let b2 = (c << 6) | d;
+        if is_binary_ctrl_byte(b0) || is_binary_ctrl_byte(b1) || is_binary_ctrl_byte(b2) {
+            return None;
+        }
+        printable += usize::from(is_printable_text_byte(b0))
+            + usize::from(is_printable_text_byte(b1))
+            + usize::from(is_printable_text_byte(b2));
+        stack[stack_len] = b0;
+        stack[stack_len + 1] = b1;
+        stack[stack_len + 2] = b2;
+        stack_len += 3;
+        i += 4;
+    }
+
+    let total_cap = (trimmed.len() * 3) / 4;
+    let mut out = Vec::with_capacity(total_cap);
+    out.extend_from_slice(&stack[..stack_len]);
+    while i + 4 <= trimmed.len() {
+        let a = b64_val(trimmed[i])?;
+        let b = b64_val(trimmed[i + 1])?;
+        let c = b64_val(trimmed[i + 2])?;
+        let d = b64_val(trimmed[i + 3])?;
+        let b0 = (a << 2) | (b >> 4);
+        let b1 = (b << 4) | (c >> 2);
+        let b2 = (c << 6) | d;
+        if is_binary_ctrl_byte(b0) || is_binary_ctrl_byte(b1) || is_binary_ctrl_byte(b2) {
+            return None;
+        }
+        printable += usize::from(is_printable_text_byte(b0))
+            + usize::from(is_printable_text_byte(b1))
+            + usize::from(is_printable_text_byte(b2));
+        out.push(b0);
+        out.push(b1);
+        out.push(b2);
+        i += 4;
+    }
+    match trimmed.len() - i {
+        0 => {}
+        2 => {
+            let a = b64_val(trimmed[i])?;
+            let b = b64_val(trimmed[i + 1])?;
+            let b0 = (a << 2) | (b >> 4);
+            if is_binary_ctrl_byte(b0) {
+                return None;
+            }
+            printable += usize::from(is_printable_text_byte(b0));
+            out.push(b0);
+        }
+        3 => {
+            let a = b64_val(trimmed[i])?;
+            let b = b64_val(trimmed[i + 1])?;
+            let c = b64_val(trimmed[i + 2])?;
+            let b0 = (a << 2) | (b >> 4);
+            let b1 = (b << 4) | (c >> 2);
+            if is_binary_ctrl_byte(b0) || is_binary_ctrl_byte(b1) {
+                return None;
+            }
+            printable +=
+                usize::from(is_printable_text_byte(b0)) + usize::from(is_printable_text_byte(b1));
+            out.push(b0);
+            out.push(b1);
+        }
+        _ => return None,
+    }
+    if !out.is_empty() && printable * 20 >= out.len() * 19 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn decode_base64_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
+    if input.len() < min_run || min_run == 0 {
+        return None;
+    }
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0usize;
+
+    // Stride-skipping fast scan while nothing has decoded yet: any maximal b64 run
+    // of length >= min_run starting at >= i must cover `i + min_run - 1` or start
+    // strictly after it. Invariant: i == 0 || !is_b64_char(input[i - 1]).
+    while i + min_run <= input.len() {
+        let probe = i + min_run - 1;
+        if !is_b64_char(input[probe]) {
+            i = probe + 1;
+            continue;
+        }
+        let mut start = probe;
+        while start > i && is_b64_char(input[start - 1]) {
+            start -= 1;
+        }
+        let mut end = probe + 1;
+        while end < input.len() && is_b64_char(input[end]) {
+            end += 1;
+        }
+        if end - start >= min_run
+            && let Some(decoded) = decode_base64_text(&input[start..end])
+        {
+            ensure_out(&mut out, input, start).extend_from_slice(&decoded);
+            i = end;
+            break;
+        }
+        i = end + 1;
+    }
+
+    let out_vec = out.as_mut()?;
     while i < input.len() {
         if is_b64_char(input[i]) {
             let start = i;
@@ -660,64 +862,147 @@ fn decode_base64_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
             }
             let run = &input[start..i];
             if run.len() >= min_run
-                && let Some(decoded) = decode_base64_slice(run)
-                && looks_like_text(&decoded)
+                && let Some(decoded) = decode_base64_text(run)
             {
-                out.extend_from_slice(&decoded);
-                changed = true;
+                out_vec.extend_from_slice(&decoded);
                 continue;
             }
-            out.extend_from_slice(run);
+            out_vec.extend_from_slice(run);
         } else {
-            out.push(input[i]);
+            out_vec.push(input[i]);
             i += 1;
         }
     }
-    changed.then_some(out)
+    out
+}
+
+fn decode_hex_text(run: &[u8], has_prefix: bool) -> Option<Vec<u8>> {
+    // Zero-allocation pre-check on the first 12 decoded bytes (24 hex chars).
+    let mut stack = [0u8; 12];
+    let mut stack_len = 0usize;
+    let mut printable = 0usize;
+    let mut alpha = 0usize;
+    let mut k = 0usize;
+    let pre_limit = run.len().min(24);
+    while k < pre_limit {
+        let byte = (hex_val(run[k])? << 4) | hex_val(run[k + 1])?;
+        if is_binary_ctrl_byte(byte) {
+            return None;
+        }
+        printable += usize::from(is_printable_text_byte(byte));
+        alpha += usize::from(byte.is_ascii_alphabetic());
+        stack[stack_len] = byte;
+        stack_len += 1;
+        k += 2;
+    }
+    let mut out = Vec::with_capacity(run.len() / 2);
+    out.extend_from_slice(&stack[..stack_len]);
+    while k < run.len() {
+        let byte = (hex_val(run[k])? << 4) | hex_val(run[k + 1])?;
+        if is_binary_ctrl_byte(byte) {
+            return None;
+        }
+        printable += usize::from(is_printable_text_byte(byte));
+        alpha += usize::from(byte.is_ascii_alphabetic());
+        out.push(byte);
+        k += 2;
+    }
+    if (has_prefix || alpha >= 3) && !out.is_empty() && printable * 20 >= out.len() * 19 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_hex(b: u8) -> bool {
+    HEX_LUT[b as usize] != 0xff
+}
+
+/// Exact check for whether a maximal hex run at `start` had an unconsumed `0x`/`0X` prefix
+/// under the left-to-right greedy scanner.
+fn hex_run_has_prefix(input: &[u8], start: usize) -> bool {
+    if start < 2 || input[start - 2] != b'0' || (input[start - 1] | 0x20) != b'x' {
+        return false;
+    }
+    let mut p = start - 2;
+    let mut consumed = false;
+    while p > 0 {
+        if is_hex(input[p - 1]) {
+            return false;
+        }
+        if p >= 2 && input[p - 2] == b'0' && (input[p - 1] | 0x20) == b'x' {
+            consumed = !consumed;
+            p -= 2;
+        } else {
+            break;
+        }
+    }
+    !consumed
 }
 
 fn decode_hex_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
-    if input.len() < min_run {
+    if input.len() < min_run || min_run == 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(input.len());
-    let mut changed = false;
-    let mut i = 0;
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0usize;
+
+    // Stride-skipping fast scan while nothing has decoded yet.
+    // Invariant: i == 0 || !is_hex(input[i - 1]).
+    while i + min_run <= input.len() {
+        let probe = i + min_run - 1;
+        if !is_hex(input[probe]) {
+            i = probe + 1;
+            continue;
+        }
+        let mut start = probe;
+        while start > i && is_hex(input[start - 1]) {
+            start -= 1;
+        }
+        let mut end = probe + 1;
+        while end < input.len() && is_hex(input[end]) {
+            end += 1;
+        }
+        let run = &input[start..end];
+        if run.len() >= min_run && run.len().is_multiple_of(2) {
+            let prefix = hex_run_has_prefix(input, start);
+            if let Some(decoded) = decode_hex_text(run, prefix) {
+                let copy_until = if prefix { start - 2 } else { start };
+                ensure_out(&mut out, input, copy_until).extend_from_slice(&decoded);
+                i = end;
+                break;
+            }
+        }
+        i = end + 1;
+    }
+
+    let out_vec = out.as_mut()?;
     while i < input.len() {
         let prefix = i + 2 < input.len()
             && input[i] == b'0'
             && (input[i + 1] == b'x' || input[i + 1] == b'X');
         let start = if prefix { i + 2 } else { i };
-        if start < input.len() && hex_val(input[start]).is_some() {
+        if start < input.len() && is_hex(input[start]) {
             let mut j = start;
-            while j < input.len() && hex_val(input[j]).is_some() {
+            while j < input.len() && is_hex(input[j]) {
                 j += 1;
             }
             let run = &input[start..j];
-            if run.len() >= min_run && run.len().is_multiple_of(2) {
-                let mut decoded = Vec::with_capacity(run.len() / 2);
-                let mut k = 0;
-                while k < run.len() {
-                    let hi = hex_val(run[k]).unwrap();
-                    let lo = hex_val(run[k + 1]).unwrap();
-                    decoded.push((hi << 4) | lo);
-                    k += 2;
-                }
-                let has_alpha_word =
-                    prefix || decoded.iter().filter(|b| b.is_ascii_alphabetic()).count() >= 3;
-                if has_alpha_word && looks_like_text(&decoded) {
-                    out.extend_from_slice(&decoded);
-                    changed = true;
-                    i = j;
-                    continue;
-                }
+            if run.len() >= min_run
+                && run.len().is_multiple_of(2)
+                && let Some(decoded) = decode_hex_text(run, prefix)
+            {
+                out_vec.extend_from_slice(&decoded);
+                i = j;
+                continue;
             }
-            out.extend_from_slice(&input[i..j]);
+            out_vec.extend_from_slice(&input[i..j]);
             i = j;
         } else {
-            out.push(input[i]);
+            out_vec.push(input[i]);
             i += 1;
         }
     }
-    changed.then_some(out)
+    out
 }

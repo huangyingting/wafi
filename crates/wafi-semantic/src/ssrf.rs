@@ -32,6 +32,10 @@ impl Analyser for SsrfAnalyser {
     fn detect(&self, input: &[u8]) -> Option<Finding> {
         detect(input)
     }
+
+    fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+        detect_with_profile(input, profile)
+    }
 }
 
 fn is_dangerous_scheme(scheme: &[u8]) -> bool {
@@ -394,8 +398,90 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
     }
 }
 
+fn classify_hostname_with_oast(
+    host: &[u8],
+    oast_domains: &[String],
+) -> Option<(Tier, &'static str)> {
+    if let Some(hit) = classify_hostname(host) {
+        return Some(hit);
+    }
+    if oast_domains.is_empty() {
+        return None;
+    }
+    let trimmed = host.strip_suffix(b".").unwrap_or(host);
+    if trimmed.is_empty() {
+        return None;
+    }
+    for dom in oast_domains {
+        let dom_bytes = dom.as_bytes();
+        if dom_bytes.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case(dom_bytes)
+            || (trimmed.len() > dom_bytes.len()
+                && trimmed[trimmed.len() - dom_bytes.len() - 1] == b'.'
+                && trimmed[trimmed.len() - dom_bytes.len()..].eq_ignore_ascii_case(dom_bytes))
+        {
+            return Some((Tier::High, "ssrf.oast_domain"));
+        }
+    }
+    None
+}
+
+/// Detect W3C Content-Security-Policy header/report strings (e.g.
+/// `default-src 'self' ...; connect-src http://localhost:3000`) which list
+/// allowed origins and are not fetchable SSRF URL targets.
+fn is_csp_policy(slice: &[u8]) -> bool {
+    let trimmed = slice.trim_ascii_start();
+    const CSP_DIRECTIVES: &[&[u8]] = &[
+        b"default-src ",
+        b"script-src ",
+        b"style-src ",
+        b"img-src ",
+        b"connect-src ",
+        b"font-src ",
+        b"frame-src ",
+        b"frame-ancestors ",
+        b"object-src ",
+        b"media-src ",
+        b"child-src ",
+        b"worker-src ",
+        b"base-uri ",
+        b"form-action ",
+        b"upgrade-insecure-requests",
+    ];
+    if !CSP_DIRECTIVES
+        .iter()
+        .any(|d| trimmed.len() >= d.len() && trimmed[..d.len()].eq_ignore_ascii_case(d))
+    {
+        return false;
+    }
+    let Some(semi) = trimmed.iter().position(|&b| b == b';') else {
+        return false;
+    };
+    let after_semi = &trimmed[semi + 1..];
+    after_semi
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"-src "))
+        || after_semi
+            .windows(15)
+            .any(|w| w.eq_ignore_ascii_case(b"frame-ancestors"))
+        || after_semi
+            .windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"report-uri"))
+        || after_semi
+            .windows(9)
+            .any(|w| w.eq_ignore_ascii_case(b"report-to"))
+        || trimmed
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"'self'") || w.eq_ignore_ascii_case(b"'none'"))
+        || trimmed
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"'unsafe-"))
+}
+
 /// Inspect one URL starting at `start` inside `input`.
-fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
+fn inspect_url_at(input: &[u8], start: usize, oast_domains: &[String], best: &mut Option<Finding>) {
     let slice = &input[start..];
 
     // Scheme-relative URL `//host/...`
@@ -411,7 +497,9 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
         // or `//0/api/...` that arise from double-slash URI paths rather than SSRF.
         let is_tiny_bare_int =
             !host.is_empty() && host.len() <= 5 && host.iter().all(|b| b.is_ascii_digit());
-        if !is_tiny_bare_int && let Some((tier, construct)) = classify_hostname(host) {
+        if !is_tiny_bare_int
+            && let Some((tier, construct)) = classify_hostname_with_oast(host, oast_domains)
+        {
             update_best(
                 best,
                 Finding {
@@ -520,7 +608,7 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
             .position(|&b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n'))
             .unwrap_or(after_colon.len());
         let host = extract_host(&after_colon[..auth_end]);
-        if let Some((Tier::High, construct)) = classify_hostname(host) {
+        if let Some((Tier::High, construct)) = classify_hostname_with_oast(host, oast_domains) {
             update_best(
                 best,
                 Finding {
@@ -574,7 +662,7 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
             },
         );
     }
-    if let Some((tier, construct)) = classify_hostname(host) {
+    if let Some((tier, construct)) = classify_hostname_with_oast(host, oast_domains) {
         update_best(
             best,
             Finding {
@@ -587,7 +675,7 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
     }
     if let Some(at) = authority.iter().position(|&b| b == b'@') {
         let pre_host = extract_host(&authority[..at]);
-        if let Some((tier, construct)) = classify_hostname(pre_host) {
+        if let Some((tier, construct)) = classify_hostname_with_oast(pre_host, oast_domains) {
             update_best(
                 best,
                 Finding {
@@ -604,16 +692,36 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
 /// Detect SSRF URLs targeting internal, loopback, metadata, or dangerous schemes.
 pub fn detect(input: &[u8]) -> Option<Finding> {
     let profile = ByteProfile::of(input);
-    if !maybe_matches(&profile) {
+    detect_with_profile(input, &profile)
+}
+
+pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    detect_with_profile_and_oast(input, profile, &[])
+}
+
+/// Detect SSRF URLs, additionally flagging URLs whose host equals or is a
+/// subdomain of any configured out-of-band (OAST) callback domain.
+pub fn detect_with_profile_and_oast(
+    input: &[u8],
+    profile: &ByteProfile,
+    oast_domains: &[String],
+) -> Option<Finding> {
+    if !maybe_matches(profile) {
         return None;
     }
     let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
+    if is_csp_policy(slice) {
+        return None;
+    }
 
     let mut best: Option<Finding> = None;
 
     // Trim leading whitespace and check if the value starts with a URL.
     if let Some(start) = slice.iter().position(|&b| !b.is_ascii_whitespace()) {
-        inspect_url_at(slice, start, &mut best);
+        inspect_url_at(slice, start, oast_domains, &mut best);
+        if best.as_ref().is_some_and(|b| b.tier == Tier::High) {
+            return best;
+        }
     }
 
     // Also scan for embedded `scheme://` or `file:/` URLs inside a parameter value.
@@ -631,7 +739,10 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
                 s -= 1;
             }
             if s < i && slice[s].is_ascii_alphabetic() {
-                inspect_url_at(slice, s, &mut best);
+                inspect_url_at(slice, s, oast_domains, &mut best);
+                if best.as_ref().is_some_and(|b| b.tier == Tier::High) {
+                    return best;
+                }
                 scanned += 1;
             }
             i += 2;

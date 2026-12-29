@@ -45,6 +45,10 @@ impl Analyser for XmlAnalyser {
     fn detect(&self, input: &[u8]) -> Option<Finding> {
         detect(input)
     }
+
+    fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+        detect_with_profile(input, profile)
+    }
 }
 
 fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
@@ -169,7 +173,11 @@ fn is_entity_expansion_bomb(entities: &HashMap<Vec<u8>, Vec<Vec<u8>>>) -> bool {
 /// Detect XXE, external DTD, XInclude, XSLT injection, or entity-expansion bombs in `input`.
 pub fn detect(input: &[u8]) -> Option<Finding> {
     let profile = ByteProfile::of(input);
-    if !maybe_matches(&profile) {
+    detect_with_profile(input, &profile)
+}
+
+pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    if !maybe_matches(profile) {
         return None;
     }
     let slice = &input[..input.len().min(MAX_SCAN_BYTES)];

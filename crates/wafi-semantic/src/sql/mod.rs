@@ -52,6 +52,10 @@ impl Analyser for SqlAnalyser {
     fn detect(&self, input: &[u8]) -> Option<Finding> {
         detect(input)
     }
+
+    fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+        detect_with_profile(input, profile)
+    }
 }
 
 fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
@@ -120,43 +124,61 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
 
 /// The most severe SQL injection `input` forms in any context.
 pub fn detect(input: &[u8]) -> Option<Finding> {
-    let mut best: Option<Finding> = None;
-    let mut consider = |start: usize, backslash: bool, before: Before, context: &'static str| {
-        let seen = grammar::walk(input, start, backslash, before);
-        let Some((mut tier, construct)) = judge(&seen, before == Before::String) else {
-            return;
-        };
-        // Works only if the application supplies the head of the expression.
-        if before == Before::Value {
-            tier = tier.min(Tier::Medium);
-        }
-        if best.as_ref().is_none_or(|b| tier > b.tier) {
-            best = Some(Finding {
-                tier,
-                construct,
-                context,
-                span: start..input.len(),
-            });
-        }
-    };
+    let profile = ByteProfile::of(input);
+    detect_with_profile(input, &profile)
+}
 
-    consider(0, true, Before::Nothing, "bare");
+pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    let mut best: Option<Finding> = None;
+    let mut consider =
+        |start: usize, backslash: bool, before: Before, context: &'static str| -> bool {
+            let seen = grammar::walk(input, start, backslash, before);
+            let Some((mut tier, construct)) = judge(&seen, before == Before::String) else {
+                return false;
+            };
+            // Works only if the application supplies the head of the expression.
+            if before == Before::Value {
+                tier = tier.min(Tier::Medium);
+            }
+            if best.as_ref().is_none_or(|b| tier > b.tier) {
+                best = Some(Finding {
+                    tier,
+                    construct,
+                    context,
+                    span: start..input.len(),
+                });
+            }
+            best.as_ref().is_some_and(|b| b.tier == Tier::High)
+        };
+
+    if consider(0, true, Before::Nothing, "bare") {
+        return best;
+    }
     // Dialects disagree on whether `\` escapes, which moves the breakout.
-    let modes: &[bool] = if input.contains(&b'\\') {
-        consider(0, false, Before::Nothing, "bare");
+    let modes: &[bool] = if profile.has(ByteClass::Backslash) {
+        if consider(0, false, Before::Nothing, "bare") {
+            return best;
+        }
         &[true, false]
     } else {
         &[true]
     };
-    for (quote, context) in [
-        (b'\'', "single_quoted"),
-        (b'"', "double_quoted"),
-        (b'`', "backtick"),
-    ] {
-        for &backslash in modes {
-            let escapes = backslash && quote != b'`';
-            if let Some(start) = lexer::string_end(input, 0, quote, escapes) {
-                consider(start, backslash, Before::String, context);
+    if profile.has_quote() {
+        for (quote, cls, context) in [
+            (b'\'', ByteClass::SingleQuote, "single_quoted"),
+            (b'"', ByteClass::DoubleQuote, "double_quoted"),
+            (b'`', ByteClass::Backtick, "backtick"),
+        ] {
+            if !profile.has(cls) {
+                continue;
+            }
+            for &backslash in modes {
+                let escapes = backslash && quote != b'`';
+                if let Some(start) = lexer::string_end(input, 0, quote, escapes)
+                    && consider(start, backslash, Before::String, context)
+                {
+                    return best;
+                }
             }
         }
     }
@@ -166,14 +188,25 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
 
     // Embedded breakout after an arbitrary prefix (e.g. a URL path `/blog)) UNION ALL SELECT ...`,
     // a random token `foo-1 waitfor delay '0:0:15' --`, or `prefix) AND (SELECT ...)`).
-    if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+    let has_paren = profile.has(ByteClass::Paren);
+    let has_kw_sep = profile.len >= 13
+        && profile.has_any(
+            ByteClass::Space as u32
+                | ByteClass::Newline as u32
+                | ByteClass::Slash as u32
+                | ByteClass::OpPunct as u32,
+        );
+    if best.as_ref().is_none_or(|b| b.tier < Tier::High)
+        && profile.has_alpha()
+        && (has_paren || has_kw_sep)
+    {
         let scan_len = input.len().min(64 * 1024);
         let bytes = &input[..scan_len];
         let mut i = 1usize;
         let mut probes = 0usize;
         while i < scan_len && probes < 8 {
             let b = bytes[i];
-            if b == b')' && bytes[i - 1] != b')' {
+            if has_paren && b == b')' && bytes[i - 1] != b')' {
                 let mut k = i;
                 while k < scan_len && bytes[k] == b')' {
                     k += 1;
@@ -183,18 +216,24 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
                     ws += 1;
                 }
                 let rest = &bytes[ws..];
-                let starts_clause = ws > k
-                    && ((rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"union"))
-                        || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"waitfor"))
-                        || (rest.len() >= 3
-                            && rest[..3].eq_ignore_ascii_case(b"and")
-                            && rest.get(3).is_some_and(|&c| c <= 0x20 || c == b'('))
-                        || (rest.len() >= 2
-                            && rest[..2].eq_ignore_ascii_case(b"or")
-                            && rest.get(2).is_some_and(|&c| c <= 0x20 || c == b'('))
-                        || (rest.len() >= 2
-                            && rest[..2].eq_ignore_ascii_case(b"as")
-                            && rest.get(2).is_some_and(|&c| c <= 0x20)));
+                let starts_clause = (ws >= k
+                    && rest.first() == Some(&b';')
+                    && rest[1..]
+                        .trim_ascii_start()
+                        .first()
+                        .is_some_and(|&c| c == b'(' || c.is_ascii_alphabetic()))
+                    || (ws > k
+                        && ((rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"union"))
+                            || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"waitfor"))
+                            || (rest.len() >= 3
+                                && rest[..3].eq_ignore_ascii_case(b"and")
+                                && rest.get(3).is_some_and(|&c| c <= 0x20 || c == b'('))
+                            || (rest.len() >= 2
+                                && rest[..2].eq_ignore_ascii_case(b"or")
+                                && rest.get(2).is_some_and(|&c| c <= 0x20 || c == b'('))
+                            || (rest.len() >= 2
+                                && rest[..2].eq_ignore_ascii_case(b"as")
+                                && rest.get(2).is_some_and(|&c| c <= 0x20))));
                 if starts_clause {
                     probes += 1;
                     let seen = grammar::walk(input, i, true, Before::Value);

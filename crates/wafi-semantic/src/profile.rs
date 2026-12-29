@@ -64,6 +64,8 @@ pub enum ByteClass {
     Control = 1 << 28,
     /// Non-ASCII bytes (`0x80..=0xff`)
     High = 1 << 29,
+    /// `+` (also sets `OpPunct` so existing callers see no change)
+    Plus = 1 << 30,
 }
 
 const fn class_of(b: u8) -> u32 {
@@ -94,7 +96,8 @@ const fn class_of(b: u8) -> u32 {
         b'=' => ByteClass::Equals as u32,
         b'!' => ByteClass::Bang as u32,
         b'?' => ByteClass::Question as u32,
-        b'+' | b'-' | b'*' | b'~' | b'^' | b'@' | b',' => ByteClass::OpPunct as u32,
+        b'+' => ByteClass::OpPunct as u32 | ByteClass::Plus as u32,
+        b'-' | b'*' | b'~' | b'^' | b'@' | b',' => ByteClass::OpPunct as u32,
         0 => ByteClass::Nul as u32,
         1..=0x1f | 0x7f => ByteClass::Control as u32,
         0x80..=0xff => ByteClass::High as u32,
@@ -102,7 +105,7 @@ const fn class_of(b: u8) -> u32 {
     }
 }
 
-const ALL_BITS: u32 = (1u32 << 30) - 1;
+const ALL_BITS: u32 = (1u32 << 31) - 1;
 
 const TABLE: [u32; 256] = {
     let mut t = [0u32; 256];

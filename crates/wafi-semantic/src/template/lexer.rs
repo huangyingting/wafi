@@ -65,18 +65,37 @@ pub(crate) struct ExprTok {
     pub kind: ExprTokKind,
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+fn find_bytes_bounded(haystack: &[u8], needle: &[u8], budget: &mut usize) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() || *budget == 0 {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let limit = (haystack.len() - needle.len() + 1).min(*budget);
+    let first = needle[0];
+    let mut i = 0;
+    while i < limit {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            *budget = budget.saturating_sub(i + 1);
+            return Some(i);
+        }
+        i += 1;
+    }
+    *budget = budget.saturating_sub(limit);
+    None
 }
 
-/// Find closing delimiter respecting quoted strings inside template blocks.
-fn find_close_quote_aware(src: &[u8], start: usize, close: &[u8]) -> Option<usize> {
+/// Find closing delimiter respecting quoted strings inside template blocks,
+/// consuming from the shared per-input `budget` so unclosed delimiters stay O(n).
+fn find_close_quote_aware(
+    src: &[u8],
+    start: usize,
+    close: &[u8],
+    budget: &mut usize,
+) -> Option<usize> {
     let mut i = start;
     let mut in_quote: Option<u8> = None;
-    while i + close.len() <= src.len() {
+    let close0 = close[0];
+    while i + close.len() <= src.len() && *budget > 0 {
+        *budget -= 1;
         let b = src[i];
         if let Some(q) = in_quote {
             if b == b'\\' && i + 1 < src.len() {
@@ -94,7 +113,7 @@ fn find_close_quote_aware(src: &[u8], start: usize, close: &[u8]) -> Option<usiz
             i += 1;
             continue;
         }
-        if &src[i..i + close.len()] == close {
+        if b == close0 && &src[i..i + close.len()] == close {
             return Some(i);
         }
         i += 1;
@@ -156,328 +175,366 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
             break;
         }
 
-        // Jinja2 / Twig / Handlebars / Angular / doT.js: `{{ ... }}` and `{{= ... }}`
-        if input[i] == b'{' && input[i + 1] == b'{' {
-            let mut body_start = i + 2;
-            if matches!(input.get(body_start), Some(b'=' | b'-')) {
-                body_start += 1;
-            }
-            let body_end = find_close_quote_aware(input, body_start, b"}}")
-                .or_else(|| find_bytes(&input[body_start..], b"}}").map(|r| body_start + r))
-                .unwrap_or(input.len());
-            let span_end = (body_end + 2).min(input.len());
-            out.blocks.push(TemplateBlock {
-                kind: BlockKind::Expr { strong_delim: true },
-                engine: "jinja",
-                body: body_start..body_end,
-                span: i..span_end,
-            });
-            i = span_end;
-            continue;
-        }
+        match input[i] {
+            b'{' => {
+                let next = input[i + 1];
+                // Jinja2 / Twig / Handlebars / Angular / doT.js: `{{ ... }}` and `{{= ... }}`
+                if next == b'{' {
+                    let mut body_start = i + 2;
+                    if matches!(input.get(body_start), Some(b'=' | b'-')) {
+                        body_start += 1;
+                    }
+                    let body_end =
+                        find_close_quote_aware(input, body_start, b"}}", &mut lookahead_budget)
+                            .or_else(|| {
+                                find_bytes_bounded(
+                                    &input[body_start..],
+                                    b"}}",
+                                    &mut lookahead_budget,
+                                )
+                                .map(|r| body_start + r)
+                            })
+                            .unwrap_or(input.len());
+                    let span_end = (body_end + 2).min(input.len());
+                    out.blocks.push(TemplateBlock {
+                        kind: BlockKind::Expr { strong_delim: true },
+                        engine: "jinja",
+                        body: body_start..body_end,
+                        span: i..span_end,
+                    });
+                    i = span_end;
+                    continue;
+                }
 
-        // Jinja2 / Twig / Django / Pebble directive: `{% ... %}`
-        if input[i] == b'{' && input[i + 1] == b'%' {
-            let body_start = i + 2;
-            let body_end = find_close_quote_aware(input, body_start, b"%}")
-                .or_else(|| find_bytes(&input[body_start..], b"%}").map(|r| body_start + r))
-                .unwrap_or(input.len());
-            let span_end = (body_end + 2).min(input.len());
-            out.blocks.push(TemplateBlock {
-                kind: BlockKind::Directive,
-                engine: "jinja_stmt",
-                body: body_start..body_end,
-                span: i..span_end,
-            });
-            i = span_end;
-            continue;
-        }
+                // Jinja2 / Twig / Django / Pebble directive: `{% ... %}`
+                if next == b'%' {
+                    let body_start = i + 2;
+                    let body_end =
+                        find_close_quote_aware(input, body_start, b"%}", &mut lookahead_budget)
+                            .or_else(|| {
+                                find_bytes_bounded(
+                                    &input[body_start..],
+                                    b"%}",
+                                    &mut lookahead_budget,
+                                )
+                                .map(|r| body_start + r)
+                            })
+                            .unwrap_or(input.len());
+                    let span_end = (body_end + 2).min(input.len());
+                    out.blocks.push(TemplateBlock {
+                        kind: BlockKind::Directive,
+                        engine: "jinja_stmt",
+                        body: body_start..body_end,
+                        span: i..span_end,
+                    });
+                    i = span_end;
+                    continue;
+                }
 
-        // Smarty: `{$var...}`
-        if input[i] == b'{'
-            && input[i + 1] == b'$'
-            && input.get(i + 2).is_some_and(u8::is_ascii_alphabetic)
-        {
-            let body_start = i + 1;
-            if let Some(body_end) = find_close_quote_aware(input, body_start, b"}") {
-                out.blocks.push(TemplateBlock {
-                    kind: BlockKind::Expr { strong_delim: true },
-                    engine: "smarty",
-                    body: body_start..body_end,
-                    span: i..body_end + 1,
-                });
-                i = body_end + 1;
-                continue;
-            }
-        }
-
-        // Smarty / Latte single-brace PHP block: `{php ...}`
-        if input[i] == b'{'
-            && input[i + 1..].len() >= 4
-            && input[i + 1..i + 4].eq_ignore_ascii_case(b"php")
-            && input[i + 4].is_ascii_whitespace()
-            && let Some(close) = find_balanced_delim(input, i, b'{', b'}', &mut lookahead_budget)
-        {
-            out.blocks.push(TemplateBlock {
-                kind: BlockKind::Directive,
-                engine: "smarty_php",
-                body: i + 5..close,
-                span: i..close + 1,
-            });
-            i = close + 1;
-            continue;
-        }
-
-        // Smarty / Latte static method call block: `{ClassName::method(...)}`
-        if input[i] == b'{' && (input[i + 1].is_ascii_alphabetic() || input[i + 1] == b'_') {
-            let mut k = i + 1;
-            while k < input.len() && (input[k].is_ascii_alphanumeric() || input[k] == b'_') {
-                k += 1;
-            }
-            if k + 2 < input.len()
-                && input[k] == b':'
-                && input[k + 1] == b':'
-                && input[k + 2].is_ascii_alphabetic()
-                && let Some(close) =
-                    find_balanced_delim(input, i, b'{', b'}', &mut lookahead_budget)
-                && input[k + 2..close].contains(&b'(')
-            {
-                out.blocks.push(TemplateBlock {
-                    kind: BlockKind::Expr { strong_delim: true },
-                    engine: "smarty",
-                    body: i + 1..close,
-                    span: i..close + 1,
-                });
-                i = close + 1;
-                continue;
-            }
-        }
-
-        // HFS macro template block: `{.exec|... .}`, `{.add|... .}`
-        if input[i] == b'{' && input[i + 1] == b'.' {
-            let body_start = i + 2;
-            if let Some(rel) = find_bytes(&input[body_start..], b".}") {
-                let body_end = body_start + rel;
-                out.blocks.push(TemplateBlock {
-                    kind: BlockKind::Directive,
-                    engine: "hfs",
-                    body: body_start..body_end,
-                    span: i..body_end + 2,
-                });
-                i = body_end + 2;
-                continue;
-            }
-        }
-
-        // Thymeleaf / Freemarker / Ruby / EL: `${...}`, `*{...}`, `#{...}` (and nested `${{...}}`)
-        if (input[i] == b'$' || input[i] == b'*' || input[i] == b'#') && input[i + 1] == b'{' {
-            if input.get(i + 2) == Some(&b'{') {
-                // Delegate `${{ ... }}` to `{{ ... }}` on next byte.
-                i += 1;
-                continue;
-            }
-            let body_start = i + 2;
-            let body_end = find_close_quote_aware(input, body_start, b"}").unwrap_or(input.len());
-            let span_end = (body_end + 1).min(input.len());
-            let is_thymeleaf_pre = i >= 2 && &input[i - 2..i] == b"__";
-            let strong = is_thymeleaf_pre || input[i] == b'#';
-            let engine = if is_thymeleaf_pre {
-                "thymeleaf"
-            } else if input[i] == b'#' {
-                "hash_brace"
-            } else {
-                "dollar_brace"
-            };
-            out.blocks.push(TemplateBlock {
-                kind: BlockKind::Expr {
-                    strong_delim: strong,
-                },
-                engine,
-                body: body_start..body_end,
-                span: i..span_end,
-            });
-            i = span_end;
-            continue;
-        }
-
-        // Thymeleaf / AngularJS / Vue / Pebble inline expression: `[[ ... ]]`
-        if input[i] == b'[' && input[i + 1] == b'[' {
-            let body_start = i + 2;
-            if let Some(body_end) = find_close_quote_aware(input, body_start, b"]]")
-                && body_end > body_start
-                && body_end - body_start <= 256
-            {
-                out.blocks.push(TemplateBlock {
-                    kind: BlockKind::Expr {
-                        strong_delim: false,
-                    },
-                    engine: "thymeleaf_inline",
-                    body: body_start..body_end,
-                    span: i..body_end + 2,
-                });
-                i = body_end + 2;
-                continue;
-            }
-        }
-
-        // ERB / EJS / JSP: `<%= ... %>` and `<% ... %>`
-        if input[i] == b'<' && input[i + 1] == b'%' {
-            let is_expr = input.get(i + 2) == Some(&b'=');
-            let body_start = i + if is_expr { 3 } else { 2 };
-            let body_end = find_close_quote_aware(input, body_start, b"%>")
-                .or_else(|| find_bytes(&input[body_start..], b"%>").map(|r| body_start + r))
-                .unwrap_or(input.len());
-            let span_end = (body_end + 2).min(input.len());
-            out.blocks.push(TemplateBlock {
-                kind: if is_expr {
-                    BlockKind::Expr { strong_delim: true }
-                } else {
-                    BlockKind::Directive
-                },
-                engine: "erb",
-                body: body_start..body_end,
-                span: i..span_end,
-            });
-            i = span_end;
-            continue;
-        }
-
-        // Freemarker directive: `<#assign ...>`, `<#eval ...>`, `<#include ...>`, `<#list ...>`
-        if input[i] == b'<'
-            && input[i + 1] == b'#'
-            && input.get(i + 2).is_some_and(u8::is_ascii_alphabetic)
-        {
-            let body_start = i + 2;
-            let body_end = find_close_quote_aware(input, body_start, b">").unwrap_or(input.len());
-            let span_end = (body_end + 1).min(input.len());
-            out.blocks.push(TemplateBlock {
-                kind: BlockKind::Directive,
-                engine: "freemarker",
-                body: body_start..body_end,
-                span: i..span_end,
-            });
-            i = span_end;
-            continue;
-        }
-
-        // Razor: `@( ... )` and `@{ ... }`
-        if input[i] == b'@'
-            && input[i + 1] == b'('
-            && let Some(close) =
-                find_balanced_delim(input, i + 1, b'(', b')', &mut lookahead_budget)
-        {
-            out.blocks.push(TemplateBlock {
-                kind: BlockKind::Expr { strong_delim: true },
-                engine: "razor",
-                body: i + 2..close,
-                span: i..close + 1,
-            });
-            i = close + 1;
-            continue;
-        }
-        if input[i] == b'@'
-            && input[i + 1] == b'{'
-            && let Some(close) =
-                find_balanced_delim(input, i + 1, b'{', b'}', &mut lookahead_budget)
-        {
-            out.blocks.push(TemplateBlock {
-                kind: BlockKind::Directive,
-                engine: "razor_code",
-                body: i + 2..close,
-                span: i..close + 1,
-            });
-            i = close + 1;
-            continue;
-        }
-
-        // Velocity directives: `#set(...)`, `#foreach(...)`, `#include(...)`, `#parse(...)`, `#evaluate(...)`
-        if input[i] == b'#' && input[i + 1].is_ascii_alphabetic() {
-            let kw_start = i + 1;
-            let mut k = kw_start;
-            while k < input.len() && input[k].is_ascii_alphabetic() {
-                k += 1;
-            }
-            let kw = &input[kw_start..k];
-            let is_vel_kw = kw.eq_ignore_ascii_case(b"set")
-                || kw.eq_ignore_ascii_case(b"foreach")
-                || kw.eq_ignore_ascii_case(b"include")
-                || kw.eq_ignore_ascii_case(b"parse")
-                || kw.eq_ignore_ascii_case(b"evaluate")
-                || kw.eq_ignore_ascii_case(b"macro");
-            let mut p = k;
-            while p < input.len() && input[p].is_ascii_whitespace() {
-                p += 1;
-            }
-            if is_vel_kw
-                && input.get(p) == Some(&b'(')
-                && let Some(close) =
-                    find_balanced_delim(input, p, b'(', b')', &mut lookahead_budget)
-            {
-                out.blocks.push(TemplateBlock {
-                    kind: BlockKind::Directive,
-                    engine: "velocity",
-                    body: kw_start..close + 1,
-                    span: i..close + 1,
-                });
-                i = close + 1;
-                continue;
-            }
-        }
-
-        // Bare Velocity reflection chain (`$class.inspect(...)`, `$e.getClass()...`)
-        if input[i] == b'$'
-            && input[i + 1].is_ascii_alphabetic()
-            && (i == 0 || !input[i - 1].is_ascii_alphanumeric())
-        {
-            // Only extract as an expression block if followed by `.` + `(` within 128 bytes.
-            let end_limit = (i + 256).min(input.len());
-            let tail = &input[i..end_limit];
-            if tail.contains(&b'.') && tail.contains(&b'(') {
-                // Scan valid Velocity expression characters.
-                let mut end = i + 1;
-                let mut paren = 0usize;
-                let mut in_q: Option<u8> = None;
-                while end < end_limit {
-                    let c = input[end];
-                    if let Some(q) = in_q {
-                        if c == b'\\' && end + 1 < end_limit {
-                            end += 2;
-                            continue;
-                        }
-                        if c == q {
-                            in_q = None;
-                        }
-                        end += 1;
+                // Smarty: `{$var...}`
+                if next == b'$' && input.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
+                    let body_start = i + 1;
+                    if let Some(body_end) =
+                        find_close_quote_aware(input, body_start, b"}", &mut lookahead_budget)
+                    {
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Expr { strong_delim: true },
+                            engine: "smarty",
+                            body: body_start..body_end,
+                            span: i..body_end + 1,
+                        });
+                        i = body_end + 1;
                         continue;
                     }
-                    match c {
-                        b'\'' | b'"' => in_q = Some(c),
-                        b'(' => paren += 1,
-                        b')' => {
-                            if paren == 0 {
-                                break;
-                            }
-                            paren -= 1;
-                        }
-                        b';' | b'\n' | b'\r' => break,
-                        b' ' | b'\t' if paren == 0 => break,
-                        _ => {}
-                    }
-                    end += 1;
                 }
-                if end > i + 4 && input[i..end].contains(&b'(') {
+
+                // Smarty / Latte single-brace PHP block: `{php ...}`
+                if input[i + 1..].len() >= 4
+                    && input[i + 1..i + 4].eq_ignore_ascii_case(b"php")
+                    && input[i + 4].is_ascii_whitespace()
+                    && let Some(close) =
+                        find_balanced_delim(input, i, b'{', b'}', &mut lookahead_budget)
+                {
+                    out.blocks.push(TemplateBlock {
+                        kind: BlockKind::Directive,
+                        engine: "smarty_php",
+                        body: i + 5..close,
+                        span: i..close + 1,
+                    });
+                    i = close + 1;
+                    continue;
+                }
+
+                // Smarty / Latte static method call block: `{ClassName::method(...)}`
+                if next.is_ascii_alphabetic() || next == b'_' {
+                    let mut k = i + 1;
+                    while k < input.len() && (input[k].is_ascii_alphanumeric() || input[k] == b'_')
+                    {
+                        k += 1;
+                    }
+                    if k + 2 < input.len()
+                        && input[k] == b':'
+                        && input[k + 1] == b':'
+                        && input[k + 2].is_ascii_alphabetic()
+                        && let Some(close) =
+                            find_balanced_delim(input, i, b'{', b'}', &mut lookahead_budget)
+                        && input[k + 2..close].contains(&b'(')
+                    {
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Expr { strong_delim: true },
+                            engine: "smarty",
+                            body: i + 1..close,
+                            span: i..close + 1,
+                        });
+                        i = close + 1;
+                        continue;
+                    }
+                }
+
+                // HFS macro template block: `{.exec|... .}`, `{.add|... .}`
+                if next == b'.' {
+                    let body_start = i + 2;
+                    if let Some(rel) =
+                        find_bytes_bounded(&input[body_start..], b".}", &mut lookahead_budget)
+                    {
+                        let body_end = body_start + rel;
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Directive,
+                            engine: "hfs",
+                            body: body_start..body_end,
+                            span: i..body_end + 2,
+                        });
+                        i = body_end + 2;
+                        continue;
+                    }
+                }
+            }
+            b'$' | b'*' | b'#' => {
+                let next = input[i + 1];
+                // Thymeleaf / Freemarker / Ruby / EL: `${...}`, `*{...}`, `#{...}` (and nested `${{...}}`)
+                if next == b'{' {
+                    if input.get(i + 2) == Some(&b'{') {
+                        // Delegate `${{ ... }}` to `{{ ... }}` on next byte.
+                        i += 1;
+                        continue;
+                    }
+                    let body_start = i + 2;
+                    let body_end =
+                        find_close_quote_aware(input, body_start, b"}", &mut lookahead_budget)
+                            .unwrap_or(input.len());
+                    let span_end = (body_end + 1).min(input.len());
+                    let is_thymeleaf_pre = i >= 2 && &input[i - 2..i] == b"__";
+                    let strong = is_thymeleaf_pre || input[i] == b'#';
+                    let engine = if is_thymeleaf_pre {
+                        "thymeleaf"
+                    } else if input[i] == b'#' {
+                        "hash_brace"
+                    } else {
+                        "dollar_brace"
+                    };
                     out.blocks.push(TemplateBlock {
                         kind: BlockKind::Expr {
-                            strong_delim: false,
+                            strong_delim: strong,
                         },
-                        engine: "velocity_ref",
-                        body: i..end,
-                        span: i..end,
+                        engine,
+                        body: body_start..body_end,
+                        span: i..span_end,
                     });
-                    i = end;
+                    i = span_end;
+                    continue;
+                }
+
+                // Velocity directives: `#set(...)`, `#foreach(...)`, `#include(...)`, `#parse(...)`, `#evaluate(...)`
+                if input[i] == b'#' && next.is_ascii_alphabetic() {
+                    let kw_start = i + 1;
+                    let mut k = kw_start;
+                    while k < input.len() && input[k].is_ascii_alphabetic() {
+                        k += 1;
+                    }
+                    let kw = &input[kw_start..k];
+                    let is_vel_kw = kw.eq_ignore_ascii_case(b"set")
+                        || kw.eq_ignore_ascii_case(b"foreach")
+                        || kw.eq_ignore_ascii_case(b"include")
+                        || kw.eq_ignore_ascii_case(b"parse")
+                        || kw.eq_ignore_ascii_case(b"evaluate")
+                        || kw.eq_ignore_ascii_case(b"macro");
+                    let mut p = k;
+                    while p < input.len() && input[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if is_vel_kw
+                        && input.get(p) == Some(&b'(')
+                        && let Some(close) =
+                            find_balanced_delim(input, p, b'(', b')', &mut lookahead_budget)
+                    {
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Directive,
+                            engine: "velocity",
+                            body: kw_start..close + 1,
+                            span: i..close + 1,
+                        });
+                        i = close + 1;
+                        continue;
+                    }
+                }
+
+                // Bare Velocity reflection chain (`$class.inspect(...)`, `$e.getClass()...`)
+                if input[i] == b'$'
+                    && next.is_ascii_alphabetic()
+                    && (i == 0 || !input[i - 1].is_ascii_alphanumeric())
+                {
+                    // Only extract as an expression block if followed by `.` + `(` within 128 bytes.
+                    let end_limit = (i + 256).min(input.len());
+                    let tail = &input[i..end_limit];
+                    if tail.contains(&b'.') && tail.contains(&b'(') {
+                        // Scan valid Velocity expression characters.
+                        let mut end = i + 1;
+                        let mut paren = 0usize;
+                        let mut in_q: Option<u8> = None;
+                        while end < end_limit {
+                            let c = input[end];
+                            if let Some(q) = in_q {
+                                if c == b'\\' && end + 1 < end_limit {
+                                    end += 2;
+                                    continue;
+                                }
+                                if c == q {
+                                    in_q = None;
+                                }
+                                end += 1;
+                                continue;
+                            }
+                            match c {
+                                b'\'' | b'"' => in_q = Some(c),
+                                b'(' => paren += 1,
+                                b')' => {
+                                    if paren == 0 {
+                                        break;
+                                    }
+                                    paren -= 1;
+                                }
+                                b';' | b'\n' | b'\r' => break,
+                                b' ' | b'\t' if paren == 0 => break,
+                                _ => {}
+                            }
+                            end += 1;
+                        }
+                        if end > i + 4 && input[i..end].contains(&b'(') {
+                            out.blocks.push(TemplateBlock {
+                                kind: BlockKind::Expr {
+                                    strong_delim: false,
+                                },
+                                engine: "velocity_ref",
+                                body: i..end,
+                                span: i..end,
+                            });
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            b'[' => {
+                // Thymeleaf / AngularJS / Vue / Pebble inline expression: `[[ ... ]]`
+                if input[i + 1] == b'[' {
+                    let body_start = i + 2;
+                    if let Some(body_end) =
+                        find_close_quote_aware(input, body_start, b"]]", &mut lookahead_budget)
+                        && body_end > body_start
+                        && body_end - body_start <= 256
+                    {
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Expr {
+                                strong_delim: false,
+                            },
+                            engine: "thymeleaf_inline",
+                            body: body_start..body_end,
+                            span: i..body_end + 2,
+                        });
+                        i = body_end + 2;
+                        continue;
+                    }
+                }
+            }
+            b'<' => {
+                let next = input[i + 1];
+                // ERB / EJS / JSP: `<%= ... %>` and `<% ... %>`
+                if next == b'%' {
+                    let is_expr = input.get(i + 2) == Some(&b'=');
+                    let body_start = i + if is_expr { 3 } else { 2 };
+                    let body_end =
+                        find_close_quote_aware(input, body_start, b"%>", &mut lookahead_budget)
+                            .or_else(|| {
+                                find_bytes_bounded(
+                                    &input[body_start..],
+                                    b"%>",
+                                    &mut lookahead_budget,
+                                )
+                                .map(|r| body_start + r)
+                            })
+                            .unwrap_or(input.len());
+                    let span_end = (body_end + 2).min(input.len());
+                    out.blocks.push(TemplateBlock {
+                        kind: if is_expr {
+                            BlockKind::Expr { strong_delim: true }
+                        } else {
+                            BlockKind::Directive
+                        },
+                        engine: "erb",
+                        body: body_start..body_end,
+                        span: i..span_end,
+                    });
+                    i = span_end;
+                    continue;
+                }
+
+                // Freemarker directive: `<#assign ...>`, `<#eval ...>`, `<#include ...>`, `<#list ...>`
+                if next == b'#' && input.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
+                    let body_start = i + 2;
+                    let body_end =
+                        find_close_quote_aware(input, body_start, b">", &mut lookahead_budget)
+                            .unwrap_or(input.len());
+                    let span_end = (body_end + 1).min(input.len());
+                    out.blocks.push(TemplateBlock {
+                        kind: BlockKind::Directive,
+                        engine: "freemarker",
+                        body: body_start..body_end,
+                        span: i..span_end,
+                    });
+                    i = span_end;
                     continue;
                 }
             }
+            b'@' => {
+                // Razor: `@( ... )` and `@{ ... }`
+                if input[i + 1] == b'('
+                    && let Some(close) =
+                        find_balanced_delim(input, i + 1, b'(', b')', &mut lookahead_budget)
+                {
+                    out.blocks.push(TemplateBlock {
+                        kind: BlockKind::Expr { strong_delim: true },
+                        engine: "razor",
+                        body: i + 2..close,
+                        span: i..close + 1,
+                    });
+                    i = close + 1;
+                    continue;
+                }
+                if input[i + 1] == b'{'
+                    && let Some(close) =
+                        find_balanced_delim(input, i + 1, b'{', b'}', &mut lookahead_budget)
+                {
+                    out.blocks.push(TemplateBlock {
+                        kind: BlockKind::Directive,
+                        engine: "razor_code",
+                        body: i + 2..close,
+                        span: i..close + 1,
+                    });
+                    i = close + 1;
+                    continue;
+                }
+            }
+            _ => {}
         }
 
         i += 1;

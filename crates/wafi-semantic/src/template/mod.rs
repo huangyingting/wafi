@@ -16,12 +16,9 @@ use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 use lexer::{BlockKind, MAX_SCAN_BYTES};
 
-/// Fast prefilter: template syntax requires `{` (`{{`, `{%`, `${`, `*{`, `#{`, `{$`, `{.`),
-/// `<` with `%`/`#` (`<%=`, `<#`), or `(` with `#`/`@`/`$` (`#set(`, `@(`, `$class.inspect(`).
-pub fn maybe_matches(profile: &ByteProfile) -> bool {
-    if profile.len < 4 {
-        return false;
-    }
+/// Fast check for core (non-Jelly) template delimiters.
+#[inline]
+fn has_core_template_chars(profile: &ByteProfile) -> bool {
     if profile.has(ByteClass::Brace) {
         return true;
     }
@@ -44,6 +41,62 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
     false
 }
 
+/// Fast prefilter: template syntax requires `{` (`{{`, `{%`, `${`, `*{`, `#{`, `{$`, `{.`),
+/// `<` with `%`/`#` (`<%=`, `<#`), `<` with `:` (ServiceNow Jelly `<g:evaluate>`),
+/// or `(` with `#`/`@`/`$` (`#set(`, `@(`, `$class.inspect(`).
+pub fn maybe_matches(profile: &ByteProfile) -> bool {
+    if profile.len < 4 {
+        return false;
+    }
+    if has_core_template_chars(profile) {
+        return true;
+    }
+    // ServiceNow Apache Commons Jelly XML directives (`<g:evaluate>`, `<g2:evaluate>`).
+    profile.len >= 12
+        && profile.has(ByteClass::Lt)
+        && profile.has(ByteClass::Colon)
+        && profile.has_alpha()
+}
+
+/// Detect ServiceNow / Apache Commons Jelly `<g:evaluate ...>` or `<g2:evaluate ...>`
+/// server-side script evaluation tags (e.g. CVE-2024-4879, CVE-2024-5217).
+fn find_jelly_evaluate(slice: &[u8]) -> Option<Finding> {
+    let mut i = 0usize;
+    while i + 11 < slice.len() {
+        if slice[i] == b'<' {
+            let rest = &slice[i + 1..];
+            let prefix_len = if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"g:evaluate") {
+                Some(10)
+            } else if rest.len() >= 11 && rest[..11].eq_ignore_ascii_case(b"g2:evaluate") {
+                Some(11)
+            } else {
+                None
+            };
+            if let Some(plen) = prefix_len {
+                let after = rest.get(plen).copied();
+                if matches!(
+                    after,
+                    Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') | None
+                ) {
+                    let end = slice[i + 1 + plen..]
+                        .iter()
+                        .position(|&b| b == b'>')
+                        .map(|r| i + 1 + plen + r + 1)
+                        .unwrap_or(slice.len());
+                    return Some(Finding {
+                        tier: Tier::High,
+                        construct: "template.jelly_evaluate",
+                        context: "jelly",
+                        span: i..end,
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub struct TemplateAnalyser;
 
 impl Analyser for TemplateAnalyser {
@@ -58,6 +111,10 @@ impl Analyser for TemplateAnalyser {
     fn detect(&self, input: &[u8]) -> Option<Finding> {
         detect(input)
     }
+
+    fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+        detect_with_profile(input, profile)
+    }
 }
 
 fn update_best(best: &mut Option<Finding>, candidate: Finding) {
@@ -70,12 +127,28 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
 /// Smarty, Razor, Handlebars, and HFS template syntax.
 pub fn detect(input: &[u8]) -> Option<Finding> {
     let profile = ByteProfile::of(input);
-    if !maybe_matches(&profile) {
+    detect_with_profile(input, &profile)
+}
+
+pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    if !maybe_matches(profile) {
         return None;
     }
     let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
-    let scan = lexer::extract_blocks(slice);
     let mut best: Option<Finding> = None;
+
+    if profile.has(ByteClass::Lt)
+        && profile.has(ByteClass::Colon)
+        && let Some(jelly) = find_jelly_evaluate(slice)
+    {
+        return Some(jelly);
+    }
+
+    if !has_core_template_chars(profile) {
+        return None;
+    }
+
+    let scan = lexer::extract_blocks(slice);
 
     if scan.over_budget {
         update_best(
@@ -116,9 +189,11 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
     // Pug / Jade unbuffered code lines (`- var r = global.process.mainModule.require\n= r('child_process')...`)
     if best.as_ref().is_none_or(|b| b.tier < Tier::High)
         && slice.len() <= 2048
-        && (slice
-            .windows(18)
-            .any(|w| w.eq_ignore_ascii_case(b"process.mainmodule"))
+        && profile.has_alpha()
+        && ((profile.has(ByteClass::Dot)
+            && slice
+                .windows(18)
+                .any(|w| w.eq_ignore_ascii_case(b"process.mainmodule")))
             || slice
                 .windows(13)
                 .any(|w| w.eq_ignore_ascii_case(b"child_process")))

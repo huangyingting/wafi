@@ -83,6 +83,10 @@ impl Analyser for XssAnalyser {
     fn detect(&self, input: &[u8]) -> Option<Finding> {
         detect(input)
     }
+
+    fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+        detect_with_profile(input, profile)
+    }
 }
 
 /// Known HTML/DOM event handler names (all lowercase, starting with `on`).
@@ -279,6 +283,8 @@ fn is_benign_js_noop(rest: &[u8]) -> bool {
         || s == b"void(0)"
         || s == b"void0"
         || s == b"void(0x0)"
+        || s == b"void(null)"
+        || s == b"voidnull"
         || s == b"void('')"
         || s == b"void(\"\")"
         || s == b"//"
@@ -675,8 +681,6 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
         let mut has_prose_comma = false;
         let mut meta_equiv: Option<&[u8]> = None;
         let mut meta_content: Option<&[u8]> = None;
-        let mut link_is_stylesheet = false;
-        let mut link_href: Option<&[u8]> = None;
 
         // Parse attributes inside `<tag ...>`.
         while i < input.len() && input[i] != b'>' && tokens < MAX_TOKENS {
@@ -935,18 +939,6 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                         meta_content = Some(val);
                     }
                 }
-
-                // `<link rel="stylesheet" href="http://...">`
-                if tag_name.eq_ignore_ascii_case(b"link") {
-                    if attr_name.eq_ignore_ascii_case(b"rel")
-                        && val.eq_ignore_ascii_case(b"stylesheet")
-                    {
-                        link_is_stylesheet = true;
-                    }
-                    if attr_name.eq_ignore_ascii_case(b"href") {
-                        link_href = Some(val);
-                    }
-                }
             }
         }
 
@@ -991,23 +983,6 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                     },
                 );
             }
-        }
-
-        if link_is_stylesheet
-            && let Some(href) = link_href
-            && (contains_ci(href, b"http://")
-                || contains_ci(href, b"https://")
-                || href.starts_with(b"//"))
-        {
-            update_best(
-                best,
-                Finding {
-                    tier: Tier::Medium,
-                    construct: "xss.dangerous_tag",
-                    context,
-                    span: tag_start..i,
-                },
-            );
         }
 
         if is_high_risk_tag(tag_name) {
@@ -1168,11 +1143,19 @@ fn scan_attr_breakout(input: &[u8], best: &mut Option<Finding>) {
 /// (`window['alert'](...)`, `parent['eval'](...)`, `window['al'+'ert'](1)`).
 /// Uses the real ECMAScript parser in `crate::js` in strict breakout mode so
 /// random punctuation noise is rejected by grammar rather than heuristics.
-fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
-    if is_likely_binary(input) {
+fn scan_js_breakout(input: &[u8], profile: &ByteProfile, best: &mut Option<Finding>) {
+    if (profile.has(ByteClass::Control) || profile.has(ByteClass::Nul) || input.len() >= 4)
+        && is_likely_binary(input)
+    {
         return;
     }
-    for (quote, ctx) in [(b'\'', "js_single"), (b'"', "js_double")] {
+    for (quote, cls, ctx) in [
+        (b'\'', ByteClass::SingleQuote, "js_single"),
+        (b'"', ByteClass::DoubleQuote, "js_double"),
+    ] {
+        if !profile.has(cls) {
+            continue;
+        }
         let mut i = 0usize;
         while i < input.len() {
             if input[i] == quote {
@@ -1226,7 +1209,10 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
     }
 
     // Template literal interpolation breakout: `${alert(1)}`
-    if let Some(pos) = input.windows(2).position(|w| w == b"${") {
+    if profile.has(ByteClass::Dollar)
+        && profile.has(ByteClass::Brace)
+        && let Some(pos) = input.windows(2).position(|w| w == b"${")
+    {
         let after = &input[pos + 2..];
         if let Some(end) = after.iter().position(|&b| b == b'}')
             && crate::js::analyze_breakout(&after[..end], None).is_breakout_executable()
@@ -1243,38 +1229,53 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
         }
     }
 
-    // Bracket-indexed global/DOM execution sinks: `window['alert'](...)`, `window['al'+'ert'](1)`.
-    const GLOBAL_ROOTS: &[&[u8]] = &[
-        b"window[",
-        b"parent[",
-        b"self[",
-        b"top[",
-        b"this[",
-        b"globalThis[",
-    ];
-    for root in GLOBAL_ROOTS {
-        let mut off = 0usize;
-        while let Some(rel) = input[off..].windows(root.len()).position(|w| w == *root) {
-            let pos = off + rel;
-            let end = (pos + 256).min(input.len());
-            if crate::js::analyze_breakout(&input[pos..end], None).is_breakout_executable() {
-                update_best(
-                    best,
-                    Finding {
-                        tier: Tier::High,
-                        construct: "xss.js_breakout",
-                        context: "js_global",
-                        span: pos..end,
-                    },
-                );
-                break;
+    // Bracket-indexed global/DOM execution sinks in a single pass over `[` bytes:
+    // `window['alert'](...)`, `window['al'+'ert'](1)`.
+    if profile.has(ByteClass::Bracket) && profile.has_alpha() {
+        const GLOBAL_ROOTS: &[&[u8]] = &[
+            b"window",
+            b"parent",
+            b"self",
+            b"top",
+            b"this",
+            b"globalThis",
+        ];
+        let mut i = 3usize;
+        while i < input.len() {
+            if input[i] == b'[' {
+                let prefix = &input[..i];
+                for root in GLOBAL_ROOTS {
+                    if prefix.ends_with(root) {
+                        let pos = i - root.len();
+                        let end = (pos + 256).min(input.len());
+                        if crate::js::analyze_breakout(&input[pos..end], None)
+                            .is_breakout_executable()
+                        {
+                            update_best(
+                                best,
+                                Finding {
+                                    tier: Tier::High,
+                                    construct: "xss.js_breakout",
+                                    context: "js_global",
+                                    span: pos..end,
+                                },
+                            );
+                            return;
+                        }
+                        break;
+                    }
+                }
             }
-            off = pos + root.len();
+            i += 1;
         }
     }
 
     // Prototype/Function constructor execution gadget (`toString.constructor.prototype...`).
-    if contains_ci(input, b".constructor.prototype") && js_is_executable(input) {
+    if profile.has(ByteClass::Dot)
+        && profile.has_alpha()
+        && contains_ci(input, b".constructor.prototype")
+        && js_is_executable(input)
+    {
         update_best(
             best,
             Finding {
@@ -1288,44 +1289,51 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
 
     // Standalone high-confidence JS XSS payloads:
     // 1. `eval(...)` / `Function(...)` at the start of the value (`eval('ale'+'rt(0)')`).
-    let trimmed = input.trim_ascii_start();
-    let starts_with_eval_or_fn =
-        (trimmed.len() >= 6 && trimmed[..4].eq_ignore_ascii_case(b"eval") && trimmed[4] == b'(')
+    if profile.has(ByteClass::Paren) {
+        let trimmed = input.trim_ascii_start();
+        let starts_with_eval_or_fn = (trimmed.len() >= 6
+            && trimmed[..4].eq_ignore_ascii_case(b"eval")
+            && trimmed[4] == b'(')
             || (trimmed.len() >= 10 && trimmed.starts_with(b"Function("));
-    if starts_with_eval_or_fn && crate::js::analyze_breakout(trimmed, None).is_breakout_executable()
-    {
-        update_best(
-            best,
-            Finding {
-                tier: Tier::High,
-                construct: "xss.js_breakout",
-                context: "js_standalone",
-                span: 0..input.len(),
-            },
-        );
-    }
+        if starts_with_eval_or_fn
+            && crate::js::analyze_breakout(trimmed, None).is_breakout_executable()
+        {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct: "xss.js_breakout",
+                    context: "js_standalone",
+                    span: 0..input.len(),
+                },
+            );
+        }
 
-    // 2. Standalone DOM script-element injection (`script=document.createElement('script');...`):
-    // require a compact payload with `document.createElement` near the start so legitimate
-    // multi-KB analytics/IIFE JS blobs (`pageContent`, `SurveyEngine.addOnload`) do not FP.
-    if trimmed.len() <= 512
-        && contains_ci(&trimmed[..trimmed.len().min(64)], b"document.createelement")
-        && contains_ci(trimmed, b"script")
-        && crate::js::analyze_script(trimmed).is_xss_executable()
-    {
-        update_best(
-            best,
-            Finding {
-                tier: Tier::High,
-                construct: "xss.js_breakout",
-                context: "js_dom_script",
-                span: 0..input.len(),
-            },
-        );
+        // 2. Standalone DOM script-element injection (`script=document.createElement('script');...`):
+        // require a compact payload with `document.createElement` near the start so legitimate
+        // multi-KB analytics/IIFE JS blobs (`pageContent`, `SurveyEngine.addOnload`) do not FP.
+        if profile.has(ByteClass::Dot)
+            && trimmed.len() <= 512
+            && contains_ci(&trimmed[..trimmed.len().min(64)], b"document.createelement")
+            && contains_ci(trimmed, b"script")
+            && crate::js::analyze_script(trimmed).is_xss_executable()
+        {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct: "xss.js_breakout",
+                    context: "js_dom_script",
+                    span: 0..input.len(),
+                },
+            );
+        }
     }
 
     // 3. Null-byte smuggled JS sink (`/%00alert(1)`, `/%00document.location=1`).
-    if let Some(nul_pos) = input.iter().position(|&b| b == 0) {
+    if profile.has(ByteClass::Nul)
+        && let Some(nul_pos) = input.iter().position(|&b| b == 0)
+    {
         let after = &input[nul_pos + 1..];
         let end = after
             .iter()
@@ -1350,7 +1358,11 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
 /// Detect XSS in `input` across HTML text, attribute, URL, and JS breakout contexts.
 pub fn detect(input: &[u8]) -> Option<Finding> {
     let profile = ByteProfile::of(input);
-    if !maybe_matches(&profile) {
+    detect_with_profile(input, &profile)
+}
+
+pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    if !maybe_matches(profile) {
         return None;
     }
     let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
@@ -1376,7 +1388,11 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
     // 2. HTML text context (plus CDATA-unwrapped mXSS re-scan when `<![CDATA[` is present).
     if profile.has(ByteClass::Lt) {
         scan_html(slice, "html", true, &mut best);
-        if best.as_ref().is_none_or(|f| f.tier < Tier::High) && contains_ci(slice, b"<![cdata[") {
+        if best.as_ref().is_none_or(|f| f.tier < Tier::High)
+            && profile.has(ByteClass::Bang)
+            && profile.has(ByteClass::Bracket)
+            && contains_ci(slice, b"<![cdata[")
+        {
             let mut unwrapped = Vec::with_capacity(slice.len());
             let mut k = 0usize;
             while k < slice.len() {
@@ -1397,9 +1413,18 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
     // bounded to the URI token so JSON-embedded `\"javascript: void(0);\"` stops at `\"`.
     if best.as_ref().is_none_or(|f| f.tier < Tier::High)
         && profile.has(ByteClass::Colon)
-        && let Some(pos) = slice
-            .windows(11)
-            .position(|w| w.eq_ignore_ascii_case(b"javascript:"))
+        && let Some(pos) = {
+            let mut found = None;
+            let mut ci = 10usize;
+            while ci < slice.len() {
+                if slice[ci] == b':' && slice[ci - 10..ci].eq_ignore_ascii_case(b"javascript") {
+                    found = Some(ci - 10);
+                    break;
+                }
+                ci += 1;
+            }
+            found
+        }
         && (pos == 0 || !slice[pos - 1].is_ascii_alphanumeric())
     {
         let tail = &slice[pos..];
@@ -1444,17 +1469,22 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
     }
 
     // 3. Attribute-breakout context.
-    if profile.has(ByteClass::Equals) && profile.has_quote() {
+    if best.as_ref().is_none_or(|f| f.tier < Tier::High)
+        && profile.has(ByteClass::Equals)
+        && profile.has_quote()
+    {
         scan_attr_breakout(slice, &mut best);
     }
 
     // 4. JS string / template / bracket / constructor / NUL breakout context.
-    if profile.has_quote()
-        || profile.has(ByteClass::Nul)
-        || (profile.has(ByteClass::Dollar) && profile.has(ByteClass::Brace))
-        || (profile.has(ByteClass::Dot) && profile.has(ByteClass::Paren))
+    if best.as_ref().is_none_or(|f| f.tier < Tier::High)
+        && (profile.has_quote()
+            || profile.has(ByteClass::Nul)
+            || (profile.has(ByteClass::Dollar) && profile.has(ByteClass::Brace))
+            || (profile.has(ByteClass::Dot) && profile.has(ByteClass::Paren))
+            || (profile.has(ByteClass::Bracket) && profile.has_alpha()))
     {
-        scan_js_breakout(slice, &mut best);
+        scan_js_breakout(slice, profile, &mut best);
     }
 
     best

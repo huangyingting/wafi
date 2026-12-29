@@ -47,6 +47,10 @@ impl Analyser for LookupAnalyser {
     fn detect(&self, input: &[u8]) -> Option<Finding> {
         detect(input)
     }
+
+    fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+        detect_with_profile(input, profile)
+    }
 }
 
 struct EvalResult {
@@ -354,22 +358,54 @@ fn check_text4shell(buf: &[u8]) -> Option<(Tier, &'static str, usize, usize)> {
 
 /// Check bare SpEL expressions (e.g. Spring Cloud Function `routing-expression`
 /// header `T(java.lang.Runtime).getRuntime().exec(...)`) and Java ClassLoader
-/// bean-binding paths (`class.module.classLoader...`).
-fn check_bare_jvm_gadgets(buf: &[u8]) -> Option<(Tier, &'static str, usize, usize)> {
-    const BARE_GADGETS: &[&[u8]] = &[
-        b"t(java.lang.runtime)",
-        b"t(java.lang.processbuilder)",
-        b"t(java.lang.system)",
-        b"t(javax.script.",
-        b"t(org.springframework.",
-        b"class.module.classloader",
-        b"classloader.resources.",
-        b"classloader.urls[",
-    ];
-    for g in BARE_GADGETS {
-        if let Some(pos) = find_ci(buf, g) {
-            return Some((Tier::High, "lookup.code_exec", pos, pos + g.len()));
+/// bean-binding paths (`class.module.classLoader...`) in a single pass.
+fn check_bare_jvm_gadgets(
+    buf: &[u8],
+    profile: &ByteProfile,
+) -> Option<(Tier, &'static str, usize, usize)> {
+    if buf.len() < 15 || !profile.has(ByteClass::Dot) || !profile.has_alpha() {
+        return None;
+    }
+    let has_paren = profile.has(ByteClass::Paren);
+    let mut i = 0;
+    while i < buf.len() {
+        let b = buf[i];
+        if has_paren && b == b'(' && i > 0 && (buf[i - 1] == b't' || buf[i - 1] == b'T') {
+            let start = i - 1;
+            let rest = &buf[start..];
+            for g in [
+                b"t(java.lang.runtime)".as_slice(),
+                b"t(java.lang.processbuilder)",
+                b"t(java.lang.system)",
+                b"t(javax.script.",
+                b"t(org.springframework.",
+            ] {
+                if rest.len() >= g.len() && rest[..g.len()].eq_ignore_ascii_case(g) {
+                    return Some((Tier::High, "lookup.code_exec", start, start + g.len()));
+                }
+            }
+        } else if b == b'.' && i >= 5 {
+            // `class.module.classloader` (`class` immediately precedes `.`)
+            if buf[i - 5..i].eq_ignore_ascii_case(b"class") {
+                let start = i - 5;
+                let rest = &buf[start..];
+                let g = b"class.module.classloader";
+                if rest.len() >= g.len() && rest[..g.len()].eq_ignore_ascii_case(g) {
+                    return Some((Tier::High, "lookup.code_exec", start, start + g.len()));
+                }
+            }
+            // `classloader.resources.` / `classloader.urls[` (`classloader` precedes `.`)
+            if i >= 11 && buf[i - 11..i].eq_ignore_ascii_case(b"classloader") {
+                let start = i - 11;
+                let rest = &buf[start..];
+                for g in [b"classloader.resources.".as_slice(), b"classloader.urls["] {
+                    if rest.len() >= g.len() && rest[..g.len()].eq_ignore_ascii_case(g) {
+                        return Some((Tier::High, "lookup.code_exec", start, start + g.len()));
+                    }
+                }
+            }
         }
+        i += 1;
     }
     None
 }
@@ -377,29 +413,41 @@ fn check_bare_jvm_gadgets(buf: &[u8]) -> Option<(Tier, &'static str, usize, usiz
 /// Detect Log4j, Text4Shell, Java EL, SpEL, or OGNL injection in `input`.
 pub fn detect(input: &[u8]) -> Option<Finding> {
     let profile = ByteProfile::of(input);
-    if !maybe_matches(&profile) {
+    detect_with_profile(input, &profile)
+}
+
+pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    if !maybe_matches(profile) {
         return None;
     }
     let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
+    let has_brace = profile.has(ByteClass::Brace);
+    let has_dollar_brace = has_brace && profile.has(ByteClass::Dollar);
 
     // Check raw input first for direct JNDI, Text4Shell, or EL/SpEL/OGNL gadgets.
-    if let Some((tier, construct, start, end)) = check_jndi(slice) {
-        return Some(Finding {
-            tier,
-            construct,
-            context: "log4j",
-            span: start..end,
-        });
+    if has_dollar_brace {
+        if let Some((tier, construct, start, end)) = check_jndi(slice) {
+            return Some(Finding {
+                tier,
+                construct,
+                context: "log4j",
+                span: start..end,
+            });
+        }
+        if let Some((tier, construct, start, end)) = check_text4shell(slice) {
+            return Some(Finding {
+                tier,
+                construct,
+                context: "commons_text",
+                span: start..end,
+            });
+        }
     }
-    if let Some((tier, construct, start, end)) = check_text4shell(slice) {
-        return Some(Finding {
-            tier,
-            construct,
-            context: "commons_text",
-            span: start..end,
-        });
-    }
-    if let Some((tier, construct, start, end)) = check_el_gadgets(slice) {
+    if has_brace
+        && profile
+            .has_any(ByteClass::Dollar as u32 | ByteClass::Hash as u32 | ByteClass::Percent as u32)
+        && let Some((tier, construct, start, end)) = check_el_gadgets(slice)
+    {
         return Some(Finding {
             tier,
             construct,
@@ -407,7 +455,7 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
             span: start..end,
         });
     }
-    if let Some((tier, construct, start, end)) = check_bare_jvm_gadgets(slice) {
+    if let Some((tier, construct, start, end)) = check_bare_jvm_gadgets(slice, profile) {
         return Some(Finding {
             tier,
             construct,
@@ -417,7 +465,7 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
     }
 
     // Run bounded static evaluation for nested Log4j obfuscations only if `${` appears.
-    if !profile.has(ByteClass::Dollar) || !profile.has(ByteClass::Brace) {
+    if !has_dollar_brace {
         return None;
     }
     let eval = static_eval_log4j(slice);
