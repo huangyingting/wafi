@@ -1283,8 +1283,16 @@ plain release builds of one commit, no PGO):
 On Intel the static binary is now at glibc's level or below it in every
 mode (−2.7% to +0.5%); musl's ranges do not overlap ours in any mode. On
 Zen 4, whose fast-string microcode starts `rep movsq` quickly, musl's gap
-was smaller (0–10%) and ours is 3–9% below musl in every mode, within
-±3% of glibc.
+was smaller (0–10%) and ours is 3–9% below musl in every mode, −4% to
++3% against glibc.
+
+**The release build** (PGO, `scripts/build/pgo.sh` with
+`PGO_TARGET=x86_64-unknown-linux-musl`, each side trained on itself), Intel
+8370C, the same method, base → with wafi-mem: plain 6.56 → 5.26 (−20%), tls
+7.97 → 6.39 (−20%), tls-new 134 → 132 (−2%, ranges overlap), h2 8.47 →
+7.84 (−7%), WAF GET 57.4 → 49.7 (−13%), form 57.2 → 49.8 (−13%), JSON 109 →
+82.4 (−24%). Every CRS corpus request (2 × 5,484, plain and TLS) gets the
+same status line from both PGO binaries (`PGO_STATUS_DIR`).
 
 **Arm, measured and not adopted.** On aarch64 musl's `memcpy` and
 `memset` are optimised assembly already; only `memcmp` is the byte loop.
