@@ -164,6 +164,16 @@ after, and the gateway's own timeouts (upstream first byte, total) run
 inside the handler as before. Control frames (PING, SETTINGS, WINDOW_UPDATE)
 are answered while handlers are pending, and a pending or slow stream
 holds up no other (`stream_drivers_interleave_contain_panics_and_cancel_on_reset`).
+On one connection asking for 4 × 1 MiB and 20 × 1 KiB at once (rig 2,
+nghttp, 600 small streams a round, 2026-12-29), the small streams' p99
+was 11.4–16.3 ms before and after the change over 26 alternating rounds
+each. About one round in ten, on either binary, had one small stream at
+208–211 ms (base in 2 of 26 rounds, the driver build in 3 of 26), near
+TCP's 200 ms floor (minimum retransmission timeout, longest delayed
+ACK). Of the four such rounds `nstat` recorded, three had a client
+retransmission or tail-loss probe and one only more delayed ACKs; none
+had a retransmission timeout. Taken as TCP, not a server stall, since
+the old binary shows it too.
 
 On a multi-threaded runtime the
 streams of one connection now share its thread; the gateway runs one
