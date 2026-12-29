@@ -44,6 +44,17 @@ timings lie.
    - **instructions** from callgrind (±0.1%, catches 4% changes): see
      `scripts/bench/callgrind-check.sh`;
    - **CPU time per operation** for concurrent work (#89).
+   Azure VMs expose no hardware counters (`perf stat` gives no cycles,
+   cache or branch misses there). Simulate them instead: callgrind with
+   cache and branch simulation per CPU family, and cycles from the CPU
+   time of the real binary pinned to one core of a leased rig's idle
+   proxy VM at a measured clock (`scripts/profile/`: `cg-sim.sh`,
+   `cg_costs.py`, `gw-cpu.sh`, `native-cpu.sh`, `freq.c`;
+   docs/performance-tuning.md §26). Native timing there resolves about 3%
+   and more; smaller changes are judged on exact counts (instructions,
+   locked instructions, allocations), and microbenchmarks on the quiet
+   rig, alternating builds: code placement alone moves a 20 ns case by
+   up to 25% between builds (docs/component-results.md, HTTP types).
 2. **Instructions can mislead when an allocator is in the loop.** Measured
    by difference (n vs 2n iterations), the same benchmark moved by ±20%
    between runs because glibc's malloc took different paths
