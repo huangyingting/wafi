@@ -8,8 +8,9 @@ between tokens.
 Each of <streams> concurrent clients opens a connection and asks for one
 streamed completion (`"stream": true`, 64 tokens) after another until
 <seconds> pass. WAFI_LLM_UNIQUE=1 makes every prompt different (so a
-prompt classifier's cache cannot answer for it). Reported: completions finished and failed, and the p50, p99
-and max of the time to first token and of the gaps between tokens (ms).
+prompt classifier's cache cannot answer for it). Reported: completions finished and failed (and
+the failures by cause), and the p50, p99 and max of the time to first token and of the gaps between
+tokens (ms).
 """
 
 import asyncio
@@ -43,43 +44,82 @@ def next_body():
                       f"Write a short note about shipping times for order {os.getpid()}-{SENT}.")
 
 
+class Completion(asyncio.Protocol):
+    """One streamed completion, read as a protocol rather than a stream
+    reader: one callback a read, its lines split at once, one clock reading
+    for every event in it. Awaiting a line at a time cost the client more
+    CPU than the gateway at 4,000 streams (issue #121)."""
+
+    def __init__(self, ttfts, gaps):
+        self.ttfts, self.gaps = ttfts, gaps
+        self.done = asyncio.get_running_loop().create_future()
+        self.carry = b""
+        self.status = None
+        self.start = None
+        self.last = None
+        self.transport = None
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def data_received(self, data):
+        now = time.perf_counter()
+        lines = (self.carry + data).split(b"\n")
+        self.carry = lines.pop()
+        for line in lines:
+            if self.status is None:
+                status = line.split()
+                self.status = status[1] if len(status) >= 2 else b""
+                if self.status != b"200":
+                    self.finish("status:" + self.status.decode("ascii", "replace")[:3])
+                    return
+            elif line.startswith(b"data: "):
+                if line.startswith(b"data: [DONE]"):
+                    self.finish(True if self.last is not None else "no_tokens")
+                    return
+                if self.last is None:
+                    self.ttfts.append(now - self.start)
+                else:
+                    self.gaps.append(now - self.last)
+                self.last = now
+
+    def connection_lost(self, exc):
+        # Closed before [DONE]: a cut stream (or none at all) is a failure.
+        self.finish(exc if exc else "closed" if self.status is None else "cut")
+
+    def finish(self, result):
+        if not self.done.done():
+            if isinstance(result, Exception):
+                self.done.set_exception(result)
+            else:
+                self.done.set_result(result)
+        self.transport.close()
+
+
 async def one(host, port, ctx, key, ttfts, gaps):
-    reader, writer = await asyncio.open_connection(host, port, ssl=ctx, server_hostname="bench.test" if ctx else None)
+    loop = asyncio.get_running_loop()
+    transport, proto = await loop.create_connection(lambda: Completion(ttfts, gaps), host, port, ssl=ctx,
+                                                    server_hostname="bench.test" if ctx else None)
     auth = f"Authorization: Bearer {key}\r\n" if key else ""
     body = next_body()
-    writer.write((f"POST /v1/chat/completions HTTP/1.1\r\nHost: bench.test\r\nContent-Type: application/json\r\n"
-                  f"{auth}Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body)
-    await writer.drain()
-    start = time.perf_counter()
-    status = (await reader.readline()).split()
-    if len(status) < 2 or status[1] != b"200":
-        writer.close()
-        return False
-    last = None
-    while True:
-        line = await reader.readline()
-        if not line:
-            break
-        if line.startswith(b"data: "):
-            if line.startswith(b"data: [DONE]"):
-                break
-            now = time.perf_counter()
-            if last is None:
-                ttfts.append(now - start)
-            else:
-                gaps.append(now - last)
-            last = now
-    writer.close()
-    return last is not None
+    proto.start = time.perf_counter()
+    transport.write((f"POST /v1/chat/completions HTTP/1.1\r\nHost: bench.test\r\nContent-Type: application/json\r\n"
+                     f"{auth}Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body)
+    try:
+        return await proto.done
+    finally:
+        transport.close()
 
 
 async def worker(host, port, ctx, key, end, stats, ttfts, gaps):
     while time.perf_counter() < end:
         try:
             ok = await asyncio.wait_for(one(host, port, ctx, key, ttfts, gaps), 30)
-        except (OSError, asyncio.TimeoutError, ssl.SSLError, asyncio.IncompleteReadError):
-            ok = False
-        stats["done" if ok else "failed"] += 1
+        except (OSError, asyncio.TimeoutError, ssl.SSLError, asyncio.IncompleteReadError) as e:
+            ok = type(e).__name__ + (f":{e.errno}" if isinstance(e, OSError) and e.errno else "")
+        if ok is not True:
+            stats["errors"][ok] = stats["errors"].get(ok, 0) + 1
+        stats["done" if ok is True else "failed"] += 1
 
 
 def pct(xs, p):
@@ -103,13 +143,14 @@ async def main():
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    stats = {"done": 0, "failed": 0}
+    stats = {"done": 0, "failed": 0, "errors": {}}
     ttfts, gaps = [], []
     end = time.perf_counter() + secs
     await asyncio.gather(*(worker(host, port, ctx, key, end, stats, ttfts, gaps) for _ in range(streams)))
     print(json.dumps({"streams": streams, "seconds": secs, "completions": stats["done"], "failed": stats["failed"],
                       "ttft_p50_ms": pct(ttfts, 0.5), "ttft_p99_ms": pct(ttfts, 0.99), "ttft_max_ms": pct(ttfts, 1.0),
-                      "gap_p50_ms": pct(gaps, 0.5), "gap_p99_ms": pct(gaps, 0.99), "gap_max_ms": pct(gaps, 1.0)}))
+                      "gap_p50_ms": pct(gaps, 0.5), "gap_p99_ms": pct(gaps, 0.99), "gap_max_ms": pct(gaps, 1.0),
+                      "errors": stats["errors"]}))
 
 
 asyncio.run(main())
