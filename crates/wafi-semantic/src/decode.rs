@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use crate::profile::{ByteClass, ByteProfile};
+use crate::profile::{ByteClass, ByteProfile, find_byte, find_byte2};
 
 /// One decoding transformation applied to produce a variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -407,6 +407,15 @@ fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let mut i = 0;
     while i < input.len() {
+        // Bytes up to the next `%` or `+` pass through unchanged.
+        let j = find_byte2(&input[i..], b'%', b'+').map_or(input.len(), |k| i + k);
+        if let Some(v) = out.as_mut() {
+            v.extend_from_slice(&input[i..j]);
+        }
+        i = j;
+        if i == input.len() {
+            break;
+        }
         match input[i] {
             b'+' => {
                 ensure_out(&mut out, input, i).push(b' ');
@@ -462,12 +471,14 @@ pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let mut i = 0;
     while i < input.len() {
-        if input[i] != b'&' {
-            if let Some(v) = out.as_mut() {
-                v.push(input[i]);
-            }
-            i += 1;
-            continue;
+        // Bytes up to the next `&` pass through unchanged.
+        let j = find_byte(&input[i..], b'&').map_or(input.len(), |k| i + k);
+        if let Some(v) = out.as_mut() {
+            v.extend_from_slice(&input[i..j]);
+        }
+        i = j;
+        if i == input.len() {
+            break;
         }
         if i + 2 < input.len() && input[i + 1] == b'#' {
             let (is_hex, start) = if input[i + 2] == b'x' || input[i + 2] == b'X' {
@@ -1097,6 +1108,13 @@ fn decode_base64_text(src: &[u8]) -> Option<Vec<u8>> {
             stack_len += 1;
         }
         i += 4;
+        // The check below is certain to reject once a byte is neither NUL
+        // nor printable (so not UTF-16) and two control bytes, two NULs or
+        // three non-printables are seen: stop decoding the prefix early.
+        let not_text = stack_len - nuls - printable;
+        if not_text > 0 && (non_nul_ctrl > 1 || nuls > 1 || stack_len - printable > 2) {
+            return None;
+        }
     }
     let looks_utf16 =
         nuls >= 4 && non_nul_ctrl == 0 && printable >= 4 && nuls + printable == stack_len;
