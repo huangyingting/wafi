@@ -5,6 +5,7 @@
 //! slots (so words like `"system"` inside a quoted literal are never mistaken
 //! for an external ID), and extracts XML start-tag namespaces and attributes.
 
+use crate::profile::contains_ci;
 use std::ops::Range;
 
 const MAX_TOKENS: usize = 512;
@@ -382,9 +383,7 @@ pub(crate) fn lex(input: &[u8]) -> LexResult<'_> {
                 || local_name.eq_ignore_ascii_case(b"include")
                 || local_name.eq_ignore_ascii_case(b"stylesheet")
                 || local_name.eq_ignore_ascii_case(b"transform")
-                || attr_slice
-                    .windows(5)
-                    .any(|w| w.eq_ignore_ascii_case(b"xmlns"));
+                || contains_ci(attr_slice, b"xmlns");
             if relevant {
                 let attrs = parse_attrs(attr_slice);
                 events.push(XmlEvent::StartTag {

@@ -3,7 +3,7 @@
 //! separators, and NUL truncation, then checks root escapes and sensitive
 //! target paths.
 
-use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, find_ci, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -24,10 +24,7 @@ fn has_ntfs_ads(bytes: &[u8]) -> bool {
         b":$attribute_list",
     ];
     for m in ADS_MARKERS {
-        if let Some(pos) = bytes
-            .windows(m.len())
-            .position(|w| w.eq_ignore_ascii_case(m))
-        {
+        if let Some(pos) = find_ci(bytes, m) {
             // Must follow a filename character (not a standalone marker).
             if pos > 0
                 && (bytes[pos - 1].is_ascii_alphanumeric()
@@ -442,15 +439,6 @@ const SENSITIVE_TRAVERSAL_EXTS: &[&[u8]] = &[
     b".htpasswd",
     b".portal",
 ];
-
-fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
-}
 
 fn ends_with_ci(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.len() >= needle.len()

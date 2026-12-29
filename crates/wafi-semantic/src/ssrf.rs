@@ -4,7 +4,7 @@
 //! flags dangerous schemes, loopback, private networks, and cloud metadata
 //! endpoints.
 
-use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -436,9 +436,7 @@ fn classify_embedded_ipv4_or_rebind(trimmed: &[u8]) -> Option<(Tier, &'static st
     let is_rebind_host = (trimmed.len() > 6
         && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(b".1u.ms"))
         || (trimmed.len() > 9 && trimmed[trimmed.len() - 9..].eq_ignore_ascii_case(b".rbndr.us"))
-        || trimmed
-            .windows(8)
-            .any(|w| w.eq_ignore_ascii_case(b"-rebind-"));
+        || contains_ci(trimmed, b"-rebind-");
     if is_rebind_host {
         if trimmed
             .windows(15)
@@ -985,11 +983,7 @@ fn inspect_url_at(input: &[u8], start: usize, oast_domains: &[String], best: &mu
     // Check both the post-`@` host and (in case of `@` parser differential) pre-`@` host.
     let host = extract_host(authority);
     let url_tail = &auth_slice[auth_end..];
-    if host.eq_ignore_ascii_case(b"metadata")
-        && url_tail
-            .windows(16)
-            .any(|w| w.eq_ignore_ascii_case(b"/computemetadata"))
-    {
+    if host.eq_ignore_ascii_case(b"metadata") && contains_ci(url_tail, b"/computemetadata") {
         update_best(
             best,
             Finding {

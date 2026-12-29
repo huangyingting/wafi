@@ -15,6 +15,7 @@
 //!   state machine tracked from byte 0 — never blind `±256 B` slicing and never
 //!   low-entropy `{{7*7}} -> 49` arithmetic probes).
 
+use crate::profile::{contains_ci, find_ci};
 use std::ops::Range;
 
 use crate::{Language, LanguageSet, Tier, make_snippet};
@@ -965,19 +966,6 @@ pub fn inspect_body(
 // ---------------------------------------------------------------------------
 // High-precision L1 / L2 detectors
 // ---------------------------------------------------------------------------
-
-fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    find_ci(haystack, needle).is_some()
-}
-
-fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|w| w.eq_ignore_ascii_case(needle))
-}
 
 fn find_sql_error(window: &[u8]) -> Option<Range<usize>> {
     const SIGNATURES: &[&[u8]] = &[

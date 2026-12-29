@@ -6,6 +6,7 @@
 //! [`crate::Engine::detect_field`] and [`crate::Engine::detect_request`]
 //! without breaking the stateless byte-slice [`crate::Engine::detect`] API.
 
+use crate::profile::contains_ci;
 use crate::{
     DetailedFinding, Engine, IncompleteInspection, InspectionReport, Language, LanguageSet, Tier,
 };
@@ -308,11 +309,9 @@ fn key_has_structural_syntax(nb: &[u8]) -> bool {
         return true;
     }
     nb.contains(&b'.')
-        && (nb.windows(9).any(|w| w.eq_ignore_ascii_case(b"prototype"))
-            || nb
-                .windows(11)
-                .any(|w| w.eq_ignore_ascii_case(b"constructor"))
-            || nb.windows(6).any(|w| w.eq_ignore_ascii_case(b"class.")))
+        && (contains_ci(nb, b"prototype")
+            || contains_ci(nb, b"constructor")
+            || contains_ci(nb, b"class."))
 }
 
 /// Run context-aware semantic inspection on a single field (`ctx` + `value`).

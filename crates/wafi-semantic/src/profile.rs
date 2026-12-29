@@ -335,6 +335,63 @@ pub(crate) fn has_local_telemetry_noise(slice: &[u8], span: std::ops::Range<usiz
     is_symbol_soup(&slice[left_start..start]) && is_symbol_soup(&slice[end..right_end])
 }
 
+/// Case-insensitive (ASCII) substring search; `None` for an empty needle.
+/// Candidates are found by the needle's first byte in either case, eight
+/// bytes at a time (SWAR), so the full compare runs only where it can
+/// match. Shared by every analyser: one implementation, one cost.
+pub(crate) fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 || haystack.len() < n {
+        return None;
+    }
+    let rest = &needle[1..];
+    let last = haystack.len() - n;
+    let mut from = 0usize;
+    while let Some(i) = find_byte_ci(&haystack[from..=last], needle[0]) {
+        let at = from + i;
+        if haystack[at + 1..at + n].eq_ignore_ascii_case(rest) {
+            return Some(at);
+        }
+        from = at + 1;
+        if from > last {
+            break;
+        }
+    }
+    None
+}
+
+/// First position of `b` in either ASCII case.
+#[inline]
+fn find_byte_ci(hay: &[u8], b: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let lower = b.to_ascii_lowercase();
+    let upper = b.to_ascii_uppercase();
+    let (pl, pu) = (LO * lower as u64, LO * upper as u64);
+    let has = |w: u64, p: u64| {
+        let x = w ^ p;
+        x.wrapping_sub(LO) & !x & HI
+    };
+    let mut i = 0usize;
+    while i + 8 <= hay.len() {
+        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
+        if has(w, pl) | has(w, pu) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    hay[i..]
+        .iter()
+        .position(|&c| c == lower || c == upper)
+        .map(|p| i + p)
+}
+
+/// Whether `haystack` contains `needle`, ignoring ASCII case ([`find_ci`]).
+#[inline]
+pub(crate) fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    find_ci(haystack, needle).is_some()
+}
+
 /// Split an oversized input (`input.len() > max_bytes`) into a head window and
 /// a tail window `(tail_offset, tail_slice)` so prepending large harmless
 /// padding can never push an attack past the scan limit.

@@ -354,10 +354,49 @@ decoded backtick `id`.
 
 CPU (callgrind instructions, whole evaluator including request parsing,
 1 thread): `benign_hard` 2,000 requests -0.22% (528.5 M -> 527.3 M),
-`attacks_in_scope` 3,000 requests -0.45% (689.2 M -> 686.1 M). A verified-binary value now runs the shell analyser (its
-`High` findings count): about +0.23 G instructions per 100 KiB random
-binary value, on top of about 1 G it already cost (`deser` 0.7 G of
-that, a #157-class follow-up).
+`attacks_in_scope` 3,000 requests -0.45% (689.2 M -> 686.1 M).
+
+### Binary values (#157 follow-up)
+
+A 100 KiB random binary value (an upload) cost 1.29 G instructions per
+`Engine::inspect` with decode: every analyser read it raw and again on
+each of four decoded near-copies (incidental `%xx` and escapes in random
+bytes). `deser` alone ran about 40 case-insensitive
+`windows(n).any(eq_ignore_ascii_case)` scans per pass, at about 12
+instructions per byte each.
+
+One case-insensitive search for the whole crate (`profile::find_ci`:
+candidates by the needle's first byte in either case, eight bytes at a
+time) now replaces nine copies of that helper and 26 inline uses. It
+gives the same results (Dev findings identical, request for request) and
+runs at about 1 instruction per byte.
+
+| Per inspect (callgrind) | Before | After |
+| --- | ---: | ---: |
+| 100 KiB random binary value | 1.29 G | 0.47 G |
+| Dev `benign_hard`, 2,000 requests (whole evaluator) | 527.3 M | 476.8 M (-10%) |
+| Dev `attacks_in_scope`, 3,000 requests (whole evaluator) | 686.1 M | 541.6 M (-21%) |
+
+`tests/linearity.rs::random_binary_value_is_cheap` bounds the binary case;
+a 64 KiB random PNG is a `semantic_detect` seed.
+
+The remaining 0.47 G is mostly the four decoded near-copies. Tried and
+not kept, because each broke an invariant or the false-positive rate:
+
+- **Reading a binary value as text islands.** Binary here means at
+  least 10% NUL, control bytes or invalid UTF-8; islands are runs of
+  text. Analysing them joined, each on its own, or decoding only them:
+  0.02–0.09 G per value.
+  - Joined by `\n`, an unbalanced quote in one island captures the next:
+    `benign_hard` went from 463 to 697.
+  - Analysed one by one, short islands read as SQL comments: 1,051.
+  - Keeping only `High` findings from the islands fixes the false
+    positives. But the binary/text decision then moves with padding, and
+    fuzzing found an attack that padding turned into a silent clean
+    (#158).
+
+A per-segment decoder (decode only the bytes around an encoding, rather
+than copying the whole value) is the next step.
 
 ## How it is measured
 

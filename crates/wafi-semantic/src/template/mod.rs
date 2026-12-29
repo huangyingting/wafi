@@ -12,7 +12,7 @@
 mod lexer;
 mod parser;
 
-use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use lexer::{BlockKind, MAX_SCAN_BYTES};
 
@@ -169,16 +169,9 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool)
                 false,
             );
         }
-        if slice
-            .windows(11)
-            .any(|w| w.eq_ignore_ascii_case(b"{{/groovy}}"))
-            || (slice
-                .windows(10)
-                .any(|w| w.eq_ignore_ascii_case(b"{{groovy}}"))
-                && profile.has(ByteClass::Paren))
-            || slice
-                .windows(11)
-                .any(|w| w.eq_ignore_ascii_case(b"{{/python}}"))
+        if contains_ci(slice, b"{{/groovy}}")
+            || (contains_ci(slice, b"{{groovy}}") && profile.has(ByteClass::Paren))
+            || contains_ci(slice, b"{{/python}}")
         {
             return (
                 Some(Finding {
@@ -240,13 +233,8 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool)
     if best.as_ref().is_none_or(|b| b.tier < Tier::High)
         && slice.len() <= 2048
         && profile.has_alpha()
-        && ((profile.has(ByteClass::Dot)
-            && slice
-                .windows(18)
-                .any(|w| w.eq_ignore_ascii_case(b"process.mainmodule")))
-            || slice
-                .windows(13)
-                .any(|w| w.eq_ignore_ascii_case(b"child_process")))
+        && ((profile.has(ByteClass::Dot) && contains_ci(slice, b"process.mainmodule"))
+            || contains_ci(slice, b"child_process"))
     {
         let verdict = parser::analyze_expr(slice, false, "pug");
         if verdict.over_budget {

@@ -15,7 +15,7 @@ mod lexer;
 
 use std::collections::HashMap;
 
-use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use lexer::{ExternalId, XmlEvent};
 
@@ -52,15 +52,6 @@ impl Analyser for XmlAnalyser {
     fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
         inspect_with_profile(input, profile)
     }
-}
-
-fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn has_external_uri_scheme(val: &[u8]) -> bool {

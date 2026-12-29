@@ -11,6 +11,7 @@
 
 use super::lexer::{self, ExprTok, ExprTokKind};
 use crate::Tier;
+use crate::profile::contains_ci;
 
 const MAX_DEPTH: usize = 24;
 
@@ -110,7 +111,7 @@ fn is_dangerous_class_or_module_str(s: &[u8]) -> bool {
     ];
     NEEDLES
         .iter()
-        .any(|n| s.len() >= n.len() && s.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+        .any(|n| s.len() >= n.len() && contains_ci(s, n))
 }
 
 /// Check if `tokens` is a pure constant arithmetic probe: `Atom (Op Atom)+`,

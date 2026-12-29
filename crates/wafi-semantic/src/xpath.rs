@@ -5,7 +5,9 @@
 //! XPath queries (`//div[@class='item']/a[contains(@href,'x')]`) at `Tier::Medium`
 //! (`xpath.query_standalone`).
 
-use crate::profile::{ByteClass, ByteProfile, has_local_telemetry_noise, scan_with_head_tail};
+use crate::profile::{
+    ByteClass, ByteProfile, contains_ci, find_ci, has_local_telemetry_noise, scan_with_head_tail,
+};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 16 * 1024;
@@ -49,15 +51,6 @@ impl Analyser for XPathAnalyser {
     fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
         inspect_with_profile(input, profile)
     }
-}
-
-fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn is_xpath_descendant_at(slice: &[u8], idx: usize) -> bool {
@@ -271,10 +264,7 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
     // 1. Explicit XPath axes (`ancestor::*`, `descendant::user`, `child::node()`).
     if profile.has(ByteClass::Colon) && slice.windows(2).any(|w| w == b"::") {
         for axis in XPATH_AXES {
-            if let Some(pos) = slice
-                .windows(axis.len())
-                .position(|w| w.eq_ignore_ascii_case(axis))
-            {
+            if let Some(pos) = find_ci(slice, axis) {
                 let after = slice.get(pos + axis.len()).copied();
                 if after.is_some_and(|b| b == b'*' || b.is_ascii_alphabetic())
                     && (profile.has_quote()

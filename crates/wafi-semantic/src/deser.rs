@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, find_ci, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -133,15 +133,6 @@ impl Analyser for DeserAnalyser {
     fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
         inspect_with_profile(input, profile)
     }
-}
-
-fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn is_valid_java_tc_tag(b: u8) -> bool {
@@ -501,10 +492,7 @@ fn check_yaml_tags(slice: &[u8]) -> Option<Finding> {
         b"!<tag:ruby.yaml.org,2002:object:",
     ];
     for tag in DANGEROUS_TAGS {
-        if let Some(pos) = slice
-            .windows(tag.len())
-            .position(|w| w.eq_ignore_ascii_case(tag))
-        {
+        if let Some(pos) = find_ci(slice, tag) {
             return Some(Finding {
                 tier: Tier::High,
                 construct: "deser.yaml_tag",
@@ -809,10 +797,7 @@ fn check_fastjson_jackson(slice: &[u8], profile: &ByteProfile) -> Option<Finding
 
 /// 8. XStream XML deserialization and `java.beans.XMLDecoder`.
 fn check_xml_deser(slice: &[u8]) -> Option<Finding> {
-    if let Some(pos) = slice
-        .windows(21)
-        .position(|w| w.eq_ignore_ascii_case(b"java.beans.xmldecoder"))
-    {
+    if let Some(pos) = find_ci(slice, b"java.beans.xmldecoder") {
         return Some(Finding {
             tier: Tier::High,
             construct: "deser.java_xmldecoder",
@@ -907,9 +892,7 @@ fn check_python_pickle(
             b"c__builtin__\neval",
             b"c__builtin__\\neval",
         ] {
-            if let Some(pos) = slice
-                .windows(pat.len())
-                .position(|w| w.eq_ignore_ascii_case(pat))
+            if let Some(pos) = find_ci(slice, pat)
                 && (slice[pos..].contains(&b'(')
                     && (contains_ci(&slice[pos..], b"tr") || slice[pos..].contains(&b'R')))
             {

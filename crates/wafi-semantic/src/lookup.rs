@@ -4,7 +4,7 @@
 //! JVM/OGNL code-execution gadgets.
 
 use crate::decode::decode_base64_slice;
-use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, find_ci, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -226,16 +226,6 @@ fn extract_default(rest: &[u8]) -> Option<&[u8]> {
         i += 1;
     }
     None
-}
-
-/// Find the first case-insensitive ASCII needle inside `haystack`.
-fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Check whether `expr` inside `${…}` is a JNDI lookup.

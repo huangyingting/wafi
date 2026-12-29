@@ -2,7 +2,10 @@
 //! attribute tokenizer paired with a bounded JavaScript analyser across HTML
 //! text, attribute-breakout, URL-attribute, and script-body contexts.
 
-use crate::profile::{ByteClass, ByteProfile, binary_policy, head_tail_slices, is_verified_binary};
+use crate::profile::{
+    ByteClass, ByteProfile, binary_policy, contains_ci, find_ci, head_tail_slices,
+    is_verified_binary,
+};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -488,15 +491,6 @@ fn trim_leading_quotes(mut bytes: &[u8]) -> &[u8] {
         }
     }
     bytes
-}
-
-fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Strip CSS `/* ... */` block comments and decode CSS `\H{1,6}` hex escapes
@@ -1184,13 +1178,10 @@ fn scan_html(
             if equiv.eq_ignore_ascii_case(b"refresh") {
                 let has_danger = contains_ci(content, b"javascript:")
                     || contains_ci(content, b"data:text/html")
-                    || content
-                        .windows(4)
-                        .position(|w| w.eq_ignore_ascii_case(b"url="))
-                        .is_some_and(|pos| {
-                            let url_part = trim_leading_quotes(&content[pos + 4..]);
-                            check_dangerous_uri(url_part).is_some()
-                        });
+                    || find_ci(content, b"url=").is_some_and(|pos| {
+                        let url_part = trim_leading_quotes(&content[pos + 4..]);
+                        check_dangerous_uri(url_part).is_some()
+                    });
                 if has_danger {
                     update_best(
                         best,
@@ -1273,10 +1264,7 @@ fn scan_html(
             {
                 pos
             } else {
-                match input[body_start..]
-                    .windows(8)
-                    .position(|w| w.eq_ignore_ascii_case(b"</style>"))
-                {
+                match find_ci(&input[body_start..][..], b"</style>") {
                     Some(rel) => {
                         let pos = body_start + rel;
                         next_style_close = Some(pos);
@@ -1328,10 +1316,7 @@ fn scan_html(
                 {
                     let dp = ByteProfile::of(&decoded);
                     scan_html(&decoded, &dp, "foreign_mxss", false, best, over_budget);
-                } else if let Some(cdata) = style_body
-                    .windows(9)
-                    .position(|w| w.eq_ignore_ascii_case(b"<![cdata["))
-                {
+                } else if let Some(cdata) = find_ci(style_body, b"<![cdata[") {
                     let inner = &style_body[cdata + 9..];
                     let end = inner
                         .windows(3)
@@ -1354,10 +1339,7 @@ fn scan_html(
             {
                 Some(pos)
             } else {
-                match input[i..]
-                    .windows(11)
-                    .position(|w| w.eq_ignore_ascii_case(b"</noscript>"))
-                {
+                match find_ci(&input[i..][..], b"</noscript>") {
                     Some(rel) => {
                         let pos = i + rel;
                         next_noscript_close = Some(pos);

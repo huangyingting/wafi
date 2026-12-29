@@ -8,8 +8,8 @@ mod lexer;
 mod parser;
 
 use crate::profile::{
-    ByteClass, ByteProfile, binary_policy, has_local_telemetry_noise, head_tail_slices,
-    is_verified_binary,
+    ByteClass, ByteProfile, binary_policy, contains_ci, find_ci, has_local_telemetry_noise,
+    head_tail_slices, is_verified_binary,
 };
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use lexer::{MAX_SCAN_BYTES, RedirKind, SepKind, Word};
@@ -478,15 +478,6 @@ fn is_glob_bin_path(w: &Word) -> bool {
     dir_ok && base_ok
 }
 
-fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
 /// Match a script file extension (`.php`, `.jsp`, `.sh`) at a true extension
 /// boundary (end of target or followed by `?`, `#`, `/`, `;`, `&`, whitespace,
 /// or quote), avoiding substring collisions like `.shopall`.
@@ -658,10 +649,7 @@ fn check_argument_injection(slice: &[u8], best: &mut Option<Finding>) {
         b"--upload-file=",
         b"--config=",
     ] {
-        if let Some(pos) = slice
-            .windows(flag.len())
-            .position(|w| w.eq_ignore_ascii_case(flag))
-        {
+        if let Some(pos) = find_ci(slice, flag) {
             let target = &slice[pos + flag.len()..];
             if is_sensitive_file_target(target)
                 || target.starts_with(b"/etc/")
@@ -682,9 +670,7 @@ fn check_argument_injection(slice: &[u8], best: &mut Option<Finding>) {
         }
     }
     // `find ... -exec <cmd> ;` / `-exec <cmd> \;`
-    if let Some(pos) = slice
-        .windows(6)
-        .position(|w| w.eq_ignore_ascii_case(b"-exec "))
+    if let Some(pos) = find_ci(slice, b"-exec ")
         && (pos == 0 || slice[pos - 1].is_ascii_whitespace())
     {
         let after = slice[pos + 6..].trim_ascii_start();
@@ -785,10 +771,7 @@ fn check_powershell_obfuscated_cradle(slice: &[u8], best: &mut Option<Finding>) 
 
 /// Check Server-Side Includes (`<!--#exec cmd="..."-->`).
 fn check_ssi_exec(input: &[u8], best: &mut Option<Finding>) {
-    if let Some(pos) = input
-        .windows(9)
-        .position(|w| w.eq_ignore_ascii_case(b"<!--#exec"))
-    {
+    if let Some(pos) = find_ci(input, b"<!--#exec") {
         let rest = &input[pos + 9..];
         if contains_ci(rest, b"cmd=") || contains_ci(rest, b"cgi=") {
             update_best(

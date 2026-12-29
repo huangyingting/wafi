@@ -132,3 +132,45 @@ fn unified_work_budget_exhaustion_reports_finding_and_incomplete() {
     assert!(open_rep.best.is_none());
     assert!(!open_rep.is_complete());
 }
+
+fn random_binary(header: &[u8], len: usize) -> Vec<u8> {
+    let mut v = header.to_vec();
+    let mut x: u32 = 12345;
+    while v.len() < len {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        v.push((x >> 8) as u8);
+    }
+    v
+}
+
+/// A 100 KiB random binary value (an upload): 1.29 G instructions per
+/// inspect before the shared `find_ci` (about 120 ms), 0.47 G after (about
+/// 45 ms on the dev machine). The bound catches a return to repeated
+/// `windows().any(eq_ignore_ascii_case)` scans (#157 follow-up).
+#[test]
+fn random_binary_value_is_cheap() {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            let engine = Engine::new(Config::default().with_decode());
+            for header in [
+                &b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"[..],
+                b"\x1f\x8b\x08\0\0\0\0\0\0\x03",
+            ] {
+                let value = random_binary(header, 100 * 1024);
+                let best = (0..5)
+                    .map(|_| {
+                        let s = Instant::now();
+                        std::hint::black_box(engine.inspect(&value));
+                        s.elapsed().as_secs_f64()
+                    })
+                    .fold(f64::MAX, f64::min);
+                assert!(best < 0.1, "100 KiB random binary took {best:.3}s");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

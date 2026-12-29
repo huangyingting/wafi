@@ -6,7 +6,7 @@
 //! repeated unclosed tags (`<?php `, `<%@ page `, `<!--#exec `) never amplify
 //! CPU (#157).
 
-use crate::profile::{ByteClass, ByteProfile, scan_with_head_tail};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, find_ci, scan_with_head_tail};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -49,24 +49,6 @@ impl Analyser for CodeAnalyser {
     fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
         inspect_with_profile(input, profile)
     }
-}
-
-fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
-fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Single-pass check for PHP sink calls/superglobals inside a `<?php ... ?>` body.
@@ -405,9 +387,7 @@ fn find_bare_code_exec(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
             if func.eq_ignore_ascii_case(b"getruntime")
                 && (recv.eq_ignore_ascii_case(b"runtime")
                     || contains_ci(recv, b"java.lang.runtime"))
-                && slice[idx..]
-                    .windows(6)
-                    .any(|w| w.eq_ignore_ascii_case(b".exec("))
+                && contains_ci(&slice[idx..][..], b".exec(")
             {
                 return Some(Finding {
                     tier: Tier::High,
