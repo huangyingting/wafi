@@ -31,10 +31,10 @@ pub enum Directive {
     /// SecRuleUpdateTargetByMsg directive - update the targets of the rules
     /// with this exact message.
     SecRuleUpdateTargetByMsg(UpdateTargetByMetadata),
-    /// SecRuleUpdateActionById directive - run more actions with a rule.
+    /// SecRuleUpdateActionById directive - run more actions with rules.
     SecRuleUpdateActionById {
-        /// ID of the rule whose actions are being amended.
-        id: u64,
+        /// The ids and ranges of the rules whose actions are amended.
+        ids: Vec<RuleIdSelector>,
         /// Actions to run with that rule, as ModSecurity v3 runs them.
         actions: Vec<Action>,
     },

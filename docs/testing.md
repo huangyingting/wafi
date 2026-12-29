@@ -118,8 +118,8 @@ asserts it.
 Some runners carry a list of cases they expect to fail. For the ModSecurity
 regression runner it is `crates/wafi-modsec/tests/data/ext_modsec_regression.known`;
 for Coraza's profiles, `crates/wafi-modsec/tests/data/ext_coraza_engine.known`
-(per profile; triaged 2026-12-29: 76 of 122 failing stages are deviations,
-22 of them `block` without SecDefaultAction denying, and 46 are gaps,
+(per profile; triaged 2026-12-29: 76 of 113 failing stages are deviations,
+22 of them `block` without SecDefaultAction denying, and 37 are gaps,
 follow-ups in #107 and #104). Each entry has a reason:
 - a reported bug, with its severity;
 - or a deliberate deviation, with why.

@@ -62,6 +62,7 @@ Suites:
 | `@validateDTD` (#104): an in-house DTD reader and validator, content models run as automata (linear) | this change |
 | XPath in `XML:` targets (#107): location paths, predicates, unions and the common functions, over a tree built for the rule (`variables/xpath.rs`), bounded | this change |
 | `COLLECTION.key` as `COLLECTION:key` (`TX.score`), as v3's scanner reads it | this change |
+| SecRuleUpdateActionById keeps the rule's disruptive action unless the update names one (it took a rule's `deny` away: fails open), and updates every id and range listed; SecRuleUpdateTargetById takes ids after a range (`13-15 16 18`) | this change |
 
 ## Missing
 
@@ -71,13 +72,11 @@ Ordered by what to do first. "Both" means v3 and Coraza implement it.
 
 Done but for `ctl:debugLogLevel`, which comes with the debug log (#105).
 Coraza's own engine tests (`testing/engine`, 165 profiles, 462 stages) run
-against this engine in the gates' suites step (`fetch.sh coraza`); 122
+against this engine in the gates' suites step (`fetch.sh coraza`); 113
 stages fail, each profile listed in
 `crates/wafi-modsec/tests/data/ext_coraza_engine.known`: 76 are the
-deviations below (22 of them `block` without SecDefaultAction), 46 are gaps
-for #107: SecRuleUpdateActionById (an update of only non-disruptive actions
-drops the rule's deny; several ids), SecRuleUpdateTargetById with ids after
-a range, a chain started by SecAction, a trailing or leading blank of an
+deviations below (22 of them `block` without SecDefaultAction), 37 are gaps
+for #107: a chain started by SecAction, a trailing or leading blank of an
 operator's argument, `msg:'x' deny` without a comma, skipAfter to a quoted
 marker, `@pm` capture and TX.1-9, RULE:severity in chains, setenv and
 setvar corners, FULL_REQUEST header lines, XML:/* trimmed, multipart
@@ -157,6 +156,8 @@ Each is in the `.known` ratchets with its reason.
 | A malformed response Content-Type has its body inspected | v3 skips it | fails closed |
 | A lone `%` in an action's text is kept | v3's scanner drops it | a lexer quirk |
 | `drop` reports 444 | v3 reports 403 | nginx's close-the-connection status |
+| SecRuleUpdateActionById without a disruptive action keeps the rule's | v3 drops the rule's disruptive action whenever the update has any action that runs after the match; Coraza and v2 keep it | a tuning line (`SecRuleUpdateActionById 949110 "nolog"`) must not stop a rule from blocking |
+| SecRuleUpdateActionById names every id and range listed (`4001-4002`, `5101 5102`) | v3 reads the first number (`std::stod`); Coraza as here | an update meant for a range applied to its first rule only |
 | With no SecRuleEngine the engine is On (its rules block) | v3 runs disruptive actions only with SecRuleEngine On | a rule set loaded to protect should protect |
 | An XPath name without a prefix matches the local name in any namespace | libxml2 matches elements in no namespace only | a default namespace (`xmlns="urn:x"`) would hide the document from every `XML:/a/b` rule |
 | ARGS_COMBINED_SIZE is an integer (`22`) | v3 writes a double (`22.000000`) | as Coraza |

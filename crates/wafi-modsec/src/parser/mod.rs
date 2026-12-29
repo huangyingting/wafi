@@ -1248,10 +1248,34 @@ impl Parser {
     /// quoted), targets may be `!`-prefixed exclusions, and the optional third
     /// argument names an existing target to replace.
     fn parse_secruleupdatetargetbyid(&mut self, lexer: &mut Lexer) -> Result<Directive> {
+        const DIRECTIVE: &str = "SecRuleUpdateTargetById";
         let ids_str = self.expect_argument(lexer, "SecRuleUpdateTargetById id")?;
-        let ids = self.parse_id_selectors(&ids_str, "SecRuleUpdateTargetById")?;
-
-        let (additions, exclusions) = self.parse_target_list(lexer, "SecRuleUpdateTargetById")?;
+        let mut ids = self.parse_id_selectors(&ids_str, DIRECTIVE)?;
+        // More ids and ranges may follow as arguments of their own
+        // (`13-15 16 18`, as Coraza reads them), then the targets.
+        let targets_str = loop {
+            let argument = self.expect_argument_with_mode(
+                lexer,
+                "SecRuleUpdateTargetById targets",
+                lexer::WordQuoteMode::Variable,
+            )?;
+            let is_ids = !argument.trim().is_empty()
+                && argument
+                    .split_whitespace()
+                    .all(|t| update_selector(t).is_some_and(|(_, exact)| exact));
+            if is_ids && self.peek_more_arguments(lexer) {
+                ids.extend(self.parse_id_selectors(&argument, DIRECTIVE)?);
+            } else {
+                break argument;
+            }
+        };
+        let (additions, exclusions) = variable::parse_update_targets(&targets_str)?;
+        if additions.is_empty() && exclusions.is_empty() {
+            return Err(Error::parse(
+                format!("{DIRECTIVE} requires at least one target"),
+                self.location.to_string(),
+            ));
+        }
 
         let replaced = if self.peek_more_arguments(lexer) {
             Some(self.expect_argument_with_mode(
@@ -1272,61 +1296,78 @@ impl Parser {
         }))
     }
 
-    /// Parse a SecRuleUpdateActionById directive: `SecRuleUpdateActionById ID
-    /// ACTIONS`.
-    ///
-    /// ModSecurity v3 reads the ID with `std::stod`
+    /// Parse a SecRuleUpdateActionById directive: `SecRuleUpdateActionById
+    /// ID... ACTIONS`, every id and range (`100-200`) listed, as Coraza reads
+    /// them. ModSecurity v3 reads one id with `std::stod`
     /// (`seclang-parser.yy:1541-1566`), which stops at the first character
-    /// that cannot continue the number, so `100-200` and `100:1` both name
-    /// rule 100 only. The same is done here,
-    /// with a warning. What v3 rejects (no number, no actions, an action it
-    /// does not know) is skipped with a warning, returning `None`.
+    /// that cannot continue the number: a range naming its first rule only
+    /// would leave the others unchanged, so ranges are read whole; `100:1`
+    /// is read as rule 100, as v3 reads it, with a warning. What v3 rejects
+    /// (no number, no actions, an action it does not know) is skipped with a
+    /// warning, returning `None`.
     fn parse_update_action_by_id(&mut self, lexer: &mut Lexer) -> Result<Option<Directive>> {
         const DIRECTIVE: &str = "SecRuleUpdateActionById";
-        let selector = if self.peek_more_arguments(lexer) {
-            self.expect_argument(lexer, "SecRuleUpdateActionById id")?
-        } else {
-            String::new()
-        };
-        let actions = if self.peek_more_arguments(lexer) {
-            Some(self.expect_argument_with_mode(
+        // The ids and ranges, then the actions: the last argument. Every
+        // argument after the first is read as an action list; one followed
+        // by another is a selector after all (ids have no quotes to read).
+        let mut selectors = Vec::new();
+        let mut actions = None;
+        if self.peek_more_arguments(lexer) {
+            selectors.push(self.expect_argument(lexer, "SecRuleUpdateActionById id")?);
+        }
+        while self.peek_more_arguments(lexer) {
+            let argument = self.expect_argument_with_mode(
                 lexer,
                 "SecRuleUpdateActionById actions",
                 lexer::WordQuoteMode::ActionList,
-            )?)
-        } else {
-            None
-        };
+            )?;
+            if self.peek_more_arguments(lexer) {
+                selectors.push(argument);
+            } else {
+                actions = Some(argument);
+            }
+        }
         self.skip_to_end_of_line(lexer);
 
-        let digits = selector.trim_start();
-        let digits = &digits[..digits
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(digits.len())];
-        let Ok(id) = digits.parse::<u64>() else {
+        let mut ids = Vec::new();
+        for token in selectors.iter().flat_map(|s| s.split_whitespace()) {
+            match update_selector(token) {
+                Some((selector, exact)) => {
+                    if !exact {
+                        tracing::warn!(
+                            directive = DIRECTIVE,
+                            id = %token,
+                            location = %self.location,
+                            "`{token}` is read as its leading rule id, as ModSecurity v3 \
+                             reads it"
+                        );
+                    }
+                    ids.push(selector);
+                }
+                None => {
+                    tracing::warn!(
+                        directive = DIRECTIVE,
+                        id = %token,
+                        location = %self.location,
+                        "not a rule id; the directive was skipped"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        if ids.is_empty() {
             tracing::warn!(
                 directive = DIRECTIVE,
-                id = %selector,
                 location = %self.location,
-                "not a rule id; the directive was skipped"
+                "no rule id; the directive was skipped"
             );
             return Ok(None);
-        };
-        if digits.len() != selector.trim().len() {
-            tracing::warn!(
-                directive = DIRECTIVE,
-                id = %selector,
-                location = %self.location,
-                "ModSecurity v3 takes a single rule id here and reads `{selector}` \
-                 as rule {id}; the update applies to rule {id} only"
-            );
         }
         let actions = match actions.as_deref().map(action::parse_actions) {
             Some(Ok(actions)) if !actions.is_empty() => actions,
             Some(Err(error)) => {
                 tracing::warn!(
                     directive = DIRECTIVE,
-                    id,
                     location = %self.location,
                     %error,
                     "invalid action list; the directive was skipped"
@@ -1336,14 +1377,13 @@ impl Parser {
             _ => {
                 tracing::warn!(
                     directive = DIRECTIVE,
-                    id,
                     location = %self.location,
                     "no actions given; the directive was skipped"
                 );
                 return Ok(None);
             }
         };
-        Ok(Some(Directive::SecRuleUpdateActionById { id, actions }))
+        Ok(Some(Directive::SecRuleUpdateActionById { ids, actions }))
     }
 
     /// Parse a SecRuleUpdateTargetByTag or SecRuleUpdateTargetByMsg directive.
@@ -5011,6 +5051,26 @@ const DEFAULT_PHASE: u8 = 2;
 
 /// Effective phase named by a `phase:` action (last-wins, matching
 /// `merge_default_actions`), if any.
+/// A `SecRuleUpdateActionById` selector: an id, or a range `a-b` (as
+/// Coraza, and as v3's `SecRuleRemoveById` reads one), and whether the
+/// token was exactly that. Anything else after a leading number (`100:1`)
+/// is read as that number, as v3's `std::stod` reads it; no leading number,
+/// `None`.
+fn update_selector(token: &str) -> Option<(RuleIdSelector, bool)> {
+    if let Some((start, end)) = token.split_once('-') {
+        if let (Ok(start), Ok(end)) = (start.parse::<u64>(), end.parse::<u64>()) {
+            if start <= end {
+                return Some((RuleIdSelector::Range(start, end), true));
+            }
+        }
+    }
+    let digits = &token[..token
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(token.len())];
+    let id = digits.parse::<u64>().ok()?;
+    Some((RuleIdSelector::Single(id), digits.len() == token.len()))
+}
+
 fn phase_of(actions: &[Action]) -> Option<u8> {
     actions.iter().rev().find_map(|a| match a {
         Action::Metadata(MetadataAction::Phase(p)) => Some(*p),

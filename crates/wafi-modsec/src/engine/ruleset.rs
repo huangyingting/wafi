@@ -1382,28 +1382,29 @@ fn apply_target_updates(ruleset: &mut CompiledRuleset, updates: &[TargetUpdate])
     }
 }
 
-/// The actions of the `SecRuleUpdateActionById` directives, by rule ID, in
-/// the order they were written.
+/// The `SecRuleUpdateActionById` directives: the ids and ranges each names
+/// and its actions, in the order they were written.
 ///
 /// ModSecurity v3 drops the actions that configure a rule (`id`, `phase`,
 /// `chain`, `rev`, `ver`, `maturity`, `accuracy`) from an update with a
 /// message (`RulesExceptions::loadUpdateActionById`,
 /// `src/rules_exceptions.cc:34-56`). They are dropped here too, with a
 /// warning.
-fn collect_action_updates(directives: &[Directive]) -> HashMap<u64, Vec<Action>> {
-    let mut updates: HashMap<u64, Vec<Action>> = HashMap::new();
+fn collect_action_updates(directives: &[Directive]) -> Vec<(Vec<RuleIdSelector>, Vec<Action>)> {
+    let mut updates = Vec::new();
     let mut ignored: BTreeMap<&'static str, usize> = BTreeMap::new();
     for directive in directives {
-        let Directive::SecRuleUpdateActionById { id, actions } = directive else {
+        let Directive::SecRuleUpdateActionById { ids, actions } = directive else {
             continue;
         };
-        let update = updates.entry(*id).or_default();
+        let mut update = Vec::new();
         for action in actions {
             match configuration_action(action) {
                 Some(name) => *ignored.entry(name).or_default() += 1,
                 None => update.push(action.clone()),
             }
         }
+        updates.push((ids.clone(), update));
     }
     for (action, count) in ignored {
         tracing::warn!(
@@ -1446,51 +1447,68 @@ struct UpdatedRule {
 }
 
 /// Remember `rule`, about to be stored at `index` of its phase, if an update
-/// names it.
+/// names it: the actions of every directive one of whose ids or ranges takes
+/// its id, each directive once, in the order they were written.
 fn note_updated_rule(
     rule: &CompiledRule,
     index: usize,
-    updates: &HashMap<u64, Vec<Action>>,
+    updates: &[(Vec<RuleIdSelector>, Vec<Action>)],
     defaults: &HashMap<Phase, Vec<Action>>,
     inherits_defaults: bool,
     updated: &mut Vec<UpdatedRule>,
 ) {
-    let Some((id, update)) = rule
-        .id
-        .as_ref()
-        .and_then(|id| id.parse::<u64>().ok())
-        .and_then(|id| updates.get(&id).map(|update| (id, update)))
-    else {
+    if updates.is_empty() {
+        return;
+    }
+    let Some(id) = rule.id.as_ref().and_then(|id| id.parse::<u64>().ok()) else {
         return;
     };
+    let update: Vec<Action> = updates
+        .iter()
+        .filter(|(ids, _)| ids.iter().any(|selector| selector.matches(id)))
+        .flat_map(|(_, actions)| actions.iter().cloned())
+        .collect();
+    if update.is_empty() {
+        return;
+    }
     updated.push(UpdatedRule {
         id,
         phase: rule.phase,
         index,
-        update: update.clone(),
+        update,
         defaults: defaults.get(&rule.phase).cloned().unwrap_or_default(),
         inherits_defaults,
     });
 }
 
-/// Warn about each `SecRuleUpdateActionById` that names no rule.
+/// Warn about each id, or range, of a `SecRuleUpdateActionById` that names
+/// no rule.
 ///
 /// ModSecurity v3 says nothing here, as it looks the update up by the ID of
 /// each rule it evaluates (`executeActionsAfterFullMatch`,
 /// `src/rule_with_actions.cc`). Now that the update takes effect, a
 /// mistyped ID is worth reporting.
-fn report_unmatched_action_updates(updates: &HashMap<u64, Vec<Action>>, updated: &[UpdatedRule]) {
+fn report_unmatched_action_updates(
+    updates: &[(Vec<RuleIdSelector>, Vec<Action>)],
+    updated: &[UpdatedRule],
+) {
     let matched: HashSet<u64> = updated.iter().map(|rule| rule.id).collect();
-    let unmatched: BTreeSet<u64> = updates
-        .keys()
-        .filter(|id| !matched.contains(id))
-        .copied()
-        .collect();
+    let mut unmatched: Vec<String> = Vec::new();
+    for selector in updates.iter().flat_map(|(ids, _)| ids) {
+        if !matched.iter().any(|id| selector.matches(*id)) {
+            unmatched.push(match *selector {
+                RuleIdSelector::Single(id) => id.to_string(),
+                RuleIdSelector::Range(start, end) => format!("{start}-{end}"),
+            });
+        }
+    }
+    unmatched.sort();
+    unmatched.dedup();
     for rule_id in unmatched {
         tracing::warn!(
-            rule_id,
+            rule_id = %rule_id,
             "SecRuleUpdateActionById names rule {rule_id}, but no rule has that \
-             id or the rule was removed; the update does nothing"
+             id or the rule was removed; the update does nothing for it"
         );
     }
 }
@@ -1503,9 +1521,12 @@ fn report_unmatched_action_updates(updates: &HashMap<u64, Vec<Action>>, updated:
 /// - transformations run after the rule's own; a `t:none` in the update
 ///   drops only the update's transformations before it
 ///   (`executeTransformations`, 403-427);
-/// - any other action marks the rule's disruptive action, `block` included,
-///   as already run (`executeActionsAfterFullMatch`, 265-295), so the rule
-///   takes the update's disruptive action, or none;
+/// - a disruptive action in the update replaces the rule's, `block`
+///   included; an update without one keeps the rule's. v3 marks the rule's
+///   disruptive action as already run whenever the update has any action
+///   that runs after the match (`executeActionsAfterFullMatch`, 265-295), so
+///   `SecRuleUpdateActionById 949110 "nolog"` took CRS's blocking away: here
+///   it does not (as Coraza and ModSecurity v2);
 /// - the other actions run after the defaults' and before the rule's own
 ///   (250-291), so the rule's own `msg`, `severity`, `logdata`, `status`,
 ///   `log` or `nolog` wins over the update's, which wins over a
@@ -1580,14 +1601,11 @@ fn apply_action_update(
         }
     }
 
-    if updated
-        .update
-        .iter()
-        .any(|action| !matches!(action, Action::Transformation(_)))
-    {
+    // Only a disruptive action in the update replaces the rule's: one
+    // without keeps the rule blocking (v3 drops it, failing open).
+    if !disruptive.is_empty() {
         let id = updated.id;
         let reason = match disruptive.as_slice() {
-            [] => Some(format!("gives rule {id} no disruptive action")),
             [Action::Disruptive(resolved)]
                 if !is_blocking(resolved)
                     && updated
@@ -1642,12 +1660,9 @@ fn apply_action_update(
 
 /// Warn that an update takes away the blocking action of rule `id`, its own
 /// or the one it inherited from `SecDefaultAction`, which the parser has
-/// merged into its actions. `reason` says how: the update has no disruptive
-/// action, or its `block` resolves to a phase default that does not block
-/// (`pass` in CRS's anomaly scoring mode). ModSecurity v3 drops the action as
-/// well, but a tuning line such as `SecRuleUpdateActionById 949110 "nolog"`
-/// did nothing while the directive was ignored, so a ruleset that had one
-/// would stop blocking unnoticed.
+/// merged into its actions: its `block` resolves to a phase default that does
+/// not block (`pass` in CRS's anomaly scoring mode), so a ruleset with such
+/// a line would stop blocking unnoticed.
 fn warn_blocking_action_removed(rule: &CompiledRule, id: u64, reason: &str) {
     for action in &rule.actions {
         let Action::Disruptive(action) = action else {
