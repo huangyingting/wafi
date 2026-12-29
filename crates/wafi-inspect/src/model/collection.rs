@@ -84,6 +84,18 @@ impl HashMapCollection {
         }
     }
 
+    /// [`add`](Self::add) with the key borrowed: copied only when the key
+    /// is new.
+    pub fn add_ref(&mut self, key: &str, value: String) {
+        match self.data.get_mut(key) {
+            Some(values) => values.push(value),
+            None => {
+                self.php_keys += usize::from(crate::model::may_have_php_name(key));
+                self.data.insert(key.to_owned(), MemberValues::One(value));
+            }
+        }
+    }
+
     /// [`MutableCollection::set`] with the key borrowed: copied only when
     /// the key is new.
     pub fn set_ref(&mut self, key: &str, value: String) {

@@ -28,7 +28,7 @@
 //! payload. Keys arrive here as a stream, so every value sent is inspected,
 //! in document order.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
@@ -102,7 +102,8 @@ pub(crate) fn flatten_json_body_with_budget(
         over_room: false,
         max_depth: max_depth.unwrap_or(MAX_JSON_DEPTH),
         depth_hit: false,
-        v2: v2_names.then(V2Names::default),
+        v2: v2_names.then(V2Path::default),
+        name: String::new(),
         emitted: 0,
     };
     let parsed = wafi_common::json::from_slice_seed(
@@ -166,7 +167,9 @@ struct Flattener<'a> {
     /// Whether parsing stopped there.
     depth_hit: bool,
     /// ModSecurity v2 naming (`SecJsonArgNames V2`), when selected.
-    v2: Option<V2Names>,
+    v2: Option<V2Path>,
+    /// The name of the scalar being added, built here for v2 names.
+    name: String,
     /// Number of scalars already added during the strict parse pass, used so
     /// [`salvage_json_body`] skips the already-emitted prefix without
     /// duplicating arguments.
@@ -251,6 +254,99 @@ impl V2Names {
     }
 }
 
+/// [`V2Names`] for the flattener: the keys of the open containers are
+/// ranges of one buffer that holds each key once, so a key costs no
+/// allocation of its own and a deep array under a long key adds no copies
+/// of it. A name is built only for a scalar, once the budget allows it.
+#[derive(Default)]
+struct V2Path {
+    /// The keys on the stack, then the current key.
+    keys: String,
+    /// Keys of the open containers (the top-level hash is not one), as
+    /// ranges of `keys`; each ends at or before the next one's end.
+    stack: Vec<(usize, usize)>,
+    current: Option<(usize, usize)>,
+}
+
+impl V2Path {
+    fn key(&self, (start, end): (usize, usize)) -> &str {
+        &self.keys[start..end]
+    }
+
+    /// A key of the innermost hash arrives: it takes the place of the
+    /// hash's previous key, which no container refers to.
+    fn set_key(&mut self, key: &str) {
+        let base = self.stack.last().map_or(0, |&(_, end)| end);
+        self.keys.truncate(base);
+        self.keys.push_str(key);
+        self.current = Some((base, self.keys.len()));
+    }
+
+    /// [`V2Names::name_len`].
+    fn name_len(&self) -> usize {
+        let key_len = self.current.map_or(0, |(start, end)| end - start);
+        if self.stack.is_empty() {
+            key_len
+        } else {
+            self.stack
+                .iter()
+                .fold(0usize, |acc, (start, end)| {
+                    acc.saturating_add(end - start).saturating_add(1)
+                })
+                .saturating_add(key_len)
+        }
+    }
+
+    /// Append [`V2Names::name`] to `out`.
+    fn push_name(&self, out: &mut String) {
+        for &segment in &self.stack {
+            out.push_str(self.key(segment));
+            out.push('.');
+        }
+        if let Some(current) = self.current {
+            out.push_str(self.key(current));
+        }
+    }
+
+    /// [`V2Names::start_map`].
+    fn start_map(&mut self) -> bool {
+        match self.current {
+            Some(key) => {
+                self.stack.push(key);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// [`V2Names::start_array`].
+    fn start_array(&mut self) {
+        if self.current.is_none() {
+            self.set_key("array");
+        }
+        self.stack.extend(self.current);
+    }
+
+    /// [`V2Names::end`].
+    fn end(&mut self) {
+        if let Some(key) = self.stack.pop() {
+            self.current = Some(key);
+        }
+    }
+}
+
+/// Write the v2 `name` under `root_prefix` into `out`.
+fn push_v2_name(v2: &V2Path, root_prefix: &str, out: &mut String) {
+    if root_prefix != "json" {
+        out.push_str(root_prefix);
+        if v2.name_len() == 0 {
+            return;
+        }
+        out.push('.');
+    }
+    v2.push_name(out);
+}
+
 impl Flattener<'_> {
     fn current_name_len(&self) -> usize {
         match &self.v2 {
@@ -271,14 +367,9 @@ impl Flattener<'_> {
     fn current_name(&self) -> String {
         match &self.v2 {
             Some(v2) => {
-                let name = v2.name();
-                if self.root_prefix == "json" {
-                    name
-                } else if name.is_empty() {
-                    self.root_prefix.to_string()
-                } else {
-                    format!("{}.{name}", self.root_prefix)
-                }
+                let mut name = String::new();
+                push_v2_name(v2, self.root_prefix, &mut name);
+                name
             }
             None => self.path.clone(),
         }
@@ -295,10 +386,17 @@ impl Flattener<'_> {
         if !self.budget.charge(name_len, value.len()) {
             return Err(E::custom("JSON argument budget exceeded"));
         }
-        let name = self.current_name();
         self.room -= 1;
         self.emitted += 1;
-        self.args.add(name, value);
+        // The name is copied only when it is a new one.
+        match &self.v2 {
+            Some(v2) => {
+                self.name.clear();
+                push_v2_name(v2, self.root_prefix, &mut self.name);
+                self.args.add_ref(&self.name, value);
+            }
+            None => self.args.add_ref(&self.path, value),
+        }
         Ok(())
     }
 
@@ -394,8 +492,7 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
         let mut index = 0usize;
         loop {
             let restore = self.flattener.path.len();
-            self.flattener.path.push('.');
-            self.flattener.path.push_str(&index.to_string());
+            let _ = write!(self.flattener.path, ".{index}");
             let next = seq.next_element_seed(self.child());
             self.flattener.path.truncate(restore);
             if next?.is_none() {
@@ -410,17 +507,14 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
         self.open()?;
-        let pushed = self.flattener.v2.as_mut().is_some_and(V2Names::start_map);
+        let pushed = self.flattener.v2.as_mut().is_some_and(V2Path::start_map);
         // Each key arrives on its own, so a duplicated key adds every value
         // under the same name.
-        while let Some(key) = map.next_key::<String>()? {
-            let key = crate::bytes::text_string(key);
-            if let Some(v2) = self.flattener.v2.as_mut() {
-                v2.current = Some(std::rc::Rc::from(key.as_str()));
-            }
+        loop {
             let restore = self.flattener.path.len();
-            self.flattener.path.push('.');
-            self.flattener.path.push_str(&key);
+            if map.next_key_seed(Key(&mut *self.flattener))?.is_none() {
+                break;
+            }
             let value = map.next_value_seed(self.child());
             self.flattener.path.truncate(restore);
             value?;
@@ -430,6 +524,37 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
                 v2.end();
             }
         }
+        Ok(())
+    }
+}
+
+/// An object's key, written after the path (and as the v2 key) where it is
+/// read rather than copied out first.
+struct Key<'f, 'a>(&'f mut Flattener<'a>);
+
+impl<'de> DeserializeSeed<'de> for Key<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Key<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object key")
+    }
+
+    // The request's own text (crate::bytes), as for a value
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        let key = crate::bytes::text_str(v);
+        if let Some(v2) = self.0.v2.as_mut() {
+            v2.set_key(&key);
+        }
+        self.0.path.push('.');
+        self.0.path.push_str(&key);
         Ok(())
     }
 }
@@ -539,7 +664,7 @@ fn salvage_json_body_pass(
     flattener.path.clear();
     flattener.path.push_str(flattener.root_prefix);
     if let Some(v2) = flattener.v2.as_mut() {
-        *v2 = V2Names::default();
+        *v2 = V2Path::default();
     }
 
     let mut pos = if body.starts_with(b"\xEF\xBB\xBF") {
@@ -694,7 +819,7 @@ fn salvage_json_body_pass(
                         crate::bytes::text(&body[start..pos])
                     };
                     if let Some(v2) = flattener.v2.as_mut() {
-                        v2.current = Some(std::rc::Rc::from(key.as_str()));
+                        v2.set_key(&key);
                     }
                     let restore = flattener.path.len();
                     flattener.path.push('.');
@@ -826,7 +951,7 @@ fn salvage_json_body_pass(
                     break;
                 }
                 pos += 1;
-                let v2_pushed = flattener.v2.as_mut().is_some_and(V2Names::start_map);
+                let v2_pushed = flattener.v2.as_mut().is_some_and(V2Path::start_map);
                 stack.push(Frame::Obj {
                     expect: ObjState::KeyOrEnd,
                     key_restore: None,
@@ -1126,6 +1251,62 @@ mod tests {
                 ("json.f", "1.5"),
             ])
         );
+    }
+
+    /// The v2 names of `body` under `root`, the strict parse's and those of
+    /// the lenient one (a parse that failed at once).
+    fn v2_names(body: &str, root: &str) -> (Vec<String>, Vec<String>) {
+        let names = |body: &str| {
+            let mut args = HashMapCollection::new();
+            let (mut budget, mut pass2, mut over) = (
+                ArgumentBudget::new(body.len()),
+                ArgumentBudget::new(body.len()),
+                false,
+            );
+            let _ = flatten_json_body_with_budget(
+                body.as_bytes(),
+                &mut args,
+                root,
+                true,
+                usize::MAX,
+                None,
+                &mut budget,
+                &mut pass2,
+                &mut over,
+            );
+            args.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>()
+        };
+        (names(body), names(&format!("/**/{body}")))
+    }
+
+    #[test]
+    fn v2_names_are_modsecurity_v2s() {
+        // `apache2/msc_json.c`: a nested hash or an array pushes its key, an
+        // array's values reuse it, a top-level array is `array`.
+        let body = r#"{"a":{"b":1,"e":{},"c":[2,[3],{"d":4}]},"r":["x","y"],"z":5}"#;
+        let expected = ["a.b", "a.c.c", "a.c.c.c", "a.c.c.d", "r.r", "r.r", "z"];
+        let (strict, lenient) = v2_names(body, "json");
+        assert_eq!(strict, expected);
+        assert_eq!(lenient, expected);
+        let (strict, lenient) = v2_names(r#"[1,{"k":[2]},[]]"#, "json");
+        assert_eq!(strict, ["array.array", "array.array.k.k"]);
+        assert_eq!(lenient, strict);
+        let (strict, _) = v2_names(r#"{"k":1}"#, "ndjson.3");
+        assert_eq!(strict, ["ndjson.3.k"]);
+        assert_eq!(v2_names("7", "ndjson.3").0, ["ndjson.3"]);
+    }
+
+    #[test]
+    fn a_v2_key_is_held_once_however_deep_its_arrays() {
+        // `{"<long key>":[[[[...` names its values with the key repeated at
+        // each level; the open containers refer to one copy of it.
+        let mut v2 = V2Path::default();
+        v2.set_key(&"k".repeat(1000));
+        for _ in 0..60 {
+            v2.start_array();
+        }
+        assert_eq!(v2.keys.len(), 1000);
+        assert_eq!(v2.name_len(), 61 * 1000 + 60);
     }
 
     #[test]
