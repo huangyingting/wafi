@@ -729,3 +729,77 @@ the gap needs rustls to release an empty buffer (an upstream change), its
 unbuffered API (`UnbufferedServerConnection`, our own buffers, released
 when idle), or our own record layer after the handshake, as the kTLS
 hand-over does with the extracted secrets.
+
+### Idle connections, second round (2026-12-29)
+
+A heap profile of 1,000 idle HTTP/1.1 TLS connections (DHAT, the system
+allocator) put each at about 14.5 KB: the boxed HTTP/1.1 future 4,912 B,
+rustls's receive buffer 4,096 B, the connection's tokio task 2,176 B,
+rustls's handshake joiner 640 B, two aws-lc AEAD contexts of 592 B, the
+parsed-header scratch 512 B and some smaller pieces. `-Zprint-type-sizes`
+showed where the futures' bytes went: twice the stream (1,392 B, rustls's
+connection inside), for no reason but layout.
+
+| | before | after | nginx, same rig |
+| --- | ---: | ---: | ---: |
+| P5 memory an idle TLS connection, HTTP/1.1, 10k / 50k | 16.8 / 16.3 KiB | 8.6 / 8.1 KiB | 16.1 / 15.0 KiB |
+| P5 the same over HTTP/2, 10k / 50k | 21.6 / 19.4 KiB | 10.9 / 9.4 KiB | – |
+
+(Rig 3, D4s_v5 proxy, `conns.sh`; handshake p99 and first-response p99
+unchanged or lower, nothing failed.)
+
+1. **An `async fn` keeps two copies of what it is given.** Its arguments
+   are captured by the future and then moved into locals of its own, and
+   both stay for the future's life (rust-lang/rust#62958).
+   `wafi_http::server::h1::serve` and `h2::serve` took the stream by value:
+   1,392 B twice, more with the handler and configuration, and HTTP/2's
+   moved the stream a third time into its connection state.
+   Both are plain functions returning an `async move` block now, which uses
+   its captures in place; `h2::serve` builds the connection state first
+   (taking its 32 KiB write buffer only with the server's preface, so a
+   client that sends no preface holds none) and copies `prefix`, so its
+   future borrows nothing.
+2. **A binding lives as long as its scope, moved or not.** The accept
+   loop's per-connection task bound the accepted stream and then awaited
+   the protocol's (boxed) future that the stream had moved into: the
+   task kept room for the stream all the same, besides about 600 B of
+   configuration it cloned for every connection. The task now only holds
+   boxed futures across its awaits, and one shared `Arc` for the
+   listener's configuration: 2,176 → 256 B.
+3. **rustls's receive buffer.** `tls_stream.rs` serves TLS through
+   rustls's unbuffered API (`UnbufferedServerConnection`) with our own
+   buffers: received bytes go into a buffer from the thread's pool that
+   goes back as soon as every record in it is processed and the socket
+   has nothing more, the records to send into one that goes back once
+   sent. rustls still does all of the protocol and the cryptography, and
+   its limits hold (64 KiB for a handshake message, one record
+   otherwise). The ClientHello is read first by rustls's `Acceptor` to
+   pick the configuration (client certificates, ACME on demand, the
+   suite order), as `LazyConfigAcceptor` did; the connection then
+   processes the same bytes from the start, so the two read one
+   ClientHello the same way. The kTLS path keeps the buffered stream (its
+   connections end up in the kernel). The TCP proxy's TLS termination
+   (`tcp.rs`) uses the same stream.
+
+What it costs: a second parse of the ClientHello per handshake (rustls's
+`Acceptor` and the connection), and one more copy of each record sent
+(rustls 0.23's unbuffered `encrypt` builds the record in a vector of its
+own and copies it into ours). Small slices of a vectored write (a
+response's head and a small body) are gathered into one record, as
+rustls's own vectored write does; large ones are encrypted where they are,
+and every record of a write leaves in one send. Instructions per request
+(`alloc_per_request`, callgrind, median of three): plain 48,825 → 48,722,
+`tls` (new: plain over TLS 1.3 through the edge listener, the client's
+rustls included) 58,429 → 58,434; allocations per request unchanged (18
+and 16). Throughput (`proxies/run.sh plain`, rig 3, two alternating
+pairs, mean): HTTP/1.1 1 KiB 104.5k → 105.4k/s, 16 KiB 64.1k → 64.4k/s,
+new TLS connections 11,576 → 11,683/s, HTTP/2 118.3k → 121.3k/s, the CPU a
+request the same or lower. (A first pair on a freshly started rig read
+up to 15% lower for whichever binary ran first: alternate, and repeat.)
+
+What is left: an idle HTTP/1.1 connection is now about 3.3 KB of futures
+(the HTTP/1.1 server's largest state is writing a response; the idle one is
+smaller), rustls's connection state (`UnbufferedServerConnection`, 1,088 B
+inside the stream, its handshake joiner 640 B, the two AEAD contexts
+1,184 B, the traffic state 224 B) and the parsed-header scratch. rustls's
+own allocations need rustls changes.
