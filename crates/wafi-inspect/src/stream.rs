@@ -67,10 +67,24 @@ pub struct Splitter {
     pending: BytesMut,
     /// Multipart: whether the first boundary was seen.
     in_part: bool,
+    /// Multipart: whether the closing `--boundary--` delimiter was seen.
+    mp_done: bool,
+    /// Multipart: whether the current part's header block was already emitted
+    /// by an over-long flush.
+    mp_part_continued: bool,
     /// SSE: where the search for the end of the pending event resumes, so a
     /// long event arriving in many pieces is scanned once, not once per
     /// piece.
     scanned: usize,
+    /// SSE: carried `event:` name across `max_chunk` flushes of one event.
+    sse_event: String,
+    /// SSE: true when `pending` begins mid-line after a `max_chunk` flush.
+    sse_mid_line: bool,
+    /// SSE: when `sse_mid_line` is true, whether that split line is a `data:` line.
+    sse_in_data: bool,
+    /// SSE: true when the previous flush ended immediately after a line break
+    /// (so a leading line break in `pending` is the event-terminating blank line).
+    sse_line_ended: bool,
 }
 
 impl Splitter {
@@ -80,7 +94,13 @@ impl Splitter {
             max_chunk: max_chunk.max(1),
             pending: BytesMut::new(),
             in_part: false,
+            mp_done: false,
+            mp_part_continued: false,
             scanned: 0,
+            sse_event: String::new(),
+            sse_mid_line: false,
+            sse_in_data: false,
+            sse_line_ended: false,
         }
     }
 
@@ -92,6 +112,9 @@ impl Splitter {
                 .map(|c| Chunk::Raw(Bytes::copy_from_slice(c)))
                 .collect();
         }
+        if self.mp_done {
+            return Vec::new();
+        }
         self.pending.extend_from_slice(bytes);
         let mut out = Vec::new();
         while let Some((end, skip)) = self.boundary() {
@@ -101,29 +124,226 @@ impl Splitter {
             if let Some(chunk) = self.chunk(piece) {
                 out.push(chunk);
             }
+            if self.mp_done {
+                self.pending.clear();
+                return out;
+            }
         }
-        // Bound what is held: an over-long unit is passed on in pieces.
+        // Bound what is held: an over-long unit is passed on in framed pieces
+        // without tearing delimiters or dropping field continuations.
         while self.pending.len() > self.max_chunk {
-            let piece = self.pending.split_to(self.max_chunk).freeze();
-            self.scanned = 0;
-            out.push(match self.framing {
-                Framing::Multipart(_) if self.in_part => Chunk::Part {
-                    headers: Bytes::new(),
-                    content: piece,
-                },
-                _ => Chunk::Raw(piece),
-            });
+            match &self.framing {
+                Framing::Multipart(boundary) => {
+                    // Keep enough trailing bytes so a delimiter line
+                    // (`\r\n--{boundary}--\r\n`) straddling the flush is never torn.
+                    let keep = boundary
+                        .len()
+                        .saturating_add(8)
+                        .min(self.max_chunk.saturating_sub(1));
+                    let cut = (self.pending.len() - keep).min(self.max_chunk).max(1);
+                    let piece = self.pending.split_to(cut).freeze();
+                    self.scanned = 0;
+                    if self.in_part
+                        && let Some(chunk) = self.multipart_piece(piece, false)
+                    {
+                        out.push(chunk);
+                    }
+                    // Otherwise still in preamble before first boundary: drop.
+                }
+                Framing::Sse => {
+                    if let Some(chunk) = self.flush_sse_partial() {
+                        out.push(chunk);
+                    }
+                }
+                Framing::Ndjson => {
+                    let piece = self.pending.split_to(self.max_chunk).freeze();
+                    self.scanned = 0;
+                    out.push(Chunk::Line(piece));
+                }
+                Framing::Raw => unreachable!(),
+            }
         }
         out
     }
 
     /// What is left at the end of the stream.
     pub fn finish(&mut self) -> Vec<Chunk> {
-        let rest = std::mem::take(&mut self.pending).freeze();
+        if self.mp_done {
+            self.pending.clear();
+            return Vec::new();
+        }
+        let mut rest = std::mem::take(&mut self.pending).freeze();
+        if let Framing::Multipart(boundary) = &self.framing {
+            if !self.in_part || self.mp_done {
+                return Vec::new();
+            }
+            // Strip a closing `--{boundary}--` at EOF with no trailing newline.
+            let close_delim = format!("--{boundary}--");
+            let cd = close_delim.as_bytes();
+            let mut trimmed_end = rest.len();
+            while trimmed_end > 0 && matches!(rest[trimmed_end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                trimmed_end -= 1;
+            }
+            if trimmed_end >= cd.len() && &rest[trimmed_end - cd.len()..trimmed_end] == cd {
+                let start = trimmed_end - cd.len();
+                if start == 0 || rest[start - 1] == b'\n' {
+                    let mut end = start;
+                    if rest[..end].ends_with(b"\r\n") {
+                        end -= 2;
+                    } else if rest[..end].ends_with(b"\n") {
+                        end -= 1;
+                    }
+                    rest = rest.slice(..end);
+                    self.mp_done = true;
+                }
+            }
+        }
         if rest.is_empty() || rest.iter().all(u8::is_ascii_whitespace) {
             return Vec::new();
         }
         self.chunk(rest).into_iter().collect()
+    }
+
+    /// Flush one `<= max_chunk` slice of an over-long SSE event while
+    /// preserving `event:` and mid-line `data:` continuation state.
+    fn flush_sse_partial(&mut self) -> Option<Chunk> {
+        // Prefer cutting on the last complete line terminator within `max_chunk`.
+        let limit = self.max_chunk.min(self.pending.len());
+        let mut cut = None;
+        let mut i = 0;
+        while i < limit {
+            match self.pending[i] {
+                b'\n' => {
+                    cut = Some(i + 1);
+                    i += 1;
+                }
+                b'\r' => {
+                    if i + 1 < limit && self.pending[i + 1] == b'\n' {
+                        cut = Some(i + 2);
+                        i += 2;
+                    } else if i + 1 < self.pending.len() && self.pending[i + 1] != b'\n' {
+                        cut = Some(i + 1);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        self.scanned = 0;
+        if let Some(end) = cut {
+            let piece = self.pending.split_to(end).freeze();
+            let chunk = self.parse_sse_lines(&piece, true, false);
+            self.sse_line_ended = true;
+            chunk
+        } else {
+            // Single line longer than `max_chunk`: avoid splitting a `\r\n`.
+            let split = if limit > 1 && self.pending[limit - 1] == b'\r' {
+                limit - 1
+            } else {
+                limit
+            };
+            let piece = self.pending.split_to(split).freeze();
+            let chunk = self.parse_sse_lines(&piece, false, false);
+            self.sse_line_ended = false;
+            chunk
+        }
+    }
+
+    fn parse_sse_lines(
+        &mut self,
+        piece: &[u8],
+        ended_with_nl: bool,
+        complete: bool,
+    ) -> Option<Chunk> {
+        let mut data: Vec<u8> = Vec::new();
+        let mut lines = sse_lines(piece).peekable();
+        if self.sse_mid_line
+            && let Some(first) = lines.next()
+        {
+            let has_more = lines.peek().is_some();
+            if self.sse_in_data {
+                data.extend_from_slice(first);
+            }
+            if has_more || ended_with_nl || complete {
+                self.sse_mid_line = false;
+                self.sse_in_data = false;
+            }
+        }
+        while let Some(line) = lines.next() {
+            let is_last = lines.peek().is_none();
+            if let Some(v) = line.strip_prefix(b"data:") {
+                if !data.is_empty() {
+                    data.push(b'\n');
+                }
+                data.extend_from_slice(v.strip_prefix(b" ").unwrap_or(v));
+                if is_last && !ended_with_nl && !complete {
+                    self.sse_mid_line = true;
+                    self.sse_in_data = true;
+                }
+            } else if let Some(v) = line.strip_prefix(b"event:") {
+                self.sse_event = String::from_utf8_lossy(v.trim_ascii()).into_owned();
+                if is_last && !ended_with_nl && !complete {
+                    self.sse_mid_line = true;
+                    self.sse_in_data = false;
+                }
+            } else if is_last && !ended_with_nl && !complete {
+                self.sse_mid_line = true;
+                self.sse_in_data = false;
+            }
+        }
+        if complete {
+            let event = std::mem::take(&mut self.sse_event);
+            self.sse_mid_line = false;
+            self.sse_in_data = false;
+            self.sse_line_ended = false;
+            if piece.is_empty() && data.is_empty() && event.is_empty() {
+                return None;
+            }
+            Some(Chunk::Event {
+                event,
+                data: data.into(),
+            })
+        } else if !data.is_empty() {
+            Some(Chunk::Event {
+                event: self.sse_event.clone(),
+                data: data.into(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn multipart_piece(&mut self, piece: Bytes, complete: bool) -> Option<Chunk> {
+        let was_continued = self.mp_part_continued;
+        if complete {
+            self.mp_part_continued = false;
+        }
+        if was_continued {
+            return Some(Chunk::Part {
+                headers: Bytes::new(),
+                content: piece,
+            });
+        }
+        let split = piece
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| (i, 4))
+            .or_else(|| piece.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
+        if !complete {
+            self.mp_part_continued = true;
+        }
+        Some(match split {
+            Some((i, n)) => Chunk::Part {
+                headers: piece.slice(..i),
+                content: piece.slice(i + n..),
+            },
+            None => Chunk::Part {
+                headers: Bytes::new(),
+                content: piece,
+            },
+        })
     }
 
     /// Where the next complete unit ends in `pending`, and how many bytes
@@ -132,89 +352,118 @@ impl Splitter {
         let p = &self.pending[..];
         match &self.framing {
             Framing::Sse => {
+                if self.sse_line_ended && !p.is_empty() {
+                    if p.starts_with(b"\r\n") {
+                        return Some((0, 2));
+                    } else if p[0] == b'\n' {
+                        return Some((0, 1));
+                    } else if p[0] == b'\r' {
+                        if p.len() == 1 {
+                            return None;
+                        }
+                        return Some((0, 1));
+                    } else {
+                        self.sse_line_ended = false;
+                    }
+                }
                 let (end, resume) = sse_event_end(p, self.scanned);
                 self.scanned = resume;
                 end
             }
             Framing::Ndjson => p.iter().position(|&b| b == b'\n').map(|i| (i, 1)),
             Framing::Multipart(boundary) => {
+                if self.mp_done || boundary.is_empty() {
+                    return None;
+                }
                 let delimiter = format!("--{boundary}");
                 let d = delimiter.as_bytes();
-                let at = p.windows(d.len()).position(|w| w == d)?;
-                // The delimiter line ends with CRLF (or LF), or `--` at the end.
-                let after = at + d.len();
-                let rest = &p[after..];
-                let line_end = if rest.starts_with(b"--") || rest.starts_with(b"\r\n") {
-                    2
-                } else if rest.starts_with(b"\n") {
-                    1
-                } else if rest.len() < 2 {
-                    return None;
-                } else {
-                    0
-                };
-                // Content ends before the CRLF preceding the delimiter.
-                let mut end = at;
-                if p[..end].ends_with(b"\r\n") {
-                    end -= 2;
-                } else if p[..end].ends_with(b"\n") {
-                    end -= 1;
+                let mut search = 0;
+                while search + d.len() <= p.len() {
+                    let rel = p[search..].windows(d.len()).position(|w| w == d)?;
+                    let at = search + rel;
+                    // RFC 2046 §5.1.1: a boundary delimiter line must begin at
+                    // byte 0 or immediately after a line break (LF/CRLF).
+                    if at > 0 && p[at - 1] != b'\n' {
+                        search = at + 1;
+                        continue;
+                    }
+                    let after = at + d.len();
+                    let rest = &p[after..];
+                    let (is_close, line_end) = if rest.starts_with(b"--") {
+                        let mut k = 2;
+                        while rest.get(k).is_some_and(|&b| b == b' ' || b == b'\t') {
+                            k += 1;
+                        }
+                        if rest[k..].starts_with(b"\r\n") {
+                            (true, k + 2)
+                        } else if rest[k..].starts_with(b"\n") {
+                            (true, k + 1)
+                        } else if k == rest.len() || (k + 1 == rest.len() && rest[k] == b'\r') {
+                            return None;
+                        } else {
+                            // Non-LWSP text after `--{boundary}--` is not a valid close delimiter.
+                            search = at + 1;
+                            continue;
+                        }
+                    } else {
+                        let mut k = 0;
+                        while rest.get(k).is_some_and(|&b| b == b' ' || b == b'\t') {
+                            k += 1;
+                        }
+                        if rest[k..].starts_with(b"\r\n") {
+                            (false, k + 2)
+                        } else if rest[k..].starts_with(b"\n") {
+                            (false, k + 1)
+                        } else if k == rest.len()
+                            || (k + 1 == rest.len()
+                                && (rest[k] == b'\r' || (k == 0 && rest[k] == b'-')))
+                        {
+                            return None;
+                        } else {
+                            // E.g. `--boundaryX` or inline text: not a delimiter.
+                            search = at + 1;
+                            continue;
+                        }
+                    };
+                    // Content ends before the CRLF/LF preceding the delimiter.
+                    let mut end = at;
+                    if p[..end].ends_with(b"\r\n") {
+                        end -= 2;
+                    } else if p[..end].ends_with(b"\n") {
+                        end -= 1;
+                    }
+                    let skip = after + line_end - end;
+                    if !self.in_part {
+                        // The preamble: dropped.
+                        self.in_part = true;
+                        if is_close {
+                            self.mp_done = true;
+                            self.pending.clear();
+                            return None;
+                        }
+                        let _ = self.pending.split_to(after + line_end);
+                        return self.boundary();
+                    }
+                    if is_close {
+                        self.mp_done = true;
+                    }
+                    return Some((end, skip));
                 }
-                let skip = after + line_end - end;
-                if !self.in_part {
-                    // The preamble: dropped.
-                    self.in_part = true;
-                    let _ = self.pending.split_to(after + line_end);
-                    return self.boundary();
-                }
-                Some((end, skip))
+                None
             }
             Framing::Raw => None,
         }
     }
 
-    fn chunk(&self, piece: Bytes) -> Option<Chunk> {
+    fn chunk(&mut self, piece: Bytes) -> Option<Chunk> {
         match &self.framing {
-            Framing::Sse => {
-                let mut event = String::new();
-                let mut data: Vec<u8> = Vec::new();
-                for line in sse_lines(&piece) {
-                    if let Some(v) = line.strip_prefix(b"data:") {
-                        if !data.is_empty() {
-                            data.push(b'\n');
-                        }
-                        data.extend_from_slice(v.strip_prefix(b" ").unwrap_or(v));
-                    } else if let Some(v) = line.strip_prefix(b"event:") {
-                        event = String::from_utf8_lossy(v.trim_ascii()).into_owned();
-                    }
-                }
-                Some(Chunk::Event {
-                    event,
-                    data: data.into(),
-                })
-            }
+            Framing::Sse => self.parse_sse_lines(&piece, true, true),
             Framing::Ndjson => {
                 let line =
                     piece.slice(..piece.strip_suffix(b"\r").map_or(piece.len(), <[u8]>::len));
                 (!line.iter().all(u8::is_ascii_whitespace)).then_some(Chunk::Line(line))
             }
-            Framing::Multipart(_) => {
-                let split = piece
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                    .map(|i| (i, 4))
-                    .or_else(|| piece.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
-                Some(match split {
-                    Some((i, n)) => Chunk::Part {
-                        headers: piece.slice(..i),
-                        content: piece.slice(i + n..),
-                    },
-                    None => Chunk::Part {
-                        headers: Bytes::new(),
-                        content: piece,
-                    },
-                })
-            }
+            Framing::Multipart(_) => self.multipart_piece(piece, true),
             Framing::Raw => Some(Chunk::Raw(piece)),
         }
     }
@@ -327,10 +576,16 @@ impl Session {
     /// Feed the next bytes. `Some(verdict)` once a streaming stage has
     /// decided to block: the rest of the stream need not be read.
     pub fn push(&mut self, bytes: &[u8]) -> Option<&Verdict> {
-        if self.buffered.len() + bytes.len() <= self.limits.max_buffered {
-            self.buffered.extend_from_slice(bytes);
-        } else {
-            self.over_buffer = true;
+        if !self.over_buffer {
+            let room = self.limits.max_buffered.saturating_sub(self.buffered.len());
+            if bytes.len() <= room {
+                self.buffered.extend_from_slice(bytes);
+            } else {
+                // Keep a contiguous prefix up to `max_buffered` and stop
+                // buffering — never splice later chunks past a dropped chunk.
+                self.buffered.extend_from_slice(&bytes[..room]);
+                self.over_buffer = true;
+            }
         }
         let chunks = self.splitter.push(bytes);
         self.inspect(&chunks)
@@ -437,10 +692,30 @@ pub fn inspect_stream<'a>(
     if verdict.outcome == Outcome::Block {
         return verdict;
     }
-    let (body, _) = session.body();
+    let (body, over_buffer) = session.body();
     let request = build_request(body);
     let rest = cascade.run(&crate::ir::Ir::new(config, &request));
     verdict.merge(cascade.policy(), rest);
+    if over_buffer && verdict.outcome != Outcome::Block {
+        // Non-streaming stages only saw the `max_buffered` prefix; fail closed
+        // instead of silently allowing uninspected tail bytes.
+        verdict.add_findings(
+            cascade.policy(),
+            vec![crate::stage::Finding {
+                kind: "stream:buffer_overflow".into(),
+                tier: Tier::High,
+                confidence: 1.0,
+                evidence: crate::stage::Evidence {
+                    source: None,
+                    name: None,
+                    span: None,
+                    path: Vec::new(),
+                    excerpt: "streamed body exceeded max_buffered".into(),
+                },
+            }],
+        );
+        verdict.outcome = Outcome::Block;
+    }
     verdict
 }
 
@@ -563,13 +838,131 @@ mod tests {
         let mut total = 0;
         for _ in 0..1000 {
             for c in s.push(&[b'x'; 77]) {
-                if let Chunk::Raw(r) = c {
+                if let Chunk::Line(r) = c {
                     assert!(r.len() <= 100);
                     total += r.len();
+                } else {
+                    panic!("expected Chunk::Line for over-long NDJSON, got {c:?}");
                 }
             }
             assert!(s.pending.len() <= 100);
         }
         assert!(total > 0);
+    }
+
+    #[test]
+    fn overlong_sse_preserves_data_continuation_and_event_name() {
+        let mut s = Splitter::new(Framing::Sse, 32);
+        let mut payload = b"event: chat\ndata: ".to_vec();
+        payload.extend_from_slice(&[b'A'; 50]);
+        payload.extend_from_slice(b"EVIL_SQLI\n\n");
+        let mut chunks = s.push(&payload);
+        chunks.extend(s.finish());
+        assert!(
+            chunks
+                .iter()
+                .all(|c| matches!(c, Chunk::Event { event, .. } if event == "chat")),
+            "all chunks of overlong SSE event must stay Chunk::Event with event name: {chunks:?}"
+        );
+        let joined: String = chunks
+            .iter()
+            .map(|c| match c {
+                Chunk::Event { data, .. } => String::from_utf8_lossy(data).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(
+            joined.contains("EVIL_SQLI"),
+            "tail payload after max_chunk flush was lost: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn multipart_ignores_inline_boundary_handles_straddling_and_drops_epilogue() {
+        // Inline `--b`, `--bX`, and `--b--junk` must NOT split or prematurely close parts.
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nhello --b world\r\n--bX\r\n--b--junk\r\nstill-x\r\n--b\r\nContent-Disposition: form-data; name=\"y\"\r\n\r\nSECOND_PART\r\n--b--\r\nEPILOGUE_IGNORED";
+        let mut s = Splitter::new(Framing::Multipart("b".into()), 24);
+        let mut got = Vec::new();
+        for piece in body.chunks(5) {
+            got.extend(s.push(piece));
+        }
+        got.extend(s.finish());
+        assert!(
+            got.iter().all(|c| matches!(c, Chunk::Part { .. })),
+            "multipart must not emit Raw chunks: {got:?}"
+        );
+        let all_content: String = got
+            .iter()
+            .map(|c| match c {
+                Chunk::Part { content, .. } => String::from_utf8_lossy(content).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(all_content.contains("hello --b world"));
+        assert!(all_content.contains("still-x"));
+        assert!(all_content.contains("SECOND_PART"));
+        assert!(!all_content.contains("EPILOGUE_IGNORED"));
+
+        // Over-long preamble + delimiter straddling max_chunk must still parse the part.
+        let mut big = vec![b'P'; 80];
+        big.extend_from_slice(
+            b"\r\n--bound123\r\nContent-Disposition: form-data; name=\"p\"\r\n\r\nPAYLOAD\r\n--bound123--",
+        );
+        let mut s = Splitter::new(Framing::Multipart("bound123".into()), 64);
+        let mut got = Vec::new();
+        for piece in big.chunks(19) {
+            got.extend(s.push(piece));
+        }
+        got.extend(s.finish());
+        assert!(
+            !got.is_empty() && got.iter().all(|c| matches!(c, Chunk::Part { .. })),
+            "straddling boundary emitted non-Part chunks: {got:?}"
+        );
+        let joined: String = got
+            .iter()
+            .map(|c| match c {
+                Chunk::Part { content, .. } => String::from_utf8_lossy(content).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(joined, "PAYLOAD", "straddling boundary lost part: {got:?}");
+    }
+
+    #[test]
+    fn session_buffer_keeps_contiguous_prefix_and_inspect_stream_fails_closed() {
+        let limits = StreamLimits {
+            max_chunk: 16,
+            max_buffered: 20,
+        };
+        let mut sess = Session::new(Framing::Raw, limits, VerdictPolicy::default(), &[]);
+        sess.push(b"0123456789"); // 10 bytes
+        sess.push(b"ABCDEFGHIJKLMNOP"); // exceeds 20 -> keeps first 10 ("ABCDEFGHIJ"), sets over_buffer
+        sess.push(b"ZZ"); // must NOT be spliced in after overflow
+        let (buf, over) = sess.body();
+        assert!(over);
+        assert_eq!(&buf[..], b"0123456789ABCDEFGHIJ");
+
+        // inspect_stream must fail closed when buffered body overflowed max_buffered.
+        let cascade = Cascade::new(VerdictPolicy::default());
+        let v = inspect_stream(
+            Framing::Raw,
+            limits,
+            &cascade,
+            &[],
+            [b"0123456789".as_slice(), b"ABCDEFGHIJKLMNOP", b"ZZ"],
+            Arc::new(crate::ir::Config::default()),
+            |body| crate::ir::Request {
+                method: "POST".into(),
+                target: "/".into(),
+                body,
+                ..Default::default()
+            },
+        );
+        assert_eq!(v.outcome, Outcome::Block);
+        assert!(
+            v.findings
+                .iter()
+                .any(|f| f.kind == "stream:buffer_overflow")
+        );
     }
 }

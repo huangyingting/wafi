@@ -13,7 +13,7 @@ use std::io::Read;
 use wafi_http_types::{HeaderMap, StatusCode, header};
 
 /// Codings applied on top of each other at most (`gzip, br`, ...).
-const MAX_LAYERS: usize = 4;
+pub(crate) const MAX_LAYERS: usize = 4;
 
 /// Past `RATIO_FLOOR` decoded bytes, a request body may decode to at most
 /// `max_ratio` times its size as sent (`edge.max_decompression_ratio`, this

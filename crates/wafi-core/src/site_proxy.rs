@@ -1687,16 +1687,16 @@ async fn handle_inner(
         // bomb up to the limit on a core's event loop stalled every
         // connection of that core. A full queue sheds the request: the body
         // could not be inspected.
-        let decoding = if app.config.edge.waf_offload_bytes > 0
-            && !crate::coding::codings(&parts.headers).is_empty()
-        {
+        let codings = crate::coding::codings(&parts.headers);
+        let decoding = if app.config.edge.waf_offload_bytes > 0 && !codings.is_empty() {
             let (headers, body) = (parts.headers.clone(), bytes.clone());
             let (limit, budget) = (site.max_body_bytes, app.body_budget.clone());
             let ratio = app.config.edge.max_decompression_ratio;
+            let cost = decode_offload_cost(bytes.len(), limit, ratio, codings.len());
             let decode =
                 crate::compute::Offload::new(&app.compute.decode, 1, app.compute.client_key(ip));
             match decode
-                .run(bytes.len(), move || {
+                .run(cost, move || {
                     decode_body(&headers, &body, limit, ratio, &budget)
                 })
                 .await
@@ -3569,6 +3569,22 @@ fn negotiate_deflate(headers: &HeaderMap) -> Option<(HeaderValue, Deflate)> {
     None
 }
 
+/// Estimate compute-pool fairness cost for a decompression job.
+///
+/// A small decompression bomb (for example, 100 bytes expanding to 1 MiB
+/// across stacked codings) burns CPU proportional to its decoded bound,
+/// not its compressed wire length.
+fn decode_offload_cost(sent: usize, limit: usize, max_ratio: usize, layers: usize) -> usize {
+    let bound = crate::coding::ratio_limit(sent, limit, max_ratio).max(1);
+    let floor = (64 * 1024).min(bound);
+    let est = if max_ratio == 0 {
+        bound
+    } else {
+        sent.saturating_mul(max_ratio).clamp(floor, bound)
+    };
+    est.saturating_mul(layers.clamp(1, crate::coding::MAX_LAYERS))
+}
+
 /// Why a compressed message could not be inflated.
 #[derive(Debug, PartialEq, Eq)]
 enum InflateError {
@@ -3576,34 +3592,54 @@ enum InflateError {
     TooLarge,
     /// Not a valid DEFLATE stream.
     Corrupt,
+    /// Global gateway body memory budget was exhausted mid-decompression.
+    BudgetExceeded,
 }
 
 /// Inflate one permessage-deflate message (its payload plus the tail
 /// `00 00 FF FF` the sender removed, RFC 7692 section 7.2.2) with the
-/// connection's inflater, to at most `limit` bytes. Bounded: never more
-/// than `limit` + one chunk is allocated.
+/// connection's inflater, to at most `limit` bytes and charged against
+/// `budget` (when supplied). Uses a fixed stack scratch buffer so `Vec`
+/// spare capacity never lets a bomb expand past `limit` or `budget`.
 fn inflate_message(
     z: &mut flate2::Decompress,
     data: &[u8],
     limit: usize,
-) -> Result<Vec<u8>, InflateError> {
+    budget: Option<&std::sync::Arc<crate::bulkhead::MemoryBudget>>,
+) -> Result<(Vec<u8>, Option<crate::bulkhead::MemoryPermit>), InflateError> {
     use flate2::{FlushDecompress, Status};
+    let mut permit = match budget {
+        Some(b) => Some(b.try_reserve(0).ok_or(InflateError::BudgetExceeded)?),
+        None => None,
+    };
     let mut input = Vec::with_capacity(data.len() + 4);
     input.extend_from_slice(data);
     input.extend_from_slice(&[0, 0, 0xFF, 0xFF]);
     let mut out = Vec::new();
+    let mut scratch = [0u8; 8192];
     let mut at = 0;
     loop {
-        out.reserve((limit + 1 - out.len().min(limit)).clamp(1, 64 * 1024));
+        let want = limit
+            .saturating_sub(out.len())
+            .saturating_add(1)
+            .min(scratch.len());
         let (in_before, out_before) = (z.total_in(), z.total_out());
         let status = z
-            .decompress_vec(&input[at..], &mut out, FlushDecompress::Sync)
+            .decompress(&input[at..], &mut scratch[..want], FlushDecompress::Sync)
             .map_err(|_| InflateError::Corrupt)?;
         let consumed = (z.total_in() - in_before) as usize;
-        let produced = z.total_out() - out_before;
+        let produced = (z.total_out() - out_before) as usize;
         at += consumed;
-        if out.len() > limit {
+        if out.len().saturating_add(produced) > limit {
             return Err(InflateError::TooLarge);
+        }
+        if produced > 0 {
+            if let Some(p) = permit.as_mut()
+                && !p.try_grow(produced)
+            {
+                return Err(InflateError::BudgetExceeded);
+            }
+            out.extend_from_slice(&scratch[..produced]);
         }
         if status == Status::StreamEnd {
             // A final block (allowed by the extension): the next message
@@ -3612,11 +3648,11 @@ fn inflate_message(
             if at < input.len() && input[at..] != [0, 0, 0xFF, 0xFF] {
                 return Err(InflateError::Corrupt);
             }
-            return Ok(out);
+            return Ok((out, permit));
         }
         if produced == 0 && (consumed == 0 || at >= input.len()) {
             if at >= input.len() {
-                return Ok(out);
+                return Ok((out, permit));
             }
             return Err(InflateError::Corrupt);
         }
@@ -3632,8 +3668,13 @@ enum ClientSide {
     /// The client broke the protocol: it gets 1002 once what the upstream
     /// had in flight has been delivered.
     Protocol,
-    /// A message was refused: both sides were closed; the log outcome.
-    Refused(&'static str),
+    /// A message was refused: upstream closed & audited; client close sent
+    /// once `down` is dropped so a stalled client socket cannot deadlock.
+    Refused {
+        outcome: &'static str,
+        code: u16,
+        reason: &'static str,
+    },
 }
 
 /// Relay WebSocket messages, inspecting what the client sends. Returns the
@@ -3679,6 +3720,8 @@ where
         WebSocket::new(upstream, Role::Client, Limits::default()).split();
     let mut inflater = deflate.map(|_| flate2::Decompress::new(false));
     let client_failed = AtomicBool::new(false);
+    let stop_down = AtomicBool::new(false);
+    let frame_in_progress = AtomicBool::new(false);
 
     // Messages are judged as JSON request bodies to the upgrade URL.
     let mut headers = HeaderMap::new();
@@ -3702,238 +3745,288 @@ where
         peer: SocketAddr::new(ctx.ip, 0),
     };
 
-    let close = |code: u16, reason: &str| {
-        Message::Close(Some((code, reason.chars().take(100).collect::<String>())))
-    };
-
-    // Upstream to client: everything the upstream sends, as it comes. Its
-    // close is passed on, unless the client broke the protocol (that client
-    // gets 1002 instead, below).
-    let down = async {
-        loop {
-            match upstream_rx.recv().await {
-                Some(Ok(Message::Close(frame))) => {
-                    if !client_failed.load(Ordering::Acquire) {
-                        let _ = client_tx.lock().await.send(Message::Close(frame)).await;
-                    }
+    let (outcome, pending_close) = {
+        // Upstream to client: everything the upstream sends, as it comes. Its
+        // close is passed on, unless the client broke the protocol (that client
+        // gets 1002 instead, below).
+        let down = async {
+            loop {
+                if stop_down.load(Ordering::Acquire) {
                     return;
                 }
-                Some(Ok(message)) => {
-                    if client_tx.lock().await.send(message).await.is_err() {
+                match upstream_rx.recv().await {
+                    Some(Ok(Message::Close(frame))) => {
+                        if !client_failed.load(Ordering::Acquire)
+                            && !stop_down.load(Ordering::Acquire)
+                        {
+                            frame_in_progress.store(true, Ordering::Release);
+                            let _ = client_tx.lock().await.send(Message::Close(frame)).await;
+                            frame_in_progress.store(false, Ordering::Release);
+                        }
                         return;
                     }
+                    Some(Ok(message)) => {
+                        if stop_down.load(Ordering::Acquire) {
+                            return;
+                        }
+                        frame_in_progress.store(true, Ordering::Release);
+                        let res = client_tx.lock().await.send(message).await;
+                        frame_in_progress.store(false, Ordering::Release);
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                    _ => return,
                 }
-                _ => return,
             }
-        }
-    };
+        };
 
-    // Client to upstream: each message judged, then passed on.
-    let up = async {
-        // Refuse the connection: the client gets `code`, the upstream a
-        // close; logged and audited with the reason.
-        macro_rules! refuse {
-            ($code:expr, $reason:expr, $audit:expr, $strike:expr, $outcome:expr) => {{
-                tracing::warn!(ip = %ctx.ip, site = ?ctx.site, reason = %$audit, code = $code, "WebSocket connection closed by policy");
-                let _ = client_tx.lock().await.send(close($code, $reason)).await;
-                let _ = upstream_tx.close(None).await;
-                audit_message(app, ctx, uri, upgrade_headers, $audit, $strike).await;
-                return ClientSide::Refused($outcome);
-            }};
-        }
-        let per_minute = inspect.rules.max_messages_per_minute;
-        let mut window = Instant::now();
-        let mut count = 0u32;
-        loop {
-            let message = match client_rx.recv().await {
-                Some(Ok(message)) => message,
-                Some(Err(WsError::Capacity)) => refuse!(
-                    1009,
-                    "message too big",
-                    "message exceeds max_message_bytes",
-                    false,
-                    "closed:message_too_big"
-                ),
-                Some(Err(WsError::Protocol(what))) => {
-                    tracing::debug!(ip = %ctx.ip, site = ?ctx.site, what, "WebSocket client broke the protocol");
-                    client_failed.store(true, Ordering::Release);
-                    let _ = upstream_tx.close(None).await;
-                    return ClientSide::Protocol;
-                }
-                _ => {
-                    let _ = upstream_tx.close(None).await;
-                    return ClientSide::Gone;
-                }
-            };
-            let message = match message {
-                Message::Close(frame) => {
-                    let _ = upstream_tx.close(frame).await;
-                    return ClientSide::Closed;
-                }
-                Message::Compressed { text, data } => {
-                    let Some(z) = inflater.take() else {
-                        unreachable!("compressed messages are accepted only with an inflater")
+        // Client to upstream: each message judged, then passed on.
+        let up = async {
+            // Refuse the connection: close upstream and record audit/strikes
+            // immediately (never waiting on a client that may have stopped
+            // reading), then deliver the client close frame once `down` drops.
+            macro_rules! refuse {
+                ($code:expr, $reason:expr, $audit:expr, $strike:expr, $outcome:expr) => {{
+                    tracing::warn!(ip = %ctx.ip, site = ?ctx.site, reason = %$audit, code = $code, "WebSocket connection closed by policy");
+                    stop_down.store(true, Ordering::Release);
+                    let _ = timeout(GRACE, upstream_tx.close(None)).await;
+                    audit_message(app, ctx, uri, upgrade_headers, $audit, $strike).await;
+                    return ClientSide::Refused {
+                        outcome: $outcome,
+                        code: $code,
+                        reason: $reason,
                     };
-                    let limit = crate::coding::ratio_limit(
-                        data.len(),
-                        inspect.rules.max_message_bytes,
-                        app.config.edge.max_decompression_ratio,
-                    );
-                    let reset = deflate.is_some_and(|d| d.client_no_context_takeover);
-                    let len = data.len();
-                    let decode = crate::compute::Offload::new(
-                        &app.compute.decode,
-                        app.config.edge.waf_offload_bytes,
-                        app.compute.client_key(ctx.ip),
-                    );
-                    let ran = decode
-                        .run(len, move || {
-                            let mut z = z;
-                            let out = inflate_message(&mut z, &data, limit);
-                            if reset {
-                                z.reset(false);
-                            }
-                            (z, out)
-                        })
-                        .await;
-                    let Ok((z, inflated)) = ran else {
-                        // The inflater went with the refused job: the
-                        // connection cannot go on in either mode.
+                }};
+            }
+            let per_minute = inspect.rules.max_messages_per_minute;
+            let mut window = Instant::now();
+            let mut count = 0u32;
+            loop {
+                let message = match client_rx.recv().await {
+                    Some(Ok(message)) => message,
+                    Some(Err(WsError::Capacity)) => refuse!(
+                        1009,
+                        "message too big",
+                        "message exceeds max_message_bytes",
+                        false,
+                        "closed:message_too_big"
+                    ),
+                    Some(Err(WsError::Protocol(what))) => {
+                        tracing::debug!(ip = %ctx.ip, site = ?ctx.site, what, "WebSocket client broke the protocol");
+                        client_failed.store(true, Ordering::Release);
+                        let _ = timeout(GRACE, upstream_tx.close(None)).await;
+                        return ClientSide::Protocol;
+                    }
+                    _ => {
+                        let _ = timeout(GRACE, upstream_tx.close(None)).await;
+                        return ClientSide::Gone;
+                    }
+                };
+                let (message, _inflated_permit) = match message {
+                    Message::Close(frame) => {
+                        let _ = timeout(GRACE, upstream_tx.close(frame)).await;
+                        return ClientSide::Closed;
+                    }
+                    Message::Compressed { text, data } => {
+                        let Some(z) = inflater.take() else {
+                            unreachable!("compressed messages are accepted only with an inflater")
+                        };
+                        let ratio = app.config.edge.max_decompression_ratio;
+                        let limit = crate::coding::ratio_limit(
+                            data.len(),
+                            inspect.rules.max_message_bytes,
+                            ratio,
+                        );
+                        let reset = deflate.is_some_and(|d| d.client_no_context_takeover);
+                        let cost = decode_offload_cost(
+                            data.len(),
+                            inspect.rules.max_message_bytes,
+                            ratio,
+                            1,
+                        );
+                        let below = usize::from(app.config.edge.waf_offload_bytes > 0);
+                        let budget = app.body_budget.clone();
+                        let decode = crate::compute::Offload::new(
+                            &app.compute.decode,
+                            below,
+                            app.compute.client_key(ctx.ip),
+                        );
+                        let ran = decode
+                            .run(cost, move || {
+                                let mut z = z;
+                                let out = inflate_message(&mut z, &data, limit, Some(&budget));
+                                if reset {
+                                    z.reset(false);
+                                }
+                                (z, out)
+                            })
+                            .await;
+                        let Ok((z, inflated)) = ran else {
+                            // The inflater went with the refused job: the
+                            // connection cannot go on in either mode.
+                            refuse!(
+                                1013,
+                                "try again later",
+                                "WAF threads busy",
+                                false,
+                                "closed:waf_busy"
+                            )
+                        };
+                        inflater = Some(z);
+                        match inflated {
+                            Err(InflateError::TooLarge) => refuse!(
+                                1009,
+                                "message too big",
+                                "compressed message exceeds max_message_bytes or the decompression ratio",
+                                false,
+                                "closed:message_too_big"
+                            ),
+                            Err(InflateError::Corrupt) => refuse!(
+                                1007,
+                                "invalid compressed data",
+                                "compressed message is not valid DEFLATE",
+                                false,
+                                "closed:protocol_error"
+                            ),
+                            Err(InflateError::BudgetExceeded) => refuse!(
+                                1013,
+                                "try again later",
+                                "gateway memory budget exceeded",
+                                false,
+                                "closed:memory_budget"
+                            ),
+                            Ok((bytes, permit)) if text => match String::from_utf8(bytes) {
+                                Ok(text) => (Message::Text(text), permit),
+                                Err(_) => refuse!(
+                                    1007,
+                                    "invalid UTF-8",
+                                    "compressed text message is not UTF-8",
+                                    false,
+                                    "closed:protocol_error"
+                                ),
+                            },
+                            Ok((bytes, permit)) => (Message::Binary(Bytes::from(bytes)), permit),
+                        }
+                    }
+                    other => (other, None),
+                };
+                if per_minute > 0 && matches!(message, Message::Text(_) | Message::Binary(_)) {
+                    if window.elapsed() >= Duration::from_secs(60) {
+                        window = Instant::now();
+                        count = 0;
+                    }
+                    count += 1;
+                    if count > per_minute {
+                        refuse!(
+                            1008,
+                            "too many messages",
+                            "message rate exceeded",
+                            false,
+                            "closed:message_rate"
+                        );
+                    }
+                }
+                let judged =
+                    message_violation(&inspect, &head, &message, &waf_offload(app, ctx.ip)).await;
+                let Ok(violation) = judged else {
+                    // The WAF's threads were busy: block mode refuses the
+                    // message (try again later), detect mode lets it pass.
+                    if waf_busy(app, inspect.mode).is_some() {
                         refuse!(
                             1013,
                             "try again later",
                             "WAF threads busy",
                             false,
                             "closed:waf_busy"
-                        )
-                    };
-                    inflater = Some(z);
-                    match inflated {
-                        Err(InflateError::TooLarge) => refuse!(
-                            1009,
-                            "message too big",
-                            "compressed message exceeds max_message_bytes or the decompression ratio",
-                            false,
-                            "closed:message_too_big"
-                        ),
-                        Err(InflateError::Corrupt) => refuse!(
-                            1007,
-                            "invalid compressed data",
-                            "compressed message is not valid DEFLATE",
-                            false,
-                            "closed:protocol_error"
-                        ),
-                        Ok(bytes) if text => match String::from_utf8(bytes) {
-                            Ok(text) => Message::Text(text),
-                            Err(_) => refuse!(
-                                1007,
-                                "invalid UTF-8",
-                                "compressed text message is not UTF-8",
-                                false,
-                                "closed:protocol_error"
-                            ),
-                        },
-                        Ok(bytes) => Message::Binary(Bytes::from(bytes)),
+                        );
                     }
-                }
-                other => other,
-            };
-            if per_minute > 0 && matches!(message, Message::Text(_) | Message::Binary(_)) {
-                if window.elapsed() >= Duration::from_secs(60) {
-                    window = Instant::now();
-                    count = 0;
-                }
-                count += 1;
-                if count > per_minute {
-                    refuse!(
-                        1008,
-                        "too many messages",
-                        "message rate exceeded",
-                        false,
-                        "closed:message_rate"
-                    );
-                }
-            }
-            let judged =
-                message_violation(&inspect, &head, &message, &waf_offload(app, ctx.ip)).await;
-            let Ok(violation) = judged else {
-                // The WAF's threads were busy: block mode refuses the
-                // message (try again later), detect mode lets it pass.
-                if waf_busy(app, inspect.mode).is_some() {
-                    refuse!(
-                        1013,
-                        "try again later",
-                        "WAF threads busy",
-                        false,
-                        "closed:waf_busy"
-                    );
+                    if upstream_tx.send(message).await.is_err() {
+                        return ClientSide::Gone;
+                    }
+                    continue;
+                };
+                if let Some((code, reason, verdict)) = violation {
+                    let blocking = verdict.is_none() || inspect.mode == WafMode::Block;
+                    if let Some(verdict) = &verdict {
+                        app.metrics
+                            .waf
+                            .with_label_values(&[inspect.mode.as_str()])
+                            .inc();
+                        for rule in &verdict.rules {
+                            app.metrics
+                                .waf_rules
+                                .with_label_values(&[rule.as_str()])
+                                .inc();
+                        }
+                    }
+                    if blocking {
+                        refuse!(
+                            code,
+                            "policy violation",
+                            &reason,
+                            verdict.is_some(),
+                            "closed:policy_violation"
+                        );
+                    }
+                    tracing::warn!(ip = %ctx.ip, site = ?ctx.site, %reason, "WebSocket message would be refused (detect mode)");
+                    audit_message(app, ctx, uri, upgrade_headers, &reason, false).await;
                 }
                 if upstream_tx.send(message).await.is_err() {
                     return ClientSide::Gone;
                 }
-                continue;
-            };
-            if let Some((code, reason, verdict)) = violation {
-                let blocking = verdict.is_none() || inspect.mode == WafMode::Block;
-                if let Some(verdict) = &verdict {
-                    app.metrics
-                        .waf
-                        .with_label_values(&[inspect.mode.as_str()])
-                        .inc();
-                    for rule in &verdict.rules {
-                        app.metrics
-                            .waf_rules
-                            .with_label_values(&[rule.as_str()])
-                            .inc();
-                    }
-                }
-                if blocking {
-                    refuse!(
-                        code,
-                        "policy violation",
-                        &reason,
-                        verdict.is_some(),
-                        "closed:policy_violation"
-                    );
-                }
-                tracing::warn!(ip = %ctx.ip, site = ?ctx.site, %reason, "WebSocket message would be refused (detect mode)");
-                audit_message(app, ctx, uri, upgrade_headers, &reason, false).await;
             }
-            if upstream_tx.send(message).await.is_err() {
-                return ClientSide::Gone;
+        };
+
+        tokio::pin!(up, down);
+        tokio::select! {
+            ended = &mut up => match ended {
+                ClientSide::Refused { outcome, code, reason } => {
+                    // If `down` was mid-write to a healthy client, wait briefly
+                    // for that frame to finish so the close frame is valid; if
+                    // the client stopped reading, exit without deadlocking.
+                    let clean = !frame_in_progress.load(Ordering::Acquire)
+                        || timeout(Duration::from_millis(200), &mut down).await.is_ok();
+                    (outcome, clean.then_some((code, reason)))
+                }
+                ClientSide::Protocol => {
+                    // What the upstream had in flight (its echo of earlier
+                    // messages) reaches the client first, then 1002.
+                    let drained = timeout(GRACE, &mut down).await.is_ok();
+                    let clean = drained || !frame_in_progress.load(Ordering::Acquire);
+                    ("closed:protocol_error", clean.then_some((1002, "protocol error")))
+                }
+                ClientSide::Closed | ClientSide::Gone => {
+                    // The upstream answers the close (and finishes what it was
+                    // sending) before the client is let go.
+                    let _ = timeout(GRACE, &mut down).await;
+                    ("completed", None)
+                }
+            },
+            () = &mut down => {
+                // The upstream closed (its close passed on): the client's answer
+                // is forwarded before both are let go.
+                match timeout(GRACE, &mut up).await {
+                    Ok(ClientSide::Refused { outcome, code, reason }) => {
+                        (outcome, Some((code, reason)))
+                    }
+                    Ok(ClientSide::Protocol) => ("closed:protocol_error", Some((1002, "protocol error"))),
+                    _ => ("completed", None),
+                }
             }
         }
     };
-
-    tokio::pin!(up, down);
-    tokio::select! {
-        ended = &mut up => match ended {
-            ClientSide::Refused(outcome) => outcome,
-            ClientSide::Protocol => {
-                // What the upstream had in flight (its echo of earlier
-                // messages) reaches the client first, then 1002.
-                let _ = timeout(GRACE, &mut down).await;
-                let _ = client_tx
-                    .lock()
-                    .await
-                    .close(Some((1002, "protocol error".into())))
-                    .await;
-                "closed:protocol_error"
-            }
-            ClientSide::Closed | ClientSide::Gone => {
-                // The upstream answers the close (and finishes what it was
-                // sending) before the client is let go.
-                let _ = timeout(GRACE, &mut down).await;
-                "completed"
-            }
-        },
-        () = &mut down => {
-            // The upstream closed (its close passed on): the client's answer
-            // is forwarded before both are let go.
-            let _ = timeout(GRACE, &mut up).await;
-            "completed"
-        }
+    // `up` and `down` have been dropped (releasing any mutex lock held by a
+    // cancelled `down`), so acquiring `client_tx` here can never deadlock.
+    if let Some((code, reason)) = pending_close {
+        let mut client_tx = client_tx.into_inner();
+        let _ = timeout(
+            GRACE,
+            client_tx.close(Some((code, reason.chars().take(100).collect()))),
+        )
+        .await;
     }
+    outcome
 }
 
 async fn audit_message(
@@ -4682,18 +4775,108 @@ mod ws_relay_tests {
         let data = deflate_message(&mut c, &vec![b'a'; 100_000]);
         let mut z = flate2::Decompress::new(false);
         assert_eq!(
-            inflate_message(&mut z, &data, 100_000).unwrap().len(),
+            inflate_message(&mut z, &data, 100_000, None)
+                .ok()
+                .unwrap()
+                .0
+                .len(),
             100_000
         );
         let mut z = flate2::Decompress::new(false);
         assert_eq!(
-            inflate_message(&mut z, &data, 99_999),
-            Err(InflateError::TooLarge)
+            inflate_message(&mut z, &data, 99_999, None).err(),
+            Some(InflateError::TooLarge)
         );
         let mut z = flate2::Decompress::new(false);
         assert_eq!(
-            inflate_message(&mut z, b"\xff\xff\xff", 1000),
-            Err(InflateError::Corrupt)
+            inflate_message(&mut z, b"\xff\xff\xff", 1000, None).err(),
+            Some(InflateError::Corrupt)
         );
+        // Enforces the global body memory budget incrementally while inflating.
+        let tight = crate::bulkhead::MemoryBudget::new(32 * 1024, None);
+        let mut z = flate2::Decompress::new(false);
+        assert_eq!(
+            inflate_message(&mut z, &data, 100_000, Some(&tight)).err(),
+            Some(InflateError::BudgetExceeded)
+        );
+        // Budget is released cleanly on error so subsequent allocations succeed.
+        assert!(tight.try_reserve(32 * 1024).is_some());
+    }
+
+    #[test]
+    fn decode_offload_cost_scales_by_expanded_bound_and_layers() {
+        let single = decode_offload_cost(64, 16 << 20, 64, 1);
+        let stacked = decode_offload_cost(64, 16 << 20, 64, 4);
+        assert_eq!(single, 64 * 1024);
+        assert_eq!(stacked, 4 * 64 * 1024);
+        // Uncapped ratio charges the full site body limit.
+        assert_eq!(decode_offload_cost(64, 4 << 20, 0, 1), 4 << 20);
+    }
+
+    #[tokio::test]
+    async fn relay_refusal_does_not_deadlock_on_stalled_client_socket() {
+        let app = App::new(crate::config::Config::default(), "admin".into()).unwrap();
+        let ctx = RequestContext {
+            ip: "198.51.100.9".parse().unwrap(),
+            site: Some("default".into()),
+            ..Default::default()
+        };
+        let uri: wafi_http_types::Uri = "/ws".parse().unwrap();
+        let headers = HeaderMap::new();
+        let inspect = MessageInspection {
+            rules: crate::security::policy::WebSocketInspection {
+                waf: false,
+                max_message_bytes: 256,
+                max_messages_per_minute: 100,
+                allow_binary: true,
+                compression: false,
+            },
+            mode: WafMode::Block,
+            waf: None,
+        };
+        // Tiny client duplex buffer (128 B): upstream floods a 4 KiB frame so
+        // `down` holds `client_tx.lock()` waiting for the non-reading client,
+        // while the client triggers `WsError::Capacity` (`refuse!`).
+        let (client_end, relay_client) = tokio::io::duplex(128);
+        let (relay_upstream, upstream_end) = tokio::io::duplex(64 * 1024);
+        let mut client_ws = WebSocket::new(client_end, Role::Client, Limits::default());
+        let mut upstream_ws = WebSocket::new(upstream_end, Role::Server, Limits::default());
+
+        let upstream_task = tokio::spawn(async move {
+            // Flood client with a message larger than the 128 B client buffer,
+            // then expect the relay to close upstream cleanly.
+            let _ = upstream_ws.send(Message::Text("x".repeat(4096))).await;
+            upstream_ws.recv().await
+        });
+
+        let relay = tokio::spawn(async move {
+            relay_messages(
+                &app,
+                &ctx,
+                (&uri, &headers),
+                inspect,
+                None,
+                relay_client,
+                relay_upstream,
+            )
+            .await
+        });
+
+        // Give `down` a moment to lock `client_tx` and stall on the full buffer,
+        // then send an oversized message from the client without reading.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = client_ws.send(Message::Text("a".repeat(512))).await;
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay must not deadlock on a stalled client socket")
+            .unwrap();
+        assert_eq!(outcome, "closed:message_too_big");
+        // Upstream received our close frame promptly.
+        let got = tokio::time::timeout(Duration::from_secs(2), upstream_task)
+            .await
+            .expect("upstream must receive close promptly")
+            .unwrap();
+        assert!(matches!(got, Some(Ok(Message::Close(_))) | None));
     }
 }

@@ -252,3 +252,39 @@ fn output_is_bounded_while_decoding() {
         Err(Error::WindowTooLarge)
     );
 }
+
+#[test]
+fn impossible_sequence_count_and_short_literals_header_are_rejected_upfront() {
+    // 15-byte zstd frame: magic (4B), FHD=0x20 (single segment, 1B FCS=1),
+    // compressed block header (last=1, type=2, size=6 -> 0x35 0x00 0x00),
+    // 1-byte raw literals (0x08 0x61), then 3-byte sequence count = 0xFFFF + 0x7F00 = 98,047
+    // with 1-byte RLE mode byte (0x54). Count > block_max / 3 must be rejected immediately.
+    let bomb: [u8; 15] = [
+        0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x01, 0x35, 0x00, 0x00, 0x08, 0x61, 0xff, 0xff, 0xff, 0x54,
+    ];
+    assert!(matches!(
+        decode_all(&bomb, Limits::default(), 1024),
+        Err(Error::Corrupt(_))
+    ));
+    // Same sequence-count bomb with a 128 KiB window (count 98,047 > 131,072 / 3 = 43,690).
+    let mut big_window_bomb = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+    // Compressed block of 7 bytes: 2B raw literals (len 1: 'a') + 3B count=98,047 + 1B modes + 1B bits.
+    let block = [0x08, b'a', 0xff, 0xff, 0xff, 0x54, 0x01];
+    let hdr = ((block.len() as u32) << 3) | (2 << 1) | 1;
+    big_window_bomb.extend_from_slice(&hdr.to_le_bytes()[..3]);
+    big_window_bomb.extend_from_slice(&block);
+    assert!(matches!(
+        decode_all(&big_window_bomb, Limits::default(), 256 * 1024),
+        Err(Error::Corrupt(_))
+    ));
+
+    // Truncated 1-byte format-1 raw literals header inside a 1-byte compressed block.
+    let mut short_lit = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x01];
+    let hdr = (1u32 << 3) | (2 << 1) | 1;
+    short_lit.extend_from_slice(&hdr.to_le_bytes()[..3]);
+    short_lit.push(0x04); // kind=0 (Raw), format=1 (needs 2 bytes)
+    assert!(matches!(
+        decode_all(&short_lit, Limits::default(), 1024),
+        Err(Error::Corrupt(_))
+    ));
+}

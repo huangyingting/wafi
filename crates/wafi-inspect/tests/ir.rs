@@ -337,6 +337,68 @@ fn issue126_malformed_bodies_flag_error_and_salvage_values() {
 }
 
 #[test]
+fn pua_standin_codepoints_preserve_utf8_and_with_model_keeps_processor() {
+    use wafi_inspect::decode::{DecodeBudget, Decoding};
+
+    // Alert 8: literal U+F780 in query and header must round-trip as valid UTF-8
+    // bytes (`EF 9E 80`) and never corrupt embedded JSON decoding.
+    let json_val = "{\"a\":\"\u{F780}\",\"q\":\"<script>\"}";
+    let pua_ir = ir(&format!("/?j={json_val}"), &[("X-Custom", json_val)], b"");
+    let q = pua_ir
+        .values_from(Source::Query)
+        .find(|v| v.name == "j")
+        .unwrap();
+    assert_eq!(q.bytes().as_ref(), json_val.as_bytes());
+    assert!(
+        q.decoded(&DecodeBudget::default())
+            .iter()
+            .any(|v| v.path == [Decoding::Json]
+                && String::from_utf8_lossy(&v.bytes).contains("<script>"))
+    );
+    let h = pua_ir
+        .values_from(Source::Header)
+        .find(|v| v.name == "X-Custom")
+        .unwrap();
+    assert_eq!(h.bytes().as_ref(), json_val.as_bytes());
+    assert!(
+        h.decoded(&DecodeBudget::default())
+            .iter()
+            .any(|v| v.path == [Decoding::Json]
+                && String::from_utf8_lossy(&v.bytes).contains("<script>"))
+    );
+
+    // Alert 9: Ir::with_model with model.body_processor == "" (unknown type parsed
+    // as form args by Transaction) must NOT leave Ir::processor as Processor::Ndjson.
+    let req = request(
+        "/nd",
+        &[("Content-Type", "application/x-ndjson")],
+        b"payload=UNION+SELECT+1",
+    );
+    let mut model = wafi_inspect::model::RequestData::new();
+    model.set_method("POST");
+    model.set_uri("/nd");
+    model.add_header("content-type", "application/x-ndjson");
+    model.append_body(&req.body);
+    model.parse_form_body_with_limit(false);
+    // Transaction leaves `body_processor` empty when no body processor matched.
+    assert_eq!(model.body_processor, "");
+    let adopted = Ir::with_model(Arc::new(Config::default()), &req, model);
+    assert_eq!(adopted.processor(), Processor::Auto);
+    assert!(
+        adopted
+            .values_from(Source::Form)
+            .any(|v| v.name == "payload" && v.text == "UNION SELECT 1"),
+        "adopted model lost form values under application/x-ndjson"
+    );
+    assert!(
+        adopted
+            .arguments()
+            .any(|(name, val)| name == "payload" && val == "UNION SELECT 1"),
+        "adopted model lost form arguments under application/x-ndjson"
+    );
+}
+
+#[test]
 fn ndjson_shares_argument_limit_budget_and_charset_checks() {
     // Query args + multi-line NDJSON share one SecArgumentsLimit and stop early.
     let limited = Config {

@@ -564,8 +564,10 @@ fn over_share(mine: usize, total: usize, active: usize, est: usize, floor: usize
         return false;
     }
     let after = mine.saturating_add(est);
-    let share = total.saturating_add(est).div_ceil(active);
-    after > floor.max(share)
+    if after <= floor {
+        return false;
+    }
+    (after as u128) * (active as u128) > (total.saturating_add(est) as u128)
 }
 
 /// The indices of the jobs a worker takes next, at most `max_jobs` jobs and
@@ -1155,23 +1157,27 @@ impl InjectionModel {
                 return Verdict::Throttled;
             }
             if dedup_idx.is_none() {
-                // Full: a client within its share still gets in while other
-                // clients hold the queue (up to twice the limit). When the
-                // queue hits capacity, a client that owns the queue alone or
-                // already exceeds its floor is throttled rather than failing
-                // open as `Unavailable("queue full")`.
-                let limit = if active > 1 {
-                    2 * QUEUE_LIMIT
-                } else {
-                    QUEUE_LIMIT
-                };
-                if state.jobs.len() >= limit {
-                    if active <= 1 || mine > floor {
-                        GUARD_RESULTS.with_label_values(&["throttled"]).inc();
-                        return Verdict::Throttled;
+                // Full: only a client within its floor (and fair slice of
+                // QUEUE_LIMIT) may enter the overflow band `(QUEUE_LIMIT,
+                // 2 * QUEUE_LIMIT)` while other clients hold the queue. When
+                // rejected, a client that owns the queue alone or already
+                // exceeds its floor is throttled rather than failing open as
+                // `Unavailable("queue full")`.
+                if state.jobs.len() >= QUEUE_LIMIT {
+                    let mine_jobs = state.jobs.iter().filter(|j| j.client == *client).count();
+                    let overflow_ok = active > 1
+                        && state.jobs.len() < 2 * QUEUE_LIMIT
+                        && mine.saturating_add(added_windows) <= floor
+                        && (mine_jobs == 0
+                            || (mine_jobs + 1).saturating_mul(active) <= QUEUE_LIMIT);
+                    if !overflow_ok {
+                        if active <= 1 || mine.saturating_add(added_windows) > floor {
+                            GUARD_RESULTS.with_label_values(&["throttled"]).inc();
+                            return Verdict::Throttled;
+                        }
+                        GUARD_RESULTS.with_label_values(&["timeout"]).inc();
+                        return Verdict::Unavailable("queue full".into());
                     }
-                    GUARD_RESULTS.with_label_values(&["timeout"]).inc();
-                    return Verdict::Unavailable("queue full".into());
                 }
             }
             // What is scored before this text, round robin by client:
@@ -1442,7 +1448,9 @@ mod tests {
         assert!(over_share(300, 300, 2, 1, 32));
         assert!(!over_share(0, 300, 2, 1, 32));
         assert!(!over_share(20, 30, 2, 1, 32));
-        // Equal shares above the floor: 100 of 200 with one more is over.
+        // Equal shares above the floor: 100 of 200 with one more is over
+        // (exact rational comparison prevents two-client div_ceil ratcheting).
+        assert!(over_share(100, 200, 2, 1, 32));
         assert!(over_share(101, 200, 2, 1, 32));
         assert!(!over_share(99, 200, 2, 1, 32));
     }

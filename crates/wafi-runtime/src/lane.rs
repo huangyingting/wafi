@@ -221,13 +221,17 @@ impl<I: GatherItem> GatherQueue<I> {
         if over_share(mine, total, active, item.cost(), self.limits.key_floor) {
             return Err((Refusal::Throttled, item));
         }
-        let limit = if active > 1 {
-            self.limits.max_items.saturating_mul(2)
-        } else {
-            self.limits.max_items
-        };
-        if self.items.len() >= limit {
-            return Err((Refusal::Full, item));
+        let mine_items = self.items.iter().filter(|i| i.key() == item.key()).count();
+        let max_items = self.limits.max_items;
+        if self.items.len() >= max_items {
+            let overflow_limit = max_items.saturating_mul(2);
+            let within_overflow = active > 1
+                && self.items.len() < overflow_limit
+                && mine.saturating_add(item.cost()) <= self.limits.key_floor
+                && (mine_items == 0 || (mine_items + 1).saturating_mul(active) <= max_items);
+            if !within_overflow {
+                return Err((Refusal::Full, item));
+            }
         }
         self.items.push_back(item);
         Ok(())
@@ -566,6 +570,37 @@ mod tests {
         assert_eq!(q.held()["a"] + q.held()["b"], 5);
         q.finish(id);
         assert_eq!(q.held().values().sum::<u64>(), 3);
+    }
+
+    #[test]
+    fn two_keys_cannot_ratchet_past_floor_or_fill_overflow_band() {
+        let mut q = GatherQueue::new(GatherLimits {
+            max_items: 4,
+            key_floor: 2,
+        });
+        // Two keys reach floor = 2 each (4 == max_items).
+        q.push(item("a", 1, 0)).unwrap();
+        q.push(item("b", 1, 1)).unwrap();
+        q.push(item("a", 1, 2)).unwrap();
+        q.push(item("b", 1, 3)).unwrap();
+        // Neither can ratchet past floor with cost=1, nor enter the overflow band.
+        assert_eq!(q.push(item("a", 1, 4)).unwrap_err().0, Refusal::Throttled);
+        assert_eq!(q.push(item("b", 1, 5)).unwrap_err().0, Refusal::Throttled);
+        // A fresh third key IS admitted into the overflow reserve.
+        q.push(item("c", 1, 6)).unwrap();
+        // Even with a large key_floor, existing keys that already hold >= max_items/active
+        // cannot consume the overflow band reserved for new keys.
+        let mut q2 = GatherQueue::new(GatherLimits {
+            max_items: 4,
+            key_floor: 100,
+        });
+        q2.push(item("a", 1, 0)).unwrap();
+        q2.push(item("b", 1, 1)).unwrap();
+        q2.push(item("a", 1, 2)).unwrap();
+        q2.push(item("b", 1, 3)).unwrap();
+        assert_eq!(q2.push(item("a", 1, 4)).unwrap_err().0, Refusal::Full);
+        assert_eq!(q2.push(item("b", 1, 5)).unwrap_err().0, Refusal::Full);
+        q2.push(item("c", 1, 6)).unwrap();
     }
 
     #[test]

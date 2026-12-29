@@ -36,7 +36,7 @@ pub(super) struct FrameState {
     literals: Vec<u8>,
     /// The block's sequences, decoded before they are executed: (literal
     /// length, match length, offset).
-    seqs: Vec<(usize, usize, usize)>,
+    seqs: Vec<(u32, u32, usize)>,
 }
 
 impl FrameState {
@@ -87,8 +87,8 @@ fn literals(src: &[u8], state: &mut FrameState, block_max: usize) -> Result<usiz
             let (header, size) = match format {
                 0 | 2 => (1, (b0 >> 3) as usize),
                 1 => {
-                    if kind == 1 && src.len() < 3 {
-                        return Err(Error::Corrupt("RLE literals header past the block"));
+                    if src.len() < if kind == 1 { 3 } else { 2 } {
+                        return Err(Error::Corrupt("literals header past the block"));
                     }
                     (2, (u16::from_le_bytes([src[0], src[1]]) >> 4) as usize)
                 }
@@ -290,6 +290,13 @@ fn sequences(
         hist.extend_from_slice(&state.literals);
         return Ok(());
     }
+    // Every RFC 8878 sequence has match_length >= 3 (`ML_BASE[0] == 3`), so a
+    // block producing at most `block_max` bytes can never hold more than
+    // `block_max / 3` sequences. Reject impossible counts before reading tables
+    // or allocating `state.seqs`.
+    if count > block_max / 3 {
+        return Err(Error::Corrupt("too many sequences for the block maximum"));
+    }
     let &modes = src
         .get(at)
         .ok_or(Error::Corrupt("sequence modes past the block"))?;
@@ -337,7 +344,9 @@ fn sequences(
     let lits_len = state.literals.len();
     let seqs = &mut state.seqs;
     seqs.clear();
-    seqs.reserve(count);
+    // Reserve only a modest prefix up front; invalid streams that fail early
+    // must not force an upfront allocation for the entire declared count.
+    seqs.reserve(count.min(1024));
     let mut dec = Decoding {
         states: [ls, os, ms],
         reps: state.reps,
@@ -391,7 +400,7 @@ impl Decoding {
         bits: &mut Backward<'_>,
         more: bool,
         (lits_len, block_max, reach): (usize, usize, Reach),
-    ) -> Result<(usize, usize, usize), Error> {
+    ) -> Result<(u32, u32, usize), Error> {
         let read = |bits: &mut Backward<'_>, n: u8| {
             if FAST {
                 bits.read_fast(n as u32)
@@ -466,7 +475,7 @@ impl Decoding {
             return Err(Error::Corrupt("match offset before the window"));
         }
         self.out += match_len;
-        Ok((lit_len, match_len, offset))
+        Ok((lit_len as u32, match_len as u32, offset))
     }
 }
 
@@ -476,7 +485,7 @@ const SLACK: usize = 32;
 
 /// Appends the block's output (`total` bytes): each sequence's literals,
 /// then its match, then the literals left. The sequences were checked.
-fn execute(hist: &mut Vec<u8>, lits: &mut Vec<u8>, seqs: &[(usize, usize, usize)], total: usize) {
+fn execute(hist: &mut Vec<u8>, lits: &mut Vec<u8>, seqs: &[(u32, u32, usize)], total: usize) {
     let lits_len = lits.len();
     lits.resize(lits_len + SLACK, 0);
     let start = hist.len();
@@ -484,6 +493,7 @@ fn execute(hist: &mut Vec<u8>, lits: &mut Vec<u8>, seqs: &[(usize, usize, usize)
     let mut op = start;
     let mut lp = 0;
     for &(ll, ml, off) in seqs {
+        let (ll, ml) = (ll as usize, ml as usize);
         let mut i = 0;
         while i < ll {
             hist[op + i..op + i + 16].copy_from_slice(&lits[lp + i..lp + i + 16]);

@@ -415,8 +415,13 @@ pub fn over_share(mine: u64, total: u64, active: usize, cost: u64, floor: u64) -
         return false;
     }
     let after = mine.saturating_add(cost);
-    let share = total.saturating_add(cost).div_ceil(active as u64);
-    after > floor.max(share)
+    if after <= floor {
+        return false;
+    }
+    // Exact rational comparison `after > (total + cost) / active`: unlike
+    // `div_ceil`, alternating equal keys adding `cost == 1` past `floor`
+    // cannot ratchet past each other indefinitely.
+    u128::from(after) * (active as u128) > u128::from(total.saturating_add(cost))
 }
 
 /// A submission waiting in the inbox for a worker to admit it.
@@ -466,23 +471,42 @@ impl Sched {
         if mine_jobs >= limits.max_jobs_per_key {
             return Err((Rejected::Overloaded, job));
         }
+        let job_floor = limits
+            .key_floor_cost
+            .min((limits.max_jobs / 4).max(2) as u64);
         if over_share(
             mine_cost,
             queue.held_cost,
             active,
             cost,
             limits.key_floor_cost,
+        ) || over_share(
+            mine_jobs as u64,
+            queue.held_jobs as u64,
+            active,
+            1,
+            job_floor,
         ) {
             return Err((Rejected::Throttled, job));
         }
-        // Past the bounds, a key within its share may still queue (up to
-        // twice them, checked on submission): a key that filled the queue
-        // alone must not lock out the keys after it. A key alone gets no
-        // such room.
+        // Past the bounds, only a key still within its fair slice of the
+        // nominal bounds (or holding no jobs yet) may use the overflow
+        // reserve (up to twice the bounds, checked on submission): a key
+        // that filled the queue alone must not lock out keys after it, and
+        // two keys cannot collude to exhaust the overflow reserve.
         let (held_jobs, held_cost) = shared.counts.held();
         let over_bounds = held_jobs > limits.max_jobs || held_cost > limits.max_cost;
-        if over_bounds && active <= 1 {
-            return Err((Rejected::Overloaded, job));
+        if over_bounds {
+            let under_job_slice = mine_jobs == 0
+                || ((mine_jobs + 1).saturating_mul(active) <= limits.max_jobs
+                    && (mine_jobs as u64) < job_floor);
+            let under_cost_slice = mine_cost == 0
+                || (u128::from(mine_cost.saturating_add(cost)) * (active as u128)
+                    <= u128::from(limits.max_cost)
+                    && mine_cost.saturating_add(cost) <= limits.key_floor_cost);
+            if active <= 1 || !under_job_slice || !under_cost_slice {
+                return Err((Rejected::Overloaded, job));
+            }
         }
         let queue = &mut self.classes[job.class];
         queue.held_cost = queue.held_cost.saturating_add(cost);
@@ -1561,6 +1585,70 @@ mod tests {
         for w in waiting {
             w.await.unwrap().unwrap();
         }
+    }
+
+    #[test]
+    fn over_share_prevents_equal_key_ratchet() {
+        // Two equal keys past `floor` adding `cost = 1`: exact rational check
+        // refuses both (no alternating div_ceil ratchet).
+        assert!(over_share(2, 4, 2, 1, 2));
+        assert!(over_share(100, 200, 2, 1, 32));
+        assert!(!over_share(99, 200, 2, 1, 32));
+        // Below or equal to floor is always allowed.
+        assert!(!over_share(1, 2, 2, 1, 2));
+        // A key alone is never over its share.
+        assert!(!over_share(1000, 1000, 1, 1, 2));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn two_colluding_tiny_cost_keys_cannot_exhaust_overflow_or_starve_third_key() {
+        let pool = ComputePool::new(PoolConfig {
+            threads: 1,
+            max_jobs: 8,
+            max_cost: 64 << 20,
+            max_jobs_per_key: 16,
+            key_floor_cost: 1 << 20,
+            ..PoolConfig::default()
+        });
+        let m = module(&pool);
+        let (open, blocked) = blocker(&m);
+        settle().await;
+        let mut waiting = Vec::new();
+        // Alternating tiny-cost jobs from two attacker keys (keys 1 and 2)
+        // must stop once their fair share / nominal bounds are reached and
+        // must not fill the 2*max_jobs overflow reserve.
+        for i in 0..20 {
+            let key = if i % 2 == 0 { 1 } else { 2 };
+            let m = m.clone();
+            waiting.push(tokio::spawn(async move {
+                m.run(Job::new(|| ()).key(key).cost(64)).await
+            }));
+            settle().await;
+        }
+        // Overflow reserve must remain available for an honest third key (key 9).
+        assert!(
+            pool.held().0 < 16,
+            "two keys must not exhaust 2*max_jobs overflow reserve (held={})",
+            pool.held().0
+        );
+        let honest = {
+            let m = m.clone();
+            tokio::spawn(async move { m.run(Job::new(|| 99).key(9).cost(64)).await })
+        };
+        settle().await;
+        open.send(()).unwrap();
+        blocked.await.unwrap();
+        assert_eq!(honest.await.unwrap(), Ok(99));
+        let mut rejected = 0usize;
+        for h in waiting {
+            if h.await.unwrap().is_err() {
+                rejected += 1;
+            }
+        }
+        assert!(
+            rejected > 0,
+            "colluding keys must hit throttling/overload before filling overflow"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

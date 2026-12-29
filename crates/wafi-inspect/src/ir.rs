@@ -180,7 +180,14 @@ impl<'a> Value<'a> {
 
     /// The value's bytes as the request carried them.
     pub fn bytes(&self) -> std::borrow::Cow<'a, [u8]> {
-        crate::bytes::request_bytes(self.text)
+        if self.source == Source::Header {
+            // Header values in `Ir::values` are borrowed directly from plain
+            // UTF-8 `Request::headers` (preserving original name casing and
+            // arrival order), not stand-in-encoded `RequestData` fields.
+            std::borrow::Cow::Borrowed(self.text.as_bytes())
+        } else {
+            crate::bytes::request_bytes(self.text)
+        }
     }
 
     /// The value's decoded variants (URL, HTML entities, escapes, base64 and
@@ -258,6 +265,9 @@ impl<'r> Ir<'r> {
             "JSON" => Processor::Json,
             "XML" => Processor::Xml,
             "URLENCODED" => Processor::Urlencoded,
+            "NDJSON" => Processor::Ndjson,
+            "NONE" => Processor::None,
+            "" => Processor::Auto,
             _ => ir.processor,
         };
         // A fresh OnceLock: setting it cannot fail.
@@ -404,11 +414,14 @@ impl<'r> Ir<'r> {
     fn build_model(&self) -> RequestData {
         let mut data = RequestData::new();
         data.limits = self.config.limits;
-        data.set_method(&self.request.method);
-        data.set_protocol(&self.request.protocol);
-        data.set_uri(&self.request.target);
+        data.set_method(&crate::bytes::text_str(&self.request.method));
+        data.set_protocol(&crate::bytes::text_str(&self.request.protocol));
+        data.set_uri(&crate::bytes::text_str(&self.request.target));
         for (name, value) in &self.request.headers {
-            data.add_header(name, value);
+            data.add_header(
+                &crate::bytes::text_str(name),
+                &crate::bytes::text_str(value),
+            );
         }
         if !self.config.body_access {
             return data;
