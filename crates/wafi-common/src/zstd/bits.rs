@@ -137,6 +137,16 @@ impl<'a> Backward<'a> {
         self.container = load(self.data, self.ptr);
     }
 
+    /// [`Backward::refill`] far from the start of the stream
+    /// ([`Backward::far_from_start`]): the container moves down by every
+    /// whole byte read.
+    #[inline(always)]
+    pub(super) fn refill_fast(&mut self) {
+        self.ptr -= (self.consumed >> 3) as usize;
+        self.consumed &= 7;
+        self.container = load(self.data, self.ptr);
+    }
+
     /// The next `n` bits (1 <= n, `consumed + n <= 64` after a refill)
     /// without the checks of [`Backward::read`]: the Huffman loops.
     #[inline(always)]

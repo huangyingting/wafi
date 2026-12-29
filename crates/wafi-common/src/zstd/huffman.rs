@@ -327,18 +327,11 @@ impl Table {
         work
     }
 
-    /// The literals of a block: `n` symbols from one stream or four, into
-    /// `out` (replacing what it held); returns the table work done (the
-    /// double-symbol cells, when built). `&mut`: they may be.
-    pub(super) fn decode(
-        &mut self,
-        src: &[u8],
-        n: usize,
-        four: bool,
-        out: &mut Vec<u8>,
-    ) -> Result<u64, Error> {
-        out.clear();
-        out.resize(n, 0);
+    /// The literals of a block: `out.len()` symbols from one stream or
+    /// four, into `out` (every byte written); returns the table work done
+    /// (the double-symbol cells, when built). `&mut`: they may be.
+    pub(super) fn decode(&mut self, src: &[u8], four: bool, out: &mut [u8]) -> Result<u64, Error> {
+        let n = out.len();
         if !four {
             let mut bits = Backward::new(src)?;
             self.finish_stream(&mut bits, out, 0)?;

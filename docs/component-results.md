@@ -231,6 +231,33 @@ the next steps:
   checks.
 - Per block: ours rebuilds the predefined tables and clones repeated ones.
 
+Second round (2026-12-29, worker Z's technique redone on the code after
+the security review's fixes, which all stay):
+- Huffman: blocks of 8192+ literals use a 4096-cell double-symbol table
+  (one or two symbols a lookup at 12 bits, built once a tree and charged
+  to the table-churn budget). The four-stream loop runs bounded rounds
+  without per-round checks, five symbols a reload at log 11 or less.
+  Tables are not scaled up to log 11 as libzstd's are: that would charge
+  2048 cells to every tree, and a stream of small blocks could then
+  exhaust the budget.
+- Sequences: the six fields of a sequence are taken from one read far
+  from the stream's start (fewer variable shifts). The literals buffer
+  keeps its size between blocks, so it is not zeroed for each block.
+
+Instructions per decode (callgrind, build VM, `WAFI_SIMD=portable`), 128
+KiB bodies, level 3 (level 19):
+
+| Body | before | Huffman step | + sequences | libzstd |
+| --- | ---: | ---: | ---: | ---: |
+| JSON | 2.57M (2.10M) | 2.62M (2.12M) | 2.33M (1.91M) | 1.19M |
+| logs | 1.97M (2.02M) | 2.00M (2.02M) | 1.80M (1.83M) | 0.88M |
+| noise | 2.09M (2.49M) | 1.61M (2.02M) | 1.61M (1.88M) | 1.53M (1.55M) |
+
+Huffman literals are now within 6% of libzstd's instructions at level 3.
+Text is still about 2× libzstd's: the sequence loop (decoded into a
+list, then executed; the output zeroed before it is written) is what
+remains.
+
 Measured after the first round (a container-based bit reader, the
 four-stream interleaved Huffman loop, code values baked into the sequence
 tables, unchecked reads far from the stream start, chunked copies): from

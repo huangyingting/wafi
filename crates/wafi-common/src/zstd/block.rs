@@ -42,7 +42,10 @@ pub(super) struct FrameState {
     tables_valid: bool,
     fse_scratch: Vec<FseCell>,
     pub(super) reps: [usize; 3],
+    /// The block's literals (`lits_len` of them), then `SLACK` bytes at
+    /// least: grown, never shrunk, so not zeroed again a block.
     literals: Vec<u8>,
+    lits_len: usize,
     /// The block's sequences, decoded before they are executed: (literal
     /// length, match length, offset).
     seqs: Vec<(u32, u32, usize)>,
@@ -60,6 +63,7 @@ impl FrameState {
             fse_scratch: Vec::new(),
             reps: [1, 4, 8],
             literals: Vec::new(),
+            lits_len: 0,
             seqs: Vec::new(),
             table_work: 0,
         }
@@ -70,7 +74,7 @@ impl FrameState {
         self.huffman_valid = false;
         self.tables_valid = false;
         self.reps = [1, 4, 8];
-        self.literals.clear();
+        self.lits_len = 0;
         self.seqs.clear();
         self.table_work = 0;
     }
@@ -109,7 +113,7 @@ fn literals(src: &[u8], state: &mut FrameState, block_max: usize) -> Result<usiz
     let b0 = src[0];
     let kind = b0 & 3;
     let format = (b0 >> 2) & 3;
-    state.literals.clear();
+    state.lits_len = 0;
     match kind {
         // Raw and RLE.
         0 | 1 => {
@@ -138,13 +142,15 @@ fn literals(src: &[u8], state: &mut FrameState, block_max: usize) -> Result<usiz
                 let body = src
                     .get(header..header + size)
                     .ok_or(Error::Corrupt("raw literals past the block"))?;
-                state.literals.extend_from_slice(body);
+                literals_room(&mut state.literals, size).copy_from_slice(body);
+                state.lits_len = size;
                 Ok(header + size)
             } else {
                 let &b = src
                     .get(header)
                     .ok_or(Error::Corrupt("RLE literals past the block"))?;
-                state.literals.resize(size, b);
+                literals_room(&mut state.literals, size).fill(b);
+                state.lits_len = size;
                 Ok(header + 1)
             }
         }
@@ -196,13 +202,22 @@ fn literals(src: &[u8], state: &mut FrameState, block_max: usize) -> Result<usiz
                 body
             };
             let table = state.huffman.as_mut().expect("set above");
-            let mut lits = std::mem::take(&mut state.literals);
-            let res = table.decode(streams, size, four, &mut lits);
-            state.literals = lits;
-            state.table_work = state.table_work.saturating_add(res?);
+            let out = literals_room(&mut state.literals, size);
+            let work = table.decode(streams, four, out)?;
+            state.table_work = state.table_work.saturating_add(work);
+            state.lits_len = size;
             Ok(header + csize)
         }
     }
+}
+
+/// The literals buffer with room for `n` literals and the slack after them
+/// (grown, never shrunk: zeroed once): the room for the literals.
+fn literals_room(lits: &mut Vec<u8>, n: usize) -> &mut [u8] {
+    if lits.len() < n + SLACK {
+        lits.resize(n + SLACK, 0);
+    }
+    &mut lits[..n]
 }
 
 /// A sequence decoding-table cell: the FSE cell with its code's value
@@ -376,10 +391,10 @@ fn sequences(
         if at != src.len() {
             return Err(Error::Corrupt("data after an empty sequences section"));
         }
-        if state.literals.len() > block_max {
+        if state.lits_len > block_max {
             return Err(Error::Corrupt("block larger than the block maximum"));
         }
-        hist.extend_from_slice(&state.literals);
+        hist.extend_from_slice(&state.literals[..state.lits_len]);
         return Ok(());
     }
     // Every RFC 8878 sequence has match_length >= 3 (`ML_BASE[0] == 3`), so a
@@ -445,7 +460,7 @@ fn sequences(
     let ls = bits.read(ll.log) as usize;
     let os = bits.read(of.log) as usize;
     let ms = bits.read(ml.log) as usize;
-    let lits_len = state.literals.len();
+    let lits_len = state.lits_len;
     let seqs = &mut state.seqs;
     seqs.clear();
     // Reserve only a modest prefix up front; invalid streams that fail early
@@ -459,10 +474,10 @@ fn sequences(
     };
     let limits = (lits_len, block_max, reach);
     let mut i = 0;
-    // Three refills a sequence at most: while they all leave 57 bits, the
-    // reads go unchecked.
-    while i < count && bits.far_from_start(3) {
-        seqs.push(dec.next::<true>([ll, of, ml], &mut bits, i + 1 < count, limits)?);
+    // Two refills a sequence at most: while they both leave 57 bits, the
+    // reads go unchecked (all but the last sequence, which reads no states).
+    while i + 1 < count && bits.far_from_start(2) {
+        seqs.push(dec.next::<true>([ll, of, ml], &mut bits, true, limits)?);
         i += 1;
     }
     while i < count {
@@ -478,9 +493,20 @@ fn sequences(
     if out + rest > block_max {
         return Err(Error::Corrupt("block larger than the block maximum"));
     }
-    execute(hist, &mut state.literals, &state.seqs, out + rest);
+    execute(hist, &state.literals, lits_len, &state.seqs, out + rest);
     Ok(())
 }
+
+/// The low `n` bits (n < 32), by `n`.
+const MASK: [u64; 32] = {
+    let mut m = [0u64; 32];
+    let mut n = 0;
+    while n < 32 {
+        m[n] = (1 << n) - 1;
+        n += 1;
+    }
+    m
+};
 
 /// The state of decoding a block's sequences.
 struct Decoding {
@@ -505,25 +531,53 @@ impl Decoding {
         more: bool,
         (lits_len, block_max, reach): (usize, usize, Reach),
     ) -> Result<(u32, u32, usize), Error> {
-        let read = |bits: &mut Backward<'_>, n: u8| {
-            if FAST {
-                bits.read_fast(n as u32)
-            } else {
-                bits.read(n as u32)
-            }
-        };
         let l = llt.cells[self.states[0]];
         let o = oft.cells[self.states[1]];
         let m = mlt.cells[self.states[2]];
+        let (of_value, match_len, lit_len);
         if FAST {
-            bits.refill();
+            // Far from the stream's start, and not the last sequence.
+            bits.refill_fast();
+            let (oe, me, le) = (u32::from(o.extra), u32::from(m.extra), u32::from(l.extra));
+            let (lb, mb, ob) = (u32::from(l.bits), u32::from(m.bits), u32::from(o.bits));
+            let total = oe + me + le + lb + mb + ob;
+            if total <= 56 {
+                // All six fields (they follow one another) in one read,
+                // then apart: fewer variable shifts, which x86-64 without
+                // BMI2 makes slow (7 bits at most were left read).
+                let v = bits.read_fast(total);
+                let mut r = total - oe;
+                of_value = o.base as u64 + (v >> r);
+                r -= me;
+                match_len = m.base as usize + (v >> r & MASK[me as usize & 31]) as usize;
+                r -= le;
+                lit_len = l.base as usize + (v >> r & MASK[le as usize & 31]) as usize;
+                r -= lb;
+                self.states[0] = l.next as usize + (v >> r & MASK[lb as usize & 31]) as usize;
+                r -= mb;
+                self.states[2] = m.next as usize + (v >> r & MASK[mb as usize & 31]) as usize;
+                self.states[1] = o.next as usize + (v & MASK[ob as usize & 31]) as usize;
+            } else {
+                // At most 31 + 16 bits, then a refill for the rest (16 +
+                // 3 × 9), as libzstd's check.
+                of_value = o.base as u64 + bits.read_fast(oe);
+                match_len = m.base as usize + bits.read_fast(me) as usize;
+                bits.refill_fast();
+                lit_len = l.base as usize + bits.read_fast(le) as usize;
+                self.states[0] = l.next as usize + bits.read_fast(lb) as usize;
+                self.states[2] = m.next as usize + bits.read_fast(mb) as usize;
+                self.states[1] = o.next as usize + bits.read_fast(ob) as usize;
+            }
+        } else {
+            of_value = o.base as u64 + bits.read(o.extra as u32);
+            match_len = m.base as usize + bits.read(m.extra as u32) as usize;
+            lit_len = l.base as usize + bits.read(l.extra as u32) as usize;
+            if more {
+                self.states[0] = l.next as usize + bits.read(l.bits as u32) as usize;
+                self.states[2] = m.next as usize + bits.read(m.bits as u32) as usize;
+                self.states[1] = o.next as usize + bits.read(o.bits as u32) as usize;
+            }
         }
-        let of_value = o.base as u64 + read(bits, o.extra);
-        if FAST {
-            bits.ensure(u32::from(m.extra) + u32::from(l.extra));
-        }
-        let match_len = m.base as usize + read(bits, m.extra) as usize;
-        let lit_len = l.base as usize + read(bits, l.extra) as usize;
         let reps = &mut self.reps;
         let offset = if of_value > 3 {
             let o = (of_value - 3) as usize;
@@ -555,14 +609,6 @@ impl Decoding {
                 }
             }
         };
-        if more {
-            if FAST {
-                bits.ensure(u32::from(l.bits) + u32::from(m.bits) + u32::from(o.bits));
-            }
-            self.states[0] = l.next as usize + read(bits, l.bits) as usize;
-            self.states[2] = m.next as usize + read(bits, m.bits) as usize;
-            self.states[1] = o.next as usize + read(bits, o.bits) as usize;
-        }
         self.lit_at = self
             .lit_at
             .checked_add(lit_len)
@@ -588,10 +634,15 @@ impl Decoding {
 const SLACK: usize = 32;
 
 /// Appends the block's output (`total` bytes): each sequence's literals,
-/// then its match, then the literals left. The sequences were checked.
-fn execute(hist: &mut Vec<u8>, lits: &mut Vec<u8>, seqs: &[(u32, u32, usize)], total: usize) {
-    let lits_len = lits.len();
-    lits.resize(lits_len + SLACK, 0);
+/// then its match, then the literals left (`lits_len` of them in `lits`,
+/// then `SLACK` bytes). The sequences were checked.
+fn execute(
+    hist: &mut Vec<u8>,
+    lits: &[u8],
+    lits_len: usize,
+    seqs: &[(u32, u32, usize)],
+    total: usize,
+) {
     let start = hist.len();
     hist.resize(start + total + SLACK, 0);
     let mut op = start;
@@ -611,7 +662,6 @@ fn execute(hist: &mut Vec<u8>, lits: &mut Vec<u8>, seqs: &[(u32, u32, usize)], t
     let rest = lits_len - lp;
     hist[op..op + rest].copy_from_slice(&lits[lp..lits_len]);
     hist.truncate(op + rest);
-    lits.truncate(lits_len);
 }
 
 /// Writes `len` bytes at `op` copied from `offset` back, overlapping as
