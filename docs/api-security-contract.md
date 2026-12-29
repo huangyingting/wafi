@@ -166,3 +166,27 @@ that benign traffic passes with 0% FPR while real CVE traces are caught purely
 by `UnknownEndpoint`, `AuthViolation`, `SchemaDrift`, `ReadOnlyMassAssignment`,
 `ParamLocationConflict`, `ClaimBindingMismatch`, `SequenceViolation`, and
 `BolaAnomaly`.
+
+## 8. Review & hardening log
+
+### Round 1 adversarial review (PR #170, commit `572c6e7`, 2026-12-29)
+
+| # | Severity | Finding | Root-cause lesson & fix |
+| --- | --- | --- | --- |
+| 1 | **P0** | Detect-mode short-circuit (`?extra=1` caused `check_request` to return `Err` before attaching `ApiOperation`, skipping Body `readOnly`, ClaimBinding, Sequence & BOLA) | Added `Spec::evaluate_request -> CheckOutcome { matched, deviations }`; `guard.rs` evaluates every deviation by `action_for` and always attaches `ApiOperation` unless a `Block` fires |
+| 2 | **P0** | 32-header cap in `guard.rs` let 32 `X-Pad-*` headers hide `Cookie`, declared headers, or BOLA pollution headers | Removed the ad-hoc 32-header cap; collect all UTF-8 headers bounded by the HTTP server framing limit |
+| 3 | **P0** | `guard.rs` passed empty `principal_scopes` / `claims`, breaking live BFLA scope checks and `x-wafi-bind: "claim:*"` | Extended `wafi_core::ext::Principal` with `scopes` and `claims`, populated in `wafi-auth` from verified OAuth tokens, and forwarded in `guard.rs` |
+| 4 | **P0** | `check_response_contract` (`writeOnly` BOPLA + response status/CT drift) and `ProvenanceBloom` feeding were not wired on proxied responses | Wired zero-buffer status/CT contract checks in `guard.rs::record_post_response` and bounded (`<= 256 KiB`) JSON body inspection for `writeOnly` & `ProvenanceBloom` in `site_proxy.rs` |
+| 5 | **P1** | `ParamLocationConflict` missed case-insensitive duplicate query params (`?id=1&ID=2`), `path`/`query` vs `Cookie`/`Header`, case-insensitive JSON body key conflicts, and `application/*+json` request body schemas | Hardened all cross-location conflict pairs case-insensitively and compiled `*+json` body schemas |
+| 6 | **P1** | `AuthPosture` unconditionally treated raw `Authorization` headers as authenticated regardless of `require_verified_principal` | Unified `authenticated` definition with `api.config.require_verified_principal` |
+| 7 | **P1** | Admin contract writes lacked operator audit logs, 4 MiB body cap, collision-free `api_inventory_block` patch IDs, OpenAPI `servers` base-path stripping on `DELETE /endpoints`, and restart persistence | Added `admin::record` audit trails, 4 MiB cap on `PUT /contract`, 8-hex SHA-256 suffix on block patch IDs, base-path stripping in `remove_endpoint`, and atomic `<state_dir>/api-contracts/<site>.json` persistence |
+| 8 | **P1** | `ContractLearner` threshold `>= 5` could misclassify small `page=1..6` pagination as `x-wafi-object-id`; `Operation.id` `saturating_add` could collide with `u16::MAX` sentinel | Raised non-UUID inferred slot gate (`>= 12`, excluding small `0..=20` integer ranges) and enforced `< u16::MAX` operation limit in `Spec::compile` |
+| 9 | **P2** | `collect_flagged_paths` traversed `allOf` but not OpenAPI 3.1 `oneOf` / `anyOf` | Added `oneOf` and `anyOf` traversal for `readOnly` / `writeOnly` |
+| 10 | **P2** | No ASan + libFuzzer target covering `ApiContract` / `PathTrie` / `BolaTracker` | Added `fuzz/fuzz_targets/api_contract.rs` + seeds and verified 60s ASan fuzz clean (40,079 runs, 4 workers, 0 crashes/hangs) |
+
+**Round 1 closure verification (2026-12-29):** all 10 items fixed and covered by
+regression tests (`wafi-core` `api::tests` 5/5, `tests/api_security.rs` 11/11 on
+both SIMD and `WAFI_SIMD=portable`, `wafi-auth` 17/17, `wafi-gateway`
+`edge_security` `api_*` 4/4, `api_cve_eval` 2,153/2,157 positive contract & 8/8
+IDOR traversal at 0.00% FPR, and `api_contract` 60s ASan libFuzzer 40,079 runs
+with 0 failures).

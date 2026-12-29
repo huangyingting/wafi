@@ -318,7 +318,8 @@ impl Authenticator for Authenticate {
                 });
             }
             match authenticate::authenticate(auth, req.headers(), methods).await {
-                Ok(entry) => {
+                Ok(verified) => {
+                    let entry = verified.entry;
                     if let Some(s) = site_auth {
                         authenticate::strip_credentials(req.headers_mut(), s.forward_token);
                     }
@@ -334,6 +335,8 @@ impl Authenticator for Authenticate {
                     AuthOutcome::Allow(Principal {
                         id: entry.id.clone(),
                         name: entry.name.clone(),
+                        scopes: verified.scopes,
+                        claims: verified.claims,
                         data: entry,
                     })
                 }

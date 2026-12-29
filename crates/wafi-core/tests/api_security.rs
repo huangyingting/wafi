@@ -1167,3 +1167,228 @@ fn bounded_memory_mini_hll_and_provenance_bloom_invariants() {
     bola.sweep(now + 10_000);
     assert!(bola.is_empty());
 }
+
+#[test]
+fn round1_review_regressions_short_circuit_hpp_cookie_oneof_base_and_persistence() {
+    // Regression #1 (P0): Detect-mode `?extra=1` MUST NOT short-circuit `evaluate_request`
+    // and lose `MatchedOperation` (which would skip Body `readOnly` BOPLA & BOLA).
+    // Regression #5 (P1): Case-insensitive HPP (`?user_id=1&USER_ID=2`), `path` vs `Cookie`
+    // conflict, case-insensitive body-vs-path conflict, and `application/merge-patch+json`.
+    // Regression #9 (P2): OpenAPI 3.1 `oneOf` / `anyOf` `readOnly` & `writeOnly` extraction.
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: hardened, version: "1"}
+servers: [{url: "https://api.example.com/v1"}]
+paths:
+  /users/{userId}:
+    patch:
+      parameters:
+        - {name: userId, in: path, required: true, schema: {type: integer}}
+        - {name: filter, in: query, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              oneOf:
+                - type: object
+                  properties:
+                    userId: {type: integer}
+                    display_name: {type: string}
+                    role: {type: string, readOnly: true}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - type: object
+                    properties:
+                      api_secret: {type: string, writeOnly: true}
+"##,
+    );
+    let claims = BTreeMap::new();
+
+    // 1. Even with undeclared `?extra=1`, `evaluate_request` STILL returns `matched: Some(...)`
+    //    so downstream body `readOnly` check still blocks Mass Assignment!
+    let outcome = spec.evaluate_request(&ContractRequest {
+        method: "PATCH",
+        path: "/v1/users/42",
+        query: "extra=1",
+        headers: &[],
+        principal_id: None,
+        principal_scopes: &[],
+        claims: &claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        outcome
+            .deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::SchemaDrift)
+    );
+    let matched = outcome
+        .matched
+        .expect("evaluate_request must preserve MatchedOperation on non-routing deviations");
+
+    // 2. `oneOf` + `application/merge-patch+json` catches `readOnly: true` Mass Assignment!
+    let ma = matched
+        .operation
+        .check_body_contract(
+            Some("application/merge-patch+json"),
+            br#"{"display_name":"x","role":"admin"}"#,
+            &matched.path_values,
+            &matched.query_values,
+        )
+        .unwrap_err();
+    assert_eq!(ma.kind, DeviationKind::ReadOnlyMassAssignment);
+
+    // 3. Case-insensitive body-vs-path conflict (`USERID: 99` vs path `userId=42`):
+    let bconf = matched
+        .operation
+        .check_body_contract(
+            Some("application/merge-patch+json"),
+            br#"{"USERID":99}"#,
+            &matched.path_values,
+            &matched.query_values,
+        )
+        .unwrap_err();
+    assert_eq!(bconf.kind, DeviationKind::ParamLocationConflict);
+
+    // 4. `anyOf` response `writeOnly: true` caught:
+    let rdevs = matched.operation.check_response_contract(
+        200,
+        Some("application/json"),
+        Some(br#"{"api_secret":"shh"}"#),
+    );
+    assert!(
+        rdevs
+            .iter()
+            .any(|d| d.kind == DeviationKind::WriteOnlyDataExposure)
+    );
+
+    // 5. Case-insensitive duplicate query HPP (`?filter=a&FILTER=b`):
+    let hpp = spec.evaluate_request(&ContractRequest {
+        method: "PATCH",
+        path: "/v1/users/42",
+        query: "filter=a&FILTER=b",
+        headers: &[],
+        principal_id: None,
+        principal_scopes: &[],
+        claims: &claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        hpp.deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::ParamLocationConflict)
+    );
+
+    // 6. Path vs Cookie BOLA pollution (`Cookie: userId=99` on `/v1/users/42`):
+    let cookie_hdrs = vec![("cookie".to_string(), "userId=99".to_string())];
+    let cconf = spec.evaluate_request(&ContractRequest {
+        method: "PATCH",
+        path: "/v1/users/42",
+        query: "",
+        headers: &cookie_hdrs,
+        principal_id: None,
+        principal_scopes: &[],
+        claims: &claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        cconf
+            .deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::ParamLocationConflict)
+    );
+
+    // 7. Regression #8 (P1): small pagination `page=1..10` is NOT inferred as ObjectSlot,
+    //    while 25 distinct object IDs (`uid=100..125`) ARE inferred as ObjectSlot!
+    let inv = Inventory::new_at(1_700_000_000);
+    for i in 1..=10u64 {
+        inv.record_detailed(
+            100,
+            "GET",
+            "/v1/feed",
+            &format!("page={i}"),
+            None,
+            &[],
+            None,
+            false,
+            200,
+            1_700_000_000 + i,
+        );
+    }
+    for i in 100..125u64 {
+        inv.record_detailed(
+            100,
+            "GET",
+            "/v1/feed",
+            &format!("uid={i}"),
+            None,
+            &[],
+            None,
+            false,
+            200,
+            1_700_000_100 + i,
+        );
+    }
+    let learned_spec = Spec::compile(&inv.openapi("feed")).unwrap();
+    let feed_op = learned_spec.find_operation("GET", "/v1/feed").unwrap();
+    assert!(!feed_op.object_slots.iter().any(|s| s.name == "page"));
+    assert!(feed_op.object_slots.iter().any(|s| s.name == "uid"));
+
+    // 8. Regression #7 (P1): `remove_endpoint` strips `servers[0].url` base `/v1`
+    //    AND runtime contract edits persist atomically across `SiteApi` restarts!
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-persist");
+    std::fs::create_dir_all(&dir).unwrap();
+    let persist_file = dir.join("site.json");
+    let spec_file = dir.join("base.yaml");
+    std::fs::write(
+        &spec_file,
+        r##"
+openapi: 3.0.3
+info: {title: p, version: "1"}
+servers: [{url: "https://api.example.com/v1"}]
+paths:
+  /orders/{id}:
+    get: {}
+"##,
+    )
+    .unwrap();
+    let cfg = ApiConfig {
+        schema: Some(spec_file),
+        ..Default::default()
+    };
+    let sa1 = SiteApi::with_persist_path(cfg.clone(), Some(persist_file.clone())).unwrap();
+    sa1.upsert_endpoint(&CustomEndpointSpec {
+        method: "POST".to_string(),
+        path: "/v1/custom".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    // Delete using the full server-prefixed path `/v1/orders/{id}`!
+    assert!(sa1.remove_endpoint("GET", "/v1/orders/{id}").unwrap());
+    assert!(
+        sa1.current_spec()
+            .unwrap()
+            .find_operation("GET", "/v1/orders/1")
+            .is_none()
+    );
+    assert!(
+        sa1.current_spec()
+            .unwrap()
+            .find_operation("POST", "/v1/custom")
+            .is_some()
+    );
+
+    // Simulate gateway restart: new `SiteApi` loads persisted contract automatically!
+    let sa2 = SiteApi::with_persist_path(cfg, Some(persist_file)).unwrap();
+    let sp2 = sa2.current_spec().unwrap();
+    assert!(sp2.find_operation("GET", "/v1/orders/1").is_none());
+    assert!(sp2.find_operation("POST", "/v1/custom").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

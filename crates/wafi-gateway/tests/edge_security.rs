@@ -1564,6 +1564,102 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
     );
 }
 
+#[tokio::test]
+async fn api_round1_p0_regressions_detect_short_circuit_and_32_header_bypass() {
+    // Regression #1 (P0): appending `?extra=1` when `schema_drift = detect`
+    // MUST NOT bypass `read_only_mass_assignment = block` on the request body!
+    // Regression #2 (P0): prepending 35 dummy `X-Pad-*` headers MUST NOT hide
+    // a conflicting BOLA pollution header `orderId: 999`!
+    let spec_yaml = r##"
+openapi: 3.0.3
+info: {title: p0, version: "1"}
+paths:
+  /v1/orders/{orderId}:
+    patch:
+      parameters:
+        - {name: orderId, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: {type: string}
+                role: {type: string, readOnly: true}
+      responses: {"200": {description: ok}}
+"##;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-p0");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p0.yaml"), spec_yaml).unwrap();
+
+    let mut policy = std::collections::BTreeMap::new();
+    policy.insert(
+        wafi_core::api::DeviationKind::SchemaDrift,
+        wafi_core::api::PolicyAction::Detect,
+    );
+    policy.insert(
+        wafi_core::api::DeviationKind::ReadOnlyMassAssignment,
+        wafi_core::api::PolicyAction::Block,
+    );
+    policy.insert(
+        wafi_core::api::DeviationKind::ParamLocationConflict,
+        wafi_core::api::PolicyAction::Block,
+    );
+
+    let mut edge = Edge2::start_with("", |config| {
+        config.sites[0].api = Some(wafi_core::api::ApiConfig {
+            discover: true,
+            schema: Some(dir.join("p0.yaml")),
+            enforce: wafi_core::api::ApiEnforce::Detect,
+            policy: policy.clone(),
+            ..Default::default()
+        });
+    })
+    .await;
+    edge.files = Some(dir);
+
+    let ip = "198.51.100.79";
+    // 1. `?extra=1` is detect-only, yet `{"role":"administrator"}` MUST still be blocked 400!
+    let resp = edge
+        .http
+        .patch(format!("{}/v1/orders/42?extra=1", edge.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", ip)
+        .header("content-type", "application/json")
+        .body(r#"{"note":"ok","role":"administrator"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        400,
+        "detect-mode query drift must NOT bypass readOnly Mass Assignment blocking"
+    );
+
+    // 2. 35 padding headers BEFORE `orderId: 999` MUST NOT hide BOLA header pollution!
+    let mut req = edge
+        .http
+        .patch(format!("{}/v1/orders/42", edge.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", ip)
+        .header("content-type", "application/json");
+    for i in 0..35 {
+        req = req.header(format!("x-pad-{i}"), "1");
+    }
+    let resp2 = req
+        .header("orderId", "999")
+        .body(r#"{"note":"ok"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp2.status(),
+        400,
+        "35 dummy headers must NOT hide BOLA parameter-pollution header past #32"
+    );
+}
+
 async fn publish(edge: &Edge2, query: &str, text: &str) -> (u16, Value) {
     let response = edge
         .http

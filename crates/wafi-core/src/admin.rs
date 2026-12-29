@@ -870,12 +870,25 @@ pub async fn api_get_contract(
     }
 }
 
+/// Maximum OpenAPI contract body size accepted by `PUT /admin/v1/api/contract` (4 MiB).
+const MAX_API_CONTRACT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Hot-replace a site's entire OpenAPI 3.x contract (JSON or YAML) at runtime.
 pub async fn api_put_contract(
     State(gw): State<Arc<Gateway>>,
     wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
     body: String,
 ) -> Response {
+    if body.len() > MAX_API_CONTRACT_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error": "API contract exceeds 4 MiB limit"})),
+        )
+            .into_response();
+    }
     let api = match site_api(&gw, &q.site) {
         Ok(api) => api,
         Err(response) => return response,
@@ -885,12 +898,24 @@ pub async fn api_put_contract(
         Err(e) => return failed(e),
     };
     match api.replace_contract(doc) {
-        Ok(operations) => Json(json!({
-            "ok": true,
-            "site": q.site,
-            "operations": operations,
-        }))
-        .into_response(),
+        Ok(operations) => {
+            record(
+                &gw.app,
+                "api_contract_put",
+                "admin",
+                format!(
+                    "site={} ops={operations} by={} ({})",
+                    q.site, operator.name, operator.id
+                ),
+                Some("api_contract".into()),
+            );
+            Json(json!({
+                "ok": true,
+                "site": q.site,
+                "operations": operations,
+            }))
+            .into_response()
+        }
         Err(e) => failed(e),
     }
 }
@@ -900,6 +925,9 @@ pub async fn api_put_contract(
 pub async fn api_upsert_endpoint(
     State(gw): State<Arc<Gateway>>,
     wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
     Json(endpoint): Json<crate::api::CustomEndpointSpec>,
 ) -> Response {
     let api = match site_api(&gw, &q.site) {
@@ -907,14 +935,30 @@ pub async fn api_upsert_endpoint(
         Err(response) => return response,
     };
     match api.upsert_endpoint(&endpoint) {
-        Ok(operations) => Json(json!({
-            "ok": true,
-            "site": q.site,
-            "method": endpoint.method.to_ascii_uppercase(),
-            "path": endpoint.path,
-            "operations": operations,
-        }))
-        .into_response(),
+        Ok(operations) => {
+            record(
+                &gw.app,
+                "api_endpoint_upsert",
+                "admin",
+                format!(
+                    "site={} {} {} ops={operations} by={} ({})",
+                    q.site,
+                    endpoint.method.to_ascii_uppercase(),
+                    endpoint.path,
+                    operator.name,
+                    operator.id
+                ),
+                Some("api_contract".into()),
+            );
+            Json(json!({
+                "ok": true,
+                "site": q.site,
+                "method": endpoint.method.to_ascii_uppercase(),
+                "path": endpoint.path,
+                "operations": operations,
+            }))
+            .into_response()
+        }
         Err(e) => failed(e),
     }
 }
@@ -923,20 +967,39 @@ pub async fn api_upsert_endpoint(
 pub async fn api_delete_endpoint(
     State(gw): State<Arc<Gateway>>,
     wafi_http::router::Query(q): wafi_http::router::Query<EndpointDeleteQuery>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
 ) -> Response {
     let api = match site_api(&gw, &q.site) {
         Ok(api) => api,
         Err(response) => return response,
     };
     match api.remove_endpoint(&q.method, &q.path) {
-        Ok(true) => Json(json!({
-            "ok": true,
-            "removed": true,
-            "site": q.site,
-            "method": q.method.to_ascii_uppercase(),
-            "path": q.path,
-        }))
-        .into_response(),
+        Ok(true) => {
+            record(
+                &gw.app,
+                "api_endpoint_delete",
+                "admin",
+                format!(
+                    "site={} {} {} by={} ({})",
+                    q.site,
+                    q.method.to_ascii_uppercase(),
+                    q.path,
+                    operator.name,
+                    operator.id
+                ),
+                Some("api_contract".into()),
+            );
+            Json(json!({
+                "ok": true,
+                "removed": true,
+                "site": q.site,
+                "method": q.method.to_ascii_uppercase(),
+                "path": q.path,
+            }))
+            .into_response()
+        }
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "endpoint not found in active API contract"})),
@@ -975,13 +1038,19 @@ pub async fn api_inventory_block(
     };
     let security = gw.app.security.clone();
     let now = crate::security::state::now();
+    // Append an 8-hex SHA-256 hash suffix so long paths with shared prefixes
+    // never collide and overwrite each other's virtual patch.
+    let digest = wafi_common::sha256::Sha256::digest(
+        format!("{}|{}|{}", site.name, method, path).as_bytes(),
+    );
+    let hash_suffix = wafi_common::hex::encode(&digest[..4]);
     let slug: String = format!("{}-{}-{}", site.name, method.to_ascii_lowercase(), path)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .take(56)
+        .take(44)
         .collect();
     let patch = crate::security::patches::Patch {
-        id: format!("api-block-{slug}"),
+        id: format!("api-block-{slug}-{hash_suffix}"),
         description: req
             .description
             .unwrap_or_else(|| format!("Block shadow/zombie API {method} {path} on {}", site.name)),
@@ -991,7 +1060,7 @@ pub async fn api_inventory_block(
         status: req.status,
         when: Some(crate::security::policy::Conditions {
             host,
-            method: vec![method],
+            method: vec![method.clone()],
             path_regex: Some(regex),
             ..Default::default()
         }),
@@ -1011,6 +1080,16 @@ pub async fn api_inventory_block(
             .into_response();
     }
     security.refresh_patches().await;
+    record(
+        &gw.app,
+        "api_inventory_block",
+        "admin",
+        format!(
+            "site={} patch={} {} {} by={} ({})",
+            site.name, patch.id, method, path, operator.name, operator.id
+        ),
+        Some("api_contract".into()),
+    );
     tracing::warn!(patch = %patch.id, site = %site.name, author = %patch.author, "API endpoint blocked via virtual patch");
     Json(json!(patch)).into_response()
 }

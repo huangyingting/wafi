@@ -39,6 +39,10 @@ pub struct Principal {
     pub name: String,
     /// The roles claim's values.
     pub roles: Vec<String>,
+    /// Granted OAuth scopes (`scope`/`scp`) merged with `roles` for API BFLA.
+    pub scopes: Vec<String>,
+    /// Bounded scalar string/number claims from the verified token (`sub`, `tid`, …).
+    pub claims: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,12 +223,40 @@ impl Provider {
             .iter()
             .find_map(|c| claim(claims, c).and_then(Value::as_str))
             .unwrap_or(subject);
+        let roles = strings(claim(claims, &self.roles_claim));
+        let mut scopes = strings(claims.get("scope"));
+        scopes.extend(strings(claims.get("scp")));
+        for r in &roles {
+            if !scopes.contains(r) {
+                scopes.push(r.clone());
+            }
+        }
+        let mut flat_claims = BTreeMap::new();
+        flat_claims.insert("sub".to_string(), subject.to_string());
+        if let Some(obj) = claims.as_object() {
+            for (k, v) in obj {
+                if flat_claims.len() >= 32 {
+                    break;
+                }
+                let scalar = match v {
+                    Value::String(s) if !s.is_empty() && s.len() <= 256 => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                };
+                if let Some(sv) = scalar {
+                    flat_claims.entry(k.clone()).or_insert(sv);
+                }
+            }
+        }
         Ok(Principal {
             id: format!("{}:{subject}", self.name),
             provider: self.name.clone(),
             subject: subject.to_string(),
             name: name.to_string(),
-            roles: strings(claim(claims, &self.roles_claim)),
+            roles,
+            scopes,
+            claims: flat_claims,
         })
     }
 }

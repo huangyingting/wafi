@@ -563,6 +563,8 @@ struct ParamLearner {
     all_int: bool,
     all_bool: bool,
     all_uuid: bool,
+    min_int: Option<i64>,
+    max_int: Option<i64>,
     values: MiniHll,
 }
 
@@ -573,6 +575,8 @@ impl Default for ParamLearner {
             all_int: true,
             all_bool: true,
             all_uuid: true,
+            min_int: None,
+            max_int: None,
             values: MiniHll::default(),
         }
     }
@@ -584,16 +588,13 @@ impl ParamLearner {
         if !value.is_empty() && value.len() <= 128 {
             self.values.insert_bytes(value.as_bytes());
         }
-        if self.all_int
-            && (value.is_empty()
-                || !(value
-                    .strip_prefix('-')
-                    .unwrap_or(value)
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
-                    && !value.strip_prefix('-').unwrap_or(value).is_empty()))
-        {
-            self.all_int = false;
+        if self.all_int {
+            if let Ok(n) = value.parse::<i64>() {
+                self.min_int = Some(self.min_int.map_or(n, |cur| cur.min(n)));
+                self.max_int = Some(self.max_int.map_or(n, |cur| cur.max(n)));
+            } else {
+                self.all_int = false;
+            }
         }
         if self.all_bool
             && !value.eq_ignore_ascii_case("true")
@@ -622,9 +623,23 @@ impl ParamLearner {
         s
     }
 
-    /// High-cardinality non-boolean parameter inferred as a BOLA `ObjectSlot`.
+    /// High-cardinality non-boolean parameter inferred as a BOLA `ObjectSlot`,
+    /// excluding small bounded pagination counters (`0..=20`, e.g. `page=1..10`).
     fn is_inferred_object_slot(&self) -> bool {
-        !self.all_bool && (self.all_uuid || self.values.estimate() >= 5)
+        if self.all_bool {
+            return false;
+        }
+        if self.all_uuid {
+            return true;
+        }
+        let est = self.values.estimate();
+        if est < 12 {
+            return false;
+        }
+        let looks_small_pagination = self.all_int
+            && self.min_int.is_some_and(|lo| lo >= 0)
+            && self.max_int.is_some_and(|hi| hi <= 20);
+        !looks_small_pagination
     }
 }
 
@@ -1639,6 +1654,17 @@ pub struct MatchedOperation {
     pub advisories: Vec<ContractDeviation>,
 }
 
+/// Full result of [`Spec::evaluate_request`]: carries BOTH the matched
+/// operation (whenever routing succeeded) AND all deviations collected across
+/// auth, parameter-location conflicts, claim bindings, typed params, and
+/// deprecation, so `detect`-mode deviations can never short-circuit downstream
+/// body, sequence, or BOLA enforcement.
+#[derive(Debug)]
+pub struct CheckOutcome {
+    pub matched: Option<MatchedOperation>,
+    pub deviations: Vec<ContractDeviation>,
+}
+
 /// O(path depth) literal-first segment trie for zero-regex OpenAPI routing.
 #[derive(Default)]
 struct TrieNode {
@@ -1775,9 +1801,11 @@ fn collect_flagged_paths(
         return;
     }
     let resolved = resolve(doc, schema);
-    if let Some(all_of) = resolved.get("allOf").and_then(Value::as_array) {
-        for sub in all_of {
-            collect_flagged_paths(doc, sub, flag_key, prefix, out, depth + 1);
+    for combiner in ["allOf", "oneOf", "anyOf"] {
+        if let Some(subs) = resolved.get(combiner).and_then(Value::as_array) {
+            for sub in subs {
+                collect_flagged_paths(doc, sub, flag_key, prefix, out, depth + 1);
+            }
         }
     }
     if let Some(props) = resolved.get("properties").and_then(Value::as_object) {
@@ -2188,34 +2216,42 @@ impl Spec {
                     }
                 }
 
-                // Request body contract (multi Content-Type + JSON Schema + readOnly BOPLA).
+                // Request body contract (multi Content-Type + JSON / `*+json` Schema + readOnly BOPLA).
                 let (body_val, body_at) =
                     resolve_at(doc, &op_val["requestBody"], format!("{op_at}/requestBody"));
                 let mut body_content_types = BTreeSet::new();
+                let mut json_media_key: Option<String> = None;
                 if let Some(content_map) = body_val["content"].as_object() {
                     for ct in content_map.keys() {
-                        body_content_types.insert(ct.to_ascii_lowercase());
+                        let lower = ct.to_ascii_lowercase();
+                        if lower == "application/json"
+                            || (json_media_key.is_none() && lower.ends_with("+json"))
+                        {
+                            json_media_key = Some(ct.clone());
+                        }
+                        body_content_types.insert(lower);
                     }
                 }
                 let mut read_only_paths = Vec::new();
-                let body_root = if body_val["content"]["application/json"]["schema"].is_null() {
-                    None
-                } else {
-                    let at = format!("{body_at}/content/application~1json/schema");
-                    let mut prefix = Vec::new();
-                    collect_flagged_paths(
-                        doc,
-                        &body_val["content"]["application/json"]["schema"],
-                        "readOnly",
-                        &mut prefix,
-                        &mut read_only_paths,
-                        0,
-                    );
-                    Some(
-                        schemas
-                            .add(&at)
-                            .map_err(|e| anyhow::anyhow!("{method} {template}: {e:#}"))?,
-                    )
+                let body_root = match json_media_key {
+                    Some(ref media_key) if !body_val["content"][media_key]["schema"].is_null() => {
+                        let at = format!("{body_at}/content/{}/schema", token(media_key));
+                        let mut prefix = Vec::new();
+                        collect_flagged_paths(
+                            doc,
+                            &body_val["content"][media_key]["schema"],
+                            "readOnly",
+                            &mut prefix,
+                            &mut read_only_paths,
+                            0,
+                        );
+                        Some(
+                            schemas
+                                .add(&at)
+                                .map_err(|e| anyhow::anyhow!("{method} {template}: {e:#}"))?,
+                        )
+                    }
+                    _ => None,
                 };
 
                 // Response contract (status codes, Content-Types, writeOnly BOPLA, Provenance fields).
@@ -2265,6 +2301,9 @@ impl Spec {
                     .collect();
                 let bola_override = parse_bola_override(op_val, method, &full);
 
+                if next_id == u16::MAX {
+                    bail!("OpenAPI contract exceeds maximum {} operations", u16::MAX);
+                }
                 let op = Operation {
                     id: next_id,
                     method: method.to_ascii_uppercase(),
@@ -2287,7 +2326,7 @@ impl Spec {
                     requires_ops: Vec::new(),
                     bola_override,
                 };
-                next_id = next_id.saturating_add(1);
+                next_id += 1;
                 pending.push(PendingOp {
                     op,
                     body_root,
@@ -2432,23 +2471,45 @@ impl Spec {
             .map_err(ContractDeviation::into_violation)
     }
 
-    /// Full inline Contract-Driven request evaluation:
-    /// 1. `PathTrie` routing (`UnknownEndpoint` 404/405)
-    /// 2. `AuthContract` & BFLA scopes (`AuthViolation` 401 / `BflaScopeViolation` 403)
-    /// 3. `ClaimBinding` (`x-wafi-bind`, 1-shot BOLA `ClaimBindingMismatch` 403)
-    /// 4. **Parameter Location Conflict** (BOLA parameter pollution / HPP, 400)
-    /// 5. Typed `path`, `query`, `header`, `cookie` validation (#141, 400)
-    /// 6. `DeprecatedOrZombie` advisory when `op.deprecated == true`
+    /// Full inline Contract-Driven request evaluation returning the first
+    /// non-advisory deviation as `Err` (backward-compatible convenience wrapper
+    /// over [`Self::evaluate_request`]).
     pub fn check_request(
         &self,
         req: &ContractRequest<'_>,
     ) -> Result<MatchedOperation, ContractDeviation> {
+        let outcome = self.evaluate_request(req);
+        if let Some(first) = outcome
+            .deviations
+            .into_iter()
+            .find(|d| d.kind != DeviationKind::DeprecatedOrZombie)
+        {
+            return Err(first);
+        }
+        Ok(outcome
+            .matched
+            .expect("no non-advisory deviations implies a matched operation"))
+    }
+
+    /// Complete non-short-circuiting Contract-Driven request evaluation:
+    /// 1. `PathTrie` routing (`UnknownEndpoint` 404/405)
+    /// 2. `AuthContract` & BFLA scopes (`AuthViolation` 401 / `BflaScopeViolation` 403)
+    /// 3. **Parameter Location Conflict** across path/query/header/cookie & case-insensitive HPP
+    /// 4. Typed `path`, `query`, `header`, `cookie` validation (#141) + `ClaimBinding` (`x-wafi-bind`)
+    /// 5. `DeprecatedOrZombie` advisory when `op.deprecated == true`
+    ///
+    /// Always populates `outcome.matched` once routing succeeds so `detect`-mode
+    /// deviations cannot skip downstream body, sequence, or BOLA enforcement.
+    pub fn evaluate_request(&self, req: &ContractRequest<'_>) -> CheckOutcome {
         let Some((matching, raw_path_captures)) = self.trie.lookup(req.path) else {
-            return Err(ContractDeviation::new(
-                DeviationKind::UnknownEndpoint,
-                404,
-                format!("{}: not in the API description", req.path),
-            ));
+            return CheckOutcome {
+                matched: None,
+                deviations: vec![ContractDeviation::new(
+                    DeviationKind::UnknownEndpoint,
+                    404,
+                    format!("{}: not in the API description", req.path),
+                )],
+            };
         };
         let method_up = req.method.to_ascii_uppercase();
         let eff_method = if method_up == "HEAD" && !matching.iter().any(|o| o.method == "HEAD") {
@@ -2457,15 +2518,20 @@ impl Spec {
             method_up.as_str()
         };
         let Some(op) = matching.iter().find(|o| o.method == eff_method).cloned() else {
-            return Err(ContractDeviation::new(
-                DeviationKind::UnknownEndpoint,
-                405,
-                format!(
-                    "{} {}: method not in the API description",
-                    req.method, req.path
-                ),
-            ));
+            return CheckOutcome {
+                matched: None,
+                deviations: vec![ContractDeviation::new(
+                    DeviationKind::UnknownEndpoint,
+                    405,
+                    format!(
+                        "{} {}: method not in the API description",
+                        req.method, req.path
+                    ),
+                )],
+            };
         };
+
+        let mut deviations: Vec<ContractDeviation> = Vec::new();
 
         // 2. AuthContract & BFLA scope enforcement (API2 & API5).
         if let AuthContract::Required(ref requirements) = op.auth {
@@ -2475,30 +2541,31 @@ impl Spec {
                         .iter()
                         .any(|r| self.headers_satisfy_scheme_presence(r, req.headers, req.query)));
             if !authenticated {
-                return Err(ContractDeviation::new(
+                deviations.push(ContractDeviation::new(
                     DeviationKind::AuthViolation,
                     401,
                     format!("{} {} requires authentication", op.method, op.template),
                 ));
-            }
-            let any_branch_scopes_ok = requirements.iter().any(|branch| {
-                branch.schemes.iter().all(|(_, needed_scopes)| {
-                    needed_scopes.iter().all(|s| {
-                        req.principal_scopes
-                            .iter()
-                            .any(|held| held == s || held == "*")
+            } else {
+                let any_branch_scopes_ok = requirements.iter().any(|branch| {
+                    branch.schemes.iter().all(|(_, needed_scopes)| {
+                        needed_scopes.iter().all(|s| {
+                            req.principal_scopes
+                                .iter()
+                                .any(|held| held == s || held == "*")
+                        })
                     })
-                })
-            });
-            if !any_branch_scopes_ok {
-                return Err(ContractDeviation::new(
-                    DeviationKind::BflaScopeViolation,
-                    403,
-                    format!(
-                        "{} {}: caller lacks required scope for operation",
-                        op.method, op.template
-                    ),
-                ));
+                });
+                if !any_branch_scopes_ok {
+                    deviations.push(ContractDeviation::new(
+                        DeviationKind::BflaScopeViolation,
+                        403,
+                        format!(
+                            "{} {}: caller lacks required scope for operation",
+                            op.method, op.template
+                        ),
+                    ));
+                }
             }
         }
 
@@ -2523,45 +2590,127 @@ impl Spec {
             query_values.push((k, v));
         }
 
+        // Parse all Cookie headers once for cross-location conflict + cookie validation.
+        let mut cookie_pairs: Vec<(&str, &str)> = Vec::new();
+        for (hk, hv) in req.headers {
+            if hk.eq_ignore_ascii_case("cookie") {
+                for part in hv.split(';') {
+                    if let Some((ck, cv)) = part.trim().split_once('=') {
+                        let ck = ck.trim();
+                        if !ck.is_empty() {
+                            cookie_pairs.push((ck, cv.trim()));
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. Parameter Location Conflict / BOLA Pollution (Cloudflare BOLA #2):
-        //    (a) A declared `path` parameter ALSO sent in query/header/cookie with
-        //        a DIFFERENT value (e.g. `/orders/12345?orderId=67890`).
+        //    (a) Declared `path` parameter conflicting with query, header, or cookie.
+        let mut recorded_conflict = false;
         for (pname, pval) in &path_values {
             for (qk, qv) in &query_values {
                 if qk.eq_ignore_ascii_case(pname) && qv != pval {
-                    return Err(ContractDeviation::new(
+                    deviations.push(ContractDeviation::new(
                         DeviationKind::ParamLocationConflict,
                         400,
                         format!(
                             "BOLA parameter pollution: path parameter {pname:?} conflicts with query value"
                         ),
                     ));
+                    recorded_conflict = true;
+                    break;
                 }
             }
             for (hk, hv) in req.headers {
                 if hk.eq_ignore_ascii_case(pname) && hv.trim() != pval {
-                    return Err(ContractDeviation::new(
+                    deviations.push(ContractDeviation::new(
                         DeviationKind::ParamLocationConflict,
                         400,
                         format!(
                             "BOLA parameter pollution: path parameter {pname:?} conflicts with header value"
                         ),
                     ));
+                    recorded_conflict = true;
+                    break;
+                }
+            }
+            for &(ck, cv) in &cookie_pairs {
+                if ck.eq_ignore_ascii_case(pname) && cv != pval {
+                    deviations.push(ContractDeviation::new(
+                        DeviationKind::ParamLocationConflict,
+                        400,
+                        format!(
+                            "BOLA parameter pollution: path parameter {pname:?} conflicts with cookie value"
+                        ),
+                    ));
+                    recorded_conflict = true;
+                    break;
                 }
             }
         }
-        //    (b) Duplicate query parameter with conflicting values on a declared
-        //        object slot or query parameter (e.g. `?user_id=101&user_id=102`).
-        for (i, (k1, v1)) in query_values.iter().enumerate() {
+        //    (b) Case-insensitive duplicate query parameter conflict (`?id=1&ID=2`).
+        'hpp: for (i, (k1, v1)) in query_values.iter().enumerate() {
             for (k2, v2) in &query_values[i + 1..] {
-                if k1 == k2 && v1 != v2 {
-                    return Err(ContractDeviation::new(
+                if k1.eq_ignore_ascii_case(k2) && v1 != v2 {
+                    deviations.push(ContractDeviation::new(
                         DeviationKind::ParamLocationConflict,
                         400,
                         format!(
                             "parameter pollution: duplicate query parameter {k1:?} with conflicting values"
                         ),
                     ));
+                    recorded_conflict = true;
+                    break 'hpp;
+                }
+            }
+        }
+        //    (c) Declared `query` object-slot parameter conflicting with header or cookie.
+        if !recorded_conflict {
+            for qp in &op.query_params {
+                if let Some((_, qv)) = query_values
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&qp.name))
+                {
+                    if let Some((_, hv)) = req
+                        .headers
+                        .iter()
+                        .find(|(hk, _)| hk.eq_ignore_ascii_case(&qp.name))
+                        && hv.trim() != qv
+                        && !op
+                            .header_params
+                            .iter()
+                            .any(|h| h.name.eq_ignore_ascii_case(&qp.name))
+                    {
+                        deviations.push(ContractDeviation::new(
+                            DeviationKind::ParamLocationConflict,
+                            400,
+                            format!(
+                                "BOLA parameter pollution: query parameter {:?} conflicts with header value",
+                                qp.name
+                            ),
+                        ));
+                        break;
+                    }
+                    if let Some(&(_, cv)) = cookie_pairs
+                        .iter()
+                        .find(|(ck, _)| ck.eq_ignore_ascii_case(&qp.name))
+                        && cv != qv
+                        && !op
+                            .cookie_params
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&qp.name))
+                    {
+                        deviations.push(ContractDeviation::new(
+                            DeviationKind::ParamLocationConflict,
+                            400,
+                            format!(
+                                "BOLA parameter pollution: query parameter {:?} conflicts with cookie value",
+                                qp.name
+                            ),
+                        ));
+                        break;
+                    }
                 }
             }
         }
@@ -2570,14 +2719,16 @@ impl Spec {
         for ps in &op.path_params {
             if let Some((_, val)) = path_values.iter().find(|(n, _)| n == &ps.name) {
                 if let Err(msg) = ps.validate_value(val) {
-                    return Err(ContractDeviation::new(
+                    deviations.push(ContractDeviation::new(
                         DeviationKind::ParamValidation,
                         400,
                         msg,
                     ));
                 }
-                if let Some(bind) = &ps.claim_bind {
-                    check_claim_binding(bind, &ps.name, val, req)?;
+                if let Some(bind) = &ps.claim_bind
+                    && let Err(d) = check_claim_binding(bind, &ps.name, val, req)
+                {
+                    deviations.push(d);
                 }
             }
         }
@@ -2585,7 +2736,7 @@ impl Spec {
         // 5. Query parameter presence, schema drift, typed validation, and ClaimBinding.
         for (qk, _) in &query_values {
             if !op.query_params.iter().any(|qp| qp.name == *qk) {
-                return Err(ContractDeviation::new(
+                deviations.push(ContractDeviation::new(
                     DeviationKind::SchemaDrift,
                     400,
                     format!("query parameter {qk:?} not in the API description"),
@@ -2596,7 +2747,7 @@ impl Spec {
             let found = query_values.iter().find(|(k, _)| k == &qp.name);
             match found {
                 None if qp.required => {
-                    return Err(ContractDeviation::new(
+                    deviations.push(ContractDeviation::new(
                         DeviationKind::ParamValidation,
                         400,
                         format!("query parameter {:?} is required", qp.name),
@@ -2604,14 +2755,16 @@ impl Spec {
                 }
                 Some((_, val)) => {
                     if let Err(msg) = qp.validate_value(val) {
-                        return Err(ContractDeviation::new(
+                        deviations.push(ContractDeviation::new(
                             DeviationKind::ParamValidation,
                             400,
                             msg,
                         ));
                     }
-                    if let Some(bind) = &qp.claim_bind {
-                        check_claim_binding(bind, &qp.name, val, req)?;
+                    if let Some(bind) = &qp.claim_bind
+                        && let Err(d) = check_claim_binding(bind, &qp.name, val, req)
+                    {
+                        deviations.push(d);
                     }
                 }
                 None => {}
@@ -2626,7 +2779,7 @@ impl Spec {
                 .find(|(k, _)| k.eq_ignore_ascii_case(&hp.name));
             match found {
                 None if hp.required => {
-                    return Err(ContractDeviation::new(
+                    deviations.push(ContractDeviation::new(
                         DeviationKind::ParamValidation,
                         400,
                         format!("header parameter {:?} is required", hp.name),
@@ -2635,74 +2788,75 @@ impl Spec {
                 Some((_, val)) => {
                     let v = val.trim();
                     if let Err(msg) = hp.validate_value(v) {
-                        return Err(ContractDeviation::new(
+                        deviations.push(ContractDeviation::new(
                             DeviationKind::ParamValidation,
                             400,
                             msg,
                         ));
                     }
-                    if let Some(bind) = &hp.claim_bind {
-                        check_claim_binding(bind, &hp.name, v, req)?;
+                    if let Some(bind) = &hp.claim_bind
+                        && let Err(d) = check_claim_binding(bind, &hp.name, v, req)
+                    {
+                        deviations.push(d);
                     }
                 }
                 None => {}
             }
         }
-        if !op.cookie_params.is_empty() {
-            let raw_cookie = req
-                .headers
+        for cp in &op.cookie_params {
+            let found = cookie_pairs
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-                .map(|(_, v)| v.as_str())
-                .unwrap_or("");
-            for cp in &op.cookie_params {
-                let found = raw_cookie.split(';').find_map(|part| {
-                    let (k, v) = part.trim().split_once('=')?;
-                    (k.trim() == cp.name).then(|| v.trim())
-                });
-                match found {
-                    None if cp.required => {
-                        return Err(ContractDeviation::new(
+                .find(|(ck, _)| *ck == cp.name)
+                .map(|(_, cv)| *cv);
+            match found {
+                None if cp.required => {
+                    deviations.push(ContractDeviation::new(
+                        DeviationKind::ParamValidation,
+                        400,
+                        format!("cookie parameter {:?} is required", cp.name),
+                    ));
+                }
+                Some(v) => {
+                    if let Err(msg) = cp.validate_value(v) {
+                        deviations.push(ContractDeviation::new(
                             DeviationKind::ParamValidation,
                             400,
-                            format!("cookie parameter {:?} is required", cp.name),
+                            msg,
                         ));
                     }
-                    Some(v) => {
-                        if let Err(msg) = cp.validate_value(v) {
-                            return Err(ContractDeviation::new(
-                                DeviationKind::ParamValidation,
-                                400,
-                                msg,
-                            ));
-                        }
-                        if let Some(bind) = &cp.claim_bind {
-                            check_claim_binding(bind, &cp.name, v, req)?;
-                        }
+                    if let Some(bind) = &cp.claim_bind
+                        && let Err(d) = check_claim_binding(bind, &cp.name, v, req)
+                    {
+                        deviations.push(d);
                     }
-                    None => {}
                 }
+                None => {}
             }
         }
 
         let mut advisories = Vec::new();
         if op.deprecated {
-            advisories.push(ContractDeviation::new(
+            let dep = ContractDeviation::new(
                 DeviationKind::DeprecatedOrZombie,
                 410,
                 format!(
                     "{} {} is marked deprecated in the API contract",
                     op.method, op.template
                 ),
-            ));
+            );
+            advisories.push(dep.clone());
+            deviations.push(dep);
         }
 
-        Ok(MatchedOperation {
-            operation: op,
-            path_values,
-            query_values,
-            advisories,
-        })
+        CheckOutcome {
+            matched: Some(MatchedOperation {
+                operation: op,
+                path_values,
+                query_values,
+                advisories,
+            }),
+            deviations,
+        }
     }
 
     fn headers_satisfy_scheme_presence(
@@ -2900,10 +3054,11 @@ impl Operation {
         })?;
 
         if let Ok(parsed) = wafi_common::json::from_slice::<Value>(body) {
-            // Check Body-vs-Path/Query parameter location conflict on ObjectSlots.
+            // Check Body-vs-Path/Query parameter location conflict case-insensitively.
             if let Some(obj) = parsed.as_object() {
                 for (pname, pval) in path_values.iter().chain(query_values.iter()) {
-                    if let Some(bval) = obj.get(pname) {
+                    if let Some((_, bval)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(pname))
+                    {
                         let bstr = match bval {
                             Value::String(s) => Some(s.clone()),
                             Value::Number(n) => Some(n.to_string()),
@@ -3039,11 +3194,40 @@ fn empty_openapi_doc(title: &str) -> Value {
     })
 }
 
+fn doc_server_base_path(doc: &Value) -> String {
+    doc["servers"][0]["url"]
+        .as_str()
+        .map(|url| {
+            let path = match url.find("://") {
+                Some(i) => url[i + 3..].find('/').map_or("", |j| &url[i + 3 + j..]),
+                None => url,
+            };
+            path.trim_end_matches('/').to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn normalize_path_for_doc(doc: &Value, raw_path: &str) -> String {
+    let base = doc_server_base_path(doc);
+    if !base.is_empty()
+        && let Some(stripped) = raw_path.strip_prefix(&base)
+        && (stripped.is_empty() || stripped.starts_with('/'))
+    {
+        return if stripped.is_empty() {
+            "/".to_string()
+        } else {
+            stripped.to_string()
+        };
+    }
+    raw_path.to_string()
+}
+
 fn merge_custom_endpoint(doc: &mut Value, ep: &CustomEndpointSpec) -> anyhow::Result<()> {
-    let (method, path, op_val) = ep.to_openapi_operation()?;
+    let (method, raw_path, op_val) = ep.to_openapi_operation()?;
     if doc["openapi"].as_str().is_none() {
         *doc = empty_openapi_doc("custom");
     }
+    let path = normalize_path_for_doc(doc, &raw_path);
     if doc.get("paths").and_then(Value::as_object).is_none() {
         doc["paths"] = json!({});
     }
@@ -3090,13 +3274,29 @@ pub struct SiteApi {
     /// Source OpenAPI 3.x JSON document backing `spec` so single-endpoint
     /// runtime upserts/deletes recompile cleanly and export back to OpenAPI.
     doc: Mutex<Option<Value>>,
+    /// Optional atomic persistence path (`<state_dir>/api-contracts/<site>.json`)
+    /// so runtime custom endpoints & contract updates survive gateway restarts.
+    persist_path: Option<PathBuf>,
     pub bola: Option<BolaTracker>,
 }
 
 impl SiteApi {
     pub fn new(config: ApiConfig) -> anyhow::Result<Self> {
-        let mut doc_opt = config.schema.as_deref().map(load_openapi_doc).transpose()?;
-        if !config.endpoints.is_empty() {
+        Self::with_persist_path(config, None)
+    }
+
+    /// Construct a [`SiteApi`] with optional durable runtime contract storage.
+    /// If `persist_path` already exists on disk, it takes precedence over
+    /// `config.schema` (preserving operator runtime edits across restarts).
+    pub fn with_persist_path(
+        config: ApiConfig,
+        persist_path: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        let mut doc_opt = match persist_path.as_deref().filter(|p| p.exists()) {
+            Some(saved) => Some(load_openapi_doc(saved)?),
+            None => config.schema.as_deref().map(load_openapi_doc).transpose()?,
+        };
+        if !config.endpoints.is_empty() && persist_path.as_deref().is_none_or(|p| !p.exists()) {
             let doc = doc_opt.get_or_insert_with(|| empty_openapi_doc("inline"));
             for ep in &config.endpoints {
                 merge_custom_endpoint(doc, ep)?;
@@ -3123,6 +3323,7 @@ impl SiteApi {
             inventory: Inventory::default(),
             spec: CurrentOption::new(compiled),
             doc: Mutex::new(doc_opt),
+            persist_path,
             bola,
         })
     }
@@ -3145,6 +3346,7 @@ impl SiteApi {
             inventory: Inventory::default(),
             spec: CurrentOption::new(Some(compiled)),
             doc: Mutex::new(Some(doc)),
+            persist_path: None,
             bola,
         })
     }
@@ -3168,8 +3370,22 @@ impl SiteApi {
             inventory: Inventory::default(),
             spec: CurrentOption::new(compiled),
             doc: Mutex::new(None),
+            persist_path: None,
             bola,
         })
+    }
+
+    fn persist_doc(&self, doc: &Value) -> anyhow::Result<()> {
+        let Some(path) = &self.persist_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let bytes = wafi_common::json::to_vec_pretty(doc)?;
+        wafi_common::util::atomic_write(path, &bytes, 0o600)
+            .with_context(|| format!("persisting API contract to {}", path.display()))
     }
 
     /// Lock-free snapshot of the currently active compiled [`Spec`].
@@ -3182,11 +3398,12 @@ impl SiteApi {
         self.doc.lock().unwrap().clone()
     }
 
-    /// Atomically validate, compile, and hot-swap the site's entire OpenAPI
-    /// 3.x contract at runtime (zero restart).
+    /// Atomically validate, compile, persist (when configured), and hot-swap
+    /// the site's entire OpenAPI 3.x contract at runtime (zero restart).
     pub fn replace_contract(&self, doc: Value) -> anyhow::Result<usize> {
         let compiled = Arc::new(Spec::compile(&doc)?);
         let count = compiled.operations().len();
+        self.persist_doc(&doc)?;
         if let Some(bola) = &self.bola {
             bola.refresh_contract_overrides(&compiled.bola_overrides())?;
         }
@@ -3196,8 +3413,7 @@ impl SiteApi {
     }
 
     /// Dynamically add or update a single custom API endpoint in the live
-    /// contract (validates & compiles before swapping, leaving prior contract
-    /// untouched on error).
+    /// contract (validates, compiles & persists before swapping).
     pub fn upsert_endpoint(&self, ep: &CustomEndpointSpec) -> anyhow::Result<usize> {
         let mut guard = self.doc.lock().unwrap();
         let mut next_doc = guard
@@ -3206,6 +3422,7 @@ impl SiteApi {
         merge_custom_endpoint(&mut next_doc, ep)?;
         let compiled = Arc::new(Spec::compile(&next_doc)?);
         let count = compiled.operations().len();
+        self.persist_doc(&next_doc)?;
         if let Some(bola) = &self.bola {
             bola.refresh_contract_overrides(&compiled.bola_overrides())?;
         }
@@ -3215,26 +3432,38 @@ impl SiteApi {
     }
 
     /// Dynamically remove an endpoint `(method, path)` from the live contract
-    /// (e.g. retiring a zombie API so subsequent requests are refused as
-    /// `UnknownEndpoint`). Returns `true` if the endpoint existed and was removed.
+    /// (supports both raw OpenAPI path keys and full paths including the
+    /// `servers[0].url` base prefix).
     pub fn remove_endpoint(&self, method: &str, path: &str) -> anyhow::Result<bool> {
         let method_low = method.trim().to_ascii_lowercase();
         let mut guard = self.doc.lock().unwrap();
         let Some(mut next_doc) = guard.clone() else {
             return Ok(false);
         };
+        let alt_path = normalize_path_for_doc(&next_doc, path);
         let removed = if let Some(paths) = next_doc.get_mut("paths").and_then(Value::as_object_mut)
         {
-            let mut found = false;
-            let mut empty_item = false;
-            if let Some(item) = paths.get_mut(path).and_then(Value::as_object_mut) {
-                found = item.remove(&method_low).is_some();
-                empty_item = !METHODS.iter().any(|m| item.contains_key(m));
+            let target_key = if paths.contains_key(path) {
+                Some(path.to_string())
+            } else if alt_path != path && paths.contains_key(&alt_path) {
+                Some(alt_path)
+            } else {
+                None
+            };
+            if let Some(key) = target_key {
+                let mut found = false;
+                let mut empty_item = false;
+                if let Some(item) = paths.get_mut(&key).and_then(Value::as_object_mut) {
+                    found = item.remove(&method_low).is_some();
+                    empty_item = !METHODS.iter().any(|m| item.contains_key(m));
+                }
+                if found && empty_item {
+                    paths.remove(&key);
+                }
+                found
+            } else {
+                false
             }
-            if found && empty_item {
-                paths.remove(path);
-            }
-            found
         } else {
             false
         };
@@ -3242,6 +3471,7 @@ impl SiteApi {
             return Ok(false);
         }
         let compiled = Arc::new(Spec::compile(&next_doc)?);
+        self.persist_doc(&next_doc)?;
         if let Some(bola) = &self.bola {
             bola.refresh_contract_overrides(&compiled.bola_overrides())?;
         }

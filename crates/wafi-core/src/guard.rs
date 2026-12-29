@@ -445,6 +445,11 @@ where
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     let response = next(req).await;
+    let resp_ct = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     record_post_response(
         &gw.app,
         ip,
@@ -455,6 +460,7 @@ where
         &method,
         &path,
         response.status().as_u16(),
+        resp_ct.as_deref(),
     );
     response
 }
@@ -684,6 +690,11 @@ async fn guarded_direct_slow(
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     let app = gw.app.clone();
     let response = crate::sites::dispatch_direct(gw, peer, peer_ip, site, ctx, policy, req).await;
+    let resp_ct = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     record_post_response(
         &app,
         ip,
@@ -694,6 +705,7 @@ async fn guarded_direct_slow(
         &method,
         &path,
         response.status().as_u16(),
+        resp_ct.as_deref(),
     );
     response
 }
@@ -728,9 +740,7 @@ fn capture_api_request_meta(
             if crate::api::is_notable_api_header(&kl) && notable_headers.len() < 16 {
                 notable_headers.push(kl.clone());
             }
-            if headers.len() < 32 {
-                headers.push((kl, vs.to_string()));
-            }
+            headers.push((kl, vs.to_string()));
         }
     }
     let principal_id = req
@@ -778,14 +788,20 @@ fn record_post_response(
     method: &wafi_http_types::Method,
     path: &str,
     status: u16,
+    response_content_type: Option<&str>,
 ) {
     if let (Some(api), Some(meta)) = (track_api, seen) {
         let now = crate::security::state::now();
-        let authenticated = meta.principal_id.is_some()
-            || meta
-                .headers
-                .iter()
-                .any(|(k, v)| k == "authorization" && !v.trim().is_empty());
+        // Consistent single definition of "authenticated" (security-practices.md §1.2):
+        // when `require_verified_principal` is enabled, never trust raw client headers.
+        let authenticated = if api.config.require_verified_principal {
+            meta.principal_id.is_some()
+        } else {
+            meta.principal_id.is_some()
+                || meta.headers.iter().any(|(k, v)| {
+                    (k == "authorization" || k == "x-api-key") && !v.trim().is_empty()
+                })
+        };
         if api.config.discover
             && let Some(regression) = api.inventory.record_detailed(
                 api.config.max_endpoints,
@@ -817,6 +833,30 @@ fn record_post_response(
                     )
                     .await;
             });
+        }
+        // Zero-buffering response status & Content-Type contract check.
+        if let Some(op) = &meta.matched_op {
+            let resp_devs = op.check_response_contract(status, response_content_type, None);
+            for dev in resp_devs {
+                if api.config.action_for(dev.kind) != crate::api::PolicyAction::Ignore {
+                    let security = app.security.clone();
+                    let site_owned = site_name.to_string();
+                    let method_owned = method.as_str().to_string();
+                    let path_owned = path.to_string();
+                    tokio::spawn(async move {
+                        security
+                            .record_api_deviation(
+                                &site_owned,
+                                ip,
+                                &method_owned,
+                                &path_owned,
+                                status,
+                                dev,
+                            )
+                            .await;
+                    });
+                }
+            }
         }
         if let Some(bola) = &api.bola {
             if let Some(op) = &meta.matched_op
@@ -1254,134 +1294,103 @@ async fn guarded_inner(
     if let (Decision::Pass { .. }, Some(api_ref)) = (&decision, api.as_ref()) {
         let path = normalize_path(req.uri().path());
         let query = req.uri().query().unwrap_or("").to_string();
-        let principal_id = req
+        let (principal_id, principal_scopes, principal_claims) = req
             .extensions()
             .get::<crate::ext::Principal>()
-            .map(|p| p.id.clone());
-        let mut req_headers: Vec<(String, String)> = Vec::new();
+            .map(|p| (Some(p.id.clone()), p.scopes.clone(), p.claims.clone()))
+            .unwrap_or_default();
+        // Never cap below the HTTP server's header framing limit so attackers
+        // cannot hide headers/cookies behind 32 dummy headers.
+        let mut req_headers: Vec<(String, String)> = Vec::with_capacity(req.headers().len());
         for (k, v) in req.headers() {
-            if let Ok(vs) = v.to_str()
-                && req_headers.len() < 32
-            {
+            if let Ok(vs) = v.to_str() {
                 req_headers.push((k.as_str().to_ascii_lowercase(), vs.to_string()));
             }
         }
         let mut matched_op_for_bola: Option<Arc<crate::api::Operation>> = None;
 
         if let Some(spec) = api_ref.current_spec() {
-            let empty_claims = std::collections::BTreeMap::new();
             let creq = crate::api::ContractRequest {
                 method: req.method().as_str(),
                 path: &path,
                 query: &query,
                 headers: &req_headers,
                 principal_id: principal_id.as_deref(),
-                principal_scopes: &[],
-                claims: &empty_claims,
+                principal_scopes: &principal_scopes,
+                claims: &principal_claims,
                 require_verified_principal: api_ref.config.require_verified_principal,
             };
-            match spec.check_request(&creq) {
-                Ok(matched) => {
-                    for advisory in &matched.advisories {
-                        let act = api_ref.config.action_for(advisory.kind);
-                        if act != crate::api::PolicyAction::Ignore {
-                            ensure_request_id(&mut ctx);
-                            let block = act == crate::api::PolicyAction::Block;
-                            let event = SecurityEvent::new(
-                                &ctx,
-                                req.method().as_str(),
-                                req.uri(),
-                                req.headers(),
-                                if block { "block" } else { "detect" },
-                                "api",
-                                if block { advisory.status } else { 0 },
-                            )
-                            .rule(advisory.kind.as_str())
-                            .detail(advisory.reason.clone());
-                            app.security.refused(event, ip, false).await;
-                            if block {
-                                let status = StatusCode::from_u16(advisory.status)
-                                    .unwrap_or(StatusCode::GONE);
-                                let body = wafi_http::router::Json(wafi_common::json!({
-                                    "error": "request violates the API contract",
-                                    "kind": advisory.kind.as_str(),
-                                    "detail": advisory.reason,
-                                }));
-                                let response = refused(
-                                    gw,
-                                    handler,
-                                    &ctx,
-                                    &req,
-                                    (status, body).into_response(),
-                                    "api",
-                                    None,
-                                    None,
-                                    started,
-                                );
-                                return Err(as_grpc(
-                                    grpc,
-                                    response,
-                                    "request violates the API contract",
-                                ));
-                            }
-                        }
-                    }
-                    matched_op_for_bola = Some(Arc::clone(&matched.operation));
-                    req.extensions_mut().insert(crate::api::ApiOperation {
-                        operation: matched.operation,
-                        path_values: matched.path_values,
-                        query_values: matched.query_values,
-                    });
+            let outcome = spec.evaluate_request(&creq);
+            // Process ALL collected deviations without short-circuiting detect-only
+            // items: block on the first `PolicyAction::Block`, audit all `Detect`s,
+            // and keep `ApiOperation` attached whenever the request is not refused.
+            let mut blocking_dev: Option<crate::api::ContractDeviation> = None;
+            for dev in outcome.deviations {
+                let act = api_ref.config.action_for(dev.kind);
+                if act == crate::api::PolicyAction::Ignore {
+                    continue;
                 }
-                Err(violation) => {
-                    let act = api_ref.config.action_for(violation.kind);
-                    if act != crate::api::PolicyAction::Ignore {
-                        ensure_request_id(&mut ctx);
-                        let block = act == crate::api::PolicyAction::Block;
-                        let source = if violation.signal == "bola_suspect" {
-                            "api_bola"
-                        } else {
-                            "api"
-                        };
-                        let event = SecurityEvent::new(
-                            &ctx,
-                            req.method().as_str(),
-                            req.uri(),
-                            req.headers(),
-                            if block { "block" } else { "detect" },
-                            source,
-                            if block { violation.status } else { 0 },
-                        )
-                        .rule(violation.kind.as_str())
-                        .detail(violation.reason.clone());
-                        app.security.refused(event, ip, false).await;
-                        if block {
-                            let status = StatusCode::from_u16(violation.status)
-                                .unwrap_or(StatusCode::BAD_REQUEST);
-                            let body = wafi_http::router::Json(wafi_common::json!({
-                                "error": "request not in the API description",
-                                "kind": violation.kind.as_str(),
-                                "detail": violation.reason,
-                            }));
-                            let response = refused(
-                                gw,
-                                handler,
-                                &ctx,
-                                &req,
-                                (status, body).into_response(),
-                                source,
-                                None,
-                                None,
-                                started,
-                            );
-                            return Err(as_grpc(
-                                grpc,
-                                response,
-                                "request not in the API description",
-                            ));
-                        }
-                    }
+                ensure_request_id(&mut ctx);
+                let block = act == crate::api::PolicyAction::Block;
+                let source = if dev.signal == "bola_suspect" {
+                    "api_bola"
+                } else {
+                    "api"
+                };
+                let event = SecurityEvent::new(
+                    &ctx,
+                    req.method().as_str(),
+                    req.uri(),
+                    req.headers(),
+                    if block { "block" } else { "detect" },
+                    source,
+                    if block { dev.status } else { 0 },
+                )
+                .rule(dev.kind.as_str())
+                .detail(dev.reason.clone());
+                app.security.refused(event, ip, false).await;
+                if block && blocking_dev.is_none() {
+                    blocking_dev = Some(dev);
+                    break;
                 }
+            }
+            if let Some(violation) = blocking_dev {
+                let source = if violation.signal == "bola_suspect" {
+                    "api_bola"
+                } else {
+                    "api"
+                };
+                let status =
+                    StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST);
+                let body = wafi_http::router::Json(wafi_common::json!({
+                    "error": "request not in the API description",
+                    "kind": violation.kind.as_str(),
+                    "detail": violation.reason,
+                }));
+                let response = refused(
+                    gw,
+                    handler,
+                    &ctx,
+                    &req,
+                    (status, body).into_response(),
+                    source,
+                    None,
+                    None,
+                    started,
+                );
+                return Err(as_grpc(
+                    grpc,
+                    response,
+                    "request not in the API description",
+                ));
+            }
+            if let Some(matched) = outcome.matched {
+                matched_op_for_bola = Some(Arc::clone(&matched.operation));
+                req.extensions_mut().insert(crate::api::ApiOperation {
+                    operation: matched.operation,
+                    path_values: matched.path_values,
+                    query_values: matched.query_values,
+                });
             }
         }
 

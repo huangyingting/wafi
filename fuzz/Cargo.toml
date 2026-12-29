@@ -329,3 +329,10 @@ path = "fuzz_targets/response_detect.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "api_contract"
+path = "fuzz_targets/api_contract.rs"
+test = false
+doc = false
+bench = false
