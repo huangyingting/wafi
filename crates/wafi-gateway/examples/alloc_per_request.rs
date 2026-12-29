@@ -137,17 +137,44 @@ fn upstream() -> u16 {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
-            std::thread::spawn(move || {
-                let mut buf = vec![0u8; 1 << 20];
-                while read_message(&mut stream, &mut buf) {
-                    if stream.write_all(response).is_err() {
-                        return;
+            std::thread::Builder::new()
+                .name("upstream".into())
+                .spawn(move || {
+                    let mut buf = vec![0u8; 1 << 20];
+                    while read_message(&mut stream, &mut buf) {
+                        if stream.write_all(response).is_err() {
+                            return;
+                        }
                     }
-                }
-            });
+                })
+                .unwrap();
         }
     });
     port
+}
+
+/// Each thread's name and CPU time (user, system), in clock ticks of
+/// `/proc` (USER_HZ: 100 on Linux), for `CPU_STATS=1`.
+fn thread_cpu() -> Vec<(String, u64, u64)> {
+    let mut threads = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        let dir = task.unwrap().path();
+        let name = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
+        let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else {
+            continue;
+        };
+        // The fields after the name, which is in parentheses: utime and
+        // stime are the 14th and 15th of the line.
+        let rest = &stat[stat.rfind(')').unwrap() + 2..];
+        let fields: Vec<u64> = rest
+            .split(' ')
+            .skip(11)
+            .take(2)
+            .map(|f| f.parse().unwrap())
+            .collect();
+        threads.push((name.trim().to_string(), fields[0], fields[1]));
+    }
+    threads
 }
 
 fn repo(path: &str) -> PathBuf {
@@ -254,37 +281,40 @@ fn main() {
     }
 
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async move {
-            let app = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
-            if tls {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                listener.set_nonblocking(true).unwrap();
+    let gateway = std::thread::Builder::new().name("gateway".into());
+    gateway
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let app = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+                if tls {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    listener.set_nonblocking(true).unwrap();
+                    addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                    let setup = wafi_core::edge::tls_config(&app.app).unwrap();
+                    let (_stop, stop) = tokio::sync::watch::channel(false);
+                    wafi_core::edge::serve_public(
+                        app.app.clone(),
+                        wafi_core::public_service(app),
+                        listener,
+                        setup,
+                        stop,
+                    )
+                    .await
+                    .unwrap();
+                    return;
+                }
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 addr_tx.send(listener.local_addr().unwrap()).unwrap();
-                let setup = wafi_core::edge::tls_config(&app.app).unwrap();
-                let (_stop, stop) = tokio::sync::watch::channel(false);
-                wafi_core::edge::serve_public(
-                    app.app.clone(),
-                    wafi_core::public_service(app),
-                    listener,
-                    setup,
-                    stop,
-                )
-                .await
-                .unwrap();
-                return;
-            }
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            addr_tx.send(listener.local_addr().unwrap()).unwrap();
-            wafi_http::router::serve(listener, public_router(app))
-                .await
-                .unwrap();
-        });
-    });
+                wafi_http::router::serve(listener, public_router(app))
+                    .await
+                    .unwrap();
+            });
+        })
+        .unwrap();
     let addr = addr_rx.recv().unwrap();
 
     let client_config = tls.then(|| {
@@ -348,9 +378,35 @@ fn main() {
     // Warm up: pools, caches, the first upstream connection (WARMUP, 2,000).
     send(std::env::var("WARMUP").map_or(2_000, |n| n.parse().unwrap()));
     let (a0, b0) = (ALLOCS.load(Relaxed), BYTES.load(Relaxed));
+    let cpu0 = thread_cpu();
     let started = std::time::Instant::now();
     send(requests);
     let elapsed = started.elapsed();
+    if std::env::var_os("CPU_STATS").is_some() {
+        // CPU time per request of each thread (by name) over the timed
+        // requests: with instructions per request from callgrind, the
+        // instructions per cycle at a known clock.
+        let by_name = |threads: Vec<(String, u64, u64)>| {
+            let mut sums = std::collections::BTreeMap::<String, (u64, u64)>::new();
+            for (name, user, system) in threads {
+                let e = sums.entry(name).or_default();
+                e.0 += user;
+                e.1 += system;
+            }
+            sums
+        };
+        let before = by_name(cpu0);
+        for (name, (user, system)) in by_name(thread_cpu()) {
+            let (u0, s0) = before.get(&name).copied().unwrap_or_default();
+            let (user, system) = (user.saturating_sub(u0), system.saturating_sub(s0));
+            let per = |ticks: u64| ticks as f64 * 1e4 / requests as f64;
+            println!(
+                "cpu {name}: user {:.2} µs, system {:.2} µs per request",
+                per(user),
+                per(system)
+            );
+        }
+    }
     let (allocs, bytes) = (ALLOCS.load(Relaxed) - a0, BYTES.load(Relaxed) - b0);
     println!(
         "{mode}: {requests} requests, {:.1} allocations and {:.0} bytes allocated per request, {:.1} µs per request (one connection, wall)",
