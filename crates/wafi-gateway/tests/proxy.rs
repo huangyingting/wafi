@@ -58,6 +58,11 @@ struct Gateway {
 }
 
 async fn spawn_gateway(lockout_failures: u32) -> Gateway {
+    spawn_gateway_coalescing(lockout_failures, 0).await
+}
+
+/// A gateway whose streamed completions coalesce writes over `coalesce_ms`.
+async fn spawn_gateway_coalescing(lockout_failures: u32, coalesce_ms: u64) -> Gateway {
     let (entry, secret) = new_key("test", 10_000, 10_000_000, 64, None);
     let keys = KeyStore::from_entries(vec![entry]);
     let config = Config {
@@ -95,6 +100,7 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
         llm: LlmConfig {
             max_concurrent_requests: 128,
             max_attempts: 2,
+            stream_coalesce_ms: coalesce_ms,
             request_limits: RequestLimits::default(),
             ..Default::default()
         },
@@ -553,12 +559,18 @@ async fn spawn_faulty_stream(stall: bool) -> SocketAddr {
 }
 
 /// A stream the backend stops feeding (silent past the idle timeout) or
-/// breaks ends with an error event naming why, and frees the node's slot.
+/// breaks ends with an error event naming why, and frees the node's slot;
+/// with writes coalesced too.
 #[tokio::test]
 async fn a_stream_the_backend_stops_feeding_ends_with_an_error_event() {
-    for (stall, code) in [(true, "timeout"), (false, "upstream_error")] {
+    for (stall, code, coalesce_ms) in [
+        (true, "timeout", 0),
+        (false, "upstream_error", 0),
+        (true, "timeout", 100),
+        (false, "upstream_error", 100),
+    ] {
         let addr = spawn_faulty_stream(stall).await;
-        let gw = spawn_gateway(20).await;
+        let gw = spawn_gateway_coalescing(20, coalesce_ms).await;
         gw.put_nodes(1, vec![node("a", addr, "m", RouteState::Ready)])
             .await;
         let resp = gw
@@ -574,5 +586,95 @@ async fn a_stream_the_backend_stops_feeding_ends_with_an_error_event() {
             "{code}: {body}"
         );
         assert_eq!(gw.llm.nodes.nodes()[0].inflight(), 0, "{code}");
+    }
+}
+
+/// The chunks of a streamed answer as they reach the client, each with when
+/// it arrived (since the request was sent).
+async fn timed_chunks(gw: &Gateway, body: Value) -> Vec<(Duration, String)> {
+    let start = std::time::Instant::now();
+    let resp = gw.chat(body).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut chunks = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        chunks.push((start.elapsed(), text));
+    }
+    chunks
+}
+
+/// Coalesced writes carry whole events, every one, in order: the SSE event
+/// boundaries are the backend's, only fewer writes carry them.
+#[tokio::test]
+async fn coalesced_stream_keeps_every_event_whole_and_in_order() {
+    let (addr, _) = spawn_mock("n1", "m", 1000).await;
+    let gw = spawn_gateway_coalescing(20, 50).await;
+    gw.put_nodes(1, vec![node("n1", addr, "m", RouteState::Ready)])
+        .await;
+    let chunks = timed_chunks(
+        &gw,
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 40}),
+    )
+    .await;
+    // 40 tokens a millisecond apart, in 50 ms windows: a few writes.
+    assert!(chunks.len() < 10, "{} writes", chunks.len());
+    let text: String = chunks.iter().map(|(_, t)| t.as_str()).collect();
+    let events: Vec<&str> = text.split_terminator("\n\n").collect();
+    assert_eq!(events.last(), Some(&"data: [DONE]"), "{text}");
+    for (i, event) in events[..events.len() - 1].iter().enumerate() {
+        assert!(event.starts_with("data: {"), "{event}");
+        let json: Value = json::from_str(&event["data: ".len()..]).unwrap();
+        assert_eq!(
+            json["choices"][0]["delta"]["content"],
+            format!("n1-t{i} "),
+            "{text}"
+        );
+    }
+    assert_eq!(events.len(), 41, "{text}");
+}
+
+/// The first token is never held for the window, nor is a token after a
+/// spell longer than it; tokens closer together wait at most the window.
+#[tokio::test]
+async fn coalescing_does_not_hold_the_first_token_or_a_slow_stream() {
+    // 20 ms to the first token, then one every 20 ms; a 100 ms window.
+    let (addr, _) = spawn_mock("n1", "m", 50).await;
+    let gw = spawn_gateway_coalescing(20, 100).await;
+    gw.put_nodes(1, vec![node("n1", addr, "m", RouteState::Ready)])
+        .await;
+    let chunks = timed_chunks(
+        &gw,
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 3}),
+    )
+    .await;
+    // The first token went alone, at once; the other two (and the end)
+    // waited for the window after it and went together.
+    assert_eq!(chunks[0].1.matches("n1-t").count(), 1, "{chunks:?}");
+    assert!(chunks[0].1.contains("n1-t0 "), "{chunks:?}");
+    assert!(
+        chunks[1].1.contains("n1-t1 ") && chunks[1].1.contains("n1-t2 "),
+        "{chunks:?}"
+    );
+    let held = chunks[1].0 - chunks[0].0;
+    assert!(held >= Duration::from_millis(90), "{held:?}");
+
+    // One token every 200 ms, slower than the window: each goes alone.
+    let (addr, _) = spawn_mock("n2", "m", 5).await;
+    let gw = spawn_gateway_coalescing(20, 100).await;
+    gw.put_nodes(1, vec![node("n2", addr, "m", RouteState::Ready)])
+        .await;
+    let chunks = timed_chunks(
+        &gw,
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 3}),
+    )
+    .await;
+    for i in 0..3 {
+        assert!(
+            chunks
+                .iter()
+                .any(|(_, c)| c.matches("n2-t").count() == 1 && c.contains(&format!("n2-t{i} "))),
+            "token {i} not alone: {chunks:?}"
+        );
     }
 }

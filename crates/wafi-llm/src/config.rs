@@ -13,6 +13,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "node_table_file",
     "max_concurrent_requests",
     "max_attempts",
+    "stream_coalesce_ms",
     "request_limits",
     "models",
     "providers",
@@ -33,6 +34,13 @@ pub struct LlmConfig {
     /// Backends tried per request (only before any byte reaches the client).
     #[serde(default = "default_max_attempts")]
     pub max_attempts: usize,
+    /// A streamed completion's events that arrive within this many
+    /// milliseconds of its last write to the client wait for the window's
+    /// end and go out together: one read, TLS record and write for several
+    /// tokens. The first token, and one after a quieter spell, go at once;
+    /// none waits longer than the window. 0 writes every read at once.
+    #[serde(default = "default_stream_coalesce_ms")]
+    pub stream_coalesce_ms: u64,
     #[serde(default)]
     pub request_limits: RequestLimits,
     /// Public model names and where requests for them go. Without models,
@@ -55,6 +63,7 @@ impl Default for LlmConfig {
             node_table_file: None,
             max_concurrent_requests: default_max_concurrent(),
             max_attempts: default_max_attempts(),
+            stream_coalesce_ms: default_stream_coalesce_ms(),
             request_limits: RequestLimits::default(),
             models: Vec::new(),
             providers: Vec::new(),
@@ -66,6 +75,10 @@ impl Default for LlmConfig {
 impl LlmConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(self.max_attempts >= 1, "max_attempts must be at least 1");
+        ensure!(
+            self.stream_coalesce_ms <= MAX_STREAM_COALESCE_MS,
+            "stream_coalesce_ms must be at most {MAX_STREAM_COALESCE_MS}"
+        );
         let providers: HashSet<&str> = self.providers.iter().map(|p| p.name.as_str()).collect();
         ensure!(
             providers.len() == self.providers.len(),
@@ -233,4 +246,11 @@ fn default_max_concurrent() -> usize {
 
 fn default_max_attempts() -> usize {
     3
+}
+
+/// The longest coalescing window allowed: beyond it a stream stutters.
+pub const MAX_STREAM_COALESCE_MS: u64 = 100;
+
+fn default_stream_coalesce_ms() -> u64 {
+    0
 }

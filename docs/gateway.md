@@ -1044,6 +1044,18 @@ client: no capacity, connection failure, timeout, 5xx or 429. If every target
 is rate limited the client gets 429; otherwise 502/503 with `Retry-After`.
 Without `[[models]]`, every pool is published under its own name.
 
+Streamed completions go out as they arrive: whatever events the backend has
+sent by the time the client's connection can take more go in one write. The
+top-level `stream_coalesce_ms` (0, the default; at most 100) sets a window:
+events that arrive within it after a write wait for its end and go out
+together, one read, TLS record and system call for several tokens. The
+first token, and any after a spell longer than the window, go at once; no
+token waits longer than the window; the events and their boundaries are
+the backend's. A window pays only when it spans two or more token gaps: at
+150 tokens a second per stream, 20 ms cut the gateway's CPU a token by a
+quarter at 1,000 streams (21 against 28 µs; TTFT p99 no worse) and added
+about 10 ms to the token-gap p99; 10 ms gained nothing (docs/evaluation.md, L1).
+
 ## Security policy
 
 `[security]` in gateway.toml points at the policy and where state and the

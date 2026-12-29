@@ -307,7 +307,7 @@ failing.
 | O1 reload under load, O3 start-up | `ops.sh`, `startpoll.py` | done (Envoy and Caddy: no reload path in the bench setup). Start-up is timed from the moment `bench-proxy` starts the engine (`/run/bench-proxy.started`) to the first answered `GET /1k` over TLS, polled every 5 ms on the proxy; reload records the reload command's own time beside the error count. |
 | O2 rule update under load | `ruleupdate.sh` (wafi and nginx; a rule added and the engine reloaded) | done |
 | O4 one-hour soak | `soak.sh` (asked for by name: `all.sh soak`; wafi and nginx) | done |
-| L1 LLM streaming | `llm.sh`, `llm.py` (`UNIQUE=1`: a different prompt each time) | done |
+| L1 LLM streaming | `llm.sh`, `llm.py` (`UNIQUE=1`: a different prompt each time; `MOCKS` mock instances; `LLM_KEYS`) | done |
 | L2 prompt classifier | `classifier.sh` (wafi-guard's `latency` example, then `llm.sh` with the classifier on) | done |
 | C5 WebSocket | `websocket.sh` (Autobahn's Docker image on the client; gorilla/websocket's echo server on the backend, :9001; the `-ws` variants made on the proxy) | done |
 | C6 HTTP/3 | `h3spec.sh` (the `-h3` variants made on the proxy) | done |
@@ -1134,6 +1134,54 @@ minutes, rose to 83 MiB in minutes 11–12, then stayed between 79 and 84 MiB
 for the rest of the hour: a step, not a leak. The errors are socket
 errors and non-2xx/3xx answers together, at similar rates for both; this
 run did not tell them apart (soak.sh now records each).
+
+### L1 harness and stream write coalescing (2026-12-29, rig 3: Xeon 8370C, 4 vCPU)
+
+The harness (issue #121). At 4,000 streams the direct path had failed
+862,152 times: one wafi-http server (the mock) takes at most 4,096
+connections and resets the rest (227,452 resets counted in a rerun). llm.sh
+now runs `MOCKS` (2) mock instances, on ports 8000 and up, the gateway's
+pool lists them and the direct clients spread over them: 1 failure at 4,000.
+llm.py reads with an asyncio protocol (one callback a read) instead of
+awaiting each line, about half the client's user CPU; failures are counted by
+cause (`errors`), a dead mock is restarted (and said so) before the next run,
+the mock is listening before a run starts, and a gateway row carries
+`cpu_us_per_token`. Even so the rig's 16-vCPU Python client and 8-vCPU mock
+carry only about 1,500 streams at 200 tokens a second (each token a packet,
+mostly kernel time): a direct row's `rig_rate`, its completions a stream
+against the first direct row's, was 0.95 at 1,000, 0.78–0.87 at 2,000 and
+0.49 at 4,000 (`rig_saturated` below 0.9). Rows past that measure the rig;
+the default steps are now 100, 1,000 and 2,000. The gateway's own limit is
+below it: 4 cores busy at about 1,000 streams.
+
+Where a token's CPU goes (perf at 1,000 streams, 28 µs a token): 66% kernel
+(each token a packet in from the backend, an ACK back, a TLS record and a
+packet out to the client, and conntrack on both), 30% the gateway.
+
+`stream_coalesce_ms` (docs/gateway.md), base `1a45c53` against the change
+with a 20 ms window, alternated on rig 3, gateway path (the mock's tokens are
+6.7 ms apart):
+
+| Streams | Build | CPU | µs a token | TTFT p50 / p99 | Gap p50 / p99 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 100 | base (3 runs) | 0.54–0.64 | 38–44 | 52 / 55–57 | 6.3 / 7.5–7.9 ms |
+| 100 | 20 ms window (2) | 0.42–0.47 | 30–34 | 52 / 56 | 0 / 22 ms |
+| 1,000 | base (3) | 3.65–3.96 | 26–29 | 55–62 / 72–79 | 6.4 / 11–15 ms |
+| 1,000 | 20 ms window (2) | 2.76–2.92 | 20–21 | 53 / 62–71 | 0 / 23–24 ms |
+| 2,000 (rig saturated) | base (2) | 3.94–4.0 | 17–18 | 110–128 / 151–169 | 0 / 47–65 ms |
+| 2,000 (rig saturated) | 20 ms window (2) | 3.93–4.0 | 17 | 92–94 / 141–164 | 0 / 57–62 ms |
+
+- A window pays only when it spans two or more token gaps. 10 ms (1.5 gaps)
+  cut nothing (3.62 cores, 26 µs a token) and delayed most tokens to the
+  window's end.
+- The first version read the backend while holding output, so each token
+  still woke the stream: 20 ms then saved 15% (23.5 µs) with a worse TTFT
+  p99 (103 ms). Reading the backend without registering for wake-ups while
+  output is in hand (the window's timer wakes the stream) made it 25%.
+- Saturated, the gateway already coalesces (the events that arrived while it
+  was busy go in one write): 17 µs a token with or without a window.
+- The default stays 0: a window trades token cadence (gap p99 +10 ms) for
+  CPU, and only pays for streams faster than half the window.
 
 ### LLM gateway results (2026-12-27, rig 5: Xeon 8370C, 4 vCPU)
 
