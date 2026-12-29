@@ -9,10 +9,11 @@
 # `websocket` inspection in the site's policy (the site named bench.test,
 # which the client connects to), limits raised out of the way:
 # 16 MiB messages, binary allowed; permessage-deflate is agreed with the
-# client and its messages inflated for inspection, so the compression
-# cases, 12.* and 13.*, run there too). wafi-wsid is wafi-wsil with the WAF
-# in detect mode: every message still inflated and judged, the verdicts
-# only logged, so that what is left is the protocol's.
+# client and its messages inflated for inspection). wafi-wsid is wafi-wsil
+# with the WAF in detect mode: every message still inflated and judged, the
+# verdicts only logged, so that what is left is the protocol's; the
+# compression cases, 12.* and 13.*, run there (in block mode CRS refuses
+# their random payloads, and each case waits out Autobahn's timeout).
 #
 #   [RIG=7] [OUT=dir] websocket.sh [engine...]
 #     (default: wafi-ws wafi-wsi wafi-wsil wafi-wsid nginx-ws haproxy-ws envoy-ws caddy-ws)
@@ -97,9 +98,16 @@ mkdir -p "$OUT/websocket"
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"
   sleep 2
-  spec=$(jq -n --arg url "wss://bench.test:443/f" --arg agent "$engine" \
+  # With the WAF blocking (wafi-wsi, wafi-wsil), the compression cases'
+  # random payloads are judged attacks (CRS 932370) and each such case
+  # waits out Autobahn's timeout (60-480 s, about 2 h a variant): they are
+  # left to wafi-wsid, which runs them with every message still inflated
+  # and judged, in detect mode.
+  extra='[]'
+  case $engine in wafi-wsi | wafi-wsil) extra='["12.*", "13.*"]' ;; esac
+  spec=$(jq -n --arg url "wss://bench.test:443/f" --arg agent "$engine" --argjson extra "$extra" \
     '{outdir: "/ab/reports", servers: [{agent: $agent, url: $url}], cases: ["*"],
-      "exclude-cases": ["9.3.*", "9.4.*", "9.5.*", "9.6.*", "9.7.*", "9.8.*"], "exclude-agent-cases": {}}')
+      "exclude-cases": (["9.3.*", "9.4.*", "9.5.*", "9.6.*", "9.7.*", "9.8.*"] + $extra), "exclude-agent-cases": {}}')
   printf -v run_cmd 'rm -rf ab && mkdir -p ab && printf %%s %q > ab/spec.json && sudo docker run --rm --net=host --add-host bench.test:%q -v "$PWD/ab:/ab" %q wstest -m fuzzingclient -s /ab/spec.json > ab/run.log 2>&1; sudo chown -R "$USER" ab' \
     "$spec" "$TARGET" "$IMAGE"
   ssh -n "$CLIENT" "$run_cmd"

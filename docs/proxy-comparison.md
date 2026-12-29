@@ -1,13 +1,103 @@
 # WaFi against nginx, HAProxy, Envoy and Caddy
 
-Results of the full evaluation of 2026-12-28 (first) and of the proxy and
-WAF comparison of 2026-12-27, and why the numbers come out as they do. The
-evaluation's design and every scenario: [evaluation.md](evaluation.md). How to repeat every test: [proxy-benchmark.md](proxy-benchmark.md).
-The WAF engine on its own, against libmodsecurity and Coraza: [waf-comparison.md](waf-comparison.md).
+Results of the full evaluations of 2026-12-29 (latest) and 2026-12-28,
+and of the proxy and WAF comparison of 2026-12-27, and why the numbers come
+out as they do. The evaluation's design and every scenario:
+[evaluation.md](evaluation.md). How to repeat every test:
+[proxy-benchmark.md](proxy-benchmark.md). The WAF engine on its own,
+against libmodsecurity and Coraza: [waf-comparison.md](waf-comparison.md).
 
-The builds measured here (`b432894` and earlier) predate WaFi's own HTTP
-types and HTTP/3, the compute pool and wafi-inspect, and the security
-fixes merged since; a re-run from `main` replaces these tables.
+## The evaluation of 2026-12-29 (security/review `53cf06c`)
+
+wafi-gateway built from `security/review` at `53cf06c`. That is the
+12-28 build plus:
+- WaFi's own HTTP types and HTTP/3;
+- the compute pool and wafi-inspect;
+- the WAF value-cache and allocation work (#134);
+- TLS on rustls's unbuffered API (#120);
+- the security VM's fixes through Pass-38.
+
+The run: 28 scenarios on 4 leased rigs (Xeon 8370C, proxy D4s_v5;
+nginx calibration 83,148–95,286 req/s), 02:59–05:14 UTC, each scenario
+running every engine on one rig. The run was taken over at 04:51: rig 2's
+last five scenarios were spread over the rigs that had finished
+(docs/build-and-rigs.md). All 28 scenarios are ok. Results:
+`~/wafi-work/reports/eval/sr-53cf06c/`, with `compare-clean.md` holding
+every WaFi row against 12-28's.
+
+Scorecard tally (WaFi within 5% of the best counts as a tie), 12-28 → 12-29:
+
+| axis | WaFi leads | ties | trails |
+| --- | ---: | ---: | ---: |
+| performance | 19 → **21** | 8 → 10 | 5 → **1** |
+| WAF efficacy (same CRS everywhere) | 2 → 2 | 50 → 76 | 5 → 6 |
+| protocol correctness | 4 → 4 | 9 → 9 | 0 → 0 |
+| operations | 4 → **6** | 2 → 2 | 4 → **2** |
+| resilience | 8 → **13** | 12 → 14 | 11 → **4** |
+
+The WAF rows grew in number (more datasets were scored) and detection is
+unchanged: BlazeHTTP 78.27% at PL1, 1,506 false positives per 10,000.
+
+**What changed, confirmed end to end:**
+
+| Scenario | 12-28 | 12-29 | nginx (12-29) |
+| --- | ---: | ---: | ---: |
+| P5 KiB per idle TLS connection, 10k / 50k / 100k | 17.2 / 16.8 / 16.7 | **8.6 / 8.2 / 8.2** | 16.1 / 15.0 / 14.9 |
+| O3 start-up, plain (s) | 0.048 | **0.026** | 0.034 |
+| O1 reload command, plain / with the WAF (s) | 0.888 / 0.898 | 0.743 / **0.692** | **0.691** / 0.817 |
+| C6 h3spec cases failed | 18 | **1** | – (HAProxy 26) |
+| R5 upstream black-holed: requests failed | 3.5% | **0%** | 1.3% |
+| R5 upstream flapping: requests failed | 100% | **2.6%** (they wait for it, p99 10.9 s, as HAProxy) | 100% |
+| WAF CPU per request, HTTP/2 mix at 17.7k–27.7k req/s (µs) | 160–174 | **160–168** (−4 to −7%, on the slowest rig) | – |
+| C5 WebSocket, every message inflated and judged (detect mode) | 216 cases skipped (no compression) | **472 of 475 pass** | 472 |
+
+**What looks worse in the tables but is not:**
+- **SLO capacity, plain proxy: 58,196 → 46,557 req/s.** The SLO ladder
+  steps by 25%, and this rig ran slower: HAProxy fell by the same step,
+  and nginx was on it already. At 46,557 req/s WaFi's CPU per request is
+  6% below nginx's (64.2 against 68.2 µs), the same margin as on 12-28
+  (59.7 against 62.8). The HTTP/2 capacity (72,745 → 58,196) is the same
+  story on the slowest rig: HAProxy failed that step too, and WaFi's CPU
+  per request is unchanged (42.3 against 42.1 µs).
+- **P4 CPU per full TLS handshake at 64 clients: 406 → 595 µs.** Not
+  reproducible. An A/B on rig 5 alternated the build before the TLS change
+  (`829ce97`) and `53cf06c`, two rounds each (`~/wafi-work/reports/eval/ab-tls/`):
+  - 64 clients: before 404 and 412 µs, after 400 and 406 µs;
+  - 512 clients: before 352 and 350 µs, after 346 and 347 µs;
+  - resumed handshakes: within the same ±3%.
+- **L1 LLM streams:** the run's 100-stream TTFT p99 (+1.5 ms) and
+  1,000-stream token-gap p99 (+3.8 ms) are within run-to-run spread. In
+  the A/B the 1,000-stream added gap was 3.1–3.7 ms before and 1.3–5.2 ms
+  after. At 1,000 streams the 4-vCPU proxy is saturated (3.7–4.0 cores
+  busy), so tails move with any noise. Added TTFT p99 at 1,000 streams was
+  76–77 ms before and 83–87 ms after: a weak signal, left to watch.
+  Failures at 4,000 streams fell from 37,688 to 7,409.
+- **C5 WebSocket with the WAF blocking (wafi-wsi, wafi-wsil): 155–160
+  cases failed.** permessage-deflate is now agreed, so Autobahn's
+  compression cases (12.*, 13.*) run. CRS (932370, 1008) blocks their
+  random payloads as attacks, as it should in block mode. The same cases
+  pass in detect mode (wafi-wsid: 472), reproduced locally with the
+  evaluated binary. The protocol number is wafi-wsid's.
+
+**Where WaFi does not lead in this run:**
+- P6 hyperthreading gain (1.36 against nginx's 1.49): WaFi's single core
+  already does more (35,464 against 30,941 req/s), so the ratio is lower.
+- WAF false positives where its rules differ from the other engines':
+  - E11 CRS "tuned": 1,115 against nginx's 829 per 10,000. With v3's body
+    handling (`SecRequestBodyUnknownArgs Off`) it is 836: WaFi parses
+    unknown bodies as forms on purpose.
+  - BlazeHTTP PL4 (50.88% of benign passed against 50.69%).
+  - CSIC and nemesida's false-positive set: the same as nginx (47.4%),
+    behind Envoy's older CRS (26.3%).
+- O3 idle memory with the full CRS: 103 MB against Caddy's 98 MB (nginx
+  335).
+- R5 p99 while an upstream is in trouble: WaFi waits out a black-hole
+  (10,998 ms against Envoy's 10,001 ms). For the errors case: 5.8 ms
+  against nginx's 4 ms.
+- R2 slow-read: legitimate p99 3.1 ms against nginx's 2.4 ms.
+
+The 2026-12-28 run below is kept for comparison. Its builds (`b432894` and
+earlier) predate the changes above.
 
 ## The evaluation of 2026-12-28 (scripts/bench/eval/parallel.sh)
 

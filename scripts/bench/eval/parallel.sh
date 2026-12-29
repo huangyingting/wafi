@@ -71,7 +71,7 @@ for r in "${RIGS[@]}"; do [[ "$r" =~ ^[0-9]+$ ]] || { echo "invalid rig: $r" >&2
 declare -A DURATIONS=([slo]=32 [h2mix]=40 [scale]=10 [hol]=6 [conns]=22 [resume]=8 [verdicts]=6
   [blazehttp]=45 [gotestwaf]=15 [paranoia]=12 [evasion]=12 [h2spec]=3 [tls]=5 [smuggle]=3
   [exhaust]=27 [backend]=13 [ops]=10 [ruleupdate]=3 [llm]=4 [tuned]=30 [datasets]=25 [waffled]=10 [wafbypass]=15 [mutation]=25
-  [websocket]=75 [h3spec]=6 [smuggler]=25 [slowhttp]=25 [garden]=45 [guardsets]=40)
+  [websocket]=80 [h3spec]=6 [smuggler]=25 [slowhttp]=25 [garden]=45 [guardsets]=40)
 
 # 1. Rigs ready.
 SHA=$(sha256sum "$BIN" | cut -c1-64)

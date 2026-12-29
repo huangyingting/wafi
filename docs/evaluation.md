@@ -19,9 +19,30 @@ the rigs, the per-engine configurations, saturation throughput, CRS corpus
 accuracy and the attack runs. This suite adds the scenarios below in
 `scripts/bench/eval/`.
 
-The results sections are dated and name their rig. All were measured on
-builds before WaFi's own HTTP types and HTTP/3 replaced the crates
-(2026-12-28); see the note in proxy-comparison.md.
+The results sections are dated and name their rig. The sections below
+were measured on builds before WaFi's own HTTP types and HTTP/3 replaced
+the crates (2026-12-28). The full run of 2026-12-29 on `53cf06c` is
+summarised in proxy-comparison.md, with what changed and why.
+
+Lessons from the 2026-12-29 run:
+- **A single run's outlier is not a regression.** Two rows that looked
+  like regressions did not reproduce in an A/B on one rig: P4 CPU per
+  handshake at 64 clients (595 µs; 400–412 µs before and after), and L1
+  stream tails. The A/B alternated the binaries, two rounds each. Confirm
+  a surprise this way before acting on it.
+- **WebSocket with the WAF blocking.** Once permessage-deflate is agreed,
+  Autobahn's compression cases (12.*, 13.*) carry random payloads, which
+  CRS judges attacks (1008). Each such case then waits out Autobahn's
+  timeout: the scenario took about 2 hours instead of 75 minutes. Those
+  cases now run only in wafi-wsid (detect mode); websocket.sh excludes
+  them for wafi-wsi and wafi-wsil.
+- **parallel.sh does not rebalance.** Rigs that finished early stood idle
+  while one rig still had five scenarios queued. The run was taken over by
+  hand: stop parallel.sh (its clean-up ends the groups), hold the rigs,
+  clear the partial output of unfinished scenarios, run the rest spread
+  over the rigs, then merge and score as parallel.sh does. Rigs must be
+  held right after parallel.sh releases them: rig-idle.sh deallocates a
+  released rig after 5 minutes.
 
 ## Principles
 
