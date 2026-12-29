@@ -189,6 +189,19 @@ request body (fixed in `d1df19a`). The sweep lives in the crates' tests
 `bodies_grow_linearly`, `many_args.rs`, the limits tests); what it covered
 and found is in §7.
 
+### Tests on the process's compute pool
+
+`Compute::global` is one pool per test binary, shared by every test that
+runs at once. A key may always hold the key floor (1 MiB of cost); past
+it, while other keys hold work, it gets only its share and is refused
+`Busy(Throttled)`. So a unit test that offloads a job over 1 MiB under its
+own key can fail when other tests' jobs are queued (2026-12-29: the 4 MiB
+WebSocket message of `a_long_websocket_message_does_not_hold_up_the_core`).
+Such a test takes a pool of its own (`test_offload` in `site_proxy.rs`).
+Jobs under the floor are never throttled, and the gateway's integration
+tests all connect from the loopback address, one key, which alone is never
+over its share.
+
 ## 4. Oracles
 
 Where a reference implementation exists, run it beside ours:
