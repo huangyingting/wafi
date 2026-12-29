@@ -77,6 +77,12 @@ const SCORE: &str = "local v = tonumber(redis.call('HGET', KEYS[1], 'v') or '0')
      redis.call('EXPIRE', KEYS[1], ARGV[4]) \
      return tostring(v)";
 
+/// Add one hashed object ID to a bounded HyperLogLog key in Redis, expiring
+/// the key with its window and returning the cluster-wide cardinality.
+const BOLA_HLL: &str = "redis.call('PFADD', KEYS[1], ARGV[1]) \
+     if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end \
+     return redis.call('PFCOUNT', KEYS[1])";
+
 /// Entra tokens last at least an hour; reconnect well before.
 const TOKEN_CONNECTION_TTL: Duration = Duration::from_secs(45 * 60);
 const RESOURCE: &str = "https://redis.azure.com";
@@ -550,6 +556,23 @@ impl Shared {
     pub async fn announce_score(&self, ip: IpAddr, value: f64, at: u64) -> anyhow::Result<()> {
         let conn = self.connection().await?;
         self.publish(&conn, &Message::Score { ip, value, at }).await
+    }
+
+    /// Record one hashed object ID in a shared HyperLogLog key for cluster-wide
+    /// BOLA distinct-object cardinality (stores only a 16-hex-char hash, never
+    /// raw object IDs).
+    pub async fn bola_add(&self, key: &str, id_hash: u64, window_secs: u64) -> anyhow::Result<u64> {
+        let conn = self.connection().await?;
+        let full_key = self.key(key);
+        let id_arg = format!("{id_hash:016x}");
+        let ttl_arg = window_secs.max(1).to_string();
+        let val = conn
+            .eval(BOLA_HLL, &[&full_key], &[&id_arg, &ttl_arg])
+            .await?;
+        match val {
+            crate::redis::Value::Int(n) => Ok(n.max(0) as u64),
+            other => Ok(other.text()?.unwrap_or_default().parse().unwrap_or(0)),
+        }
     }
 
     /// A pub/sub subscription to changes.

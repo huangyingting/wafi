@@ -248,6 +248,12 @@ impl App {
                     break;
                 };
                 app.ip_limiter.sweep();
+                let now = crate::security::state::now();
+                for site in app.sites.all() {
+                    if let Some(bola) = site.api.as_ref().and_then(|a| a.bola.as_ref()) {
+                        bola.sweep(now);
+                    }
+                }
             }
         });
         let rss_app = Arc::downgrade(self);
@@ -514,7 +520,20 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             get(admin::waf_suggestions),
         )
         .route("/admin/v1/api/inventory", get(admin::api_inventory))
+        .route(
+            "/admin/v1/api/inventory/block",
+            post(admin::api_inventory_block),
+        )
         .route("/admin/v1/api/openapi", get(admin::api_openapi))
+        .route("/admin/v1/api/openapi/patch", get(admin::api_openapi_patch))
+        .route(
+            "/admin/v1/api/contract",
+            get(admin::api_get_contract).put(admin::api_put_contract),
+        )
+        .route(
+            "/admin/v1/api/endpoints",
+            post(admin::api_upsert_endpoint).delete(admin::api_delete_endpoint),
+        )
         .route(
             "/admin/v1/security/enforcement/stream",
             get(admin::enforcement_stream),

@@ -1272,6 +1272,7 @@ fn signal_of(source: &str, action: &str) -> Option<&'static str> {
         ("antivirus", "block") => "antivirus",
         ("schema", "block") => "schema",
         ("api", "block" | "detect") => "api_violation",
+        ("api_bola", "block" | "detect") => "bola_suspect",
         ("behavior", _) => return None,
         _ => return None,
     })
@@ -1738,6 +1739,104 @@ impl Security {
             self.signal_points(ip, &detector.signal, detector.points)
                 .await;
         }
+    }
+
+    /// Observe one completed API object access for contract-native BOLA / IDOR
+    /// tracking (local 64B `MiniHll` + optional Redis HLL cross-instance sync),
+    /// auditing alerts and signalling `bola_suspect` on the reputation ladder.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn observe_bola(
+        &self,
+        site: &str,
+        api: &Arc<crate::api::SiteApi>,
+        actor: crate::api::ActorIdentity,
+        access: crate::api::ObjectAccess,
+        status: u16,
+        ip: IpAddr,
+        path: &str,
+    ) {
+        if self.client_ip.is_trusted(ip) {
+            return;
+        }
+        let Some(bola) = &api.bola else {
+            return;
+        };
+        let now = state::now();
+        let cluster_distinct = if let Some(shared) = &self.state.shared {
+            let rkey = bola.redis_key(site, &actor, &access, now);
+            shared::attempt(
+                shared,
+                "bola_add",
+                shared.bola_add(&rkey, access.id_hash, bola.config.window_secs),
+            )
+            .await
+        } else {
+            None
+        };
+        let Some(alert) = bola.observe(&actor, &access, status, cluster_distinct, now) else {
+            return;
+        };
+        let detail = alert.detail();
+        tracing::warn!(%ip, site, %detail, "API BOLA / IDOR detector fired");
+        self.metrics
+            .enforcement
+            .with_label_values(&[alert.enforce, "api_bola"])
+            .inc();
+        self.audit.record(SecurityEvent {
+            ts: wafi_common::util::unix_now(),
+            action: alert.enforce.into(),
+            source: "api_bola".into(),
+            rule: Some(alert.signal.into()),
+            client_ip: ip.to_string(),
+            site: Some(site.to_string()),
+            method: access.method.clone(),
+            path: path.chars().take(200).collect(),
+            status,
+            detail: Some(detail),
+            ..Default::default()
+        });
+        self.signal_points(ip, alert.signal, alert.points).await;
+    }
+
+    /// Record an asynchronous post-response API contract deviation (such as
+    /// `AuthPostureRegression` or `WriteOnlyDataExposure`).
+    pub async fn record_api_deviation(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        method: &str,
+        path: &str,
+        status: u16,
+        dev: crate::api::ContractDeviation,
+    ) {
+        if self.client_ip.is_trusted(ip) {
+            return;
+        }
+        tracing::warn!(
+            %ip,
+            site,
+            kind = dev.kind.as_str(),
+            reason = %dev.reason,
+            "API contract post-response deviation"
+        );
+        self.metrics
+            .enforcement
+            .with_label_values(&["detect", "api"])
+            .inc();
+        self.audit.record(SecurityEvent {
+            ts: wafi_common::util::unix_now(),
+            action: "detect".into(),
+            source: "api".into(),
+            rule: Some(dev.kind.as_str().into()),
+            client_ip: ip.to_string(),
+            site: Some(site.to_string()),
+            method: method.to_string(),
+            path: path.chars().take(200).collect(),
+            status,
+            detail: Some(dev.reason),
+            ..Default::default()
+        });
+        self.signal(ip, dev.signal).await;
     }
 
     /// Whether a TLS client fingerprint is refused before the handshake

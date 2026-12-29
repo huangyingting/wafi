@@ -1,0 +1,1169 @@
+//! End-to-end Contract-Driven API Security test suite (Issues #149, #169, #141, #82).
+//!
+//! Zero-rule-fitting validation: every test declares only a clean, generic
+//! OpenAPI 3.x contract (no CVE signatures or app-specific keyword lists) and
+//! verifies that benign traffic produces 0 false positives while real 2020–2026
+//! API/IDOR/Auth-Bypass/Mass-Assignment/Shadow/Zombie CVE patterns are caught
+//! purely as structured `ContractDeviation`s.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use wafi_common::json;
+use wafi_core::api::{
+    ActorIdentity, ApiConfig, ApiEnforce, BolaConfig, BolaReason, ContractRequest,
+    CustomEndpointSpec, CustomParamSpec, DeviationKind, Inventory, MiniHll, PolicyAction,
+    ProvenanceBloom, SiteApi, Spec, extract_object_access, template_to_path_regex,
+};
+
+fn compile_yaml(yaml: &str) -> Spec {
+    let doc = wafi_common::yaml::to_json(yaml).expect("valid yaml");
+    Spec::compile(&doc).expect("valid openapi")
+}
+
+#[test]
+fn path_trie_literal_precedence_and_deep_path_stack_safety() {
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: shop, version: "1"}
+servers: [{url: "https://api.example.com/v1"}]
+paths:
+  /orders/{id}:
+    get: {}
+  /orders/{id}/items:
+    get: {}
+  /orders/mine:
+    get: {}
+"##,
+    );
+    // Literal `/orders/mine` wins over `/orders/{id}`.
+    assert_eq!(
+        spec.check("GET", "/v1/orders/mine", "").unwrap().template,
+        "/v1/orders/mine"
+    );
+    // Backtracking: `/orders/mine/items` still falls back to `/orders/{id}/items`!
+    assert_eq!(
+        spec.check("GET", "/v1/orders/mine/items", "")
+            .unwrap()
+            .template,
+        "/v1/orders/{id}/items"
+    );
+    // Trailing slash equivalence.
+    assert_eq!(
+        spec.check("GET", "/v1/orders/42/", "").unwrap().template,
+        "/v1/orders/{id}"
+    );
+    // Hostile 500-segment deep path on a 2 MiB tokio-sized thread must not overflow stack.
+    let deep = "/a".repeat(500);
+    let h = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let err = spec.check("GET", &deep, "").unwrap_err();
+            assert_eq!(err.status, 404);
+        })
+        .unwrap();
+    h.join().unwrap();
+}
+
+#[test]
+fn typed_parameter_validation_path_query_header_cookie() {
+    // Issue #141: typed OpenAPI parameter validation across all 4 locations.
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: typed, version: "1"}
+paths:
+  /accounts/{account_uuid}/orders/{order_id}:
+    get:
+      parameters:
+        - name: account_uuid
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - name: order_id
+          in: path
+          required: true
+          schema: {type: integer, minimum: 1, maximum: 999999}
+        - name: page
+          in: query
+          schema: {type: integer, minimum: 1, x-wafi-pagination: true}
+        - name: status
+          in: query
+          schema: {type: string, enum: [open, closed]}
+        - name: x-tenant
+          in: header
+          required: true
+          schema: {type: string, pattern: "^[a-z0-9-]{3,16}$"}
+        - name: region
+          in: cookie
+          schema: {type: string, enum: [us, eu, ap]}
+"##,
+    );
+    let claims = BTreeMap::new();
+    let ok_headers = vec![
+        ("x-tenant".to_string(), "acme-01".to_string()),
+        ("cookie".to_string(), "region=ap; other=1".to_string()),
+    ];
+    let ok_req = ContractRequest {
+        method: "GET",
+        path: "/accounts/3f2504e0-4f89-11d3-9a0c-0305e82c3301/orders/42",
+        query: "page=2&status=open",
+        headers: &ok_headers,
+        principal_id: None,
+        principal_scopes: &[],
+        claims: &claims,
+        require_verified_principal: true,
+    };
+    let matched = spec.check_request(&ok_req).expect("valid typed params");
+    // Contract-native ObjectSlots: `account_uuid` and `order_id` are slots;
+    // `page` (x-wafi-pagination) and `status` (enum) are NOT slots!
+    let slot_names: Vec<&str> = matched
+        .operation
+        .object_slots
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(slot_names, vec!["account_uuid", "order_id"]);
+
+    // Bad UUID format rejected.
+    let bad_uuid = ContractRequest {
+        path: "/accounts/not-a-uuid/orders/42",
+        ..ok_req
+    };
+    assert_eq!(
+        spec.check_request(&bad_uuid).unwrap_err().kind,
+        DeviationKind::ParamValidation
+    );
+
+    // Out-of-range integer path param rejected.
+    let bad_int = ContractRequest {
+        path: "/accounts/3f2504e0-4f89-11d3-9a0c-0305e82c3301/orders/0",
+        ..ok_req
+    };
+    assert_eq!(
+        spec.check_request(&bad_int).unwrap_err().kind,
+        DeviationKind::ParamValidation
+    );
+
+    // Invalid enum value rejected.
+    let bad_enum = ContractRequest {
+        query: "page=1&status=deleted",
+        ..ok_req
+    };
+    assert_eq!(
+        spec.check_request(&bad_enum).unwrap_err().kind,
+        DeviationKind::ParamValidation
+    );
+
+    // Missing required header rejected.
+    let no_hdr = ContractRequest {
+        headers: &[],
+        ..ok_req
+    };
+    assert_eq!(
+        spec.check_request(&no_hdr).unwrap_err().kind,
+        DeviationKind::ParamValidation
+    );
+
+    // Bad cookie enum rejected.
+    let bad_cookie_hdrs = vec![
+        ("x-tenant".to_string(), "acme-01".to_string()),
+        ("cookie".to_string(), "region=mars".to_string()),
+    ];
+    let bad_cookie = ContractRequest {
+        headers: &bad_cookie_hdrs,
+        ..ok_req
+    };
+    assert_eq!(
+        spec.check_request(&bad_cookie).unwrap_err().kind,
+        DeviationKind::ParamValidation
+    );
+}
+
+#[test]
+fn auth_contract_bfla_and_unauth_cve_blocking() {
+    // Generic OpenAPI contract requiring auth by default, explicit `security: []`
+    // for public healthcheck, and `admin:write` scope for admin delete (BFLA API5).
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: portal, version: "1"}
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
+paths:
+  /health:
+    get:
+      security: []
+  /api/v1/profile:
+    get: {}
+  /api/v1/admin/users/{id}:
+    delete:
+      security:
+        - bearerAuth: ["admin:write"]
+"##,
+    );
+    let claims = BTreeMap::new();
+    let scopes_user = vec!["profile:read".to_string()];
+    let scopes_admin = vec!["admin:write".to_string()];
+
+    // Public endpoint works unauthenticated.
+    assert!(
+        spec.check_request(&ContractRequest {
+            method: "GET",
+            path: "/health",
+            query: "",
+            headers: &[],
+            principal_id: None,
+            principal_scopes: &[],
+            claims: &claims,
+            require_verified_principal: true,
+        })
+        .is_ok()
+    );
+
+    // Unauthenticated call to protected endpoint -> 401 AuthViolation (API2).
+    let err = spec
+        .check_request(&ContractRequest {
+            method: "GET",
+            path: "/api/v1/profile",
+            query: "",
+            headers: &[],
+            principal_id: None,
+            principal_scopes: &[],
+            claims: &claims,
+            require_verified_principal: true,
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, DeviationKind::AuthViolation);
+    assert_eq!(err.status, 401);
+
+    // Unauthenticated CVE-2020-10148 (SolarWinds Orion API Auth Bypass) shadow route -> 404 UnknownEndpoint.
+    let cve_err = spec
+        .check_request(&ContractRequest {
+            method: "GET",
+            path: "/web.config.i18n.ashx",
+            query: "l=vkqoq&v=vkqoq",
+            headers: &[],
+            principal_id: None,
+            principal_scopes: &[],
+            claims: &claims,
+            require_verified_principal: true,
+        })
+        .unwrap_err();
+    assert_eq!(cve_err.kind, DeviationKind::UnknownEndpoint);
+    assert_eq!(cve_err.status, 404);
+
+    // Regular authenticated user trying admin DELETE -> 403 BflaScopeViolation (API5)!
+    let bfla = spec
+        .check_request(&ContractRequest {
+            method: "DELETE",
+            path: "/api/v1/admin/users/99",
+            query: "",
+            headers: &[],
+            principal_id: Some("user-101"),
+            principal_scopes: &scopes_user,
+            claims: &claims,
+            require_verified_principal: true,
+        })
+        .unwrap_err();
+    assert_eq!(bfla.kind, DeviationKind::BflaScopeViolation);
+    assert_eq!(bfla.status, 403);
+
+    // Admin with `admin:write` succeeds.
+    assert!(
+        spec.check_request(&ContractRequest {
+            method: "DELETE",
+            path: "/api/v1/admin/users/99",
+            query: "",
+            headers: &[],
+            principal_id: Some("admin-1"),
+            principal_scopes: &scopes_admin,
+            claims: &claims,
+            require_verified_principal: true,
+        })
+        .is_ok()
+    );
+}
+
+#[test]
+fn one_shot_bola_claim_binding_and_param_location_conflict() {
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: bank, version: "1"}
+paths:
+  /v1/users/{userId}/orders/{orderId}:
+    put:
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          x-wafi-bind: "principal.sub"
+          x-wafi-bind-bypass-scopes: ["admin"]
+          schema: {type: string}
+        - name: orderId
+          in: path
+          required: true
+          schema: {type: integer}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                orderId: {type: integer}
+                note: {type: string}
+  /v1/progress:
+    get:
+      parameters:
+        - name: user_id
+          in: query
+          required: true
+          x-wafi-object-id: true
+          schema: {type: integer}
+"##,
+    );
+    let claims = BTreeMap::new();
+    let user_scopes: Vec<String> = vec![];
+    let admin_scopes = vec!["admin".to_string()];
+
+    // 1. Legitimate user accesses own `{userId}` -> Allowed.
+    let matched = spec
+        .check_request(&ContractRequest {
+            method: "PUT",
+            path: "/v1/users/101/orders/555",
+            query: "",
+            headers: &[],
+            principal_id: Some("101"),
+            principal_scopes: &user_scopes,
+            claims: &claims,
+            require_verified_principal: true,
+        })
+        .expect("own userId allowed");
+
+    // 2. 1-shot BOLA: user 101 tries user 102 ONCE -> immediate 403 ClaimBindingMismatch!
+    let oneshot = spec
+        .check_request(&ContractRequest {
+            method: "PUT",
+            path: "/v1/users/102/orders/555",
+            query: "",
+            headers: &[],
+            principal_id: Some("101"),
+            principal_scopes: &user_scopes,
+            claims: &claims,
+            require_verified_principal: true,
+        })
+        .unwrap_err();
+    assert_eq!(oneshot.kind, DeviationKind::ClaimBindingMismatch);
+    assert_eq!(oneshot.status, 403);
+    assert_eq!(oneshot.signal, "bola_suspect");
+
+    // 3. Admin bypass scope can access user 102 legitimately.
+    assert!(
+        spec.check_request(&ContractRequest {
+            method: "PUT",
+            path: "/v1/users/102/orders/555",
+            query: "",
+            headers: &[],
+            principal_id: Some("admin-0"),
+            principal_scopes: &admin_scopes,
+            claims: &claims,
+            require_verified_principal: true,
+        })
+        .is_ok()
+    );
+
+    // 4. Cloudflare BOLA Parameter Pollution (path vs query value conflict):
+    //    `PUT /v1/users/101/orders/555?orderId=999`
+    let polluted_q = spec
+        .check_request(&ContractRequest {
+            method: "PUT",
+            path: "/v1/users/101/orders/555",
+            query: "orderId=999",
+            headers: &[],
+            principal_id: Some("101"),
+            principal_scopes: &user_scopes,
+            claims: &claims,
+            require_verified_principal: true,
+        })
+        .unwrap_err();
+    assert_eq!(polluted_q.kind, DeviationKind::ParamLocationConflict);
+    assert_eq!(polluted_q.signal, "bola_suspect");
+
+    // 5. HPP query parameter conflict (`?user_id=101&user_id=102`):
+    let polluted_hpp = spec
+        .check_request(&ContractRequest {
+            method: "GET",
+            path: "/v1/progress",
+            query: "user_id=101&user_id=102",
+            headers: &[],
+            principal_id: Some("101"),
+            principal_scopes: &user_scopes,
+            claims: &claims,
+            require_verified_principal: true,
+        })
+        .unwrap_err();
+    assert_eq!(polluted_hpp.kind, DeviationKind::ParamLocationConflict);
+
+    // 6. Body-vs-Path parameter location conflict (`orderId=555` in path, `orderId=999` in JSON):
+    let body_conflict = matched
+        .operation
+        .check_body_contract(
+            Some("application/json"),
+            br#"{"orderId":999,"note":"tamper"}"#,
+            &matched.path_values,
+            &matched.query_values,
+        )
+        .unwrap_err();
+    assert_eq!(body_conflict.kind, DeviationKind::ParamLocationConflict);
+    assert_eq!(body_conflict.signal, "bola_suspect");
+}
+
+#[test]
+fn bopla_readonly_mass_assignment_and_writeonly_data_exposure() {
+    // OWASP API3 (BOPLA): blocks Mass Assignment (like CVE-2020-10257 `role=administrator`)
+    // and flags Excessive Data Exposure (`writeOnly: true` fields leaked in responses).
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: accounts, version: "1"}
+paths:
+  /v1/users/me:
+    patch:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: {type: string}
+                role: {type: string, readOnly: true}
+                profile:
+                  type: object
+                  properties:
+                    is_admin: {type: boolean, readOnly: true}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  display_name: {type: string}
+                  password_hash: {type: string, writeOnly: true}
+"##,
+    );
+    let op = spec.check("PATCH", "/v1/users/me", "").unwrap();
+
+    // Legitimate update succeeds.
+    assert!(
+        op.check_body_contract(
+            Some("application/json"),
+            br#"{"display_name":"Alice"}"#,
+            &[],
+            &[]
+        )
+        .is_ok()
+    );
+
+    // Top-level readOnly Mass Assignment (`role: "administrator"`) denied!
+    let ma = op
+        .check_body_contract(
+            Some("application/json"),
+            br#"{"display_name":"Alice","role":"administrator"}"#,
+            &[],
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(ma.kind, DeviationKind::ReadOnlyMassAssignment);
+    assert_eq!(ma.status, 400);
+
+    // Nested readOnly Mass Assignment (`profile.is_admin: true`) denied!
+    let nested_ma = op
+        .check_body_contract(
+            Some("application/json"),
+            br#"{"profile":{"is_admin":true}}"#,
+            &[],
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(nested_ma.kind, DeviationKind::ReadOnlyMassAssignment);
+
+    // Duplicate JSON key smuggling rejected!
+    let dup = op
+        .check_body_contract(
+            Some("application/json"),
+            br#"{"display_name":"a","display_name":"b"}"#,
+            &[],
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(dup.kind, DeviationKind::ParamValidation);
+
+    // Response-side BOPLA: leaking `writeOnly: true` field (`password_hash`) caught!
+    let resp_devs = op.check_response_contract(
+        200,
+        Some("application/json"),
+        Some(br#"{"display_name":"Alice","password_hash":"$2b$12$secret"}"#),
+    );
+    assert!(
+        resp_devs
+            .iter()
+            .any(|d| d.kind == DeviationKind::WriteOnlyDataExposure),
+        "expected WriteOnlyDataExposure, got {resp_devs:?}"
+    );
+
+    // Undeclared response status code (e.g. 500) caught as SchemaDrift.
+    let status_devs = op.check_response_contract(500, Some("application/json"), None);
+    assert!(
+        status_devs
+            .iter()
+            .any(|d| d.kind == DeviationKind::SchemaDrift)
+    );
+}
+
+#[test]
+fn bola_real_2020_2026_cve_patterns_adaptive_baseline_and_allowlist() {
+    // Clean OpenAPI contract covering real-world endpoint shapes from:
+    // - CVE-2024-9617 (Danswer path IDOR): GET /api/chat/get-chat-session/{session_id}
+    // - CVE-2024-33939 (Masteriyo query IDOR): GET /wp-json/masteriyo/v1/course-progress?user_id=...
+    // - CVE-2024-6188 (TrakSYS query IDOR): GET /TS/export/pagedefinition?ID=...
+    // - Sensitive low-cardinality route: GET /v1/users/{id}/cards (normal P99 = 1)
+    // - High-cardinality catalog route: GET /v1/products/{id} (normal P99 = 40)
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: real-apps, version: "1"}
+paths:
+  /api/chat/get-chat-session/{session_id}:
+    get:
+      parameters:
+        - {name: session_id, in: path, required: true, schema: {type: integer}}
+        - {name: is_shared, in: query, schema: {type: boolean}}
+  /wp-json/masteriyo/v1/course-progress:
+    get:
+      parameters:
+        - {name: user_id, in: query, required: true, x-wafi-object-id: true, schema: {type: integer}}
+  /TS/export/pagedefinition:
+    get:
+      parameters:
+        - {name: ID, in: query, required: true, x-wafi-object-id: true, schema: {type: integer}}
+  /v1/users/{id}/cards:
+    get:
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+  /v1/products/{id}:
+    get:
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+"##,
+    );
+
+    let cfg = ApiConfig {
+        enforce: ApiEnforce::Block,
+        bola: Some(BolaConfig {
+            enabled: true,
+            enforce: ApiEnforce::Block,
+            window_secs: 300,
+            distinct_ids: 25,
+            sequential_hits: 8,
+            probe_min_distinct: 10,
+            denied_ratio: 0.5,
+            adaptive_baseline: true,
+            baseline_min_samples: 20,
+            baseline_sigma: 4.0,
+            allow_actors: vec!["svc-etl".to_string(), "10.0.0.0/8".to_string()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let site_api = SiteApi::with_spec(cfg, Some(spec)).unwrap();
+    let spec = site_api.current_spec().unwrap();
+    let bola = site_api.bola.as_ref().unwrap();
+    let now = 1_700_000_000u64;
+    let attacker_ip: IpAddr = "203.0.113.50".parse().unwrap();
+    let attacker = ActorIdentity::resolve(Some("user-evil"), None, &[], attacker_ip, None);
+
+    // 1. CVE-2024-9617 (Danswer sequential path IDOR): enumerating sessions 1..=12
+    let chat_op = spec
+        .find_operation("GET", "/api/chat/get-chat-session/1")
+        .unwrap();
+    let mut path_alert = None;
+    for sid in 1u64..=12 {
+        let path = format!("/api/chat/get-chat-session/{sid}");
+        let access = extract_object_access(
+            "GET",
+            &path,
+            "is_shared=true",
+            &[],
+            Some(&chat_op),
+            Some("user-evil"),
+            &[],
+        )
+        .unwrap();
+        if let Some(a) = bola.observe(&attacker, &access, 200, None, now) {
+            path_alert = Some(a);
+            break;
+        }
+    }
+    let pa = path_alert.expect("CVE-2024-9617 sequential path IDOR must trigger");
+    assert_eq!(pa.reason, BolaReason::SequentialTraversal);
+    // Subsequent call from same attacker in the window is actively blocked!
+    let next_access = extract_object_access(
+        "GET",
+        "/api/chat/get-chat-session/99",
+        "",
+        &[],
+        Some(&chat_op),
+        Some("user-evil"),
+        &[],
+    )
+    .unwrap();
+    assert!(bola.check_blocked(&attacker, &next_access, now).is_some());
+
+    // 2. CVE-2024-33939 (Masteriyo query-parameter sequential IDOR): `?user_id=1..=12`
+    let masteriyo_op = spec
+        .find_operation("GET", "/wp-json/masteriyo/v1/course-progress")
+        .unwrap();
+    let mut query_alert = None;
+    for uid in 1u64..=12 {
+        let q = format!("user_id={uid}");
+        let access = extract_object_access(
+            "GET",
+            "/wp-json/masteriyo/v1/course-progress",
+            &q,
+            &[],
+            Some(&masteriyo_op),
+            Some("user-evil"),
+            &[],
+        )
+        .unwrap();
+        if let Some(a) = bola.observe(&attacker, &access, 200, None, now) {
+            query_alert = Some(a);
+            break;
+        }
+    }
+    assert_eq!(
+        query_alert
+            .expect("CVE-2024-33939 query IDOR must trigger")
+            .reason,
+        BolaReason::SequentialTraversal
+    );
+
+    // 3. Blind UUID 403/404 probing on `/v1/users/{id}/cards`:
+    let cards_op = spec
+        .find_operation(
+            "GET",
+            "/v1/users/3f2504e0-4f89-11d3-9a0c-0305e82c3301/cards",
+        )
+        .unwrap();
+    let prober = ActorIdentity::resolve(Some("prober-1"), None, &[], attacker_ip, None);
+    let mut probe_alert = None;
+    for i in 0u64..15 {
+        let p = format!("/v1/users/3f2504e0-4f89-11d3-9a0c-{i:012x}/cards");
+        let access = extract_object_access("GET", &p, "", &[], Some(&cards_op), None, &[]).unwrap();
+        if let Some(a) = bola.observe(&prober, &access, 403, None, now) {
+            probe_alert = Some(a);
+            break;
+        }
+    }
+    assert_eq!(
+        probe_alert.expect("UUID 403 probing must trigger").reason,
+        BolaReason::AuthzProbing
+    );
+
+    // 4. Adaptive per-endpoint baseline (Cloudflare model):
+    //    - `/v1/users/{id}/cards` normal baseline = 1 ID/window -> 6 IDs fires BaselineOutlier!
+    for _ in 0..25 {
+        bola.record_baseline_sample("GET", "/v1/users/{id}/cards", 1);
+    }
+    let stealth = ActorIdentity::resolve(Some("stealth-1"), None, &[], attacker_ip, None);
+    let mut outlier_alert = None;
+    for i in 0u64..8 {
+        let p = format!("/v1/users/11111111-2222-3333-4444-{i:012x}/cards");
+        let access = extract_object_access("GET", &p, "", &[], Some(&cards_op), None, &[]).unwrap();
+        if let Some(a) = bola.observe(&stealth, &access, 200, None, now) {
+            outlier_alert = Some(a);
+            break;
+        }
+    }
+    assert_eq!(
+        outlier_alert
+            .expect("adaptive baseline must catch 6-ID outlier on P99=1 endpoint")
+            .reason,
+        BolaReason::BaselineOutlier
+    );
+
+    //    - `/v1/products/{id}` normal baseline = 50 IDs/window -> browsing 40 random products produces 0 FP!
+    let prod_op = spec.find_operation("GET", "/v1/products/sku-abc").unwrap();
+    for _ in 0..25 {
+        bola.record_baseline_sample("GET", "/v1/products/{id}", 50);
+    }
+    let shopper = ActorIdentity::resolve(Some("shopper-1"), None, &[], attacker_ip, None);
+    for i in 0u64..40 {
+        let p = format!("/v1/products/sku-{:08x}", i.wrapping_mul(2654435761));
+        let access = extract_object_access("GET", &p, "", &[], Some(&prod_op), None, &[]).unwrap();
+        assert!(
+            bola.observe(&shopper, &access, 200, None, now).is_none(),
+            "high-cardinality catalog browsing must not FP when baseline mean=50"
+        );
+    }
+
+    // 5. Allowlisted batch service account (`svc-etl`) & internal CIDR (`10.0.0.0/8`) -> 0 FP!
+    let etl = ActorIdentity::resolve(Some("svc-etl"), None, &[], attacker_ip, None);
+    let internal_ip: IpAddr = "10.2.3.4".parse().unwrap();
+    let internal_actor = ActorIdentity::resolve(None, None, &[], internal_ip, None);
+    for sid in 1u64..=40 {
+        let p = format!("/api/chat/get-chat-session/{sid}");
+        let access = extract_object_access("GET", &p, "", &[], Some(&chat_op), None, &[]).unwrap();
+        assert!(bola.observe(&etl, &access, 200, None, now).is_none());
+        assert!(
+            bola.observe(&internal_actor, &access, 200, None, now)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn object_provenance_bloom_and_sequence_integrity() {
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: checkout, version: "1"}
+paths:
+  /v1/cart:
+    post: {}
+  /v1/checkout:
+    post:
+      x-wafi-requires: ["POST /v1/cart"]
+  /v1/orders:
+    get: {}
+  /v1/orders/{orderId}:
+    get:
+      parameters:
+        - {name: orderId, in: path, required: true, schema: {type: string}}
+"##,
+    );
+    let cfg = ApiConfig {
+        bola: Some(BolaConfig {
+            enabled: true,
+            provenance: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let site_api = SiteApi::with_spec(cfg, Some(spec)).unwrap();
+    let spec = site_api.current_spec().unwrap();
+    let bola = site_api.bola.as_ref().unwrap();
+    let now = 1_700_000_000u64;
+    let ip: IpAddr = "198.51.100.20".parse().unwrap();
+    let actor = ActorIdentity::resolve(Some("buyer-1"), None, &[], ip, None);
+
+    // 1. Sequence Integrity: direct POST /v1/checkout without prior POST /v1/cart fails!
+    let cart_op = spec.find_operation("POST", "/v1/cart").unwrap();
+    let checkout_op = spec.find_operation("POST", "/v1/checkout").unwrap();
+    assert!(!bola.check_sequence(&actor, &checkout_op.requires_ops, now));
+    bola.record_visit(&actor, cart_op.id, now);
+    assert!(bola.check_sequence(&actor, &checkout_op.requires_ops, now));
+
+    // 2. Object Provenance Bloom: response from `GET /v1/orders` issues orderId 1042 & 1088.
+    let order_op = spec.find_operation("GET", "/v1/orders/1042").unwrap();
+    bola.record_issued_from_json(
+        &actor,
+        &order_op.response_id_fields,
+        br#"{"items":[{"orderId":"1042"},{"orderId":"1088"}]}"#,
+        now,
+    );
+    // Requesting issued order `1042` -> clean!
+    let own_access = extract_object_access(
+        "GET",
+        "/v1/orders/1042",
+        "",
+        &[],
+        Some(&order_op),
+        Some("buyer-1"),
+        &[],
+    )
+    .unwrap();
+    assert!(bola.observe(&actor, &own_access, 200, None, now).is_none());
+
+    // 1-shot BOLA: requesting unissued order `9999` -> immediate `UnissuedObjectAccess` High!
+    let stolen_access = extract_object_access(
+        "GET",
+        "/v1/orders/9999",
+        "",
+        &[],
+        Some(&order_op),
+        Some("buyer-1"),
+        &[],
+    )
+    .unwrap();
+    let alert = bola
+        .observe(&actor, &stolen_access, 200, None, now)
+        .expect("unissued order 9999 must trigger provenance BOLA on first shot");
+    assert_eq!(alert.reason, BolaReason::UnissuedObjectAccess);
+}
+
+#[test]
+fn four_state_reconciliation_auth_posture_and_isomorphic_learner() {
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: gov, version: "2"}
+paths:
+  /api/v1/orders/{id}:
+    get:
+      responses: {"200": {description: ok}}
+  /api/v2/orders/{id}:
+    get:
+      parameters: [{name: page, in: query, schema: {type: integer}}]
+      responses: {"200": {description: ok}}
+  /api/v2/legacy-report:
+    get:
+      deprecated: true
+      responses: {"200": {description: ok}}
+  /api/v2/unused-endpoint:
+    post:
+      responses: {"201": {description: created}}
+"##,
+    );
+    let t0 = 1_700_000_000u64;
+    let inv = Inventory::new_at(t0);
+    let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+    let ip2: IpAddr = "198.51.100.2".parse().unwrap();
+
+    // Active v2 endpoint WITH undeclared query param (`role=administrator`, CVE-2020-10257 drift)
+    // and undeclared 500 status!
+    inv.record_detailed(
+        100,
+        "GET",
+        "/api/v2/orders/10",
+        "page=1&role=administrator",
+        None,
+        &[],
+        Some(ip1),
+        true,
+        200,
+        t0 + 10,
+    );
+    inv.record_detailed(
+        100,
+        "GET",
+        "/api/v2/orders/11",
+        "page=2",
+        None,
+        &[],
+        Some(ip1),
+        true,
+        500,
+        t0 + 11,
+    );
+    // Legacy v1 endpoint still receiving calls alongside active v2 -> Zombie!
+    inv.record_detailed(
+        100,
+        "GET",
+        "/api/v1/orders/5",
+        "",
+        None,
+        &[],
+        Some(ip1),
+        true,
+        200,
+        t0 + 12,
+    );
+    // Real Shadow Exposure CVEs (CVE-2020-10532 `/rest/domains/list`, CVE-2020-14179 Jira)
+    inv.record_detailed(
+        100,
+        "GET",
+        "/rest/domains/list",
+        "sortCol=name",
+        None,
+        &[],
+        Some(ip1),
+        false,
+        200,
+        t0 + 15,
+    );
+    inv.record_detailed(
+        100,
+        "GET",
+        "/rest/domains/list",
+        "sortCol=name",
+        None,
+        &[],
+        Some(ip2),
+        false,
+        200,
+        t0 + 16,
+    );
+    // 404 scanner noise MUST NOT pollute shadow inventory!
+    inv.record_detailed(
+        100,
+        "GET",
+        "/random-404-scan",
+        "",
+        None,
+        &[],
+        Some(ip1),
+        false,
+        404,
+        t0 + 17,
+    );
+
+    // 31 days later: `/api/v2/unused-endpoint` becomes an inactive Zombie too.
+    let cfg = ApiConfig {
+        zombie_after_secs: 30 * 86_400,
+        shadow_min_calls: 2,
+        shadow_min_sources: 2,
+        ..Default::default()
+    };
+    let rec = inv.reconcile_at(Some(&spec), &cfg, t0 + 100);
+    let find_ep = |p: &str| {
+        rec["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == p)
+            .cloned()
+    };
+
+    let v2 = find_ep("/api/v2/orders/{id}").unwrap();
+    assert_eq!(v2["lifecycle"], "drifted");
+    assert_eq!(v2["drift"]["undeclared_query_params"], json!(["role"]));
+    assert_eq!(v2["drift"]["undeclared_statuses"], json!([500]));
+
+    let v1 = find_ep("/api/v1/orders/{id}").unwrap();
+    assert_eq!(v1["lifecycle"], "zombie");
+    assert_eq!(v1["zombie_reason"], "legacy_version_coexistence");
+
+    let shadow = find_ep("/rest/domains/list").unwrap();
+    assert_eq!(shadow["lifecycle"], "shadow");
+    assert_eq!(shadow["risk"], "high");
+
+    assert!(find_ep("/random-404-scan").is_none());
+
+    // OpenAPI patch exports ONLY the shadow route + drifted additions!
+    let patch = inv.openapi_patch("gov", Some(&spec), &cfg, t0 + 100);
+    assert!(patch["paths"]["/rest/domains/list"]["get"].is_object());
+    assert!(patch["paths"]["/api/v2/orders/{id}"]["get"]["parameters"].is_array());
+    assert!(patch["paths"]["/api/v1/orders/{id}"].is_null());
+
+    // Regex for one-click virtual patch blocking matches concrete IDs only.
+    let re = regex::Regex::new(&template_to_path_regex("/rest/domains/{id}")).unwrap();
+    assert!(re.is_match("/rest/domains/42"));
+    assert!(!re.is_match("/rest/domains/42/extra"));
+
+    // Zero-spec Authentication Posture Regression: 25 authenticated calls, then
+    // 1 unauthenticated 200 -> immediate `AuthPostureRegression`!
+    let auth_inv = Inventory::new_at(t0);
+    for i in 0..25u64 {
+        assert!(
+            auth_inv
+                .record_detailed(
+                    100,
+                    "GET",
+                    "/api/internal/export",
+                    &format!("uid={i}"),
+                    None,
+                    &[],
+                    Some(ip1),
+                    true,
+                    200,
+                    t0 + i
+                )
+                .is_none()
+        );
+    }
+    let reg = auth_inv
+        .record_detailed(
+            100,
+            "GET",
+            "/api/internal/export",
+            "uid=99",
+            None,
+            &[],
+            Some(ip2),
+            false,
+            200,
+            t0 + 30,
+        )
+        .expect("unauthenticated 200 on 100%-auth endpoint must fire AuthPostureRegression");
+    assert_eq!(reg.kind, DeviationKind::AuthPostureRegression);
+
+    // Isomorphic ContractLearner: learned OpenAPI draft infers `integer` + `x-wafi-object-id: true`
+    // for high-cardinality `uid` and compiles straight back into a working `Spec`!
+    let learned = auth_inv.openapi("learned");
+    let compiled = Spec::compile(&learned).unwrap();
+    let learned_op = compiled
+        .find_operation("GET", "/api/internal/export")
+        .unwrap();
+    assert!(
+        learned_op.object_slots.iter().any(|s| s.name == "uid"),
+        "ContractLearner must infer high-cardinality `uid` as ObjectSlot without hardcoded name lists"
+    );
+}
+
+#[test]
+fn runtime_custom_endpoints_inline_upsert_delete_and_hot_swap() {
+    // Inline `[[sites.api.endpoints]]` + runtime upsert/delete/replace_contract.
+    let mut cfg = ApiConfig {
+        enforce: ApiEnforce::Block,
+        ..Default::default()
+    };
+    cfg.endpoints.push(CustomEndpointSpec {
+        method: "GET".to_string(),
+        path: "/v1/custom/{item_id}".to_string(),
+        auth_required: Some(true),
+        scopes: vec!["items:read".to_string()],
+        parameters: vec![CustomParamSpec {
+            name: "item_id".to_string(),
+            r#in: "path".to_string(),
+            required: true,
+            r#type: Some("integer".to_string()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let site_api = SiteApi::new(cfg).unwrap();
+    let spec1 = site_api.current_spec().unwrap();
+    assert!(spec1.find_operation("GET", "/v1/custom/42").is_some());
+    assert!(spec1.find_operation("POST", "/v1/promoted").is_none());
+
+    // Runtime upsert: promote a custom/shadow endpoint live with zero restart.
+    let n = site_api
+        .upsert_endpoint(&CustomEndpointSpec {
+            method: "POST".to_string(),
+            path: "/v1/promoted".to_string(),
+            auth_required: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(n, 2);
+    assert!(
+        site_api
+            .current_spec()
+            .unwrap()
+            .find_operation("POST", "/v1/promoted")
+            .is_some()
+    );
+
+    // Runtime delete: retire `/v1/custom/{item_id}` live.
+    assert!(
+        site_api
+            .remove_endpoint("GET", "/v1/custom/{item_id}")
+            .unwrap()
+    );
+    assert!(
+        site_api
+            .current_spec()
+            .unwrap()
+            .find_operation("GET", "/v1/custom/42")
+            .is_none()
+    );
+
+    // Full hot-swap via `replace_contract`.
+    let new_doc = json!({
+        "openapi": "3.0.3",
+        "info": {"title": "v2", "version": "2"},
+        "paths": {"/v2/health": {"get": {"responses": {"200": {"description": "ok"}}}}}
+    });
+    assert_eq!(site_api.replace_contract(new_doc).unwrap(), 1);
+    assert!(
+        site_api
+            .current_spec()
+            .unwrap()
+            .find_operation("GET", "/v2/health")
+            .is_some()
+    );
+
+    // Per-deviation policy override check.
+    let mut pcfg = ApiConfig {
+        enforce: ApiEnforce::Block,
+        ..Default::default()
+    };
+    pcfg.policy
+        .insert(DeviationKind::SchemaDrift, PolicyAction::Detect);
+    pcfg.policy
+        .insert(DeviationKind::DeprecatedOrZombie, PolicyAction::Block);
+    assert_eq!(
+        pcfg.action_for(DeviationKind::SchemaDrift),
+        PolicyAction::Detect
+    );
+    assert_eq!(
+        pcfg.action_for(DeviationKind::DeprecatedOrZombie),
+        PolicyAction::Block
+    );
+    assert_eq!(
+        pcfg.action_for(DeviationKind::ClaimBindingMismatch),
+        PolicyAction::Block
+    );
+}
+
+#[test]
+fn bounded_memory_mini_hll_and_provenance_bloom_invariants() {
+    // 1. MiniHll accuracy & merge.
+    let mut h1 = MiniHll::default();
+    let mut h2 = MiniHll::default();
+    for i in 0u64..15 {
+        h1.insert_bytes(format!("id-{i}").as_bytes());
+    }
+    assert!(
+        (12..=18).contains(&h1.estimate()),
+        "small-range LinearCounting estimate: {}",
+        h1.estimate()
+    );
+    for i in 10u64..500 {
+        h2.insert_bytes(format!("id-{i}").as_bytes());
+    }
+    h1.merge(&h2);
+    let est = h1.estimate();
+    assert!(
+        (350..=680).contains(&est),
+        "merged 500-item MiniHll estimate out of bounds: {est}"
+    );
+
+    // 2. ProvenanceBloom zero false negatives.
+    let mut bloom = ProvenanceBloom::default();
+    for i in 0u64..80 {
+        bloom.insert_object("orderId", format!("ord-{i}").as_bytes());
+    }
+    for i in 0u64..80 {
+        assert!(bloom.contains_object("orderId", format!("ord-{i}").as_bytes()));
+    }
+
+    // 3. Strictly bounded BolaTracker under 5,000-actor flood with max_entries = 64.
+    let site_api = SiteApi::with_spec(
+        ApiConfig {
+            bola: Some(BolaConfig {
+                enabled: true,
+                max_entries: 64,
+                max_sessions: 32,
+                provenance: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let bola = site_api.bola.as_ref().unwrap();
+    let now = 1_700_000_000u64;
+    for a in 0u64..5000 {
+        let ip: IpAddr = format!("198.51.{}.{}", (a / 250) % 255, a % 250)
+            .parse()
+            .unwrap();
+        let actor = ActorIdentity::resolve(Some(&format!("u-{a}")), None, &[], ip, None);
+        let access = extract_object_access("GET", "/items/123", "", &[], None, None, &[]).unwrap();
+        bola.observe(&actor, &access, 200, None, now);
+        bola.record_visit(&actor, 1, now);
+    }
+    assert!(bola.len() <= 64, "entries exceeded cap: {}", bola.len());
+    bola.sweep(now + 10_000);
+    assert!(bola.is_empty());
+}

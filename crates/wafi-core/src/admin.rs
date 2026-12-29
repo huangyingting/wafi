@@ -756,13 +756,37 @@ pub struct SiteQuery {
     site: String,
 }
 
-fn site_api(gw: &Gateway, name: &str) -> Result<Arc<crate::api::SiteApi>, Response> {
+#[derive(serde::Deserialize)]
+pub struct EndpointDeleteQuery {
+    site: String,
+    method: String,
+    path: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ApiBlockEndpointRequest {
+    method: String,
+    path: String,
+    #[serde(default = "default_patch_status")]
+    status: u16,
+    #[serde(default)]
+    mode: Option<crate::security::patches::PatchMode>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    expires_secs: Option<u64>,
+}
+
+fn site_with_api(
+    gw: &Gateway,
+    name: &str,
+) -> Result<(Arc<crate::sites::Site>, Arc<crate::api::SiteApi>), Response> {
     gw.app
         .sites
         .all()
         .into_iter()
         .find(|s| s.name == name)
-        .and_then(|s| s.api.clone())
+        .and_then(|s| s.api.clone().map(|a| (s, a)))
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
@@ -772,18 +796,33 @@ fn site_api(gw: &Gateway, name: &str) -> Result<Arc<crate::api::SiteApi>, Respon
         })
 }
 
-/// The endpoints a site's clients called (`[sites.api] discover`).
+fn site_api(gw: &Gateway, name: &str) -> Result<Arc<crate::api::SiteApi>, Response> {
+    site_with_api(gw, name).map(|(_, api)| api)
+}
+
+/// Reconciled four-state API inventory (`documented_active`, `drifted`,
+/// `shadow`, `zombie`) plus BOLA tracker summary (`[sites.api]`).
 pub async fn api_inventory(
     State(gw): State<Arc<Gateway>>,
     wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
 ) -> Response {
     match site_api(&gw, &q.site) {
-        Ok(api) => Json(api.inventory.list()).into_response(),
+        Ok(api) => {
+            let now = wafi_common::util::unix_now() as u64;
+            let spec = api.current_spec();
+            let mut body = api
+                .inventory
+                .reconcile_at(spec.as_deref(), &api.config, now);
+            if let Some(bola) = &api.bola {
+                body["bola"] = bola.summary(now);
+            }
+            Json(body).into_response()
+        }
         Err(response) => response,
     }
 }
 
-/// The same as an OpenAPI 3 draft.
+/// Discovered OpenAPI 3.0.3 draft (with inferred types and `x-wafi-object-id`).
 pub async fn api_openapi(
     State(gw): State<Arc<Gateway>>,
     wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
@@ -792,6 +831,188 @@ pub async fn api_openapi(
         Ok(api) => Json(api.inventory.openapi(&q.site)).into_response(),
         Err(response) => response,
     }
+}
+
+/// Minimal OpenAPI 3.0.3 patch containing only `shadow` and `drifted` additions.
+pub async fn api_openapi_patch(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
+) -> Response {
+    match site_api(&gw, &q.site) {
+        Ok(api) => {
+            let now = wafi_common::util::unix_now() as u64;
+            let spec = api.current_spec();
+            Json(
+                api.inventory
+                    .openapi_patch(&q.site, spec.as_deref(), &api.config, now),
+            )
+            .into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+/// Return the currently active OpenAPI 3.x contract for a site.
+pub async fn api_get_contract(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
+) -> Response {
+    match site_api(&gw, &q.site) {
+        Ok(api) => match api.current_doc() {
+            Some(doc) => Json(doc).into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "site has no active API contract"})),
+            )
+                .into_response(),
+        },
+        Err(response) => response,
+    }
+}
+
+/// Hot-replace a site's entire OpenAPI 3.x contract (JSON or YAML) at runtime.
+pub async fn api_put_contract(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
+    body: String,
+) -> Response {
+    let api = match site_api(&gw, &q.site) {
+        Ok(api) => api,
+        Err(response) => return response,
+    };
+    let doc = match crate::api::parse_openapi_text(&body) {
+        Ok(d) => d,
+        Err(e) => return failed(e),
+    };
+    match api.replace_contract(doc) {
+        Ok(operations) => Json(json!({
+            "ok": true,
+            "site": q.site,
+            "operations": operations,
+        }))
+        .into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+/// Dynamically add or update a single custom API endpoint in the live contract
+/// (or promote a discovered Shadow API into the contract).
+pub async fn api_upsert_endpoint(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
+    Json(endpoint): Json<crate::api::CustomEndpointSpec>,
+) -> Response {
+    let api = match site_api(&gw, &q.site) {
+        Ok(api) => api,
+        Err(response) => return response,
+    };
+    match api.upsert_endpoint(&endpoint) {
+        Ok(operations) => Json(json!({
+            "ok": true,
+            "site": q.site,
+            "method": endpoint.method.to_ascii_uppercase(),
+            "path": endpoint.path,
+            "operations": operations,
+        }))
+        .into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+/// Dynamically remove an endpoint from the site's live API contract.
+pub async fn api_delete_endpoint(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<EndpointDeleteQuery>,
+) -> Response {
+    let api = match site_api(&gw, &q.site) {
+        Ok(api) => api,
+        Err(response) => return response,
+    };
+    match api.remove_endpoint(&q.method, &q.path) {
+        Ok(true) => Json(json!({
+            "ok": true,
+            "removed": true,
+            "site": q.site,
+            "method": q.method.to_ascii_uppercase(),
+            "path": q.path,
+        }))
+        .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "endpoint not found in active API contract"})),
+        )
+            .into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+/// One-click governance action: install a live, reload-free virtual [`Patch`]
+/// blocking a discovered `shadow` or `zombie` API endpoint.
+pub async fn api_inventory_block(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,
+    wafi_http::router::Extension(operator): wafi_http::router::Extension<
+        crate::admin_auth::Operator,
+    >,
+    Json(req): Json<ApiBlockEndpointRequest>,
+) -> Response {
+    let (site, _api) = match site_with_api(&gw, &q.site) {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    let method = req.method.trim().to_ascii_uppercase();
+    let path = req.path.trim();
+    if method.is_empty() || !path.starts_with('/') {
+        return failed(anyhow::anyhow!(
+            "method must be non-empty and path must start with '/'"
+        ));
+    }
+    let regex = crate::api::template_to_path_regex(path);
+    let host = if site.name != "default" {
+        vec![site.name.clone()]
+    } else {
+        Vec::new()
+    };
+    let security = gw.app.security.clone();
+    let now = crate::security::state::now();
+    let slug: String = format!("{}-{}-{}", site.name, method.to_ascii_lowercase(), path)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(56)
+        .collect();
+    let patch = crate::security::patches::Patch {
+        id: format!("api-block-{slug}"),
+        description: req
+            .description
+            .unwrap_or_else(|| format!("Block shadow/zombie API {method} {path} on {}", site.name)),
+        mode: req
+            .mode
+            .unwrap_or(crate::security::patches::PatchMode::Block),
+        status: req.status,
+        when: Some(crate::security::policy::Conditions {
+            host,
+            method: vec![method],
+            path_regex: Some(regex),
+            ..Default::default()
+        }),
+        seclang: None,
+        created: now,
+        until: req.expires_secs.map(|s| now + s),
+        author: format!("{} ({})", operator.name, operator.id),
+    };
+    if let Err(e) = security.validate_patch(&patch).await {
+        return failed(e);
+    }
+    if let Err(e) = security.patch_store.put(&patch).await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": format!("{e:#}")})),
+        )
+            .into_response();
+    }
+    security.refresh_patches().await;
+    tracing::warn!(patch = %patch.id, site = %site.name, author = %patch.author, "API endpoint blocked via virtual patch");
+    Json(json!(patch)).into_response()
 }
 
 fn distribution(gw: &Gateway) -> Result<&crate::security::distribution::Distribution, Response> {

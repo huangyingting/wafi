@@ -380,6 +380,43 @@ def request_has_active_payload(parsed: dict) -> bool:
     return False
 
 
+# Passive WordPress/app version-probe paths that are NOT real API exploit requests.
+PASSIVE_API_PATH_RE = re.compile(
+    r"(?:^/$|/readme\.txt$|/changelog\.txt$|/license\.txt$|/robots\.txt$|/favicon\.ico$|\.(?:css|js|png|jpg|jpeg|gif|svg|ico|woff2?)(?:\?|$))",
+    re.IGNORECASE,
+)
+
+
+def classify_api_security_cve(tags: Set[str], name: str) -> Optional[str]:
+    """Return an Issue #149 / #169 API-security category when a CVE template
+    represents an IDOR/BOLA, Auth-Bypass/BAC, or Shadow/Sensitive Exposure
+    vulnerability (complementing payload-injection CVEs)."""
+    nl = name.lower()
+    if "idor" in tags or "bola" in tags or "idor" in nl or "insecure direct object" in nl:
+        return "idor_bola"
+    if (
+        "auth-bypass" in tags
+        or "unauth" in tags
+        or "broken-access-control" in tags
+        or "bac" in tags
+        or "authentication bypass" in nl
+        or "missing authorization" in nl
+        or "improper access control" in nl
+        or "privilege escalation" in nl
+    ):
+        return "auth_bypass_bac"
+    if (
+        "exposure" in tags
+        or "disclosure" in tags
+        or "info-leak" in tags
+        or "sensitive-data" in tags
+        or "config" in tags
+        or "backup" in tags
+    ):
+        return "shadow_exposure"
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sync & audit 2020+ HTTP CVEs for WAF evaluation.")
     ap.add_argument("--since", type=int, default=2020, help="First CVE year (default: 2020)")
@@ -427,12 +464,17 @@ def main() -> int:
     out_all = cd.ZstdJsonlWriter(args.out / "cves_usable_in_scope.jsonl.zst")
     out_kev = cd.ZstdJsonlWriter(args.out / "cves_usable_kev.jsonl.zst")
     out_recent = cd.ZstdJsonlWriter(args.out / "cves_usable_2025_2026.jsonl.zst")
+    out_api = cd.ZstdJsonlWriter(args.out / "cves_api_security.jsonl.zst")
     seen_sha_all: Dict[str, set] = collections.defaultdict(set)
     seen_sha_kev: Dict[str, set] = collections.defaultdict(set)
     seen_sha_recent: Dict[str, set] = collections.defaultdict(set)
+    seen_sha_api: Dict[str, set] = collections.defaultdict(set)
     emitted_all = 0
     emitted_kev = 0
     emitted_recent = 0
+    emitted_api = 0
+    api_cves_by_cat = collections.Counter()
+    api_kev_by_cat = collections.Counter()
 
     for year in range(args.since, args.until + 1):
         ydir = args.repo / "http" / "cves" / str(year)
@@ -473,6 +515,53 @@ def main() -> int:
                 if is_kev:
                     kev_excluded_ids.append((cve_id, "no_http_block", name))
                 continue
+
+            # Also export Issue #149 / #169 API Security CVEs (IDOR/BOLA,
+            # Auth-Bypass/BAC, Shadow/Sensitive Exposure) when the template
+            # carries concrete non-passive HTTP requests.
+            api_cat = classify_api_security_cve(tags, name)
+            if api_cat is not None:
+                api_cands, _, api_oast, _ = render_template_requests(
+                    doc, cve_id, args.oast_domain
+                )
+                api_steps = [
+                    c
+                    for c in api_cands
+                    if not PASSIVE_API_PATH_RE.search(c[0]["uri"].split("?", 1)[0])
+                ]
+                if api_steps:
+                    api_cves_by_cat[api_cat] += 1
+                    if is_kev:
+                        api_kev_by_cat[api_cat] += 1
+                    for si, (parsed, _raw_b, _is_raw) in enumerate(api_steps):
+                        sha = parsed["raw_sha256"]
+                        if sha in seen_sha_api[cve_id]:
+                            continue
+                        seen_sha_api[cve_id].add(sha)
+                        out_api.write(
+                            {
+                                "id": f"nuclei-api:{cve_id}:s{si}",
+                                "source": "nuclei-cves-api",
+                                "label": "attack",
+                                "bucket": "api_security",
+                                "api_category": api_cat,
+                                "group_id": cve_id,
+                                "cve_year": year,
+                                "severity": severity,
+                                "is_kev": is_kev,
+                                "uses_oast": api_oast,
+                                "name": name,
+                                "method": parsed["method"],
+                                "uri": parsed["uri"],
+                                "http_version": parsed["http_version"],
+                                "headers": parsed["headers"],
+                                "body": parsed["body"],
+                                "body_b64": parsed["body_b64"],
+                                "body_len": parsed["body_len"],
+                                "raw_sha256": sha,
+                            }
+                        )
+                        emitted_api += 1
 
             # Check passive/version-only tags.
             matched_inj = tags & WAF_INJECTION_TAGS
@@ -610,6 +699,7 @@ def main() -> int:
     out_all.close()
     out_kev.close()
     out_recent.close()
+    out_api.close()
 
     head_sha = subprocess.check_output(
         ["git", "-C", str(args.repo), "rev-parse", "--short", "HEAD"], text=True
@@ -637,10 +727,15 @@ def main() -> int:
             "kev_in_templates": total_kev_all,
             "kev_usable_cves": total_kev_usable,
             "kev_usable_requests": emitted_kev,
+            "api_security_cves": sum(api_cves_by_cat.values()),
+            "api_security_requests": emitted_api,
+            "api_security_kev_cves": sum(api_kev_by_cat.values()),
         },
         "by_year": {str(y): dict(by_year[y]) for y in sorted(by_year)},
         "by_class_usable": dict(by_class_usable.most_common()),
         "by_class_kev": dict(by_class_kev.most_common()),
+        "api_security_by_category": dict(api_cves_by_cat.most_common()),
+        "api_security_kev_by_category": dict(api_kev_by_cat.most_common()),
         "exclusion_reasons": dict(exclusion_reasons.most_common()),
         "usable_cves": usable_cve_meta,
         "kev_excluded_sample": kev_excluded_ids[:50],
@@ -677,6 +772,10 @@ def main() -> int:
     for cls, cnt in by_class_usable.most_common():
         kcnt = by_class_kev.get(cls, 0)
         print(f"  {cls:18s}: {cnt:4d} CVEs (KEV: {kcnt:3d})")
+    print("\nAPI Security CVEs exported for Issue #149/#169 (`cves_api_security.jsonl.zst`):")
+    print(f"  Total API CVEs : {sum(api_cves_by_cat.values()):,} ({emitted_api:,} HTTP requests, KEV: {sum(api_kev_by_cat.values()):,})")
+    for cat, cnt in api_cves_by_cat.most_common():
+        print(f"    {cat:22s}: {cnt:4d} CVEs (KEV: {api_kev_by_cat.get(cat, 0):3d})")
     print("\nExclusion reasons (not usable as WAF payload tests):")
     for reason, cnt in exclusion_reasons.most_common():
         print(f"  {reason:42s}: {cnt:4d}")

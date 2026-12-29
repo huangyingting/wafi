@@ -1555,7 +1555,7 @@ async fn handle_inner(
     let api_operation = req
         .extensions()
         .get::<crate::api::ApiOperation>()
-        .filter(|o| o.0.body.is_some())
+        .filter(|o| o.operation.body.is_some() || !o.operation.body_content_types.is_empty())
         .cloned();
     let content_type = if inspection.is_some() || api_operation.is_some() {
         req.headers()
@@ -1821,33 +1821,44 @@ async fn handle_inner(
         }
     }
     if let Some(violation) = api_violation {
-        crate::guard::ensure_request_id(&mut ctx);
-        let block = site
+        let action = site
             .api
             .as_ref()
-            .is_some_and(|a| a.config.enforce == crate::api::ApiEnforce::Block);
-        let event = SecurityEvent::new(
-            &ctx,
-            parts.method.as_str(),
-            &parts.uri,
-            &parts.headers,
-            if block { "block" } else { "detect" },
-            "api",
-            if block { violation.status } else { 0 },
-        );
-        app.security
-            .refused(event.detail(violation.reason.clone()), ip, false)
-            .await;
-        if block {
-            log.finish(&app, &site, violation.status, None, "rejected:api");
-            return (
-                StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST),
-                wafi_http::router::Json(wafi_common::json!({
-                    "error": "request body not in the API description",
-                    "detail": violation.reason,
-                })),
+            .map_or(crate::api::PolicyAction::Detect, |a| {
+                a.config.action_for(violation.kind)
+            });
+        if action != crate::api::PolicyAction::Ignore {
+            crate::guard::ensure_request_id(&mut ctx);
+            let block = action == crate::api::PolicyAction::Block;
+            let source = if violation.signal == "bola_suspect" {
+                "api_bola"
+            } else {
+                "api"
+            };
+            let event = SecurityEvent::new(
+                &ctx,
+                parts.method.as_str(),
+                &parts.uri,
+                &parts.headers,
+                if block { "block" } else { "detect" },
+                source,
+                if block { violation.status } else { 0 },
             )
-                .into_response();
+            .rule(violation.kind.as_str())
+            .detail(violation.reason.clone());
+            app.security.refused(event, ip, false).await;
+            if block {
+                log.finish(&app, &site, violation.status, None, "rejected:api");
+                return (
+                    StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST),
+                    wafi_http::router::Json(wafi_common::json!({
+                        "error": "request body not in the API description",
+                        "kind": violation.kind.as_str(),
+                        "detail": violation.reason,
+                    })),
+                )
+                    .into_response();
+            }
         }
     }
     let mut streaming = match (&buffered, body.take()) {
@@ -2567,7 +2578,7 @@ struct BodyChecks<'a> {
 /// rest: refused in block mode, recorded in detect mode).
 enum BodyAnswer {
     Refused(Response),
-    Api(crate::api::Violation),
+    Api(crate::api::ContractDeviation),
 }
 
 /// One request's state as its body checks run: what they read, the request
@@ -2770,9 +2781,11 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                 }
             }
             BodyCheck::Api => {
-                let operation = c.api_operation.expect("configured");
-                let (operation, content_type, owned) = (
-                    Arc::clone(&operation.0),
+                let api_op = c.api_operation.expect("configured");
+                let (operation, path_vals, query_vals, content_type, owned) = (
+                    Arc::clone(&api_op.operation),
+                    api_op.path_values.clone(),
+                    api_op.query_values.clone(),
                     c.content_type.map(str::to_owned),
                     body.clone(),
                 );
@@ -2783,7 +2796,14 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                 );
                 match check
                     .run(owned.len(), move || {
-                        operation.check_body(content_type.as_deref(), &owned).err()
+                        operation
+                            .check_body_contract(
+                                content_type.as_deref(),
+                                &owned,
+                                &path_vals,
+                                &query_vals,
+                            )
+                            .err()
                     })
                     .await
                 {
@@ -2810,7 +2830,7 @@ impl BodyChecks<'_> {
         ctx: &mut RequestContext,
         log: Logged,
         body: &Bytes,
-    ) -> Result<(Logged, Option<crate::api::Violation>), Response> {
+    ) -> Result<(Logged, Option<crate::api::ContractDeviation>), Response> {
         let mut cx = BodyCx {
             checks: self,
             ctx,
