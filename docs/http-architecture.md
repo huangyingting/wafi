@@ -117,6 +117,15 @@ What stays version-specific, on purpose:
 - **Too many fields:** HTTP/1.1 and HTTP/3 answer 431, HTTP/2 resets the
   stream. `Host` counts as a field in HTTP/1.1; `:authority` does not count
   in HTTP/2 or HTTP/3.
+- **A body that disagrees with `Content-Length`, or malformed trailers:**
+  in HTTP/1.1 `Content-Length` frames the body, so there is nothing to
+  disagree with. HTTP/2 resets the stream (PROTOCOL_ERROR), HTTP/3 resets
+  both directions with H3_MESSAGE_ERROR (RFC 9114 §4.1.2), whatever the
+  handler is doing: the body reader signals the request task
+  (`StreamAbort`), and the bytes past `Content-Length` never reach the
+  handler. (Before 2026-12-29 HTTP/3 answered a missing body 400 and left
+  the rest to the handler, which a proxy answered 502; nothing reached
+  the backend either way.)
 
 HTTP/2 streams run in the connection's task (2026-12-29). Each stream's
 handler and response body are a driver future that the connection polls

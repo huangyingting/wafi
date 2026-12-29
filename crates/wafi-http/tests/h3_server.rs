@@ -728,3 +728,106 @@ async fn pass35_alert11_options_asterisk_preserves_authority_in_host() {
     assert_eq!(status, 200);
     assert_eq!(body, b"tenant.example");
 }
+
+fn data_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame::encode_header(ty::DATA, payload.len() as u64, &mut out);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// A body that disagrees with `Content-Length`, or malformed trailers, is a
+/// stream error H3_MESSAGE_ERROR on both directions (RFC 9114 §4.1.2), as
+/// HTTP/2's RST_STREAM PROTOCOL_ERROR is: not a 400, not a handler's
+/// answer, and the bytes past `Content-Length` never reach the handler
+/// (an HTTP/3 -> HTTP/1.1 proxy would write them after the request).
+#[tokio::test]
+async fn body_and_content_length_disagreeing_is_a_stream_error() {
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen = bodies.clone();
+    let (addr, cert, _ep, _drain) = custom_server(
+        h3::Limits {
+            max_field_section_size: 16 * 1024,
+            header_read_timeout: Duration::from_secs(5),
+            body_read_idle: Duration::from_secs(5),
+            body_read_total: Duration::from_secs(10),
+            send_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(30),
+            ..h3::Limits::default()
+        },
+        move |req: wafi_http_types::Request<wafi_http::Body>| {
+            let seen = seen.clone();
+            // A proxy: read the whole body, then answer.
+            async move {
+                match wafi_http::body::to_bytes(req.into_body(), 1 << 20).await {
+                    Ok(b) => {
+                        seen.lock().unwrap().push(b.to_vec());
+                        wafi_http_types::Response::new(wafi_http::Body::from("ok"))
+                    }
+                    Err(_) => wafi_http_types::Response::builder()
+                        .status(502)
+                        .body(wafi_http::Body::empty())
+                        .unwrap(),
+                }
+            }
+        },
+    )
+    .await;
+    let (_cep, conn) = connect_with_transport(addr, cert, quinn::TransportConfig::default()).await;
+    let _ctrl = control(&conn, &[]).await;
+    let post = |cl: &str| {
+        let mut f = get(b"/p");
+        f[0].1 = b"POST".to_vec();
+        f.push((b"content-length", cl.as_bytes().to_vec()));
+        request_bytes(&f)
+    };
+    let hidden = b"GET /s HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let mut trailers = Vec::new();
+    {
+        let mut block = Vec::new();
+        qpack::encoder::encode([(&b"transfer-encoding"[..], &b"chunked"[..])], &mut block);
+        frame::encode_header(ty::HEADERS, block.len() as u64, &mut trailers);
+        trailers.extend_from_slice(&block);
+    }
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("no body, Content-Length 5", post("5")),
+        ("body longer, one frame", {
+            let mut b = post("5");
+            b.extend(data_frame(&[&b"hello"[..], hidden].concat()));
+            b
+        }),
+        ("body longer, two frames", {
+            let mut b = post("5");
+            b.extend(data_frame(b"hello"));
+            b.extend(data_frame(hidden));
+            b
+        }),
+        ("body shorter", {
+            let mut b = post("10");
+            b.extend(data_frame(b"hello"));
+            b
+        }),
+        ("connection-specific trailer", {
+            let mut b = post("5");
+            b.extend(data_frame(b"hello"));
+            b.extend_from_slice(&trailers);
+            b
+        }),
+    ];
+    for (what, bytes) in cases {
+        assert_eq!(
+            exchange(&conn, &bytes).await,
+            Err(H3_MESSAGE_ERROR),
+            "{what}"
+        );
+    }
+    // The control: a body of the declared length is served.
+    let mut ok = post("5");
+    ok.extend(data_frame(b"hello"));
+    assert_eq!(exchange(&conn, &ok).await.unwrap(), (200, b"ok".to_vec()));
+    let bodies = bodies.lock().unwrap();
+    assert!(
+        bodies.iter().all(|b| b == b"hello"),
+        "a handler read past Content-Length: {bodies:?}"
+    );
+}
