@@ -156,13 +156,44 @@ fn attack_rule(id: &str) -> bool {
     })
 }
 
+/// The index of the rules entry that loads CRS's initialization
+/// (REQUEST-901-INITIALIZATION.conf, named or matched by a glob); the last
+/// entry when none does. Site tuning goes before it: a rule file after the
+/// CRS (custom rules, the semantic rules) once moved the tuning behind the
+/// CRS rules, too late for them; the proxy defaults that widen
+/// wafi-before-crs.conf's JSON-only content types then came after CRS 920420
+/// had refused every form POST.
+fn crs_entry(rules: &[PathBuf]) -> usize {
+    const INIT: &str = "REQUEST-901-INITIALIZATION.conf";
+    rules
+        .iter()
+        .position(|path| {
+            let Some(text) = path.to_str() else {
+                return false;
+            };
+            if path.file_name().is_some_and(|name| name == INIT) {
+                return true;
+            }
+            text.contains(['*', '?', '['])
+                && wafi_common::glob::glob(text).is_ok_and(|paths| {
+                    paths
+                        .iter()
+                        .any(|p| p.file_name().is_some_and(|n| n == INIT))
+                })
+        })
+        .unwrap_or(rules.len().saturating_sub(1))
+}
+
 impl Waf {
     pub fn load(config: &WafConfig) -> anyhow::Result<Option<Self>> {
         Self::load_with(config, "")
     }
 
     /// Load the rules with `tuning` (generated SecLang) inserted before the
-    /// last rules entry, the CRS rule files, where crs-setup's settings are.
+    /// CRS rule files (the entry holding REQUEST-901-INITIALIZATION.conf,
+    /// where crs-setup's settings are read; the last entry when none does),
+    /// so that rule files listed after the CRS do not move it past CRS's
+    /// initialization.
     /// The hosts of the tuning's presets are read from its comments
     /// (`waf_tuning::PRESET_MAP`).
     pub fn load_with(config: &WafConfig, tuning: &str) -> anyhow::Result<Option<Self>> {
@@ -170,8 +201,9 @@ impl Waf {
             return Ok(None);
         }
         let mut directives = String::new();
+        let crs = crs_entry(&config.rules);
         for (i, path) in config.rules.iter().enumerate() {
-            if i + 1 == config.rules.len() {
+            if i == crs {
                 directives.push_str(tuning);
                 directives.push('\n');
             }
@@ -680,6 +712,48 @@ mod tests {
         })
         .unwrap()
         .unwrap()
+    }
+
+    /// Rule files listed after the CRS (custom rules, the semantic rules)
+    /// leave the tuning where it belongs, before CRS's initialization. The
+    /// gateway's tuning widens wafi-before-crs.conf's API defaults (JSON
+    /// only) for proxied sites; behind the CRS it came too late for CRS
+    /// 920420's content type policy, and every form POST was refused.
+    #[test]
+    fn rule_files_after_the_crs_keep_the_tuning_before_it() {
+        let root = repo_root();
+        let extra = wafi_common::scratch::Scratch::file("after-crs", "conf");
+        std::fs::write(
+            extra.path(),
+            "SecRule ARGS \"@streq never-sent\" \"id:7000001,phase:2,deny,log\"\n",
+        )
+        .unwrap();
+        let config = WafConfig {
+            mode: WafMode::Block,
+            rules: vec![
+                root.join("deploy/gateway/waf/wafi-engine.conf"),
+                root.join("third_party/coreruleset/crs-setup.conf.example"),
+                root.join("deploy/gateway/waf/wafi-before-crs.conf"),
+                root.join("third_party/coreruleset/rules/*.conf"),
+                extra.path().to_path_buf(),
+            ],
+        };
+        assert_eq!(crs_entry(&config.rules), 3);
+        let tuning = "SecAction \"id:9000100,phase:1,pass,nolog,t:none,\
+            setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |application/json|'\"\n";
+        let tuned = Waf::load_with(&config, tuning).unwrap().unwrap();
+        let headers = headers(&[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("content-length", "25"),
+        ]);
+        let verdict = tuned.check_body(
+            &head("POST", "/login", &headers),
+            b"username=alice&remember=1",
+        );
+        assert!(verdict.is_none(), "{verdict:?}");
+        // No entry holds the CRS: the last one, as before.
+        assert_eq!(crs_entry(&config.rules[..3]), 2);
+        assert_eq!(crs_entry(&[]), 0);
     }
 
     /// Per-site tuning is an engine preset, chosen by the request's host:
