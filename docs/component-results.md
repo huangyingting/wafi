@@ -604,3 +604,80 @@ the bookkeeping of chains, skips and prepared runs), the summaries'
 first look at each variable (transforming and marking every value), and
 `setvar` macros (`%{tx.critical_anomaly_score}`, a dozen a transaction,
 read through `TxCollection::values`).
+
+Fourth round: what a rule that cannot match and a `setvar` cost. On a GET
+(callgrind, as above) `run_rules_from` was 48.6k instructions of its own
+per transaction, `evaluate_rule` 51k (about 21k of it the loop over the
+rules' gates), and `apply_setvar` 30k with what it called: about 1.8k per
+`setvar`, half of it expanding `%{tx.<key>}` (lowering and hashing the key,
+`TxCollection::values`) and most of the rest finding the variable to write
+the same way again.
+- A `setvar` on `TX` has a plan (`plan::SetVarPlan`, beside the rule's):
+  its name, lowercased and looked up among the variables a transaction
+  shares when the ruleset loads, unless a macro makes it, and an operand
+  that is one `%{tx.<key>}` (after the sign of an increment) the same way.
+  The operand is read where the variable is, and `TxCollection::add_at`
+  and `set_at` write by the known position (a collection that shares
+  nothing takes none). The rules that raise anomaly scores gain most.
+- `run_rules_from` asks a rule's gates itself (`first_target`, what
+  `evaluate_rule` asked first): a rule none of whose targets can matter,
+  outside a chain, is passed over there, with what the steps after an
+  evaluation do for a rule that did not match, instead of going through
+  the evaluation's call and a run rule's bookkeeping; a rule that may
+  match gets its first target handed to `evaluate_rule`. Only a rule that
+  leaves nothing behind when it does not match is passed over so
+  (`RulePlan::passable`: no macro in its operator's argument, which names
+  the running rule and copies a regex error into `TX`, no `@restPath` or
+  `@geoLookup`). The ungated differential turns it off with the other
+  skips.
+
+| Request | before | `setvar` plans | + dead rules leave at once | |
+| --- | ---: | ---: | ---: | ---: |
+| GET with a query (profile) | 403,485 | 400,184 | 395,842 | −1.9% |
+| 1.8 KB JSON POST (profile) | 1,258,425 | 1,253,842 | 1,251,626 | −0.5% |
+| form POST (profile) | 346,225 | 342,684 | 336,949 | −2.7% |
+| blocked SQL injection (profile) | 360,294 | 346,193 | 341,144 | −5.3% |
+| `wc_get` | 384,905 | 380,812 | 378,366 | −1.7% |
+| `wc_form` | 422,575 | 418,831 | 414,612 | −1.9% |
+| `wc_json` | 333,940 | 330,383 | 325,765 | −2.4% |
+| `wc_json_2k` | 900,124 | 895,938 | 893,370 | −0.8% |
+| `wc_multipart` | 458,285 | 453,805 | 448,519 | −2.1% |
+| `wc_sqli` | 404,470 | 390,891 | 386,177 | −4.5% |
+| `wc_xss` | 418,173 | 404,828 | 399,453 | −4.5% |
+
+Through the gateway (`crates/wafi-gateway/examples/alloc_per_request.rs`,
+mimalloc, CRS 4.32 PL1, callgrind over 300 requests, each build in its own
+target directory, two runs each): `waf-get` 410,434 and 431,916 → 408,560
+and 405,709 instructions per request, `waf-json` 434,323 and 429,022 →
+407,574 and 407,361 (−6%); 162 and 202 allocations either way. The
+gateway's counts vary more from run to run than the bench's (the hash
+seeds).
+
+Allocations per transaction are unchanged (134 on the GET). Measured and
+dropped: the next step round 3 suggested, a loop over a run of rules
+none of which can match, before a rule is set up, decided by each rule's
+gates (and a shared comparison's verdict) and ending at the first rule
+that may match: −0.6% to +0.4% on top of the `setvar` plans. The run's
+checks were few instructions next to the gates themselves, which every
+rule still pays, and the rules that may match paid for them twice (the
+run's look and the main path's); what a dead rule saves is the
+evaluation's call and the bookkeeping after it, which the main path now
+skips without the run. The gates of a run cannot be decided once for all
+its rules: the CRS's neighbours share their targets but not their
+literal slots or transformation chains, so the summaries' verdicts
+differ rule by rule.
+
+What is left of a GET's 134 allocations in the engine (DHAT): the names
+of matched variables (`ResolvedName::rendered`, 18; 8 of them a scalar's
+name copied, which a `Cow<'static, str>` in `matched_vars` and the records
+would remove, the records copying it only when they are read), the part
+of a value a regex matched (9; a range into the value the record keeps
+would remove it, where the match ends on character boundaries), and the
+names and values `setvar` macros make for `TX` (17, CRS 920450's
+`tx.header_name_920450_%{tx.0}`), which `TX` keeps. A comparison's copy of
+the value it matched is the record's value, not an extra one. In
+instructions: the gates of the rules that are reached (about 21k on the
+GET), the summaries' first look at each variable (`rules_out_by_values`,
+about 140k with the transforming and marking it starts), and
+`CtlDirective::parse` of a `ctl:` text each time its rule matches (about
+600 each).
