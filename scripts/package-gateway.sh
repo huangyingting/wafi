@@ -17,15 +17,22 @@ NAME="wafi-gateway-$VERSION-linux-x86_64"
 STAGE="$ROOT/dist/$NAME"
 TARGET="$ROOT/target/musl"
 
+PGO="${PGO:-1}"
+case "$PGO" in
+  0|1) ;;
+  *) echo "PGO must be 0 or 1, got: $PGO" >&2; exit 1 ;;
+esac
+
 mkdir -p "$TARGET"
 docker run --rm \
   -v "$ROOT":/src:ro -v "$TARGET":/target -v "$HOME/.cargo/registry":/usr/local/cargo/registry \
-  -w /src -e CARGO_TARGET_DIR=/target rust:1-alpine \
-  sh -c "apk add --no-cache musl-dev cmake make perl g++ clang >/dev/null \
+  -w /src -e CARGO_TARGET_DIR=/target -e PGO="$PGO" \
+  -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" rust:1-alpine \
+  sh -c 'apk add --no-cache musl-dev cmake make perl g++ clang >/dev/null \
          && cargo build --release --locked -p wafi-gateway -p wafi-edge \
-         && if [ '${PGO:-1}' = 1 ]; then apk add --no-cache bash python3 py3-yaml curl openssl >/dev/null \
+         && if [ "$PGO" = 1 ]; then apk add --no-cache bash python3 py3-yaml curl openssl >/dev/null \
               && scripts/build/pgo.sh /target/release/wafi-gateway /target/pgo; fi \
-         && chown -R $(id -u):$(id -g) /target"
+         && chown -R "$HOST_UID:$HOST_GID" /target'
 
 for bin in wafi-gateway wafi-edge; do
   file "$TARGET/release/$bin" | grep -q "static" || { echo "$bin is not static" >&2; exit 1; }
