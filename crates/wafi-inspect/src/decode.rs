@@ -730,6 +730,504 @@ fn parse_zip64_extra(
     (None, None)
 }
 
+/// LSB-first bit reader for RFC 1951 DEFLATE block header inspection.
+struct BitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_pos: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8], byte_pos: usize, bit_pos: u8) -> Self {
+        Self {
+            data,
+            byte_pos,
+            bit_pos,
+        }
+    }
+
+    fn read_bits(&mut self, n: u8) -> Option<u32> {
+        let mut val = 0u32;
+        let mut shift = 0u8;
+        let mut rem = n;
+        while rem > 0 {
+            let b = *self.data.get(self.byte_pos)?;
+            let avail = 8 - self.bit_pos;
+            let take = rem.min(avail);
+            let mask = ((1u16 << take) - 1) as u8;
+            val |= (((b >> self.bit_pos) & mask) as u32) << shift;
+            shift += take;
+            rem -= take;
+            self.bit_pos += take;
+            if self.bit_pos == 8 {
+                self.bit_pos = 0;
+                self.byte_pos += 1;
+            }
+        }
+        Some(val)
+    }
+
+    fn peek_bits(&self, n: u8) -> (u32, u8) {
+        let mut val = 0u32;
+        let mut shift = 0u8;
+        let mut rem = n;
+        let mut bp = self.byte_pos;
+        let mut bit = self.bit_pos;
+        while rem > 0 {
+            let Some(&b) = self.data.get(bp) else {
+                break;
+            };
+            let avail = 8 - bit;
+            let take = rem.min(avail);
+            let mask = ((1u16 << take) - 1) as u8;
+            val |= (((b >> bit) & mask) as u32) << shift;
+            shift += take;
+            rem -= take;
+            bit += take;
+            if bit == 8 {
+                bit = 0;
+                bp += 1;
+            }
+        }
+        (val, shift)
+    }
+
+    fn advance_bits(&mut self, n: u8) {
+        let total = (self.bit_pos as usize) + (n as usize);
+        self.byte_pos = self.byte_pos.saturating_add(total >> 3);
+        self.bit_pos = (total & 7) as u8;
+    }
+
+    fn align_byte(&mut self) {
+        if self.bit_pos != 0 {
+            self.bit_pos = 0;
+            self.byte_pos = self.byte_pos.saturating_add(1);
+        }
+    }
+
+    fn read_u16_le(&mut self) -> Option<u16> {
+        let end = self.byte_pos.checked_add(2)?;
+        let bytes = self.data.get(self.byte_pos..end)?;
+        self.byte_pos = end;
+        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn consumed_bytes(&self) -> usize {
+        if self.bit_pos == 0 {
+            self.byte_pos
+        } else {
+            self.byte_pos.saturating_add(1)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ZeroBlockStep {
+    Next(usize, u8),
+    EmptyEnd(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanonicalHead {
+    EmptyStream(usize),
+    Block(usize, u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InflateStatus {
+    StreamEnd,
+    NeedInput,
+    OutFull,
+    ZeroRunYield,
+    Error,
+}
+
+#[inline]
+fn reverse_bits(code: u32, len: u8) -> u32 {
+    code.reverse_bits() >> (32 - len)
+}
+
+/// Validates a dynamic Huffman block (`BTYPE=10`) header and consumes its
+/// immediately following End-of-Block (`256`) symbol if and only if the block
+/// produces zero output bytes.
+fn try_skip_empty_dynamic_block(r: &mut BitReader<'_>) -> Option<()> {
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let num_litlen = (r.read_bits(5)? as usize) + 257;
+    let num_dist = (r.read_bits(5)? as usize) + 1;
+    let num_cl = (r.read_bits(4)? as usize) + 4;
+
+    let mut cl_lens = [0u8; 19];
+    for &sym in &CL_ORDER[..num_cl] {
+        cl_lens[sym] = r.read_bits(3)? as u8;
+    }
+
+    let mut cl_count = [0u32; 8];
+    for &len in &cl_lens {
+        if len > 0 {
+            cl_count[len as usize] += 1;
+        }
+    }
+    let mut cl_kraft = 0u32;
+    for (bits, &count) in cl_count.iter().enumerate().skip(1) {
+        cl_kraft += count << (7 - bits);
+    }
+    if cl_kraft == 0 || cl_kraft > 128 {
+        return None;
+    }
+    let mut code = 0u32;
+    let mut cl_next = [0u32; 8];
+    for bits in 1..=7 {
+        code = (code + cl_count[bits - 1]) << 1;
+        cl_next[bits] = code;
+    }
+    let mut cl_table = [(0u8, 0u8); 128];
+    for (sym, &len) in cl_lens.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        let c = cl_next[len as usize];
+        cl_next[len as usize] += 1;
+        let rev = reverse_bits(c, len) as usize;
+        let step = 1usize << len;
+        let mut idx = rev;
+        while idx < 128 {
+            cl_table[idx] = (sym as u8, len);
+            idx += step;
+        }
+    }
+
+    let total = num_litlen + num_dist;
+    let mut lens = [0u8; 320];
+    let mut i = 0usize;
+    while i < total {
+        let (peeked, avail) = r.peek_bits(7);
+        let (sym, len) = cl_table[peeked as usize];
+        if len == 0 || len > avail {
+            return None;
+        }
+        r.advance_bits(len);
+        match sym {
+            0..=15 => {
+                lens[i] = sym;
+                i += 1;
+            }
+            16 => {
+                if i == 0 {
+                    return None;
+                }
+                let prev = lens[i - 1];
+                let repeat = 3 + (r.read_bits(2)? as usize);
+                if i + repeat > total {
+                    return None;
+                }
+                lens[i..i + repeat].fill(prev);
+                i += repeat;
+            }
+            17 => {
+                let repeat = 3 + (r.read_bits(3)? as usize);
+                if i + repeat > total {
+                    return None;
+                }
+                i += repeat;
+            }
+            18 => {
+                let repeat = 11 + (r.read_bits(7)? as usize);
+                if i + repeat > total {
+                    return None;
+                }
+                i += repeat;
+            }
+            _ => return None,
+        }
+    }
+
+    let lit_lens = &lens[..num_litlen];
+    let dist_lens = &lens[num_litlen..total];
+    let eob_len = lit_lens[256];
+    if eob_len == 0 {
+        return None;
+    }
+
+    let mut lit_count = [0u32; 16];
+    for &len in lit_lens {
+        if len > 0 {
+            lit_count[len as usize] += 1;
+        }
+    }
+    let mut lit_kraft = 0u32;
+    for (bits, &count) in lit_count.iter().enumerate().skip(1) {
+        lit_kraft += count << (15 - bits);
+    }
+    if lit_kraft > 32_768 {
+        return None;
+    }
+
+    let mut dist_count = [0u32; 16];
+    for &len in dist_lens {
+        if len > 0 {
+            dist_count[len as usize] += 1;
+        }
+    }
+    let mut dist_kraft = 0u32;
+    for (bits, &count) in dist_count.iter().enumerate().skip(1) {
+        dist_kraft += count << (15 - bits);
+    }
+    if dist_kraft > 32_768 {
+        return None;
+    }
+
+    let mut lit_code = 0u32;
+    let mut lit_next = [0u32; 16];
+    for bits in 1..=15 {
+        lit_code = (lit_code + lit_count[bits - 1]) << 1;
+        lit_next[bits] = lit_code;
+    }
+    let less = lit_lens[..256].iter().filter(|&&l| l == eob_len).count() as u32;
+    let eob_msb = lit_next[eob_len as usize] + less;
+    let eob_lsb = reverse_bits(eob_msb, eob_len);
+    let sym_bits = r.read_bits(eob_len)?;
+    if sym_bits == eob_lsb { Some(()) } else { None }
+}
+
+/// Attempts to skip a single RFC 1951 zero-output DEFLATE block (`BTYPE=00`
+/// empty stored, `BTYPE=01` fixed EOB, or `BTYPE=10` dynamic EOB).
+fn try_skip_one_zero_deflate_block(
+    data: &[u8],
+    byte_pos: usize,
+    bit_pos: u8,
+) -> Option<ZeroBlockStep> {
+    let mut r = BitReader::new(data, byte_pos, bit_pos);
+    let bfinal = r.read_bits(1)?;
+    let btype = r.read_bits(2)?;
+    match btype {
+        0 => {
+            r.align_byte();
+            let len = r.read_u16_le()?;
+            let nlen = r.read_u16_le()?;
+            if len != 0 || (len ^ nlen) != 0xFFFF {
+                return None;
+            }
+            if bfinal == 1 {
+                Some(ZeroBlockStep::EmptyEnd(r.byte_pos))
+            } else {
+                Some(ZeroBlockStep::Next(r.byte_pos, 0))
+            }
+        }
+        1 => {
+            let sym = r.read_bits(7)?;
+            if sym != 0 {
+                return None;
+            }
+            if bfinal == 1 {
+                Some(ZeroBlockStep::EmptyEnd(r.consumed_bytes()))
+            } else {
+                Some(ZeroBlockStep::Next(r.byte_pos, r.bit_pos))
+            }
+        }
+        2 => {
+            try_skip_empty_dynamic_block(&mut r)?;
+            if bfinal == 1 {
+                Some(ZeroBlockStep::EmptyEnd(r.consumed_bytes()))
+            } else {
+                Some(ZeroBlockStep::Next(r.byte_pos, r.bit_pos))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Path-compressed memoization for stripping arbitrary zero-output DEFLATE
+/// block prefixes in strict `O(N)` time and `O(N)` memory (0 allocations on
+/// archives without zero-output prefixes).
+struct ZeroDeflateCache {
+    seen_zero: Vec<u8>,
+    checkpoints: std::collections::HashMap<u64, CanonicalHead>,
+}
+
+impl ZeroDeflateCache {
+    fn new() -> Self {
+        Self {
+            seen_zero: Vec::new(),
+            checkpoints: std::collections::HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn key(byte_pos: usize, bit_pos: u8) -> u64 {
+        ((byte_pos as u64) << 3) | (bit_pos as u64)
+    }
+
+    fn resolve(&mut self, value: &[u8], start_byte: usize) -> CanonicalHead {
+        let start_key = Self::key(start_byte, 0);
+        if let Some(&cached) = self.checkpoints.get(&start_key) {
+            return cached;
+        }
+        let Some(first_step) = try_skip_one_zero_deflate_block(value, start_byte, 0) else {
+            return CanonicalHead::Block(start_byte, 0);
+        };
+        if self.seen_zero.is_empty() {
+            self.seen_zero.resize(value.len(), 0);
+        }
+        let mut pending_keys: Vec<u64> = Vec::new();
+        let mut new_count = 0usize;
+        let mut cur_byte = start_byte;
+        let mut cur_bit = 0u8;
+        let mut step_opt = Some(first_step);
+        let result = loop {
+            match step_opt {
+                Some(step) => {
+                    let k = Self::key(cur_byte, cur_bit);
+                    let mask = 1u8 << cur_bit;
+                    if (self.seen_zero[cur_byte] & mask) == 0 {
+                        self.seen_zero[cur_byte] |= mask;
+                        if new_count == 0 || new_count % 64 == 0 {
+                            pending_keys.push(k);
+                        }
+                        new_count += 1;
+                    }
+                    match step {
+                        ZeroBlockStep::EmptyEnd(end_byte) => {
+                            break CanonicalHead::EmptyStream(end_byte);
+                        }
+                        ZeroBlockStep::Next(nb, nbit) => {
+                            let nk = Self::key(nb, nbit);
+                            if let Some(&cached) = self.checkpoints.get(&nk) {
+                                break cached;
+                            }
+                            cur_byte = nb;
+                            cur_bit = nbit;
+                            step_opt = try_skip_one_zero_deflate_block(value, cur_byte, cur_bit);
+                        }
+                    }
+                }
+                None => break CanonicalHead::Block(cur_byte, cur_bit),
+            }
+        };
+        for k in pending_keys {
+            self.checkpoints.insert(k, result);
+        }
+        result
+    }
+}
+
+/// Inflates a raw DEFLATE stream starting at `(head_byte, head_bit)` within
+/// `value[head_byte..limit]`, appending up to `max - out.len()` bytes to `out`.
+///
+/// When `head_bit != 0`, shifts input right by `head_bit` bits in 256-byte
+/// stack chunks; synthetic zero-padding on the trailing partial byte is only
+/// fed when `allow_partial_tail` is true (`limit == data_end`).
+#[allow(clippy::too_many_arguments)]
+fn inflate_deflate_from_bit(
+    value: &[u8],
+    head_byte: usize,
+    head_bit: u8,
+    limit: usize,
+    allow_partial_tail: bool,
+    out: &mut Vec<u8>,
+    max: usize,
+    max_zero_run: Option<usize>,
+) -> (InflateStatus, usize) {
+    if head_byte >= limit || out.len() >= max {
+        return (
+            if out.len() >= max {
+                InflateStatus::OutFull
+            } else {
+                InflateStatus::NeedInput
+            },
+            0,
+        );
+    }
+
+    let mut dec = flate2::Decompress::new(false);
+    let mut out_buf = [0u8; 4096];
+    let mut zero_run = 0usize;
+    let span = limit - head_byte;
+
+    let mut feed_chunk = |chunk: &[u8], out: &mut Vec<u8>| -> Option<InflateStatus> {
+        let mut chunk_pos = 0usize;
+        loop {
+            if out.len() >= max {
+                return Some(InflateStatus::OutFull);
+            }
+            let room = (max - out.len()).min(out_buf.len());
+            let in_before = dec.total_in();
+            let out_before = dec.total_out();
+            let res = dec.decompress(
+                &chunk[chunk_pos..],
+                &mut out_buf[..room],
+                flate2::FlushDecompress::None,
+            );
+            let in_step = (dec.total_in() - in_before) as usize;
+            let out_step = (dec.total_out() - out_before) as usize;
+            chunk_pos += in_step;
+            if out_step > 0 {
+                out.extend_from_slice(&out_buf[..out_step]);
+                zero_run = 0;
+            } else {
+                zero_run = zero_run.saturating_add(in_step);
+            }
+            match res {
+                Ok(flate2::Status::StreamEnd) => return Some(InflateStatus::StreamEnd),
+                Ok(flate2::Status::Ok | flate2::Status::BufError) => {
+                    if let Some(cap) = max_zero_run
+                        && zero_run >= cap
+                    {
+                        return Some(InflateStatus::ZeroRunYield);
+                    }
+                    if in_step == 0 && out_step == 0 {
+                        return None;
+                    }
+                }
+                Err(_) => return Some(InflateStatus::Error),
+            }
+        }
+    };
+
+    if head_bit == 0 {
+        let mut pos = head_byte;
+        while pos < limit {
+            let chunk_end = pos.saturating_add(256).min(limit);
+            if let Some(status) = feed_chunk(&value[pos..chunk_end], out) {
+                return (status, (dec.total_in() as usize).min(span));
+            }
+            pos = chunk_end;
+        }
+    } else {
+        let mut shift_buf = [0u8; 256];
+        let complete = span.saturating_sub(1);
+        let rshift = head_bit;
+        let lshift = 8 - head_bit;
+        let mut off = 0usize;
+        while off < complete {
+            let n = (complete - off).min(shift_buf.len());
+            for (dst, i) in shift_buf[..n].iter_mut().zip(off..off + n) {
+                let b0 = value[head_byte + i];
+                let b1 = value[head_byte + i + 1];
+                *dst = (b0 >> rshift) | (b1 << lshift);
+            }
+            if let Some(status) = feed_chunk(&shift_buf[..n], out) {
+                return (status, (dec.total_in() as usize).min(span));
+            }
+            off += n;
+        }
+        if allow_partial_tail {
+            let tail = [value[limit - 1] >> rshift];
+            if let Some(status) = feed_chunk(&tail, out) {
+                return (status, (dec.total_in() as usize).min(span));
+            }
+        }
+    }
+
+    let status = if out.len() >= max {
+        InflateStatus::OutFull
+    } else {
+        InflateStatus::NeedInput
+    };
+    (status, (dec.total_in() as usize).min(span))
+}
+
 /// The entries of a zip archive (stored or deflated), inflated up to `max`
 /// bytes in all, joined by newlines.
 ///
@@ -747,8 +1245,9 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
     const MAX_ENTRIES: usize = 4096;
     const MAX_EOCD_CDS: usize = 16;
     const MAX_TOTAL_CDS: usize = 3 * MAX_EOCD_CDS;
-    const MAX_Z64_MARKER_CHECKS: usize = 4096;
     const GO_EOCD_WINDOW: usize = 65 * 1024;
+    const MAX_PEEL_ROUNDS: usize = 64;
+    const FAST_ZERO_RUN_CAP: usize = 1024;
 
     let u16_at = |at: usize| {
         value
@@ -767,9 +1266,11 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
     };
 
     // Validate that `start` begins a structurally complete Central Directory
-    // record inside `limit`, not merely a stray 4-byte `PK\x01\x02` prefix.
-    let has_valid_cd_record = |start: usize, limit: usize| -> bool {
-        if !start.checked_add(46).is_some_and(|e| e <= limit)
+    // record within `value.len()` (matching Go `archive/zip`, which reads
+    // contiguous `PK\x01\x02` records up to EOF even if a record spans past
+    // `eocd_at` or `z64_at`).
+    let has_valid_cd_record = |start: usize| -> bool {
+        if !start.checked_add(46).is_some_and(|e| e <= value.len())
             || value.get(start..start + 4) != Some(CD)
         {
             return false;
@@ -784,144 +1285,138 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
             .and_then(|p| p.checked_add(n))
             .and_then(|p| p.checked_add(x))
             .and_then(|p| p.checked_add(c))
-            .is_some_and(|next| next <= limit)
+            .is_some_and(|next| next <= value.len())
     };
 
     // Explicit `z64_rel` may lie anywhere within `value.len()` (including
     // after `loc_at`, matching Go `archive/zip`), while backward `loc_at - 56`
-    // and heuristic scans are bounded by `loc_at`.
+    // and extended-sector lookups are bounded by `loc_at`.
     let has_z64_eocd_at = |cand: usize, limit: usize| -> bool {
         cand.checked_add(56).is_some_and(|e| e <= limit)
             && value.get(cand..cand + 4) == Some(Z64_EOCD)
     };
-    let valid_z64_eocd = |cand: usize, loc_at: usize| -> bool {
-        has_z64_eocd_at(cand, loc_at)
-            && u64_at(cand + 4).and_then(|rec_sz| cand.checked_add(12)?.checked_add(rec_sz))
-                == Some(loc_at)
-    };
 
     // Emit BOTH `base == 0` (Go `archive/zip`: ignores under-reported
-    // `cd_size` and reads contiguous `PK\x01\x02` records up to `cd_limit`)
-    // and signed `base = start - cd_offset` (supporting both positive and
-    // negative SFX base adjustments accepted by Python `zipfile` and Go).
+    // `cd_size` and reads contiguous `PK\x01\x02` records up to EOF) and
+    // signed `base = start - cd_offset` (supporting both positive and negative
+    // SFX base adjustments accepted by Python `zipfile` and Go, including
+    // under-reported `cd_size` < 46).
     let push_cd_bounds = |cd_size: usize,
                           cd_offset: usize,
                           cd_limit: usize,
-                          push_loc: &mut dyn FnMut((usize, usize, i128))| {
-        if cd_offset < cd_limit && has_valid_cd_record(cd_offset, cd_limit) {
-            push_loc((cd_offset, cd_limit, 0));
+                          push_loc: &mut dyn FnMut((usize, i128))| {
+        if cd_offset < value.len() && has_valid_cd_record(cd_offset) {
+            push_loc((cd_offset, 0));
         }
-        if cd_size >= 46
+        if cd_size > 0
             && let Some(start) = cd_limit.checked_sub(cd_size)
-            && has_valid_cd_record(start, cd_limit)
+            && has_valid_cd_record(start)
         {
             let base = (start as i128) - (cd_offset as i128);
-            push_loc((start, cd_limit, base));
+            push_loc((start, base));
         }
     };
 
-    // Pre-collect `PK\x06\x06` offsets in the tail window once in `O(W)` so
-    // repeated `PK\x06\x07`/`PK\x05\x06` markers cannot trigger `O(W * 4096)`
-    // backward rescans.
+    // Pre-index extended-sector `PK\x06\x06` markers by their exact target
+    // `loc_at = cand + 12 + rec_sz` in a single `O(W)` scan. Because each
+    // marker maps to at most one `loc_at` and each `eocd_at` queries its
+    // `loc_at` at most once, total Tier-3 work across all EOCDs is strictly
+    // `O(W)` with zero cross-EOCD budget starvation.
     let min_eocd_pos = value.len().saturating_sub(GO_EOCD_WINDOW);
-    let z64_scan_lo = min_eocd_pos.saturating_sub(4096);
+    let z64_scan_lo = min_eocd_pos.saturating_sub(4096 + 20);
     let z64_scan_hi = value.len().saturating_sub(55);
-    let mut z64_markers: Vec<usize> = Vec::new();
+    let mut z64_by_loc: std::collections::HashMap<usize, Vec<usize>> =
+        std::collections::HashMap::new();
     if z64_scan_lo < z64_scan_hi {
         for cand in z64_scan_lo..z64_scan_hi {
-            if value.get(cand..cand + 4) == Some(Z64_EOCD) {
-                z64_markers.push(cand);
+            if value.get(cand..cand + 4) == Some(Z64_EOCD)
+                && let Some(rec_sz) = u64_at(cand + 4)
+                && let Some(span) = rec_sz.checked_add(12)
+                && (57..=4096).contains(&span)
+                && let Some(target_loc) = cand.checked_add(span)
+                && target_loc <= value.len().saturating_sub(20)
+            {
+                z64_by_loc.entry(target_loc).or_default().push(cand);
             }
         }
     }
 
-    // Resolve distinct `(cd_start, cd_end, signed_base)` locations from a
-    // candidate EOCD with per-tier reservations so earlier candidates cannot
-    // evict 32-bit, explicit `z64_rel`, `loc_at - 56`, or extended-sector CDs.
-    let resolve_cd_list =
-        |eocd_at: usize, marker_budget: &mut usize| -> Vec<(usize, usize, i128)> {
-            let mut locs: Vec<(usize, usize, i128)> = Vec::new();
-            let push_unique =
-                |locs: &mut Vec<(usize, usize, i128)>, cap: usize, loc: (usize, usize, i128)| {
-                    if let Some(existing) = locs.iter_mut().find(|e| e.0 == loc.0 && e.2 == loc.2) {
-                        if loc.1 > existing.1 {
-                            existing.1 = loc.1;
-                        }
-                        return;
+    // Resolve distinct `(cd_start, signed_base)` locations from a candidate
+    // EOCD with dedicated per-tier capacities (`2 + 4 + 4 + 6 = 16 = MAX_EOCD_CDS`)
+    // so no tier can evict 32-bit, explicit `z64_rel`, `loc_at - 56`, or
+    // extended-sector CDs.
+    let resolve_cd_list = |eocd_at: usize| -> Vec<(usize, i128)> {
+        let mut locs: Vec<(usize, i128)> = Vec::new();
+        let push_unique = |locs: &mut Vec<(usize, i128)>, cap: usize, loc: (usize, i128)| {
+            if locs.contains(&loc) {
+                return;
+            }
+            if locs.len() < cap.min(MAX_EOCD_CDS) {
+                locs.push(loc);
+            }
+        };
+        let (Some(e32_size), Some(e32_offset)) = (u32_at(eocd_at + 12), u32_at(eocd_at + 16))
+        else {
+            return locs;
+        };
+
+        let has_u32_sentinel = e32_size == U32_MAX || e32_offset == U32_MAX;
+        let emit_32 = |locs: &mut Vec<(usize, i128)>| {
+            let tier_cap = locs.len() + 2;
+            let mut push_32 = |loc| push_unique(locs, tier_cap, loc);
+            push_cd_bounds(e32_size, e32_offset, eocd_at, &mut push_32);
+        };
+
+        if !has_u32_sentinel {
+            emit_32(&mut locs);
+        }
+
+        if let Some(loc_at) = eocd_at.checked_sub(20)
+            && value.get(loc_at..loc_at + 4) == Some(Z64_LOC)
+            && let Some(z64_rel) = u64_at(loc_at + 8)
+        {
+            let emit_z64 = |at: usize, tier_limit: usize, locs: &mut Vec<(usize, i128)>| -> usize {
+                let before = locs.len();
+                let tier_cap = before.saturating_add(tier_limit);
+                let mut push_z = |loc| push_unique(locs, tier_cap, loc);
+                if let (Some(z_sz), Some(z_off)) = (u64_at(at + 40), u64_at(at + 48)) {
+                    push_cd_bounds(z_sz, z_off, at, &mut push_z);
+                    let sfx_base = (at as i128) - (z64_rel as i128);
+                    if let Some(start) = sfx_base
+                        .checked_add(z_off as i128)
+                        .and_then(|v| usize::try_from(v).ok())
+                        && has_valid_cd_record(start)
+                    {
+                        push_z((start, sfx_base));
                     }
-                    if locs.len() < cap.min(MAX_EOCD_CDS) {
-                        locs.push(loc);
+                    let mix_sz = if e32_size == U32_MAX { z_sz } else { e32_size };
+                    let mix_off = if e32_offset == U32_MAX {
+                        z_off
+                    } else {
+                        e32_offset
+                    };
+                    if (mix_sz, mix_off) != (z_sz, z_off) {
+                        push_cd_bounds(mix_sz, mix_off, at, &mut push_z);
                     }
-                };
-            let (Some(e32_size), Some(e32_offset)) = (u32_at(eocd_at + 12), u32_at(eocd_at + 16))
-            else {
-                return locs;
+                }
+                locs.len() - before
             };
 
-            if e32_size != U32_MAX && e32_offset != U32_MAX {
-                let tier_cap = locs.len() + 2;
-                let mut push_32 = |loc| push_unique(&mut locs, tier_cap, loc);
-                push_cd_bounds(e32_size, e32_offset, eocd_at, &mut push_32);
+            // Tier 1: explicit `z64_rel` (anywhere in `0..=value.len()-56`).
+            if has_z64_eocd_at(z64_rel, value.len()) {
+                emit_z64(z64_rel, 4, &mut locs);
             }
-
-            if let Some(loc_at) = eocd_at.checked_sub(20)
-                && value.get(loc_at..loc_at + 4) == Some(Z64_LOC)
-                && let Some(z64_rel) = u64_at(loc_at + 8)
-            {
-                let emit_z64 =
-                    |at: usize, tier_limit: usize, locs: &mut Vec<(usize, usize, i128)>| -> usize {
-                        let before = locs.len();
-                        let tier_cap = before.saturating_add(tier_limit);
-                        let mut push_z = |loc| push_unique(locs, tier_cap, loc);
-                        if let (Some(z_sz), Some(z_off)) = (u64_at(at + 40), u64_at(at + 48)) {
-                            push_cd_bounds(z_sz, z_off, at, &mut push_z);
-                            let sfx_base = (at as i128) - (z64_rel as i128);
-                            if let Some(start) = sfx_base
-                                .checked_add(z_off as i128)
-                                .and_then(|v| usize::try_from(v).ok())
-                                && start < at
-                                && has_valid_cd_record(start, at)
-                            {
-                                push_z((start, at, sfx_base));
-                            }
-                            let mix_sz = if e32_size == U32_MAX { z_sz } else { e32_size };
-                            let mix_off = if e32_offset == U32_MAX {
-                                z_off
-                            } else {
-                                e32_offset
-                            };
-                            if (mix_sz, mix_off) != (z_sz, z_off) {
-                                push_cd_bounds(mix_sz, mix_off, at, &mut push_z);
-                            }
-                        }
-                        locs.len() - before
-                    };
-
-                // Tier 1: explicit `z64_rel` (anywhere in `0..=value.len()-56`).
-                if has_z64_eocd_at(z64_rel, value.len()) {
-                    emit_z64(z64_rel, 4, &mut locs);
+            // Tier 2: fixed `loc_at - 56` (standard/SFX ZIP64 EOCD).
+            if let Some(fixed_at) = loc_at.checked_sub(56) {
+                if fixed_at != z64_rel && has_z64_eocd_at(fixed_at, loc_at) {
+                    emit_z64(fixed_at, 4, &mut locs);
                 }
-                // Tier 2: fixed `loc_at - 56` (standard/SFX ZIP64 EOCD).
-                if let Some(fixed_at) = loc_at.checked_sub(56) {
-                    if fixed_at != z64_rel && has_z64_eocd_at(fixed_at, loc_at) {
-                        emit_z64(fixed_at, 4, &mut locs);
-                    }
-                    // Tier 3: extended-sector SFX ZIP64 EOCDs in `[scan_min, fixed_at)`,
-                    // scanned in reverse (closest to `loc_at` first) via pre-indexed
-                    // markers so earlier decoys cannot evict genuine extended records.
-                    let scan_min = loc_at.saturating_sub(4096);
-                    let lo = z64_markers.partition_point(|&m| m < scan_min);
-                    let hi = z64_markers.partition_point(|&m| m < fixed_at);
+                // Tier 3: extended-sector SFX ZIP64 EOCDs targeting `loc_at`,
+                // checked closest to `loc_at` first.
+                if let Some(cands) = z64_by_loc.get(&loc_at) {
                     let mut extra = 0usize;
-                    for &cand in z64_markers[lo..hi].iter().rev() {
-                        if *marker_budget == 0 {
-                            break;
-                        }
-                        *marker_budget -= 1;
-                        if cand != z64_rel
-                            && valid_z64_eocd(cand, loc_at)
-                            && emit_z64(cand, 3, &mut locs) > 0
-                        {
+                    for &cand in cands.iter().rev() {
+                        if cand < fixed_at && cand != z64_rel && emit_z64(cand, 3, &mut locs) > 0 {
                             extra += 1;
                             if extra >= 2 {
                                 break;
@@ -930,8 +1425,16 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
                     }
                 }
             }
-            locs
-        };
+        }
+
+        // Also resolve literal 32-bit EOCD offsets/sizes even when one field is
+        // `0xFFFF_FFFF` (accepted by Python `zipfile` with negative `base` and
+        // Go `archive/zip` when no ZIP64 record overrides it).
+        if has_u32_sentinel {
+            emit_32(&mut locs);
+        }
+        locs
+    };
 
     // Cumulative compressed-input budget for the local-header fallback path.
     let max_in = value.len();
@@ -944,10 +1447,9 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
     //    - rightmost trailing-bytes EOCD (`< value.len()`, Go/Python), and
     //    - rightmost truncated-comment EOCD (`> value.len()`, Python `zipfile`/Info-ZIP).
     if value.len() >= 22 {
-        let mut exact_locs: Vec<(usize, usize, i128)> = Vec::new();
-        let mut trailing_locs: Vec<(usize, usize, i128)> = Vec::new();
-        let mut truncated_locs: Vec<(usize, usize, i128)> = Vec::new();
-        let mut marker_budget = MAX_Z64_MARKER_CHECKS;
+        let mut exact_locs: Vec<(usize, i128)> = Vec::new();
+        let mut trailing_locs: Vec<(usize, i128)> = Vec::new();
+        let mut truncated_locs: Vec<(usize, i128)> = Vec::new();
         for pos in (min_eocd_pos..=value.len() - 22).rev() {
             if value.get(pos..pos + 4) == Some(EOCD)
                 && let Some(comment_len) = u16_at(pos + 20)
@@ -963,7 +1465,7 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
                         continue;
                     }
                 }
-                let locs = resolve_cd_list(pos, &mut marker_budget);
+                let locs = resolve_cd_list(pos);
                 if locs.is_empty() {
                     continue;
                 }
@@ -977,16 +1479,30 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
                 }
             }
         }
-        let mut cd_locs: Vec<(usize, usize, i128)> = Vec::new();
+
+        // Remember each EOCD bucket's primary CD (`locs[0]`) for Pass 0
+        // isolation so decoy secondary CDs cannot disrupt a clean authoritative CD.
+        let mut primary_cds: Vec<(usize, i128)> = Vec::new();
+        for prim in [
+            exact_locs.first().copied(),
+            trailing_locs.first().copied(),
+            truncated_locs.first().copied(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !primary_cds.contains(&prim) {
+                primary_cds.push(prim);
+            }
+        }
+
+        let mut cd_locs: Vec<(usize, i128)> = Vec::new();
         for loc in exact_locs
             .into_iter()
             .chain(trailing_locs)
             .chain(truncated_locs)
         {
-            if let Some(existing) = cd_locs.iter_mut().find(|e| e.0 == loc.0 && e.2 == loc.2) {
-                if loc.1 > existing.1 {
-                    existing.1 = loc.1;
-                }
+            if cd_locs.contains(&loc) {
                 continue;
             }
             if cd_locs.len() < MAX_TOTAL_CDS {
@@ -999,13 +1515,17 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
             // `MAX_ENTRIES` cap so a decoy CD cannot starve others.
             let mut by_start: std::collections::HashMap<(usize, usize), usize> =
                 std::collections::HashMap::new();
-            for (cd_start, cd_end, base) in cd_locs {
+            let mut primary_deflate_starts: Vec<Vec<usize>> = vec![Vec::new(); primary_cds.len()];
+
+            for (cd_start, base) in cd_locs {
+                let primary_idx = primary_cds.iter().position(|&p| p == (cd_start, base));
                 let mut pos = cd_start;
                 let mut cd_count = 0usize;
-                // Iterate by `cd_end` rather than EOCD `entries` so under-reported
-                // entry counts cannot hide trailing Central Directory records.
+                // Iterate contiguous `PK\x01\x02` records up to `value.len()`
+                // (matching Go `archive/zip`), rather than stopping at EOCD
+                // `entries` or `eocd_at`/`z64_at`.
                 while cd_count < MAX_ENTRIES
-                    && pos.checked_add(46).is_some_and(|e| e <= cd_end)
+                    && pos.checked_add(46).is_some_and(|e| e <= value.len())
                     && value.get(pos..pos + 4) == Some(CD)
                 {
                     cd_count += 1;
@@ -1040,7 +1560,7 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
                     let Some(next_pos) = extra_end.checked_add(comment_len) else {
                         break;
                     };
-                    if next_pos > cd_end {
+                    if next_pos > value.len() {
                         break;
                     }
                     if uncompressed == U32_MAX || compressed == U32_MAX || local_rel == U32_MAX {
@@ -1089,32 +1609,37 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
                                 }
                             })
                             .or_insert(data_end);
+                        if method == 8
+                            && data_at < data_end
+                            && let Some(idx) = primary_idx
+                        {
+                            primary_deflate_starts[idx].push(data_at);
+                        }
                     }
                 }
             }
 
             let mut stored_entries: Vec<(usize, usize)> = Vec::new();
-            let mut deflate_entries: Vec<(usize, usize)> = Vec::new();
+            let mut raw_deflate: Vec<(usize, usize)> = Vec::new();
             for ((method, data_at), data_end) in by_start {
                 if data_at >= data_end {
                     continue;
                 }
                 match method {
                     0 => stored_entries.push((data_at, data_end)),
-                    8 => deflate_entries.push((data_at, data_end)),
+                    8 => raw_deflate.push((data_at, data_end)),
                     _ => {}
                 }
             }
             stored_entries.sort_unstable();
-            deflate_entries.sort_unstable();
+            raw_deflate.sort_unstable();
 
             let mut out = Vec::new();
 
             // Stored (`method == 0`): merge strictly overlapping spans (`s < cur_e`)
             // in a single `O(K)` sweep so every Stored entry appears verbatim as a
             // contiguous subslice of `out` while total bytes copied remain strictly
-            // `<= value.len()` (preventing overlapping decoys from starving disjoint
-            // entries or prematurely saturating `max`).
+            // `<= value.len()`.
             let mut merged_stored: Vec<(usize, usize)> = Vec::new();
             for (s, e) in stored_entries {
                 if let Some(last) = merged_stored.last_mut()
@@ -1139,115 +1664,193 @@ fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
                 }
             }
 
-            // DEFLATE (`method == 8`): three strictly linear-input (`O(N)`),
-            // `O(K log K)` passes that schedule solely on `data_at` and ACTUAL
-            // DEFLATE bytes consumed (immune to inflated/clamped `data_end` and
-            // free of quadratic interval shifting or overlap-sort DoS):
-            // - Pass 1 (ascending `data_at`, disjoint): extracts outermost entries.
-            // - Pass 2 (ascending `data_at`, disjoint on deferred): extracts
-            //   nested entries inside a wrapper (e.g. DEFLATE stored-block wrapper).
-            // - Pass 3 (descending `data_at`, bounded by `out_min_start` and
-            //   `zero_min_start`): extracts entries even beneath arbitrarily many
-            //   nested wrappers and overlapping zero-output DEFLATE decoys.
-            let mut deferred_p2: Vec<(usize, usize)> = Vec::new();
-            let mut cursor = 0usize;
-            for &(data_at, data_end) in &deflate_entries {
-                if out.len() >= max {
-                    break;
-                }
-                if data_at < cursor {
-                    deferred_p2.push((data_at, data_end));
-                    continue;
-                }
-                let slice = &value[data_at..data_end];
-                let room = (max - out.len()) as u64;
-                let before = out.len();
-                let mut dec = flate2::read::DeflateDecoder::new(slice);
-                let _ = (&mut dec).take(room).read_to_end(&mut out);
-                let consumed = dec.total_in() as usize;
-                cursor = data_at.saturating_add(consumed);
-                if out.len() > before && out.len() < max {
-                    out.push(b'\n');
-                }
-            }
-
-            let mut deferred_p3: Vec<(usize, usize)> = Vec::new();
-            let mut cursor2 = 0usize;
-            for &(data_at, data_end) in &deferred_p2 {
-                if out.len() >= max {
-                    break;
-                }
-                if data_at < cursor2 {
-                    deferred_p3.push((data_at, data_end));
-                    continue;
-                }
-                let slice = &value[data_at..data_end];
-                let room = (max - out.len()) as u64;
-                let before = out.len();
-                let mut dec = flate2::read::DeflateDecoder::new(slice);
-                let _ = (&mut dec).take(room).read_to_end(&mut out);
-                let consumed = dec.total_in() as usize;
-                cursor2 = data_at.saturating_add(consumed);
-                if out.len() > before && out.len() < max {
-                    out.push(b'\n');
+            // DEFLATE (`method == 8`):
+            // 1. Canonicalize every entry in descending `data_at` order by
+            //    stripping arbitrary RFC-1951 zero-output block prefixes
+            //    (`BTYPE=00` empty stored, `BTYPE=01` fixed EOB, `BTYPE=10`
+            //    dynamic EOB) in strict `O(N)` total time, collapsing streams
+            //    that converge to the same `(head_byte, head_bit)` to their
+            //    largest `data_end`.
+            // 2. Pass 0: run one disjoint ascending pass per primary CD
+            //    (at most 3 CDs) so secondary decoy CDs cannot disrupt a clean
+            //    authoritative CD.
+            // 3. Alternating ascending (outermost-first) and descending
+            //    (innermost-first) disjoint peeling rounds within a strict
+            //    `O(N)` input budget (`6 * max_in`): clipped outer entries in
+            //    descending rounds roll back and run unclamped in subsequent
+            //    rounds instead of being truncated, while entries hitting
+            //    >1 KiB mid-stream zero-output runs yield to `slow_deferred`
+            //    and drain after all fast entries complete.
+            let mut zero_cache = ZeroDeflateCache::new();
+            let mut by_head: std::collections::HashMap<(usize, u8), usize> =
+                std::collections::HashMap::new();
+            let mut start_to_head: std::collections::HashMap<usize, (usize, u8)> =
+                std::collections::HashMap::new();
+            for &(data_at, data_end) in raw_deflate.iter().rev() {
+                if let CanonicalHead::Block(hb, hbit) = zero_cache.resolve(value, data_at)
+                    && hb < data_end
+                {
+                    start_to_head.insert(data_at, (hb, hbit));
+                    by_head
+                        .entry((hb, hbit))
+                        .and_modify(|end| {
+                            if data_end > *end {
+                                *end = data_end;
+                            }
+                        })
+                        .or_insert(data_end);
                 }
             }
 
-            let mut out_min_start = value.len();
-            let mut zero_min_start = value.len();
-            for &(data_at, data_end) in deferred_p3.iter().rev() {
-                if out.len() >= max {
+            let mut extracted: std::collections::HashSet<(usize, u8)> =
+                std::collections::HashSet::new();
+
+            // Pass 0: primary CD isolation (one disjoint ascending pass per
+            // EOCD bucket's primary CD, <= 3 * value.len() total input).
+            for starts in primary_deflate_starts {
+                if out.len() >= max || starts.is_empty() {
                     break;
                 }
-                let out_limit = data_end.min(out_min_start);
-                if data_at >= out_limit {
-                    continue;
-                }
-                let before = out.len();
-                if zero_min_start >= out_limit {
-                    let room = (max - out.len()) as u64;
-                    let mut dec = flate2::read::DeflateDecoder::new(&value[data_at..out_limit]);
-                    let _ = (&mut dec).take(room).read_to_end(&mut out);
-                    let consumed = dec.total_in() as usize;
-                    if out.len() > before {
-                        out_min_start = data_at;
-                        if out.len() < max {
-                            out.push(b'\n');
-                        }
-                    } else if consumed >= 5 {
-                        zero_min_start = data_at;
+                let mut prim_entries: Vec<(usize, u8, usize)> = starts
+                    .into_iter()
+                    .filter_map(|s| {
+                        let head = *start_to_head.get(&s)?;
+                        let end = *by_head.get(&head)?;
+                        Some((head.0, head.1, end))
+                    })
+                    .collect();
+                prim_entries.sort_unstable();
+                prim_entries.dedup_by_key(|e| (e.0, e.1));
+
+                let mut cursor = 0usize;
+                for (hb, hbit, end) in prim_entries {
+                    if out.len() >= max {
+                        break;
                     }
+                    if hb < cursor || extracted.contains(&(hb, hbit)) {
+                        continue;
+                    }
+                    let before = out.len();
+                    let (_status, consumed) =
+                        inflate_deflate_from_bit(value, hb, hbit, end, true, &mut out, max, None);
+                    extracted.insert((hb, hbit));
+                    cursor = hb.saturating_add(consumed);
+                    if out.len() > before && out.len() < max {
+                        out.push(b'\n');
+                    }
+                }
+            }
+
+            let mut pending: Vec<(usize, u8, usize)> = by_head
+                .into_iter()
+                .filter(|(head, _)| !extracted.contains(head))
+                .map(|((hb, hbit), end)| (hb, hbit, end))
+                .collect();
+            pending.sort_unstable();
+
+            let peel_budget = max_in.saturating_mul(6);
+            let mut peel_in = 0usize;
+            let mut slow_deferred: Vec<(usize, u8, usize)> = Vec::new();
+            let mut round = 0usize;
+
+            while !pending.is_empty()
+                && out.len() < max
+                && peel_in < peel_budget
+                && round < MAX_PEEL_ROUNDS
+            {
+                let zero_cap = if round == 0 {
+                    None
                 } else {
-                    // Entry crosses into an already-observed zero-output region:
-                    // probe up to `zero_min_start` (+8 B when within a 5-byte
-                    // stored-block header so literal payload bytes emit output)
-                    // and continue to `out_limit` only if output is produced.
-                    let probe_limit = if zero_min_start.saturating_sub(data_at) < 8 {
-                        zero_min_start.saturating_add(8).min(out_limit)
-                    } else {
-                        zero_min_start
-                    };
-                    let room = (max - out.len()) as u64;
-                    let mut dec = flate2::read::DeflateDecoder::new(&value[data_at..probe_limit]);
-                    let _ = (&mut dec).take(room).read_to_end(&mut out);
-                    let consumed = dec.total_in() as usize;
-                    if out.len() > before {
-                        if probe_limit < out_limit {
-                            out.truncate(before);
-                            let full_room = (max - out.len()) as u64;
-                            let mut full_dec =
-                                flate2::read::DeflateDecoder::new(&value[data_at..out_limit]);
-                            let _ = (&mut full_dec).take(full_room).read_to_end(&mut out);
+                    Some(FAST_ZERO_RUN_CAP)
+                };
+                if round % 2 == 0 {
+                    // Ascending disjoint peel (outermost-first).
+                    let mut next_pending: Vec<(usize, u8, usize)> = Vec::new();
+                    let mut cursor = 0usize;
+                    for &(hb, hbit, end) in &pending {
+                        if out.len() >= max || peel_in >= peel_budget {
+                            break;
                         }
-                        out_min_start = data_at;
-                        if out.len() < max {
+                        if hb < cursor {
+                            next_pending.push((hb, hbit, end));
+                            continue;
+                        }
+                        let before = out.len();
+                        let (status, consumed) = inflate_deflate_from_bit(
+                            value, hb, hbit, end, true, &mut out, max, zero_cap,
+                        );
+                        peel_in = peel_in.saturating_add(consumed);
+                        cursor = hb.saturating_add(consumed);
+                        if status == InflateStatus::ZeroRunYield {
+                            out.truncate(before);
+                            slow_deferred.push((hb, hbit, end));
+                        } else if out.len() > before && out.len() < max {
                             out.push(b'\n');
                         }
-                    } else if data_at.saturating_add(consumed) >= zero_min_start || consumed >= 5 {
-                        zero_min_start = data_at;
                     }
+                    pending = next_pending;
+                } else {
+                    // Descending disjoint peel (innermost-first). Entries
+                    // clipped by `cursor_hi` roll back and are deferred to
+                    // run unclamped in subsequent rounds.
+                    let mut next_pending: Vec<(usize, u8, usize)> = Vec::new();
+                    let mut cursor_hi = value.len();
+                    for &(hb, hbit, end) in pending.iter().rev() {
+                        if out.len() >= max || peel_in >= peel_budget {
+                            break;
+                        }
+                        let limit = end.min(cursor_hi);
+                        if hb >= limit {
+                            next_pending.push((hb, hbit, end));
+                            continue;
+                        }
+                        let before = out.len();
+                        let (status, consumed) = inflate_deflate_from_bit(
+                            value,
+                            hb,
+                            hbit,
+                            limit,
+                            limit == end,
+                            &mut out,
+                            max,
+                            zero_cap,
+                        );
+                        peel_in = peel_in.saturating_add(consumed);
+                        cursor_hi = hb;
+                        if status == InflateStatus::ZeroRunYield {
+                            out.truncate(before);
+                            slow_deferred.push((hb, hbit, end));
+                        } else if limit < end
+                            && status == InflateStatus::NeedInput
+                            && out.len() < max
+                        {
+                            out.truncate(before);
+                            next_pending.push((hb, hbit, end));
+                        } else if out.len() > before && out.len() < max {
+                            out.push(b'\n');
+                        }
+                    }
+                    next_pending.reverse();
+                    pending = next_pending;
+                }
+                round += 1;
+            }
+
+            // Drain entries that yielded on >1 KiB mid-stream zero-output runs
+            // once all fast entries have completed.
+            for (hb, hbit, end) in slow_deferred {
+                if out.len() >= max || peel_in >= peel_budget {
+                    break;
+                }
+                let before = out.len();
+                let (_status, consumed) =
+                    inflate_deflate_from_bit(value, hb, hbit, end, true, &mut out, max, None);
+                peel_in = peel_in.saturating_add(consumed);
+                if out.len() > before && out.len() < max {
+                    out.push(b'\n');
                 }
             }
+
             if !out.is_empty() {
                 return Some(out);
             }
@@ -2538,6 +3141,345 @@ mod tests {
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .is_some_and(|s| s.contains("EVIL_PASS40_GO_65K")),
             "Pass-40 Alert #13: EOCD in Go's 65 KiB tail window was missed"
+        );
+    }
+
+    #[test]
+    fn zip_pass41_regressions() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let make_local = |name: &[u8], method: u16, extra_len: u16, data: &[u8]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"PK\x03\x04");
+            b.extend_from_slice(&20u16.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&method.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            b.extend_from_slice(&extra_len.to_le_bytes());
+            b.extend_from_slice(name);
+            b.extend_from_slice(data);
+            b
+        };
+        let make_cd = |name: &[u8], method: u16, comp: u32, local_off: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"PK\x01\x02");
+            b.extend_from_slice(&20u16.to_le_bytes());
+            b.extend_from_slice(&20u16.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&method.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&comp.to_le_bytes());
+            b.extend_from_slice(&comp.to_le_bytes());
+            b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&local_off.to_le_bytes());
+            b.extend_from_slice(name);
+            b
+        };
+        let make_eocd = |count: u16, cd_sz: u32, cd_off: u32, comment: &[u8]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"PK\x05\x06");
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            b.extend_from_slice(&cd_sz.to_le_bytes());
+            b.extend_from_slice(&cd_off.to_le_bytes());
+            b.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+            b.extend_from_slice(comment);
+            b
+        };
+        let stored_block = |bfinal: u8, payload: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(5 + payload.len());
+            let n = payload.len() as u16;
+            v.push(bfinal);
+            v.extend_from_slice(&n.to_le_bytes());
+            v.extend_from_slice(&(!n).to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+
+        // Pass-41 Alert #1 & #2: Target DEFLATE entry `E` wrapped inside two
+        // outer stored-block wrappers `W1`, `W2` AND containing BOTH:
+        // (1) an inner output-producing DEFLATE entry `D` right after `E`'s
+        //     5-byte non-final stored-block header (Alert #1), and
+        // (2) two 5-byte empty non-final stored blocks + a 5-byte stored
+        //     header wrapping a 7-byte empty DEFLATE stream `Z` (Alert #2).
+        let mut inner_d = DeflateEncoder::new(Vec::new(), Compression::default());
+        inner_d.write_all(b"INNER_DECOY").unwrap();
+        let inner_d_bytes = inner_d.finish().unwrap();
+
+        let mut e1_tail = DeflateEncoder::new(Vec::new(), Compression::default());
+        e1_tail
+            .write_all(b"EVIL_PASS41_ALERT1_UNTRUNCATED")
+            .unwrap();
+        let e1_tail_bytes = e1_tail.finish().unwrap();
+        let mut e1_stream = stored_block(0, &inner_d_bytes);
+        let d_in_e1 = 5usize; // right inside `e1`'s non-final stored block
+        e1_stream.extend_from_slice(&e1_tail_bytes);
+
+        let z_stream = [0x00, 0x00, 0x00, 0xff, 0xff, 0x03, 0x00]; // 7-byte empty DEFLATE
+        let mut e2_tail = DeflateEncoder::new(Vec::new(), Compression::default());
+        e2_tail
+            .write_all(b"EVIL_PASS41_ALERT2_ZERO_PREFIX")
+            .unwrap();
+        let e2_tail_bytes = e2_tail.finish().unwrap();
+        let mut e2_stream = Vec::new();
+        e2_stream.extend_from_slice(&stored_block(0, &[])); // 5 B empty
+        e2_stream.extend_from_slice(&stored_block(0, &[])); // 5 B empty
+        let z_in_e2 = e2_stream.len() + 5; // 15 B >= 8 B
+        e2_stream.extend_from_slice(&stored_block(0, &z_stream));
+        e2_stream.extend_from_slice(&e2_tail_bytes);
+
+        let mut inner_blob = Vec::new();
+        let e1_at_in_blob = inner_blob.len();
+        inner_blob.extend_from_slice(&e1_stream);
+        let e2_at_in_blob = inner_blob.len();
+        inner_blob.extend_from_slice(&e2_stream);
+
+        let w2_stream = stored_block(1, &inner_blob);
+        let w1_stream = stored_block(1, &w2_stream);
+
+        let mut a12 = Vec::new();
+        let w1_loc = a12.len() as u32;
+        a12.extend_from_slice(&make_local(b"w1", 8, 0, &[]));
+        let w2_loc = a12.len() as u32;
+        a12.extend_from_slice(&make_local(b"w2", 8, 0, &[]));
+        let e1_loc = a12.len() as u32;
+        a12.extend_from_slice(&make_local(b"e1", 8, 0, &[]));
+        let d_loc = a12.len() as u32;
+        a12.extend_from_slice(&make_local(b"d", 8, 0, &[]));
+        let e2_loc = a12.len() as u32;
+        a12.extend_from_slice(&make_local(b"e2", 8, 0, &[]));
+        let z_loc = a12.len() as u32;
+        a12.extend_from_slice(&make_local(b"z", 8, 0, &[]));
+        let w1_data = a12.len();
+        a12.extend_from_slice(&w1_stream);
+        let w2_data = w1_data + 5;
+        let blob_data = w2_data + 5;
+        let patch_extra = |buf: &mut [u8], loc: u32, name_len: usize, target: usize| {
+            let loc = loc as usize;
+            let extra = (target - (loc + 30 + name_len)) as u16;
+            buf[loc + 28..loc + 30].copy_from_slice(&extra.to_le_bytes());
+        };
+        patch_extra(&mut a12, w1_loc, 2, w1_data);
+        patch_extra(&mut a12, w2_loc, 2, w2_data);
+        patch_extra(&mut a12, e1_loc, 2, blob_data + e1_at_in_blob);
+        patch_extra(&mut a12, d_loc, 1, blob_data + e1_at_in_blob + d_in_e1);
+        patch_extra(&mut a12, e2_loc, 2, blob_data + e2_at_in_blob);
+        patch_extra(&mut a12, z_loc, 1, blob_data + e2_at_in_blob + z_in_e2);
+
+        let a12_cd_off = a12.len() as u32;
+        a12.extend_from_slice(&make_cd(b"w1", 8, w1_stream.len() as u32, w1_loc));
+        a12.extend_from_slice(&make_cd(b"w2", 8, w2_stream.len() as u32, w2_loc));
+        a12.extend_from_slice(&make_cd(b"e1", 8, e1_stream.len() as u32, e1_loc));
+        a12.extend_from_slice(&make_cd(b"d", 8, inner_d_bytes.len() as u32, d_loc));
+        a12.extend_from_slice(&make_cd(b"e2", 8, e2_stream.len() as u32, e2_loc));
+        a12.extend_from_slice(&make_cd(b"z", 8, z_stream.len() as u32, z_loc));
+        let a12_cd_sz = (a12.len() as u32) - a12_cd_off;
+        a12.extend_from_slice(&make_eocd(6, a12_cd_sz, a12_cd_off, b""));
+        let decoded12 = String::from_utf8_lossy(&zip(&a12, 65_536).unwrap()).into_owned();
+        assert!(
+            decoded12.contains("EVIL_PASS41_ALERT1_UNTRUNCATED"),
+            "Pass-41 Alert #1: inner output entry truncated outer DEFLATE stream"
+        );
+        assert!(
+            decoded12.contains("EVIL_PASS41_ALERT2_ZERO_PREFIX"),
+            "Pass-41 Alert #2: multi-byte zero-output prefix dropped outer DEFLATE stream"
+        );
+
+        // Pass-41 Alert #3: CD record whose variable field embeds `PK\x05\x06`
+        // (spanning past `eocd_at`) followed by a second contiguous CD record
+        // inside the EOCD comment (Go `archive/zip` reads up to EOF).
+        let mut a3 = Vec::new();
+        let ok3_off = a3.len() as u32;
+        a3.extend_from_slice(&make_local(b"ok", 0, 0, b"safe"));
+        let ev3_off = a3.len() as u32;
+        a3.extend_from_slice(&make_local(b"ev", 0, 0, b"EVIL_PASS41_SPAN_EOCD"));
+        let a3_cd_off = a3.len() as u32;
+        let rec2 = make_cd(b"ev", 0, 21, ev3_off);
+        // Embed an exact-EOF EOCD inside record 1's filename, with `rec2` as
+        // the EOCD's comment right after the 22-byte EOCD header.
+        let mut name_with_eocd = Vec::new();
+        name_with_eocd.extend_from_slice(b"pad");
+        let eocd_for_name = make_eocd(2, 46, a3_cd_off, &rec2);
+        // Record 1 ends right before `rec2`, so EOCD is inside record 1's name
+        // (`pos < eocd_at < next_pos`) and `rec2` immediately follows it!
+        name_with_eocd.extend_from_slice(&eocd_for_name[..22]);
+        let rec1 = make_cd(&name_with_eocd, 0, 4, ok3_off);
+        a3.extend_from_slice(&rec1);
+        a3.extend_from_slice(&rec2);
+        assert!(
+            paths(&a3)
+                .iter()
+                .any(|(t, p)| p == &[Decoding::Zip] && t.contains("EVIL_PASS41_SPAN_EOCD")),
+            "Pass-41 Alert #3: CD record spanning eocd_at + trailing CD record was dropped"
+        );
+
+        // Pass-41 Alert #4: `e32_offset == 0xFFFF_FFFF` as literal 32-bit offset
+        // with negative signed `base` and no ZIP64 locator (accepted by Python & Go).
+        let mut a4 = Vec::new();
+        a4.extend_from_slice(b"SFX!"); // prevent local-header fallback
+        let ev4_off = a4.len();
+        a4.extend_from_slice(&make_local(b"ev", 0, 0, b"EVIL_PASS41_U32MAX_OFF"));
+        let cd4_off = a4.len();
+        // `base = cd4_off - 0xFFFF_FFFF`, so `local_rel = 0xFFFF_FFFF - (cd4_off - ev4_off)`.
+        let local_rel4 = (u32::MAX as usize - (cd4_off - ev4_off)) as u32;
+        let cd4 = make_cd(b"ev", 0, 22, local_rel4);
+        a4.extend_from_slice(&cd4);
+        a4.extend_from_slice(&make_eocd(1, cd4.len() as u32, u32::MAX, b""));
+        assert!(
+            paths(&a4)
+                .iter()
+                .any(|(t, p)| p == &[Decoding::Zip] && t.contains("EVIL_PASS41_U32MAX_OFF")),
+            "Pass-41 Alert #4: literal e32_offset==0xFFFF_FFFF with negative base was skipped"
+        );
+
+        // Pass-41 Alert #5: 1,200 spoofed `PK\x06\x06` markers + 6 invalid
+        // `PK\x06\x07`/`PK\x05\x06` pairs in the trailing comment must NOT
+        // starve Tier 3 extended-sector SFX ZIP64 EOCD discovery.
+        let mut a5 = Vec::new();
+        a5.extend_from_slice(b"SFX_PREAMBLE!");
+        let ev5_off = a5.len();
+        a5.extend_from_slice(&make_local(b"ev", 0, 0, b"EVIL_PASS41_TIER3_Z64"));
+        let cd5_off = a5.len();
+        let cd5 = make_cd(b"ev", 0, 21, (ev5_off - 13) as u32);
+        a5.extend_from_slice(&cd5);
+        // Extended-sector ZIP64 EOCD (56 B + 16 B extensible sector = 72 B, rec_sz = 60).
+        let z64_ext_at = a5.len();
+        a5.extend_from_slice(b"PK\x06\x06");
+        a5.extend_from_slice(&60u64.to_le_bytes()); // 12 + 60 = 72
+        a5.extend_from_slice(&[0u8; 28]);
+        a5.extend_from_slice(&(cd5.len() as u64).to_le_bytes());
+        a5.extend_from_slice(&((cd5_off - 13) as u64).to_le_bytes());
+        a5.extend_from_slice(&[0u8; 16]); // extensible data sector
+        assert_eq!(a5.len() - z64_ext_at, 72);
+        // Locator has pre-SFX `z64_rel = z64_ext_at - 13` (not pointing at `PK\x06\x06`).
+        a5.extend_from_slice(b"PK\x06\x07");
+        a5.extend_from_slice(&0u32.to_le_bytes());
+        a5.extend_from_slice(&((z64_ext_at - 13) as u64).to_le_bytes());
+        a5.extend_from_slice(&1u32.to_le_bytes());
+        // Build hostile comment with 1,200 `PK\x06\x06` + 6 invalid `PK\x06\x07`/`PK\x05\x06`.
+        let mut hostile_cmt = Vec::new();
+        for _ in 0..1200 {
+            hostile_cmt.extend_from_slice(b"PK\x06\x06");
+        }
+        for _ in 0..6 {
+            hostile_cmt.extend_from_slice(b"PK\x06\x07");
+            hostile_cmt.extend_from_slice(&[0u8; 16]);
+            hostile_cmt.extend_from_slice(&make_eocd(0, 0, 0, b""));
+        }
+        a5.extend_from_slice(&make_eocd(0xFFFF, u32::MAX, u32::MAX, &hostile_cmt));
+        assert!(
+            paths(&a5)
+                .iter()
+                .any(|(t, p)| p == &[Decoding::Zip] && t.contains("EVIL_PASS41_TIER3_Z64")),
+            "Pass-41 Alert #5: comment decoy markers starved Tier 3 extended-sector ZIP64 EOCD"
+        );
+
+        // Pass-41 extra coverage: mid-byte empty fixed Huffman (`BTYPE=01`, 3 x 10 bits
+        // = 30 bits -> `head_bit == 6`) + empty dynamic Huffman (`BTYPE=10`) zero-output
+        // prefixes, followed by a real DEFLATE payload.
+        let push_bits = |bits: &mut Vec<u8>, mut val: u32, n: u8| {
+            for _ in 0..n {
+                bits.push((val & 1) as u8);
+                val >>= 1;
+            }
+        };
+        let pack_bits = |bits: &[u8]| -> Vec<u8> {
+            let mut out = vec![0u8; bits.len().div_ceil(8)];
+            for (i, &b) in bits.iter().enumerate() {
+                if b != 0 {
+                    out[i / 8] |= 1 << (i % 8);
+                }
+            }
+            out
+        };
+        let mut bit_stream = Vec::new();
+        // 3 empty non-final fixed Huffman blocks (30 bits total -> bit offset 6).
+        for _ in 0..3 {
+            push_bits(&mut bit_stream, 0, 1); // BFINAL=0
+            push_bits(&mut bit_stream, 1, 2); // BTYPE=01 (fixed)
+            push_bits(&mut bit_stream, 0, 7); // EOB (256)
+        }
+        // 1 empty non-final dynamic Huffman block (BTYPE=10) with HLIT=0 (257),
+        // HDIST=0 (1), HCLEN=15 (19) where CL[18]=1 (code 0), CL[1]=2 (code 10),
+        // CL[0]=2 (code 11): 138 zeros + 118 zeros + lit[256]=1 + dist[0]=0, then EOB=0.
+        push_bits(&mut bit_stream, 0, 1); // BFINAL=0
+        push_bits(&mut bit_stream, 2, 2); // BTYPE=10 (dynamic)
+        push_bits(&mut bit_stream, 0, 5); // HLIT=0 -> 257
+        push_bits(&mut bit_stream, 0, 5); // HDIST=0 -> 1
+        push_bits(&mut bit_stream, 15, 4); // HCLEN=15 -> 19
+        const CL_ORDER: [usize; 19] = [
+            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+        ];
+        for &sym in &CL_ORDER {
+            let len = match sym {
+                18 => 1,
+                0 | 1 => 2,
+                _ => 0,
+            };
+            push_bits(&mut bit_stream, len, 3);
+        }
+        // Canonical CL codes: 18 -> 0 (1 bit), 0 -> 10 (2 bits -> LSB 01), 1 -> 11 (2 bits -> LSB 11)
+        // Complete lit/len tree: lit[0]=1 (code 0), lit[1..256]=0 (138 + 117 = 255 zeros),
+        // lit[256]=1 (code 1), dist[0]=0.
+        push_bits(&mut bit_stream, 0b11, 2); // sym 1 -> lit_lens[0] = 1
+        push_bits(&mut bit_stream, 0, 1); // sym 18
+        push_bits(&mut bit_stream, 127, 7); // repeat 11 + 127 = 138 zeros
+        push_bits(&mut bit_stream, 0, 1); // sym 18
+        push_bits(&mut bit_stream, 106, 7); // repeat 11 + 106 = 117 zeros (total 255)
+        push_bits(&mut bit_stream, 0b11, 2); // sym 1 -> lit_lens[256] = 1
+        push_bits(&mut bit_stream, 0b01, 2); // sym 0 -> dist_lens[0] = 0
+        push_bits(&mut bit_stream, 1, 1); // EOB (256), code 1 (1 bit)
+        // Followed by a bit-aligned final Fixed Huffman block (`BTYPE=01`) at bit
+        // offset 127 (byte 15, bit 7 — non-byte-aligned!) carrying our payload.
+        assert_eq!(bit_stream.len(), 127);
+        push_bits(&mut bit_stream, 1, 1); // BFINAL=1
+        push_bits(&mut bit_stream, 1, 2); // BTYPE=01 (fixed)
+        for &ch in b"EVIL_PASS41_FIXED_DYN_ZERO_PREFIX" {
+            let fixed_msb = (ch as u32) + 48; // RFC 1951 Section 3.2.6 (0..=143 -> 8 bits)
+            push_bits(&mut bit_stream, reverse_bits(fixed_msb, 8), 8);
+        }
+        push_bits(&mut bit_stream, 0, 7); // EOB (256)
+        let mixed_deflate = pack_bits(&bit_stream);
+        // Sanity check that flate2 itself accepts our crafted mixed stream and
+        // our canonicalizer strips all 4 zero-output blocks down to `(15, 7)`.
+        let mut sanity = Vec::new();
+        flate2::read::DeflateDecoder::new(mixed_deflate.as_slice())
+            .read_to_end(&mut sanity)
+            .unwrap();
+        assert_eq!(sanity, b"EVIL_PASS41_FIXED_DYN_ZERO_PREFIX");
+        let mut zcache = ZeroDeflateCache::new();
+        assert!(matches!(
+            zcache.resolve(&mixed_deflate, 0),
+            CanonicalHead::Block(15, 7)
+        ));
+
+        let mut a6 = Vec::new();
+        let ev6_off = a6.len() as u32;
+        a6.extend_from_slice(&make_local(b"ev", 8, 0, &mixed_deflate));
+        let cd6_off = a6.len() as u32;
+        let cd6 = make_cd(b"ev", 8, mixed_deflate.len() as u32, ev6_off);
+        a6.extend_from_slice(&cd6);
+        // Also test literal e32_size == 0xFFFF_FFFF with valid e32_offset (no ZIP64).
+        a6.extend_from_slice(&make_eocd(1, u32::MAX, cd6_off, b""));
+        assert!(
+            paths(&a6).iter().any(|(t, p)| {
+                p == &[Decoding::Zip] && t.contains("EVIL_PASS41_FIXED_DYN_ZERO_PREFIX")
+            }),
+            "Pass-41 extra: mixed fixed+dynamic zero-output prefix or u32::MAX cd_size failed"
         );
     }
 }
