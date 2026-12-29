@@ -54,6 +54,9 @@ pub struct RuleContext<'a> {
     pub rule: Option<&'a crate::actions::RuleMetadata>,
     /// `WEBAPPID`: the rule set's `SecWebAppId`.
     pub web_app: &'a str,
+    /// The rule's operator reads the XML document tree (`@validateDTD`):
+    /// a bare `XML` is v3's one value for it, the tree, document or not.
+    pub document_tree: bool,
 }
 
 impl TransactionVars {
@@ -106,7 +109,7 @@ impl<'a> ResolvedName<'a> {
         }
     }
 
-    pub(crate) fn scalar(name: &'static str) -> Self {
+    fn scalar(name: &'static str) -> Self {
         Self {
             collection: name,
             member: None,
@@ -1064,6 +1067,13 @@ impl<'a> VariableResolver<'a> {
     ) where
         'a: 's,
     {
+        if selection.is_none() && self.context.is_some_and(|c| c.document_tree) {
+            visit(
+                ResolvedName::scalar(variable),
+                Cow::Borrowed("[XML document tree]"),
+            );
+            return;
+        }
         let Some(target) = XmlTarget::from_selection(selection.as_ref()) else {
             // Any other XPath expression is evaluated over the document's
             // tree, built for it (super::xpath); one outside the subset read

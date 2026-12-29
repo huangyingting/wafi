@@ -213,7 +213,7 @@ enum Axis {
     Child,
     Descendant,
     DescendantOrSelf,
-    SelfAxis,
+    Itself,
     Parent,
     Attribute,
 }
@@ -544,7 +544,7 @@ impl Parser {
     fn step(&mut self) -> Option<Step> {
         if self.eat(&Token::Dot) {
             return Some(Step {
-                axis: Axis::SelfAxis,
+                axis: Axis::Itself,
                 test: NodeTest::Node,
                 predicates: Vec::new(),
             });
@@ -566,7 +566,7 @@ impl Parser {
                 "child" => Axis::Child,
                 "descendant" => Axis::Descendant,
                 "descendant-or-self" => Axis::DescendantOrSelf,
-                "self" => Axis::SelfAxis,
+                "self" => Axis::Itself,
                 "parent" => Axis::Parent,
                 "attribute" => Axis::Attribute,
                 _ => return None,
@@ -770,7 +770,7 @@ impl Eval<'_> {
                     candidates.push(node);
                     self.doc.descendants(node, &mut candidates);
                 }
-                Axis::SelfAxis => candidates.push(node),
+                Axis::Itself => candidates.push(node),
                 Axis::Parent => candidates.extend(self.doc.parent(node)),
                 Axis::Attribute => {
                     if let Node::Element(e) = node {

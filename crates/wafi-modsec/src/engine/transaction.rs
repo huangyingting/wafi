@@ -1864,6 +1864,7 @@ impl Transaction {
             vars: &self.vars,
             rule: Some(&rule.metadata),
             web_app: self.ruleset.web_app_id(),
+            document_tree: rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd,
         };
         let resolver = VariableResolver::new(
             &self.request,
@@ -2318,7 +2319,7 @@ impl Transaction {
                     spec,
                 );
             let cacheable = chain != 0 && super::values::holds_request_data(spec.name);
-            let mut each = |name: ResolvedName<'_>, value: Cow<'_, str>| {
+            let each = |name: ResolvedName<'_>, value: Cow<'_, str>| {
                 // Rendered only for a target a `ctl:` exclusion can concern.
                 if filter_targets && self.removes_value(owner, spec, &name.rendered()) {
                     return;
@@ -2329,21 +2330,6 @@ impl Transaction {
                     test(TargetName::Value(name), spec.name, value, cacheable, values);
                 }
             };
-            // v3's bare `XML` is one value, the document tree, which
-            // `@validateDTD` validates (there may be no document).
-            if matches!(
-                spec.name,
-                crate::parser::VariableName::Xml | crate::parser::VariableName::RequestXml
-            ) && spec.selection.is_none()
-                && !spec.count_mode
-                && rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd
-            {
-                each(
-                    ResolvedName::scalar("XML"),
-                    Cow::Borrowed("[XML document tree]"),
-                );
-                continue;
-            }
             // A target the plan prepared is read where the plan says; the
             // resolver finds any other, and every target without a plan.
             match plan.map(|plan| plan.target(position)) {
@@ -2441,6 +2427,7 @@ impl Transaction {
                 vars: &self.vars,
                 rule: Some(&rule.metadata),
                 web_app: self.ruleset.web_app_id(),
+                document_tree: rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd,
             };
             VariableResolver::new(
                 &self.request,
@@ -2599,6 +2586,7 @@ impl Transaction {
             vars: &self.vars,
             rule: self.running_metadata(),
             web_app: self.ruleset.web_app_id(),
+            document_tree: false,
         };
         let resolver = VariableResolver::new(
             &self.request,

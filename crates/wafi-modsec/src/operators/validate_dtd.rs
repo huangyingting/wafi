@@ -669,7 +669,7 @@ impl Dtd {
                 }
                 AttrType::NmToken => is_nmtoken(&normalized),
                 AttrType::NmTokens => !tokens.is_empty() && tokens.iter().all(|t| is_nmtoken(t)),
-                AttrType::OneOf(values) => values.iter().any(|v| *v == normalized),
+                AttrType::OneOf(values) => values.contains(&normalized),
             };
             let fixed = match &decl.default {
                 AttrDefault::Fixed(fixed) => {
