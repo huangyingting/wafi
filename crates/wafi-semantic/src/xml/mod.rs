@@ -426,7 +426,7 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                 let is_xi_ns = match prefix {
                     Some(p) => xinclude_prefixes
                         .iter()
-                        .any(|xp| xp.as_slice().eq_ignore_ascii_case(p)),
+                        .any(|xp| xp.eq_ignore_ascii_case(p)),
                     None => default_ns_xinclude,
                 };
                 if is_xi_ns
@@ -446,9 +446,7 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
 
                 // Check XSLT `<xsl:stylesheet>` / `<xsl:transform>` + active sink elements.
                 let is_xsl_ns = match prefix {
-                    Some(p) => xslt_prefixes
-                        .iter()
-                        .any(|xp| xp.as_slice().eq_ignore_ascii_case(p)),
+                    Some(p) => xslt_prefixes.iter().any(|xp| xp.eq_ignore_ascii_case(p)),
                     None => default_ns_xslt,
                 };
                 if is_xsl_ns {
