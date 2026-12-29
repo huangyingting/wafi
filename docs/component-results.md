@@ -135,6 +135,7 @@ Prometheus buckets the API exposes and an exact `_sum`.
 | --- | --- | --- |
 | MD5 (portable everywhere) | md-5 0.10.6 | 12–16% faster in time at 20 B–64 KiB; more instructions by design (the constants loaded through `black_box` shorten each step's critical path; see digest.rs) |
 | SHA-1 on SHA-NI | sha1 0.10.7 on SHA-NI | 6–27% faster to 1000 B; level at 64 KiB by construction: both issue the same instructions, bound by 20 dependent `sha1rnds4` a block |
+| SHA-1, portable | sha1 0.10.7 `force-soft` | 0.62–0.92× its time at 16 B–64 KiB on Neoverse N1/N2, Ice Lake, Zen 4 (the schedule on SSE2/NEON; below) |
 | `t:htmlEntityDecode` | html-escape 0.2.15 | 1.5–11× (references found 8 bytes at a time; a word without `;` costs O(1)) |
 | `@ipMatch` | ipnetwork 0.21.1 | mostly 1.2–2.3× (an address reader 30–45% faster than std's, fuzzed against it on 20M strings) |
 | operator/variable names | phf 0.13.1 | 5–7× (a `match` on literals) |
@@ -153,20 +154,49 @@ Prometheus buckets the API exposes and an exact `_sum`.
   stall; redis-rs hit its own timeout the same way under the same load.
 - **Rejected**: a caller-driven connection (lost write batching: much
   slower at 16 tasks); SIMD CRLF search (lines are a few bytes).
-- **Portable SHA-1 at 1 KiB and up (#127), still 1–2% behind the `sha1`
-  crate on Neoverse N1 and Ice Lake** (64 KiB: 1.017–1.024×; at 16–64 B we
-  are 10–36% faster everywhere, and on Zen 4 at every size). Quiet Spot VMs,
-  2026-12-28, best of two runs. Three attempts, all reverted:
-  - the schedule four words at a time, as the crate computes it (so LLVM
-    vectorises it): Arm unchanged (1.000×), Ice Lake and Zen 4 2–6% slower;
-  - the round constant added to four words at once: more instructions on
-    x86-64 (1.465M against 1.424M at 64 KiB);
-  - the crate's whole lane structure (`[u32; 4]` words, rounds in groups of
-    four): Arm 1.021× → 1.017×, within noise; Ice Lake 3–4% slower at
-    16–64 B.
-  The gap is not the schedule. On Arm the CPU's SHA-1 instructions are the
-  path anyway (0.32–0.46× the crate); the portable rounds run there only
-  with `WAFI_SIMD=portable`.
+- **Portable SHA-1 (#127): the schedule on the vector unit.** Until
+  2026-12-29 the portable rounds were 1–2% behind the `sha1` crate from
+  1 KiB on Neoverse N1 and Ice Lake. The generated code (rustc 1.101)
+  showed why nothing in the rounds could close it: the crate's schedule is
+  not vectorised (no NEON in its aarch64 `compress`, whatever its source
+  suggests), and both are 1,035 instructions a block on aarch64, 996 of
+  them scalar ALU, which is what bounds them (Neoverse N1 runs three ALU
+  operations a cycle). Earlier attempts, all reverted: the schedule four
+  words at a time in plain code, the constants added four at a time, the
+  crate's whole `[u32; 4]` lane structure (2026-12-28, 0–6% slower). Now
+  the portable kernel on x86-64 and aarch64 (`vector` in digest.rs) makes
+  the schedule and adds the round constants with SSE2 or NEON, which every
+  CPU of the architecture has, and the scalar rounds read the words from
+  memory: 711 scalar ALU instructions a block on aarch64; callgrind,
+  x86-64, 64 KiB, 1,423,527 → 1,195,953 instructions (the crate
+  1,418,862). It also finds 0xEF for `t:sha1`, so the ASCII pre-check
+  (1.1–1.4 µs at 64 KiB on Arm) is gone. Two layouts decided it, both
+  measured (N2 / N1, 64 KiB, compress alone, µs; the crate 81.3 / 113.7):
+  - the schedule interleaved, one vector made four rounds before its use:
+    73.2 / 84.4. The whole schedule first, then the rounds, was 100.3 /
+    125.3 (the rounds wait behind its dependence chain; the scalar
+    schedule first, 140.8 / 191.7); the next block's schedule during this
+    block's rounds, 98.4 / 127.0;
+  - the words through memory (a store, scalar loads or memory operands),
+    not one lane at a time out of the register (UMOV): 83.4 / 103.9 that
+    way, N2 still behind the crate.
+
+  `t:sha1` against the crate, `WAFI_SIMD=portable`, `--features soft`,
+  quiet Spot VMs pinned to one core, 2026-12-29 (ns; µs from 1 KiB; old →
+  new, the crate):
+
+  | | Neoverse N2 (Cobalt 100) | Neoverse N1 (Ampere) | Ice Lake | Zen 4 |
+  | --- | --- | --- | --- | --- |
+  | 16 B | 154.7 → 140.5 (208) | 221.9 → 184.8 (300) | 176.0 → 163.7 (237) | 140.8 → 139.1 (219) |
+  | 64 B | 225.7 → 206.0 (242) | 314.1 → 253.2 (349) | 272.5 → 249.8 (314) | 196.8 → 192.7 (242) |
+  | 1 KiB | 1.48 → 1.30 (1.44) | 2.03 → 1.54 (2.01) | 1.81 → 1.55 (1.87) | 1.33 → 1.18 (1.40) |
+  | 64 KiB | 84.8 → 74.6 (81.5) | 116.3 → 88.0 (114.0) | 99.7 → 88.0 (102.3) | 77.5 → 66.6 (79.0) |
+
+  0.62–0.92× the crate everywhere. With `WAFI_SIMD=portable` this is the
+  kernel that runs on x86-64 and aarch64 (no detection: SSE2 and NEON are
+  in the targets' baselines); the plain rounds remain for other
+  architectures and are the tests' reference. The SHA-1 instructions'
+  path is unchanged (same code; within run-to-run noise on all four).
 
 ### Byte search (`wafi_common::find`, replacing memchr)
 

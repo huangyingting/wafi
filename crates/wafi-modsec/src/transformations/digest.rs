@@ -124,8 +124,9 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 /// byte 0xEF. The CPU's SHA-1 instructions look for that byte in the
 /// blocks they hash, in the time the rounds leave over, so the value is
 /// hashed as it is and read again only if the byte is there (the search
-/// before hashing cost about 2% of a long value's time). The portable
-/// rounds have no such spare time: there the search comes first.
+/// before hashing cost about 2% of a long value's time); so do the
+/// portable rounds' vector schedule (`vector`). The plain rounds have no
+/// such spare time: there the search comes first.
 pub(crate) fn sha1_of_text(value: &str) -> [u8; 20] {
     sha1_of_text_with(sha1_kernel(), value)
 }
@@ -178,7 +179,32 @@ fn sha1_kernel() -> Sha1Kernel {
     *KERNEL.get_or_init(|| hw::sha1().unwrap_or(SHA1_PORTABLE))
 }
 
+/// The portable rounds: the schedule on the architecture's baseline
+/// vector unit (`vector`), the plain rounds elsewhere.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 const SHA1_PORTABLE: Sha1Kernel = Sha1Kernel {
+    compress: vector::sha1,
+    finds_ef: true,
+};
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+const SHA1_PORTABLE: Sha1Kernel = SHA1_PLAIN;
+
+/// The plain rounds: the portable ones elsewhere, the tests' reference
+/// everywhere.
+#[cfg_attr(
+    any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ),
+    allow(dead_code, reason = "only the tests' reference here")
+)]
+const SHA1_PLAIN: Sha1Kernel = Sha1Kernel {
     compress: sha1_portable,
     finds_ef: false,
 };
@@ -243,6 +269,291 @@ fn sha1_block(h: &mut [u32; 5], block: &[u8; 64]) {
     five!(75, parity, 0xCA62C1D6);
     for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
         *x = x.wrapping_add(y);
+    }
+}
+
+/// The portable rounds on x86-64 and aarch64: the rounds of `sha1_block`,
+/// with the message schedule and the round constants on the vector unit
+/// every CPU of the architecture has (SSE2, NEON: no detection, and
+/// `WAFI_SIMD=portable` runs this too). The rounds keep the integer pipes
+/// busy (about 1,000 instructions a block on aarch64, 1,400 on x86-64, and
+/// the sha1 crate's are as many), so the schedule's 256 operations moved to
+/// the vector pipes are what makes this faster: 0.77-0.92x the crate's time
+/// from 1 KiB on Neoverse N1 and N2, Ice Lake and Zen 4
+/// (docs/component-results.md). Four words at a time, each made four
+/// rounds ahead of its use: the whole schedule first, then the rounds, was
+/// 1.2-1.7x slower (the rounds wait behind its dependence chain). The
+/// vectors also look for 0xEF, as the SHA-1 instructions' kernels do, so
+/// `t:sha1` skips the search before hashing.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+mod vector {
+    /// The kernel, given the vector operations as closures: `load`
+    /// (16 bytes as four big-endian words, the first in lane 0), `xor`,
+    /// `mid` (`[a2, a3, b0, b1]`), `up` (`[v1, v2, v3, 0]`), `top`
+    /// (`[0, 0, 0, v0]`), `rotl1`, `rotl2`, `add` (a word to each lane),
+    /// `lanes` (the four words), `ef` (the lanes' bytes equal to 0xEF, or
+    /// what was seen) and `any` (whether `ef` found one).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn rounds<V: Copy, S>(
+        state: &mut [u32; 5],
+        blocks: &[[u8; 64]],
+        tail: &[[u8; 64]],
+        zero: V,
+        seen: S,
+        load: impl Fn(&[u8; 16]) -> V,
+        xor: impl Fn(V, V) -> V,
+        mid: impl Fn(V, V) -> V,
+        up: impl Fn(V) -> V,
+        top: impl Fn(V) -> V,
+        rotl1: impl Fn(V) -> V,
+        rotl2: impl Fn(V) -> V,
+        add: impl Fn(V, u32) -> V,
+        lanes: impl Fn(V) -> [u32; 4],
+        ef: impl Fn(S, [V; 4]) -> S,
+        any: impl Fn(S) -> bool,
+    ) -> bool {
+        const K: [u32; 4] = [0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC, 0xCA62C1D6];
+        let choose = |b: u32, c: u32, d: u32| d ^ (b & (c ^ d));
+        let parity = |b: u32, c: u32, d: u32| b ^ c ^ d;
+        let majority = |b: u32, c: u32, d: u32| (b & c) | (d & (b | c));
+        let mut seen = seen;
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        // One block (a macro, not a closure: the state stays in
+        // registers).
+        macro_rules! compress {
+            ($block:expr, $look:expr) => {{
+                let block: &[u8; 64] = $block;
+                let [m0, m1, m2, m3] = block.as_chunks::<16>().0 else {
+                    unreachable!("a block is four 16-byte parts")
+                };
+                // Vector `j` holds schedule words 4j..4j+3.
+                let mut v = [zero; 20];
+                [v[0], v[1], v[2], v[3]] = [load(m0), load(m1), load(m2), load(m3)];
+                if $look {
+                    seen = ef(seen, [v[0], v[1], v[2], v[3]]);
+                }
+                macro_rules! schedule {
+                    ($j:expr) => {{
+                        let j: usize = $j;
+                        v[j] = if j < 8 {
+                            // w[t] = rotl1(w[t-3] ^ w[t-8] ^ w[t-14] ^
+                            // w[t-16]): lane 3's w[t-3] is this vector's
+                            // lane 0, added after (rotl1 of a xor is the
+                            // xor of the rotl1s).
+                            let x = xor(
+                                xor(v[j - 4], mid(v[j - 4], v[j - 3])),
+                                xor(v[j - 2], up(v[j - 1])),
+                            );
+                            let r = rotl1(x);
+                            xor(r, rotl1(top(r)))
+                        } else {
+                            // From word 32 the recurrence applied twice:
+                            // w[t] = rotl2(w[t-6] ^ w[t-16] ^ w[t-28] ^
+                            // w[t-32]), nothing within four words.
+                            let x = xor(
+                                xor(mid(v[j - 2], v[j - 1]), v[j - 4]),
+                                xor(v[j - 7], v[j - 8]),
+                            );
+                            rotl2(x)
+                        };
+                    }};
+                }
+                // Step: `$e` takes the round's sum, `$b` turns.
+                macro_rules! step {
+                    ($wk:expr, $f:expr, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident) => {
+                        $e = $e
+                            .wrapping_add($a.rotate_left(5))
+                            .wrapping_add($f($b, $c, $d))
+                            .wrapping_add($wk);
+                        $b = $b.rotate_left(30);
+                    };
+                }
+                // Rounds 4j..4j+3 on vector `j` plus the round constant
+                // (vector j+4 is made just before).
+                macro_rules! four {
+                    ($j:expr, $f:expr, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident) => {{
+                        let j: usize = $j;
+                        let wk = add(v[j], K[j / 5]);
+                        // Through memory: a store and loads (or, on
+                        // x86-64, memory operands) take the load and
+                        // store pipes, where moving each lane out took
+                        // Neoverse N2 14% longer.
+                        let mut w = lanes(wk);
+                        let w = *std::hint::black_box(&mut w);
+                        step!(w[0], $f, $a, $b, $c, $d, $e);
+                        step!(w[1], $f, $e, $a, $b, $c, $d);
+                        step!(w[2], $f, $d, $e, $a, $b, $c);
+                        step!(w[3], $f, $c, $d, $e, $a, $b);
+                    }};
+                }
+                let [a0, b0, c0, d0, e0] = [a, b, c, d, e];
+                // The roles turn by one a round, so by four each call.
+                schedule!(4);
+                four!(0, choose, a, b, c, d, e);
+                schedule!(5);
+                four!(1, choose, b, c, d, e, a);
+                schedule!(6);
+                four!(2, choose, c, d, e, a, b);
+                schedule!(7);
+                four!(3, choose, d, e, a, b, c);
+                schedule!(8);
+                four!(4, choose, e, a, b, c, d);
+                schedule!(9);
+                four!(5, parity, a, b, c, d, e);
+                schedule!(10);
+                four!(6, parity, b, c, d, e, a);
+                schedule!(11);
+                four!(7, parity, c, d, e, a, b);
+                schedule!(12);
+                four!(8, parity, d, e, a, b, c);
+                schedule!(13);
+                four!(9, parity, e, a, b, c, d);
+                schedule!(14);
+                four!(10, majority, a, b, c, d, e);
+                schedule!(15);
+                four!(11, majority, b, c, d, e, a);
+                schedule!(16);
+                four!(12, majority, c, d, e, a, b);
+                schedule!(17);
+                four!(13, majority, d, e, a, b, c);
+                schedule!(18);
+                four!(14, majority, e, a, b, c, d);
+                schedule!(19);
+                four!(15, parity, a, b, c, d, e);
+                four!(16, parity, b, c, d, e, a);
+                four!(17, parity, c, d, e, a, b);
+                four!(18, parity, d, e, a, b, c);
+                four!(19, parity, e, a, b, c, d);
+                a = a.wrapping_add(a0);
+                b = b.wrapping_add(b0);
+                c = c.wrapping_add(c0);
+                d = d.wrapping_add(d0);
+                e = e.wrapping_add(e0);
+            }};
+        }
+        for block in blocks {
+            compress!(block, true);
+        }
+        for block in tail {
+            compress!(block, false);
+        }
+        *state = [a, b, c, d, e];
+        any(seen)
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn sha1(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) -> bool {
+        // SAFETY: the build targets SSE2 or NEON (this module's `cfg`), the
+        // one feature the kernel enables.
+        unsafe { sha1_kernel(state, blocks, tail) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse2")]
+    fn sha1_kernel(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) -> bool {
+        use std::arch::x86_64::*;
+        let i = |w: u32| w as i32;
+        let load = |bytes: &[u8; 16]| {
+            let [a, b, c, d] = bytes.as_chunks::<4>().0 else {
+                unreachable!("16 bytes are four words")
+            };
+            let [a, b, c, d] = [a, b, c, d].map(|w| i(u32::from_be_bytes(*w)));
+            _mm_set_epi32(d, c, b, a)
+        };
+        let xor = |x, y| _mm_xor_si128(x, y);
+        let mid = |x, y| {
+            _mm_castps_si128(_mm_shuffle_ps::<0b01_00_11_10>(
+                _mm_castsi128_ps(x),
+                _mm_castsi128_ps(y),
+            ))
+        };
+        let up = |x| _mm_srli_si128::<4>(x);
+        let top = |x| _mm_slli_si128::<12>(x);
+        let rotl1 = |x| _mm_or_si128(_mm_slli_epi32::<1>(x), _mm_srli_epi32::<31>(x));
+        let rotl2 = |x| _mm_or_si128(_mm_slli_epi32::<2>(x), _mm_srli_epi32::<30>(x));
+        let add = |x, k: u32| _mm_add_epi32(x, _mm_set1_epi32(i(k)));
+        let lanes = |x| {
+            [
+                _mm_cvtsi128_si32(x),
+                _mm_cvtsi128_si32(_mm_shuffle_epi32::<1>(x)),
+                _mm_cvtsi128_si32(_mm_shuffle_epi32::<2>(x)),
+                _mm_cvtsi128_si32(_mm_shuffle_epi32::<3>(x)),
+            ]
+            .map(|w| w as u32)
+        };
+        let ef = |seen, [a, b, c, d]: [__m128i; 4]| {
+            let eq = |x| _mm_cmpeq_epi8(x, _mm_set1_epi8(0xEFu8 as i8));
+            _mm_or_si128(
+                seen,
+                _mm_or_si128(_mm_or_si128(eq(a), eq(b)), _mm_or_si128(eq(c), eq(d))),
+            )
+        };
+        let any = |seen| _mm_movemask_epi8(seen) != 0;
+        let zero = _mm_setzero_si128();
+        rounds(
+            state, blocks, tail, zero, zero, load, xor, mid, up, top, rotl1, rotl2, add, lanes, ef,
+            any,
+        )
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    fn sha1_kernel(state: &mut [u32; 5], blocks: &[[u8; 64]], tail: &[[u8; 64]]) -> bool {
+        use std::arch::aarch64::*;
+        let zero = vdupq_n_u32(0);
+        let load = |bytes: &[u8; 16]| {
+            let [a, b, c, d] = bytes.as_chunks::<4>().0 else {
+                unreachable!("16 bytes are four words")
+            };
+            let [a, b, c, d] = [a, b, c, d].map(|w| u32::from_be_bytes(*w));
+            let pair = |lo: u32, hi: u32| vcreate_u32(u64::from(lo) | u64::from(hi) << 32);
+            vcombine_u32(pair(a, b), pair(c, d))
+        };
+        let xor = |x, y| veorq_u32(x, y);
+        let mid = |x, y| vextq_u32::<2>(x, y);
+        let up = |x| vextq_u32::<1>(x, zero);
+        let top = |x| vextq_u32::<1>(zero, x);
+        let rotl1 = |x| vsriq_n_u32::<31>(vshlq_n_u32::<1>(x), x);
+        let rotl2 = |x| vsriq_n_u32::<30>(vshlq_n_u32::<2>(x), x);
+        let add = |x, k: u32| vaddq_u32(x, vdupq_n_u32(k));
+        let lanes = |x| {
+            [
+                vgetq_lane_u32::<0>(x),
+                vgetq_lane_u32::<1>(x),
+                vgetq_lane_u32::<2>(x),
+                vgetq_lane_u32::<3>(x),
+            ]
+        };
+        let ef = |seen, [a, b, c, d]: [uint32x4_t; 4]| {
+            let eq = |x| vceqq_u8(vreinterpretq_u8_u32(x), vdupq_n_u8(0xEF));
+            vorrq_u8(
+                seen,
+                vorrq_u8(vorrq_u8(eq(a), eq(b)), vorrq_u8(eq(c), eq(d))),
+            )
+        };
+        let any = |seen| vmaxvq_u8(seen) != 0;
+        rounds(
+            state,
+            blocks,
+            tail,
+            zero,
+            vdupq_n_u8(0),
+            load,
+            xor,
+            mid,
+            up,
+            top,
+            rotl1,
+            rotl2,
+            add,
+            lanes,
+            ef,
+            any,
+        )
     }
 }
 
@@ -664,7 +975,7 @@ mod tests {
         // block or only in the rest.
         let stand_ins = crate::bytes::text(b"\xff\xc0\xaf");
         let pieces = ["a", "\u{FF21}", stand_ins.as_str(), "\u{e9}"];
-        let kernels = [Some(SHA1_PORTABLE), hw::sha1()];
+        let kernels = [Some(SHA1_PLAIN), Some(SHA1_PORTABLE), hw::sha1()];
         for kernel in kernels.into_iter().flatten() {
             for len in [0, 1, 55, 56, 63, 64, 65, 127, 128, 129, 300] {
                 for (i, piece) in pieces.iter().enumerate() {
@@ -777,13 +1088,11 @@ mod tests {
         assert_eq!(hex(&md5(&million)), "7707d6ae4e027c70eea2a935c2296f21");
     }
 
-    /// The CPU's SHA-1 instructions, where this CPU has them, compress
-    /// any run of blocks as the portable rounds do.
+    /// The CPU's SHA-1 instructions, where this CPU has them, and the
+    /// portable rounds (the vector schedule on x86-64 and aarch64) compress
+    /// any run of blocks as the plain rounds do.
     #[test]
-    fn sha1_instructions_agree_with_the_portable_rounds() {
-        let Some(kernel) = hw::sha1() else {
-            return;
-        };
+    fn sha1_kernels_agree_with_the_plain_rounds() {
         // 0xEF first in the fifth block, so some runs hold it and some not.
         let data: Vec<u8> = (0..64 * 9u32)
             .map(|i| {
@@ -796,22 +1105,27 @@ mod tests {
             .collect();
         assert!(data[..64 * 4].iter().all(|&b| b != 0xEF) && data.contains(&0xEF));
         let blocks = data.as_chunks::<64>().0;
-        for n in 0..=blocks.len() {
-            let mut fast = [1, 0xffff_ffff, 0x8000_0000, 12345, 0xdead_beef];
-            let mut portable = fast;
-            let (body, tail) = blocks[..n].split_at(n / 2);
-            let seen = (kernel.compress)(&mut fast, body, tail);
-            sha1_portable(&mut portable, body, tail);
-            assert_eq!(fast, portable, "{n} blocks");
-            // Whether the message blocks (not the padded end) hold 0xEF.
-            assert_eq!(seen, body.as_flattened().contains(&0xEF), "{n} blocks");
+        for kernel in [Some(SHA1_PORTABLE), hw::sha1()].into_iter().flatten() {
+            for n in 0..=blocks.len() {
+                let mut fast = [1, 0xffff_ffff, 0x8000_0000, 12345, 0xdead_beef];
+                let mut plain = fast;
+                let (body, tail) = blocks[..n].split_at(n / 2);
+                let seen = (kernel.compress)(&mut fast, body, tail);
+                sha1_portable(&mut plain, body, tail);
+                assert_eq!(fast, plain, "{n} blocks");
+                // Whether the message blocks (not the padded end) hold 0xEF.
+                if kernel.finds_ef {
+                    assert_eq!(seen, body.as_flattened().contains(&0xEF), "{n} blocks");
+                }
+            }
         }
     }
 
     /// Every length across the block and padding boundaries, and some of
     /// many blocks, against the RustCrypto `md-5` and `sha1` crates (their
     /// digests of each, chained, so one value checks them all); SHA-1 on
-    /// the portable rounds and on the CPU's instructions where it has them.
+    /// the plain and portable rounds and on the CPU's instructions where it
+    /// has them.
     #[test]
     fn lengths_around_the_padding() {
         let chain = |digest: &dyn Fn(&[u8]) -> Vec<u8>, data: &[u8], lengths: &[usize]| {
@@ -830,7 +1144,7 @@ mod tests {
             chain(&md5, &long, &many),
             "39cfdfa955f51e53c7caa52af0d787ac"
         );
-        let kernels = [Some(SHA1_PORTABLE), hw::sha1()];
+        let kernels = [Some(SHA1_PLAIN), Some(SHA1_PORTABLE), hw::sha1()];
         for kernel in kernels.into_iter().flatten() {
             let sha1 = |d: &[u8]| sha1_with(kernel, d).0.to_vec();
             assert_eq!(
