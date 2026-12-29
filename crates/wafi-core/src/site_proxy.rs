@@ -4522,7 +4522,7 @@ mod tests {
 #[cfg(test)]
 mod ws_relay_tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use wafi_http::ws::{Limits, Message, Role, WebSocket};
 
     fn inspection(compression: bool) -> MessageInspection {
@@ -4556,6 +4556,20 @@ mod ws_relay_tests {
         // (websocket_messages_judged_on_the_waf_threads_as_inline).
         let mut config = crate::config::Config::default();
         config.edge.waf_offload_bytes = 0;
+        relay_with(config, inspection(deflate.is_some()), deflate)
+    }
+
+    /// As `relay`, with the gateway's configuration and the inspection as
+    /// given.
+    fn relay_with(
+        config: crate::config::Config,
+        inspect: MessageInspection,
+        deflate: Option<Deflate>,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<&'static str>,
+    ) {
         let app = App::new(config, "admin".into()).unwrap();
         let (client_end, relay_client) = tokio::io::duplex(64 * 1024);
         let (relay_upstream, upstream_end) = tokio::io::duplex(64 * 1024);
@@ -4567,7 +4581,7 @@ mod ws_relay_tests {
                 &app,
                 &ctx,
                 (&uri, &headers),
-                inspection(deflate.is_some()),
+                inspect,
                 deflate,
                 relay_client,
                 relay_upstream,
@@ -4699,6 +4713,99 @@ mod ws_relay_tests {
     /// permessage-deflate: compressed messages reach the upstream inflated,
     /// with the window kept from one message to the next; a bomb past the
     /// limit is refused with 1009.
+    /// Autobahn 12.1.2: a thousand small compressed messages in a row, on
+    /// one deflate context, each echoed by the upstream, with the gateway's
+    /// default offload (the inflation of each goes to the compute pool).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_compressed_messages_are_all_echoed() {
+        // As the evaluation's wafi-wsi: the WAF (CRS) judges every message.
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let waf = crate::waf::Waf::load(&crate::waf::WafConfig {
+            mode: WafMode::Block,
+            rules: vec![
+                root.join("deploy/gateway/waf/wafi-engine.conf"),
+                root.join("third_party/coreruleset/crs-setup.conf.example"),
+                root.join("third_party/coreruleset/rules/*.conf"),
+            ],
+        })
+        .unwrap()
+        .unwrap();
+        let mut inspect = inspection(true);
+        inspect.rules.waf = true;
+        inspect.waf = Some(Arc::new(waf));
+        let (client_end, upstream_end, task) = relay_with(
+            crate::config::Config::default(),
+            inspect,
+            Some(Deflate {
+                client_no_context_takeover: false,
+            }),
+        );
+        tokio::spawn(async move {
+            let (mut rx, mut tx) =
+                WebSocket::new(upstream_end, Role::Server, Limits::default()).split();
+            while let Some(Ok(m)) = rx.recv().await {
+                if tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let count = 1000;
+        let mut z = flate2::Compress::new(flate2::Compression::default(), false);
+        let mut bytes = Vec::new();
+        for i in 0..count {
+            let payload: Vec<u8> = (0..64u32).map(|j| (i * 7 + j * 13) as u8).collect();
+            bytes.extend(client_frame(2, true, &deflate_message(&mut z, &payload)));
+        }
+        let (mut read, mut write) = tokio::io::split(client_end);
+        let writer = tokio::spawn(async move {
+            write.write_all(&bytes).await.unwrap();
+            write
+        });
+        // Count the data frames that come back (server frames: unmasked).
+        let mut got = 0;
+        let mut buf = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while got < count {
+            let mut chunk = [0u8; 16 * 1024];
+            let n = tokio::time::timeout_at(deadline, read.read(&mut chunk))
+                .await
+                .unwrap_or_else(|_| panic!("only {got} of {count} echoes came back"))
+                .unwrap();
+            assert!(n > 0, "relay closed after {got} echoes");
+            buf.extend_from_slice(&chunk[..n]);
+            loop {
+                if buf.len() < 2 {
+                    break;
+                }
+                let (len, head) = match buf[1] & 0x7f {
+                    126 if buf.len() >= 4 => (u16::from_be_bytes([buf[2], buf[3]]) as usize, 4),
+                    127 if buf.len() >= 10 => (
+                        u64::from_be_bytes(buf[2..10].try_into().unwrap()) as usize,
+                        10,
+                    ),
+                    126 | 127 => break,
+                    n => (n as usize, 2),
+                };
+                if buf.len() < head + len {
+                    break;
+                }
+                let opcode = buf[0] & 0x0f;
+                assert_ne!(
+                    opcode,
+                    8,
+                    "closed after {got} echoes: {:?}",
+                    &buf[head..head + len]
+                );
+                if buf[0] & 0x80 != 0 && opcode != 9 && opcode != 10 {
+                    got += 1;
+                }
+                buf.drain(..head + len);
+            }
+        }
+        drop((read, writer.await.unwrap()));
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+
     #[tokio::test]
     async fn compressed_messages_are_inflated_and_bounded() {
         let (mut client_end, upstream_end, task) = relay(Some(Deflate {
