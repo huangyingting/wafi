@@ -363,19 +363,13 @@ pub(crate) fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// First position of `b` in either ASCII case.
 #[inline]
 fn find_byte_ci(hay: &[u8], b: u8) -> Option<usize> {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
     let lower = b.to_ascii_lowercase();
     let upper = b.to_ascii_uppercase();
-    let (pl, pu) = (LO * lower as u64, LO * upper as u64);
-    let has = |w: u64, p: u64| {
-        let x = w ^ p;
-        x.wrapping_sub(LO) & !x & HI
-    };
+    let (pl, pu) = (SWAR_LO * lower as u64, SWAR_LO * upper as u64);
     let mut i = 0usize;
     while i + 8 <= hay.len() {
         let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
-        if has(w, pl) | has(w, pu) != 0 {
+        if swar_has(w, pl) | swar_has(w, pu) != 0 {
             break;
         }
         i += 8;
@@ -384,6 +378,73 @@ fn find_byte_ci(hay: &[u8], b: u8) -> Option<usize> {
         .iter()
         .position(|&c| c == lower || c == upper)
         .map(|p| i + p)
+}
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+/// Nonzero when some byte of `w` equals the byte repeated in `p` (it may
+/// also flag a byte above a match, so callers confirm per byte).
+#[inline]
+fn swar_has(w: u64, p: u64) -> u64 {
+    let x = w ^ p;
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+/// First position of `b`, eight bytes at a time.
+#[inline]
+pub(crate) fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
+    let p = SWAR_LO * b as u64;
+    let mut i = 0usize;
+    while i + 8 <= hay.len() {
+        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
+        if swar_has(w, p) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    hay[i..].iter().position(|&c| c == b).map(|p| i + p)
+}
+
+/// First position of `a` or `b`, eight bytes at a time.
+#[inline]
+pub(crate) fn find_byte2(hay: &[u8], a: u8, b: u8) -> Option<usize> {
+    let (pa, pb) = (SWAR_LO * a as u64, SWAR_LO * b as u64);
+    let mut i = 0usize;
+    while i + 8 <= hay.len() {
+        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
+        if swar_has(w, pa) | swar_has(w, pb) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    hay[i..]
+        .iter()
+        .position(|&c| c == a || c == b)
+        .map(|p| i + p)
+}
+
+/// Exact substring search ([`find_ci`] without case folding); `None` for
+/// an empty needle.
+pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 || haystack.len() < n {
+        return None;
+    }
+    let rest = &needle[1..];
+    let last = haystack.len() - n;
+    let mut from = 0usize;
+    while let Some(i) = find_byte(&haystack[from..=last], needle[0]) {
+        let at = from + i;
+        if &haystack[at + 1..at + n] == rest {
+            return Some(at);
+        }
+        from = at + 1;
+        if from > last {
+            break;
+        }
+    }
+    None
 }
 
 /// Whether `haystack` contains `needle`, ignoring ASCII case ([`find_ci`]).

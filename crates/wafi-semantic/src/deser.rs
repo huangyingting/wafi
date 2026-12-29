@@ -19,7 +19,9 @@
 
 use std::collections::HashMap;
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, find_ci, head_tail_slices};
+use crate::profile::{
+    ByteClass, ByteProfile, contains_ci, find, find_byte, find_ci, head_tail_slices,
+};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -283,6 +285,10 @@ fn check_java_serialized(
     if profile.has(ByteClass::High) && profile.has(ByteClass::Nul) {
         let mut i = 0usize;
         while i + 4 < slice.len() {
+            match find_byte(&slice[i..slice.len() - 4], 0xac) {
+                Some(k) => i += k,
+                None => break,
+            }
             if slice[i] == 0xac
                 && slice[i + 1] == 0xed
                 && slice[i + 2] == 0x00
@@ -322,6 +328,10 @@ fn check_java_serialized(
         let can_b64 = profile.has(ByteClass::Upper) && profile.has(ByteClass::Lower);
         let mut i = 2usize;
         while i + 3 < slice.len() {
+            match find_byte(&slice[i..slice.len() - 3], b'0') {
+                Some(k) => i += k,
+                None => break,
+            }
             if slice[i] == b'0' {
                 if can_b64
                     && slice[i - 2] == b'r'
@@ -652,6 +662,10 @@ fn check_prototype_pollution(slice: &[u8]) -> Option<Finding> {
     let mut i = 0usize;
     let mut saw_prototype = false;
     while i + 5 <= slice.len() {
+        match find(&slice[i..], b"proto") {
+            Some(k) => i += k,
+            None => break,
+        }
         if slice[i] == b'p' && &slice[i + 1..i + 5] == b"roto" {
             // A. `__proto__` at `i - 2..i + 7`.
             if i >= 2
@@ -693,7 +707,7 @@ fn check_prototype_pollution(slice: &[u8]) -> Option<Finding> {
 
     // B. `constructor` + `prototype` pollution in JSON (`"constructor":{"prototype":{...}}`)
     //    or bracket/dot path (`constructor[prototype][x]` / `constructor.prototype.x=`).
-    if let Some(cpos) = slice.windows(11).position(|w| w == b"constructor") {
+    if let Some(cpos) = find(slice, b"constructor") {
         let rest = &slice[cpos + 11..slice.len().min(cpos + 96)];
         let json_chain = cpos > 0
             && slice[cpos - 1] == b'"'
@@ -727,7 +741,7 @@ fn check_fastjson_jackson(slice: &[u8], profile: &ByteProfile) -> Option<Finding
     if profile.has(ByteClass::OpPunct)
         && profile.has(ByteClass::Colon)
         && profile.has(ByteClass::DoubleQuote)
-        && let Some(pos) = slice.windows(7).position(|w| w == b"\"@type\"")
+        && let Some(pos) = find(slice, b"\"@type\"")
     {
         let rest = slice[pos + 7..].trim_ascii_start();
         if let Some(after_colon) = rest.strip_prefix(b":") {
@@ -849,6 +863,10 @@ fn check_python_pickle(
         let mut probes = 0usize;
         let mut i = 0usize;
         while i + 4 <= slice.len() {
+            match find(&slice[i..], b"gA") {
+                Some(k) if i + k + 4 <= slice.len() => i += k,
+                _ => break,
+            }
             if slice[i] == b'g'
                 && slice[i + 1] == b'A'
                 && ((slice[i + 2] == b'S' && slice[i + 3] == b'V')
@@ -921,7 +939,7 @@ fn check_dotnet_and_ruby_b64(
 
     // .NET BinaryFormatter SerializedStreamHeader: Base64 `AAEAAAD/////` (`\x00\x01\x00\x00\x00\xff\xff\xff\xff`).
     if profile.has(ByteClass::Slash)
-        && let Some(i) = slice.windows(12).position(|w| w == b"AAEAAAD/////")
+        && let Some(i) = find(slice, b"AAEAAAD/////")
     {
         let decoded = decode_b64_prefix(&slice[i..], 4096);
         let has_gadget = contains_ci(&decoded, b"objectdataprovider")
@@ -953,6 +971,10 @@ fn check_dotnet_and_ruby_b64(
     if profile.has(ByteClass::Lower) {
         let mut i = 0usize;
         while i + 4 <= slice.len() {
+            match find(&slice[i..], b"BAhv") {
+                Some(k) => i += k,
+                None => break,
+            }
             if &slice[i..i + 4] == b"BAhv" {
                 if probes >= MAX_SER_PROBES {
                     *over_budget = true;
@@ -989,7 +1011,7 @@ fn check_dotnet_and_ruby_b64(
 
 /// 11. Node.js `node-serialize` (`_$$ND_FUNC$$_function`).
 fn check_node_serialize(slice: &[u8]) -> Option<Finding> {
-    if let Some(pos) = slice.windows(13).position(|w| w == b"_$$ND_FUNC$$_") {
+    if let Some(pos) = find(slice, b"_$$ND_FUNC$$_") {
         return Some(Finding {
             tier: Tier::High,
             construct: "deser.node_serialize",

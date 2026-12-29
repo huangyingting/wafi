@@ -4,7 +4,7 @@
 //! flags dangerous schemes, loopback, private networks, and cloud metadata
 //! endpoints.
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, find, find_byte, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -570,8 +570,11 @@ fn find_bare_oast_domain(slice: &[u8], oast_domains: &[String]) -> Option<Findin
     };
 
     // Single pass over `.` positions for all built-in OAST domains.
-    for (i, &b) in slice.iter().enumerate() {
-        if b != b'.' || i < 4 || i + 3 > slice.len() {
+    let mut from = 0usize;
+    while let Some(k) = find_byte(&slice[from..], b'.') {
+        let i = from + k;
+        from = i + 1;
+        if i < 4 || i + 3 > slice.len() {
             continue;
         }
         let tail = &slice[i..];
@@ -782,6 +785,10 @@ fn find_bare_metadata_ip(slice: &[u8]) -> Option<Finding> {
     }
     let mut i = 0usize;
     while i + META.len() <= slice.len() {
+        match find(&slice[i..], META) {
+            Some(k) => i += k,
+            None => break,
+        }
         if &slice[i..i + META.len()] == META {
             let left_ok = i == 0 || !slice[i - 1].is_ascii_digit();
             let end = i + META.len();
@@ -1114,6 +1121,10 @@ fn detect_window(
     let mut i = 0usize;
     let mut scanned = 0usize;
     while i + 2 < slice.len() {
+        match find_byte(&slice[i..slice.len() - 2], b':') {
+            Some(k) => i += k,
+            None => break,
+        }
         if slice[i] == b':' && matches!(slice[i + 1], b'/' | b'\\') {
             let mut s = i;
             while s > 0

@@ -4,7 +4,7 @@
 //! JVM/OGNL code-execution gadgets.
 
 use crate::decode::decode_base64_slice;
-use crate::profile::{ByteClass, ByteProfile, find_ci, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, find_byte2, find_ci, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -361,8 +361,14 @@ fn check_bare_jvm_gadgets(
         return None;
     }
     let has_paren = profile.has(ByteClass::Paren);
+    // Only `(` and `.` start a gadget: jump between them.
+    let paren = if has_paren { b'(' } else { b'.' };
     let mut i = 0;
     while i < buf.len() {
+        match find_byte2(&buf[i..], paren, b'.') {
+            Some(k) => i += k,
+            None => break,
+        }
         let b = buf[i];
         if has_paren && b == b'(' && i > 0 && (buf[i - 1] == b't' || buf[i - 1] == b'T') {
             let start = i - 1;
