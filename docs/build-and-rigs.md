@@ -72,7 +72,9 @@ Caddy, the WAF variants), so any rig runs any scenario.
   share a few running rigs instead of each keeping one.
 - `scripts/ci/rig-lease.sh acquire <owner> [minutes]` prints a rig number:
   a running free rig first, a deallocated one started only if none is.
-  `renew`, `release`, `list`. A lease lasts 60 minutes unless renewed.
+  `renew`, `release`, `list`; `hold <rig> <owner>` leases one given rig
+  (up.sh and setup.sh hold the rig they build). A lease lasts 60 minutes
+  unless renewed.
 - `scripts/ci/rig-idle.sh`, from cron every 2 minutes, never deallocates a
   leased rig; deallocates a released one 5 minutes after its release; and
   one used without a lease once its three VMs have been quiet (load under
@@ -100,5 +102,11 @@ Cron (the development machine):
   support ticket (`az support in-subscription tickets create`), auto-approved
   within a minute. southeastasia holds 240 Spot vCPUs, and deallocated VMs
   still count against it.
+- A rig deallocated during its first boot (by rig-idle.sh, before up.sh
+  held a lease) came back with empty SSH host keys and an empty
+  `/etc/sudoers.d/90-cloud-init-users`: SSH refused, setup failed on
+  `sudo`. Repair with run-command (`ssh-keygen -A`, restart ssh, rewrite
+  the sudoers line), then setup.sh again; setup.sh now fails when a
+  machine's installer fails instead of exiting 0.
 - Under zsh, brace a host before `:` in scp/rsync targets (`"${P}:path"`):
   `$P:w` is a zsh modifier (engineering-lessons.md §3, item 10).

@@ -11,4 +11,5 @@ if ! command -v wrk2 > /dev/null; then
   make -C "$wrk2_dir/wrk2" -j"$(nproc)" > /dev/null 2>&1
   install -m 0755 "$wrk2_dir/wrk2/wrk" /usr/local/bin/wrk2
 fi
-wrk --version 2>&1 | head -1; h2load --version | head -1; ls -la /usr/local/bin/wrk2
+# wrk prints its version and exits 1.
+{ wrk --version 2>&1 || true; } | head -1; h2load --version | head -1; ls -la /usr/local/bin/wrk2

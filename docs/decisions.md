@@ -64,6 +64,7 @@ within each area. Technical detail lives in the linked documents.
 | 2026-12-25 | Commit and push every verified unit to `security/hardening`; never force push, never push `main`. | owner | A second machine syncs from the branch. |
 | 2026-12-28 | `security/hardening` merged into `main` (PR #99); all work continues on `main`, `security/hardening` frozen. | owner | Consolidate the code on one branch. |
 | 2026-12-28 | The performance machine works on `main` and integrates: it reviews, gates and merges the other machines' pull requests. Other machines work on their own branches (e.g. `security/<topic>`) and send a pull request per verified unit with the gate results. | owner | One integrator on one branch. |
+| 2026-12-29 | Both machines work on the security VM's branch `security/review` and push to it (fetch and rebase before every push, never force); the performance machine no longer integrates through pull requests to `main`. | owner | Chosen over keeping this machine on `main` as integrator. |
 | 2026-12-28 | `AGENTS.md` holds general guidelines only; machine roles, workflow and test-machine state live in this log, `docs/` and each agent's own memory. | owner | AGENTS.md is shared by every machine. |
 | 2026-12-25 | Results, test data and secrets in `~/wafi-work`; `/tmp` for build caches only. | owner | `/tmp` is wiped on reboot. |
 | 2026-12-25 | Record lessons as they happen: GitHub issues (index #97) and `docs/`. | owner | The experience is a project asset. |

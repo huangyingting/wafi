@@ -5,6 +5,9 @@
 #   rig-lease.sh acquire <owner> [minutes]  -> prints the rig number
 #                                              (running and free first; starts
 #                                              a deallocated one only if none is)
+#   rig-lease.sh hold <rig> <owner> [minutes]  -> that rig, created or not
+#                                              (up.sh and setup.sh hold the
+#                                              rig they build)
 #   rig-lease.sh renew <rig> <owner> [minutes]
 #   rig-lease.sh release <rig> <owner>
 #   rig-lease.sh list
@@ -43,6 +46,7 @@ case ${1:-} in
       fi
     done
     echo "no rig free" >&2; exit 1 ;;
+  hold) take "$2" "$3" "${4:-60}" || { echo "rig $2 is leased: $(cat "$L/rig$2")" >&2; exit 1; } ;;
   renew) [ "$(cut -d' ' -f1 "$L/rig$2" 2>/dev/null)" = "$3" ] || { echo "not your lease" >&2; exit 1; }
     echo "$3 $(( $(now) + ${4:-60} * 60 ))" > "$L/rig$2" ;;
   release) [ "$(cut -d' ' -f1 "$L/rig$2" 2>/dev/null)" = "$3" ] && rm -f "$L/rig$2" && now > "$L/rig$2.released" ;;

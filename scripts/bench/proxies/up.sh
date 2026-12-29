@@ -30,6 +30,9 @@ if [ "${1:-}" = stop ] || [ "${1:-}" = start ]; then
   az vm list -g "$RG" -d --query "[].{vm:name, state:powerState}" -o tsv
   exit
 fi
+# Held while it is created and set up: rig-idle.sh deallocating a rig
+# during its first boot left it with empty SSH host keys and sudoers files.
+"$(dirname "$0")/../../ci/rig-lease.sh" hold "$RIG" up.sh 90 || true
 az group create -n "$RG" -l $LOC -o none
 az network nsg create -g "$RG" -n bench-nsg -l $LOC -o none
 vm() { # name, ip, size
