@@ -269,7 +269,7 @@ fn decode_url(input: &[u8]) -> Option<Vec<u8>> {
     changed.then_some(out)
 }
 
-fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
     if !input.contains(&b'&') {
         return None;
     }
@@ -361,6 +361,18 @@ fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
                     Some(b")")
                 } else if has_semi && name.eq_ignore_ascii_case(b"sol") {
                     Some(b"/")
+                } else if has_semi && name.eq_ignore_ascii_case(b"bsol") {
+                    Some(b"\\")
+                } else if has_semi && name.eq_ignore_ascii_case(b"semi") {
+                    Some(b";")
+                } else if has_semi && name.eq_ignore_ascii_case(b"equals") {
+                    Some(b"=")
+                } else if has_semi && name.eq_ignore_ascii_case(b"comma") {
+                    Some(b",")
+                } else if has_semi && name.eq_ignore_ascii_case(b"quest") {
+                    Some(b"?")
+                } else if has_semi && name.eq_ignore_ascii_case(b"num") {
+                    Some(b"#")
                 } else {
                     None
                 };

@@ -198,3 +198,59 @@ value ─▶ 1 decode ─▶ 2 guess ─▶ 3 analyse (per language) ─▶ 4 ju
 Each phase ships with its fuzz targets, the evaluation rows above, and
 instructions per request, then runs in shadow mode before confirmation
 mode is offered.
+
+## Implementation status & quality evaluation
+
+All nine analysers (`sql`, `xss`, `lookup`, `path`, `shell`, `template`,
+`nosql`, `ssrf`, `xml`), the bounded iterative decoder (`decode`), the
+single-pass `ByteProfile` prefilter (`profile`), the multi-language
+`Engine` (`engine`), the `wafi-modsec` operators (`@detectSQLi2`,
+`@detectXSS2`, `@detectLookup`, `@detectPath`, `@detectRCE`,
+`@detectSSTI`, `@detectNoSQL`, `@detectSSRF`, `@detectXXE`,
+`@detectSemantic`), and the `fuzz/fuzz_targets/semantic_detect.rs` target
+are implemented.
+
+- **Decoupling from `wafi-modsec::libinjection`:** `wafi-semantic` stays
+  strictly decoupled from `wafi-modsec::libinjection`. The existing
+  `libinjection` port preserves exact ModSecurity v3.0.19 `@detectSQLi` /
+  `@detectXSS` compatibility and serves purely as a differential testing
+  oracle.
+- **Whole-class `over_budget` invariant:** Every analyser checks its
+  `ByteProfile` prefilter first, bounds scanning to a prefix
+  (`MAX_SCAN_BYTES`), and emits `*.over_budget` only when genuine
+  language syntax exhausts its structural work budget (tokens,
+  expansions, declarations, or non-empty path segments) — never on raw
+  byte length of benign telemetry/JSON bodies.
+
+### Quality-tuning results (76,534 HTTP requests, `replay_raw`)
+
+| Dataset / class | Requests | Baseline v0 (`param_dec` / `full`) | Tuned v1 (`param_dec` / `full`) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **BlazeHTTP benign FP** | 33,220 | 312 (0.94%) / 338 (1.02%) | **35 (0.11%) / 30 (0.09%)** | 11.3× FP drop; 168× lower than CRS PL1 (15.10%); `path`/`lookup`/`template`/`nosql`/`xml` at 0 FP |
+| **BlazeHTTP attack** | 658 | 534 (81.16%) / 490 (74.47%) | **528 (80.24%) / 483 (73.40%)** | 7 dropped requests were >8 KiB accidental `over_budget` hits; all semantic hits preserved or improved |
+| **HttpParams benign FP** | 19,304 | 0 (0.00%) | **0 (0.00%)** | Zero FPs |
+| **HttpParams SQLi / XSS / CMDi / Path** | 11,763 | 98.97% / 66% / 64% / 37% | **98.97% / 74.81% / 74.16% / 44.48%** | `+8.8%` XSS, `+10.2%` CMDi, `+7.5%` Path |
+| **Payloads E9 NoSQL / SSTI / XSS / LFI / RCE** | 4,120 | 56% / 88% / 46% / 40% / 38% | **94.23% / 98.10% / 57.89% / 52.00% / 44.79%** | Large spec-driven gains (`param_raw` XSS jumped to 57.56% after WHATWG HTML5 attr-entity decoding) |
+| **CVE E10 (23 CVEs + 6 benign)** | 41 | 0/6 benign FP | **30/35 attack, 0/6 benign FP** | 10/10 Log4Shell, 3/3 Text4Shell, 2/2 Spring4Shell, 1/1 F5 TMUI, 1/1 WebLogic, 1/1 Spring Cloud Function, 3/3 Confluence OGNL |
+| **CSIC 2010 benign FP** | 3,000 | 0 (0.00%) | **0 (0.00%)** | Zero FPs |
+
+### Held-out out-of-sample evaluation (`openappsec/malicious.zip`, 73,924 requests)
+
+Kept strictly held out during all tuning; replayed on 8 cores via `replay_raw`:
+
+| Class | Requests | `wafi-semantic` (`full`, 0.51s) | `libinjection` (0.23s) | OWASP CRS PL1 (1.80s) |
+| --- | ---: | ---: | ---: | ---: |
+| `xss` | 41,888 | **98.0%** (41,066) | 95.3% (39,906) | 100.0% (41,874) |
+| `xxe` | 70 | **97.1%** (68) | 100.0% (70) | 100.0% (70) |
+| `log4shell` | 220 | **95.5%** (210) | 0.0% (0) | 100.0% (220) |
+| `cmdexe` | 2,468 | **91.9%** (2,268) | 11.8% (290) | 96.4% (2,380) |
+| `sqli` | 916 | **83.4%** (764) | 69.4% (636) | 85.4% (782) |
+| `shellshock` | 48 | **62.5%** (30) | 0.0% (0) | 100.0% (48) |
+| `traversal` | 28,314 | **41.4%** (11,728) | 0.0% (0) | 82.8% (23,438) |
+| **Total** | **73,924** | **75.9%** (56,134) | **55.3%** (40,902) | **93.1%** (68,812) |
+
+`wafi-semantic` runs **3.5× faster than CRS PL1**, beats `libinjection`
+on both held-out XSS (+2.7%) and SQLi (+14.0%) while covering seven
+additional attack languages, and maintains **0.09% FP on BlazeHTTP**
+(0.054% combined across 55,530 benign requests) vs CRS PL1's 15.10% FP.
+

@@ -6,12 +6,24 @@
 use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 
-const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_TOKENS: usize = 2048;
 
-/// Fast prefilter: NoSQL operator injection requires `$`.
+/// Fast prefilter: NoSQL injection requires `$` (operator injection), `;`
+/// (MongoDB JS `$where` return-breakout), or `.` + `(` (`db.<coll>.insert(...)`).
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
-    profile.len >= 3 && profile.has(ByteClass::Dollar) && profile.has_alpha()
+    if profile.len < 3 || !profile.has_alpha() {
+        return false;
+    }
+    if profile.has(ByteClass::Dollar) {
+        return true;
+    }
+    if profile.has(ByteClass::Semicolon)
+        && (profile.has_quote() || profile.has(ByteClass::Digit) || profile.has(ByteClass::Paren))
+    {
+        return true;
+    }
+    profile.has(ByteClass::Dot) && profile.has(ByteClass::Paren)
 }
 
 pub struct NoSqlAnalyser;
@@ -62,8 +74,100 @@ fn is_query_operator(op: &[u8]) -> bool {
         b"$jsonSchema",
         b"$text",
         b"$search",
+        b"$comment",
     ];
     OPS.iter().any(|o| op.eq_ignore_ascii_case(o))
+}
+
+fn check_mongodb_js(input: &[u8], best: &mut Option<Finding>) {
+    // 1. `db.<collection>.<method>(` MongoDB shell/server-side JS calls.
+    let mut i = 0usize;
+    while i + 8 < input.len() {
+        if (input[i] == b'd' || input[i] == b'D')
+            && (input[i + 1] == b'b' || input[i + 1] == b'B')
+            && input[i + 2] == b'.'
+            && (i == 0 || !input[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 3;
+            while j < input.len() && (input[j].is_ascii_alphanumeric() || input[j] == b'_') {
+                j += 1;
+            }
+            if j > i + 3 && j < input.len() && input[j] == b'.' {
+                let mstart = j + 1;
+                let mut m = mstart;
+                while m < input.len() && input[m].is_ascii_alphabetic() {
+                    m += 1;
+                }
+                let method = &input[mstart..m];
+                if m < input.len()
+                    && input[m] == b'('
+                    && (method.eq_ignore_ascii_case(b"insert")
+                        || method.eq_ignore_ascii_case(b"insertone")
+                        || method.eq_ignore_ascii_case(b"insertmany")
+                        || method.eq_ignore_ascii_case(b"find")
+                        || method.eq_ignore_ascii_case(b"findone")
+                        || method.eq_ignore_ascii_case(b"update")
+                        || method.eq_ignore_ascii_case(b"remove")
+                        || method.eq_ignore_ascii_case(b"drop")
+                        || method.eq_ignore_ascii_case(b"mapreduce"))
+                {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: Tier::High,
+                            construct: "nosql.code_exec",
+                            context: "mongo_js",
+                            span: i..m + 1,
+                        },
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 2. MongoDB `$where` JS breakout: `';return true`, `";return(true)`, `0;return true`.
+    let mut k = 0usize;
+    while k + 8 < input.len() {
+        if input[k] == b';'
+            && k > 0
+            && (input[k - 1] == b'\'' || input[k - 1] == b'"' || input[k - 1].is_ascii_digit())
+        {
+            let mut p = k + 1;
+            while p < input.len() && input[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p + 6 < input.len() && input[p..p + 6].eq_ignore_ascii_case(b"return") {
+                let after = &input[p + 6..];
+                if let Some(&ch) = after.first()
+                    && (ch.is_ascii_whitespace() || ch == b'(' || ch == b'\'' || ch == b'"')
+                {
+                    let trimmed = after
+                        .iter()
+                        .position(|&b| !b.is_ascii_whitespace())
+                        .map(|o| &after[o..])
+                        .unwrap_or(&[]);
+                    if trimmed.starts_with(b"true")
+                        || trimmed.starts_with(b"(true")
+                        || trimmed.starts_with(b"1")
+                        || trimmed.starts_with(b"'")
+                        || trimmed.starts_with(b"\"")
+                    {
+                        update_best(
+                            best,
+                            Finding {
+                                tier: Tier::High,
+                                construct: "nosql.js_breakout",
+                                context: "mongo_js",
+                                span: k - 1..input.len(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
 }
 
 fn update_best(best: &mut Option<Finding>, candidate: Finding) {
@@ -72,19 +176,24 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
     }
 }
 
-/// Detect NoSQL operator injection in `input`.
+/// Detect NoSQL operator and MongoDB JS injection in `input`.
 pub fn detect(input: &[u8]) -> Option<Finding> {
-    if input.len() > MAX_INPUT_BYTES {
-        return Some(Finding {
-            tier: Tier::Medium,
-            construct: "nosql.over_budget",
-            context: "nosql",
-            span: 0..input.len(),
-        });
-    }
     let profile = ByteProfile::of(input);
     if !maybe_matches(&profile) {
         return None;
+    }
+    let input = &input[..input.len().min(MAX_SCAN_BYTES)];
+
+    let mut best: Option<Finding> = None;
+
+    if profile.has(ByteClass::Semicolon)
+        || (profile.has(ByteClass::Dot) && profile.has(ByteClass::Paren))
+    {
+        check_mongodb_js(input, &mut best);
+    }
+
+    if !profile.has(ByteClass::Dollar) {
+        return best;
     }
 
     let trimmed = input
@@ -120,7 +229,6 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
         }
     }
 
-    let mut best: Option<Finding> = None;
     let mut i = 0usize;
     let mut tokens = 0usize;
 
@@ -178,7 +286,8 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
             continue;
         }
 
-        // Context 2: JSON / JS object key `{"$ne": ...}`, `{'$where': ...}`, `{$gt: 0}`.
+        // Context 2: JSON / JS object key `{"$ne": ...}`, `{'$where': ...}`, `{$gt: 0}`,
+        // or standalone `$where: '...'` / `$comment: '...'` JS object literal fragment.
         let prev_quote = if start > 0 && (input[start - 1] == b'"' || input[start - 1] == b'\'') {
             Some(input[start - 1])
         } else {
@@ -206,7 +315,7 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
                 while p > 0 && input[p - 1].is_ascii_whitespace() {
                     p -= 1;
                 }
-                p > 0 && (input[p - 1] == b'{' || input[p - 1] == b',')
+                p == 0 || input[p - 1] == b'{' || input[p - 1] == b','
             };
             if preceded_by_obj && k < input.len() && input[k] == b':' {
                 update_best(

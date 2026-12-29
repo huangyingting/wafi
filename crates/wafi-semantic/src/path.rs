@@ -6,7 +6,7 @@
 use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 
-const MAX_INPUT_BYTES: usize = 32 * 1024;
+const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_SEGMENTS: usize = 512;
 
 /// Fast prefilter: path attacks need `.`, `/`, `\`, or `%`.
@@ -162,11 +162,24 @@ const SENSITIVE_PATHS: &[&[u8]] = &[
     b"/etc/issue",
     b"/etc/crontab",
     b"/etc/ssh/",
+    b"/etc/ftp",
+    b"/etc/opt/",
+    b"/etc/httpd/",
+    b"/etc/nginx/",
+    b"/etc/apache",
+    b"/etc/mysql/",
+    b"/etc/php",
+    b"/var/log/",
+    b"/var/cron/",
+    b"/usr/local/etc/",
+    b"/usr/apache/conf/",
+    b"/usr/local/php",
     b"/proc/self/environ",
     b"/proc/self/cmdline",
     b"/proc/self/maps",
     b"/proc/self/fd/",
     b"/proc/version",
+    b"/dev/cmdb/sslvpn_websession",
     b"/windows/win.ini",
     b"/winnt/win.ini",
     b"/windows/system32/",
@@ -179,6 +192,7 @@ const SENSITIVE_PATHS: &[&[u8]] = &[
     b"/web-inf/web.xml",
     b"/meta-inf/",
     b"/wp-config.php",
+    b"/vpns/cfg/smb.conf",
 ];
 
 const SENSITIVE_TAIL_FILES: &[&[u8]] = &[
@@ -195,9 +209,26 @@ const SENSITIVE_TAIL_FILES: &[&[u8]] = &[
     b".ssh/id_rsa",
     b"web-inf/web.xml",
     b"wp-config.php",
+    b"httpd.conf",
+    b"smb.conf",
+    b"php.ini",
+    b"pure-ftpd.conf",
+    b"console.portal",
     b".env",
     b".htaccess",
     b".htpasswd",
+    b".forward",
+];
+
+const SENSITIVE_TRAVERSAL_EXTS: &[&[u8]] = &[
+    b".conf",
+    b".ini",
+    b".xml",
+    b".env",
+    b".key",
+    b".pem",
+    b".htpasswd",
+    b".portal",
 ];
 
 fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
@@ -218,50 +249,87 @@ fn is_windows_drive(bytes: &[u8]) -> bool {
     bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
 }
 
+/// Check for PHP / archive LFI stream wrappers (`php://filter/...`, `phar://`, `expect://`).
+fn has_lfi_wrapper(bytes: &[u8]) -> bool {
+    const WRAPPERS: &[&[u8]] = &[
+        b"php://filter",
+        b"php://input",
+        b"php://fd",
+        b"php://memory",
+        b"php://temp",
+        b"phar://",
+        b"expect://",
+        b"zip://",
+        b"compress.zlib://",
+    ];
+    WRAPPERS.iter().any(|w| contains_ci(bytes, w))
+}
+
 /// Detect path traversal or sensitive file access in `input`.
 pub fn detect(input: &[u8]) -> Option<Finding> {
-    if input.len() > MAX_INPUT_BYTES {
-        return Some(Finding {
-            tier: Tier::Medium,
-            construct: "path.over_budget",
-            context: "path",
-            span: 0..input.len(),
-        });
-    }
     let profile = ByteProfile::of(input);
     if !maybe_matches(&profile) {
         return None;
     }
-
-    let norm = normalize(input);
+    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
+    let norm = normalize(slice);
     let path = &norm.bytes;
 
-    // Strip query string / fragment if input looks like a URL path (not containing traversal after `?`).
+    if has_lfi_wrapper(path) {
+        return Some(Finding {
+            tier: Tier::High,
+            construct: "path.lfi_wrapper",
+            context: "path",
+            span: 0..slice.len(),
+        });
+    }
+
     let mut stack: Vec<&[u8]> = Vec::new();
     let mut escape_depth = 0usize;
     let mut parent_segments = 0usize;
-    let mut seg_count = 0usize;
+    let mut had_path_param_traversal = false;
+    let mut had_stripped_traversal = false;
+    let mut non_empty_segs = 0usize;
 
-    for seg in path.split(|&b| b == b'/') {
-        seg_count += 1;
-        if seg_count > MAX_SEGMENTS {
-            return Some(Finding {
-                tier: Tier::Medium,
-                construct: "path.over_budget",
-                context: "path",
-                span: 0..input.len(),
-            });
-        }
-        if seg.is_empty() || seg == b"." {
+    let has_slash = path.contains(&b'/');
+    for raw_seg in path.split(|&b| b == b'/') {
+        if raw_seg.is_empty() || raw_seg == b"." {
             continue;
         }
+        non_empty_segs += 1;
+        if non_empty_segs > MAX_SEGMENTS {
+            if parent_segments > 0 {
+                return Some(Finding {
+                    tier: Tier::Medium,
+                    construct: "path.over_budget",
+                    context: "path",
+                    span: 0..slice.len(),
+                });
+            }
+            break;
+        }
+        // Tomcat / servlet matrix parameter on `..`: `..;/` or `..;a=b/`.
+        let (seg, had_semi) = match raw_seg.iter().position(|&b| b == b';') {
+            Some(pos) => (&raw_seg[..pos], true),
+            None => (raw_seg, false),
+        };
         if seg == b".." {
             parent_segments += 1;
+            if had_semi {
+                had_path_param_traversal = true;
+            }
+            if stack.pop().is_none() {
+                escape_depth += 1;
+            }
+        } else if has_slash && seg.len() >= 4 && seg.iter().all(|&b| b == b'.') {
+            // Single-pass `../` strip-filter bypass (`....//`, `....\/`).
+            parent_segments += 1;
+            had_stripped_traversal = true;
             if stack.pop().is_none() {
                 escape_depth += 1;
             }
         } else {
-            stack.push(seg);
+            stack.push(raw_seg);
         }
     }
 
@@ -284,47 +352,66 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
             ends_with_ci(&canon, f)
                 && (canon.len() == f.len() || canon.get(canon.len() - f.len() - 1) == Some(&b'/'))
         });
+    let hits_sensitive_ext = parent_segments > 0
+        && SENSITIVE_TRAVERSAL_EXTS
+            .iter()
+            .any(|ext| ends_with_ci(&canon, ext));
 
     if norm.had_overlong_utf8 && (parent_segments > 0 || hits_sensitive) {
         return Some(Finding {
             tier: Tier::High,
             construct: "path.overlong_encoding",
             context: "path",
-            span: 0..input.len(),
+            span: 0..slice.len(),
         });
     }
 
-    if escape_depth > 0 && hits_sensitive {
+    if (escape_depth > 0 || parent_segments > 0) && (hits_sensitive || hits_sensitive_ext) {
         return Some(Finding {
             tier: Tier::High,
             construct: "path.traversal_sensitive",
             context: "path",
-            span: 0..input.len(),
+            span: 0..slice.len(),
+        });
+    }
+
+    // Tomcat matrix-parameter traversal `..;/` or doubled `....//` is an explicit evasion.
+    if had_path_param_traversal || had_stripped_traversal {
+        return Some(Finding {
+            tier: Tier::High,
+            construct: "path.traversal",
+            context: "path",
+            span: 0..slice.len(),
         });
     }
 
     // Direct absolute/drive/UNC sensitive system file path (e.g. `/etc/passwd`, `C:\Windows\win.ini`).
     let is_abs_or_drive = path.starts_with(b"/") || is_windows_drive(path);
     if hits_sensitive
-        && (is_abs_or_drive || parent_segments > 0 || norm.had_nul || norm.had_encoded_path_char)
+        && (is_abs_or_drive
+            || parent_segments > 0
+            || norm.had_nul
+            || norm.had_encoded_path_char
+            || contains_ci(&canon, b"web-inf/web.xml"))
     {
         return Some(Finding {
             tier: Tier::High,
             construct: "path.sensitive_file",
             context: "path",
-            span: 0..input.len(),
+            span: 0..slice.len(),
         });
     }
 
     // Root-escaping traversal without a known sensitive filename.
     if escape_depth >= 2
         || (escape_depth >= 1 && (norm.had_encoded_path_char || norm.had_backslash || norm.had_nul))
+        || (parent_segments >= 1 && norm.had_encoded_path_char)
     {
         return Some(Finding {
             tier: Tier::Medium,
             construct: "path.traversal",
             context: "path",
-            span: 0..input.len(),
+            span: 0..slice.len(),
         });
     }
 
@@ -334,7 +421,7 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
             tier: Tier::Medium,
             construct: "path.traversal",
             context: "path",
-            span: 0..input.len(),
+            span: 0..slice.len(),
         });
     }
 
@@ -344,7 +431,7 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
             tier: Tier::Low,
             construct: "path.relative_parent",
             context: "path",
-            span: 0..input.len(),
+            span: 0..slice.len(),
         });
     }
 

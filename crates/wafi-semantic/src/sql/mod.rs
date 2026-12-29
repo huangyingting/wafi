@@ -9,17 +9,20 @@ use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 use grammar::{Before, Seen};
 
-/// Fast prefilter: any SQL injection needs at least a quote, whitespace,
-/// operator, parenthesis, comment/separator punctuation, or non-ASCII
-/// separator byte (`0xA0`). Plain alphanumeric tokens skip SQL analysis.
+/// Fast prefilter: any SQL injection needs at least 2 bytes (e.g. `'#`) and a
+/// quote, whitespace/control separator (`0x00..=0x20`, `0xA0`), operator,
+/// parenthesis, or comment/separator punctuation. Plain alphanumeric tokens
+/// skip SQL analysis.
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
-    profile.len >= 3
+    profile.len >= 2
         && profile.has_any(
             ByteClass::SingleQuote as u32
                 | ByteClass::DoubleQuote as u32
                 | ByteClass::Backtick as u32
                 | ByteClass::Space as u32
                 | ByteClass::Newline as u32
+                | ByteClass::Nul as u32
+                | ByteClass::Control as u32
                 | ByteClass::Paren as u32
                 | ByteClass::Semicolon as u32
                 | ByteClass::Equals as u32

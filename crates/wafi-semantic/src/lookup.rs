@@ -7,17 +7,30 @@ use crate::decode::decode_base64_slice;
 use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 
-const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_EVAL_PASSES: usize = 16;
 const MAX_EXPANSIONS: usize = 128;
-const MAX_RESOLVED_BYTES: usize = 8 * 1024;
+const MAX_RESOLVED_BYTES: usize = 16 * 1024;
 
-/// Fast prefilter: lookups and EL/SpEL/OGNL require `{` plus `$`, `#`, or `%`.
+/// Fast prefilter: lookups and EL/SpEL/OGNL require `{` plus `$`/`#`/`%`, OR
+/// `.` paired with alphabetic characters (for bare SpEL `T(java.lang.Runtime)` and
+/// Java ClassLoader bean-binding like `class.module.classLoader`).
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
-    profile.len >= 4
-        && profile.has(ByteClass::Brace)
+    if profile.len < 4 {
+        return false;
+    }
+    if profile.has(ByteClass::Brace)
         && profile
             .has_any(ByteClass::Dollar as u32 | ByteClass::Hash as u32 | ByteClass::Percent as u32)
+    {
+        return true;
+    }
+    profile.has(ByteClass::Dot)
+        && profile.has_alpha()
+        && (profile.len >= 16
+            || profile.has_any(
+                ByteClass::Paren as u32 | ByteClass::Bracket as u32 | ByteClass::Equals as u32,
+            ))
 }
 
 pub struct LookupAnalyser;
@@ -151,6 +164,14 @@ fn eval_one_lookup(inner: &[u8]) -> Option<(Vec<u8>, bool)> {
             return Some((decoded, true));
         }
         return None;
+    }
+    // Java SimpleDateFormat literal quoting: `${date:'j'}` -> `j`.
+    if prefix.eq_ignore_ascii_case(b"date")
+        && rest.len() >= 2
+        && rest[0] == b'\''
+        && rest[rest.len() - 1] == b'\''
+    {
+        return Some((rest[1..rest.len() - 1].to_vec(), true));
     }
 
     // Known Log4j lookups with `:-default` fallback (e.g. `${env:NO_SUCH:-j}`).
@@ -300,23 +321,69 @@ fn check_el_gadgets(buf: &[u8]) -> Option<(Tier, &'static str, usize, usize)> {
     None
 }
 
-/// Detect Log4j, Java EL, SpEL, or OGNL injection in `input`.
-pub fn detect(input: &[u8]) -> Option<Finding> {
-    if input.len() > MAX_INPUT_BYTES {
-        return Some(Finding {
-            tier: Tier::Medium,
-            construct: "lookup.over_budget",
-            context: "raw",
-            span: 0..input.len(),
-        });
+/// Check whether `${…}` uses a dangerous Apache Commons Text `StringSubstitutor`
+/// lookup (`script:`, `dns:`, `url:` — CVE-2022-42889 / Text4Shell).
+fn check_text4shell(buf: &[u8]) -> Option<(Tier, &'static str, usize, usize)> {
+    const PREFIXES: &[&[u8]] = &[b"script:", b"dns:", b"url:"];
+    let mut i = 0;
+    while i + 6 <= buf.len() {
+        if buf[i] == b'$' && buf[i + 1] == b'{' {
+            let body_start = i + 2;
+            let body_end = buf[body_start..]
+                .iter()
+                .position(|&b| b == b'}')
+                .map(|rel| body_start + rel)
+                .unwrap_or(buf.len());
+            let body = &buf[body_start..body_end];
+            for p in PREFIXES {
+                if body.len() > p.len() && body[..p.len()].eq_ignore_ascii_case(p) {
+                    let arg = &body[p.len()..];
+                    // Require a real sub-specifier (`:` or `|` or `://`), avoiding benign `${url:foo}`.
+                    if arg.contains(&b':') || arg.contains(&b'|') {
+                        return Some((Tier::High, "lookup.text4shell", i, body_end.min(buf.len())));
+                    }
+                }
+            }
+            i = body_end.min(buf.len());
+            continue;
+        }
+        i += 1;
     }
+    None
+}
+
+/// Check bare SpEL expressions (e.g. Spring Cloud Function `routing-expression`
+/// header `T(java.lang.Runtime).getRuntime().exec(...)`) and Java ClassLoader
+/// bean-binding paths (`class.module.classLoader...`).
+fn check_bare_jvm_gadgets(buf: &[u8]) -> Option<(Tier, &'static str, usize, usize)> {
+    const BARE_GADGETS: &[&[u8]] = &[
+        b"t(java.lang.runtime)",
+        b"t(java.lang.processbuilder)",
+        b"t(java.lang.system)",
+        b"t(javax.script.",
+        b"t(org.springframework.",
+        b"class.module.classloader",
+        b"classloader.resources.",
+        b"classloader.urls[",
+    ];
+    for g in BARE_GADGETS {
+        if let Some(pos) = find_ci(buf, g) {
+            return Some((Tier::High, "lookup.code_exec", pos, pos + g.len()));
+        }
+    }
+    None
+}
+
+/// Detect Log4j, Text4Shell, Java EL, SpEL, or OGNL injection in `input`.
+pub fn detect(input: &[u8]) -> Option<Finding> {
     let profile = ByteProfile::of(input);
     if !maybe_matches(&profile) {
         return None;
     }
+    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
 
-    // Check raw input first for direct JNDI or EL/SpEL/OGNL gadgets.
-    if let Some((tier, construct, start, end)) = check_jndi(input) {
+    // Check raw input first for direct JNDI, Text4Shell, or EL/SpEL/OGNL gadgets.
+    if let Some((tier, construct, start, end)) = check_jndi(slice) {
         return Some(Finding {
             tier,
             construct,
@@ -324,7 +391,15 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
             span: start..end,
         });
     }
-    if let Some((tier, construct, start, end)) = check_el_gadgets(input) {
+    if let Some((tier, construct, start, end)) = check_text4shell(slice) {
+        return Some(Finding {
+            tier,
+            construct,
+            context: "commons_text",
+            span: start..end,
+        });
+    }
+    if let Some((tier, construct, start, end)) = check_el_gadgets(slice) {
         return Some(Finding {
             tier,
             construct,
@@ -332,16 +407,35 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
             span: start..end,
         });
     }
+    if let Some((tier, construct, start, end)) = check_bare_jvm_gadgets(slice) {
+        return Some(Finding {
+            tier,
+            construct,
+            context: "spel",
+            span: start..end,
+        });
+    }
 
-    // Run bounded static evaluation for nested Log4j obfuscations.
-    let eval = static_eval_log4j(input);
+    // Run bounded static evaluation for nested Log4j obfuscations only if `${` appears.
+    if !profile.has(ByteClass::Dollar) || !profile.has(ByteClass::Brace) {
+        return None;
+    }
+    let eval = static_eval_log4j(slice);
     if eval.expansions > 0 {
         if let Some((tier, construct, _, _)) = check_jndi(&eval.resolved) {
             return Some(Finding {
                 tier,
                 construct,
                 context: "log4j_resolved",
-                span: 0..input.len(),
+                span: 0..slice.len(),
+            });
+        }
+        if let Some((tier, construct, _, _)) = check_text4shell(&eval.resolved) {
+            return Some(Finding {
+                tier,
+                construct,
+                context: "log4j_resolved",
+                span: 0..slice.len(),
             });
         }
         if let Some((tier, construct, _, _)) = check_el_gadgets(&eval.resolved) {
@@ -349,7 +443,7 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
                 tier,
                 construct,
                 context: "el_resolved",
-                span: 0..input.len(),
+                span: 0..slice.len(),
             });
         }
         // Multiple nested Log4j obfuscation ops (e.g. `${${lower:j}...`) even if
@@ -361,17 +455,17 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
                 tier: Tier::Medium,
                 construct: "lookup.obfuscated",
                 context: "log4j_resolved",
-                span: 0..input.len(),
+                span: 0..slice.len(),
             });
         }
     }
 
-    if eval.over_budget {
+    if eval.over_budget && eval.expansions > 0 {
         return Some(Finding {
             tier: Tier::Medium,
             construct: "lookup.over_budget",
             context: "log4j_resolved",
-            span: 0..input.len(),
+            span: 0..slice.len(),
         });
     }
 

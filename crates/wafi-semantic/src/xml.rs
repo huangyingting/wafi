@@ -5,7 +5,7 @@
 use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 
-const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_SCAN_BYTES: usize = 256 * 1024;
 const MAX_DECLS: usize = 512;
 
 /// Fast prefilter: XML XXE/XInclude requires `<` plus `!` (DOCTYPE/ENTITY) or
@@ -94,18 +94,11 @@ fn find_decl_end(input: &[u8], start: usize) -> usize {
 
 /// Detect XXE, external DTD, XInclude, or entity-expansion bombs in `input`.
 pub fn detect(input: &[u8]) -> Option<Finding> {
-    if input.len() > MAX_INPUT_BYTES {
-        return Some(Finding {
-            tier: Tier::Medium,
-            construct: "xml.over_budget",
-            context: "xml",
-            span: 0..input.len(),
-        });
-    }
     let profile = ByteProfile::of(input);
     if !maybe_matches(&profile) {
         return None;
     }
+    let input = &input[..input.len().min(MAX_SCAN_BYTES)];
 
     let mut best: Option<Finding> = None;
     let mut decls = 0usize;

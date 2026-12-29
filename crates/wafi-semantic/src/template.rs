@@ -6,11 +6,11 @@
 use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 
-const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_BLOCKS: usize = 256;
 
-/// Fast prefilter: template syntax requires `{` (`{{`, `{%`, `${`, `*{`), or
-/// `<` with `%`/`#` (`<%=`, `<#`), or `#` with `(` (`#set(`).
+/// Fast prefilter: template syntax requires `{` (`{{`, `{%`, `${`, `*{`, `{$`), or
+/// `<` with `%`/`#` (`<%=`, `<#`), or `#`/`@` with `(` (`#set(`, `@(`).
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
     if profile.len < 4 {
         return false;
@@ -23,7 +23,9 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
     {
         return true;
     }
-    if profile.has(ByteClass::Hash) && profile.has(ByteClass::Paren) {
+    if profile.has(ByteClass::Paren)
+        && profile.has_any(ByteClass::Hash as u32 | ByteClass::OpPunct as u32)
+    {
         return true;
     }
     false
@@ -78,6 +80,10 @@ const HIGH_GADGETS: &[&[u8]] = &[
     b"namespace.__init__",
     b"request.application",
     b"config.items()",
+    b"config.iteritems()",
+    b".class.base",
+    b".class.mro",
+    b".subclasses(",
     b"os.popen",
     b"os.system",
     b"subprocess",
@@ -92,16 +98,19 @@ const HIGH_GADGETS: &[&[u8]] = &[
     b"processbuilder",
     b"class.forname",
     b"t(java.lang.",
-    // PHP / Twig / Smarty
+    // PHP / Twig / Smarty / Symfony
     b"_self.env",
     b"registerundefinedfiltercallback",
     b"getfilter(",
+    b"app.request.",
     b"shell_exec(",
     b"passthru(",
     // Ruby / ERB
     b"io.popen",
     b"open3.",
     b"kernel.open",
+    b"file.open(",
+    b"file.read(",
     b"system(",
 ];
 
@@ -116,6 +125,9 @@ const MEDIUM_GADGETS: &[&[u8]] = &[
     b"lipsum",
     b"cycler",
     b"self._templatereference",
+    b"dump(app)",
+    b".touppercase()",
+    b".tolowercase()",
 ];
 
 /// Check whether `expr` is a classic SSTI arithmetic probe like `7*7`, `7*'7'`,
@@ -219,7 +231,7 @@ fn judge_expr(
         );
         return;
     }
-    if strong_delim && is_arithmetic_probe(expr) {
+    if (strong_delim || expr.contains(&b'*') || expr.contains(&b'+')) && is_arithmetic_probe(expr) {
         update_best(
             best,
             Finding {
@@ -241,18 +253,11 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Detect Server-Side Template Injection in `input`.
 pub fn detect(input: &[u8]) -> Option<Finding> {
-    if input.len() > MAX_INPUT_BYTES {
-        return Some(Finding {
-            tier: Tier::Medium,
-            construct: "template.over_budget",
-            context: "template",
-            span: 0..input.len(),
-        });
-    }
     let profile = ByteProfile::of(input);
     if !maybe_matches(&profile) {
         return None;
     }
+    let input = &input[..input.len().min(MAX_SCAN_BYTES)];
 
     let mut best: Option<Finding> = None;
     let mut blocks = 0usize;
@@ -288,6 +293,31 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
             );
             blocks += 1;
             i = (body_end + 2).min(input.len());
+            continue;
+        }
+
+        // Smarty: `{$smarty...}`
+        if input[i] == b'{'
+            && input[i + 1] == b'$'
+            && input[i + 2..].len() >= 7
+            && input[i + 2..i + 9].eq_ignore_ascii_case(b"smarty.")
+        {
+            let body_end = input[i + 2..]
+                .iter()
+                .position(|&b| b == b'}')
+                .map(|r| i + 2 + r)
+                .unwrap_or(input.len());
+            update_best(
+                &mut best,
+                Finding {
+                    tier: Tier::Medium,
+                    construct: "template.probe",
+                    context: "smarty",
+                    span: i..(body_end + 1).min(input.len()),
+                },
+            );
+            blocks += 1;
+            i = (body_end + 1).min(input.len());
             continue;
         }
 
@@ -358,8 +388,13 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
             continue;
         }
 
-        // Thymeleaf / Freemarker / EL `${...}`, `*{...}`
+        // Thymeleaf / Freemarker / EL `${...}`, `*{...}` (and nested `${{...}}`)
         if (input[i] == b'$' || input[i] == b'*') && input[i + 1] == b'{' {
+            if input.get(i + 2) == Some(&b'{') {
+                // Delegate `${{ ... }}` to the `{{ ... }}` branch next iteration.
+                i += 1;
+                continue;
+            }
             let body_start = i + 2;
             let body_end = input[body_start..]
                 .iter()
@@ -383,6 +418,25 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
             blocks += 1;
             i = (body_end + 1).min(input.len());
             continue;
+        }
+
+        // Razor explicit expression `@(expr)` (e.g. `@(1+2)`).
+        if input[i] == b'@' && input[i + 1] == b'(' {
+            let body_start = i + 2;
+            if let Some(rel) = input[body_start..].iter().position(|&b| b == b')') {
+                let body_end = body_start + rel;
+                judge_expr(
+                    &input[body_start..body_end],
+                    true,
+                    "razor",
+                    i,
+                    body_end + 1,
+                    &mut best,
+                );
+                blocks += 1;
+                i = body_end + 1;
+                continue;
+            }
         }
 
         // Velocity `#set(...)` / `#foreach(...)`

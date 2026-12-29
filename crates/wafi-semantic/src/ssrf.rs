@@ -7,7 +7,7 @@
 use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 
-const MAX_INPUT_BYTES: usize = 16 * 1024;
+const MAX_SCAN_BYTES: usize = 128 * 1024;
 
 /// Fast prefilter: URLs need `:` + `/` (`http://`, `file:/`) or `//`.
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
@@ -450,42 +450,35 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
 
 /// Detect SSRF URLs targeting internal, loopback, metadata, or dangerous schemes.
 pub fn detect(input: &[u8]) -> Option<Finding> {
-    if input.len() > MAX_INPUT_BYTES {
-        return Some(Finding {
-            tier: Tier::Medium,
-            construct: "ssrf.over_budget",
-            context: "url",
-            span: 0..input.len(),
-        });
-    }
     let profile = ByteProfile::of(input);
     if !maybe_matches(&profile) {
         return None;
     }
+    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
 
     let mut best: Option<Finding> = None;
 
     // Trim leading whitespace and check if the value starts with a URL.
-    if let Some(start) = input.iter().position(|&b| !b.is_ascii_whitespace()) {
-        inspect_url_at(input, start, &mut best);
+    if let Some(start) = slice.iter().position(|&b| !b.is_ascii_whitespace()) {
+        inspect_url_at(slice, start, &mut best);
     }
 
     // Also scan for embedded `scheme://` or `file:/` URLs inside a parameter value.
     let mut i = 0usize;
     let mut scanned = 0usize;
-    while i + 3 < input.len() && scanned < 64 {
-        if input[i] == b':' && input[i + 1] == b'/' {
+    while i + 3 < slice.len() && scanned < 64 {
+        if slice[i] == b':' && slice[i + 1] == b'/' {
             // Walk back up to 12 scheme characters.
             let mut s = i;
             while s > 0
                 && i - s < 12
-                && (input[s - 1].is_ascii_alphanumeric()
-                    || matches!(input[s - 1], b'+' | b'-' | b'.'))
+                && (slice[s - 1].is_ascii_alphanumeric()
+                    || matches!(slice[s - 1], b'+' | b'-' | b'.'))
             {
                 s -= 1;
             }
-            if s < i && input[s].is_ascii_alphabetic() {
-                inspect_url_at(input, s, &mut best);
+            if s < i && slice[s].is_ascii_alphabetic() {
+                inspect_url_at(slice, s, &mut best);
                 scanned += 1;
             }
             i += 2;

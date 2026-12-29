@@ -5,11 +5,11 @@
 use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 
-const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_TOKENS: usize = 4096;
 
 /// Fast prefilter: XSS requires `<`, or `=` (attribute breakout), or `:`
-/// (URL schemes), or a quote paired with `(` / `` ` `` / `;` (JS breakout).
+/// (URL schemes), or a quote paired with `(` / `` ` `` / `;`, or `.`/`[` + `(`.
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
     if profile.len < 4 {
         return false;
@@ -33,6 +33,12 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
                 | ByteClass::Semicolon as u32
                 | ByteClass::Brace as u32,
         )
+    {
+        return true;
+    }
+    if profile.has(ByteClass::Paren)
+        && profile.has_alpha()
+        && profile.has_any(ByteClass::Dot as u32 | ByteClass::Bracket as u32)
     {
         return true;
     }
@@ -229,9 +235,46 @@ fn is_dangerous_embed_tag(name: &[u8]) -> bool {
     TAGS.iter().any(|t| name.eq_ignore_ascii_case(t))
 }
 
+/// Return true for harmless no-op `javascript:` placeholder URIs such as
+/// `javascript:void(0)`, `javascript:void(0);`, `javascript:void 0`, `javascript:;`.
+fn is_benign_js_noop(rest: &[u8]) -> bool {
+    let mut cleaned = [0u8; 24];
+    let mut len = 0usize;
+    for &b in rest {
+        if b.is_ascii_whitespace() || b == b';' {
+            continue;
+        }
+        if len >= cleaned.len() {
+            return false;
+        }
+        cleaned[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    let s = &cleaned[..len];
+    s.is_empty()
+        || s == b"void(0)"
+        || s == b"void0"
+        || s == b"void(0x0)"
+        || s == b"//"
+        || s == b"false"
+        || s == b"returnfalse"
+}
+
 /// Strip ASCII whitespace and control chars (WHATWG URL scheme normalization)
-/// and check for dangerous executable URI schemes.
+/// and check for dangerous executable URI schemes. Decodes HTML character
+/// references first when `&` is present (WHATWG HTML5 attribute-value decoding).
 fn check_dangerous_uri(val: &[u8]) -> Option<(Tier, &'static str)> {
+    let decoded_owned;
+    let val = if val.contains(&b'&') {
+        if let Some(d) = crate::decode::decode_html_entities(val) {
+            decoded_owned = d;
+            decoded_owned.as_slice()
+        } else {
+            val
+        }
+    } else {
+        val
+    };
     // Strip leading whitespace/control and ignore embedded tab/CR/LF in scheme.
     let mut scheme = [0u8; 24];
     let mut slen = 0usize;
@@ -258,7 +301,10 @@ fn check_dangerous_uri(val: &[u8]) -> Option<(Tier, &'static str)> {
     let s = &scheme[..slen];
     let rest = &val[colon + 1..];
 
-    if s == b"javascript" || s == b"vbscript" || s == b"livescript" {
+    if s == b"javascript" || s == b"vbscript" || s == b"livescript" || s == b"mocha" {
+        if s == b"javascript" && is_benign_js_noop(rest) {
+            return None;
+        }
         if rest.iter().any(|&b| !b.is_ascii_whitespace()) {
             let tier = if js_is_executable(rest) {
                 Tier::High
@@ -299,6 +345,17 @@ fn check_dangerous_uri(val: &[u8]) -> Option<(Tier, &'static str)> {
     None
 }
 
+fn trim_leading_quotes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&b) = bytes.first() {
+        if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'`') {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
@@ -308,12 +365,29 @@ fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+/// Strip CSS `/* ... */` block comments (so `expr/*XSS*/ession(` normalises to
+/// `expression(`) and check for active CSS execution constructs.
 fn check_css_exec(val: &[u8]) -> bool {
-    contains_ci(val, b"expression(")
-        || contains_ci(val, b"javascript:")
-        || contains_ci(val, b"vbscript:")
-        || contains_ci(val, b"@import")
-        || contains_ci(val, b"behavior:")
+    let mut cleaned = Vec::with_capacity(val.len());
+    let mut i = 0usize;
+    while i < val.len() {
+        if val[i] == b'/' && i + 1 < val.len() && val[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < val.len() && !(val[i] == b'*' && val[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(val.len());
+        } else {
+            cleaned.push(val[i]);
+            i += 1;
+        }
+    }
+    contains_ci(&cleaned, b"expression(")
+        || contains_ci(&cleaned, b"-moz-binding")
+        || contains_ci(&cleaned, b"javascript:")
+        || contains_ci(&cleaned, b"vbscript:")
+        || contains_ci(&cleaned, b"@import")
+        || contains_ci(&cleaned, b"behavior:")
 }
 
 /// Bounded linear JS analyser: checks whether `src` contains an executable JS
@@ -629,8 +703,11 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
         }
 
         let mut has_src = false;
-        let mut is_meta_refresh = false;
+        let mut has_prose_comma = false;
+        let mut meta_equiv: Option<&[u8]> = None;
         let mut meta_content: Option<&[u8]> = None;
+        let mut link_is_stylesheet = false;
+        let mut link_href: Option<&[u8]> = None;
 
         // Parse attributes inside `<tag ...>`.
         while i < input.len() && input[i] != b'>' && tokens < MAX_TOKENS {
@@ -651,23 +728,41 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                 i += 1;
             }
             if i == attr_start {
+                if input[i] == b',' {
+                    has_prose_comma = true;
+                }
                 i += 1;
                 continue;
             }
             let attr_name = &input[attr_start..i];
             tokens += 1;
 
-            // Optional whitespace before `=`.
+            // Optional whitespace before `=` (plus quirky punctuation noise after known event names).
             let mut k = i;
             while k < input.len() && is_html_space(input[k]) {
                 k += 1;
+            }
+            if k < input.len() && input[k] != b'=' && is_known_event_handler(attr_name) {
+                let mut q = k;
+                while q < input.len()
+                    && q - k < 48
+                    && !is_html_space(input[q])
+                    && input[q] != b'>'
+                    && input[q] != b'<'
+                    && input[q] != b'='
+                {
+                    q += 1;
+                }
+                if q < input.len() && input[q] == b'=' {
+                    k = q;
+                }
             }
             let attr_val: Option<&[u8]> = if k < input.len() && input[k] == b'=' {
                 k += 1;
                 while k < input.len() && is_html_space(input[k]) {
                     k += 1;
                 }
-                if k < input.len() && (input[k] == b'"' || input[k] == b'\'') {
+                if k < input.len() && (input[k] == b'"' || input[k] == b'\'' || input[k] == b'`') {
                     let q = input[k];
                     k += 1;
                     let vstart = k;
@@ -733,19 +828,30 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                     );
                 }
 
-                // URL attribute: `href="javascript:..."`, `src="data:text/html,..."`
-                if is_url_attr(attr_name)
-                    && let Some((tier, construct)) = check_dangerous_uri(val)
-                {
-                    update_best(
-                        best,
-                        Finding {
-                            tier,
-                            construct,
-                            context,
-                            span: tag_start..i.min(input.len()),
-                        },
-                    );
+                // URL attribute: `href="javascript:..."`, `src="data:text/html,..."`,
+                // or Netscape JS entity `src=&{...};`.
+                if is_url_attr(attr_name) {
+                    if let Some((tier, construct)) = check_dangerous_uri(val) {
+                        update_best(
+                            best,
+                            Finding {
+                                tier,
+                                construct,
+                                context,
+                                span: tag_start..i.min(input.len()),
+                            },
+                        );
+                    } else if val.starts_with(b"&{") && val.contains(&b'}') {
+                        update_best(
+                            best,
+                            Finding {
+                                tier: Tier::High,
+                                construct: "xss.javascript_uri",
+                                context,
+                                span: tag_start..i.min(input.len()),
+                            },
+                        );
+                    }
                 }
 
                 // `srcdoc="<script>..."`
@@ -767,15 +873,25 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                     );
                 }
 
-                // `<meta http-equiv="refresh" content="0;url=javascript:...">`
+                // `<meta http-equiv="refresh"|"set-cookie"|"link"|"content-type" content="...">`
                 if tag_name.eq_ignore_ascii_case(b"meta") {
-                    if attr_name.eq_ignore_ascii_case(b"http-equiv")
-                        && val.eq_ignore_ascii_case(b"refresh")
-                    {
-                        is_meta_refresh = true;
+                    if attr_name.eq_ignore_ascii_case(b"http-equiv") {
+                        meta_equiv = Some(val);
                     }
                     if attr_name.eq_ignore_ascii_case(b"content") {
                         meta_content = Some(val);
+                    }
+                }
+
+                // `<link rel="stylesheet" href="http://...">`
+                if tag_name.eq_ignore_ascii_case(b"link") {
+                    if attr_name.eq_ignore_ascii_case(b"rel")
+                        && val.eq_ignore_ascii_case(b"stylesheet")
+                    {
+                        link_is_stylesheet = true;
+                    }
+                    if attr_name.eq_ignore_ascii_case(b"href") {
+                        link_href = Some(val);
                     }
                 }
             }
@@ -786,15 +902,55 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
             i += 1;
         }
 
-        if is_meta_refresh
-            && let Some(content) = meta_content
-            && (contains_ci(content, b"javascript:") || contains_ci(content, b"data:text/html"))
+        if let (Some(equiv), Some(content)) = (meta_equiv, meta_content) {
+            if equiv.eq_ignore_ascii_case(b"refresh") {
+                let has_danger = contains_ci(content, b"javascript:")
+                    || contains_ci(content, b"data:text/html")
+                    || content
+                        .windows(4)
+                        .position(|w| w.eq_ignore_ascii_case(b"url="))
+                        .is_some_and(|pos| {
+                            let url_part = trim_leading_quotes(&content[pos + 4..]);
+                            check_dangerous_uri(url_part).is_some()
+                        });
+                if has_danger {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: Tier::High,
+                            construct: "xss.meta_refresh",
+                            context,
+                            span: tag_start..i,
+                        },
+                    );
+                }
+            } else if equiv.eq_ignore_ascii_case(b"set-cookie")
+                || (equiv.eq_ignore_ascii_case(b"link") && contains_ci(content, b"stylesheet"))
+                || (equiv.eq_ignore_ascii_case(b"content-type") && contains_ci(content, b"utf-7"))
+            {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::High,
+                        construct: "xss.meta_refresh",
+                        context,
+                        span: tag_start..i,
+                    },
+                );
+            }
+        }
+
+        if link_is_stylesheet
+            && let Some(href) = link_href
+            && (contains_ci(href, b"http://")
+                || contains_ci(href, b"https://")
+                || href.starts_with(b"//"))
         {
             update_best(
                 best,
                 Finding {
-                    tier: Tier::High,
-                    construct: "xss.meta_refresh",
+                    tier: Tier::Medium,
+                    construct: "xss.dangerous_tag",
                     context,
                     span: tag_start..i,
                 },
@@ -816,6 +972,7 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                 // Scan script body up to `</script>` or EOF.
                 let body_start = i;
                 let mut body_end = input.len();
+                let mut has_close_tag = false;
                 let mut scan = i;
                 while scan + 8 < input.len() {
                     if input[scan] == b'<'
@@ -823,25 +980,27 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                         && input[scan + 2..scan + 8].eq_ignore_ascii_case(b"script")
                     {
                         body_end = scan;
+                        has_close_tag = true;
                         break;
                     }
                     scan += 1;
                 }
                 let body = &input[body_start..body_end];
-                let tier = if js_is_executable(body) {
-                    Tier::High
-                } else {
-                    Tier::Medium
-                };
-                update_best(
-                    best,
-                    Finding {
-                        tier,
-                        construct: "xss.script_tag",
-                        context,
-                        span: tag_start..body_end,
-                    },
-                );
+                let exec = js_is_executable(body);
+                // Guard against English prose like `<script  ability, but it > the capabilities...`:
+                // if there's a comma inside the tag header, no `</script>`, and no executable JS, skip.
+                if exec || has_close_tag || !has_prose_comma {
+                    let tier = if exec { Tier::High } else { Tier::Medium };
+                    update_best(
+                        best,
+                        Finding {
+                            tier,
+                            construct: "xss.script_tag",
+                            context,
+                            span: tag_start..body_end,
+                        },
+                    );
+                }
                 i = body_end;
             }
         } else if tag_name.eq_ignore_ascii_case(b"style") && closed {
@@ -952,15 +1111,12 @@ fn scan_attr_breakout(input: &[u8], best: &mut Option<Finding>) {
 }
 
 /// Script-body string breakout context: e.g. `';alert(1)//`, `"-alert(1)-"`,
-/// `` `${alert(1)}` ``.
+/// `\";alert('XSS');//`, `` `${alert(1)}` ``, and bracket-indexed DOM sinks
+/// (`window['alert'](...)`, `parent['eval'](...)`, `.constructor.prototype`).
 fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
     for (quote, ctx) in [(b'\'', "js_single"), (b'"', "js_double")] {
         let mut i = 0usize;
         while i < input.len() {
-            if input[i] == b'\\' && i + 1 < input.len() {
-                i += 2;
-                continue;
-            }
             if input[i] == quote {
                 let after = &input[i + 1..];
                 let trimmed = after
@@ -968,23 +1124,46 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
                     .position(|&b| !b.is_ascii_whitespace())
                     .map(|p| &after[p..])
                     .unwrap_or(&[]);
-                // Breakout must start with a JS statement/expression delimiter (`;`, `)`, `}`, `+`, `-`, `,`, `|`, `&`, `?`, `:`).
+                // Breakout must start with a JS statement/expression delimiter (`;`, `)`, `}`, `+`, `-`, `,`, `|`, `&`, `?`).
                 if let Some(&first) = trimmed.first()
                     && matches!(
                         first,
                         b';' | b')' | b'}' | b'+' | b'-' | b',' | b'|' | b'&' | b'?'
                     )
-                    && js_is_executable(&trimmed[1..])
                 {
-                    update_best(
-                        best,
-                        Finding {
-                            tier: Tier::High,
-                            construct: "xss.js_breakout",
-                            context: ctx,
-                            span: i..input.len(),
-                        },
-                    );
+                    let stmt_full = &trimmed[1..];
+                    // Bound breakout body to the immediate statement (up to newline or 256 bytes)
+                    // so unrelated JSON/telemetry text kilobytes later does not false-positive.
+                    let stmt_end = stmt_full
+                        .iter()
+                        .position(|&b| b == b'\n' || b == b'\r')
+                        .unwrap_or(stmt_full.len())
+                        .min(256);
+                    let stmt = stmt_full[..stmt_end].trim_ascii_start();
+                    // Skip JSON object field separator `","key":` and non-ASCII/binary garbage.
+                    let looks_like_json_field = first == b','
+                        && stmt.starts_with(b"\"")
+                        && stmt[1..]
+                            .iter()
+                            .position(|&b| b == b'"')
+                            .is_some_and(|qend| {
+                                stmt[1 + qend + 1..].trim_ascii_start().starts_with(b":")
+                            });
+                    let has_binary_ctl = stmt
+                        .iter()
+                        .take(32)
+                        .any(|&b| (b < 0x20 && !b.is_ascii_whitespace()) || b == 0x7f || b >= 0x80);
+                    if !looks_like_json_field && !has_binary_ctl && js_is_executable(stmt) {
+                        update_best(
+                            best,
+                            Finding {
+                                tier: Tier::High,
+                                construct: "xss.js_breakout",
+                                context: ctx,
+                                span: i..(i + 1 + stmt_end).min(input.len()),
+                            },
+                        );
+                    }
                 }
                 break;
             }
@@ -1009,53 +1188,133 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
             );
         }
     }
-}
 
-/// Detect XSS in `input` across HTML text, attribute, URL, and JS breakout contexts.
-pub fn detect(input: &[u8]) -> Option<Finding> {
-    if input.len() > MAX_INPUT_BYTES {
-        return Some(Finding {
-            tier: Tier::Medium,
-            construct: "xss.over_budget",
-            context: "html",
-            span: 0..input.len(),
-        });
+    // Bracket-indexed global/DOM execution sinks: `window['alert'](...)`, `parent['eval'](...)`.
+    // Require `[<index>]` to be immediately followed by a call `(` or tagged template `` ` ``,
+    // so benign array indexing like `this[i]` does not match.
+    const GLOBAL_ROOTS: &[&[u8]] = &[
+        b"window[",
+        b"parent[",
+        b"self[",
+        b"top[",
+        b"this[",
+        b"globalThis[",
+    ];
+    for root in GLOBAL_ROOTS {
+        let mut off = 0usize;
+        while let Some(rel) = input[off..].windows(root.len()).position(|w| w == *root) {
+            let pos = off + rel;
+            let idx_start = pos + root.len();
+            if let Some(close_rel) = input[idx_start..].iter().take(64).position(|&b| b == b']') {
+                let after_close = input[idx_start + close_rel + 1..].trim_ascii_start();
+                if matches!(after_close.first(), Some(b'(' | b'`')) {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: Tier::High,
+                            construct: "xss.js_breakout",
+                            context: "js_bracket",
+                            span: pos..(idx_start + close_rel + 2).min(input.len()),
+                        },
+                    );
+                    break;
+                }
+            }
+            off = idx_start;
+        }
     }
-    let profile = ByteProfile::of(input);
-    if !maybe_matches(&profile) {
-        return None;
-    }
 
-    let mut best: Option<Finding> = None;
-
-    // 1. Direct URL context (`javascript:alert(1)`, `data:text/html,...`).
-    if profile.has(ByteClass::Colon)
-        && let Some((tier, construct)) = check_dangerous_uri(input)
-    {
+    // Prototype/Function constructor execution gadget (`toString.constructor.prototype...`).
+    if contains_ci(input, b".constructor.prototype") && js_is_executable(input) {
         update_best(
-            &mut best,
+            best,
             Finding {
-                tier,
-                construct,
-                context: "url",
+                tier: Tier::High,
+                construct: "xss.js_breakout",
+                context: "js_constructor",
                 span: 0..input.len(),
             },
         );
     }
+}
+
+/// Detect XSS in `input` across HTML text, attribute, URL, and JS breakout contexts.
+pub fn detect(input: &[u8]) -> Option<Finding> {
+    let profile = ByteProfile::of(input);
+    if !maybe_matches(&profile) {
+        return None;
+    }
+    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
+
+    let mut best: Option<Finding> = None;
+
+    // 1. Direct or quote-prefixed URL context (`javascript:alert(1)`, `"data:text/html,..."`).
+    if profile.has(ByteClass::Colon) {
+        let trimmed = trim_leading_quotes(slice);
+        if let Some((tier, construct)) = check_dangerous_uri(trimmed) {
+            update_best(
+                &mut best,
+                Finding {
+                    tier,
+                    construct,
+                    context: "url",
+                    span: 0..slice.len(),
+                },
+            );
+        }
+    }
 
     // 2. HTML text context.
     if profile.has(ByteClass::Lt) {
-        scan_html(input, "html", true, &mut best);
+        scan_html(slice, "html", true, &mut best);
+    }
+
+    // 2b. Embedded `javascript:` URI fallback (e.g. `location=?javascript:alert(1)`),
+    // bounded to the URI token so JSON-embedded `\"javascript: void(0);\"` stops at `\"`.
+    if best.as_ref().is_none_or(|f| f.tier < Tier::High)
+        && profile.has(ByteClass::Colon)
+        && let Some(pos) = slice
+            .windows(11)
+            .position(|w| w.eq_ignore_ascii_case(b"javascript:"))
+        && (pos == 0 || !slice[pos - 1].is_ascii_alphanumeric())
+    {
+        let tail = &slice[pos..];
+        let uri_end = if pos >= 2 && &slice[pos - 2..pos] == b"\\\"" {
+            tail.windows(2)
+                .position(|w| w == b"\\\"")
+                .unwrap_or(tail.len())
+        } else if pos >= 1 && matches!(slice[pos - 1], b'"' | b'\'' | b'`') {
+            let q = slice[pos - 1];
+            tail.iter().position(|&b| b == q).unwrap_or(tail.len())
+        } else {
+            tail.iter()
+                .position(|&b| matches!(b, b'<' | b'>' | b'\r' | b'\n'))
+                .unwrap_or(tail.len())
+        };
+        if let Some((tier, construct)) = check_dangerous_uri(&tail[..uri_end]) {
+            update_best(
+                &mut best,
+                Finding {
+                    tier,
+                    construct,
+                    context: "url",
+                    span: pos..pos + uri_end,
+                },
+            );
+        }
     }
 
     // 3. Attribute-breakout context.
     if profile.has(ByteClass::Equals) && profile.has_quote() {
-        scan_attr_breakout(input, &mut best);
+        scan_attr_breakout(slice, &mut best);
     }
 
-    // 4. JS string / template breakout context.
-    if profile.has_quote() || (profile.has(ByteClass::Dollar) && profile.has(ByteClass::Brace)) {
-        scan_js_breakout(input, &mut best);
+    // 4. JS string / template / bracket / constructor breakout context.
+    if profile.has_quote()
+        || (profile.has(ByteClass::Dollar) && profile.has(ByteClass::Brace))
+        || (profile.has(ByteClass::Dot) && profile.has(ByteClass::Paren))
+    {
+        scan_js_breakout(slice, &mut best);
     }
 
     best
