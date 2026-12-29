@@ -356,12 +356,13 @@ def _wamm_classify_mislabeled_normal(scan_text: str) -> Optional[Tuple[str, str]
 # Only drops genuinely payload-free rows (0% risk of losing URL-encoded SQLi/LFI/CMDi/XSS/SSRF).
 WAMM_ANY_ATTACK_SIGNAL_RE = re.compile(
     r"(?:"
-    r"['\"`<>$\\|;()\{\}]"
+    r"['\"`<>$\\|;()\{\}]|&&"
     r"|\.\./|\.\.\\|/etc/|win\.ini|boot\.ini|cmd\.exe|/bin/|\.svn/|\.git/|\.env\b|\.htaccess|\.htpasswd|wp-config"
     r"|<!--#|<!entity|<!doctype|<\?php|\x00|%00"
     r"|oastify\.com|burpcollaborator|interact\.sh|interactsh|dnslog|ceye\.io|oast\."
     r"|169\.254\.169\.254|127\.0\.0\.1|localhost|file://|gopher://|dict://|ldap://"
-    r"|union\s+(?:all\s+)?select|select\s+.{0,40}\bfrom\b|sleep\s*\(|waitfor\s+delay|pg_sleep|benchmark\s*\("
+    r"|union\s+(?:all\s+)?select|select\s+.{0,40}\bfrom\b|sleep\s*\(|\bsleep\s+\d+|waitfor\s+delay|pg_sleep|benchmark\s*\("
+    r"|\b(?:and|or)\s+\d+\s*[=<>!]+\s*\d+"
     r"|alert\s*\(|prompt\s*\(|confirm\s*\(|document\.location|document\.cookie|onerror\s*=|onload\s*="
     r"|nslookup|ping\s+-[nc]|whoami|uname\s+-a|wget\s+http|curl\s+http"
     r"|--\s|/\*|\*/|@@version"
@@ -520,6 +521,26 @@ CRS_PREFIX_MAP = [
 
 ANON_COOKIE_RE = re.compile(rb"(?i)^cookie:.*\bc_[0-9a-f]{10,}", re.M)
 
+# High-precision real attacks short-circuited by custom Phase-2 deny rule id:444444
+# before CRS rules could execute (e.g. POST .../eval-stdin.php with <?=base64_decode(...)?>).
+MODSEC_444444_RESCUE_RULES: List[Tuple[re.Pattern, str]] = [
+    (re.compile(rb"(?i)(?:<\?(?:php|=)|eval-stdin\.php|base64_decode\s*\()"), "php"),
+    (re.compile(rb"(?i)(?:\.\./|\.\.\\|%2e%2e|/etc/(?:passwd|shadow)|win\.ini|boot\.ini|wp-config\.php|\.env\b|\.git/config)"), "lfi"),
+    (re.compile(rb"(?i)(?:union\s+(?:all\s+)?select)"), "sqli"),
+    (re.compile(rb"(?i)(?:<script\b)"), "xss"),
+    (re.compile(rb"(?i)(?:\$\{jndi:|/bin/(?:ba)?sh|cmd\.exe|system\s*\(|passthru\s*\(|shell_exec\s*\()"), "cmdi"),
+]
+
+
+def _modsec_rescue_444444(sb: bytes, sc: bytes) -> Optional[str]:
+    first = sb.split(b"\n", 1)[0]
+    parts = first.split(b" ")
+    uri = parts[1] if len(parts) >= 2 else first
+    for rx, acls in MODSEC_444444_RESCUE_RULES:
+        if rx.search(uri) or (sc and rx.search(sc)):
+            return acls
+    return None
+
 
 def clean_modsec30d(zpath: pathlib.Path, out: ZstdJsonlWriter, quar: ZstdJsonlWriter) -> dict:
     stats = _new_stats()
@@ -549,10 +570,14 @@ def clean_modsec30d(zpath: pathlib.Path, out: ZstdJsonlWriter, quar: ZstdJsonlWr
                 ids = [m.decode("ascii", "ignore") for m in MODSEC_ID_RE.findall(sh)]
                 non_summary = [r for r in ids if not r.startswith(("949", "980"))]
 
-                # Rule 1: Drop custom non-CRS bot rule id:444444 (DotBot /robots.txt).
+                # Rule 1: Drop custom non-CRS bot rule id:444444 (BLEXBot/DotBot/robots.txt),
+                # EXCEPT rescue real exploits short-circuited by rule 444444 before CRS ran.
+                rescued_444_cls: Optional[str] = None
                 if non_summary and all(r == "444444" for r in non_summary):
-                    _quarantine(quar, stats, rec_id, "modsec30d", "custom_444444", "custom_bot_rule", sb[:300].decode("latin-1", "replace"))
-                    return
+                    rescued_444_cls = _modsec_rescue_444444(sb, sc)
+                    if rescued_444_cls is None:
+                        _quarantine(quar, stats, rec_id, "modsec30d", "custom_444444", "custom_bot_rule", sb[:300].decode("latin-1", "replace"))
+                        return
                 if not non_summary:
                     _quarantine(quar, stats, rec_id, "modsec30d", "no_rule", "no_detection_rule", sb[:300].decode("latin-1", "replace"))
                     return
@@ -600,10 +625,13 @@ def clean_modsec30d(zpath: pathlib.Path, out: ZstdJsonlWriter, quar: ZstdJsonlWr
                 # Classify bucket & canonical attack_class.
                 bucket = None
                 atk_cls = None
-                for pref, bkt, acls in CRS_PREFIX_MAP:
-                    if any(r.startswith(pref) for r in non_summary):
-                        bucket, atk_cls = bkt, acls
-                        break
+                if rescued_444_cls is not None:
+                    bucket, atk_cls = "injection_attack", rescued_444_cls
+                else:
+                    for pref, bkt, acls in CRS_PREFIX_MAP:
+                        if any(r.startswith(pref) for r in non_summary):
+                            bucket, atk_cls = bkt, acls
+                            break
                 if bucket is None:
                     if any(r in PROTO_EVASION_RULES for r in non_summary):
                         bucket, atk_cls = "proto_evasion", "proto_evasion"
@@ -617,6 +645,8 @@ def clean_modsec30d(zpath: pathlib.Path, out: ZstdJsonlWriter, quar: ZstdJsonlWr
                 if err or parsed is None:
                     _quarantine(quar, stats, rec_id, "modsec30d", atk_cls, err or "malformed_http", sb[:300].decode("latin-1", "replace"))
                     return
+                if rescued_444_cls is not None:
+                    parsed["clean_notes"].append("rescued_from_444444")
 
                 orig_cls = ",".join(sorted(set(non_summary))[:4])
                 path_no_q = parsed["uri"].split("?", 1)[0][:120]
