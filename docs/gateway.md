@@ -2000,6 +2000,14 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
   stepping (`1 <= |Δ| <= 2`), `401/403/404` probing ratio, optional per-session
   128-byte `ProvenanceBloom` and `x-wafi-requires` sequence bitmask, service-
   account allowlists, and Redis HLL cross-instance sync (`bola_suspect`).
+- **Response sensitive data & excessive exposure (`[sites.api.sensitive_data]`, #82)**:
+  shares WaFi's PII (contact details, payment cards, IBANs, Asian national IDs)
+  and credential detectors (`wafi_core::security::detectors`), scans sampled
+  buffered JSON responses up to `max_bytes` (leaving SSE/streaming responses
+  untouched), records normalized JSONPath field hits (`$.data[*].id_card`) in
+  the API inventory and OpenAPI export (`x-wafi-sensitive-data`), supports
+  `action = "log" | "redact" | "block"` (502), and tracks per-operation JSON
+  array lengths with an EWMA baseline (`api:excessive_data`).
 - **Granular enforcement (`[sites.api.policy]`)**: override any `DeviationKind`
   independently to `ignore`, `detect`, or `block`.
 
@@ -2014,6 +2022,11 @@ enforce = "block"
 [sites.api.bola]
 enabled = true
 enforce = "detect"
+[sites.api.sensitive_data]
+sample = 0.1
+max_bytes = 262144
+detectors = ["default"]
+action = "log"
 ```
 
 Admin API governance (writes audited and persisted to `state_dir/api-contracts/`

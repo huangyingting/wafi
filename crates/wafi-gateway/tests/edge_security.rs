@@ -1660,6 +1660,85 @@ paths:
     );
 }
 
+#[tokio::test]
+async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
+    // Upstream echoes JSON containing PII (CN resident ID + email).
+    // Verify live gateway `redact` rewrites valid JSON + populates inventory,
+    // and `block` returns 502 Bad Gateway!
+    let leak_body = r#"{"data":[{"id_card":"11010519491231002X","email":"bob@example.com"}]}"#;
+    let up_addr = serve(wafi_http::router::Router::new().route(
+        "/v1/customers",
+        wafi_http::router::get(move || async move {
+            (
+                [(wafi_http_types::header::CONTENT_TYPE, "application/json")],
+                leak_body,
+            )
+        }),
+    ))
+    .await;
+
+    // 1. Redact mode.
+    let edge_redact = Edge2::start_with("", |config| {
+        config.sites[0].upstreams = vec![format!("http://{up_addr}")];
+        config.sites[0].api = Some(wafi_core::api::ApiConfig {
+            discover: true,
+            sensitive_data: Some(wafi_core::api::SensitiveDataConfig {
+                sample: 1.0,
+                max_bytes: 262_144,
+                detectors: vec!["default".into()],
+                action: wafi_core::api::SensitiveDataAction::Redact,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    })
+    .await;
+    let resp = edge_redact
+        .get("198.51.100.82", "/v1/customers", false)
+        .await;
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        !body.contains("11010519491231002X"),
+        "ID must be redacted: {body}"
+    );
+    assert!(
+        !body.contains("bob@example.com"),
+        "email must be redacted: {body}"
+    );
+    assert!(body.contains("[REDACTED:cn_resident_id]"), "{body}");
+    let (_, inv) = edge_redact
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=app.test",
+            None,
+        )
+        .await;
+    assert_eq!(inv["summary"]["sensitive_endpoints"], 1);
+    assert_eq!(inv["sensitive_data"]["redactions_total"], 1);
+
+    // 2. Block mode -> 502 Bad Gateway.
+    let edge_block = Edge2::start_with("", |config| {
+        config.sites[0].upstreams = vec![format!("http://{up_addr}")];
+        config.sites[0].api = Some(wafi_core::api::ApiConfig {
+            discover: true,
+            sensitive_data: Some(wafi_core::api::SensitiveDataConfig {
+                sample: 1.0,
+                max_bytes: 262_144,
+                detectors: vec!["default".into()],
+                action: wafi_core::api::SensitiveDataAction::Block,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    })
+    .await;
+    let resp_blk = edge_block
+        .get("198.51.100.83", "/v1/customers", false)
+        .await;
+    assert_eq!(resp_blk.status(), 502);
+}
+
 async fn publish(edge: &Edge2, query: &str, text: &str) -> (u16, Value) {
     let response = edge
         .http

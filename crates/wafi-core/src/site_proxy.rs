@@ -2244,10 +2244,11 @@ async fn handle_inner(
                 response_body.apply_stream_timeouts(route.idle_timeout, total_deadline);
                 // Hop-by-hop and Connection-nominated response headers were
                 // already omitted during `send_raw_proxied` parsing.
-                let headers = response_parts.headers;
-                // Bounded API response contract check (`writeOnly` BOPLA #82)
-                // and Object Provenance Bloom feeding (#149/#169) on JSON
-                // responses <= 256 KiB (only active when configured).
+                let mut headers = response_parts.headers;
+                // Bounded API response inspection (#82 sensitive data +
+                // excessive data exposure, #149/#169 `writeOnly` BOPLA +
+                // Object Provenance Bloom) on JSON responses (never buffers
+                // SSE or large streaming downloads).
                 let api_resp_ct = headers
                     .get(header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
@@ -2257,7 +2258,13 @@ async fn handle_inner(
                     e.eq_ignore_ascii_case("application/json")
                         || e.to_ascii_lowercase().ends_with("+json")
                 });
-                let api_needs_resp_body = api_is_json_resp
+                let api_want_sensitive = api_is_json_resp
+                    && site
+                        .api
+                        .as_ref()
+                        .and_then(|a| a.sensitive.as_ref())
+                        .is_some_and(|s| s.should_sample());
+                let api_want_contract_resp = api_is_json_resp
                     && site.api.as_ref().is_some_and(|a| {
                         api_matched.as_ref().is_some_and(|m| {
                             !m.operation.write_only_paths.is_empty()
@@ -2266,17 +2273,21 @@ async fn handle_inner(
                                     && code.is_success())
                         })
                     });
-                if api_needs_resp_body && let (Some(api), Some(matched)) = (&site.api, &api_matched)
+                if (api_want_sensitive || api_want_contract_resp)
+                    && let Some(api) = &site.api
                 {
-                    const MAX_API_RESP_JSON_BYTES: usize = 256 * 1024;
+                    let max_api_resp_bytes = api
+                        .sensitive
+                        .as_ref()
+                        .map_or(256 * 1024, |s| s.config.max_bytes.min(4 * 1024 * 1024));
                     let content_len_ok = headers
                         .get(header::CONTENT_LENGTH)
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.parse::<usize>().ok())
-                        .is_none_or(|n| n <= MAX_API_RESP_JSON_BYTES);
+                        .is_none_or(|n| n <= max_api_resp_bytes);
                     let resp_bytes_opt: Option<Bytes> = match response_body {
                         crate::upstream_pool::ResponseBody::Complete(Some(ref b))
-                            if b.len() <= MAX_API_RESP_JSON_BYTES =>
+                            if b.len() <= max_api_resp_bytes =>
                         {
                             Some(b.clone())
                         }
@@ -2288,7 +2299,7 @@ async fn handle_inner(
                             .into_data_stream();
                             let mut buf = bytes::BytesMut::new();
                             let mut done = false;
-                            while buf.len() <= MAX_API_RESP_JSON_BYTES {
+                            while buf.len() <= max_api_resp_bytes {
                                 match timeout(app.config.timeouts.idle(), s.next()).await {
                                     Ok(Some(Ok(chunk))) => buf.extend_from_slice(&chunk),
                                     Ok(None) => {
@@ -2299,7 +2310,7 @@ async fn handle_inner(
                                 }
                             }
                             let frozen = buf.freeze();
-                            if done && frozen.len() <= MAX_API_RESP_JSON_BYTES {
+                            if done && frozen.len() <= max_api_resp_bytes {
                                 response_body = crate::upstream_pool::ResponseBody::Complete(Some(
                                     frozen.clone(),
                                 ));
@@ -2334,7 +2345,7 @@ async fn handle_inner(
                     };
                     if let Some(ref raw_json_bytes) = resp_bytes_opt {
                         // Decompress `gzip`/`deflate`/`br`/`zstd` upstream JSON responses
-                        // within the 256 KiB budget before Provenance & `writeOnly` checks.
+                        // within the configured budget before inspection.
                         let (_api_resp_permit, decoded_json): (
                             Option<crate::bulkhead::MemoryPermit>,
                             std::borrow::Cow<'_, [u8]>,
@@ -2342,7 +2353,7 @@ async fn handle_inner(
                             match crate::coding::decoded_prefix_with_budget(
                                 &headers,
                                 raw_json_bytes,
-                                MAX_API_RESP_JSON_BYTES,
+                                max_api_resp_bytes,
                                 true,
                                 Some(&app.body_budget),
                             ) {
@@ -2355,16 +2366,17 @@ async fn handle_inner(
                             (None, std::borrow::Cow::Borrowed(raw_json_bytes.as_ref()))
                         };
                         let json_bytes: &[u8] = decoded_json.as_ref();
+                        let principal_id = parts
+                            .extensions
+                            .get::<crate::ext::Principal>()
+                            .map(|p| p.id.as_str());
+
                         // 1. Feed per-session Object Provenance Bloom with issued IDs.
-                        if let Some(bola) = &api.bola
+                        if let (Some(matched), Some(bola)) = (&api_matched, &api.bola)
                             && bola.config.provenance
                             && code.is_success()
                             && !matched.operation.response_id_fields.is_empty()
                         {
-                            let principal_id = parts
-                                .extensions
-                                .get::<crate::ext::Principal>()
-                                .map(|p| p.id.as_str());
                             let cookie_hdr = parts
                                 .headers
                                 .get(header::COOKIE)
@@ -2383,8 +2395,11 @@ async fn handle_inner(
                                 crate::security::state::now(),
                             );
                         }
+
                         // 2. Check BOPLA `writeOnly: true` Excessive Data Exposure.
-                        if !matched.operation.write_only_paths.is_empty() {
+                        if let Some(matched) = &api_matched
+                            && !matched.operation.write_only_paths.is_empty()
+                        {
                             let devs = matched.operation.check_response_contract(
                                 code.as_u16(),
                                 api_resp_ct.as_deref(),
@@ -2444,6 +2459,159 @@ async fn handle_inner(
                                         )
                                         .await;
                                 });
+                            }
+                        }
+
+                        // 3. Issue #82: JSON response sensitive-data scan (`log`/`redact`/`block`)
+                        //    + inventory field-path merge + excessive record-count EWMA baseline.
+                        if api_want_sensitive
+                            && let Some(scanner) = &api.sensitive
+                            && let Some(scan) = scanner.scan_json_bytes(json_bytes)
+                        {
+                            let op_tpl = api_matched
+                                .as_ref()
+                                .map(|m| m.operation.template.clone())
+                                .unwrap_or_else(|| crate::api::template(path));
+                            let actor_label = principal_id
+                                .map(|p| format!("principal:{p}"))
+                                .unwrap_or_else(|| ip.to_string());
+
+                            if let Some(excessive) = scanner.observe_record_count(
+                                parts.method.as_str(),
+                                &op_tpl,
+                                &actor_label,
+                                scan.max_array_len,
+                            ) {
+                                let detail = excessive.detail();
+                                let security = app.security.clone();
+                                let site_owned = site.name.clone();
+                                let method_owned = parts.method.as_str().to_string();
+                                let path_owned = path.to_string();
+                                tokio::spawn(async move {
+                                    tracing::warn!(%ip, site = %site_owned, %detail, "API excessive data exposure");
+                                    security.audit.record(SecurityEvent {
+                                        ts: wafi_common::util::unix_now(),
+                                        action: "detect".into(),
+                                        source: "api".into(),
+                                        rule: Some("api:excessive_data".into()),
+                                        client_ip: ip.to_string(),
+                                        site: Some(site_owned),
+                                        method: method_owned,
+                                        path: path_owned.chars().take(200).collect(),
+                                        status: code.as_u16(),
+                                        detail: Some(detail),
+                                        ..Default::default()
+                                    });
+                                    security.signal(ip, "api:excessive_data").await;
+                                });
+                            }
+
+                            if !scan.hits.is_empty() {
+                                api.inventory.record_sensitive_fields(
+                                    api.config.max_endpoints,
+                                    parts.method.as_str(),
+                                    path,
+                                    &scan.hits,
+                                );
+                                let summary_fields: String = scan
+                                    .hits
+                                    .iter()
+                                    .take(8)
+                                    .map(|h| format!("{}({})", h.path, h.kind))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                match scanner.config.action {
+                                    crate::api::SensitiveDataAction::Block => {
+                                        crate::guard::ensure_request_id(&mut ctx);
+                                        let event = SecurityEvent::new(
+                                            &ctx,
+                                            parts.method.as_str(),
+                                            &parts.uri,
+                                            &parts.headers,
+                                            "block",
+                                            "api",
+                                            502,
+                                        )
+                                        .rule("sensitive_data")
+                                        .detail(format!(
+                                            "sensitive data blocked in JSON response: {summary_fields}"
+                                        ));
+                                        app.security.refused(event, ip, false).await;
+                                        log.finish(
+                                            &app,
+                                            &site,
+                                            502,
+                                            Some(&upstream.base),
+                                            "rejected:api_sensitive_data",
+                                        );
+                                        return (
+                                            StatusCode::BAD_GATEWAY,
+                                            wafi_http::router::Json(wafi_common::json!({
+                                                "error": "response blocked due to sensitive data policy",
+                                                "kind": "sensitive_data",
+                                            })),
+                                        )
+                                            .into_response();
+                                    }
+                                    crate::api::SensitiveDataAction::Redact => {
+                                        if let Some(redacted) = scan.redacted_body {
+                                            headers.remove(header::CONTENT_ENCODING);
+                                            if let Ok(len_v) =
+                                                HeaderValue::from_str(&redacted.len().to_string())
+                                            {
+                                                headers.insert(header::CONTENT_LENGTH, len_v);
+                                            }
+                                            response_body =
+                                                crate::upstream_pool::ResponseBody::Complete(Some(
+                                                    Bytes::from(redacted),
+                                                ));
+                                        }
+                                        let security = app.security.clone();
+                                        let site_owned = site.name.clone();
+                                        let method_owned = parts.method.as_str().to_string();
+                                        let path_owned = path.to_string();
+                                        tokio::spawn(async move {
+                                            security.audit.record(SecurityEvent {
+                                                ts: wafi_common::util::unix_now(),
+                                                action: "redact".into(),
+                                                source: "api".into(),
+                                                rule: Some("sensitive_data".into()),
+                                                client_ip: ip.to_string(),
+                                                site: Some(site_owned),
+                                                method: method_owned,
+                                                path: path_owned.chars().take(200).collect(),
+                                                status: code.as_u16(),
+                                                detail: Some(format!(
+                                                    "redacted sensitive JSON fields: {summary_fields}"
+                                                )),
+                                                ..Default::default()
+                                            });
+                                        });
+                                    }
+                                    crate::api::SensitiveDataAction::Log => {
+                                        let security = app.security.clone();
+                                        let site_owned = site.name.clone();
+                                        let method_owned = parts.method.as_str().to_string();
+                                        let path_owned = path.to_string();
+                                        tokio::spawn(async move {
+                                            security.audit.record(SecurityEvent {
+                                                ts: wafi_common::util::unix_now(),
+                                                action: "detect".into(),
+                                                source: "api".into(),
+                                                rule: Some("sensitive_data".into()),
+                                                client_ip: ip.to_string(),
+                                                site: Some(site_owned),
+                                                method: method_owned,
+                                                path: path_owned.chars().take(200).collect(),
+                                                status: code.as_u16(),
+                                                detail: Some(format!(
+                                                    "sensitive data observed in JSON response: {summary_fields}"
+                                                )),
+                                                ..Default::default()
+                                            });
+                                        });
+                                    }
+                                }
                             }
                         }
                     }

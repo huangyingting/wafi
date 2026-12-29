@@ -1523,3 +1523,115 @@ paths:
             .is_ok()
     );
 }
+
+#[test]
+fn issue_82_sensitive_data_field_paths_redact_sampling_inventory_and_excessive_baseline() {
+    use wafi_core::api::{SensitiveDataAction, SensitiveDataConfig, SensitiveDataScanner};
+
+    // 1. Nested JSON scanning + exact normalized JSONPath (`$.data[*].id_card`) + redaction!
+    let scanner = SensitiveDataScanner::compile(SensitiveDataConfig {
+        sample: 1.0,
+        max_bytes: 262_144,
+        detectors: vec!["default".into()],
+        action: SensitiveDataAction::Redact,
+        ..Default::default()
+    })
+    .unwrap();
+    let payload = br#"{
+        "data": [
+            {"name": "Alice", "id_card": "11010519491231002X", "email": "alice@example.com"},
+            {"name": "Bob", "id_card": "11010519491231002X", "aws": "AKIAIOSFODNN7EXAMPLE"}
+        ],
+        "meta": {"card": "4111 1111 1111 1111"}
+    }"#;
+    let res = scanner.scan_json_bytes(payload).expect("valid JSON");
+    assert_eq!(res.max_array_len, 2);
+    let pairs: Vec<(&str, &str)> = res
+        .hits
+        .iter()
+        .map(|h| (h.path.as_str(), h.kind.as_str()))
+        .collect();
+    assert!(
+        pairs.contains(&("$.data[*].id_card", "cn_resident_id")),
+        "{pairs:?}"
+    );
+    assert!(pairs.contains(&("$.data[*].email", "email")), "{pairs:?}");
+    assert!(
+        pairs.contains(&("$.data[*].aws", "aws_access_key")),
+        "{pairs:?}"
+    );
+    assert!(pairs.contains(&("$.meta.card", "credit_card")), "{pairs:?}");
+
+    // Redacted body must remain valid JSON with zero raw PII/secrets!
+    let redacted = res.redacted_body.expect("redact action produces JSON");
+    let redacted_str = std::str::from_utf8(&redacted).unwrap();
+    assert!(!redacted_str.contains("11010519491231002X"));
+    assert!(!redacted_str.contains("alice@example.com"));
+    assert!(!redacted_str.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!redacted_str.contains("4111 1111 1111 1111"));
+    assert!(redacted_str.contains("[REDACTED:cn_resident_id]"));
+    let parsed: wafi_common::json::Value = wafi_common::json::from_slice(&redacted).unwrap();
+    assert_eq!(parsed["data"][0]["name"], "Alice");
+
+    // 2. Default detectors exclude OAuth login JWTs (zero false positives on `/oauth/token`).
+    let jwt_resp =
+        br#"{"access_token":"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJlX2hlcmU"}"#;
+    assert!(scanner.scan_json_bytes(jwt_resp).unwrap().hits.is_empty());
+
+    // 3. Size cap (`max_bytes`) and sampling (`sample = 0.0` never samples; `0.5` samples ~half).
+    let tiny = SensitiveDataScanner::compile(SensitiveDataConfig {
+        max_bytes: 64,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(tiny.scan_json_bytes(&[b' '; 128]).is_none());
+
+    let zero_sample = SensitiveDataScanner::compile(SensitiveDataConfig {
+        sample: 0.0,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!((0..20).all(|_| !zero_sample.should_sample()));
+
+    let half_sample = SensitiveDataScanner::compile(SensitiveDataConfig {
+        sample: 0.5,
+        ..Default::default()
+    })
+    .unwrap();
+    let sampled = (0..1000).filter(|_| half_sample.should_sample()).count();
+    assert!(
+        (350..=650).contains(&sampled),
+        "half sample count: {sampled}"
+    );
+
+    // 4. Inventory & OpenAPI export merge (`x-wafi-sensitive-data`).
+    let inv = Inventory::default();
+    inv.record(100, "GET", "/v1/customers", "", None, 200);
+    inv.record_sensitive_fields(100, "GET", "/v1/customers", &res.hits);
+    let list = inv.list();
+    assert_eq!(list["summary"]["sensitive_endpoints"], 1);
+    let sdata = list["endpoints"][0]["sensitive_data"].as_array().unwrap();
+    assert!(
+        sdata
+            .iter()
+            .any(|e| e["path"] == "$.data[*].id_card" && e["kind"] == "cn_resident_id"),
+        "{sdata:?}"
+    );
+    let doc = inv.openapi("crm");
+    assert!(doc["paths"]["/v1/customers"]["get"]["x-wafi-sensitive-data"].is_array());
+
+    // 5. Excessive Data Exposure EWMA baseline (`api:excessive_data`):
+    //    15 normal responses returning ~10 rows -> 500-row spike triggers alert!
+    for i in 0..16usize {
+        assert!(
+            scanner
+                .observe_record_count("GET", "/v1/customers", "user-1", 8 + (i % 5))
+                .is_none()
+        );
+    }
+    let alert = scanner
+        .observe_record_count("GET", "/v1/customers", "scraper-1", 500)
+        .expect("500-row dump must exceed ~10-row EWMA baseline");
+    assert_eq!(alert.signal, "api:excessive_data");
+    assert_eq!(alert.records, 500);
+}

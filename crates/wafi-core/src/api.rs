@@ -34,10 +34,16 @@ use wafi_common::sharded::ShardedMap;
 
 #[path = "api_bola.rs"]
 pub mod bola;
+#[path = "api_sensitive.rs"]
+pub mod sensitive;
 
 pub use bola::{
     ActorIdentity, BolaAlert, BolaBlock, BolaConfig, BolaEndpointRule, BolaReason, BolaSeverity,
     BolaTracker, EndpointBaseline, MiniHll, ObjectAccess, ProvenanceBloom, extract_object_access,
+};
+pub use sensitive::{
+    ExcessiveDataAlert, SensitiveDataAction, SensitiveDataConfig, SensitiveDataScanner,
+    SensitiveFieldHit, SensitiveScanResult,
 };
 
 /// Site-wide default enforcement mode for API contract deviations.
@@ -174,6 +180,10 @@ pub struct ApiConfig {
     /// Contract-native BOLA / Provenance / Sequence tracker (`[sites.api.bola]`).
     #[serde(default)]
     pub bola: Option<BolaConfig>,
+    /// JSON response sensitive-data (PII/secrets) scanning & excessive data
+    /// exposure detection (`[sites.api.sensitive_data]`, Issue #82).
+    #[serde(default)]
+    pub sensitive_data: Option<SensitiveDataConfig>,
 }
 
 impl Default for ApiConfig {
@@ -190,6 +200,7 @@ impl Default for ApiConfig {
             policy: BTreeMap::new(),
             endpoints: Vec::new(),
             bola: None,
+            sensitive_data: None,
         }
     }
 }
@@ -708,6 +719,9 @@ struct Endpoint {
     /// Auth Posture tracking: calls with verified principal/auth vs unauth 2xx.
     auth_calls: u64,
     unauth_2xx_calls: u64,
+    /// Sensitive-data hits observed in JSON responses: `(json_path, kind) -> count`
+    /// (Issue #82, capped at 64 entries per endpoint).
+    sensitive_fields: BTreeMap<(String, String), u64>,
     first: u64,
     last: u64,
 }
@@ -937,6 +951,37 @@ impl Inventory {
         auth_regression
     }
 
+    /// Merge JSON response sensitive-data field hits into the discovered API
+    /// inventory (Issue #82: surfaced in Admin API inventory and OpenAPI export).
+    pub fn record_sensitive_fields(
+        &self,
+        max: usize,
+        method: &str,
+        path: &str,
+        hits: &[SensitiveFieldHit],
+    ) {
+        if hits.is_empty() {
+            return;
+        }
+        let tpl = template(path);
+        let key = (method.to_ascii_uppercase(), tpl);
+        if !self.endpoints.contains_key(&key) && self.endpoints.len() >= max {
+            return;
+        }
+        let now = wafi_common::util::unix_now() as u64;
+        let mut entry = self.endpoints.entry(key).or_default();
+        if entry.first == 0 {
+            entry.first = now;
+        }
+        entry.last = now;
+        for h in hits {
+            let fkey = (h.path.clone(), h.kind.clone());
+            if entry.sensitive_fields.contains_key(&fkey) || entry.sensitive_fields.len() < 64 {
+                *entry.sensitive_fields.entry(fkey).or_insert(0) += 1;
+            }
+        }
+    }
+
     /// The raw inventory, busiest endpoints first (preserved for compatibility).
     pub fn list(&self) -> Value {
         let now = wafi_common::util::unix_now() as u64;
@@ -983,6 +1028,7 @@ impl Inventory {
         let mut counts = BTreeMap::<&'static str, u64>::new();
         let mut shadow_high_risk = 0u64;
         let mut filtered_noise = 0u64;
+        let mut sensitive_endpoints = 0u64;
 
         for e in self.endpoints.iter() {
             let ((method, path), v) = (e.key(), e.value());
@@ -1138,6 +1184,26 @@ impl Inventory {
             };
 
             *counts.entry(lifecycle.as_str()).or_insert(0) += 1;
+            if !v.sensitive_fields.is_empty() {
+                sensitive_endpoints += 1;
+            }
+            let sensitive_json: Vec<Value> = v
+                .sensitive_fields
+                .iter()
+                .map(|((fpath, kind), &hits)| {
+                    let freq = if v.calls > 0 {
+                        ((hits as f64 / v.calls as f64).min(1.0) * 1000.0).round() / 1000.0
+                    } else {
+                        1.0
+                    };
+                    json!({
+                        "path": fpath,
+                        "kind": kind,
+                        "hits": hits,
+                        "frequency": freq,
+                    })
+                })
+                .collect();
             endpoints.push(json!({
                 "method": method,
                 "path": path,
@@ -1164,6 +1230,7 @@ impl Inventory {
                 "risk": risk_level,
                 "risk_score": risk_score,
                 "risk_reasons": risk_reasons,
+                "sensitive_data": sensitive_json,
             }));
         }
 
@@ -1217,6 +1284,7 @@ impl Inventory {
                 "zombie": counts.get("zombie").copied().unwrap_or(0),
                 "documented_idle": counts.get("documented_idle").copied().unwrap_or(0),
                 "filtered_noise": filtered_noise,
+                "sensitive_endpoints": sensitive_endpoints,
             },
             "not_recorded": self.overflow.load(Ordering::Relaxed),
         })
@@ -1369,6 +1437,16 @@ impl Inventory {
             });
             if patch_against.is_some() {
                 operation["x-wafi-patch"] = json!("shadow");
+            }
+            if !v.sensitive_fields.is_empty() {
+                let sfields: Vec<Value> = v
+                    .sensitive_fields
+                    .iter()
+                    .map(
+                        |((fpath, kind), &hits)| json!({"path": fpath, "kind": kind, "hits": hits}),
+                    )
+                    .collect();
+                operation["x-wafi-sensitive-data"] = Value::Array(sfields);
             }
             if v.calls >= 20 && v.auth_calls * 100 >= v.calls * 95 && v.unauth_2xx_calls == 0 {
                 needs_inferred_auth = true;
@@ -3457,6 +3535,7 @@ pub struct SiteApi {
     /// so runtime custom endpoints & contract updates survive gateway restarts.
     persist_path: Option<PathBuf>,
     pub bola: Option<BolaTracker>,
+    pub sensitive: Option<SensitiveDataScanner>,
 }
 
 impl SiteApi {
@@ -3497,6 +3576,11 @@ impl SiteApi {
             }
             None => None,
         };
+        let sensitive = config
+            .sensitive_data
+            .clone()
+            .map(SensitiveDataScanner::compile)
+            .transpose()?;
         Ok(Self {
             config,
             inventory: Inventory::default(),
@@ -3504,6 +3588,7 @@ impl SiteApi {
             doc: Mutex::new(doc_opt),
             persist_path,
             bola,
+            sensitive,
         })
     }
 
@@ -3520,6 +3605,11 @@ impl SiteApi {
             }
             None => None,
         };
+        let sensitive = config
+            .sensitive_data
+            .clone()
+            .map(SensitiveDataScanner::compile)
+            .transpose()?;
         Ok(Self {
             config,
             inventory: Inventory::default(),
@@ -3527,6 +3617,7 @@ impl SiteApi {
             doc: Mutex::new(Some(doc)),
             persist_path: None,
             bola,
+            sensitive,
         })
     }
 
@@ -3544,6 +3635,11 @@ impl SiteApi {
             }
             None => None,
         };
+        let sensitive = config
+            .sensitive_data
+            .clone()
+            .map(SensitiveDataScanner::compile)
+            .transpose()?;
         Ok(Self {
             config,
             inventory: Inventory::default(),
@@ -3551,6 +3647,7 @@ impl SiteApi {
             doc: Mutex::new(None),
             persist_path: None,
             bola,
+            sensitive,
         })
     }
 
