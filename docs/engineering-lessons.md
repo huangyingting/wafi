@@ -170,3 +170,65 @@ something that went wrong or nearly did.
     every long run in a process group of its own (`setsid`), record it, kill
     the group on exit, and check that a machine is idle before measuring on
     it (scripts/bench/eval/parallel.sh does all three).
+
+## 4. Archive parser differentials and heuristic non-convergence (ZIP/DEFLATE)
+
+Fifty-two iterative security-review passes on `crates/wafi-inspect/src/decode.rs`
+(Passes 36–52, culminating in archived commit `8456822`; full retrospective in
+#172) grew one decoder file from 670 lines to 17,703 lines (~9,300 lines of
+multi-parser ZIP/DEFLATE heuristics and ~7,100 lines of tests) with zero live
+request-path callers (`wafi-semantic` uses its own 1,375-line `decode.rs`) and
+still did not converge. We simplified `zip()` back to a bounded standard
+extractor and kept the hard-won taxonomy below so future WAF/content-inspection
+work does not repeat the loop.
+
+1. **Multi-parser emulation does not converge ("patch-begets-patch").**
+   Trying to make one WAF decoder replicate every malformed-ZIP recovery quirk
+   of 7-Zip, Info-ZIP (`unzip`), OpenJDK (`ZipFile`/`ZipInputStream`), Go
+   (`archive/zip`), and Python (`zipfile`) under tight CPU/output budgets adds
+   layer after layer of queues, caches, skip maps, and fair-share retries.
+   Every added mitigation becomes a new boundary for synthetic multi-layer
+   bypass findings while real-world security return drops toward zero.
+2. **Always weigh security return, live exposure, and industry practice
+   (`AGENTS.md` §2).**
+   Prioritize live request-path attack surface first. Mainstream WAFs
+   (Cloudflare, AWS WAF, ModSecurity/CRS, Coraza) do not emulate four
+   incompatible unzip engines on polyglot archives: they parse standard
+   archives within strict CPU/memory caps and **fail closed** (flag or block
+   structurally ambiguous/malformed archives at the policy layer).
+3. **ZIP parser-differential catalog (use for fail-closed anomaly flags, not
+   emulation):**
+   - *EOCD ambiguity*: reverse vs forward EOCD scans, trailing bytes after
+     EOCD, truncated comment length, multi-disk flags (`disk_num != 0 ||
+     cd_disk != 0`), concatenated archives, and outer Stored entries enclosing
+     an inner `.zip`.
+   - *SFX preamble & offset arithmetic*: `base = anchor - cd_size - cd_offset`
+     plus negative `base` / 64-bit modular `local_rel` wrap behavior across
+     extractors.
+   - *ZIP64 (`0x0001`) extra-field divergence*: APPNOTE/Go/OpenJDK `ZipFile`
+     read the first `0x0001` block; Python 3.12 `ZipInfo._decodeExtra` clears
+     sentinels across multiple blocks; Info-ZIP 6.00 `getZip64Data` checks
+     `u32::MAX`-only sentinels bounded by `extra_end`; 7-Zip skips undersized
+     blocks and resolves `uncomp` and `comp` incrementally; OpenJDK
+     `ZipInputStream.setExtra0` takes the last `0x0001` block.
+   - *Bit-3 Data Descriptors*: unbackfilled `comp = 0` in Local File Headers,
+     signed (`PK\x07\x08`) vs unsigned 12/20-byte descriptors, and CD vs LFH
+     size-authority conflicts.
+4. **Archive and DEFLATE DoS primitives to guard in every extractor:**
+   - *Zero-output DEFLATE bombs*: thousands of empty stored (`00 00 00 ff ff`),
+     fixed, or dynamic Huffman blocks consuming MiB of compressed input with
+     zero emitted bytes. Enforce a small per-entry zero-output input cap (e.g.
+     16 KiB) in addition to global input/output caps.
+   - *Aliased Central Directory entries*: thousands of CD entries referencing
+     the same `(data_offset, method)`. Deduplicate by `(data_offset, method)`.
+   - *Overlapping Stored tail-alias spans*: 1-byte-shifted Stored spans
+     multiplying per-entry fair-share quotas and amplifying output. Never
+     multiply fair-share quotas across overlapping raw spans.
+   - *Acceleration-cache heap blowup*: a DoS fix that allocates large
+     per-request skip maps or binary-lifting jump tables (`LfhZ64Cache` reached
+     32,768 nodes × ~808 B ≈ 26.3 MiB, or ~52.6 MiB across two sections) turns
+     a CPU DoS fix into a memory DoS vector. Cap per-request scratch memory at
+     KB scale.
+5. **Reference archive.** The complete 52-pass multi-parser `decode.rs`
+   prototype remains inspectable in git history at commit `8456822`
+   (`git show 8456822:crates/wafi-inspect/src/decode.rs`).

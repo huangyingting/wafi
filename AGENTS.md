@@ -39,6 +39,16 @@ Spot GPU LLM service for Asia (README.md).
      pattern (other protocols, parsers, codecs, endpoints, validators,
      symmetric input/output/streaming paths) and fix them together.
    - Every security fix gets a regression test.
+   - **Weigh security return against complexity and industry practice.**
+     In every security review, check whether the target code is on the live
+     request path, whether the scenario is a realistic threat, and how
+     mainstream WAFs/gateways address it. When defensive patches stop
+     converging ("patch-begets-patch" on polyglots or synthetic parser
+     differentials) or introduce disproportionate code or memory cost, stop
+     emulating incompatible third-party parser quirks: keep the parser small,
+     strict, and bounded, and **fail closed** (flag or block structurally
+     ambiguous input at the policy layer) instead
+     (docs/engineering-lessons.md §4, #172).
 2. **Own the code on the request path.** Third-party crates on the hot or
    untrusted-input path are replaced with in-house code, kept only if it is
    conformant (official suites, differential tests against the replaced

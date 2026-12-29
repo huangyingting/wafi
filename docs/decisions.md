@@ -45,6 +45,7 @@ within each area. Technical detail lives in the linked documents.
 | 2026-12-26 | Build a Hyperscan-style multi-literal matcher for the WAF hot path (#91, #108). | owner | The full CRS was 50–80% of gateway CPU. |
 | 2026-12-28 | Bodies of a type no processor takes stay parsed into ARGS by default (fail-closed); `SecRequestBodyUnknownArgs Off` gives v3's behaviour per rule set. | us | Keeps the hardening, lets API sites that allow `text/plain` avoid its false positives (docs/evaluation.md, E11). |
 | 2026-12-28 | Per-site WAF tuning runs as engine presets, prepared per site (no dependence on CRS file names). | us | Generality; replaced an interim fix that placed tuning after `REQUEST-901-*`. |
+| 2026-12-29 | `wafi-inspect/src/decode.rs::zip()` stays a small, strict, bounded standard ZIP extractor (~300 lines, `O(N)` CPU, KB-scale memory) rather than emulating 7-Zip/Info-ZIP/OpenJDK/Go/Python quirks on polyglot archives; if `wafi-inspect::ir` is wired to live traffic later, structurally ambiguous/malformed ZIPs are flagged/blocked fail-closed at the policy layer (#172). | owner | 52 review passes grew `decode.rs` from 670 to 17,703 lines (52.6 MiB peak cache) on code with zero live callers without converging; full multi-parser prototype archived at commit `8456822`, lessons in `docs/engineering-lessons.md` §4, review cost-benefit rule added to `AGENTS.md` §2. |
 
 ## Infrastructure and cost
 

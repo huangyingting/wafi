@@ -57,6 +57,13 @@ Companion documents:
    `tools/compare/README.md` or a `.known` ratchet. Operator-authored rule
    files keep ModSecurity v3 compatibility while API-submitted virtual patches
    stay strict (`engineering-lessons.md` §1.2–§1.3).
+5. **Weigh security return against complexity and industry practice (`AGENTS.md` §2).**
+   Focus reviews on live request-path code and realistic threat models. When
+   emulating multiple incompatible downstream parsers stops converging or
+   inflates per-request code/memory (`engineering-lessons.md` §4, #172), keep
+   a small, strict, bounded parser and fail closed (flag or block structurally
+   ambiguous input at the policy layer) instead of chasing synthetic polyglot
+   micro-edges.
 
 ## 2. HTTP and protocol boundaries (`wafi-http`, `wafi-http-types`, `wafi-core`)
 
@@ -219,6 +226,8 @@ stack** (`engineering-lessons.md` §1.5–§1.6).
 | Repeated key/path expansion in JSON/XML (`54 KB` -> 9.0 s CPU) | Charge names + values to `ArgumentBudget` (`max(8 * body, 64 KiB)`) | `T4` (`b8e8f65`) |
 | Quadratic Punycode / duplicate-attribute / Aho-Corasick output blowup | Upfront length cap before decode (`T5`), hashed/sorted duplicate checks, dictionary-suffix links (`361eed4`) | `T5`, `361eed4` |
 | Gzip/deflate decompression bomb on the event loop | `edge.max_decompression_ratio` (default 64× past 1 MiB) decoded on the WAF worker pool | `E3` (`2ca33ec`, `464955e`) |
+| Zero-output DEFLATE bomb (empty stored/fixed/dynamic blocks) and aliased ZIP CD entries | Per-entry `ZERO_OUT_IN_CAP` (16 KiB) + global input cap + `(data_at, method)` deduplication + dynamic water-fill fair share | `wafi-inspect/src/decode.rs`, `engineering-lessons.md` §4 (#172) |
+| Per-request heuristic jump-table/skip-map cache growing to 26–52 MiB (`LfhZ64Cache`) | Keep per-request decoder scratch memory at KB scale; fail closed on ambiguous polyglot archives instead of multi-engine emulation | `engineering-lessons.md` §4, `8456822` (#172) |
 | Cyclic/DAG MMDB node graph enumerating `2^32` paths | Bound per-node walk depth (64 steps) | `T12` (`mmdb_crafted.rs`) |
 | Unvalidated UTF-8 slicing (`&s[i..]`) on untrusted bytes | Operate on `&[u8]` or use `str::get` / `is_char_boundary` + checked/saturating arithmetic | All parsers & redactors |
 

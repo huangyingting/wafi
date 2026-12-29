@@ -114,6 +114,7 @@ it found, with tests (the commit messages list each finding):
 | `5a954c7` | 2026-12-27 | security: fix 15 Pass-2 findings across json_schema and wafi-modsec |
 | `84ae813` | 2026-12-27 | security: fix 22 findings across wafi-common, wafi-core, and wafi-modsec |
 | `6626167` | 2026-12-28 | security: fix Pass-35 audit findings across modsec, http, http-types, and core |
+| `8456822` | 2026-12-29 | security(inspect): Passes 36–52 ZIP/DEFLATE multi-parser hardening (archived final 17,703-line prototype before #172 Option-A simplification to bounded standard ZIP extractor; lessons recorded in `engineering-lessons.md` §4) |
 | `dd51633` | 2026-12-28 | security(modsec): harden XML/DOCTYPE, multipart CT, and JSON salvage (Pass-34) |
 | `800d9d7` | 2026-12-28 | security(modsec): fix Pass-33 multipart, XML, JSON, and audit redaction findings |
 | `a5320ee` | 2026-12-28 | security(modsec): fix Pass-32 multipart, wide-XML, DOCTYPE, and JSON audit findings |
