@@ -125,6 +125,20 @@ impl CrossCache {
         self.bits[word] & (1 << (slot % 64)) != 0
     }
 
+    /// The words of bits of every value.
+    #[inline]
+    pub(crate) fn words(&self) -> usize {
+        self.words
+    }
+
+    /// The bits of the value of `entry`: bit `s` for the rule in slot `s`
+    /// known not to match it.
+    #[inline]
+    pub(crate) fn bits(&self, entry: u32) -> &[u64] {
+        let at = entry as usize * self.words;
+        &self.bits[at..at + self.words]
+    }
+
     /// Note that the rule in `slot` does not match the value of `entry`.
     #[inline]
     pub(crate) fn note_miss(&mut self, entry: u32, slot: u32) {

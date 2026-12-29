@@ -2105,18 +2105,14 @@ impl Transaction {
             let cacheable = chain != 0 && super::values::holds_request_data(spec.name);
             // A target all of whose values earlier requests showed this rule
             // does not match is passed over before its values are
-            // transformed (super::cross). The first value not known ends the
-            // look.
+            // transformed (super::cross), by what the values were shown
+            // together.
             if let Some(slot) = cross_slot.filter(|_| {
                 cacheable && spec.selection.is_none() && !spec.count_mode && !expands_operand
             }) {
-                let mut all_known = true;
-                resolver.visit_all(spec.name, |_, value| {
-                    all_known = all_known
-                        && matches!(&value, Cow::Borrowed(value)
-                            if values.held(value).is_some_and(|held| values.known_miss(held, value, slot)));
-                });
-                if all_known {
+                if values.every_value_missed(spec.name, slot, |visit| {
+                    resolver.visit_all(spec.name, |_, value| visit(value))
+                }) {
                     continue;
                 }
             }

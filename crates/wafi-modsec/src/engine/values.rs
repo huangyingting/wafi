@@ -174,6 +174,12 @@ pub(crate) struct ValueCache {
     /// What rules concluded of values in earlier requests (super::cross),
     /// while a phase runs.
     cross: Option<CrossCache>,
+    /// The rules known from earlier requests not to match any value of a
+    /// variable ([`every_value_missed`](Self::every_value_missed)): the
+    /// values' bits of the cache across requests ANDed, `words` of them at
+    /// `misses[at..]`, by variable, as `(variable, at)`.
+    all_missed: Vec<(VariableName, u32)>,
+    misses: Vec<u64>,
     /// The verdict cache filled up during this phase: a request of more
     /// values than it keeps (a form of thousands of arguments) gains nothing
     /// more from it, so the rest of the phase does not look values up.
@@ -256,6 +262,8 @@ impl ValueCache {
         self.marks.clear();
         self.unions.clear();
         self.union_index.clear();
+        self.all_missed.clear();
+        self.misses.clear();
         self.cross_full = false;
     }
 
@@ -401,6 +409,67 @@ impl ValueCache {
                 cross.note_miss(entry, slot);
             }
         }
+    }
+
+    /// Whether the rule in cross-request slot `slot` is known, from earlier
+    /// requests, not to match any value of `variable` (none if it has no
+    /// value): the values' bits ANDed, worked out the first time a rule asks
+    /// in a phase and kept for the rules after, so that each asks in one
+    /// test rather than in a look at every value. `visit` hands over every
+    /// value of the variable; a value the request does not hold, or the
+    /// cache across requests does not keep, is known to miss for no rule.
+    ///
+    /// The bits are those the values had when first asked: a miss noted
+    /// later in the phase (by a rule of another slot, as a rule runs once a
+    /// phase) is not among them, which costs that rule only the look at
+    /// each value it makes anyway ([`known_miss`](Self::known_miss)).
+    pub(crate) fn every_value_missed(
+        &mut self,
+        variable: VariableName,
+        slot: u32,
+        visit: impl Fn(&mut dyn FnMut(Cow<'_, str>)),
+    ) -> bool {
+        let at = match self.all_missed.iter().find(|(v, _)| *v == variable) {
+            Some(&(_, at)) => at as usize,
+            None => {
+                let Some(words) = self.cross.as_ref().map(CrossCache::words) else {
+                    return false;
+                };
+                let at = self.misses.len();
+                self.misses.resize(at + words, u64::MAX);
+                // Once no rule is left, the other values change nothing.
+                let mut any = true;
+                visit(&mut |value| {
+                    if !any {
+                        return;
+                    }
+                    let entry = match value {
+                        Cow::Borrowed(value) => self
+                            .held(value)
+                            .and_then(|held| self.cross_entry(held, value)),
+                        Cow::Owned(_) => None,
+                    };
+                    let misses = &mut self.misses[at..at + words];
+                    match entry.zip(self.cross.as_ref()) {
+                        Some((entry, cross)) => {
+                            for (word, bits) in misses.iter_mut().zip(cross.bits(entry)) {
+                                *word &= bits;
+                            }
+                            any = misses.iter().any(|&word| word != 0);
+                        }
+                        None => {
+                            misses.fill(0);
+                            any = false;
+                        }
+                    }
+                });
+                self.all_missed.push((variable, at as u32));
+                at
+            }
+        };
+        self.misses
+            .get(at + slot as usize / 64)
+            .is_some_and(|word| word & (1 << (slot % 64)) != 0)
     }
 
     /// Empty this cache and keep it as this thread's spare, unless it grew
