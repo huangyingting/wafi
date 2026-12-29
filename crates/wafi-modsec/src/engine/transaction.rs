@@ -1284,6 +1284,31 @@ impl Transaction {
                                     .has_msg_target_removals(rule.metadata.msg.as_deref())))
                 });
             if comparison.is_none() && !plan.is_some_and(|plan| plan.rules_out_rule(&self.widths)) {
+                // A rule none of whose targets can matter, by its gates, is
+                // passed over before anything is set up for it, if it leaves
+                // nothing behind (`RulePlan::passable`): what the steps
+                // after the evaluation do for a rule that did not match.
+                // Otherwise the evaluation starts at the first target that
+                // may matter.
+                let mut first = None;
+                if let Some(plan) = plan
+                    .filter(|plan| plan.passable && !chain_state.in_chain && !self.widths.ungated)
+                {
+                    first = self.first_target(rule, plan, values);
+                    if first.is_none() {
+                        if rule.is_chain {
+                            chain_state.reset();
+                            pending_chain_links.clear();
+                            pending_chain_data.clear();
+                            open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
+                            while idx < rules.len() && rules[idx].chain_next.is_some() {
+                                idx += 1;
+                            }
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
                 // `%{rule.*}` in the operator's argument names this rule; a
                 // match records the acting rule itself (below).
                 if rule.operand_has_macro {
@@ -1294,7 +1319,7 @@ impl Transaction {
                     Some(start) if chain_state.in_chain => &rules[start],
                     _ => rule,
                 };
-                self.evaluate_rule(rule, owner, plan, &mut matches, values)?;
+                self.evaluate_rule(rule, owner, plan, first, &mut matches, values)?;
                 if matches!(
                     rule.operator_spec.name,
                     crate::parser::OperatorName::RestPath | crate::parser::OperatorName::GeoLookup
@@ -1714,6 +1739,7 @@ impl Transaction {
         rule: &CompiledRule,
         owner: &CompiledRule,
         plan: Option<&RulePlan>,
+        first: Option<usize>,
         matches: &mut Vec<RuleMatch>,
         values: &mut ValueCache,
     ) -> Result<()> {
@@ -1742,16 +1768,14 @@ impl Transaction {
         // the rule; a rule none of whose targets can matter ends here. Each
         // is asked what the loop below asks of it (`rules_out_by_gate`), at
         // the same point: no value of the rule was visited before.
-        let first = match plan.filter(|_| !self.widths.ungated) {
-            Some(plan) => match plan
-                .gates()
-                .iter()
-                .position(|gate| !self.rules_out_by_gate(rule, plan, gate, values))
-            {
+        // `first` when the caller found it already.
+        let first = match (first, plan.filter(|_| !self.widths.ungated)) {
+            (Some(first), _) => first,
+            (None, Some(plan)) => match self.first_target(rule, plan, values) {
                 Some(first) => first,
                 None => return Ok(()),
             },
-            None => 0,
+            (None, None) => 0,
         };
 
         let context = RuleContext {
@@ -2243,6 +2267,19 @@ impl Transaction {
             || !self.widths.ungated
                 && gate.by_misses()
                 && self.rules_out_by_values(rule, plan, gate, values)
+    }
+
+    /// The first target of `rule` that may matter, by its gates.
+    #[inline(always)]
+    fn first_target(
+        &self,
+        rule: &CompiledRule,
+        plan: &RulePlan,
+        values: &mut ValueCache,
+    ) -> Option<usize> {
+        plan.gates()
+            .iter()
+            .position(|gate| !self.rules_out_by_gate(rule, plan, gate, values))
     }
 
     /// [`rules_out_by_gate`](Self::rules_out_by_gate), by what the phase

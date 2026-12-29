@@ -298,6 +298,12 @@ pub(super) struct RulePlan {
     /// The rule's slot in the cache of verdicts across requests
     /// (super::cross), if its verdict depends on nothing but the value.
     pub(super) cross_slot: Option<u32>,
+    /// Whether the rule, if none of its targets can matter (by its gates),
+    /// leaves nothing behind, so that it is passed over without being set
+    /// up: it has targets, no macro in its operator's argument (which names
+    /// the running rule and copies a regex error into `TX`), and an
+    /// operator with no effect of its own (`@restPath`, `@geoLookup`).
+    pub(super) passable: bool,
     /// The plans of the rule's `setvar`s on a match, in order
     /// (`on_match.setvar_ops`), and of those on a full match
     /// (`full_match_setvars`).
@@ -469,6 +475,12 @@ impl RulePlan {
             too_short: TooShort::of(rule),
             literal_slot: None,
             cross_slot: None,
+            passable: !rule.variables.is_empty()
+                && !rule.operand_has_macro
+                && !matches!(
+                    rule.operator_spec.name,
+                    OperatorName::RestPath | OperatorName::GeoLookup
+                ),
             setvars: SetVarPlan::of_all(&rule.on_match.setvar_ops, shared_txs),
             full_match_setvars: SetVarPlan::of_all(&rule.full_match_setvars, shared_txs),
             targets: rule

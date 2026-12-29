@@ -126,7 +126,7 @@ impl InitialState {
             matches.clear();
             if !removed {
                 if scratch
-                    .evaluate_rule(rule, rule, None, &mut matches, &mut values)
+                    .evaluate_rule(rule, rule, None, None, &mut matches, &mut values)
                     .is_err()
                 {
                     break;
