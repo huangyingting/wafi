@@ -611,6 +611,17 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
         // `-->` if a closing `-->` actually exists before a closing rawtext tag.
         if input[i..].starts_with(b"!--") {
             let body = &input[i + 3..];
+            // HTML5 §13.2.5.42 abrupt-closing empty comments: `<!-->` and `<!--->`.
+            if body.starts_with(b">") {
+                i += 4;
+                tokens += 1;
+                continue;
+            }
+            if body.starts_with(b"->") {
+                i += 5;
+                tokens += 1;
+                continue;
+            }
             let close_rel = body.windows(3).position(|w| w == b"-->");
             let rawtext_close = body.windows(8).position(|w| {
                 w.eq_ignore_ascii_case(b"</style>") || w.eq_ignore_ascii_case(b"</title>")
@@ -634,10 +645,15 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
             }
             let close_name = &input[name_start..j];
             if close_name.eq_ignore_ascii_case(b"script") && j < input.len() {
-                // Closing script tag followed by another tag or breakout.
+                // Closing script tag breakout: followed by another tag/payload, or
+                // preceded by a JS/attribute breakout character (`"`, `'`, `;`, `)`).
                 if let Some(gt_rel) = input[j..].iter().position(|&b| b == b'>') {
                     let after = &input[j + gt_rel + 1..];
-                    if after.contains(&b'<') {
+                    let before_trimmed = input[..tag_start].trim_ascii_end();
+                    let preceded_by_breakout = before_trimmed
+                        .last()
+                        .is_some_and(|&b| matches!(b, b'"' | b'\'' | b';' | b')' | b'>'));
+                    if after.contains(&b'<') || preceded_by_breakout {
                         update_best(
                             best,
                             Finding {
@@ -665,7 +681,41 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
         while i < input.len() && is_tag_name_char(input[i]) {
             i += 1;
         }
-        let tag_name = &input[name_start..i];
+        // Reassemble tag names split by inline HTML comments (`<scr<!--x-->ipt>`).
+        let mut split_name_buf = [0u8; 32];
+        let mut split_name_len = 0usize;
+        if i + 4 < input.len() && input[i..].starts_with(b"<!--") {
+            let initial = &input[name_start..i];
+            if initial.len() < split_name_buf.len() {
+                split_name_buf[..initial.len()].copy_from_slice(initial);
+                split_name_len = initial.len();
+                let mut k = i;
+                while k + 4 < input.len() && input[k..].starts_with(b"<!--") {
+                    if let Some(end_rel) = input[k + 4..].windows(3).position(|w| w == b"-->") {
+                        k += 4 + end_rel + 3;
+                        while k < input.len() && is_tag_name_char(input[k]) {
+                            if split_name_len < split_name_buf.len() {
+                                split_name_buf[split_name_len] = input[k];
+                                split_name_len += 1;
+                            }
+                            k += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if k > i {
+                    i = k;
+                } else {
+                    split_name_len = 0;
+                }
+            }
+        }
+        let tag_name = if split_name_len > 0 {
+            &split_name_buf[..split_name_len]
+        } else {
+            &input[name_start..i]
+        };
         tokens += 1;
 
         // Ensure valid delimiter after tag name (whitespace, `/`, `>`, or EOF).
@@ -1157,22 +1207,36 @@ fn scan_js_breakout(input: &[u8], profile: &ByteProfile, best: &mut Option<Findi
             continue;
         }
         let mut i = 0usize;
+        let mut quotes_seen = 0usize;
         while i < input.len() {
             if input[i] == quote {
+                quotes_seen += 1;
                 let after = &input[i + 1..];
                 let trimmed = after
                     .iter()
                     .position(|&b| !b.is_ascii_whitespace())
                     .map(|p| &after[p..])
                     .unwrap_or(&[]);
-                // Breakout must start with a JS statement/expression delimiter (`;`, `)`, `}`, `+`, `-`, `,`, `|`, `&`, `?`).
-                if let Some(&first) = trimmed.first()
-                    && matches!(
+                // Breakout must start with a JS statement/expression delimiter
+                // (`;`, `)`, `}`, `+`, `-`, `*`, `,`, `|`, `&`, `?`, or `in `).
+                let delim_stmt: Option<(u8, &[u8])> = if let Some(&first) = trimmed.first() {
+                    if matches!(
                         first,
-                        b';' | b')' | b'}' | b'+' | b'-' | b',' | b'|' | b'&' | b'?'
-                    )
-                {
-                    let stmt_full = &trimmed[1..];
+                        b';' | b')' | b'}' | b'+' | b'-' | b'*' | b',' | b'|' | b'&' | b'?'
+                    ) {
+                        Some((first, &trimmed[1..]))
+                    } else if trimmed.len() >= 4
+                        && trimmed[..2] == *b"in"
+                        && trimmed[2].is_ascii_whitespace()
+                    {
+                        Some((b'i', &trimmed[3..]))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((first, stmt_full)) = delim_stmt {
                     let stmt_end = stmt_full
                         .iter()
                         .position(|&b| b == b'\n' || b == b'\r')
@@ -1200,9 +1264,14 @@ fn scan_js_breakout(input: &[u8], profile: &ByteProfile, best: &mut Option<Findi
                                 span: i..(i + 1 + stmt_end).min(input.len()),
                             },
                         );
+                        break;
                     }
                 }
-                break;
+                // If the input began with an opening quote (`'te' * alert('*') * 'xt'`),
+                // also inspect the matching closing quote once.
+                if !(quotes_seen == 1 && i == 0) {
+                    break;
+                }
             }
             i += 1;
         }
@@ -1288,32 +1357,119 @@ fn scan_js_breakout(input: &[u8], profile: &ByteProfile, best: &mut Option<Findi
     }
 
     // Standalone high-confidence JS XSS payloads:
-    // 1. `eval(...)` / `Function(...)` at the start of the value (`eval('ale'+'rt(0)')`).
-    if profile.has(ByteClass::Paren) {
-        let trimmed = input.trim_ascii_start();
-        let starts_with_eval_or_fn = (trimmed.len() >= 6
+    // 1. `eval(...)` / `Function(...)` / `new Function(...)` / `new Function`...`` /
+    //    `setTimeout('...')` / `setInterval('...')` / `[n].map(alert)` / `Set.constructor`...``
+    //    at the start of a compact value.
+    let trimmed = input.trim_ascii_start();
+    if trimmed.len() >= 6 && trimmed.len() <= 512 {
+        let starts_with_exec_sink = (trimmed.len() >= 6
             && trimmed[..4].eq_ignore_ascii_case(b"eval")
-            && trimmed[4] == b'(')
-            || (trimmed.len() >= 10 && trimmed.starts_with(b"Function("));
-        if starts_with_eval_or_fn
-            && crate::js::analyze_breakout(trimmed, None).is_breakout_executable()
+            && matches!(trimmed[4], b'(' | b'`'))
+            || (trimmed.len() >= 10
+                && trimmed.starts_with(b"Function")
+                && matches!(trimmed[8], b'(' | b'`'))
+            || (trimmed.len() >= 14
+                && trimmed.starts_with(b"new ")
+                && trimmed[4..].trim_ascii_start().starts_with(b"Function"))
+            || (trimmed.len() >= 12
+                && (trimmed.starts_with(b"setTimeout(")
+                    || trimmed.starts_with(b"setTimeout`")
+                    || trimmed.starts_with(b"setInterval(")
+                    || trimmed.starts_with(b"setInterval`"))
+                && trimmed
+                    .iter()
+                    .any(|&b| b == b'\'' || b == b'"' || b == b'`'))
+            || (trimmed.len() >= 14
+                && trimmed.starts_with(b"open(")
+                && contains_ci(trimmed, b"script:"))
+            || (trimmed.len() >= 8
+                && (trimmed.starts_with(b"alert(")
+                    || trimmed.starts_with(b"confirm(")
+                    || trimmed.starts_with(b"prompt("))
+                && trimmed
+                    .trim_ascii_end()
+                    .last()
+                    .is_some_and(|&b| matches!(b, b';' | b'>' | b'"' | b'\'')))
+            || (trimmed.starts_with(b"[")
+                && profile.has(ByteClass::Dot)
+                && profile.has(ByteClass::Paren)
+                && (contains_ci(trimmed, b".map(")
+                    || contains_ci(trimmed, b".find(")
+                    || contains_ci(trimmed, b".filter(")
+                    || contains_ci(trimmed, b".findindex(")
+                    || contains_ci(trimmed, b".foreach("))
+                && (contains_ci(trimmed, b"(alert)")
+                    || contains_ci(trimmed, b"(confirm)")
+                    || contains_ci(trimmed, b"(prompt)")
+                    || contains_ci(trimmed, b"(eval)")))
+            || (profile.has(ByteClass::Dot)
+                && ((profile.has(ByteClass::Backtick) && contains_ci(trimmed, b".constructor`"))
+                    || (profile.has(ByteClass::Paren)
+                        && contains_ci(trimmed, b".constructor(")
+                        && trimmed.windows(2).any(|w| w == b")("))));
+        if starts_with_exec_sink {
+            // Strip a trailing HTML attribute/tag breakout tail (`alert(1);">`) before JS parsing.
+            let js_slice =
+                if let Some(p) = trimmed.windows(2).position(|w| w == b"\">" || w == b"'>") {
+                    &trimmed[..p]
+                } else {
+                    trimmed
+                };
+            if crate::js::analyze_breakout(js_slice, None).is_breakout_executable()
+                || (js_slice.starts_with(b"[") && js_is_executable(js_slice))
+                || (profile.has(ByteClass::Backtick)
+                    && (contains_ci(js_slice, b".constructor`")
+                        || js_slice.starts_with(b"setTimeout`")
+                        || js_slice.starts_with(b"setInterval`")))
+                || (js_slice.starts_with(b"open(")
+                    && crate::js::analyze_breakout(js_slice, None).valid_syntax)
+                || (contains_ci(js_slice, b".constructor(")
+                    && js_slice.windows(2).any(|w| w == b")("))
+            {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::High,
+                        construct: "xss.js_breakout",
+                        context: "js_standalone",
+                        span: 0..input.len(),
+                    },
+                );
+            }
+        }
+
+        // 1b. Standalone DOM location assignment (`document.location='java\tscript:alert(1)'`).
+        if profile.has(ByteClass::Equals)
+            && profile.has(ByteClass::Colon)
+            && (trimmed.starts_with(b"document.location")
+                || trimmed.starts_with(b"window.location")
+                || trimmed.starts_with(b"location.href"))
+            && let Some(eq) = trimmed.iter().position(|&b| b == b'=')
         {
-            update_best(
-                best,
-                Finding {
-                    tier: Tier::High,
-                    construct: "xss.js_breakout",
-                    context: "js_standalone",
-                    span: 0..input.len(),
-                },
-            );
+            let rhs = trimmed[eq + 1..].trim_ascii_start();
+            let decoded_rhs = if matches!(rhs.first(), Some(b'\'' | b'"' | b'`')) {
+                crate::js::decode_js_string(rhs)
+            } else {
+                rhs.to_vec()
+            };
+            if check_dangerous_uri(&decoded_rhs).is_some() {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::High,
+                        construct: "xss.javascript_uri",
+                        context: "js_location",
+                        span: 0..input.len(),
+                    },
+                );
+            }
         }
 
         // 2. Standalone DOM script-element injection (`script=document.createElement('script');...`):
         // require a compact payload with `document.createElement` near the start so legitimate
         // multi-KB analytics/IIFE JS blobs (`pageContent`, `SurveyEngine.addOnload`) do not FP.
-        if profile.has(ByteClass::Dot)
-            && trimmed.len() <= 512
+        if profile.has(ByteClass::Paren)
+            && profile.has(ByteClass::Dot)
             && contains_ci(&trimmed[..trimmed.len().min(64)], b"document.createelement")
             && contains_ci(trimmed, b"script")
             && crate::js::analyze_script(trimmed).is_xss_executable()

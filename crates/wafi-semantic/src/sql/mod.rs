@@ -66,10 +66,11 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
     let tautology = seen.boolean
         && value_head
         && (seen.constant_comparison || (seen.true_condition && injected));
+    let real_union = seen.union_select && (seen.union_sql_item || seen.truncated || quoted);
     if !seen.complete {
         // Invalid further on: the database would reject it, but the
         // dangerous part is there.
-        let construct = if seen.union_select {
+        let construct = if real_union && (value_head || seen.truncated || seen.dangerous) {
             "sql.union_select"
         } else if seen.dangerous && (quoted || seen.boolean) {
             "sql.dangerous_function"
@@ -82,7 +83,7 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
     }
     Some(if seen.stacked {
         (High, "sql.stacked_statement")
-    } else if seen.union_select {
+    } else if real_union {
         (High, "sql.union_select")
     } else if seen.dangerous {
         let tier = if quoted || seen.operator {
@@ -108,7 +109,7 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
             Medium
         };
         (tier, "sql.boolean_condition")
-    } else if quoted && seen.constant_comparison {
+    } else if quoted && seen.constant_comparison && !seen.unterminated_prose_cmp {
         (Medium, "sql.tautology")
     } else if seen.order_by && (injected || seen.order_by_position) {
         let tier = if injected { High } else { Medium };
@@ -129,6 +130,9 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
 }
 
 pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    if crate::profile::is_likely_binary(input, profile) {
+        return None;
+    }
     let mut best: Option<Finding> = None;
     let mut consider =
         |start: usize, backslash: bool, before: Before, context: &'static str| -> bool {
@@ -292,7 +296,10 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 if prose_words < 2 {
                     probes += 1;
                     let seen = grammar::walk(input, i, true, Before::Nothing);
-                    if seen.union_select && (seen.complete || seen.truncated || seen.dangerous) {
+                    if seen.union_select
+                        && (seen.union_sql_item || seen.truncated)
+                        && (seen.complete || seen.truncated || seen.dangerous)
+                    {
                         let tier = if seen.complete {
                             Tier::High
                         } else {

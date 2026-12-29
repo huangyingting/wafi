@@ -31,7 +31,10 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
     if profile.has_any(SHELL_SEP_MASK) {
         return true;
     }
-    if profile.has(ByteClass::Brace) && profile.has(ByteClass::OpPunct) && profile.has_alpha() {
+    if profile.has(ByteClass::Brace)
+        && profile.has_any(ByteClass::OpPunct as u32 | ByteClass::Paren as u32)
+        && profile.has_alpha()
+    {
         return true;
     }
     profile.has_alpha()
@@ -177,11 +180,18 @@ fn is_dangerous_command(cmd: &[u8]) -> bool {
             | b"netsh"
             | b"wmic"
             | b"reg"
+            | b"reg.exe"
+            | b"regsvr32"
+            | b"regsvr32.exe"
             | b"sc"
             | b"rundll32"
+            | b"rundll32.exe"
             | b"mshta"
+            | b"mshta.exe"
             | b"cscript"
+            | b"cscript.exe"
             | b"wscript"
+            | b"wscript.exe"
             | b"iex"
             | b"invoke-expression"
             | b"invoke-webrequest"
@@ -610,7 +620,7 @@ fn judge_command(
     noise_cache: &mut Option<bool>,
     best: &mut Option<Finding>,
 ) {
-    // 1. Reverse shell redirection (`/dev/tcp/...`, `/dev/udp/...`).
+    // 1. Reverse shell redirection (`/dev/tcp/...`, `/dev/udp/...`) in redirects or args.
     for r in &node.redirects {
         if contains_ci(&r.target.norm, b"/dev/tcp/") || contains_ci(&r.target.norm, b"/dev/udp/") {
             update_best(
@@ -624,6 +634,22 @@ fn judge_command(
             );
             return;
         }
+    }
+    if node
+        .argv
+        .iter()
+        .any(|a| contains_ci(&a.norm, b"/dev/tcp/") || contains_ci(&a.norm, b"/dev/udp/"))
+    {
+        update_best(
+            best,
+            Finding {
+                tier: Tier::High,
+                construct: "shell.redirection",
+                context,
+                span: node.span.clone(),
+            },
+        );
+        return;
     }
 
     // 2. Dangerous POSIX environment-override injection (`LD_PRELOAD=... cmd`, `BASH_ENV=... sh`, `IFS=... cmd`).
@@ -965,12 +991,30 @@ fn judge_command(
             {
                 return;
             }
-            // Bare `{ id }` without a trailing `;` is not valid POSIX group syntax (and collides with GraphQL `{ id }`).
-            if secondary && !primary && !has_args && !has_redir && !node.has_trailing_sep {
+            // Bare `{ id }` without a trailing `;` or preceding separator is not valid POSIX group
+            // syntax (and collides with GraphQL `{ id }`), whereas `;{id}` is a classic injection.
+            if secondary
+                && !primary
+                && !has_args
+                && !has_redir
+                && !node.has_trailing_sep
+                && !node.preceded_by_sep
+            {
                 return;
             }
-            if has_redir || has_sensitive_arg || is_abs_bin || has_plausible_arg || primary {
-                let tier = if primary || has_redir || has_sensitive_arg || is_abs_bin {
+            if has_redir
+                || has_sensitive_arg
+                || is_abs_bin
+                || has_plausible_arg
+                || primary
+                || (node.preceded_by_sep && matches!(cmd, b"id" | b"whoami" | b"uname"))
+            {
+                let tier = if primary
+                    || has_redir
+                    || has_sensitive_arg
+                    || is_abs_bin
+                    || (node.preceded_by_sep && cmd == b"id")
+                {
                     Tier::High
                 } else {
                     Tier::Medium
@@ -1009,8 +1053,44 @@ fn judge_command(
                 );
                 return;
             }
-            // 2. Shell interpreter with explicit execution flag (`cmd.exe /c whoami`, `sh -c id`, `bash -i ...`)
-            if has_shell_exec_flag && args.len() >= 2 {
+            // 2. Shell interpreter with explicit execution flag (`cmd.exe /c whoami`, `sh -c id`, `bash -i ...`),
+            //    or standalone scripting-interpreter one-liner (`python -c ...`, `perl -e ...`, `ruby -e ...`,
+            //    `lua -e ...`, `php -r ...`, `node -e ...`, `awk 'BEGIN{...}'`), or Windows LOLBins
+            //    (`reg query HKLM\...`, `regsvr32 /s /i:...`).
+            let has_script_exec_flag = (matches!(cmd, b"python" | b"python2" | b"python3")
+                && args.len() >= 2
+                && args.iter().any(|a| a.norm.as_ref() == b"-c"))
+                || (matches!(cmd, b"perl" | b"ruby" | b"lua" | b"node")
+                    && args.len() >= 2
+                    && args.iter().any(|a| a.norm.as_ref() == b"-e"))
+                || (cmd == b"php"
+                    && args.len() >= 2
+                    && args.iter().any(|a| a.norm.as_ref() == b"-r"))
+                || (matches!(cmd, b"awk" | b"gawk" | b"nawk")
+                    && args.iter().any(|a| {
+                        contains_ci(&a.norm, b"begin")
+                            || contains_ci(&a.norm, b"system(")
+                            || contains_ci(&a.norm, b"/inet/")
+                    }))
+                || (matches!(cmd, b"reg" | b"reg.exe")
+                    && args.len() >= 2
+                    && (args[0].norm.eq_ignore_ascii_case(b"query")
+                        || args[0].norm.eq_ignore_ascii_case(b"add")
+                        || args[0].norm.eq_ignore_ascii_case(b"save")
+                        || args[0].norm.eq_ignore_ascii_case(b"export")
+                        || args[0].norm.eq_ignore_ascii_case(b"delete"))
+                    && args.iter().skip(1).any(|a| {
+                        contains_ci(&a.norm, b"hklm")
+                            || contains_ci(&a.norm, b"hkcu")
+                            || contains_ci(&a.norm, b"hkey_")
+                    }))
+                || (matches!(cmd, b"regsvr32" | b"regsvr32.exe")
+                    && args.iter().any(|a| {
+                        a.norm.eq_ignore_ascii_case(b"/s")
+                            || contains_ci(&a.norm, b"/i:")
+                            || contains_ci(&a.norm, b"scrobj.dll")
+                    }));
+            if (has_shell_exec_flag && args.len() >= 2) || has_script_exec_flag {
                 update_best(
                     best,
                     Finding {
@@ -1045,7 +1125,9 @@ fn judge_command(
             } else {
                 has_sensitive_arg
             };
-            if primary && (has_effective_sensitive_arg || has_redir) {
+            if (primary && (has_effective_sensitive_arg || has_redir))
+                || (cmd == b"type" && args.iter().any(|a| is_sensitive_file_target(&a.norm)))
+            {
                 update_best(
                     best,
                     Finding {
@@ -1131,6 +1213,97 @@ fn evaluate_slice(slice: &[u8], context: &'static str, best: &mut Option<Finding
     }
 }
 
+/// Bounded linear extractor for JSON string values (max 64 values, 4 KiB each)
+/// so raw JSON request bodies like `{"mtu": "; bash -c \"...\""}` are parsed
+/// as shell values rather than single POSIX double-quoted words.
+fn scan_json_strings_for_shell(slice: &[u8], best: &mut Option<Finding>) {
+    const MAX_JSON_STRINGS: usize = 64;
+    const MAX_JSON_STR_LEN: usize = 4096;
+    let mut i = 0usize;
+    let mut count = 0usize;
+    let mut unescaped = Vec::new();
+    while i < slice.len() && count < MAX_JSON_STRINGS {
+        if slice[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let start = i;
+        let mut has_escape = false;
+        while i < slice.len() && slice[i] != b'"' {
+            if slice[i] == b'\\' && i + 1 < slice.len() {
+                has_escape = true;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let end = i;
+        if i < slice.len() {
+            i += 1;
+        }
+        // Skip JSON object keys (immediately followed by `:`).
+        let mut after = i;
+        while after < slice.len() && slice[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        if slice.get(after) == Some(&b':') {
+            continue;
+        }
+        let raw = &slice[start..end];
+        if raw.len() < 3 || raw.len() > MAX_JSON_STR_LEN {
+            continue;
+        }
+        count += 1;
+        // Skip URLs and dense encrypted bot-telemetry blobs inside JSON values.
+        if raw.len() > 1024
+            || raw
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+            || raw
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+            || has_dense_telemetry_noise(raw)
+        {
+            continue;
+        }
+        let val: &[u8] = if has_escape {
+            unescaped.clear();
+            let mut k = 0;
+            while k < raw.len() {
+                if raw[k] == b'\\' && k + 1 < raw.len() {
+                    match raw[k + 1] {
+                        b'"' => unescaped.push(b'"'),
+                        b'\\' => unescaped.push(b'\\'),
+                        b'/' => unescaped.push(b'/'),
+                        b'n' => unescaped.push(b'\n'),
+                        b'r' => unescaped.push(b'\r'),
+                        b't' => unescaped.push(b'\t'),
+                        other => {
+                            unescaped.push(b'\\');
+                            unescaped.push(other);
+                        }
+                    }
+                    k += 2;
+                } else {
+                    unescaped.push(raw[k]);
+                    k += 1;
+                }
+            }
+            &unescaped
+        } else {
+            raw
+        };
+        let p = ByteProfile::of(val);
+        if maybe_matches(&p) {
+            evaluate_slice(val, "json_value", best);
+            if best.as_ref().is_some_and(|b| b.tier == Tier::High) {
+                return;
+            }
+        }
+    }
+}
+
 /// Detect shell command injection across bare, single-quoted breakout,
 /// double-quoted breakout, subshell, brace-expansion, and SSI contexts.
 pub fn detect(input: &[u8]) -> Option<Finding> {
@@ -1166,10 +1339,45 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
         check_ssi_exec(slice, &mut best);
     }
 
+    // 1b. PowerShell .NET reverse-shell / execution cradles (`New-Object Net.Sockets.TCPClient`,
+    //     `[text.encoding]::ASCII`, `[System.Convert]::FromBase64String`, `|Out-String`).
+    if profile.has(ByteClass::Dollar)
+        && profile.has(ByteClass::Paren)
+        && (contains_ci(slice, b"net.sockets.tcpclient")
+            || contains_ci(slice, b"text.encoding]::")
+            || (contains_ci(slice, b"out-string") && contains_ci(slice, b"2>&1"))
+            || (contains_ci(slice, b"frombase64string") && contains_ci(slice, b"iex")))
+    {
+        update_best(
+            &mut best,
+            Finding {
+                tier: Tier::High,
+                construct: "shell.powershell",
+                context: "powershell_cradle",
+                span: 0..slice.len(),
+            },
+        );
+        return best;
+    }
+
     // 2. Bare shell parse.
     evaluate_slice(slice, "bare", &mut best);
     if best.as_ref().is_some_and(|b| b.tier == Tier::High) {
         return best;
+    }
+
+    // 2b. JSON-embedded shell command values (`{"mtu":"; bash -c ..."}`, `{"param":["ping 127.0.0.1 | id"]}`).
+    // Raw JSON bodies hide shell separators inside POSIX double-quoted strings; extract
+    // JSON string values in a single bounded linear scan and evaluate each value directly.
+    let trimmed_start = slice.trim_ascii_start();
+    if matches!(trimmed_start.first(), Some(b'{' | b'['))
+        && profile.has(ByteClass::DoubleQuote)
+        && profile.has_any(SHELL_SEP_MASK)
+    {
+        scan_json_strings_for_shell(trimmed_start, &mut best);
+        if best.as_ref().is_some_and(|b| b.tier == Tier::High) {
+            return best;
+        }
     }
 
     // 3. Multi-context quote breakouts (`'; id`, `"; cat /etc/passwd`).

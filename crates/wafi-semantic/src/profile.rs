@@ -171,3 +171,30 @@ impl ByteProfile {
         )
     }
 }
+
+/// Fast check for raw binary payloads (PNG/JPEG/GZIP/PDF/ZIP or dense non-NUL
+/// control bytes such as compressed streams and raw protobuf). Excludes NUL
+/// from the density count so UTF-16 NUL-interleaved ASCII attacks are never skipped.
+pub(crate) fn is_likely_binary(input: &[u8], profile: &ByteProfile) -> bool {
+    if input.len() >= 4
+        && (input.starts_with(b"\x89PNG")
+            || input.starts_with(b"\xff\xd8\xff")
+            || input.starts_with(b"\x1f\x8b\x08")
+            || input.starts_with(b"PK\x03\x04")
+            || input.starts_with(b"%PDF-"))
+    {
+        return true;
+    }
+    if !profile.has(ByteClass::Control) {
+        return false;
+    }
+    let sample = &input[..input.len().min(512)];
+    if sample.len() < 32 {
+        return false;
+    }
+    let ctl = sample
+        .iter()
+        .filter(|&&b| (b > 0 && b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f)
+        .count();
+    ctl * 10 >= sample.len()
+}

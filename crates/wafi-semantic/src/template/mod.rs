@@ -51,11 +51,126 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
     if has_core_template_chars(profile) {
         return true;
     }
-    // ServiceNow Apache Commons Jelly XML directives (`<g:evaluate>`, `<g2:evaluate>`).
-    profile.len >= 12
-        && profile.has(ByteClass::Lt)
-        && profile.has(ByteClass::Colon)
+    // ServiceNow Apache Commons Jelly XML directives (`<g:evaluate>`, `<g2:evaluate>`)
+    // and inline PHP execution tags (`<?php ... ?>`, `<?= ... ?>`).
+    profile.has(ByteClass::Lt)
         && profile.has_alpha()
+        && ((profile.len >= 12 && profile.has(ByteClass::Colon))
+            || (profile.len >= 8 && profile.has(ByteClass::Question)))
+}
+
+/// Detect Server-Side Include directives (`<!--#set var=...-->`, `<!--#include virtual=...-->`,
+/// `<!--#echo var=...-->`, `<!--#printenv-->`, `<!--#exec cmd=...-->`).
+fn find_ssi_directive(slice: &[u8]) -> Option<Finding> {
+    let mut i = 0usize;
+    while i + 8 < slice.len() {
+        if slice[i..].starts_with(b"<!--#") {
+            let rest = &slice[i + 5..];
+            let end = rest
+                .windows(3)
+                .position(|w| w == b"-->")
+                .map(|r| i + 5 + r + 3);
+            let is_ssi_cmd = (rest.len() >= 4
+                && rest[..4].eq_ignore_ascii_case(b"exec")
+                && rest.get(4).is_some_and(u8::is_ascii_whitespace))
+                || (rest.len() >= 3
+                    && rest[..3].eq_ignore_ascii_case(b"set")
+                    && rest.get(3).is_some_and(u8::is_ascii_whitespace)
+                    && rest.windows(4).any(|w| w.eq_ignore_ascii_case(b"var=")))
+                || (rest.len() >= 7
+                    && rest[..7].eq_ignore_ascii_case(b"include")
+                    && rest.get(7).is_some_and(u8::is_ascii_whitespace)
+                    && (rest.windows(8).any(|w| w.eq_ignore_ascii_case(b"virtual="))
+                        || rest.windows(5).any(|w| w.eq_ignore_ascii_case(b"file="))))
+                || (rest.len() >= 4
+                    && rest[..4].eq_ignore_ascii_case(b"echo")
+                    && rest.get(4).is_some_and(u8::is_ascii_whitespace)
+                    && rest.windows(4).any(|w| w.eq_ignore_ascii_case(b"var=")))
+                || (rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"printenv"));
+            if is_ssi_cmd && let Some(end_pos) = end {
+                return Some(Finding {
+                    tier: Tier::High,
+                    construct: "template.ssi_directive",
+                    context: "ssi",
+                    span: i..end_pos,
+                });
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Detect inline PHP code execution tags (`<?php system(...); ?>`, `<?= md5(...); ?>`).
+fn find_php_tag(slice: &[u8]) -> Option<Finding> {
+    const PHP_SINKS: &[&[u8]] = &[
+        b"system(",
+        b"exec(",
+        b"shell_exec(",
+        b"passthru(",
+        b"proc_open(",
+        b"popen(",
+        b"eval(",
+        b"assert(",
+        b"phpinfo(",
+        b"md5(",
+        b"base64_decode(",
+        b"gethostbyname(",
+        b"file_get_contents(",
+        b"file_put_contents(",
+        b"readfile(",
+        b"echo ",
+        b"print(",
+        b"print ",
+        b"print_r(",
+        b"var_dump(",
+        b"die(",
+        b"exit(",
+        b"$_get[",
+        b"$_post[",
+        b"$_request[",
+    ];
+    let mut i = 0usize;
+    while i + 5 < slice.len() {
+        if slice[i] == b'<' && slice[i + 1] == b'?' {
+            let after = &slice[i + 2..];
+            let body_start = if after.len() >= 3
+                && after[..3].eq_ignore_ascii_case(b"php")
+                && after.get(3).is_some_and(|&b| b.is_ascii_whitespace())
+            {
+                Some(i + 5)
+            } else if after.first() == Some(&b'=') {
+                Some(i + 3)
+            } else {
+                None
+            };
+            if let Some(bs) = body_start {
+                let body_end = slice[bs..]
+                    .windows(2)
+                    .position(|w| w == b"?>")
+                    .map(|r| bs + r)
+                    .unwrap_or(slice.len());
+                let body = &slice[bs..body_end];
+                if PHP_SINKS
+                    .iter()
+                    .any(|s| body.windows(s.len()).any(|w| w.eq_ignore_ascii_case(s)))
+                {
+                    return Some(Finding {
+                        tier: Tier::High,
+                        construct: "template.php_tag",
+                        context: "php",
+                        span: i..(body_end + 2).min(slice.len()),
+                    });
+                }
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 /// Detect ServiceNow / Apache Commons Jelly `<g:evaluate ...>` or `<g2:evaluate ...>`
@@ -144,44 +259,83 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
         return Some(jelly);
     }
 
-    if !has_core_template_chars(profile) {
-        return None;
+    if profile.has(ByteClass::Lt)
+        && profile.has(ByteClass::Hash)
+        && let Some(ssi) = find_ssi_directive(slice)
+    {
+        return Some(ssi);
     }
 
-    let scan = lexer::extract_blocks(slice);
-
-    if scan.over_budget {
-        update_best(
-            &mut best,
-            Finding {
-                tier: Tier::Medium,
-                construct: "template.over_budget",
-                context: "template",
+    // Classic SSTI polyglot probe (`${{<%[%'"}}%\.`) and XWiki `{{groovy}}...{{/groovy}}` macros.
+    if profile.has(ByteClass::Brace) {
+        if profile.has(ByteClass::Dollar)
+            && profile.has(ByteClass::Lt)
+            && profile.has(ByteClass::Percent)
+            && slice.windows(7).any(|w| w == b"${{<%[%")
+        {
+            return Some(Finding {
+                tier: Tier::High,
+                construct: "template.probe",
+                context: "polyglot",
                 span: 0..slice.len(),
-            },
-        );
+            });
+        }
+        if slice
+            .windows(11)
+            .any(|w| w.eq_ignore_ascii_case(b"{{/groovy}}"))
+            || (slice
+                .windows(10)
+                .any(|w| w.eq_ignore_ascii_case(b"{{groovy}}"))
+                && profile.has(ByteClass::Paren))
+            || slice
+                .windows(11)
+                .any(|w| w.eq_ignore_ascii_case(b"{{/python}}"))
+        {
+            return Some(Finding {
+                tier: Tier::High,
+                construct: "template.directive_exec",
+                context: "xwiki",
+                span: 0..slice.len(),
+            });
+        }
     }
 
-    for block in &scan.blocks {
-        let body = &slice[block.body.clone()];
-        let verdict = match block.kind {
-            BlockKind::Expr { strong_delim } => {
-                parser::analyze_expr(body, strong_delim, block.engine)
-            }
-            BlockKind::Directive => parser::analyze_directive(body, block.engine),
-        };
-        if let Some(tier) = verdict.best_tier {
+    if has_core_template_chars(profile) {
+        let scan = lexer::extract_blocks(slice);
+
+        if scan.over_budget {
             update_best(
                 &mut best,
                 Finding {
-                    tier,
-                    construct: verdict.construct,
-                    context: block.engine,
-                    span: block.span.clone(),
+                    tier: Tier::Medium,
+                    construct: "template.over_budget",
+                    context: "template",
+                    span: 0..slice.len(),
                 },
             );
-            if tier == Tier::High {
-                break;
+        }
+
+        for block in &scan.blocks {
+            let body = &slice[block.body.clone()];
+            let verdict = match block.kind {
+                BlockKind::Expr { strong_delim } => {
+                    parser::analyze_expr(body, strong_delim, block.engine)
+                }
+                BlockKind::Directive => parser::analyze_directive(body, block.engine),
+            };
+            if let Some(tier) = verdict.best_tier {
+                update_best(
+                    &mut best,
+                    Finding {
+                        tier,
+                        construct: verdict.construct,
+                        context: block.engine,
+                        span: block.span.clone(),
+                    },
+                );
+                if tier == Tier::High {
+                    break;
+                }
             }
         }
     }
@@ -210,6 +364,16 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 },
             );
         }
+    }
+
+    // Inline PHP execution tags (`<?php system(...); ?>`, `<?= md5(...); ?>`) as fallback
+    // so Smarty/Twig blocks embedding PHP keep their primary `template.gadget_chain` attribution.
+    if best.as_ref().is_none_or(|b| b.tier < Tier::High)
+        && profile.has(ByteClass::Lt)
+        && profile.has(ByteClass::Question)
+        && let Some(php) = find_php_tag(slice)
+    {
+        update_best(&mut best, php);
     }
 
     best

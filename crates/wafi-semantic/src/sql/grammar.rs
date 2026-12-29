@@ -14,9 +14,16 @@ pub(super) struct Seen {
     pub boolean: bool,
     pub comparison: bool,
     pub constant_comparison: bool,
+    /// True when the only constant comparison saw an unterminated prose-like
+    /// string tail (e.g. JS error `Unexpected token '<';url:...`).
+    pub unterminated_prose_cmp: bool,
     /// `OR 1`, `OR true`: a condition that is true by itself.
     pub true_condition: bool,
     pub union_select: bool,
+    /// True when `UNION SELECT` included genuine SQL projection/clause structure
+    /// (literal, `*`, variable, function/parens, comma list, operator, or `FROM`),
+    /// rather than a lone bare prose word.
+    pub union_sql_item: bool,
     pub stacked: bool,
     pub dangerous: bool,
     pub file_write: bool,
@@ -205,6 +212,8 @@ struct Walk<'a> {
     steps: u32,
     in_select: bool,
     in_list: bool,
+    in_union: bool,
+    aliased: bool,
     union_pending: bool,
     after_boolean: bool,
     compare_pending: bool,
@@ -232,6 +241,10 @@ impl<'a> Walk<'a> {
     }
 
     fn operand(&mut self, operand: Operand<'a>) {
+        self.operand_with_meta(operand, false);
+    }
+
+    fn operand_with_meta(&mut self, operand: Operand<'a>, unterminated_prose: bool) {
         if self.compare_pending {
             self.compare_pending = false;
             self.seen.comparison = true;
@@ -240,16 +253,31 @@ impl<'a> Walk<'a> {
                 (Some(Operand::Column(_)) | None, _) | (_, Operand::Column(_)) => false,
                 _ => true,
             };
-            self.seen.constant_comparison |= constant;
+            if constant {
+                if !self.seen.constant_comparison {
+                    self.seen.unterminated_prose_cmp = unterminated_prose;
+                } else if !unterminated_prose {
+                    self.seen.unterminated_prose_cmp = false;
+                }
+                self.seen.constant_comparison = true;
+            }
+        }
+        if self.in_union && matches!(operand, Operand::Value | Operand::Text) {
+            self.seen.union_sql_item = true;
         }
         self.lhs = Some(operand);
         self.operand_due = false;
+        self.aliased = false;
         self.seen.union_select |= std::mem::take(&mut self.union_pending);
     }
 
     fn operator(&mut self) {
         self.seen.operator = true;
+        if self.in_union {
+            self.seen.union_sql_item = true;
+        }
         self.operand_due = true;
+        self.aliased = false;
         self.true_pending = false;
         self.steps += 1;
     }
@@ -280,9 +308,28 @@ impl<'a> Walk<'a> {
                 self.seen.order_by_position |= self.seen.order_by;
                 self.operand(Operand::Value);
             }
-            Kind::Str { .. } => self.operand(Operand::Text),
-            Kind::Variable | Kind::Name => self.operand(Operand::Column(text)),
+            Kind::Str { terminated } => {
+                let unterminated_prose = !terminated && {
+                    let body = text.get(1..).unwrap_or(&[]);
+                    (body.len() > 8
+                        && matches!(
+                            body[0],
+                            b';' | b',' | b'.' | b':' | b')' | b']' | b' ' | b'\t'
+                        ))
+                        || (body.len() > 24 && body.contains(&b' '))
+                };
+                self.operand_with_meta(Operand::Text, unterminated_prose);
+            }
+            Kind::Variable | Kind::Name => {
+                if self.in_union {
+                    self.seen.union_sql_item = true;
+                }
+                self.operand(Operand::Column(text));
+            }
             Kind::Open => {
+                if self.in_union {
+                    self.seen.union_sql_item = true;
+                }
                 self.depth += 1;
                 self.after_open = true;
                 self.after_boolean = after_boolean;
@@ -353,10 +400,14 @@ impl<'a> Walk<'a> {
                     return Err(Stop::Invalid);
                 };
                 self.seen.function = true;
+                if self.in_union {
+                    self.seen.union_sql_item = true;
+                }
                 self.seen.dangerous |= is_one_of(name, DANGEROUS_FUNCTIONS);
                 self.true_pending = false;
                 self.depth += 1;
                 self.operand_due = true;
+                self.aliased = false;
                 self.after_open = true;
                 self.steps += 1;
             }
@@ -373,20 +424,29 @@ impl<'a> Walk<'a> {
                 self.lhs = None;
             }
             Kind::Comma if self.depth > 0 || self.in_select || self.in_list => {
+                if self.in_union {
+                    self.seen.union_sql_item = true;
+                }
                 self.operand_due = true;
+                self.aliased = false;
             }
             // Value list preceding a closing paren: `1,2) AND ...`, `0,1) AS T UNION SELECT ...`.
             Kind::Comma if self.depth == 0 && self.steps == 0 => {
                 self.in_list = true;
                 self.operand_due = true;
+                self.aliased = false;
             }
             // A column list the application left open: `1,(select ..)`.
             Kind::Comma if self.opens_subquery() => {
                 self.in_list = true;
                 self.operand_due = true;
+                self.aliased = false;
                 self.steps += 1;
             }
-            Kind::Dot => self.operand_due = true,
+            Kind::Dot => {
+                self.operand_due = true;
+                self.aliased = false;
+            }
             Kind::Cast => match self.next()? {
                 Some(t) if t.kind == Kind::Word => {}
                 _ => return Err(Stop::Invalid),
@@ -426,20 +486,47 @@ impl<'a> Walk<'a> {
             Some(Keyword::Compare) => self.compare(),
             Some(Keyword::Arithmetic) => self.operator(),
             Some(Keyword::Union) => return self.union(),
-            Some(Keyword::From | Keyword::Clause) => {
+            Some(Keyword::From) => {
                 self.commit_true();
+                if self.in_union {
+                    self.seen.union_sql_item = true;
+                }
+                self.in_select = false;
+                self.in_list = false;
+                self.aliased = false;
+                self.operand_due = true;
+                self.steps += 1;
+            }
+            Some(Keyword::Clause) => {
+                self.commit_true();
+                if self.in_union {
+                    self.seen.union_sql_item = true;
+                }
+                if !text.eq_ignore_ascii_case(b"as") {
+                    self.in_select = false;
+                    self.in_list = false;
+                }
+                self.aliased = false;
                 self.operand_due = true;
                 self.steps += 1;
             }
             Some(Keyword::Order | Keyword::Group) => {
                 self.expect(Keyword::By)?;
                 self.commit_true();
+                if self.in_union {
+                    self.seen.union_sql_item = true;
+                }
                 self.seen.order_by = true;
+                self.in_select = false;
                 self.in_list = true;
+                self.aliased = false;
                 self.operand_due = true;
                 self.steps += 1;
             }
             Some(Keyword::Into) => {
+                if self.in_union {
+                    self.seen.union_sql_item = true;
+                }
                 if let Some(next) = self.next()? {
                     if self.word(next) == Some(Keyword::Outfile) {
                         self.seen.file_write = true;
@@ -447,6 +534,8 @@ impl<'a> Walk<'a> {
                         return Err(Stop::Invalid);
                     }
                 }
+                self.in_select = false;
+                self.aliased = false;
                 self.operand_due = true;
                 self.steps += 1;
             }
@@ -462,8 +551,10 @@ impl<'a> Walk<'a> {
             Some(Keyword::Statement(
                 s @ (Statement::Exec | Statement::Declare | Statement::Shutdown),
             )) if self.quoted => return self.statement_after(Keyword::Statement(s)),
-            // An alias in a select list or a sort key.
-            _ if self.in_select || self.in_list => {}
+            // At most one implicit alias in a select list or a sort key (or after FROM table).
+            _ if (self.in_select || self.in_list) && !self.aliased => {
+                self.aliased = true;
+            }
             _ => return Err(Stop::Invalid),
         }
         Ok(())
@@ -515,7 +606,9 @@ impl<'a> Walk<'a> {
         }
         self.commit_true();
         self.union_pending = true;
+        self.in_union = true;
         self.in_select = true;
+        self.aliased = false;
         self.operand_due = true;
         self.steps += 1;
         Ok(())
@@ -790,6 +883,8 @@ pub(super) fn walk(input: &[u8], start: usize, backslash: bool, before: Before) 
         steps: 0,
         in_select: false,
         in_list: false,
+        in_union: false,
+        aliased: false,
         union_pending: false,
         after_boolean: false,
         compare_pending: false,

@@ -212,7 +212,14 @@ fn judge_redis_argv(
                 },
             );
         }
-        b"SCRIPT" if argv.len() >= 3 && argv[1].eq_ignore_ascii_case(b"LOAD") => {
+        b"SCRIPT"
+            if argv.len() == 3
+                && argv[1].eq_ignore_ascii_case(b"LOAD")
+                && (from_resp
+                    || argv[1] == b"LOAD"
+                    || argv[2].contains(&b'(')
+                    || argv[2].contains(&b' ')) =>
+        {
             update_best(
                 best,
                 Finding {

@@ -9,13 +9,37 @@ use crate::{Analyser, Finding, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
 
-/// Fast prefilter: URLs need `:` + `/` (`http://`, `file:/`) or `//`.
+/// Standard public out-of-band application security testing (OAST) callback domains
+/// used by Burp Collaborator, ProjectDiscovery Interactsh, DNSLog, Ceye, and Canarytokens.
+const DEFAULT_OAST_DOMAINS: &[&[u8]] = &[
+    b"oastify.com",
+    b"burpcollaborator.net",
+    b"oast.pro",
+    b"oast.live",
+    b"oast.site",
+    b"oast.online",
+    b"oast.fun",
+    b"oast.me",
+    b"interact.sh",
+    b"interactsh.com",
+    b"dnslog.cn",
+    b"ceye.io",
+    b"canarytokens.com",
+    b"oast.example.invalid",
+];
+
+/// Fast prefilter: URLs need `:` + `/` (`http://`, `file:/`) or `//`,
+/// OR a bare hostname (`Dot` + alpha, len >= 7) that may be an OAST callback domain.
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
     if profile.len < 6 {
         return false;
     }
-    profile.has(ByteClass::Slash)
+    if profile.has(ByteClass::Slash)
         && (profile.has(ByteClass::Colon) || profile.has(ByteClass::Dot) || profile.has_alpha())
+    {
+        return true;
+    }
+    profile.len >= 7 && profile.has(ByteClass::Dot) && profile.has_alpha()
 }
 
 pub struct SsrfAnalyser;
@@ -331,11 +355,14 @@ fn classify_hostname(host: &[u8]) -> Option<(Tier, &'static str)> {
     }
     // Loopback hostnames (including wildcard loopback DNS services).
     if trimmed.eq_ignore_ascii_case(b"localhost")
+        || trimmed.eq_ignore_ascii_case(b"localhost.localdomain")
         || trimmed.eq_ignore_ascii_case(b"ip6-localhost")
         || trimmed.eq_ignore_ascii_case(b"ip6-loopback")
         || trimmed.eq_ignore_ascii_case(b"localtest.me")
         || trimmed.eq_ignore_ascii_case(b"lvh.me")
         || (trimmed.len() > 10 && trimmed[trimmed.len() - 10..].eq_ignore_ascii_case(b".localhost"))
+        || (trimmed.len() > 22
+            && trimmed[trimmed.len() - 22..].eq_ignore_ascii_case(b".localhost.localdomain"))
         || (trimmed.len() > 13
             && trimmed[trimmed.len() - 13..].eq_ignore_ascii_case(b".localtest.me"))
         || (trimmed.len() > 7 && trimmed[trimmed.len() - 7..].eq_ignore_ascii_case(b".lvh.me"))
@@ -361,6 +388,11 @@ fn classify_hostname(host: &[u8]) -> Option<(Tier, &'static str)> {
             }
         }
     }
+    // DNS-rebinding services (`1u.ms`, `rbndr.us`) and hostnames whose leading 4 labels
+    // are a high-signal loopback/metadata IPv4 (`127.0.0.1.evil.com`, `169.254.169.254.evil.com`).
+    if let Some(hit) = classify_embedded_ipv4_or_rebind(trimmed) {
+        return Some(hit);
+    }
     // IPv4 in any spelling.
     if let Some(v4) = parse_ipv4_any_spelling(trimmed) {
         return classify_ipv4(v4);
@@ -368,9 +400,72 @@ fn classify_hostname(host: &[u8]) -> Option<(Tier, &'static str)> {
     None
 }
 
+/// Detect hostnames starting with a loopback/metadata IPv4 (`127.0.0.1.<domain>`,
+/// `169.254.169.254.<domain>`) or DNS-rebinding services (`*.1u.ms`, `*.rbndr.us`).
+fn classify_embedded_ipv4_or_rebind(trimmed: &[u8]) -> Option<(Tier, &'static str)> {
+    // 1. Leading 4 dot-separated labels forming a Tier::High loopback/metadata IPv4.
+    if trimmed[0].is_ascii_digit() {
+        let mut dots = [0usize; 4];
+        let mut dcount = 0usize;
+        for (idx, &b) in trimmed.iter().enumerate() {
+            if b == b'.' {
+                if dcount < 4 {
+                    dots[dcount] = idx;
+                }
+                dcount += 1;
+                if dcount == 4 {
+                    break;
+                }
+            }
+        }
+        if dcount == 4
+            && let Some(v4) = parse_ipv4_any_spelling(&trimmed[..dots[3]])
+            && let Some((Tier::High, construct)) = classify_ipv4(v4)
+        {
+            return Some((Tier::High, construct));
+        }
+    }
+    // 2. Known DNS-rebinding services (`*.1u.ms`, `*.rbndr.us`) or explicit `-rebind-` hosts.
+    let is_rebind_host = (trimmed.len() > 6
+        && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(b".1u.ms"))
+        || (trimmed.len() > 9 && trimmed[trimmed.len() - 9..].eq_ignore_ascii_case(b".rbndr.us"))
+        || trimmed
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"-rebind-"));
+    if is_rebind_host {
+        if trimmed
+            .windows(15)
+            .any(|w| w == b"169.254.169.254" || w == b"169-254-169-254" || w == b"169.254-169.254")
+        {
+            return Some((Tier::High, "ssrf.cloud_metadata"));
+        }
+        if trimmed
+            .windows(9)
+            .any(|w| w == b"127.0.0.1" || w == b"127-0-0-1")
+            || trimmed
+                .windows(7)
+                .any(|w| w == b"0.0.0.0" || w == b"0-0-0-0")
+            || (trimmed.len() > 9
+                && trimmed[trimmed.len() - 9..].eq_ignore_ascii_case(b".rbndr.us"))
+        {
+            return Some((Tier::High, "ssrf.loopback"));
+        }
+    }
+    None
+}
+
 /// Extract host from an authority slice (handling `userinfo@host:port`,
-/// backslash confusion `a\@host`, bracketed `[ipv6]:port`, and unbracketed IPv6).
+/// NUL-byte truncation `127.0.0.1%00.evil.com`, bracketed `[ipv6]:port`, and unbracketed IPv6).
 fn extract_host(authority: &[u8]) -> &[u8] {
+    // Truncate at NUL byte or `%00` (classic authority parser differential).
+    let authority = match authority.iter().position(|&b| b == 0) {
+        Some(p) => &authority[..p],
+        None => authority,
+    };
+    let authority = match authority.windows(3).position(|w| w == b"%00") {
+        Some(p) => &authority[..p],
+        None => authority,
+    };
     // Take part after the last `@` (standard authority host).
     let after_at = match authority.iter().rposition(|&b| b == b'@') {
         Some(p) => &authority[p + 1..],
@@ -398,6 +493,15 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
     }
 }
 
+#[inline]
+fn matches_domain_suffix(trimmed: &[u8], dom: &[u8]) -> bool {
+    !dom.is_empty()
+        && (trimmed.eq_ignore_ascii_case(dom)
+            || (trimmed.len() > dom.len()
+                && trimmed[trimmed.len() - dom.len() - 1] == b'.'
+                && trimmed[trimmed.len() - dom.len()..].eq_ignore_ascii_case(dom)))
+}
+
 fn classify_hostname_with_oast(
     host: &[u8],
     oast_domains: &[String],
@@ -405,24 +509,183 @@ fn classify_hostname_with_oast(
     if let Some(hit) = classify_hostname(host) {
         return Some(hit);
     }
-    if oast_domains.is_empty() {
-        return None;
-    }
     let trimmed = host.strip_suffix(b".").unwrap_or(host);
     if trimmed.is_empty() {
         return None;
     }
+    if DEFAULT_OAST_DOMAINS
+        .iter()
+        .any(|d| matches_domain_suffix(trimmed, d))
+    {
+        return Some((Tier::High, "ssrf.oast_domain"));
+    }
     for dom in oast_domains {
-        let dom_bytes = dom.as_bytes();
-        if dom_bytes.is_empty() {
+        if matches_domain_suffix(trimmed, dom.as_bytes()) {
+            return Some((Tier::High, "ssrf.oast_domain"));
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_host_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')
+}
+
+/// Single-pass bounded scan for bare/header/JSON OAST callback domains (e.g.
+/// `X-Forwarded-For: abc.oastify.com`, `{"url":"oast.example.invalid/..."}`,
+/// `/\\oast.example.invalid/`). Pivots on `.` bytes in one linear pass so benign
+/// values incur near-zero CPU overhead.
+fn find_bare_oast_domain(slice: &[u8], oast_domains: &[String]) -> Option<Finding> {
+    let make_finding = |dot_pos: usize, left_len: usize, right_len: usize| -> Option<Finding> {
+        let dom_start = dot_pos - left_len;
+        let dom_end = dot_pos + right_len;
+        let left_ok =
+            dom_start == 0 || !is_host_char(slice[dom_start - 1]) || slice[dom_start - 1] == b'.';
+        let right_ok = dom_end == slice.len() || !is_host_char(slice[dom_end]);
+        if !left_ok || !right_ok {
+            return None;
+        }
+        let mut start = dom_start;
+        while start > 0 && is_host_char(slice[start - 1]) {
+            start -= 1;
+        }
+        Some(Finding {
+            tier: Tier::High,
+            construct: "ssrf.oast_domain",
+            context: "oast_host",
+            span: start..dom_end,
+        })
+    };
+
+    // Single pass over `.` positions for all built-in OAST domains.
+    for (i, &b) in slice.iter().enumerate() {
+        if b != b'.' || i < 4 || i + 3 > slice.len() {
             continue;
         }
-        if trimmed.eq_ignore_ascii_case(dom_bytes)
-            || (trimmed.len() > dom_bytes.len()
-                && trimmed[trimmed.len() - dom_bytes.len() - 1] == b'.'
-                && trimmed[trimmed.len() - dom_bytes.len()..].eq_ignore_ascii_case(dom_bytes))
-        {
-            return Some((Tier::High, "ssrf.oast_domain"));
+        let tail = &slice[i..];
+        match slice[i - 1] | 0x20 {
+            b't' => {
+                if slice[i - 4..i].eq_ignore_ascii_case(b"oast") {
+                    for sfx in [
+                        b".pro".as_slice(),
+                        b".live",
+                        b".site",
+                        b".online",
+                        b".fun",
+                        b".me",
+                        b".example.invalid",
+                    ] {
+                        if tail.len() >= sfx.len()
+                            && tail[..sfx.len()].eq_ignore_ascii_case(sfx)
+                            && let Some(f) = make_finding(i, 4, sfx.len())
+                        {
+                            return Some(f);
+                        }
+                    }
+                } else if i >= 8
+                    && slice[i - 8..i].eq_ignore_ascii_case(b"interact")
+                    && tail.len() >= 3
+                    && tail[..3].eq_ignore_ascii_case(b".sh")
+                    && let Some(f) = make_finding(i, 8, 3)
+                {
+                    return Some(f);
+                }
+            }
+            b'y' => {
+                if i >= 7
+                    && slice[i - 7..i].eq_ignore_ascii_case(b"oastify")
+                    && tail.len() >= 4
+                    && tail[..4].eq_ignore_ascii_case(b".com")
+                    && let Some(f) = make_finding(i, 7, 4)
+                {
+                    return Some(f);
+                }
+            }
+            b'r' => {
+                if i >= 16
+                    && slice[i - 16..i].eq_ignore_ascii_case(b"burpcollaborator")
+                    && tail.len() >= 4
+                    && tail[..4].eq_ignore_ascii_case(b".net")
+                    && let Some(f) = make_finding(i, 16, 4)
+                {
+                    return Some(f);
+                }
+            }
+            b'h' => {
+                if i >= 10
+                    && slice[i - 10..i].eq_ignore_ascii_case(b"interactsh")
+                    && tail.len() >= 4
+                    && tail[..4].eq_ignore_ascii_case(b".com")
+                    && let Some(f) = make_finding(i, 10, 4)
+                {
+                    return Some(f);
+                }
+            }
+            b'g' => {
+                if i >= 6
+                    && slice[i - 6..i].eq_ignore_ascii_case(b"dnslog")
+                    && tail.len() >= 3
+                    && tail[..3].eq_ignore_ascii_case(b".cn")
+                    && let Some(f) = make_finding(i, 6, 3)
+                {
+                    return Some(f);
+                }
+            }
+            b'e' => {
+                if slice[i - 4..i].eq_ignore_ascii_case(b"ceye")
+                    && tail.len() >= 3
+                    && tail[..3].eq_ignore_ascii_case(b".io")
+                    && let Some(f) = make_finding(i, 4, 3)
+                {
+                    return Some(f);
+                }
+            }
+            b's' => {
+                if i >= 12
+                    && slice[i - 12..i].eq_ignore_ascii_case(b"canarytokens")
+                    && tail.len() >= 4
+                    && tail[..4].eq_ignore_ascii_case(b".com")
+                    && let Some(f) = make_finding(i, 12, 4)
+                {
+                    return Some(f);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Optional user-configured custom OAST domains.
+    for dom in oast_domains {
+        let dom_bytes = dom.as_bytes();
+        if dom_bytes.len() < 2 || slice.len() < dom_bytes.len() {
+            continue;
+        }
+        let d0 = dom_bytes[0].to_ascii_lowercase();
+        let d1 = dom_bytes[1].to_ascii_lowercase();
+        let mut i = 0usize;
+        while i + dom_bytes.len() <= slice.len() {
+            if slice[i].to_ascii_lowercase() == d0
+                && slice[i + 1].to_ascii_lowercase() == d1
+                && slice[i..i + dom_bytes.len()].eq_ignore_ascii_case(dom_bytes)
+            {
+                let left_ok = i == 0 || !is_host_char(slice[i - 1]) || slice[i - 1] == b'.';
+                let end = i + dom_bytes.len();
+                let right_ok = end == slice.len() || !is_host_char(slice[end]);
+                if left_ok && right_ok {
+                    let mut start = i;
+                    while start > 0 && is_host_char(slice[start - 1]) {
+                        start -= 1;
+                    }
+                    return Some(Finding {
+                        tier: Tier::High,
+                        construct: "ssrf.oast_domain",
+                        context: "oast_host",
+                        span: start..end,
+                    });
+                }
+            }
+            i += 1;
         }
     }
     None
@@ -710,6 +973,17 @@ pub fn detect_with_profile_and_oast(
         return None;
     }
     let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
+
+    // Fast path when no `/` is present: only a bare OAST callback hostname can match.
+    // Runs before `is_csp_policy` so non-URL fields skip CSP checks completely, and skips
+    // oversized non-URL blobs (bare headers/params are compact).
+    if !profile.has(ByteClass::Slash) {
+        if slice.len() > 1024 {
+            return None;
+        }
+        return find_bare_oast_domain(slice, oast_domains);
+    }
+
     if is_csp_policy(slice) {
         return None;
     }
@@ -749,6 +1023,15 @@ pub fn detect_with_profile_and_oast(
         } else {
             i += 1;
         }
+    }
+
+    // Check bare / schemeless OAST domains embedded in paths, headers, or JSON (`/\oast.example.invalid/`).
+    if profile.has(ByteClass::Dot)
+        && slice.len() <= 8192
+        && best.as_ref().is_none_or(|b| b.tier < Tier::High)
+        && let Some(oast) = find_bare_oast_domain(slice, oast_domains)
+    {
+        update_best(&mut best, oast);
     }
 
     best

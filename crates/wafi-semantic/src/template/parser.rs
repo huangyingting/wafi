@@ -263,9 +263,11 @@ pub(crate) fn analyze_directive(body: &[u8], engine: &'static str) -> ExprVerdic
                 }
             }
             "jinja_stmt" => {
-                // `{% import ... %}`, `{% from ... import ... %}`, `{% set x = ... %}`
+                // `{% import ... %}`, `{% from ... import ... %}`, `{% set x = ... %}`, Django `{% debug %}`
                 if kw.eq_ignore_ascii_case(b"import") || kw.eq_ignore_ascii_case(b"from") {
                     verdict.record(Tier::High, "template.directive_exec");
+                } else if kw.eq_ignore_ascii_case(b"debug") && tokens.len() == 1 {
+                    verdict.record(Tier::Medium, "template.probe");
                 }
                 let inner = analyze_expr(body, true, engine);
                 if let Some(t) = inner.best_tier {
@@ -273,12 +275,23 @@ pub(crate) fn analyze_directive(body: &[u8], engine: &'static str) -> ExprVerdic
                 }
             }
             "velocity" => {
-                // `#set($x = ...)` — judge inner expression; if reflection/exec found, elevate to directive_exec.
+                // `#set($x = ...)` — judge inner expression; if reflection/exec found, elevate to directive_exec;
+                // also recognize `#set($x = 7*7)` arithmetic probes on the RHS of `=`.
                 let inner = analyze_expr(body, true, engine);
                 if inner.best_tier == Some(Tier::High) {
                     verdict.record(Tier::High, "template.gadget_chain");
                 } else if kw.eq_ignore_ascii_case(b"evaluate") {
                     verdict.record(Tier::High, "template.directive_exec");
+                } else if kw.eq_ignore_ascii_case(b"set")
+                    && let Some(eq_idx) = tokens.iter().position(|t| t.kind == ExprTokKind::Assign)
+                {
+                    let mut rhs = &tokens[eq_idx + 1..];
+                    while rhs.last().is_some_and(|t| t.kind == ExprTokKind::RParen) {
+                        rhs = &rhs[..rhs.len() - 1];
+                    }
+                    if is_arithmetic_probe(rhs) {
+                        verdict.record(Tier::Medium, "template.probe");
+                    }
                 }
             }
             "erb" | "razor_code" | "smarty_php" => {
@@ -714,6 +727,12 @@ impl ChainState {
             verdict.record(Tier::High, "template.gadget_chain");
         }
         if self.prev.eq_ignore_ascii_case(b"app") && prop.eq_ignore_ascii_case(b"request") {
+            verdict.record(Tier::High, "template.gadget_chain");
+        }
+        // Django/Flask secret-key extraction (`request.user.groups...SECRET_KEY`, `signer.key`).
+        if prop.eq_ignore_ascii_case(b"secret_key")
+            || (self.prev.eq_ignore_ascii_case(b"signer") && prop.eq_ignore_ascii_case(b"key"))
+        {
             verdict.record(Tier::High, "template.gadget_chain");
         }
         // `.class.base` / `.class.mro`

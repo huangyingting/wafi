@@ -44,6 +44,8 @@ pub(crate) struct CommandNode<'a> {
     pub span: Range<usize>,
     /// True if followed by an explicit shell separator (`;`, `|`, `&&`, `||`, `&`, `\n`) or `)` / `}`.
     pub has_trailing_sep: bool,
+    /// True if a `Grouped` command was immediately preceded by an explicit shell separator (`;{id}`).
+    pub preceded_by_sep: bool,
     /// True if any token in this command had an unclosed quote.
     pub has_unclosed_quote: bool,
 }
@@ -132,6 +134,8 @@ fn parse_tokens<'a>(
     out: &mut ParsedShell<'a>,
 ) {
     let mut rel = init_rel;
+    let mut immediate_sep = false;
+    let mut group_after_sep = false;
     let mut cur: Option<CommandNode<'a>> = None;
     let mut i = 0usize;
 
@@ -159,6 +163,11 @@ fn parse_tokens<'a>(
         match &tok.kind {
             TokKind::Sep(sep) => {
                 flush(&mut cur, true, out);
+                immediate_sep = matches!(
+                    sep,
+                    SepKind::Semi | SepKind::Pipe | SepKind::And | SepKind::Or
+                );
+                group_after_sep = false;
                 rel = if matches!(init_rel, CmdRelation::Subshell { .. }) {
                     init_rel
                 } else {
@@ -168,6 +177,8 @@ fn parse_tokens<'a>(
             }
             TokKind::LParen | TokKind::LBrace => {
                 flush(&mut cur, false, out);
+                group_after_sep = immediate_sep;
+                immediate_sep = false;
                 rel = if matches!(init_rel, CmdRelation::Subshell { .. }) {
                     init_rel
                 } else {
@@ -176,6 +187,8 @@ fn parse_tokens<'a>(
                 i += 1;
             }
             TokKind::RParen | TokKind::RBrace => {
+                immediate_sep = false;
+                group_after_sep = false;
                 // Attach any immediately following redirection `(cat /etc/passwd)>out` to the
                 // grouped command before flushing!
                 let mut attached = false;
@@ -216,6 +229,7 @@ fn parse_tokens<'a>(
                     env_assigns: Vec::new(),
                     span: abs_span,
                     has_trailing_sep: false,
+                    preceded_by_sep: false,
                     has_unclosed_quote: words.iter().any(|w| w.unclosed_quote),
                 };
                 // Attach any following redirections (`{cat,/etc/passwd}>/tmp/x`).
@@ -264,6 +278,7 @@ fn parse_tokens<'a>(
                     env_assigns: Vec::new(),
                     span: abs_span.clone(),
                     has_trailing_sep: false,
+                    preceded_by_sep: group_after_sep,
                     has_unclosed_quote: false,
                 });
                 node.span.end = abs_span.end;
@@ -279,6 +294,7 @@ fn parse_tokens<'a>(
                 }
             }
             TokKind::Word(w) => {
+                immediate_sep = false;
                 let node = cur.get_or_insert_with(|| CommandNode {
                     relation: rel,
                     argv: Vec::new(),
@@ -286,6 +302,7 @@ fn parse_tokens<'a>(
                     env_assigns: Vec::new(),
                     span: abs_span.clone(),
                     has_trailing_sep: false,
+                    preceded_by_sep: group_after_sep,
                     has_unclosed_quote: false,
                 });
                 node.span.end = abs_span.end;

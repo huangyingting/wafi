@@ -476,6 +476,13 @@ fn map_confusable_cp(cp: u32) -> Option<u8> {
         0xff01..=0xff5e => Some((cp - 0xfee0) as u8),
         0x2215 => Some(b'/'),
         0x2216 => Some(b'\\'),
+        // IDNA / WHATWG URL dot confusables (`。`, `｡`).
+        0x3002 | 0xff61 => Some(b'.'),
+        // Circled Latin letters and digits (`ⓛⓞⓒⓐⓛⓗⓞⓢⓣ`, `①②⑦`).
+        0x24b6..=0x24cf => Some(b'A' + (cp - 0x24b6) as u8),
+        0x24d0..=0x24e9 => Some(b'a' + (cp - 0x24d0) as u8),
+        0x2460..=0x2468 => Some(b'1' + (cp - 0x2460) as u8),
+        0x24ea => Some(b'0'),
         _ => None,
     }
 }
@@ -557,21 +564,15 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
                     i += 3;
                     continue;
                 }
-            } else if b0 == 0xef && (b1 == 0xbc || b1 == 0xbd) && (b2 & 0xc0) == 0x80 {
-                let cp = ((0x0fu32) << 12) | ((b1 as u32 & 0x3f) << 6) | (b2 as u32 & 0x3f);
+            } else if matches!(b0, 0xe2 | 0xe3 | 0xef) && (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80
+            {
+                let cp =
+                    ((b0 as u32 & 0x0f) << 12) | ((b1 as u32 & 0x3f) << 6) | (b2 as u32 & 0x3f);
                 if let Some(ch) = map_confusable_cp(cp) {
                     ensure_out(&mut out, input, i).push(ch);
                     i += 3;
                     continue;
                 }
-            } else if [b0, b1, b2] == [0xe2, 0x88, 0x95] {
-                ensure_out(&mut out, input, i).push(b'/');
-                i += 3;
-                continue;
-            } else if [b0, b1, b2] == [0xe2, 0x88, 0x96] {
-                ensure_out(&mut out, input, i).push(b'\\');
-                i += 3;
-                continue;
             }
         }
         if has_bs && b == b'\\' && i + 1 < input.len() {

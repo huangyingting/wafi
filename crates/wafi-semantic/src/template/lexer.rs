@@ -85,6 +85,8 @@ fn find_bytes_bounded(haystack: &[u8], needle: &[u8], budget: &mut usize) -> Opt
 
 /// Find closing delimiter respecting quoted strings inside template blocks,
 /// consuming from the shared per-input `budget` so unclosed delimiters stay O(n).
+/// Handles JSON-escaped quotes (`\"...\"`) symmetrically so JSON-wrapped
+/// templates (`{"x":"{{\";\".join(...)}}"}`) never desynchronize quote tracking.
 fn find_close_quote_aware(
     src: &[u8],
     start: usize,
@@ -92,24 +94,34 @@ fn find_close_quote_aware(
     budget: &mut usize,
 ) -> Option<usize> {
     let mut i = start;
-    let mut in_quote: Option<u8> = None;
+    let mut in_quote: Option<(u8, bool)> = None;
     let close0 = close[0];
     while i + close.len() <= src.len() && *budget > 0 {
         *budget -= 1;
         let b = src[i];
-        if let Some(q) = in_quote {
+        if let Some((q, json_escaped)) = in_quote {
+            if json_escaped && b == b'\\' && i + 1 < src.len() && src[i + 1] == q {
+                in_quote = None;
+                i += 2;
+                continue;
+            }
             if b == b'\\' && i + 1 < src.len() {
                 i += 2;
                 continue;
             }
-            if b == q {
+            if !json_escaped && b == q {
                 in_quote = None;
             }
             i += 1;
             continue;
         }
+        if b == b'\\' && i + 1 < src.len() && (src[i + 1] == b'"' || src[i + 1] == b'\'') {
+            in_quote = Some((src[i + 1], true));
+            i += 2;
+            continue;
+        }
         if b == b'\'' || b == b'"' {
-            in_quote = Some(b);
+            in_quote = Some((b, false));
             i += 1;
             continue;
         }
@@ -623,6 +635,29 @@ pub(crate) fn lex_expr(expr: &[u8]) -> Vec<ExprTok> {
         let b = expr[i];
         if b.is_ascii_whitespace() {
             i += 1;
+            continue;
+        }
+        // JSON-escaped quoted string literal (`\"...\"`) inside JSON-embedded templates.
+        if b == b'\\' && i + 1 < expr.len() && expr[i + 1] == b'"' {
+            i += 2;
+            let start = i;
+            while i < expr.len() {
+                if expr[i] == b'\\' && i + 1 < expr.len() {
+                    if expr[i + 1] == b'"' {
+                        break;
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            let decoded = decode_template_string(&expr[start..i]);
+            if i + 1 < expr.len() && expr[i] == b'\\' && expr[i + 1] == b'"' {
+                i += 2;
+            }
+            raw_tokens.push(ExprTok {
+                kind: ExprTokKind::String(decoded),
+            });
             continue;
         }
         // Quoted string literal (`'...'` or `"..."`)
