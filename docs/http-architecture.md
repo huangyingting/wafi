@@ -133,7 +133,8 @@ with a response channel:
   with INTERNAL_ERROR; before, its task died and the stream was never
   answered.
 - The chunk semaphore of a streamed response, and the queued-chunk counter
-  of a streamed request body, are made only for those.
+  of a streamed request body, are made only for those; a response's first
+  chunk waits in the stream state itself, not in a queue it allocates.
 
 Header blocks are decoded without a copy per string
 (`hpack::Decoder::decode_fields_shared`): a plain literal is a slice of the
@@ -150,6 +151,7 @@ a time, callgrind on the build VM, three runs each):
 | before (b6a9f3c) | 57.0 | 81,654–82,088 |
 | streams in the connection's task | 53.0 | 75,786–76,517 |
 | and header strings sliced, not copied | 33.0 | 73,775–74,975 |
+| and a response's first chunk held inline | 32.0 | 74,472–74,624 |
 
 (The benchmark's client sends its 11 fields as literals never indexed; a
 browser indexes most of them, so it saves fewer copies there.)

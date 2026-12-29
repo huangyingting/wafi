@@ -691,7 +691,7 @@ struct StreamState {
     recv_body_dropped: bool,
     pending_head: Option<ResponseHead>,
     headers_sent: bool,
-    pending_data: VecDeque<(Bytes, bool)>, // (chunk, releases_permit)
+    pending_data: ChunkQueue,
     pending_trailers: Option<HeaderMap>,
     body_finished: bool,
     queued_for_write: bool,
@@ -700,6 +700,46 @@ struct StreamState {
     send_sem: Option<Arc<Semaphore>>,
     /// The slot of the stream's driver while it runs (`Connection::drivers`).
     driver: Option<usize>,
+}
+
+/// A stream's response chunks waiting to be framed, each with whether it
+/// releases a permit. The first is held inline: a response of one chunk
+/// (most) allocates no queue.
+#[derive(Default)]
+struct ChunkQueue {
+    /// `None` only when the queue is empty.
+    first: Option<(Bytes, bool)>,
+    rest: VecDeque<(Bytes, bool)>,
+}
+
+impl ChunkQueue {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    #[inline]
+    fn push_back(&mut self, chunk: (Bytes, bool)) {
+        if self.first.is_none() {
+            self.first = Some(chunk);
+        } else {
+            self.rest.push_back(chunk);
+        }
+    }
+
+    #[inline]
+    fn push_front(&mut self, chunk: (Bytes, bool)) {
+        if let Some(old) = self.first.replace(chunk) {
+            self.rest.push_front(old);
+        }
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<(Bytes, bool)> {
+        let chunk = self.first.take();
+        self.first = self.rest.pop_front();
+        chunk
+    }
 }
 
 impl StreamState {
@@ -2297,7 +2337,7 @@ where
                 recv_body_dropped: false,
                 pending_head: None,
                 headers_sent: false,
-                pending_data: VecDeque::new(),
+                pending_data: ChunkQueue::default(),
                 pending_trailers: None,
                 body_finished: false,
                 queued_for_write: false,
