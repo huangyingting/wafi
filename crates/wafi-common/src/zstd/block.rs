@@ -195,11 +195,11 @@ fn literals(src: &[u8], state: &mut FrameState, block_max: usize) -> Result<usiz
                 }
                 body
             };
-            let table = state.huffman.as_ref().expect("set above");
+            let table = state.huffman.as_mut().expect("set above");
             let mut lits = std::mem::take(&mut state.literals);
             let res = table.decode(streams, size, four, &mut lits);
             state.literals = lits;
-            res?;
+            state.table_work = state.table_work.saturating_add(res?);
             Ok(header + csize)
         }
     }
