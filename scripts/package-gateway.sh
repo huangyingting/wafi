@@ -4,9 +4,11 @@
 # rules, systemd unit, installer and example configuration.
 #
 #   scripts/package-gateway.sh        ->  dist/wafi-gateway-<version>-linux-x86_64.tar.gz
-#   PGO=1 scripts/package-gateway.sh  ->  wafi-gateway built with profile-guided
-#       optimisation (scripts/build/pgo.sh, docs/performance-tuning.md §27);
-#       needs the CRS regression corpus (scripts/crs-conformance.sh fetches it)
+#       wafi-gateway built with profile-guided optimisation (scripts/build/pgo.sh;
+#       8-27% less CPU a request, docs/performance-tuning.md §27, owner's rule:
+#       measured gains only); needs the CRS regression corpus
+#       (scripts/crs-conformance.sh fetches it)
+#   PGO=0 scripts/package-gateway.sh  ->  without it (a quicker build, not a release)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,7 +23,7 @@ docker run --rm \
   -w /src -e CARGO_TARGET_DIR=/target rust:1-alpine \
   sh -c "apk add --no-cache musl-dev cmake make perl g++ clang >/dev/null \
          && cargo build --release --locked -p wafi-gateway -p wafi-edge \
-         && if [ '${PGO:-0}' = 1 ]; then apk add --no-cache bash python3 py3-yaml curl openssl >/dev/null \
+         && if [ '${PGO:-1}' = 1 ]; then apk add --no-cache bash python3 py3-yaml curl openssl >/dev/null \
               && scripts/build/pgo.sh /target/release/wafi-gateway /target/pgo; fi \
          && chown -R $(id -u):$(id -g) /target"
 

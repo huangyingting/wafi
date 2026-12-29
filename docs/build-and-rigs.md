@@ -98,7 +98,7 @@ Cron (the development machine):
 profile-guided optimisation (performance-tuning.md §27: 8–26% less user CPU
 per request on Intel, AMD and Cobalt); `BOLT=1` adds BOLT (`llvm-bolt`,
 `merge-fdata`: Ubuntu's `bolt-20` package, named by `LLVM_BOLT` and
-`MERGE_FDATA`). Release packages: `PGO=1 scripts/package-gateway.sh`.
+`MERGE_FDATA`). Release packages are built with PGO by default (`scripts/package-gateway.sh`; `PGO=0` for a quick build that is not a release).
 
 - It runs where the binary will run: the instrumented binary is trained by
   `scripts/build/pgo-train.sh` on that machine, so an aarch64 build trains

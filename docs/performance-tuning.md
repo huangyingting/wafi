@@ -1162,7 +1162,7 @@ BOLT keeps the original text beside the rewritten one. It stays opt-in
 (`BOLT=1`): Alpine, where the static release is built, has no `llvm-bolt`
 package.
 
-**The static (musl) release** (`PGO=1 scripts/package-gateway.sh`;
+**The static (musl) release** (`scripts/package-gateway.sh`, PGO by default since 2026-12-29;
 `PGO_TARGET=x86_64-unknown-linux-musl` on the build VM), Intel, user µs per
 request, base → PGO: plain 7.31 → 6.38 (−13%), tls 9.04 → 7.42 (−18%), h2
 9.39 → 8.63 (−8%), WAF GET 70.9 → 58.4 (−18%), form 76.0 → 56.4 (−26%), JSON
@@ -1182,3 +1182,9 @@ run; 11 minutes in all for musl PGO, against one release build.
 own training, which `pgo-train.sh` can do once it takes the binary's
 configuration); BOLT for the release (an `llvm-bolt` outside the Alpine
 container); an aarch64 release package (train on an Arm machine).
+
+**Adopted** (2026-12-29): release packages are built with PGO by default
+(`PGO=0` skips it: a quick build, not a release). The gain is measured on
+every family and mode above, verdicts are identical, and PGO changes no
+instruction set: the binary runs on every CPU the plain one did. BOLT stays
+opt-in until the release build has an `llvm-bolt`.
