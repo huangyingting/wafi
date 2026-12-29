@@ -9,6 +9,7 @@
 use super::traits::{Operator, OperatorResult};
 use crate::error::{Error, Result};
 use crate::libinjection;
+use wafi_semantic::context::{ContentKind, FieldContext, Surface};
 use wafi_semantic::{Config, Engine, Language, LanguageSet, Tier};
 
 /// What an operator does with an inspection that found nothing but hit a
@@ -270,6 +271,10 @@ impl Operator for SemanticLanguageOperator {
 pub struct DetectSemanticOperator {
     engine: Engine,
     incomplete: IncompletePolicy,
+    /// The business content of the inspected values (`kind=`, #166).
+    content_kind: ContentKind,
+    /// Legacy umbrella spellings in `langs=` (#164), noticed at load.
+    legacy_spellings: Vec<String>,
 }
 
 impl DetectSemanticOperator {
@@ -280,6 +285,10 @@ impl DetectSemanticOperator {
         let mut explicit_langs: Option<LanguageSet> = None;
         let mut excluded_langs = LanguageSet::EMPTY;
         let mut incomplete = IncompletePolicy::Structural;
+        let mut content_kind = ContentKind::Plain;
+        // Legacy umbrella spellings and the languages named outright (#164).
+        let mut legacy: Vec<(String, LanguageSet)> = Vec::new();
+        let mut named = LanguageSet::EMPTY;
 
         for token in argument.split_whitespace() {
             if let Some(tier) = Tier::parse(token) {
@@ -298,6 +307,12 @@ impl DetectSemanticOperator {
                 config.fail_closed_over_budget = false;
             } else if let Some(policy) = token.strip_prefix("incomplete=") {
                 incomplete = parse_incomplete_policy("detectSemantic", policy)?;
+            } else if let Some(kind) = token.strip_prefix("kind=") {
+                content_kind = ContentKind::parse(kind).ok_or_else(|| Error::Config {
+                    message: format!(
+                        "invalid @detectSemantic kind '{kind}': expected plain, url, richtext, code or querydsl"
+                    ),
+                })?;
             } else if let Some(domains) = token.strip_prefix("oast=") {
                 config = config.with_ssrf_oast_domains(domains.split(','));
             } else if let Some(list) = token.strip_prefix("langs=") {
@@ -315,10 +330,15 @@ impl DetectSemanticOperator {
                     } else if item.eq_ignore_ascii_case("all") {
                         *explicit_langs.get_or_insert(LanguageSet::EMPTY) = LanguageSet::ALL;
                     } else {
-                        let (langs, _legacy) =
+                        let (langs, is_legacy) =
                             Language::parse_compat(item).ok_or_else(|| Error::Config {
                                 message: format!("invalid @detectSemantic language '{item}'"),
                             })?;
+                        if is_legacy {
+                            legacy.push((item.to_string(), langs));
+                        } else {
+                            named = named.union(langs);
+                        }
                         let set = explicit_langs.get_or_insert(LanguageSet::EMPTY);
                         *set = set.union(langs);
                     }
@@ -329,7 +349,12 @@ impl DetectSemanticOperator {
                             .to_string(),
                     });
                 }
-            } else if let Some((langs, _legacy)) = Language::parse_compat(token) {
+            } else if let Some((langs, is_legacy)) = Language::parse_compat(token) {
+                if is_legacy {
+                    legacy.push((token.to_string(), langs));
+                } else {
+                    named = named.union(langs);
+                }
                 let set = explicit_langs.get_or_insert(LanguageSet::EMPTY);
                 *set = set.union(langs);
             } else {
@@ -351,18 +376,75 @@ impl DetectSemanticOperator {
             });
         }
         config.languages = final_langs;
+        // A spelling is noticed unless the rule also names or excludes the
+        // sibling language it now brings in.
+        let legacy_spellings: Vec<String> = legacy
+            .iter()
+            .filter(|(item, langs)| {
+                let own = Language::parse(item).map_or(LanguageSet::EMPTY, LanguageSet::single);
+                langs
+                    .iter()
+                    .any(|l| !own.contains(l) && !named.contains(l) && !excluded_langs.contains(l))
+            })
+            .map(|(item, langs)| legacy_spelling_notice(item, *langs))
+            .collect();
+        for notice in &legacy_spellings {
+            tracing::warn!(argument = %argument, "@detectSemantic: {notice}");
+        }
 
         Ok(Self {
             engine: Engine::new(config),
             incomplete,
+            content_kind,
+            legacy_spellings,
         })
     }
+}
+
+impl DetectSemanticOperator {
+    /// The load-time notices for legacy `langs=` spellings (#164), also
+    /// logged as warnings when the rule loads.
+    pub fn legacy_spellings(&self) -> &[String] {
+        &self.legacy_spellings
+    }
+
+    fn inspect(&self, bytes: &[u8]) -> wafi_semantic::InspectionReport {
+        if self.content_kind == ContentKind::Plain {
+            self.engine.inspect(bytes)
+        } else {
+            self.engine.inspect_field(&self.field_context(), bytes)
+        }
+    }
+
+    fn field_context(&self) -> FieldContext<'static> {
+        FieldContext::new(Surface::Unknown).with_content_kind(self.content_kind)
+    }
+}
+
+/// The load-time notice for a legacy umbrella spelling (#164): since v2.5 the
+/// name covers two languages, and a rule meant for only the first should
+/// exclude the second (`langs=nosql,!deser`) or name it (`langs=nosql`
+/// becomes `langs=nosql,deser` to keep today's meaning).
+fn legacy_spelling_notice(item: &str, langs: LanguageSet) -> String {
+    let names: Vec<&str> = langs.iter().map(Language::as_str).collect();
+    let added: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| !n.eq_ignore_ascii_case(item.trim()))
+        .collect();
+    format!(
+        "legacy language spelling '{item}' also inspects {}; write langs={} to keep this, \
+         or langs={item},!{} to inspect '{item}' alone",
+        added.join(","),
+        names.join(","),
+        added.join(",!"),
+    )
 }
 
 impl Operator for DetectSemanticOperator {
     fn execute(&self, value: &str) -> OperatorResult {
         let bytes = crate::bytes::request_bytes(value);
-        let report = self.engine.inspect(&bytes);
+        let report = self.inspect(&bytes);
         match report.best {
             Some(detailed) => OperatorResult::matched_with_captures(
                 detailed.finding.construct.to_string(),
@@ -388,7 +470,12 @@ impl Operator for DetectSemanticOperator {
     fn execute_for_rule(&self, value: &str, negated: bool) -> OperatorResult {
         if negated && self.incomplete == IncompletePolicy::Pass {
             let bytes = crate::bytes::request_bytes(value);
-            return match self.engine.detect(&bytes) {
+            let best = if self.content_kind == ContentKind::Plain {
+                self.engine.detect(&bytes)
+            } else {
+                self.engine.detect_field(&self.field_context(), &bytes)
+            };
+            return match best {
                 Some(detailed) => OperatorResult::matched(detailed.finding.construct.to_string()),
                 None => OperatorResult::no_match(),
             };
@@ -569,6 +656,52 @@ mod tests {
                 assert!(!DetectXssOperator.execute(&with(template, byte)).matched);
             }
         }
+    }
+
+    /// #164: a legacy umbrella spelling in `langs=` still expands, and is
+    /// noticed at load; the new names and an explicit exclusion are not.
+    #[test]
+    fn detect_semantic_legacy_spelling_notice() {
+        let op = DetectSemanticOperator::new("medium langs=nosql,sql").unwrap();
+        assert_eq!(
+            op.legacy_spellings(),
+            [
+                "legacy language spelling 'nosql' also inspects deser; write \
+              langs=nosql,deser to keep this, or langs=nosql,!deser to inspect 'nosql' alone"
+            ]
+        );
+        assert!(op.engine.config().languages.contains(Language::Deser));
+        let bare = DetectSemanticOperator::new("template").unwrap();
+        assert_eq!(bare.legacy_spellings().len(), 1);
+        assert!(bare.legacy_spellings()[0].contains("also inspects code"));
+        for quiet in ["langs=nosql,deser", "langs=sql,deser,ldap", "medium decode"] {
+            let op = DetectSemanticOperator::new(quiet).unwrap();
+            assert!(op.legacy_spellings().is_empty(), "{quiet}");
+        }
+    }
+
+    /// #166: `kind=` declares the business content of the values a rule
+    /// inspects; the field policies of `ContentKind` then apply.
+    #[test]
+    fn detect_semantic_content_kind() {
+        let handler = "<a href=\"https://example.com\" onclick=\"track('x')\">link</a>";
+        let plain = DetectSemanticOperator::new("medium decode").unwrap();
+        assert!(plain.execute(handler).matched);
+        let rich = DetectSemanticOperator::new("medium decode kind=richtext").unwrap();
+        assert!(!rich.execute(handler).matched);
+        assert!(!rich.execute_for_rule(handler, true).matched);
+        assert!(
+            rich.execute("<img src=x onerror=alert(document.cookie)>")
+                .matched
+        );
+        let code = DetectSemanticOperator::new("kind=code").unwrap();
+        assert!(!code.execute("cat /var/log/syslog | grep error").matched);
+        assert!(plain.execute("cat /var/log/syslog | grep error").matched);
+        let url = DetectSemanticOperator::new("kind=url").unwrap();
+        assert!(url.execute("127.0.0.1:6379").matched);
+        assert!(!plain.execute("127.0.0.1:6379").matched);
+        assert!(DetectSemanticOperator::new("kind=query_dsl").is_ok());
+        assert!(DetectSemanticOperator::new("kind=html").is_err());
     }
 
     /// #158: a value whose inspection hit a budget and found nothing passes by

@@ -1069,9 +1069,22 @@ fn detect_normalized(
             || embedded_unix_target
             || contains_ci(canon, b"web-inf/web.xml"))
     {
+        // A file API opens the whole value: words after the path
+        // (`/etc/nginx/nginx.conf is where ...`, #166) name another file,
+        // unless a NUL or an encoding cuts or hides them.
+        let prose_after_path = parent_segments == 0
+            && !had_nul
+            && !had_encoded_path_char
+            && path
+                .iter()
+                .any(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
         return (
             Some(Finding {
-                tier: Tier::High,
+                tier: if prose_after_path {
+                    Tier::Medium
+                } else {
+                    Tier::High
+                },
                 construct: "path.sensitive_file",
                 context: "path",
                 span: 0..slice.len(),

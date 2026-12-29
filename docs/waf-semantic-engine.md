@@ -37,10 +37,11 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
   - Phase 2: `xss` (`@detectXSS2`: HTML5 tokenizer with monotonic O(N) caches, Alpine/htmx/Vue/Angular directives, `<noscript>`/`<svg><style>` mXSS, shared ECMAScript parser `js.rs` with tail-window budget coverage), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell / argument injection; a POSIX command counts only if its line parses as `sh`, `shell/posix.rs`)
   - Phase 3: `template` (`@detectSSTI`: Jinja2/Twig/Freemarker/ERB/Velocity/Thymeleaf/Smarty/Razor/Handlebars/HFS/XWiki/Jelly/Pug), `nosql` (`@detectNoSQL`: MongoDB JSON/JS/`$where` + Redis RESP/inline/Lua), `ssrf` (`@detectSSRF`: WHATWG slash/IP spellings, K8s internal services, cloud metadata, OAST, strict per-directive W3C CSP check), `xml` (`@detectXXE`: XXE/DTD/XInclude/XSLT/Billion Laughs + W3C/Apple plist DTD allowlist)
   - Phase 4 (#164): `deser` (`@detectDeser`: Java `rO0ABX`/raw/hex with `Low` unknown-stream clue, Fastjson/Jackson `@type` & arrays, XStream/`XMLDecoder`, PHP `serialize`, Python `pickle`, .NET `$type`/`BinaryFormatter`, Ruby `Marshal`/YAML, `node-serialize`, YAML alias bombs, Prototype Pollution), `ldap` (`@detectLDAP`: RFC 4515/4526 filters + standalone distinction), `xpath` (`@detectXPath`: XPath 1.0/2.0 breakouts vs standalone queries), `code` (`@detectCode`: PHP/Python/Node.js/Java/Ruby code exec, JSP/ASP.NET & SSI directives)
-- **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [fail_open_budget] [incomplete=pass|structural|match] [oast=...] [langs=...]`)**:
+- **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [fail_open_budget] [incomplete=pass|structural|match] [oast=...] [langs=...] [kind=plain|url|richtext|code|querydsl]`)**:
   orchestrates bounded decoding, single-pass `ByteProfile` reuse, containment-first
   attribution (`DETECT_ORDER`), `InspectionReport` (`best`, `findings`, `incomplete`),
-  transitional legacy `langs=` expansion with `!lang` exclusion, surface/RFC-header-aware
+  transitional legacy `langs=` expansion with `!lang` exclusion (a load-time warning names
+  each legacy spelling whose sibling the rule does not name), surface/RFC-header-aware
   `detect_field` (`ContentKind::Plain`/`Url`/`RichText`/`Code`/`QueryDsl`), and
   deterministic cross-surface HPP `detect_request` (`context.rs`).
 - **Response-side leakage, DLP & L2 correlation (`response.rs`, `@detectResponseLeak [tier] [pii] [max_bytes=N]`, #147)**:
@@ -587,6 +588,75 @@ synthetic blob per rule, and the attacks each rule must keep).
   construct end with `}}`, as PHP requires (telemetry `{${ziR(` does not).
   Dev: attacks +92 (Medium+ 151,613 -> 151,705), no new benign finding.
   Tests: `framework_directive_rows`, `php_complex_syntax_call`.
+
+### `'-'`: the implicit-cast fragment stays Low (#162)
+
+`'-'`, `'+'`, `'*'` and the like close the application's string, apply
+one arithmetic operator and reopen it: MySQL casts the strings to numbers,
+which changes the query only together with more SQL. Alone it is Low
+`sql.implicit_cast_fragment`. Dev, records with this construct and no
+Medium finding, that is what Medium would add (`semantic_eval` with
+decode, 2026-12-29):
+
+| Slice | Would turn Medium+ | Of which the value is at most 8 / 64 bytes |
+| --- | ---: | ---: |
+| `attacks_in_scope` (176,660) | 747 (+0.42 pp recall) | 1 / 276 |
+| `benign_hard` (272,340) | 68 (+16% on 419) | 0 / 0 |
+| `benign_full` (876,585) | 119 (+7% on 1,631) | 3 / 3 |
+
+The benign ones are JavaScript in long values (`/") { answersCookie`), so
+Medium would raise the false-positive rate, and short values like `'-'`
+itself are almost absent from Dev attacks (1 request). It stays Low. A
+narrower Medium (the fragment is the whole value) would gain at most the
+276 short attacks; it needs the SQL contexts to report where the fragment
+starts and ends, which they do not yet.
+
+### Business content: `kind=` and the expected tiers (#166)
+
+Some values are attacks in one field and the field's purpose in another:
+`{"$gt":18}` at a login is an attack, in a query API it is the API. The
+engine cannot tell from the value, so a rule declares what the fields it
+inspects hold, with `kind=` on `@detectSemantic` (`ContentKind`,
+`context.rs`); the rule's variables choose the fields, per path with
+`chain` or a location block:
+
+```
+SecRule ARGS:description|ARGS:body "@detectSemantic medium decode kind=richtext" ...
+SecRule ARGS:snippet "@detectSemantic medium decode kind=code" ...
+SecRule REQUEST_URI "@beginsWith /api/search" "chain,..."
+    SecRule ARGS:filter "@detectSemantic medium decode kind=querydsl" ...
+SecRule ARGS:webhook_url "@detectSemantic medium decode kind=url" ...
+```
+
+- `plain` (default): no policy.
+- `url`: also bare `host:port` loopback and internal targets (`127.0.0.1:6379`).
+- `richtext`: editor content; embeds (`xss.dangerous_tag`) and `on*`
+  handlers that only call page code (`track('x')`) drop to Low; a handler
+  with a dangerous call or sink stays High.
+- `code`: tickets, docs, snippets; every finding is at most Low (logged).
+- `querydsl`: Mongo operators and standalone LDAP/XPath queries drop to
+  Low; `$where`, code execution and the other languages stay.
+
+The rows of #166 in a form field, by tier (Low is logged, not blocked, by
+the default rules; `tests/review_rows.rs` `business_context_rows_expected_tiers`,
+`robustness.rs` for the rest):
+
+| Value | `plain` | Declared kind |
+| --- | --- | --- |
+| ``Run `rm -rf node_modules && npm install` and try again.`` | Medium | `code`: Low |
+| `What does ' OR 1=1 -- mean in SQL injection?` | High | `code`: Low |
+| `cat /var/log/syslog \| grep error` | High: a pipeline reading a system log | `code`: Low; `richtext`: High |
+| `x = 1; y = 2; echo $x` | Medium: `echo`/`printf` with no redirection only print (a probe) | `code`: Low |
+| `/etc/nginx/nginx.conf is where the config lives` | Medium: words after the path name another file | `code`: Low |
+| `{"filter":{"age":{"$gt":18}},...}`, `{"name":{"$regex":...}}` | High | `querydsl`: Low |
+| `(&(objectClass=user)(cn=John))`, `//div[@class='item']/a[...]` | Medium (`*_standalone`) | `querydsl`: Low |
+| `redirect_uri=http://127.0.0.1:8400/` | High: the bytes of an SSRF probe | `code`: Low; an OAuth endpoint excludes the field |
+| `<a href=... onclick="track('x')">` | High | `richtext`: Low; with `fetch(...document.cookie)`: High |
+| YouTube `<iframe>` | Medium | `richtext`: Low |
+
+`echo` as a probe also gave detection: Dev attacks gained 2,059 requests
+(`;echo <random> <random>` canaries, nuclei and WAMM), which v2.5 did not
+detect at any tier because their arguments are not paths or flags.
 
 ## How it is measured
 

@@ -1537,6 +1537,20 @@ fn judge_command(
                     );
                     return;
                 }
+                // `echo`/`printf` with no redirection only print: a probe
+                // (`;echo $x`), not a change (#166).
+                if matches!(cmd, b"echo" | b"printf") && !has_redir && !has_sensitive_arg {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: if local_noise { Tier::Low } else { Tier::Medium },
+                            construct: "shell.command_fragment",
+                            context,
+                            span: node.span.clone(),
+                        },
+                    );
+                    return;
+                }
                 // `; sleep 10`, `| dir c:/`, `; ls -la`, `& net user a b /add`, `; echo test > /tmp/x`
                 let is_win_net_subcmd = cmd == b"net"
                     && args.first().is_some_and(|a| {

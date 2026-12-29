@@ -575,6 +575,10 @@ fn is_tag_name_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b':' || b == b'_'
 }
 
+/// `Finding::context` of an `on*` handler that only calls page code, with
+/// no dangerous call or sink.
+pub(crate) const HANDLER_PAGE_CALL: &str = "handler_page_call";
+
 /// HTML5 attribute names may hold any byte but space, `/`, `>`, `=` and
 /// quotes; this keeps the ones real markup uses, including the `@` and `.`
 /// of framework directives (`@click.prevent`).
@@ -1231,7 +1235,14 @@ fn scan_html(
                             Finding {
                                 tier,
                                 construct: "xss.event_handler",
-                                context,
+                                // A handler calling page code with no
+                                // dangerous call or sink (`track('x')`):
+                                // rich-text policy tells it apart (#166).
+                                context: if js_res.is_breakout_executable() {
+                                    context
+                                } else {
+                                    HANDLER_PAGE_CALL
+                                },
                                 span: tag_start..i.min(input.len()),
                             },
                         );

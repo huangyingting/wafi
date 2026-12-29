@@ -48,6 +48,21 @@ pub enum ContentKind {
     QueryDsl,
 }
 
+impl ContentKind {
+    /// Parse a rule spelling: `plain`, `url`, `richtext` (`rich_text`),
+    /// `code`, `querydsl` (`query_dsl`); case-insensitive.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plain" => Some(Self::Plain),
+            "url" => Some(Self::Url),
+            "richtext" | "rich_text" => Some(Self::RichText),
+            "code" => Some(Self::Code),
+            "querydsl" | "query_dsl" => Some(Self::QueryDsl),
+            _ => None,
+        }
+    }
+}
+
 /// Metadata describing a single inspected request field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldContext<'a> {
@@ -314,7 +329,12 @@ fn apply_content_kind_policy(
             detail.finding.tier = Tier::Low;
         }
         ContentKind::RichText => {
-            if detail.finding.construct == "xss.dangerous_tag" {
+            // Editor content carries embeds and tracking handlers; a handler
+            // with a dangerous call or sink stays.
+            if detail.finding.construct == "xss.dangerous_tag"
+                || (detail.finding.construct == "xss.event_handler"
+                    && detail.finding.context == crate::xss::HANDLER_PAGE_CALL)
+            {
                 detail.finding.tier = Tier::Low;
             }
         }
