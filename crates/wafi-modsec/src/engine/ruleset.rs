@@ -448,6 +448,21 @@ fn cacheable_verdict(rule: &CompiledRule) -> bool {
                 | Le
                 | DetectSqli
                 | DetectXss
+                | DetectSqli2
+                | DetectXss2
+                | DetectLookup
+                | DetectPath
+                | DetectRce
+                | DetectSsti
+                | DetectNosql
+                | DetectSsrf
+                | DetectXxe
+                | DetectDeser
+                | DetectLdap
+                | DetectXpath
+                | DetectCode
+                | DetectSemantic
+                | DetectResponseLeak
                 | ValidateUrlEncoding
                 | ValidateUtf8Encoding
                 | ValidateByteRange

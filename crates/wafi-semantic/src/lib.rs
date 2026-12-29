@@ -1,0 +1,809 @@
+//! Semantic detection: does a value, placed where an application might put
+//! it, form a working attack in that language? (`docs/waf-semantic-engine.md`)
+//!
+//! Pipeline per inspected value:
+//! `value -> 1 decode (bounded) -> 2 guess (byte profile) -> 3 analyse (per language) -> 4 judge -> finding`
+//!
+//! Pure and I/O-free: byte slices in, findings out. Every analyser and decoder
+//! is linear in its input, iterative (no unbounded recursion), and budgeted.
+#![forbid(unsafe_code)]
+
+pub mod code;
+pub mod context;
+pub mod decode;
+pub mod deser;
+pub(crate) mod js;
+pub mod ldap;
+pub mod lookup;
+pub mod nosql;
+pub mod path;
+pub mod profile;
+pub mod response;
+pub mod shell;
+pub mod sql;
+pub mod ssrf;
+pub mod template;
+pub mod xml;
+pub mod xpath;
+pub mod xss;
+
+use decode::{DecodeConfig, DecodeStep, Variant};
+use profile::ByteProfile;
+
+/// How sure and how dangerous a finding is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Tier {
+    /// Suspicious tokens only.
+    Low,
+    /// A valid injection fragment.
+    Medium,
+    /// A complete, dangerous construct.
+    High,
+}
+
+impl Tier {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Target attack language / analyser family (13 dedicated languages, #164).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Language {
+    Sql = 0,
+    Lookup = 1,
+    Path = 2,
+    Xss = 3,
+    Shell = 4,
+    Template = 5,
+    NoSql = 6,
+    Ssrf = 7,
+    Xml = 8,
+    Deser = 9,
+    Ldap = 10,
+    XPath = 11,
+    Code = 12,
+}
+
+impl Language {
+    pub const ALL: [Language; 13] = [
+        Language::Sql,
+        Language::Lookup,
+        Language::Path,
+        Language::Xss,
+        Language::Shell,
+        Language::Template,
+        Language::NoSql,
+        Language::Ssrf,
+        Language::Xml,
+        Language::Deser,
+        Language::Ldap,
+        Language::XPath,
+        Language::Code,
+    ];
+
+    pub const PHASE1: [Language; 3] = [Language::Sql, Language::Lookup, Language::Path];
+    pub const PHASE2: [Language; 2] = [Language::Xss, Language::Shell];
+    pub const PHASE3: [Language; 4] = [
+        Language::Template,
+        Language::NoSql,
+        Language::Ssrf,
+        Language::Xml,
+    ];
+    pub const PHASE4: [Language; 4] = [
+        Language::Deser,
+        Language::Ldap,
+        Language::XPath,
+        Language::Code,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sql => "sql",
+            Self::Lookup => "lookup",
+            Self::Path => "path",
+            Self::Xss => "xss",
+            Self::Shell => "shell",
+            Self::Template => "template",
+            Self::NoSql => "nosql",
+            Self::Ssrf => "ssrf",
+            Self::Xml => "xml",
+            Self::Deser => "deser",
+            Self::Ldap => "ldap",
+            Self::XPath => "xpath",
+            Self::Code => "code",
+        }
+    }
+
+    /// Parse a language name or common WAF alias (case-insensitive).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sql" | "sqli" => Some(Self::Sql),
+            "lookup" | "log4j" | "el" | "spel" | "ognl" => Some(Self::Lookup),
+            "path" | "lfi" | "traversal" => Some(Self::Path),
+            "xss" | "html" | "js" => Some(Self::Xss),
+            "shell" | "rce" | "cmd" | "cmdi" => Some(Self::Shell),
+            "template" | "ssti" => Some(Self::Template),
+            "nosql" | "mongo" | "mongodb" => Some(Self::NoSql),
+            "ssrf" | "url" => Some(Self::Ssrf),
+            "xml" | "xxe" => Some(Self::Xml),
+            "deser" | "deserialization" | "deserialize" | "proto" => Some(Self::Deser),
+            "ldap" | "ldapi" => Some(Self::Ldap),
+            "xpath" | "xpathi" => Some(Self::XPath),
+            "code" | "codei" | "php" => Some(Self::Code),
+            _ => None,
+        }
+    }
+
+    /// Transitional parser for rule configurations (#164): legacy umbrella names
+    /// (`nosql`, `lookup`, `xml`, `template`) expand to include their split-out
+    /// Phase 4 sibling (`Deser`, `Ldap`, `XPath`, `Code`) and return `used_legacy = true`.
+    pub fn parse_compat(s: &str) -> Option<(LanguageSet, bool)> {
+        let lang = Self::parse(s)?;
+        match lang {
+            Self::NoSql => Some((LanguageSet::single(Self::NoSql).with(Self::Deser), true)),
+            Self::Lookup => Some((LanguageSet::single(Self::Lookup).with(Self::Ldap), true)),
+            Self::Xml => Some((LanguageSet::single(Self::Xml).with(Self::XPath), true)),
+            Self::Template => Some((LanguageSet::single(Self::Template).with(Self::Code), true)),
+            other => Some((LanguageSet::single(other), false)),
+        }
+    }
+
+    #[inline]
+    const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+}
+
+/// Bitset of enabled [`Language`] analysers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LanguageSet(u16);
+
+impl LanguageSet {
+    pub const EMPTY: Self = Self(0);
+    pub const PHASE1: Self =
+        Self(Language::Sql.bit() | Language::Lookup.bit() | Language::Path.bit());
+    pub const PHASE2: Self = Self(Language::Xss.bit() | Language::Shell.bit());
+    pub const PHASE3: Self = Self(
+        Language::Template.bit()
+            | Language::NoSql.bit()
+            | Language::Ssrf.bit()
+            | Language::Xml.bit(),
+    );
+    pub const PHASE4: Self = Self(
+        Language::Deser.bit() | Language::Ldap.bit() | Language::XPath.bit() | Language::Code.bit(),
+    );
+    pub const ALL: Self = Self(Self::PHASE1.0 | Self::PHASE2.0 | Self::PHASE3.0 | Self::PHASE4.0);
+
+    #[inline]
+    pub const fn single(lang: Language) -> Self {
+        Self(lang.bit())
+    }
+
+    #[inline]
+    pub const fn with(self, lang: Language) -> Self {
+        Self(self.0 | lang.bit())
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn without(self, lang: Language) -> Self {
+        Self(self.0 & !lang.bit())
+    }
+
+    #[inline]
+    pub const fn contains(self, lang: Language) -> bool {
+        (self.0 & lang.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = Language> {
+        Language::ALL
+            .into_iter()
+            .filter(move |&lang| self.contains(lang))
+    }
+}
+
+impl Default for LanguageSet {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// What a single language analyser found in one value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub tier: Tier,
+    /// Stable name of the construct, such as `sql.union_select`.
+    pub construct: &'static str,
+    /// Where the value was assumed to be spliced, such as `single_quoted`.
+    pub context: &'static str,
+    /// The bytes of the input (or decoded variant) that hold the injected part.
+    pub span: std::ops::Range<usize>,
+}
+
+impl Finding {
+    /// Whether this finding is a fail-closed budget exhaustion report.
+    pub fn is_over_budget(&self) -> bool {
+        self.construct.ends_with(".over_budget")
+    }
+}
+
+/// Record that inspection did not cover the entire input due to a budget cap (#158).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompleteInspection {
+    /// Language whose budget was reached, or `None` for decoding / engine-wide budgets.
+    pub language: Option<Language>,
+    /// Stable machine-readable reason (`scan_bytes_truncated`, `decode_budget`, `engine_work_budget`, etc.).
+    pub reason: &'static str,
+    /// Bytes actually inspected before hitting the cap.
+    pub scanned_bytes: usize,
+    /// Total length of the input or variant.
+    pub input_bytes: usize,
+}
+
+/// Outcome of inspecting a single value with one [`Analyser`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnalysisOutcome {
+    pub finding: Option<Finding>,
+    pub incomplete: Option<IncompleteInspection>,
+}
+
+/// A finding emitted by the multi-language [`Engine`], carrying language,
+/// decoding provenance, matched snippet, and secondary language matches (#167).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedFinding {
+    pub language: Language,
+    pub finding: Finding,
+    /// Sequence of decoding steps applied to reach the matched variant (empty
+    /// when matched on the raw input).
+    pub decode_path: Vec<DecodeStep>,
+    /// Bounded UTF-8 snippet (`<= 128` bytes) sliced from the exact raw or decoded
+    /// variant at `finding.span`, so callers can audit what matched even after decoding.
+    pub matched_snippet: String,
+    /// True when `finding.span` indexes directly into the original raw input bytes.
+    pub span_is_raw: bool,
+    /// Other languages that also produced a finding at the same tier on this value.
+    pub also_matched: LanguageSet,
+}
+
+/// Complete inspection result for one value, separating findings from incomplete
+/// inspection notices (#158, #167).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InspectionReport {
+    /// Single highest-tier finding across all enabled languages.
+    pub best: Option<DetailedFinding>,
+    /// Highest-tier finding per matching language.
+    pub findings: Vec<DetailedFinding>,
+    /// Any budget/truncation limits encountered during decoding or analysis.
+    pub incomplete: Vec<IncompleteInspection>,
+}
+
+impl InspectionReport {
+    /// True when every enabled analyser and decoder ran to completion without truncation.
+    pub fn is_complete(&self) -> bool {
+        self.incomplete.is_empty()
+    }
+}
+
+/// Extract a bounded `<= 128`-byte UTF-8 lossy snippet for `bytes[span]`.
+pub(crate) fn make_snippet(bytes: &[u8], span: std::ops::Range<usize>) -> String {
+    const MAX_SNIPPET_BYTES: usize = 128;
+    let start = span.start.min(bytes.len());
+    let end = span.end.min(bytes.len()).max(start);
+    let sub = &bytes[start..end.min(start + MAX_SNIPPET_BYTES)];
+    let mut s = String::from_utf8_lossy(sub).into_owned();
+    if s.len() > MAX_SNIPPET_BYTES {
+        let mut cut = MAX_SNIPPET_BYTES;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+    s
+}
+
+/// Common contract implemented by every semantic language analyser.
+pub trait Analyser: Send + Sync {
+    fn language(&self) -> Language;
+    /// Step 2 (guess): O(1) check against precomputed byte classes.
+    fn maybe_matches(&self, profile: &ByteProfile) -> bool;
+    /// Steps 3–4 (analyse + judge): bounded, linear-time, non-recursive.
+    fn detect(&self, input: &[u8]) -> Option<Finding>;
+    /// Steps 3–4 reusing an already-computed [`ByteProfile`] for `input`.
+    fn detect_with_profile(&self, input: &[u8], _profile: &ByteProfile) -> Option<Finding> {
+        self.detect(input)
+    }
+    /// Steps 3–4 returning both any finding and any incomplete-inspection notice (#158).
+    fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+        AnalysisOutcome {
+            finding: self.detect_with_profile(input, profile),
+            incomplete: None,
+        }
+    }
+}
+
+/// Configuration for the multi-language semantic [`Engine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub languages: LanguageSet,
+    pub min_tier: Tier,
+    /// Optional bounded decoding pass before analysis (`None` inspects raw bytes only).
+    pub decode: Option<DecodeConfig>,
+    /// Whether `*.over_budget` findings are reported (default `true`, fail-closed).
+    pub fail_closed_over_budget: bool,
+    /// Cumulative work budget (in analysed variant-bytes across all analysers)
+    /// per value; prevents CPU amplification across large multi-variant inputs (#157).
+    pub max_work_bytes: usize,
+    /// Optional out-of-band (OAST) callback domains (e.g. `interact.sh`,
+    /// `oastify.com`, `burpcollaborator.net`) flagged as `Tier::High`
+    /// (`ssrf.oast_domain`) by [`Language::Ssrf`]. Empty by default.
+    pub ssrf_oast_domains: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            languages: LanguageSet::ALL,
+            min_tier: Tier::Medium,
+            decode: None,
+            fail_closed_over_budget: true,
+            max_work_bytes: 64 * 1024 * 1024,
+            ssrf_oast_domains: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Enable bounded decoding with default budgets.
+    pub fn with_decode(mut self) -> Self {
+        self.decode = Some(DecodeConfig::default());
+        self
+    }
+
+    pub fn with_languages(mut self, languages: LanguageSet) -> Self {
+        self.languages = languages;
+        self
+    }
+
+    pub fn with_min_tier(mut self, min_tier: Tier) -> Self {
+        self.min_tier = min_tier;
+        self
+    }
+
+    pub fn with_max_work_bytes(mut self, max_work_bytes: usize) -> Self {
+        self.max_work_bytes = max_work_bytes;
+        self
+    }
+
+    /// Configure opt-in OAST / external callback domains for SSRF detection.
+    pub fn with_ssrf_oast_domains<I, S>(mut self, domains: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.ssrf_oast_domains = domains
+            .into_iter()
+            .map(|d| d.into().trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        self
+    }
+}
+
+/// Multi-language semantic detection pipeline (`decode -> guess -> analyse -> judge`).
+#[derive(Debug, Clone)]
+pub struct Engine {
+    config: Config,
+}
+
+static ALL_ANALYSERS: [&dyn Analyser; 13] = [
+    &sql::SqlAnalyser,
+    &lookup::LookupAnalyser,
+    &path::PathAnalyser,
+    &xss::XssAnalyser,
+    &shell::ShellAnalyser,
+    &template::TemplateAnalyser,
+    &nosql::NoSqlAnalyser,
+    &ssrf::SsrfAnalyser,
+    &xml::XmlAnalyser,
+    &deser::DeserAnalyser,
+    &ldap::LdapAnalyser,
+    &xpath::XPathAnalyser,
+    &code::CodeAnalyser,
+];
+
+/// Evaluation order for [`Engine::detect`]: outermost container languages first
+/// so compound payloads (e.g. XXE wrapping `file://`, JNDI wrapping `ldap://`,
+/// XMLDecoder/XStream before generic XSS, PHP/Python code before XSS, SSTI
+/// wrapping shell/path, shell wrapping `/etc/passwd`, SSRF wrapping paths)
+/// attribute cleanly to the primary injection language.
+const DETECT_ORDER: [Language; 13] = [
+    Language::Xml,
+    Language::Lookup,
+    Language::Template,
+    Language::Deser,
+    Language::Code,
+    Language::Xss,
+    Language::NoSql,
+    Language::Sql,
+    Language::XPath,
+    Language::Ldap,
+    Language::Shell,
+    Language::Ssrf,
+    Language::Path,
+];
+
+/// Return the built-in analyser for `language`.
+pub fn analyser(language: Language) -> &'static dyn Analyser {
+    ALL_ANALYSERS[language as usize]
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new(Config::default())
+    }
+}
+
+impl Engine {
+    pub fn new(config: Config) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Run enabled analysers across the raw value (and decoded variants if
+    /// configured) and return the single highest-tier finding at or above
+    /// `config.min_tier`.
+    pub fn detect(&self, input: &[u8]) -> Option<DetailedFinding> {
+        self.detect_with_languages(input, self.config.languages)
+    }
+
+    /// Run enabled analysers and return a full [`InspectionReport`] including
+    /// all per-language findings, matched snippets, secondary language attribution,
+    /// and any [`IncompleteInspection`] notices (#158, #167).
+    pub fn inspect(&self, input: &[u8]) -> InspectionReport {
+        self.inspect_with_languages(input, self.config.languages)
+    }
+
+    /// Inspect `input` reusing caller-supplied pre-decoded variants (e.g. from
+    /// `wafi-inspect`'s shared decoder), avoiding duplicate decoding (#161, #167).
+    pub fn inspect_with_variants(
+        &self,
+        input: &[u8],
+        external_variants: &[Variant],
+    ) -> InspectionReport {
+        self.inspect_internal(input, self.config.languages, Some(external_variants))
+    }
+
+    /// Context-aware detection for a single request field (surface + optional name/content-type/kind).
+    pub fn detect_field(
+        &self,
+        ctx: &context::FieldContext<'_>,
+        value: &[u8],
+    ) -> Option<DetailedFinding> {
+        context::detect_field(self, ctx, value)
+    }
+
+    /// Context-aware full inspection for a single request field.
+    pub fn inspect_field(&self, ctx: &context::FieldContext<'_>, value: &[u8]) -> InspectionReport {
+        context::inspect_field(self, ctx, value)
+    }
+
+    /// Whole-request semantic analysis with surface-aware detection, deterministic
+    /// cross-surface HPP split-payload assembly, and conservative correlation.
+    pub fn detect_request(&self, fields: &[context::Field<'_>]) -> context::RequestVerdict {
+        context::detect_request(self, fields)
+    }
+
+    pub(crate) fn detect_with_languages(
+        &self,
+        input: &[u8],
+        languages: LanguageSet,
+    ) -> Option<DetailedFinding> {
+        if input.is_empty() || languages.is_empty() {
+            return None;
+        }
+        let raw_profile = ByteProfile::of(input);
+        let mut best: Option<DetailedFinding> = None;
+        let mut work_left = self.config.max_work_bytes;
+        let mut incomplete = Vec::new();
+        self.inspect_slice_with_profile_langs(
+            input,
+            &raw_profile,
+            &[],
+            languages,
+            &mut work_left,
+            &mut best,
+            None,
+            &mut incomplete,
+        );
+        if best.as_ref().is_some_and(|b| b.finding.tier == Tier::High) {
+            return best;
+        }
+        if let Some(ref dcfg) = self.config.decode {
+            let decoded = decode::decode_variants_with_profile(input, &raw_profile, dcfg);
+            for variant in decoded.variants {
+                if work_left == 0 {
+                    break;
+                }
+                let vprofile = ByteProfile::of(&variant.bytes);
+                self.inspect_slice_with_profile_langs(
+                    &variant.bytes,
+                    &vprofile,
+                    &variant.path,
+                    languages,
+                    &mut work_left,
+                    &mut best,
+                    None,
+                    &mut incomplete,
+                );
+                if best.as_ref().is_some_and(|b| b.finding.tier == Tier::High) {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    pub(crate) fn inspect_with_languages(
+        &self,
+        input: &[u8],
+        languages: LanguageSet,
+    ) -> InspectionReport {
+        self.inspect_internal(input, languages, None)
+    }
+
+    fn inspect_internal(
+        &self,
+        input: &[u8],
+        languages: LanguageSet,
+        external_variants: Option<&[Variant]>,
+    ) -> InspectionReport {
+        if input.is_empty() || languages.is_empty() {
+            return InspectionReport::default();
+        }
+        let raw_profile = ByteProfile::of(input);
+        let mut per_lang: [Option<DetailedFinding>; 13] = Default::default();
+        let mut unused_best = None;
+        let mut work_left = self.config.max_work_bytes;
+        let mut incomplete = Vec::new();
+
+        self.inspect_slice_with_profile_langs(
+            input,
+            &raw_profile,
+            &[],
+            languages,
+            &mut work_left,
+            &mut unused_best,
+            Some(&mut per_lang),
+            &mut incomplete,
+        );
+
+        let owned_variants;
+        let variants: &[Variant] = if let Some(ext) = external_variants {
+            ext
+        } else if let Some(ref dcfg) = self.config.decode {
+            let decoded = decode::decode_variants_with_profile(input, &raw_profile, dcfg);
+            if decoded.over_budget {
+                incomplete.push(IncompleteInspection {
+                    language: None,
+                    reason: "decode_budget",
+                    scanned_bytes: input.len(),
+                    input_bytes: input.len(),
+                });
+            }
+            owned_variants = decoded.variants;
+            &owned_variants
+        } else {
+            &[]
+        };
+
+        for variant in variants {
+            if work_left == 0 {
+                incomplete.push(IncompleteInspection {
+                    language: None,
+                    reason: "engine_work_budget",
+                    scanned_bytes: self.config.max_work_bytes,
+                    input_bytes: input.len(),
+                });
+                break;
+            }
+            let vprofile = ByteProfile::of(&variant.bytes);
+            self.inspect_slice_with_profile_langs(
+                &variant.bytes,
+                &vprofile,
+                &variant.path,
+                languages,
+                &mut work_left,
+                &mut unused_best,
+                Some(&mut per_lang),
+                &mut incomplete,
+            );
+        }
+
+        // Choose primary `best` in `DETECT_ORDER` and populate `also_matched` (#167).
+        let mut best: Option<DetailedFinding> = None;
+        for lang in DETECT_ORDER {
+            if let Some(ref cand) = per_lang[lang as usize]
+                && best
+                    .as_ref()
+                    .is_none_or(|cur| cand.finding.tier > cur.finding.tier)
+            {
+                best = Some(cand.clone());
+            }
+        }
+        if let Some(ref mut b) = best {
+            let mut also = LanguageSet::EMPTY;
+            for lang in DETECT_ORDER {
+                if lang != b.language
+                    && let Some(ref cand) = per_lang[lang as usize]
+                    && cand.finding.tier >= b.finding.tier
+                {
+                    also = also.with(lang);
+                }
+            }
+            b.also_matched = also;
+        }
+
+        let findings: Vec<DetailedFinding> = per_lang.into_iter().flatten().collect();
+        InspectionReport {
+            best,
+            findings,
+            incomplete,
+        }
+    }
+
+    /// Run enabled analysers across the raw value (and decoded variants if
+    /// configured) and return the highest-tier finding per matching language
+    /// at or above `config.min_tier`.
+    pub fn analyze(&self, input: &[u8]) -> Vec<DetailedFinding> {
+        self.inspect(input).findings
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_slice_with_profile_langs(
+        &self,
+        bytes: &[u8],
+        profile: &ByteProfile,
+        path: &[DecodeStep],
+        languages: LanguageSet,
+        work_left: &mut usize,
+        best: &mut Option<DetailedFinding>,
+        mut per_lang: Option<&mut [Option<DetailedFinding>; 13]>,
+        incomplete: &mut Vec<IncompleteInspection>,
+    ) {
+        if bytes.is_empty() || languages.is_empty() {
+            return;
+        }
+        for lang in DETECT_ORDER {
+            let a = ALL_ANALYSERS[lang as usize];
+            if !languages.contains(lang) {
+                continue;
+            }
+            if let Some(slots) = per_lang.as_deref()
+                && slots[lang as usize]
+                    .as_ref()
+                    .is_some_and(|cur| cur.finding.tier == Tier::High)
+            {
+                continue;
+            }
+            if !a.maybe_matches(profile) {
+                continue;
+            }
+            let cost = bytes.len().max(1);
+            if *work_left == 0 {
+                incomplete.push(IncompleteInspection {
+                    language: Some(lang),
+                    reason: "engine_work_budget",
+                    scanned_bytes: 0,
+                    input_bytes: bytes.len(),
+                });
+                if self.config.fail_closed_over_budget && Tier::Medium >= self.config.min_tier {
+                    let ob = DetailedFinding {
+                        language: lang,
+                        finding: Finding {
+                            tier: Tier::Medium,
+                            construct: "engine.over_budget",
+                            context: "engine",
+                            span: 0..bytes.len(),
+                        },
+                        decode_path: path.to_vec(),
+                        matched_snippet: make_snippet(bytes, 0..bytes.len()),
+                        span_is_raw: path.is_empty(),
+                        also_matched: LanguageSet::EMPTY,
+                    };
+                    if let Some(slots) = per_lang.as_deref_mut() {
+                        let slot = &mut slots[lang as usize];
+                        if slot.is_none() {
+                            *slot = Some(ob);
+                        }
+                    } else if best.is_none() {
+                        *best = Some(ob);
+                    }
+                }
+                return;
+            }
+            *work_left = work_left.saturating_sub(cost);
+
+            let outcome = if lang == Language::Ssrf && !self.config.ssrf_oast_domains.is_empty() {
+                ssrf::inspect_with_profile_and_oast(bytes, profile, &self.config.ssrf_oast_domains)
+            } else {
+                a.inspect_with_profile(bytes, profile)
+            };
+            if let Some(inc) = outcome.incomplete {
+                incomplete.push(inc);
+            }
+            let Some(finding) = outcome.finding else {
+                continue;
+            };
+            if finding.is_over_budget() && !self.config.fail_closed_over_budget {
+                continue;
+            }
+            if finding.tier < self.config.min_tier {
+                continue;
+            }
+            let matched_snippet = make_snippet(bytes, finding.span.clone());
+            let detailed = DetailedFinding {
+                language: lang,
+                finding,
+                decode_path: path.to_vec(),
+                matched_snippet,
+                span_is_raw: path.is_empty(),
+                also_matched: LanguageSet::EMPTY,
+            };
+            if let Some(slots) = per_lang.as_deref_mut() {
+                let slot = &mut slots[lang as usize];
+                if slot
+                    .as_ref()
+                    .is_none_or(|cur| detailed.finding.tier > cur.finding.tier)
+                {
+                    *slot = Some(detailed);
+                }
+            } else if best
+                .as_ref()
+                .is_none_or(|cur| detailed.finding.tier > cur.finding.tier)
+            {
+                *best = Some(detailed);
+                if best.as_ref().is_some_and(|b| b.finding.tier == Tier::High) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Detect the highest-tier attack across all languages on raw `input` (`Tier::Medium` minimum).
+pub fn detect(input: &[u8]) -> Option<DetailedFinding> {
+    Engine::default().detect(input)
+}
+
+/// Analyse `input` across all languages (`Tier::Medium` minimum), returning at
+/// most one finding per language.
+pub fn analyze(input: &[u8]) -> Vec<DetailedFinding> {
+    Engine::default().analyze(input)
+}

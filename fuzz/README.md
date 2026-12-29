@@ -44,6 +44,9 @@ nothing hangs or exhausts memory). Each also checks:
 | `glob` | glob patterns and names, split at NUL | an escaped name matches itself |
 | `html_entities` | `t:htmlEntityDecode` | `leaves_unchanged` keeps its promise |
 | `waf_transformations` | chains of the WAF's transformations (chosen by the first bytes) on a value | each keeps its `leaves_unchanged` promise; the pipeline gives what they give one after another |
+| `sql_detect` | any bytes, by the SQL injection analyser (`wafi_semantic::sql::detect`, `@detectSQLi2`) | a finding's span lies within the value |
+| `semantic_detect` | any bytes, across all 13 semantic analysers and bounded decoding (`wafi_semantic::Engine`, `@detectSemantic`) | finding spans lie within the value, `%PDF-` decoy cannot suppress findings, `detect_request` is order-independent |
+| `response_detect` | any bytes and random chunk splits through the streaming response leakage/DLP/L2 scanner (`wafi_semantic::response::ResponseScanner`, `@detectResponseLeak`) | no panic/hang, spans within scan limit, bounded redacted snippets, streaming chunk invariance |
 | `multi_literal` | string sets and a text (NUL-separated; the first byte picks case folding and DFA, NFA or a hybrid) | all strings found and the first one found are what a naive search finds |
 | `waf_request` | whole requests (request line, headers, body) through the gateway's rules (OWASP CRS, `third_party/coreruleset`, the gateway's tuning) | an intervention's status is a status |
 | `form` | query strings and form bodies through serde (`wafi_common::form`) | pairs written and read back are the same |
