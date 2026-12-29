@@ -108,15 +108,28 @@ fn poll_read_into(
     }
 }
 
+/// Shift any unsent bytes in `outgoing[sent..filled]` to index 0 so partial
+/// TCP writes cannot leave an ever-growing prefix behind.
+fn compact_outgoing(outgoing: &mut [u8], sent: &mut usize, filled: &mut usize) {
+    if *sent > 0 {
+        outgoing.copy_within(*sent..*filled, 0);
+        *filled -= *sent;
+        *sent = 0;
+    }
+}
+
 /// Encode what rustls has to send after `outgoing[..filled]`; false if it
 /// was encoded already.
 fn encode<D>(
     data: &mut rustls::unbuffered::EncodeTlsData<'_, D>,
     outgoing: &mut Vec<u8>,
+    sent: &mut usize,
     filled: &mut usize,
 ) -> bool {
     if outgoing.is_empty() {
         *outgoing = take_send_buf();
+    } else {
+        compact_outgoing(outgoing, sent, filled);
     }
     loop {
         match data.encode(&mut outgoing[*filled..]) {
@@ -369,6 +382,7 @@ impl TlsStream {
                 incoming,
                 read_at,
                 outgoing,
+                sent,
                 filled,
                 plaintext,
                 taken,
@@ -448,7 +462,7 @@ impl TlsStream {
                     }
                 },
                 Ok(ConnectionState::EncodeTlsData(mut data)) => {
-                    if encode(&mut data, outgoing, filled) {
+                    if encode(&mut data, outgoing, sent, filled) {
                         Outcome::Again
                     } else {
                         Outcome::Unexpected("TLS record encoded twice")
@@ -465,6 +479,8 @@ impl TlsStream {
                     Want::Write(data) => {
                         if outgoing.is_empty() {
                             *outgoing = take_send_buf();
+                        } else {
+                            compact_outgoing(outgoing, sent, filled);
                         }
                         let records = data.len().div_ceil(MAX_FRAGMENT).max(1);
                         let need = *filled + data.len() + records * RECORD_OVERHEAD;
@@ -489,6 +505,8 @@ impl TlsStream {
                     Want::CloseNotify => {
                         if outgoing.is_empty() {
                             *outgoing = take_send_buf();
+                        } else {
+                            compact_outgoing(outgoing, sent, filled);
                         }
                         loop {
                             match traffic.queue_close_notify(&mut outgoing[*filled..]) {
@@ -565,19 +583,25 @@ impl TlsStream {
     /// The connection failed: queue the alert rustls has for the peer, and
     /// let go of what was received.
     fn fail(&mut self, e: rustls::Error) -> io::Error {
-        // rustls queued its alert while failing: the next call hands it
-        // over before reading any record (which would fail again). One
-        // call only, for that reason.
+        // Only ask rustls for an alert when `sendable_tls` actually holds one,
+        // and pass `incoming[read_at..]` rather than `&mut []`: some rustls
+        // deframe errors return without queuing an alert while `hs_deframer`
+        // still tracks offsets into `incoming[read_at..]`, so passing `&mut []`
+        // would slice out of bounds inside rustls.
         let Self {
             conn,
+            incoming,
+            read_at,
             outgoing,
+            sent,
             filled,
             ..
         } = self;
-        if let Ok(ConnectionState::EncodeTlsData(mut data)) =
-            conn.process_tls_records(&mut []).state
+        if conn.wants_write()
+            && let Ok(ConnectionState::EncodeTlsData(mut data)) =
+                conn.process_tls_records(&mut incoming[*read_at..]).state
         {
-            encode(&mut data, outgoing, filled);
+            encode(&mut data, outgoing, sent, filled);
         }
         self.incoming.clear();
         self.read_at = 0;
@@ -617,13 +641,21 @@ impl TlsStream {
     /// Send what `outgoing` holds; give the buffer back once it is sent.
     fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.sent < self.filled {
-            let n = ready!(
-                Pin::new(&mut self.io).poll_write(cx, &self.outgoing[self.sent..self.filled])
-            )?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            match Pin::new(&mut self.io).poll_write(cx, &self.outgoing[self.sent..self.filled]) {
+                Poll::Ready(Ok(0)) => {
+                    compact_outgoing(&mut self.outgoing, &mut self.sent, &mut self.filled);
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                Poll::Ready(Ok(n)) => self.sent += n,
+                Poll::Ready(Err(e)) => {
+                    compact_outgoing(&mut self.outgoing, &mut self.sent, &mut self.filled);
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {
+                    compact_outgoing(&mut self.outgoing, &mut self.sent, &mut self.filled);
+                    return Poll::Pending;
+                }
             }
-            self.sent += n;
         }
         self.sent = 0;
         self.filled = 0;
@@ -1546,5 +1578,86 @@ mod tests {
             };
             assert_eq!(kind, Some(expected));
         }
+    }
+
+    /// Pass-40 Alert #1: Partial TCP writes under a slow reader must compact
+    /// `outgoing` instead of accumulating already-sent ciphertext without bound.
+    #[tokio::test]
+    async fn partial_writes_keep_outgoing_buffer_bounded() {
+        let keys = keys();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = server_config(&keys, &[]);
+        let client = client_config(&keys, TLS13, &[]);
+        let total = 2 * 1024 * 1024usize;
+        let reader = tokio::spawn(async move {
+            let mut tls = connect(addr, client).await;
+            let mut buf = [0u8; 2048];
+            let mut got = 0usize;
+            while got < total {
+                let n = tls.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                got += n;
+                if got % (32 * 1024) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        });
+        let mut tls = accept(&listener, config).await.unwrap();
+        let chunk = vec![0x5au8; 8192];
+        let mut written = 0usize;
+        let mut peak_len = 0usize;
+        while written < total {
+            let take = (total - written).min(chunk.len());
+            let n = tls.write(&chunk[..take]).await.unwrap();
+            written += n;
+            peak_len = peak_len.max(tls.outgoing.len());
+        }
+        tls.flush().await.unwrap();
+        reader.await.unwrap();
+        assert!(
+            peak_len <= SEND_LIMIT + 4096,
+            "outgoing buffer grew past SEND_LIMIT on partial writes: {peak_len} bytes"
+        );
+    }
+
+    /// Pass-40 Alert #2: An oversized handshake record appended immediately
+    /// after a valid TLS 1.2 ClientHello triggers a rustls deframe error with
+    /// no queued alert and active `hs_deframer`; `TlsStream::fail` must return
+    /// `Err` cleanly without panicking.
+    #[tokio::test]
+    async fn oversized_handshake_after_client_hello_errors_without_panic() {
+        let keys = keys();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = server_config(&keys, &[]);
+
+        // Capture a real TLS 1.2 ClientHello from rustls, then append a 9-byte
+        // plaintext Handshake record claiming payload length 65,536 (> 65,535).
+        let mut ch_conn = rustls::ClientConnection::new(
+            Arc::new(client_config(&keys, &[&rustls::version::TLS12], &[])),
+            "a.test".try_into().unwrap(),
+        )
+        .unwrap();
+        let mut wire = Vec::new();
+        ch_conn.write_tls(&mut wire).unwrap();
+        wire.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x04, 0x01, 0x01, 0x00, 0x00]);
+
+        let attacker = tokio::spawn(async move {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(&wire).await.unwrap();
+            let mut drain = [0u8; 256];
+            let _ = tcp.read(&mut drain).await;
+        });
+
+        let (mut server_tcp, _) = listener.accept().await.unwrap();
+        let (_, received) = read_client_hello(&mut server_tcp).await.unwrap();
+        let mut tls = TlsStream::new(server_tcp, config, received).unwrap();
+        let err = tls
+            .handshake()
+            .await
+            .expect_err("oversized handshake record must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        attacker.await.unwrap();
     }
 }

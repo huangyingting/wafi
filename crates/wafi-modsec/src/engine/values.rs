@@ -250,6 +250,8 @@ impl ValueCache {
         self.cells = 0;
         self.entries.clear();
         self.text.clear();
+        self.out.clear();
+        self.scratch_text.clear();
         self.found.clear();
         self.marks.clear();
         self.unions.clear();
@@ -411,6 +413,8 @@ impl ValueCache {
             || self.values.capacity() > RETAIN_ENTRIES
             || self.columns.iter().map(Vec::capacity).sum::<usize>() > RETAIN_CELLS
             || self.text.capacity() > RETAIN_TEXT
+            || self.out.capacity() > RETAIN_TEXT
+            || self.scratch_text.capacity() > RETAIN_TEXT
             || self.found.capacity() > RETAIN_MARKS
             || self.marks.capacity() > RETAIN_MARKS
         {
@@ -880,5 +884,39 @@ mod tests {
         assert!(cache
             .insert(last, value, chains as u32, Cow::Owned("x".into()))
             .is_err());
+    }
+
+    #[test]
+    fn give_back_drops_oversized_scratch_buffers_and_clear_empties_them() {
+        // Ensure a small cache clears `out` and `scratch_text` before pooling.
+        let mut small = ValueCache::default();
+        small.out.push_str("secret-payload");
+        small.scratch_text.push_str("secret-scratch");
+        small.give_back();
+        let taken = ValueCache::take();
+        assert!(taken.out.is_empty());
+        assert!(taken.scratch_text.is_empty());
+
+        // Oversized `out` or `scratch_text` (even with `text.capacity() == 0`)
+        // must NOT be retained in thread-local `SPARE`.
+        for grow_scratch in [false, true] {
+            let mut cache = ValueCache::default();
+            assert_eq!(cache.text.capacity(), 0);
+            if grow_scratch {
+                cache.scratch_text.reserve(RETAIN_TEXT + 4096);
+                cache.scratch_text.push_str("large-scratch");
+            } else {
+                cache.out.reserve(RETAIN_TEXT + 4096);
+                cache.out.push_str("large-out");
+            }
+            cache.give_back();
+            let fresh = ValueCache::take();
+            assert!(
+                fresh.out.capacity() <= RETAIN_TEXT && fresh.scratch_text.capacity() <= RETAIN_TEXT,
+                "give_back retained oversized scratch buffer (out={}, scratch={})",
+                fresh.out.capacity(),
+                fresh.scratch_text.capacity()
+            );
+        }
     }
 }
