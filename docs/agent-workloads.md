@@ -47,7 +47,10 @@ Do:
 3. Build and gate on the build VM: scripts/ci/vm.sh <label> ~/wafi-work/wt-<name> test clippy fmt
    [suites crs for wafi-modsec]. At most two gates run at once (vm.sh waits
    for a slot), so gate the finished step, not every edit. Measure with scripts/ci/cg.sh (instructions)
-   or a quiet VM (scripts/bench/verify-vm.sh, delete it after) or a leased
+   or a leased rig's proxy VM as the quiet machine (D4s_v5, Xeon 8370C,
+   idle between runs; pin the bench to one core with taskset), or a quiet
+   VM of another CPU family (scripts/bench/verify-vm.sh, delete it after;
+   §3 step 5 first), or a leased
    rig (scripts/ci/rig-lease.sh acquire <owner>; release when done).
 4. Commit (subject: crate + change; body: what changed, what verified it,
    numbers), fetch + rebase onto origin/<shared branch>, push (or leave it to the lead). Never
@@ -112,7 +115,9 @@ Prerequisites: `az login` with rights on the subscription; this machine in
 5. **Quiet CPU VMs and fuzz VMs** (`scripts/bench/verify-vm.sh`,
    `fuzz/vm.sh`) run through `az vm run-command` in resource group
    `wafi-cpubench-jpe` (japaneast) and move files through a storage account
-   with shared keys disabled:
+   with shared keys disabled. Neither exists as of 2026-12-29; recreate
+   them only for another CPU family (for the rigs' Xeon 8370C, a leased
+   rig's proxy VM is the quiet machine):
    ```
    az group create -n wafi-cpubench-jpe -l japaneast
    az network nsg create -g wafi-cpubench-jpe -n bench-nsg
