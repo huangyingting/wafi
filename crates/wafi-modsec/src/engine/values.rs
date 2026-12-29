@@ -1335,16 +1335,24 @@ mod tests {
     /// The same on the values of the CRS regression corpus (each line of
     /// its tests, the pieces of it between `&` and `=`, and those
     /// URL-decoded), under every chain of the CRS's rules. Skipped as
-    /// `tests/crs_conformance.rs` is, with `SKIP_CRS_CONFORMANCE=1`.
+    /// `tests/crs_conformance.rs` is: with `SKIP_CRS_CONFORMANCE=1`, or
+    /// without `CRS_DIR` and a local checkout, so `cargo test --workspace`
+    /// works anywhere; scripts/crs-conformance.sh sets `CRS_DIR` and runs
+    /// it, which makes the corpus mandatory there.
     #[test]
     fn chains_sharing_steps_transform_the_crs_corpus_as_each_alone() {
         if std::env::var_os("SKIP_CRS_CONFORMANCE").is_some() {
             return;
         }
+        let explicit = std::env::var_os("CRS_DIR").is_some();
         let dir = std::env::var_os("CRS_DIR").map_or_else(
             || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-rules/crs"),
             std::path::PathBuf::from,
         );
+        if !explicit && !dir.join("rules").is_dir() {
+            eprintln!("CRS corpus not present; run scripts/crs-conformance.sh for this test");
+            return;
+        }
         fn files(dir: &std::path::Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
             let mut entries: Vec<_> = std::fs::read_dir(dir)
                 .unwrap_or_else(|e| {

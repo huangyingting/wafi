@@ -27,3 +27,7 @@ cd "$ROOT"
 CRS_DIR="$DIR" CRS_CONFORMANCE_REPORT="$report" \
   CRS_CONFORMANCE_LIST="$report" \
   cargo test --release -p wafi-modsec --test crs_conformance -- --nocapture --test-threads=1
+# Chains that share transformation steps, on the corpus's values
+# (engine/values.rs; skipped by `cargo test` without the checkout).
+CRS_DIR="$DIR" cargo test --release -p wafi-modsec --lib \
+  chains_sharing_steps_transform_the_crs_corpus_as_each_alone
