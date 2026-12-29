@@ -429,49 +429,55 @@ impl ParsedHeaders {
                 })
             });
 
-        let mut kept: Vec<(usize, usize)> = Vec::with_capacity(self.headers.len());
-        let mut kept_bytes = 0usize;
-        for (idx, h) in self.headers.iter().enumerate() {
-            if h.known.is_hop_by_hop() {
-                continue;
-            }
-            if has_connection_extras {
-                let raw_name = h.name(buf);
-                let nominated = self.iter_known(KnownHeader::Connection).any(|conn| {
-                    conn.value(buf)
-                        .split(|&b| b == b',')
-                        .any(|tok| trim_ows(tok).eq_ignore_ascii_case(raw_name))
-                });
-                if nominated {
-                    continue;
-                }
-            }
-            let off = kept_bytes;
-            kept_bytes = kept_bytes.saturating_add(h.val_len as usize);
-            kept.push((idx, off));
+        // Headers `Connection` nominated, found once (rare: only when it
+        // named something); otherwise which headers are kept is a tag test,
+        // made again on each pass below rather than recorded in a list
+        // allocated for every response.
+        let nominated: Option<Vec<bool>> = has_connection_extras.then(|| {
+            self.headers
+                .iter()
+                .map(|h| {
+                    let raw_name = h.name(buf);
+                    self.iter_known(KnownHeader::Connection).any(|conn| {
+                        conn.value(buf)
+                            .split(|&b| b == b',')
+                            .any(|tok| trim_ows(tok).eq_ignore_ascii_case(raw_name))
+                    })
+                })
+                .collect()
+        });
+        let kept_headers = || {
+            self.headers.iter().enumerate().filter_map(|(i, h)| {
+                (!h.known.is_hop_by_hop() && nominated.as_ref().is_none_or(|n| !n[i])).then_some(h)
+            })
+        };
+        let (mut kept, mut kept_bytes) = (0usize, 0usize);
+        for h in kept_headers() {
+            kept += 1;
+            kept_bytes += h.val_len as usize;
         }
 
         // Pack only the kept values contiguously into one `Bytes` buffer so
         // stripped hop-by-hop and `Connection`-nominated headers (which may
         // carry tens of KiB of padding) are never retained by surviving slices.
         let mut packed = Vec::with_capacity(kept_bytes);
-        for &(idx, _) in &kept {
-            packed.extend_from_slice(self.headers[idx].value(buf));
+        for h in kept_headers() {
+            packed.extend_from_slice(h.value(buf));
         }
         let block = bytes::Bytes::from(packed);
 
         // Leave headroom for gateway response security headers without resizing.
-        let mut map =
-            wafi_http_types::HeaderMap::with_capacity(kept.len().saturating_add(4).max(12));
-        for &(idx, off) in &kept {
-            let h = &self.headers[idx];
+        let mut map = wafi_http_types::HeaderMap::with_capacity(kept.saturating_add(4).max(12));
+        let mut off = 0usize;
+        for h in kept_headers() {
             let name = match h.known.to_header_name() {
                 Some(n) => n,
                 None => wafi_http_types::header::HeaderName::from_bytes(h.name(buf))?,
             };
-            let val = wafi_http_types::header::HeaderValue::from_maybe_shared(
-                block.slice(off..off + h.val_len as usize),
-            )?;
+            let end = off + h.val_len as usize;
+            let val =
+                wafi_http_types::header::HeaderValue::from_maybe_shared(block.slice(off..end))?;
+            off = end;
             map.append(name, val);
         }
         Ok(map)
