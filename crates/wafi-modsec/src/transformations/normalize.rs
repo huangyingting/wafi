@@ -37,6 +37,16 @@ impl Transformation for Lowercase {
         Cow::Owned(input.to_ascii_lowercase())
     }
 
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        if self.leaves_unchanged(input) {
+            return false;
+        }
+        let start = out.len();
+        out.push_str(input);
+        out[start..].make_ascii_lowercase();
+        true
+    }
+
     // Only `A-Z` change.
     fn leaves_unchanged(&self, input: &str) -> bool {
         !input.bytes().any(|b| b.is_ascii_uppercase())

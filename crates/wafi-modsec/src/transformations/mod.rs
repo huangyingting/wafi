@@ -74,6 +74,24 @@ pub trait Transformation: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
+/// For [`Transformation::transform_into`] of a decoder that writes bytes:
+/// the bytes `decode` appends to a buffer, as text
+/// ([`crate::bytes::text_from_vec`]), appended to `out`, and whether
+/// `decode` said it changed the value. An empty `out`'s room is the buffer,
+/// and holds the text after: valid UTF-8 (nearly every value) is not copied.
+fn bytes_into(out: &mut String, decode: impl FnOnce(&mut Vec<u8>) -> bool) -> bool {
+    if !out.is_empty() {
+        let mut bytes = Vec::new();
+        let changed = decode(&mut bytes);
+        out.push_str(&crate::bytes::text_from_vec(bytes));
+        return changed;
+    }
+    let mut bytes = std::mem::take(out).into_bytes();
+    let changed = decode(&mut bytes);
+    *out = crate::bytes::text_from_vec(bytes);
+    changed
+}
+
 /// Trigger sets for [`Transformation::reacts_to`]. Wide on purpose: a byte
 /// that never changes anything costs only a missed shortcut.
 pub(crate) mod triggers {
@@ -248,6 +266,7 @@ mod tests {
     fn profiled_pipelines_transform_as_plain_ones() {
         let names = [
             "lowercase",
+            "urlDecode",
             "urlDecodeUni",
             "htmlEntityDecode",
             "jsDecode",
@@ -296,6 +315,11 @@ mod tests {
             b",",
             "é".as_bytes(),
             b"\xff",
+            b"%u0041",
+            b"%ff",
+            b"&#65;",
+            b"\\",
+            b"\xef\x9e\x80",
         ];
         let (mut out, mut scratch) = (String::new(), String::new());
         for _ in 0..3_000 {
@@ -317,6 +341,46 @@ mod tests {
                 value.clone()
             };
             assert_eq!(profiled, pipeline.apply(&value), "{chain:?} on {value:?}");
+        }
+    }
+
+    /// `transform_into` writes what `transform` makes, into an empty buffer
+    /// (its room reused) or after what a buffer holds, and says whether it
+    /// made a text.
+    #[test]
+    fn transform_into_writes_what_transform_makes() {
+        let values = [
+            String::new(),
+            "abc".to_string(),
+            "A%41+b%zz%".to_string(),
+            "%u0041%uff21%u12%ff%c3%a9".to_string(),
+            "&lt;&#65;&#x42&amp&bogus;&".to_string(),
+            "\\x41\\u0041\\101\\n\\41 x\\".to_string(),
+            "MiXeD é".to_string(),
+            crate::bytes::text(b"%ff\xff\xef\x9e\x80&#255;\\xff"),
+        ];
+        for name in [
+            "lowercase",
+            "urlDecode",
+            "urlDecodeUni",
+            "htmlEntityDecode",
+            "jsDecode",
+            "cssDecode",
+        ] {
+            let t = create_transformation_with_unicode_map(name, None).unwrap();
+            for value in &values {
+                let made = t.transform(value);
+                let mut out = String::with_capacity(64);
+                let wrote = t.transform_into(value, &mut out);
+                assert_eq!(wrote, matches!(made, Cow::Owned(_)), "{name} on {value:?}");
+                if wrote {
+                    assert_eq!(out, made, "{name} on {value:?}");
+                }
+                let mut after = "held".to_string();
+                if t.transform_into(value, &mut after) {
+                    assert_eq!(after, format!("held{made}"), "{name} on {value:?}");
+                }
+            }
         }
     }
 
