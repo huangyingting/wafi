@@ -296,9 +296,9 @@ instructions per iteration on the build VM, portable path
 | `Uri` absolute-form `https://host:port/path?q` | 902 / 551 | 913 / 562 |
 | `Uri` authority-form `host:port` | 423 / 259 | 535 / 371 |
 | `Uri` path + query + authority read | 29 | 29 |
-| `HeaderMap` build (14 request headers) | 7,104 | 8,350 |
-| 8 lookups / iterate / 7 response inserts / clone | 1,032 / 249 / 2,049 / 2,014 | 1,711 / 298 / 3,680 / 2,531 |
-| `HeaderName::from_bytes`, 14 names (10 standard) / 14 never-repeated | 2,489 / 4,962 | 3,019 / 5,265 |
+| `HeaderMap` build (14 request headers) | 7,018 | 8,355 |
+| 8 lookups / iterate / 7 response inserts / clone | 1,241 / 300 / 2,207 / 2,080 | 1,711 / 298 / 3,680 / 2,238 |
+| `HeaderName::from_bytes`, 14 names (10 standard) / 14 never-repeated | 2,001 / 3,240 | 3,019 / 5,265 |
 | A response's 7 parsed fields into a map (`HeaderMapBuilder`, one value check) | 2,315 | 4,558 |
 | `Method::from_bytes` | 283 | 315 |
 | `StatusCode::from_u16` + a digit of `as_str`, 500 codes | 7,507 | 7,507 |
@@ -318,7 +318,28 @@ checked in one pass with no second match. In 256 slots, clusters made
 from values packed into one `HeaderValueBlock`, checked once: see
 performance-tuning.md §25.
 
-Where the last losses came from, and what closed them (2026-12-28):
+Custom names in place (2026-12-29): on a quiet machine (D4s_v5, Xeon
+8370C, one pinned core), where the build VM's timings had been taken at
+load 240, parsing names lost to `http` on time although it ran fewer
+instructions: 14 names 245.6 against 217.3 ns, 14 never-repeated custom
+names 511 against 385 ns. A custom name was an `Arc<str>`, and dropping
+one is an atomic decrement (a locked instruction, about 20 cycles: one
+instruction to callgrind), where `http`'s unshared `Bytes` frees with
+none. A custom name of up to 22 bytes (nearly all) is now held in the
+name itself (still 32 bytes): no allocation, no reference count. Quiet
+machine after, ours against `http`: 198.8 / 221.2 ns and 350.3 /
+390.0 ns; every other `http_header` and `http_misc` case still ahead
+except `Method::from_bytes` (23.9 / 19.7 ns, a loss of its own, not a
+header). Reading a name is now a choice of three forms, which costs
+instructions where names are read (lookups 1,032 → 1,241, iterate 249 →
+300, against `http`'s 1,711 and 298) though not time (lookups 85 / 137
+ns, iterate 19.3 / 23.2 ns), and clones copy a short name instead of
+counting a reference (time 400 → 361 ns). The build-request-map case moves by about 5% between binaries
+(code placement: `http`'s own time went 774 → 679 ns between two builds
+with no change to it), so its portable run (698 / 679 ns) against the
+best (669 / 696 ns) of the same binary is that noise, not a loss.
+
+
 - **Header names:** the folded copy went to a zeroed 64-byte stack buffer
   for every name (`http`'s scratch buffer is uninitialised). The buffer
   is now sized to the name (16, 32 or 64 bytes): most names zero 16 bytes.

@@ -33,12 +33,21 @@ pub struct HeaderName {
 /// The tag of a name that is not standard.
 pub(super) const CUSTOM: u8 = u8::MAX;
 
-/// A name's text: valid lowercase token bytes (so ASCII).
+/// A name's text: valid lowercase token bytes (so ASCII). A custom name of
+/// up to `INLINE` bytes (most are) is held in place: making, cloning and
+/// dropping it allocates nothing and touches no reference count (an
+/// `Arc`'s atomic decrement on every drop cost more time than its
+/// instruction count shows).
 #[derive(Clone)]
 enum Text {
     Static(&'static str),
+    Inline { len: u8, buf: [u8; INLINE] },
     Shared(Arc<str>),
 }
+
+/// The longest custom name held in place (what fits beside the variant
+/// and the length in the 24 bytes the other two take).
+const INLINE: usize = 22;
 
 /// A header name was not valid.
 pub struct InvalidHeaderName {
@@ -189,10 +198,17 @@ impl HeaderName {
                 .iter()
                 .all(|&b| b != 0 && TOKEN_LOWER[b as usize] == b)
         );
-        HeaderName {
-            text: Text::Shared(Arc::from(ascii(lower))),
-            tag: CUSTOM,
-        }
+        let text = if lower.len() <= INLINE {
+            let mut buf = [0u8; INLINE];
+            buf[..lower.len()].copy_from_slice(lower);
+            Text::Inline {
+                len: lower.len() as u8,
+                buf,
+            }
+        } else {
+            Text::Shared(Arc::from(ascii(lower)))
+        };
+        HeaderName { text, tag: CUSTOM }
     }
 
     /// A name from a static string, which must be a valid lowercase header
@@ -250,6 +266,7 @@ impl HeaderName {
     pub fn as_str(&self) -> &str {
         match &self.text {
             Text::Static(s) => s,
+            Text::Inline { len, buf } => ascii(&buf[..*len as usize]),
             Text::Shared(s) => s,
         }
     }
@@ -257,7 +274,9 @@ impl HeaderName {
     pub(super) fn into_bytes(self) -> Bytes {
         match self.text {
             Text::Static(s) => Bytes::from_static(s.as_bytes()),
-            Text::Shared(s) => Bytes::copy_from_slice(s.as_bytes()),
+            Text::Inline { .. } | Text::Shared(_) => {
+                Bytes::copy_from_slice(self.as_str().as_bytes())
+            }
         }
     }
 
@@ -451,6 +470,34 @@ impl Error for InvalidHeaderName {}
 mod tests {
     use super::super::standard::COUNT;
     use super::*;
+
+    #[test]
+    fn custom_names_of_every_length_round_trip_in_place_or_shared() {
+        use std::hash::BuildHasher;
+        assert_eq!(std::mem::size_of::<HeaderName>(), 32);
+        for n in 1..=STACK + 8 {
+            let text: String = (0..n).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+            let text = format!("x{}", &text[1..]);
+            let upper = text.to_ascii_uppercase();
+            let a = HeaderName::from_bytes(text.as_bytes()).unwrap();
+            let b = HeaderName::from_bytes(upper.as_bytes()).unwrap();
+            let c = HeaderName::from_lowercase(text.as_bytes()).unwrap();
+            for name in [&a, &b, &c, &a.clone()] {
+                assert_eq!(name.as_str(), text);
+                assert_eq!(*name, a);
+                assert_eq!(name.tag(), CUSTOM);
+            }
+            let leaked: &'static str = Box::leak(text.clone().into_boxed_str());
+            let st = HeaderName::from_static(leaked);
+            assert_eq!(st, a);
+            let state = std::collections::hash_map::RandomState::new();
+            assert_eq!(state.hash_one(&st), state.hash_one(&b));
+            let mut bad = text.clone().into_bytes();
+            bad[n / 2] = b' ';
+            assert!(HeaderName::from_bytes(&bad).is_err());
+            assert!(HeaderName::from_lowercase(upper.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn standard_names_are_held_as_indexes() {

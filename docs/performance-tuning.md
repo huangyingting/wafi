@@ -929,6 +929,27 @@ per value: ~300), three allocations (the packed values, that shared
 header, the entries), and `KnownHeader::to_header_name` (~23 a field,
 out of line).
 
+Measured, not adopted: short values in place (2026-12-29). A
+`HeaderValue` of up to 37 bytes held in the value itself (still 40
+bytes: an enum of in place or `Bytes`), checked a word at a time as it is
+copied, so a response's short values need no packed block, no shared
+header, no reference count and no `Bytes` drop. Per call
+`to_header_map_stripped` went 2,816 → 2,580 instructions; allocations
+per request 17 → 13 (plain), 15 → 13 (tls), 31 → 23 (h2); a plain
+request 54,385 → 54,227 instructions; `Request`/`Response::builder` 10
+headers 738 → 719 and 620 → 519 ns. But two `http_header` cases then
+lost to `http` on time on the quiet machine: clone 515 against 445 ns
+(400 before) and iterate 28.7 against 23.1 ns (19.3 before): reading a
+value became a test of the variant, and a value built field by field (a
+tag byte, a flag byte, then the bytes) and then moved as a whole is
+loaded in wide words over narrower stores, which stalls (store
+forwarding). The same stall hit the first word check, which read back
+words from the copy it had just stored byte by byte (Response::builder
+475 → 547 ns until the words were read from the source). Not adopted
+while it loses those two cases; what would be needed is a layout whose
+read is not a branch on the variant (for example a length kept at one
+offset for both forms) and a clone that copies the 40 bytes as one.
+
 Not done: keeping the upstream block and applying the gateway's edits
 (HSTS, nosniff, site header rules, compression) as an overlay,
 materialising a map only when something reads it. Every response is
