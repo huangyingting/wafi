@@ -902,11 +902,205 @@ async fn exec(command: &[String], action: &str, fqdn: &str, value: &str) -> anyh
     Ok(())
 }
 
-/// Run `cmd` to its end on this (blocking) thread, or kill it at `deadline`;
-/// its output, read meanwhile so that a full pipe cannot stall it. Not
-/// tokio's process support: its driver reaps exited children on every park
-/// of every runtime, a few atomic operations per request for a hook that
-/// runs at certificate renewals (docs/performance-tuning.md §26).
+/// Maximum stdout/stderr bytes retained per DNS hook invocation; excess bytes
+/// are still drained to prevent pipe stalls without unbounded memory growth.
+const MAX_HOOK_OUTPUT: usize = 64 * 1024;
+
+/// Run `cmd` to its end on this (blocking) thread, or kill its process group
+/// at `deadline`; its output is drained meanwhile (capped at `MAX_HOOK_OUTPUT`
+/// retained bytes per stream) so a full pipe cannot stall it and a grandchild
+/// holding stdout/stderr open cannot hang past `deadline` or leak threads. Not
+/// tokio's process support: its driver reaps exited children on every park of
+/// every runtime, a few atomic operations per request for a hook that runs at
+/// certificate renewals (docs/performance-tuning.md §26).
+#[cfg(unix)]
+fn run_until(
+    mut cmd: std::process::Command,
+    deadline: Instant,
+) -> anyhow::Result<std::process::Output> {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    const DRAIN_PER_TICK: usize = 64 * 1024;
+    const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(50);
+
+    fn kill_child_and_group(child: &mut std::process::Child) {
+        if let Ok(pgid) = libc::pid_t::try_from(child.id())
+            && pgid > 1
+        {
+            // SAFETY: child was spawned with `process_group(0)` and has not
+            // yet been reaped, so `pgid` identifies its dedicated process group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    struct ChildGuard {
+        child: std::process::Child,
+        reaped: bool,
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if !self.reaped {
+                kill_child_and_group(&mut self.child);
+                self.reaped = true;
+            }
+        }
+    }
+
+    fn set_nonblocking(fd: libc::c_int) -> std::io::Result<()> {
+        // SAFETY: `fd` is an owned live pipe descriptor from `Child`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: sets only `O_NONBLOCK` on our owned pipe descriptor.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn drain_nonblocking(pipe: &mut Option<impl Read>, dst: &mut Vec<u8>) {
+        let mut drained = 0usize;
+        let mut buf = [0u8; 4096];
+        while drained < DRAIN_PER_TICK {
+            let Some(reader) = pipe.as_mut() else {
+                break;
+            };
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    *pipe = None;
+                    break;
+                }
+                Ok(n) => {
+                    drained += n;
+                    let keep = n.min(MAX_HOOK_OUTPUT.saturating_sub(dst.len()));
+                    if keep > 0 {
+                        dst.extend_from_slice(&buf[..keep]);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    *pipe = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    cmd.process_group(0);
+    let mut guard = ChildGuard {
+        child: cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+        reaped: false,
+    };
+    let mut stdout_pipe = guard.child.stdout.take();
+    let mut stderr_pipe = guard.child.stderr.take();
+    if let Some(ref p) = stdout_pipe {
+        set_nonblocking(p.as_raw_fd())?;
+    }
+    if let Some(ref p) = stderr_pipe {
+        set_nonblocking(p.as_raw_fd())?;
+    }
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut drain_deadline: Option<Instant> = None;
+
+    loop {
+        drain_nonblocking(&mut stdout_pipe, &mut stdout);
+        drain_nonblocking(&mut stderr_pipe, &mut stderr);
+
+        if status.is_none() {
+            if let Some(s) = guard.child.try_wait()? {
+                guard.reaped = true;
+                status = Some(s);
+                drain_deadline = Some(deadline.min(Instant::now() + POST_EXIT_DRAIN_GRACE));
+                continue;
+            }
+            if Instant::now() >= deadline {
+                kill_child_and_group(&mut guard.child);
+                guard.reaped = true;
+                bail!("dns command timed out");
+            }
+        }
+
+        if let Some(s) = status
+            && ((stdout_pipe.is_none() && stderr_pipe.is_none())
+                || Instant::now() >= drain_deadline.unwrap_or(deadline))
+        {
+            return Ok(std::process::Output {
+                status: s,
+                stdout,
+                stderr,
+            });
+        }
+
+        let wait_until = drain_deadline.unwrap_or(deadline);
+        let rem = wait_until.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            continue;
+        }
+        let step_ms = rem.as_millis().clamp(1, 20) as libc::c_int;
+
+        let mut fds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let mut nfds = 0usize;
+        let mut out_idx = None;
+        let mut err_idx = None;
+        if let Some(ref p) = stdout_pipe {
+            fds[nfds].fd = p.as_raw_fd();
+            out_idx = Some(nfds);
+            nfds += 1;
+        }
+        if let Some(ref p) = stderr_pipe {
+            fds[nfds].fd = p.as_raw_fd();
+            err_idx = Some(nfds);
+            nfds += 1;
+        }
+        if nfds == 0 {
+            std::thread::sleep(Duration::from_millis(step_ms as u64));
+        } else {
+            // SAFETY: `fds[..nfds]` contains live descriptors owned by this function.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, step_ms) };
+            if rc > 0 {
+                if let Some(i) = out_idx
+                    && (fds[i].revents & libc::POLLNVAL) != 0
+                {
+                    stdout_pipe = None;
+                }
+                if let Some(i) = err_idx
+                    && (fds[i].revents & libc::POLLNVAL) != 0
+                {
+                    stderr_pipe = None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
 fn run_until(
     mut cmd: std::process::Command,
     deadline: Instant,
@@ -922,7 +1116,16 @@ fn run_until(
         std::thread::spawn(move || {
             let mut out = Vec::new();
             if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut out);
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = pipe.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let keep = n.min(MAX_HOOK_OUTPUT.saturating_sub(out.len()));
+                    if keep > 0 {
+                        out.extend_from_slice(&buf[..keep]);
+                    }
+                }
             }
             out
         })
@@ -935,8 +1138,6 @@ fn run_until(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            // The readers end when the pipes close (a grandchild may hold
-            // them): not waited for.
             bail!("dns command timed out");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1004,9 +1205,11 @@ mod tests {
             (&out.stdout[..], &out.stderr[..]),
             (&b"out\n"[..], &b"err\n"[..])
         );
-        // More than a pipe holds, before it exits: read meanwhile.
+        // More than a pipe holds, before it exits: drained without stalling,
+        // and retained memory stays bounded at MAX_HOOK_OUTPUT.
         let out = run_until(sh("head -c 1000000 /dev/zero"), later()).unwrap();
-        assert_eq!(out.stdout.len(), 1_000_000);
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), MAX_HOOK_OUTPUT);
         assert!(!run_until(sh("exit 3"), later()).unwrap().status.success());
         let started = Instant::now();
         let err = run_until(
@@ -1016,6 +1219,50 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(10));
+
+        // Infinite output still honors deadline without starving the timeout.
+        let started = Instant::now();
+        let err = run_until(
+            sh("exec cat /dev/zero"),
+            Instant::now() + Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Grandchild holding stdout/stderr open after child exits must not
+        // hang past the post-exit drain grace period.
+        let started = Instant::now();
+        let out = run_until(sh("sleep 3 & echo err >&2; exit 0"), later()).unwrap();
+        assert!(out.status.success());
+        assert_eq!(&out.stderr[..], b"err\n");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // On timeout, the whole process group (including grandchildren) is killed.
+        #[cfg(unix)]
+        {
+            let pid_file =
+                std::env::temp_dir().join(format!("wafi-acme-pgrp-{}.pid", std::process::id()));
+            let _ = std::fs::remove_file(&pid_file);
+            let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+            let err =
+                run_until(sh(&script), Instant::now() + Duration::from_millis(250)).unwrap_err();
+            assert!(err.to_string().contains("timed out"), "{err}");
+            let pid_str = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            let _ = std::fs::remove_file(&pid_file);
+            if let Ok(gpid) = pid_str.trim().parse::<libc::pid_t>() {
+                let mut dead = false;
+                for _ in 0..40 {
+                    // SAFETY: signal 0 only checks process existence.
+                    if unsafe { libc::kill(gpid, 0) } != 0 {
+                        dead = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(dead, "grandchild pid {gpid} survived timeout");
+            }
+        }
     }
 
     #[test]

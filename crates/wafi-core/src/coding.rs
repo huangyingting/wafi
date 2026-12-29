@@ -667,7 +667,9 @@ fn validate_zstd_stream(data: &[u8], complete: bool) -> Result<(), CodingError> 
             };
         }
         let fhd = data[pos + 4];
-        if (fhd & 0x18) != 0 {
+        // RFC 8878 §3.1.1.1.1: bit 3 (0x08) is Reserved_bit (must be 0);
+        // bit 4 (0x10) is Unused_bit and is ignored by libzstd and other decoders.
+        if (fhd & 0x08) != 0 {
             return Err(CodingError::Corrupt);
         }
         let fcs_flag = (fhd >> 6) & 3;
@@ -1068,6 +1070,24 @@ mod tests {
         empty_run.extend_from_slice(&[0x01, 0x00, 0x00]);
         assert_eq!(
             decoded(&headers("zstd"), &empty_run, 1024),
+            Err(CodingError::Corrupt)
+        );
+
+        // Pass-49: RFC 8878 Unused_bit (0x10) in Frame_Header_Descriptor must be
+        // accepted (matching libzstd), while Reserved_bit (0x08) must be refused.
+        let mut with_unused = 0xFD2F_B528u32.to_le_bytes().to_vec();
+        with_unused.extend_from_slice(&[0x10, 0x00, 0x19, 0x00, 0x00]);
+        with_unused.extend_from_slice(b"abc");
+        assert_eq!(
+            decoded(&headers("zstd"), &with_unused, 1024)
+                .unwrap()
+                .as_ref(),
+            b"abc"
+        );
+        let mut with_reserved = with_unused.clone();
+        with_reserved[4] = 0x08;
+        assert_eq!(
+            decoded(&headers("zstd"), &with_reserved, 1024),
             Err(CodingError::Corrupt)
         );
     }
