@@ -3,6 +3,8 @@
 //! `MutableCollection` traits, which name the engine's key regexes, stay in
 //! wafi-modsec (`variables/collection.rs`).
 
+use std::cell::RefCell;
+
 use wafi_common::ordered::OrderedMap;
 
 /// What a key selector is to [`HashMapCollection::iter_regex`]: wafi-modsec
@@ -35,6 +37,18 @@ pub struct HashMapCollection {
     php_keys: usize,
 }
 
+/// The emptied maps of the collections dropped on this thread, kept with
+/// their memory for the collections of the requests after: a request fills
+/// a dozen collections, each of which grew its entries from nothing.
+const SPARE_MAPS: usize = 32;
+/// The most entries a kept map has room for: a larger one is freed, so one
+/// huge request does not hold memory for the thread's life.
+const SPARE_ENTRIES: usize = 64;
+
+thread_local! {
+    static SPARE: RefCell<Vec<OrderedMap<MemberValues>>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Most keys have one value. Allocate a list when another value arrives.
 #[derive(Clone)]
 enum MemberValues {
@@ -64,7 +78,40 @@ impl std::fmt::Debug for MemberValues {
     }
 }
 
+impl Drop for HashMapCollection {
+    fn drop(&mut self) {
+        let capacity = self.data.capacity();
+        if capacity == 0 || capacity > SPARE_ENTRIES {
+            return;
+        }
+        let mut data = std::mem::take(&mut self.data);
+        data.clear();
+        let _ = SPARE.try_with(|spare| {
+            let mut spare = spare.borrow_mut();
+            if spare.len() < SPARE_MAPS {
+                spare.push(data);
+            }
+        });
+    }
+}
+
 impl HashMapCollection {
+    /// Before a key is added: a collection that has no room yet takes a
+    /// kept map ([`SPARE_MAPS`]).
+    #[inline]
+    fn make_room(&mut self) {
+        if self.data.capacity() == 0 {
+            self.take_spare();
+        }
+    }
+
+    #[cold]
+    fn take_spare(&mut self) {
+        if let Ok(Some(data)) = SPARE.try_with(|spare| spare.borrow_mut().pop()) {
+            self.data = data;
+        }
+    }
+
     /// Create a new empty collection.
     pub fn new() -> Self {
         Self::default()
@@ -72,6 +119,7 @@ impl HashMapCollection {
 
     /// Add a value to a key.
     pub fn add(&mut self, key: String, value: String) {
+        self.make_room();
         let mut value = Some(value);
         let new_php_key = crate::model::may_have_php_name(&key);
         let (values, had) = self
@@ -90,6 +138,7 @@ impl HashMapCollection {
         match self.data.get_mut(key) {
             Some(values) => values.push(value),
             None => {
+                self.make_room();
                 self.php_keys += usize::from(crate::model::may_have_php_name(key));
                 self.data.insert(key.to_owned(), MemberValues::One(value));
             }
@@ -102,6 +151,7 @@ impl HashMapCollection {
         match self.data.get_mut(key) {
             Some(values) => *values = MemberValues::One(value),
             None => {
+                self.make_room();
                 self.php_keys += usize::from(crate::model::may_have_php_name(key));
                 self.data.insert(key.to_owned(), MemberValues::One(value));
             }
@@ -200,6 +250,7 @@ impl HashMapCollection {
 impl HashMapCollection {
     /// Replace the values of `key` with `value` (`MutableCollection::set`).
     pub fn set(&mut self, key: String, value: String) {
+        self.make_room();
         let php_key = crate::model::may_have_php_name(&key);
         if self.data.insert(key, MemberValues::One(value)).is_none() {
             self.php_keys += usize::from(php_key);
@@ -244,6 +295,29 @@ mod tests {
         c.add("b".to_string(), "3".to_string());
         c.add("ab".to_string(), "".to_string());
         c
+    }
+
+    #[test]
+    fn a_kept_map_comes_back_empty() {
+        // A collection dropped on this thread leaves its map for the next;
+        // what the next one reads is its own alone.
+        let mut first = sample();
+        first.add("user.id".into(), "1".into());
+        drop(first);
+        let mut next = HashMapCollection::new();
+        next.add("c".into(), "4".into());
+        assert_eq!(next.all(), [("c", "4")]);
+        assert_eq!((next.keys(), next.count()), (1, 1));
+        assert!(!next.has_php_keys());
+        assert!(next.values("b").is_empty() && next.find("user.id").is_none());
+        // One past the size kept is freed, not kept.
+        let mut large = HashMapCollection::new();
+        for n in 0..=SPARE_ENTRIES {
+            large.add(n.to_string(), String::new());
+        }
+        drop(large);
+        let kept = SPARE.with(|spare| spare.borrow().iter().map(|map| map.capacity()).max());
+        assert!(kept.unwrap_or(0) <= SPARE_ENTRIES);
     }
 
     #[test]

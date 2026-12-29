@@ -127,6 +127,11 @@ impl<V> OrderedMap<V> {
         self.entries.is_empty()
     }
 
+    /// How many entries fit without allocating.
+    pub fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// Remove every entry, keeping the memory.
     pub fn clear(&mut self) {
         self.entries.clear();
