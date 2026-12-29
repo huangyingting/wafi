@@ -11,7 +11,8 @@ RIG=${RIG:-2} BIN=$1
 P=10.0.0.${RIG}0 C=10.0.0.${RIG}1 B=10.0.0.${RIG}2
 # Not deallocated by rig-idle.sh while installing (a lease the caller holds
 # already is kept).
-"$REPO/scripts/ci/rig-lease.sh" hold "$RIG" setup.sh 90 2>/dev/null || true
+"$REPO/scripts/ci/rig-lease.sh" hold "$RIG" setup.sh 90 2>/dev/null &&
+  trap '"$REPO/scripts/ci/rig-lease.sh" release "$RIG" setup.sh' EXIT || true
 for h in "$P" "$C" "$B"; do ssh -o StrictHostKeyChecking=accept-new -n "azureuser@$h" 'mkdir -p bench'; done
 scp -q "$HERE"/{common.sh,backend.sh,slow.go} "azureuser@$B:bench/"
 scp -q "$HERE"/{common.sh,client.sh} "azureuser@$C:bench/"

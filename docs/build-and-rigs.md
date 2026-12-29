@@ -110,5 +110,16 @@ Cron (the development machine):
   `sudo`. Repair with run-command (`ssh-keygen -A`, restart ssh, rewrite
   the sudoers line), then setup.sh again; setup.sh now fails when a
   machine's installer fails instead of exiting 0.
+- Rigs are Spot with eviction policy **Deallocate** (since 2026-12-29). With
+  Delete, an eviction removed rig 2's client with its disk and setup.
+  Azure cannot change the policy of an existing VM, so older rig VMs keep
+  Delete until recreated. `RIG=n up.sh` recreates only the missing
+  machines; then start the rig and run setup.sh.
+- `rig-lease.sh acquire` hands out a started rig once all three machines
+  answer, not only the proxy. up.sh and setup.sh release the hold they
+  take when they exit; a hold left behind once blocked a rig for 90
+  minutes.
+- profile.sh refuses to run without its binary. A missing binary once made
+  it profile whatever build the rig still had.
 - Under zsh, brace a host before `:` in scp/rsync targets (`"${P}:path"`):
   `$P:w` is a zsh modifier (engineering-lessons.md §3, item 10).

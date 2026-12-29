@@ -12,6 +12,8 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 BIN=$2; shift 2
+# Never profile whatever binary the rig had before (a missing one once was).
+[ -f "$BIN" ] || { echo "no binary at $BIN" >&2; exit 2; }
 # Rig n (RIG, as up.sh): its proxy and client; the load goes to that proxy
 # (load.sh's own default is rig 2's, 10.0.0.20, which once sent a profile's
 # load to another run's rig).
@@ -23,7 +25,7 @@ SPECS=("$@")
 [ ${#SPECS[@]} -eq 0 ] && SPECS=("h1 /1k 256" "h1 /16k 256" "tls /1k 128" "h2 /1k 64"
   "waf get 256" "waf form 256" "waf json 256" "waf json_2k 256" "waf multipart 256" "waf sqli 256")
 mkdir -p "$OUT"
-scp -q "$BIN" "$PROXY:wafi-gateway-prof" && scp -q "$HERE/../../profile/by_crate.py" "$PROXY:"
+{ scp -q "$BIN" "$PROXY:wafi-gateway-prof" && scp -q "$HERE/../../profile/by_crate.py" "$PROXY:"; } || { echo "copying the binary failed" >&2; exit 1; }
 ssh -n "$PROXY" 'sudo install -m 0755 wafi-gateway-prof /usr/local/bin/wafi-gateway-prof
   [ -d FlameGraph ] || git clone -q --depth 1 https://github.com/brendangregg/FlameGraph
   echo -1 | sudo tee /proc/sys/kernel/perf_event_paranoid > /dev/null
