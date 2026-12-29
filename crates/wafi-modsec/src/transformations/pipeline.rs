@@ -14,6 +14,20 @@ pub struct TransformationPipeline {
     /// The number the ruleset gave the chain: equal for equal chains, 0 for
     /// one no ruleset numbered.
     id: u32,
+    /// Every byte one of the transformations reacts to
+    /// (`Transformation::reacts_to`), if each tells: a value holding none of
+    /// them is left as it is by the whole chain.
+    triggers: Option<crate::bytes::ByteSet>,
+}
+
+/// The bytes any of `transformations` reacts to, if each tells.
+fn triggers(transformations: &[Arc<dyn Transformation>]) -> Option<crate::bytes::ByteSet> {
+    transformations.iter().try_fold([0u64; 4], |mut all, t| {
+        for (word, set) in all.iter_mut().zip(t.reacts_to()?) {
+            *word |= set;
+        }
+        Some(all)
+    })
 }
 
 impl TransformationPipeline {
@@ -23,6 +37,7 @@ impl TransformationPipeline {
             transformations: Vec::new(),
             unicode_map: 0,
             id: 0,
+            triggers: Some([0; 4]),
         }
     }
 
@@ -61,6 +76,7 @@ impl TransformationPipeline {
             transformations: self.transformations[..len].to_vec(),
             unicode_map: self.unicode_map,
             id: 0,
+            triggers: triggers(&self.transformations[..len]),
         }
     }
 
@@ -101,6 +117,7 @@ impl TransformationPipeline {
         }
 
         Ok(Self {
+            triggers: triggers(&transformations),
             transformations,
             unicode_map: unicode_map
                 .filter(|_| uses_map)
@@ -114,6 +131,7 @@ impl TransformationPipeline {
         self.transformations.push(transformation);
         // Another chain now, which no ruleset numbered.
         self.id = 0;
+        self.triggers = triggers(&self.transformations);
     }
 
     /// Apply all transformations in sequence.
@@ -155,22 +173,27 @@ impl TransformationPipeline {
         input: &'a str,
         profile: &crate::bytes::Profile,
     ) -> Cow<'a, str> {
-        let skip = self
-            .transformations
-            .iter()
-            .take_while(|t| t.reacts_to().is_some_and(|set| !profile.holds_any(set)))
-            .count();
-        if skip == 0 {
-            return self.apply(input);
+        // The usual value: none of the chain's transformations reacts to it.
+        if self.triggers.is_some_and(|set| !profile.holds_any(&set)) {
+            return Cow::Borrowed(input);
         }
-        let rest = &self.transformations[skip..];
         let mut current: Cow<str> = Cow::Borrowed(input);
-        for t in rest {
+        for t in &self.transformations {
+            if matches!(current, Cow::Borrowed(_))
+                && t.reacts_to().is_some_and(|set| !profile.holds_any(set))
+            {
+                continue;
+            }
             if t.leaves_unchanged(&current) {
                 continue;
             }
             current = match current {
-                Cow::Borrowed(s) => t.transform(s),
+                // A text made again as it was is the value still, whose
+                // profile the transformations after go on reading.
+                Cow::Borrowed(s) => match t.transform(s) {
+                    Cow::Owned(new) if new == s => Cow::Borrowed(s),
+                    transformed => transformed,
+                },
                 Cow::Owned(s) => match t.transform(&s) {
                     Cow::Borrowed(_) => Cow::Owned(s),
                     Cow::Owned(new) => Cow::Owned(new),
