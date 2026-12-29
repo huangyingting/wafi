@@ -863,12 +863,12 @@ fn lex_word<'a>(
                 continue;
             }
             if src.get(*i + 1) == Some(&b'{')
-                && (had_unquoted_bytes || norm.iter().any(u8::is_ascii_alphabetic))
-                && let Some(close) = src[*i + 2..].iter().take(16).position(|&c| c == b'}')
+                && let Some(close) = src[*i + 2..].iter().take(40).position(|&c| c == b'}')
             {
-                let var_name = &src[*i + 2..*i + 2 + close];
-                if !var_name.is_empty()
-                    && var_name
+                let var_spec = &src[*i + 2..*i + 2 + close];
+                if (had_unquoted_bytes || norm.iter().any(u8::is_ascii_alphabetic))
+                    && !var_spec.is_empty()
+                    && var_spec
                         .iter()
                         .all(|c| c.is_ascii_alphanumeric() || *c == b'_')
                     && src
@@ -879,6 +879,12 @@ fn lex_word<'a>(
                     *i += 2 + close + 1;
                     continue;
                 }
+                // Preserve `${var}` and `${var:start:len}` intact (including closing `}`)
+                // for forward variable-assignment folding in `parser.rs`.
+                norm.extend_from_slice(&src[*i..*i + 2 + close + 1]);
+                *i += 2 + close + 1;
+                had_unquoted_bytes = true;
+                continue;
             }
         }
         // Backslash escape (`w\hoami`, `/b\in/s\h`). Keep Windows path separators `C:\Windows\...` intact!

@@ -474,10 +474,10 @@ pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
 fn map_confusable_cp(cp: u32) -> Option<u8> {
     match cp {
         0xff01..=0xff5e => Some((cp - 0xfee0) as u8),
-        0x2215 => Some(b'/'),
+        0x2215 | 0x2044 => Some(b'/'),
         0x2216 => Some(b'\\'),
-        // IDNA / WHATWG URL dot confusables (`。`, `｡`).
-        0x3002 | 0xff61 => Some(b'.'),
+        // IDNA / WHATWG URL dot confusables (`。`, `｡`, `︒`).
+        0x3002 | 0xff61 | 0xfe12 => Some(b'.'),
         // Circled Latin letters and digits (`ⓛⓞⓒⓐⓛⓗⓞⓢⓣ`, `①②⑦`).
         0x24b6..=0x24cf => Some(b'A' + (cp - 0x24b6) as u8),
         0x24d0..=0x24e9 => Some(b'a' + (cp - 0x24d0) as u8),
@@ -551,6 +551,21 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
             if (0x20..=0x7e).contains(&cp) {
                 ensure_out(&mut out, input, i).push(cp as u8);
                 i += 2;
+                continue;
+            }
+        }
+        // Raw 4-byte overlong UTF-8 (`0xF0 0x80 0x80..0x81 0x80..0xBF` -> ASCII `0x20..=0x7E`).
+        if has_high
+            && b == 0xf0
+            && i + 3 < input.len()
+            && input[i + 1] == 0x80
+            && (input[i + 2] == 0x80 || input[i + 2] == 0x81)
+            && (input[i + 3] & 0xc0) == 0x80
+        {
+            let cp = ((input[i + 2] as u32 & 0x3f) << 6) | (input[i + 3] as u32 & 0x3f);
+            if (0x20..=0x7e).contains(&cp) {
+                ensure_out(&mut out, input, i).push(cp as u8);
+                i += 4;
                 continue;
             }
         }

@@ -8,8 +8,11 @@
 //! is linear in its input, iterative (no unbounded recursion), and budgeted.
 #![forbid(unsafe_code)]
 
+pub mod context;
 pub mod decode;
+pub(crate) mod deser;
 pub(crate) mod js;
+pub(crate) mod ldap;
 pub mod lookup;
 pub mod nosql;
 pub mod path;
@@ -342,12 +345,35 @@ impl Engine {
     /// configured) and return the single highest-tier finding at or above
     /// `config.min_tier`.
     pub fn detect(&self, input: &[u8]) -> Option<DetailedFinding> {
-        if input.is_empty() || self.config.languages.is_empty() {
+        self.detect_with_languages(input, self.config.languages)
+    }
+
+    /// Context-aware detection for a single request field (surface + optional name/content-type).
+    pub fn detect_field(
+        &self,
+        ctx: &context::FieldContext<'_>,
+        value: &[u8],
+    ) -> Option<DetailedFinding> {
+        context::detect_field(self, ctx, value)
+    }
+
+    /// Whole-request semantic analysis with surface-aware detection, HTTP Parameter Pollution
+    /// (HPP) duplicate-key split-payload assembly, and cross-field tier correlation.
+    pub fn detect_request(&self, fields: &[context::Field<'_>]) -> context::RequestVerdict {
+        context::detect_request(self, fields)
+    }
+
+    pub(crate) fn detect_with_languages(
+        &self,
+        input: &[u8],
+        languages: LanguageSet,
+    ) -> Option<DetailedFinding> {
+        if input.is_empty() || languages.is_empty() {
             return None;
         }
         let raw_profile = ByteProfile::of(input);
         let mut best: Option<DetailedFinding> = None;
-        self.inspect_slice_with_profile(input, &raw_profile, &[], &mut best, None);
+        self.inspect_slice_with_profile_langs(input, &raw_profile, &[], languages, &mut best, None);
         if best.as_ref().is_some_and(|b| b.finding.tier == Tier::High) {
             return best;
         }
@@ -355,10 +381,11 @@ impl Engine {
             let decoded = decode::decode_variants_with_profile(input, &raw_profile, dcfg);
             for variant in decoded.variants {
                 let vprofile = ByteProfile::of(&variant.bytes);
-                self.inspect_slice_with_profile(
+                self.inspect_slice_with_profile_langs(
                     &variant.bytes,
                     &vprofile,
                     &variant.path,
+                    languages,
                     &mut best,
                     None,
                 );
@@ -409,14 +436,33 @@ impl Engine {
         profile: &ByteProfile,
         path: &[DecodeStep],
         best: &mut Option<DetailedFinding>,
+        per_lang: Option<&mut [Option<DetailedFinding>; 9]>,
+    ) {
+        self.inspect_slice_with_profile_langs(
+            bytes,
+            profile,
+            path,
+            self.config.languages,
+            best,
+            per_lang,
+        );
+    }
+
+    fn inspect_slice_with_profile_langs(
+        &self,
+        bytes: &[u8],
+        profile: &ByteProfile,
+        path: &[DecodeStep],
+        languages: LanguageSet,
+        best: &mut Option<DetailedFinding>,
         mut per_lang: Option<&mut [Option<DetailedFinding>; 9]>,
     ) {
-        if bytes.is_empty() || self.config.languages.is_empty() {
+        if bytes.is_empty() || languages.is_empty() {
             return;
         }
         for lang in DETECT_ORDER {
             let a = ALL_ANALYSERS[lang as usize];
-            if !self.config.languages.contains(lang) {
+            if !languages.contains(lang) {
                 continue;
             }
             if let Some(slots) = per_lang.as_deref()

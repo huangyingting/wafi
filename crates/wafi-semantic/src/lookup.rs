@@ -19,6 +19,9 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
     if profile.len < 4 {
         return false;
     }
+    if crate::ldap::maybe_matches(profile) {
+        return true;
+    }
     if profile.has(ByteClass::Brace)
         && profile
             .has_any(ByteClass::Dollar as u32 | ByteClass::Hash as u32 | ByteClass::Percent as u32)
@@ -462,6 +465,10 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
             context: "spel",
             span: start..end,
         });
+    }
+
+    if let Some(ldap_finding) = crate::ldap::detect(slice, profile) {
+        return Some(ldap_finding);
     }
 
     // Run bounded static evaluation for nested Log4j obfuscations only if `${` appears.

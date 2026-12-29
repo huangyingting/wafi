@@ -9,15 +9,46 @@ use crate::{Analyser, Finding, Language, Tier};
 const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_SEGMENTS: usize = 4096;
 
-/// Fast prefilter: path attacks need `.`, `/`, `\`, or `%`.
+/// Detect Windows NTFS Alternate Data Stream (ADS) evasion (`index.php::$DATA`,
+/// `web.config:$I30:$INDEX_ALLOCATION`, `file.asp:stream:$DATA`).
+fn has_ntfs_ads(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || !bytes.contains(&b':') || !bytes.contains(&b'$') {
+        return false;
+    }
+    const ADS_MARKERS: &[&[u8]] = &[
+        b"::$data",
+        b":$data",
+        b":$i30:$index_allocation",
+        b":$index_allocation",
+        b":$bitmap",
+        b":$attribute_list",
+    ];
+    for m in ADS_MARKERS {
+        if let Some(pos) = bytes
+            .windows(m.len())
+            .position(|w| w.eq_ignore_ascii_case(m))
+        {
+            // Must follow a filename character (not a standalone marker).
+            if pos > 0
+                && (bytes[pos - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[pos - 1], b'.' | b'_' | b'-'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fast prefilter: path attacks need `.`, `/`, `\`, `%`, or `:` + `$` (NTFS ADS).
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
     profile.len >= 3
-        && profile.has_any(
+        && (profile.has_any(
             ByteClass::Dot as u32
                 | ByteClass::Slash as u32
                 | ByteClass::Backslash as u32
                 | ByteClass::Percent as u32,
-        )
+        ) || (profile.has(ByteClass::Colon) && profile.has(ByteClass::Dollar)))
 }
 
 pub struct PathAnalyser;
@@ -127,6 +158,36 @@ fn normalize(input: &[u8], has_percent: bool) -> Normalized {
                 {
                     let b = (hi << 4) | lo;
                     // 3-byte overlong UTF-8: `%e0%80%af` (`/`), `%e0%80%ae` (`.`), `%e0%81%9c` (`\`).
+                    // Check for 4-byte overlong UTF-8 (`%f0%80%80%af` = `/`, `%f0%80%80%ae` = `.`, `%f0%80%81%9c` = `\`).
+                    if b == 0xf0
+                        && i + 11 < cur.len()
+                        && cur[i + 3] == b'%'
+                        && cur[i + 6] == b'%'
+                        && cur[i + 9] == b'%'
+                        && let (Some(h2), Some(l2), Some(h3), Some(l3), Some(h4), Some(l4)) = (
+                            hex_val(cur[i + 4]),
+                            hex_val(cur[i + 5]),
+                            hex_val(cur[i + 7]),
+                            hex_val(cur[i + 8]),
+                            hex_val(cur[i + 10]),
+                            hex_val(cur[i + 11]),
+                        )
+                    {
+                        let b2 = (h2 << 4) | l2;
+                        let b3 = (h3 << 4) | l3;
+                        let b4 = (h4 << 4) | l4;
+                        if b2 == 0x80 && (b3 == 0x80 || b3 == 0x81) && (b4 & 0xc0) == 0x80 {
+                            let cp = ((b3 as u32 & 0x3f) << 6) | (b4 as u32 & 0x3f);
+                            if cp == b'/' as u32 || cp == b'\\' as u32 || cp == b'.' as u32 {
+                                had_overlong_utf8 = true;
+                                had_encoded_path_char = true;
+                                next.push(cp as u8);
+                                changed = true;
+                                i += 12;
+                                continue;
+                            }
+                        }
+                    }
                     if b == 0xe0
                         && i + 8 < cur.len()
                         && cur[i + 3] == b'%'
@@ -220,20 +281,58 @@ fn normalize(input: &[u8], has_percent: bool) -> Normalized {
     while i < cur.len() {
         if cur[i] == 0 {
             had_nul = true;
+            // NUL-split traversal smuggling (`.%00./`, `/%00../`): skip NUL between
+            // path dots/slashes so `..` still reassembles, while preserving trailing
+            // NUL extension truncation (`etc/passwd%00.jpg`).
+            let prev_is_path = cleaned
+                .last()
+                .is_some_and(|&c| matches!(c, b'.' | b'/' | b'\\'));
+            let next_is_path = cur
+                .get(i + 1)
+                .is_some_and(|&c| matches!(c, b'.' | b'/' | b'\\'));
+            if prev_is_path && next_is_path {
+                i += 1;
+                continue;
+            }
             break;
         }
+        // Raw 4-byte overlong UTF-8 (`0xF0 0x80 0x80..0x81 0x80..0xBF`).
+        if i + 3 < cur.len()
+            && cur[i] == 0xf0
+            && cur[i + 1] == 0x80
+            && (cur[i + 2] == 0x80 || cur[i + 2] == 0x81)
+            && (cur[i + 3] & 0xc0) == 0x80
+        {
+            let cp = ((cur[i + 2] as u32 & 0x3f) << 6) | (cur[i + 3] as u32 & 0x3f);
+            let mapped = match cp {
+                0x2f => Some(b'/'),
+                0x5c => {
+                    had_backslash = true;
+                    Some(b'/')
+                }
+                0x2e => Some(b'.'),
+                _ => None,
+            };
+            if let Some(ch) = mapped {
+                had_overlong_utf8 = true;
+                cleaned.push(ch);
+                i += 4;
+                continue;
+            }
+        }
         // Raw 3-byte overlong (`0xE0 0x80 0xAF`/`0xAE`) and Unicode confusables:
-        // U+2215 (E2 88 95 `/`), U+2216 (E2 88 96 `\`), U+FF0F (EF BC 8F `/`),
-        // U+FF3C (EF BC BC `\`), U+FF0E (EF BC 8E `.`).
+        // U+2215 (E2 88 95 `/`), U+2044 (E2 81 84 `/`), U+2216 (E2 88 96 `\`),
+        // U+FF0F (EF BC 8F `/`), U+FF3C (EF BC BC `\`), U+FF0E (EF BC 8E `.`),
+        // U+FE12 (EF B8 92 `.`).
         if i + 2 < cur.len() {
             let tri = [cur[i], cur[i + 1], cur[i + 2]];
             let mapped = match tri {
-                [0xe2, 0x88, 0x95] | [0xef, 0xbc, 0x8f] => Some(b'/'),
+                [0xe2, 0x88, 0x95] | [0xe2, 0x81, 0x84] | [0xef, 0xbc, 0x8f] => Some(b'/'),
                 [0xe2, 0x88, 0x96] | [0xef, 0xbc, 0xbc] => {
                     had_backslash = true;
                     Some(b'/')
                 }
-                [0xef, 0xbc, 0x8e] => Some(b'.'),
+                [0xef, 0xbc, 0x8e] | [0xef, 0xb8, 0x92] => Some(b'.'),
                 [0xe0, b2, b3] if (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 => {
                     let cp = ((b2 as u32 & 0x3f) << 6) | (b3 as u32 & 0x3f);
                     match cp {
@@ -479,6 +578,7 @@ fn seg_could_trigger_sensitive_or_traversal(raw_seg: &[u8], has_slash: bool) -> 
                 || raw_seg.eq_ignore_ascii_case(b".svn")
                 || raw_seg.eq_ignore_ascii_case(b".ssh")
                 || raw_seg.eq_ignore_ascii_case(b".env")
+                || raw_seg.eq_ignore_ascii_case(b".env~")
                 || (raw_seg.len() > 5 && raw_seg[..5].eq_ignore_ascii_case(b".env."))
                 || raw_seg.eq_ignore_ascii_case(b".htaccess")
                 || raw_seg.eq_ignore_ascii_case(b".htpasswd")
@@ -532,14 +632,23 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     );
 
     if !needs_norm {
-        if profile.has(ByteClass::Colon) && profile.has(ByteClass::Slash) && has_lfi_wrapper(slice)
-        {
-            return Some(Finding {
-                tier: Tier::High,
-                construct: "path.lfi_wrapper",
-                context: "path",
-                span: 0..slice.len(),
-            });
+        if profile.has(ByteClass::Colon) {
+            if profile.has(ByteClass::Slash) && has_lfi_wrapper(slice) {
+                return Some(Finding {
+                    tier: Tier::High,
+                    construct: "path.lfi_wrapper",
+                    context: "path",
+                    span: 0..slice.len(),
+                });
+            }
+            if profile.has(ByteClass::Dollar) && has_ntfs_ads(slice) {
+                return Some(Finding {
+                    tier: Tier::High,
+                    construct: "path.ntfs_ads",
+                    context: "path",
+                    span: 0..slice.len(),
+                });
+            }
         }
         // Zero-allocation fast pass: if no segment is a traversal or sensitive candidate,
         // no path finding is possible.
@@ -573,7 +682,11 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     }
 
     let norm = normalize(slice, profile.has(ByteClass::Percent));
-    if !norm.had_overlong_utf8 && !norm.had_nul && !has_lfi_wrapper(&norm.bytes) {
+    if !norm.had_overlong_utf8
+        && !norm.had_nul
+        && !has_lfi_wrapper(&norm.bytes)
+        && !has_ntfs_ads(&norm.bytes)
+    {
         let has_slash = norm.bytes.contains(&b'/');
         let mut maybe_interesting = false;
         let mut non_empty = 0usize;
@@ -616,6 +729,14 @@ fn detect_normalized(
         return Some(Finding {
             tier: Tier::High,
             construct: "path.lfi_wrapper",
+            context: "path",
+            span: 0..slice.len(),
+        });
+    }
+    if has_ntfs_ads(path) {
+        return Some(Finding {
+            tier: Tier::High,
+            construct: "path.ntfs_ads",
             context: "path",
             span: 0..slice.len(),
         });
@@ -703,6 +824,9 @@ fn detect_normalized(
         .iter()
         .any(|ext| canon.ends_with(ext));
     let has_dotenv_variant = stack.iter().any(|seg| {
+        if seg.eq_ignore_ascii_case(b".env~") {
+            return true;
+        }
         if seg.len() > 5 && seg[..5].eq_ignore_ascii_case(b".env.") {
             let suffix = &seg[5..];
             !suffix.eq_ignore_ascii_case(b"example")

@@ -1327,36 +1327,126 @@ impl<'a> JsParser<'a> {
     }
 
     /// Parse `[ ... ]`, returning the folded constant string if the key is a
-    /// string literal or `'a' + 'b'` concatenation (e.g. `window['al'+'ert']`).
+    /// string literal, `'a' + 'b'` concatenation, `String.fromCharCode(...)`, or `atob(...)`.
     fn parse_computed_member_key(&mut self) -> Option<Vec<u8>> {
         let start = self.pos;
-        let mut folded = Vec::new();
-        if let Some(tok) = self.peek().cloned()
-            && tok.kind == TokKind::String
+        if let Some(folded) = self.try_fold_const_string()
+            && self.peek_kind() == Some(TokKind::RBracket)
         {
-            folded.extend_from_slice(&decode_js_string(self.text(&tok)));
-            self.bump();
-            let mut all_strings = true;
-            while self.peek_kind() == Some(TokKind::Plus) {
-                if let Some(next) = self.tokens.get(self.pos + 1).cloned()
-                    && next.kind == TokKind::String
-                {
-                    self.bump(); // '+'
-                    self.bump(); // string
-                    folded.extend_from_slice(&decode_js_string(self.text(&next)));
-                } else {
-                    all_strings = false;
-                    break;
-                }
-            }
-            if all_strings && self.peek_kind() == Some(TokKind::RBracket) {
-                return Some(folded);
-            }
+            return Some(folded);
         }
         // Fallback: rewind and parse general expression inside `[ ... ]`.
         self.pos = start;
         if self.peek_kind() != Some(TokKind::RBracket) {
             self.parse_expr_list();
+        }
+        None
+    }
+
+    /// Try to fold a bounded constant JS string expression:
+    /// - string literals (`'a' + 'b' + 'c'`)
+    /// - `String.fromCharCode(97, 108, ...)` / `fromCharCode(0x61, ...)`
+    /// - `atob("YWxlcnQ=")` / `window.atob("...")`
+    fn try_fold_const_string(&mut self) -> Option<Vec<u8>> {
+        const MAX_FOLDED: usize = 256;
+        let start = self.pos;
+        let mut out = self.try_fold_const_string_atom(MAX_FOLDED)?;
+        let mut parts = 1usize;
+        while self.peek_kind() == Some(TokKind::Plus) && parts < 16 {
+            let plus_pos = self.pos;
+            self.bump();
+            if let Some(next_part) = self.try_fold_const_string_atom(MAX_FOLDED - out.len()) {
+                out.extend_from_slice(&next_part);
+                parts += 1;
+            } else {
+                self.pos = plus_pos;
+                break;
+            }
+        }
+        if out.is_empty() {
+            self.pos = start;
+            return None;
+        }
+        Some(out)
+    }
+
+    fn try_fold_const_string_atom(&mut self, max_len: usize) -> Option<Vec<u8>> {
+        let start = self.pos;
+        let tok = self.peek()?.clone();
+        if tok.kind == TokKind::String {
+            let decoded = decode_js_string(self.text(&tok));
+            if decoded.len() <= max_len {
+                self.bump();
+                return Some(decoded);
+            }
+            return None;
+        }
+        if tok.kind == TokKind::Ident {
+            let first = decode_js_ident(self.text(&tok));
+            // `atob("...")` or `window.atob("...")` / `self.atob("...")`
+            // `String.fromCharCode(97, 108, ...)` or `fromCharCode(...)`
+            let mut callee = first.into_owned();
+            self.bump();
+            if self.peek_kind() == Some(TokKind::Dot) {
+                self.bump();
+                if let Some(prop) = self.peek().cloned()
+                    && prop.kind == TokKind::Ident
+                {
+                    callee = decode_js_ident(self.text(&prop)).into_owned();
+                    self.bump();
+                } else {
+                    self.pos = start;
+                    return None;
+                }
+            }
+            if self.peek_kind() != Some(TokKind::LParen) {
+                self.pos = start;
+                return None;
+            }
+            self.bump(); // '('
+            if callee.eq_ignore_ascii_case(b"fromCharCode") {
+                let mut bytes = Vec::new();
+                let mut count = 0usize;
+                while let Some(arg) = self.peek().cloned() {
+                    if arg.kind == TokKind::RParen {
+                        self.bump();
+                        return (!bytes.is_empty()).then_some(bytes);
+                    }
+                    if arg.kind != TokKind::Number || count >= max_len.min(128) {
+                        break;
+                    }
+                    let raw = self.text(&arg);
+                    let code = parse_js_u32_num(raw)?;
+                    if (0x20..=0x7e).contains(&code) || matches!(code, 0x09 | 0x0a | 0x0d) {
+                        bytes.push(code as u8);
+                    } else {
+                        break;
+                    }
+                    count += 1;
+                    self.bump();
+                    if self.peek_kind() == Some(TokKind::Comma) {
+                        self.bump();
+                    }
+                }
+                self.pos = start;
+                return None;
+            }
+            if callee.eq_ignore_ascii_case(b"atob")
+                && let Some(arg) = self.peek().cloned()
+                && arg.kind == TokKind::String
+            {
+                let b64 = decode_js_string(self.text(&arg));
+                self.bump();
+                if self.peek_kind() == Some(TokKind::RParen) {
+                    self.bump();
+                    if let Some(decoded) = decode_ascii_base64(&b64, max_len) {
+                        return Some(decoded);
+                    }
+                }
+                self.pos = start;
+                return None;
+            }
+            self.pos = start;
         }
         None
     }
@@ -1660,6 +1750,80 @@ impl ExprInfo {
                 m.eq_ignore_ascii_case(b"call") || m.eq_ignore_ascii_case(b"pcall")
             })
     }
+}
+
+fn parse_js_u32_num(raw: &[u8]) -> Option<u32> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() > 2 && raw[0] == b'0' && (raw[1] == b'x' || raw[1] == b'X') {
+        let s = std::str::from_utf8(&raw[2..]).ok()?;
+        return u32::from_str_radix(s, 16).ok();
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    s.parse::<u32>().ok()
+}
+
+fn decode_ascii_base64(input: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3 / 4).min(max_out));
+    let mut buf = [0u8; 4];
+    let mut n = 0usize;
+    let mut pad = 0usize;
+    for &b in input {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            buf[n] = 0;
+            n += 1;
+        } else {
+            if pad > 0 {
+                return None;
+            }
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                _ => return None,
+            };
+            buf[n] = v;
+            n += 1;
+        }
+        if n == 4 {
+            let b0 = (buf[0] << 2) | (buf[1] >> 4);
+            let b1 = (buf[1] << 4) | (buf[2] >> 2);
+            let b2 = (buf[2] << 6) | buf[3];
+            let push_ok = |out: &mut Vec<u8>, c: u8| -> bool {
+                if out.len() >= max_out {
+                    return false;
+                }
+                if (0x20..=0x7e).contains(&c) || matches!(c, b'\t' | b'\r' | b'\n') {
+                    out.push(c);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !push_ok(&mut out, b0) {
+                return None;
+            }
+            if pad < 2 && !push_ok(&mut out, b1) {
+                return None;
+            }
+            if pad < 1 && !push_ok(&mut out, b2) {
+                return None;
+            }
+            n = 0;
+            pad = 0;
+        }
+    }
+    if n != 0 || out.is_empty() {
+        return None;
+    }
+    Some(out)
 }
 
 /// Analyse a JavaScript body (`<script>`, `on*=` handler, or `javascript:` URI).

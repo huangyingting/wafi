@@ -211,6 +211,33 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn dollar_quoted(&self, start: usize) -> Option<(Kind, usize)> {
+        // PostgreSQL dollar-quoted string: `$$...$$` or `$tag$...$tag$` (tag <= 32 ident chars).
+        let mut tag_end = start + 1;
+        while tag_end < self.input.len() && tag_end - start <= 33 {
+            let c = self.input[tag_end];
+            if c == b'$' {
+                let delim = &self.input[start..=tag_end];
+                let body_start = tag_end + 1;
+                if let Some(rel) = self.input[body_start..]
+                    .windows(delim.len())
+                    .position(|w| w == delim)
+                {
+                    return Some((
+                        Kind::Str { terminated: true },
+                        body_start + rel + delim.len(),
+                    ));
+                }
+                return None;
+            }
+            if !(c.is_ascii_alphanumeric() || c == b'_') {
+                return None;
+            }
+            tag_end += 1;
+        }
+        None
+    }
+
     pub fn next_token(&mut self) -> Option<Token> {
         if let Some(start) = self.skip_trivia() {
             return Some(Token {
@@ -224,6 +251,13 @@ impl<'a> Lexer<'a> {
         let next = self.at(start + 1);
         let (kind, end) = match b {
             b'\'' | b'"' => self.quoted(start, b),
+            b'$' if next == b'$' || next.is_ascii_alphabetic() || next == b'_' => {
+                if let Some(dq) = self.dollar_quoted(start) {
+                    dq
+                } else {
+                    (Kind::Other, start + 1)
+                }
+            }
             b'`' | b'[' => {
                 let close = if b == b'`' { b'`' } else { b']' };
                 match self.input[start + 1..].iter().position(|&c| c == close) {

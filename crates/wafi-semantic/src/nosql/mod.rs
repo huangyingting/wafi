@@ -15,7 +15,13 @@ const MAX_SCAN_BYTES: usize = 128 * 1024;
 /// (JS `$where` return-breakout), `.` + `(` (`db.<coll>.find(...)`, `redis.call(...)`),
 /// quote + `&&`/`||` (`' && this.password`), or uppercase Redis commands / RESP `*`.
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
-    if profile.len < 3 || !profile.has_alpha() {
+    if profile.len < 3 {
+        return false;
+    }
+    if crate::deser::maybe_matches(profile) {
+        return true;
+    }
+    if !profile.has_alpha() {
         return false;
     }
     if profile.has(ByteClass::Dollar)
@@ -220,10 +226,19 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     }
 
     // 3. Redis RESP frames & inline admin/exfil commands.
-    if profile.has(ByteClass::Upper)
+    if (profile.has(ByteClass::Upper)
+        && (profile.has(ByteClass::Space) || profile.len == 7 || profile.len == 8))
         || (profile.has(ByteClass::Newline) && profile.has(ByteClass::OpPunct))
     {
         redis::detect_redis(slice, &mut best);
+    }
+
+    // 4. Deserialization (Java / PHP / .NET `$type`), YAML unsafe tags / alias bombs,
+    //    and JavaScript Prototype Pollution.
+    if best.as_ref().is_none_or(|b| b.tier < Tier::High)
+        && let Some(deser_finding) = crate::deser::detect(slice, profile)
+    {
+        update_best(&mut best, deser_finding);
     }
 
     best

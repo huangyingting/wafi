@@ -37,6 +37,13 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
     {
         return true;
     }
+    if profile.has(ByteClass::Paren)
+        && profile.has_quote()
+        && profile.has(ByteClass::Lower)
+        && profile.len >= 16
+    {
+        return true;
+    }
     profile.has_alpha()
         && ((profile.has(ByteClass::Space)
             && profile.has_any(
@@ -520,6 +527,116 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
     if best.as_ref().is_none_or(|b| candidate.tier > b.tier) {
         *best = Some(candidate);
     }
+}
+
+/// Check obfuscated PowerShell cradles:
+/// - Call-operator concatenation: `&('i'+'ex')`, `.('i'+'ex')`, `&("in"+"voke-expression")`
+/// - Backtick-obfuscated `i`ex` / `p`o`w`e`r`s`h`e`l`l` with `-enc`/`-e`/`New-Object`/`DownloadString`
+fn check_powershell_obfuscated_cradle(slice: &[u8], best: &mut Option<Finding>) -> bool {
+    // 1. Call-operator concat `&('i'+'ex')` or `.('i'+'ex')`.
+    for (pos, w) in slice.windows(2).enumerate() {
+        if matches!(w, b"&(" | b".(") {
+            let rest = &slice[pos + 2..slice.len().min(pos + 64)];
+            if let Some(close) = rest.iter().position(|&c| c == b')') {
+                let inner = &rest[..close];
+                if inner.contains(&b'+') {
+                    let folded: Vec<u8> = inner
+                        .iter()
+                        .copied()
+                        .filter(|&c| c.is_ascii_alphabetic() || c == b'-')
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
+                    if matches!(
+                        folded.as_slice(),
+                        b"iex" | b"invoke-expression" | b"powershell" | b"cmd" | b"whoami" | b"net"
+                    ) {
+                        update_best(
+                            best,
+                            Finding {
+                                tier: Tier::High,
+                                construct: "shell.powershell",
+                                context: "powershell_concat",
+                                span: pos..(pos + 2 + close + 1),
+                            },
+                        );
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Backtick-obfuscated PowerShell (`p`o`w`e`r`s`h`e`l`l -enc ...`, `i`ex (new-object ...)`).
+    if slice.contains(&b'`') && slice.len() <= 2048 {
+        let stripped: Vec<u8> = slice.iter().copied().filter(|&c| c != b'`').collect();
+        let has_ps_cmd = contains_ci(&stripped, b"powershell")
+            || contains_ci(&stripped, b"invoke-expression")
+            || contains_ci(&stripped, b"iex ")
+            || contains_ci(&stripped, b"iex(");
+        let has_ps_payload = contains_ci(&stripped, b"-enc")
+            || contains_ci(&stripped, b"-encodedcommand")
+            || contains_ci(&stripped, b"downloadstring")
+            || contains_ci(&stripped, b"net.webclient")
+            || contains_ci(&stripped, b"new-object")
+            || contains_ci(&stripped, b"invoke-webrequest")
+            || contains_ci(&stripped, b"iwr ")
+            || contains_ci(&stripped, b"http://")
+            || contains_ci(&stripped, b"https://");
+        if has_ps_cmd && has_ps_payload {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct: "shell.powershell",
+                    context: "powershell_backtick",
+                    span: 0..slice.len(),
+                },
+            );
+            return true;
+        }
+    }
+    false
+}
+
+/// Check inline scripting-language code execution injected into server-side eval sinks:
+/// e.g. Python `eval(compile('...import time; time.sleep(20)...', 'a', 'single'))`,
+/// `__import__('os').system(...)`, PHP `system(...)`/`passthru(...)`/`shell_exec(...)`.
+fn check_inline_code_exec(slice: &[u8], best: &mut Option<Finding>) -> bool {
+    if (contains_ci(slice, b"eval(compile(") || contains_ci(slice, b"exec(compile("))
+        && (contains_ci(slice, b"import ")
+            || contains_ci(slice, b"__import__")
+            || contains_ci(slice, b"sleep(")
+            || contains_ci(slice, b"system(")
+            || contains_ci(slice, b"popen("))
+    {
+        update_best(
+            best,
+            Finding {
+                tier: Tier::High,
+                construct: "shell.code_exec",
+                context: "python_eval_compile",
+                span: 0..slice.len(),
+            },
+        );
+        return true;
+    }
+    if contains_ci(slice, b"__import__('os')")
+        || contains_ci(slice, b"__import__(\"os\")")
+        || contains_ci(slice, b"__import__('subprocess')")
+        || contains_ci(slice, b"__import__(\"subprocess\")")
+    {
+        update_best(
+            best,
+            Finding {
+                tier: Tier::High,
+                construct: "shell.code_exec",
+                context: "python_import",
+                span: 0..slice.len(),
+            },
+        );
+        return true;
+    }
+    false
 }
 
 /// Check Server-Side Includes (`<!--#exec cmd="..."-->`).
@@ -1320,8 +1437,18 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
         return None;
     }
 
+    let mut best: Option<Finding> = None;
+
+    if profile.has(ByteClass::Paren)
+        && profile.has_quote()
+        && (slice.contains(&b'_') || contains_ci(slice, b"compile("))
+        && check_inline_code_exec(slice, &mut best)
+    {
+        return best;
+    }
+
     // Zero-allocation fast exit for benign URLs, paths, MIME types, and headers
-    // that only passed `maybe_matches` via `Slash` with no separator, brace, or space:
+    // that only passed `maybe_matches` via `Slash` or `Paren+Quote` with no separator, brace, or space:
     // without separators/braces/whitespace, only an absolute `/bin/...` executable path
     // (possibly quote- or backslash-prefixed) can form a shell finding.
     if !profile.has_any(SHELL_SEP_MASK)
@@ -1332,15 +1459,14 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
         return None;
     }
 
-    let mut best: Option<Finding> = None;
-
     // 1. Server-Side Includes (`<!--#exec cmd="..."-->`).
     if profile.has(ByteClass::Lt) && profile.has(ByteClass::Hash) {
         check_ssi_exec(slice, &mut best);
     }
 
     // 1b. PowerShell .NET reverse-shell / execution cradles (`New-Object Net.Sockets.TCPClient`,
-    //     `[text.encoding]::ASCII`, `[System.Convert]::FromBase64String`, `|Out-String`).
+    //     `[text.encoding]::ASCII`, `[System.Convert]::FromBase64String`, `|Out-String`,
+    //     call-operator concat `&('i'+'ex')` / `.('i'+'ex')`, or inline Python `eval(compile(...))`).
     if profile.has(ByteClass::Dollar)
         && profile.has(ByteClass::Paren)
         && (contains_ci(slice, b"net.sockets.tcpclient")
@@ -1358,6 +1484,15 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
             },
         );
         return best;
+    }
+
+    if profile.has(ByteClass::Paren) {
+        if check_powershell_obfuscated_cradle(slice, &mut best) {
+            return best;
+        }
+        if check_inline_code_exec(slice, &mut best) {
+            return best;
+        }
     }
 
     // 2. Bare shell parse.

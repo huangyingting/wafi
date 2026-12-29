@@ -25,15 +25,17 @@ caught. Deterministic, in-process, linear time, no online learning.
 - **Step 3 (analysers)** and **`wafi-modsec` operators** (each accepts an
   optional `[low|medium|high]` tier, defaulting to `medium`, and captures the
   construct name in `%{TX.0}`; `@detectSQLi` and `@detectXSS` are unchanged):
-  - Phase 1: `sql` (`@detectSQLi2`: multi-dialect lexer + non-recursive grammar), `lookup` (`@detectLookup`: Log4j/EL/SpEL/OGNL static evaluator), `path` (`@detectPath`: canonicaliser, traversal, overlong UTF-8, sensitive files)
-  - Phase 2: `xss` (`@detectXSS2`: HTML5 tag/attribute tokenizer, URI/CSS/srcdoc, breakout contexts, shared ECMAScript lexer/parser `js.rs`), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell lexer + iterative pipeline/subshell IR parser + `$IFS`/quote/ANSI-C de-obfuscation)
-  - Phase 3: `template` (`@detectSSTI`: multi-engine block extractor including `[[…]]`, expression lexer with escape/concat folding, structural parser), `nosql` (`@detectNoSQL`: structural JSON/JS-object/bracket parser, shared `js.rs` MongoDB/Lua parser, Redis RESP/inline command parser), `ssrf` (`@detectSSRF`: URL authority + WHATWG IPv4/IPv6 spellings + cloud metadata), `xml` (`@detectXXE`: XML 1.0/DTD/PI tokenizer with CDATA-smuggled DTD descent, XInclude/XSLT judge, entity-expansion dependency graph)
+  - Phase 1: `sql` (`@detectSQLi2`: multi-dialect lexer incl. PostgreSQL dollar-quoted strings & MySQL version comments + non-recursive grammar), `lookup` (`@detectLookup`: Log4j/EL/SpEL/OGNL static evaluator + RFC 4515 LDAP filter parser `ldap.rs`), `path` (`@detectPath`: canonicaliser, traversal, overlong UTF-8, PHP stream wrappers, sensitive files)
+  - Phase 2: `xss` (`@detectXSS2`: HTML5 tag/attribute tokenizer, SVG/meta/URI/CSS/srcdoc, breakout contexts, shared ECMAScript lexer/parser `js.rs` incl. template literals), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell lexer + iterative pipeline/subshell IR parser + `$IFS`/brace/process-sub/PowerShell de-obfuscation)
+  - Phase 3: `template` (`@detectSSTI`: multi-engine block extractor including `[[…]]`, expression lexer with escape/concat folding, structural parser), `nosql` (`@detectNoSQL`: structural JSON/JS-object/bracket parser, shared `js.rs` MongoDB/Lua parser, Redis RESP/inline/CRLF parser, deserialization & prototype-pollution parser `deser.rs`), `ssrf` (`@detectSSRF`: URL authority + WHATWG IPv4/IPv6 spellings + cloud metadata + OAST), `xml` (`@detectXXE`: XML 1.0/DTD/PI tokenizer with CDATA-smuggled DTD descent, XInclude/XSLT judge, entity-expansion dependency graph, XPath 1.0/2.0 injection detector)
 - **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [langs=...]`)**:
   orchestrates optional bounded decoding (`decode_variants_with_profile`),
   single-pass `ByteProfile` reuse (`detect_with_profile`), containment-first
   attribution ordering (`DETECT_ORDER`: `Xml → Lookup → Template → Xss → NoSql
-  → Sql → Shell → Ssrf → Path`), opt-in SSRF OAST domains
-  (`Config::with_ssrf_oast_domains`), and configurable `fail_closed_over_budget`.
+  → Sql → Shell → Ssrf → Path`), surface-aware single-field and whole-request
+  HPP/cross-field correlation (`detect_field` / `detect_request` in `context.rs`),
+  opt-in SSRF OAST domains (`Config::with_ssrf_oast_domains`), and configurable
+  `fail_closed_over_budget`.
 - **Fuzz targets**: `sql_detect` and `semantic_detect` (differential
   `detect == detect_with_profile`, `decode_variants == decode_variants_with_profile`,
   `Engine::detect` vs `Engine::analyze` max-tier consistency, and OAST checks).
@@ -277,16 +279,16 @@ additional attack languages, and maintains **0.09% FP on BlazeHTTP**
 
 Evaluated on the stratified multi-source corpus (`/data/wafi-datasets/semantic-eval/`: `wamm`, `modsec30d`, `waftester`, `nuclei-cves`, `openappsec-legit`) with strict Dev/Holdout separation (Holdout raw samples never inspected during tuning).
 
-#### v1 → v2 → v2.1 → v2.2 → v2.3 progression (with bounded decode)
+#### v1 → v2 → v2.1 → v2.2 → v2.3 → v2.4 progression (with bounded decode)
 
-| Split / slice | Records | v1 (`M` / `H`) | v2 (`M` / `H`) | v2.1 (`M` / `H`) | v2.2 (`M` / `H`) | **v2.3 (`M` / `H`)** |
+| Split / slice | Records | v1 (`M` / `H`) | v2 (`M` / `H`) | v2.2 (`M` / `H`) | v2.3 (`M` / `H`) | **v2.4 (`M` / `H`)** |
 | --- | ---: | --- | --- | --- | --- | --- |
-| Dev `strong_construct` recall | 155,625 | 82.48% / 68.42% | 92.72% / 83.89% | 92.81% / 83.98% | 93.01% / 84.18% | **95.24% / 86.76%** |
-| Dev `benign_hard` FPR (`openappsec-legit`) | 272,340 (267,069) | 1.72% / 0.89% | 0.20% / 0.17% (0.18% / 0.15%) | 0.20% / 0.17% (0.18% / 0.15%) | 0.15% / 0.12% (0.13% / 0.10%) | **0.15% / 0.12%** (**0.13% / 0.10%**) |
-| Dev `benign_full` FPR (`openappsec-legit`) | 876,585 (771,255) | 0.82% / 0.36% | 0.20% / 0.07% (0.08% / 0.06%) | 0.20% / 0.07% (0.08% / 0.06%) | 0.18% / 0.06% (0.07% / 0.04%) | **0.18% / 0.06%** (**0.06% / 0.04%**) |
-| **Holdout `strong_construct` recall** | **37,734** | 84.78% / 69.93% | 94.89% / 85.70% | 94.97% / 85.79% | 95.15% / 85.97% | **96.30% / 87.35%** |
-| **Holdout `benign_hard` FPR** (`openappsec`) | **75,110** (73,768) | 1.37% / 0.90% | 0.23% / 0.11% (0.21% / 0.10%) | 0.23% / 0.11% (0.22% / 0.10%) | 0.22% / 0.10% (0.20% / 0.08%) | **0.22% / 0.10%** (**0.20% / 0.08%**) |
-| **Holdout `benign_full` FPR** (`openappsec`) | **217,634** (192,753) | 0.64% / 0.33% | 0.19% / 0.05% (0.09% / 0.04%) | 0.19% / 0.05% (0.09% / 0.04%) | 0.18% / 0.05% (0.08% / 0.03%) | **0.18% / 0.05%** (**0.08% / 0.03%**) |
+| Dev `strong_construct` recall | 155,625 | 82.48% / 68.42% | 92.72% / 83.89% | 93.01% / 84.18% | 95.24% / 86.76% | **95.38% / 86.91%** |
+| Dev `benign_hard` FPR (`openappsec-legit`) | 272,340 (267,069) | 1.72% / 0.89% | 0.20% / 0.17% (0.18% / 0.15%) | 0.15% / 0.12% (0.13% / 0.10%) | 0.15% / 0.12% (0.13% / 0.10%) | **0.15% / 0.12%** (**0.13% / 0.10%**) |
+| Dev `benign_full` FPR (`openappsec-legit`) | 876,585 (771,255) | 0.82% / 0.36% | 0.20% / 0.07% (0.08% / 0.06%) | 0.18% / 0.06% (0.07% / 0.04%) | 0.18% / 0.06% (0.06% / 0.04%) | **0.18% / 0.06%** (**0.06% / 0.04%**) |
+| **Holdout `strong_construct` recall** | **37,734** | 84.78% / 69.93% | 94.89% / 85.70% | 95.15% / 85.97% | 96.30% / 87.35% | **96.47% / 87.52%** |
+| **Holdout `benign_hard` FPR** (`openappsec`) | **75,110** (73,768) | 1.37% / 0.90% | 0.23% / 0.11% (0.21% / 0.10%) | 0.22% / 0.10% (0.20% / 0.08%) | 0.22% / 0.10% (0.20% / 0.08%) | **0.22% / 0.10%** (**0.20% / 0.08%**) |
+| **Holdout `benign_full` FPR** (`openappsec`) | **217,634** (192,753) | 0.64% / 0.33% | 0.19% / 0.05% (0.09% / 0.04%) | 0.18% / 0.05% (0.08% / 0.03%) | 0.18% / 0.05% (0.08% / 0.03%) | **0.18% / 0.05%** (**0.08% / 0.03%**) |
 
 - **v2.1** closed grammar blind spots across XSS (`ng-*` sink directives, HTML-comment URI schemes, CDATA-split mXSS, standalone `eval`/`Function`/DOM script, NUL-smuggled JS), Template (`{{=}}`, `| system` sink filters, Razor `@{...}`, Smarty `{php ...}` / `Class::method(...)`, Pug), NoSQL (MongoDB top-level update operators, Redis `SCRIPT LOAD`/`DEBUG`/`SET`), Shell (leading standalone redirections, `tr`), SSRF (OCI `192.0.0.192`, `rancher-metadata`, `jar:`, slashless `http:127.0.0.1/`), and SQL (PostgreSQL `COPY ... TO/FROM`), and added strict O(N) lookahead budgets to `shell/lexer.rs` and `template/lexer.rs`.
 - **v2.2** delivered three orthogonal improvements (all 100% portable, `#![forbid(unsafe_code)]`):
@@ -298,17 +300,22 @@ Evaluated on the stratified multi-source corpus (`/data/wafi-datasets/semantic-e
   2. **XSS & Unicode confusables**: IDNA dot (`。`/`｡`) and circled Latin/digit confusables (`decode.rs`), HTML5 abrupt-closing comments (`<!-->`/`<!--->`), inline comment-split tag names (`<scr<!--...-->ipt>`), `</script>` breakouts, closing-quote `*`/`,`/`in ` JS breakouts, and standalone JS exec sinks (`new Function`, `setTimeout`/`setInterval`, `open('java'+'script:...')`, `[n].map(alert)`, `.constructor`, `document.location='java\tscript:...'`).
   3. **Shell & Template RCE/SSTI**: strict `immediate_sep` for `;{id}`, standalone script interpreters (`python -c`, `perl -e`, `ruby -e`, `lua -e`, `php -r`, `node -e`, `awk`), Windows LOLBins (`reg`, `regsvr32`, `type`), `/dev/tcp/` in args, PowerShell `.NET` cradles, telemetry-filtered JSON-string unwrapping (`shell/`), symmetric JSON-escaped `\"...\"` string lexing in `template/lexer.rs`, Velocity `#set` RHS probes, Django `{% debug %}`/`secret_key`, XWiki `{{groovy}}`/`{{python}}`, SSI directives, SSTI polyglot, and inline `<?php ... ?>` fallback (`template/`).
   4. **SSRF (`40.67% → 97.00%` on Locked Holdout)**: built-in public OAST domain detection in URLs and bounded single-pass bare hostnames, `localhost.localdomain`, leading-IPv4/DNS-rebinding (`127.0.0.1.<tld>`, `1u.ms`, `rbndr.us`), and NUL/`%00` authority truncation (`ssrf.rs`).
+- **v2.4** deepened semantic grammar coverage across 4 waves inside `wafi-semantic` (keeping `Language::ALL` at 9 variants, zero Holdout FP increase, faster single-threaded CPU):
+  1. **Wave 1 — Core grammar & decoder deepening**: PostgreSQL `$tag$...$tag$` dollar-quoted strings (requiring matching closing delimiter) and MySQL `/*!50000...*/` version comments (`sql/lexer.rs`), SQLite `ATTACH DATABASE`/`load_extension`, MySQL `HANDLER`/`INTO DUMPFILE`, PostgreSQL `lo_import`/`lo_export`, MSSQL `OPENROWSET`/`sp_OACreate`, Oracle `UTL_HTTP`/`DBMS_XMLQUERY` (`sql/grammar.rs`), JS template-literal & tagged-template sinks (``alert`1` ``, ``Function`...`()``) + `Reflect`/`Proxy`/`import()`/`globalThis` (`js.rs`), bash brace expansion `{cat,/etc/passwd}`, process substitution `<(...)`, here-strings `<<<`, `${var:0:1}` slicing, and PowerShell `-enc`/`IEX`/backtick de-obfuscation (`shell/`), SVG `<animate>`/`<set>`/`<use>`/`<foreignObject>`, `<meta http-equiv=refresh>`, and `srcdoc`/`javascript:` entity-split sinks (`xss.rs`), plus raw 4-byte overlong UTF-8 and fraction-slash/vertical-dot confusables (`decode.rs`).
+  2. **Wave 2 — High-impact missing grammars (inside existing 9 languages)**: RFC 4515 LDAP filter parser (`ldap.rs` under `Lookup`: `lookup.ldap_filter`, **6×** recall jump on E9 LDAP `3.12% → 18.75%`), XPath 1.0/2.0 injection detector with strict lowercase function names, bracket-only predicate breakouts, and protocol-relative host exclusion (`xml/mod.rs`: `xml.xpath_injection`), and Deserialization / Prototype Pollution parser (`deser.rs` under `NoSql`: Java `rO0AB`/`aced0005` serialized stream with header validation, PHP `O:<len>:"<class>":<n>:{` gadget chains, YAML `!!python/object`/`!!javax.*` tags, and `__proto__`/`constructor.prototype` pollution).
+  3. **Wave 3 — Deeper existing parsers**: PHP stream wrappers (`php://filter`, `phar://`, `expect://`, `data://`) and IIS/UNC/UTF-8 path edge cases (`path.rs`: Holdout `path` `95.90% → 96.49%`), CRLF-smuggled Redis RESP/inline commands (`nosql/redis.rs`), and Jinja2/Twig/Freemarker/Velocity/ERB/Handlebars/Mako/Pug/Thymeleaf edge cases (`template/`).
+  4. **Wave 4 — Request-level context, HPP & cross-field correlation (`context.rs`)**: new `Engine::detect_field` (surface-aware language selection & header-specific policies for `Path`, `QueryArg`, `BodyArg`, `JsonValue`, `Cookie`, `Header`, `RawBody`) and `Engine::detect_request` (duplicate-key HTTP Parameter Pollution split-payload reassembly and cross-field tier escalation), plus single-pass CPU hotspot optimizations in `xml/mod.rs` (**5.3×–9.9×** faster) and `deser.rs` / `nosql/mod.rs` (**2.2×** faster).
 
-#### Locked Holdout head-to-head: `wafi-semantic` v2.3 vs OWASP CRS 4.32.0 PL1 (`crs_vs_semantic`)
+#### Locked Holdout head-to-head: `wafi-semantic` v2.4 vs OWASP CRS 4.32.0 PL1 (`crs_vs_semantic`)
 
 Measured on the exact same 258,326 locked Holdout requests (40,692 attacks + 217,634 benign). `CRS-App` loads only CRS application-attack rules (`901`, `905`, `930–944`, `949` + XML/JSON body processors, excluding `911/913/920/921/922` protocol/method/scanner rules); `CRS-Full` loads all `REQUEST-*.conf`.
 
 | Slice (Locked Holdout) | `n` | `wafi-semantic` M | `wafi-semantic` H | CRS 4.32 PL1 App | CRS 4.32 PL1 Full | Union (`App ∪ SemM`) | Strict Confirm (`App ∩ SemM`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Attack `strong_construct`** | 37,734 | **96.30%** | 87.36% | 48.20% | 48.78% | **98.21%** | 46.29% |
-| **Attack `payload_unique`** | 16,590 | **92.99%** | 76.46% | 61.75% | 62.56% | **97.77%** | 56.97% |
+| **Attack `strong_construct`** | 37,734 | **96.47%** | 87.52% | 48.20% | 48.78% | **98.21%** | 46.46% |
+| **Attack `payload_unique`** | 16,590 | **93.17%** | 76.70% | 61.75% | 62.56% | **97.78%** | 57.15% |
 | — `sql` (`strong_construct`) | 26,153 | **98.59%** | 91.87% | 33.36% | 33.52% | **99.69%** | 32.27% |
-| — `path` (`strong_construct`) | 7,495 | 95.90% | 74.90% | **98.72%** | 98.75% | **99.80%** | 94.82% |
+| — `path` (`strong_construct`) | 7,495 | 96.49% | 75.50% | **98.72%** | 98.75% | **99.80%** | 95.41% |
 | — `shell` (`strong_construct`) | 3,188 | **81.87%** | 81.68% | 46.71% | 50.78% | **84.10%** | 44.48% |
 | — `ssrf` (`strong_construct`) | 300 | **97.00%** | 90.33% | 44.67% | 48.33% | **97.33%** | 44.33% |
 | — `xss` (`strong_construct`) | 241 | 85.06% | 83.82% | **92.53%** | 95.44% | **94.19%** | 83.40% |
@@ -319,13 +326,13 @@ Measured on the exact same 258,326 locked Holdout requests (40,692 attacks + 217
 | **Benign `benign_hard` FPR** | 75,110 | **0.22%** | **0.10%** | 42.72% | 59.27% | 42.81% | **0.13%** |
 | **Benign `benign_full` FPR** | 217,634 | **0.18%** | **0.05%** | 17.78% | 27.59% | 17.82% | **0.14%** |
 | — `openappsec-legit` FPR | 192,753 | **0.08%** | **0.03%** | 19.87% | 30.62% | 19.90% | **0.04%** |
-| **CPU cost (attacks / `benign_hard` / `benign_full`)** | — | **25.2 / 310.5 / 179.0 µs** | — | 168.6 / 1259.6 / 766.8 µs (**6.70× / 4.06× / 4.28×**) | 195.8 / 1331.8 / 828.3 µs (**7.78× / 4.29× / 4.63×**) | — | — |
+| **CPU cost (attacks / `benign_hard` / `benign_full`)** | — | **29.5 / 405.0 / 239.9 µs** | — | 133.3 / 1021.0 / 620.6 µs (**4.52× / 2.52× / 2.59×**) | 159.9 / 1093.7 / 678.6 µs (**5.42× / 2.70× / 2.83×**) | — | — |
 
 Key takeaways:
-- **CPU advantage:** End-to-end (including full HTTP/JSON/form/cookie extraction), `wafi-semantic` v2.3 is **6.70× faster than CRS-App (7.78× vs CRS-Full)** on attacks and **4.06×–4.28× faster than CRS-App (4.29×–4.63× vs CRS-Full)** on real-world benign traffic.
-- **6-corpus competitor Pareto lead** (same 40-core VM, 45,673 requests): `wafi-semantic` v2.3 Full-Medium achieves **84.65% recall / 0.072% FPR** on BlazeHTTP E7 (beating SafeLine CE 9.4.7 Strict `80.85% / 0.099%` on both recall and FPR), **30/35 (85.7%, 0 FP)** on E10 CVE PoCs (vs SafeLine Strict `11/35`, open-appsec `26/35` with 2 FP), **90.19%** on Locked Holdout Stratified attacks (beating open-appsec `83.00%`, CRS PL1 `62.23%`, and SafeLine Strict `57.99%`), and **0.651% M / 0.338% H** on Locked Holdout Hard Benign (lower FPR than both SafeLine Strict `0.729%` and SafeLine Default `0.416%`).
+- **CPU advantage:** End-to-end (including full HTTP/JSON/form/cookie extraction on 40 threads), `wafi-semantic` v2.4 is **4.52× faster than CRS-App (5.42× vs CRS-Full)** on attacks and **2.52×–2.59× faster than CRS-App (2.70×–2.83× vs CRS-Full)** on real-world benign traffic; single-threaded `semantic_profile` on Dev `benign_hard` is **302.8 µs/req** (`7.9 µs/req` on attacks, `13.9 µs/req` on `benign_full`).
+- **6-corpus competitor Pareto lead** (same 40-core VM, 45,673 requests, `@detectSemantic <tier> decode`): `wafi-semantic` v2.4 Full-Medium achieves **86.02% recall (+1.37 pp vs v2.3) / 0.075% FPR** on BlazeHTTP E7 (beating SafeLine CE 9.4.7 Strict `80.85% / 0.099%` on both recall and FPR), **60.67% (+32 attacks, LDAP 6× `3.12% → 18.75%`, XSS `+7`, RCE `+4`, XXE `+1`)** on E9 Payloads (beating SafeLine Strict `43.81%` and CRS PL1 `57.58%`), **30/35 (85.7%, 0 FP)** on E10 CVE PoCs (vs SafeLine Strict `11/35`, open-appsec `26/35` with 2 FP), **89.09%** on E5 Evasions (vs SafeLine Strict `63.03%`), **90.37%** on Locked Holdout Stratified attacks (beating open-appsec `83.00%`, CRS PL1 `62.23%`, and SafeLine Strict `57.99%`), and **0.651% M / 0.338% H (+0 FP delta)** on Locked Holdout Hard Benign (lower FPR than both SafeLine Strict `0.729%` and SafeLine Default `0.416%`).
 - **FPR advantage:** On untuned real-world browsing traffic (`openappsec-legit`), `wafi-semantic` Medium+ has **248× lower FPR** than CRS 4.32.0 PL1 App-Attack (**0.08% vs 19.87%**, driven on CRS by `942550`, `932270`, `932330`, `942100`, `932130`, `941100`); High tier is **662× lower** (**0.03%**).
-- **Recall complementarity:** `wafi-semantic` dominates path-embedded SQLi (CRS `942xxx` skips `REQUEST_FILENAME`), XML/XXE (100% vs 22.2%), SSTI (79.3% vs 47.1%), Shell/RCE (74.7% vs 46.7%), and NoSQL (75.0% vs 68.8%). CRS PL1 catches more regex-heavy XSS (92.5% vs 83.4%), LFI/path probes (98.7% vs 95.8%), and `minimal_probe` (58.1% vs 14.7%) at high FP cost; `CRS App ∩ Semantic M` cuts CRS `openappsec-legit` FPs by **473×** (38,294 → 81).
+- **Recall complementarity:** `wafi-semantic` dominates path-embedded SQLi (CRS `942xxx` skips `REQUEST_FILENAME`), XML/XXE (100% vs 22.2%), SSRF (97.0% vs 44.7%), SSTI (79.3% vs 47.1%), Shell/RCE (81.9% vs 46.7%), and NoSQL (75.0% vs 68.8%). CRS PL1 catches more regex-heavy XSS (92.5% vs 85.1%), LFI/path probes (98.7% vs 96.5%), and `minimal_probe` at high FP cost; `CRS App ∩ Semantic M` cuts CRS `openappsec-legit` FPs by **~473×** (`19.87% → 0.04%`).
 
 ### Reproducible A/B evaluation & FTW regression export
 

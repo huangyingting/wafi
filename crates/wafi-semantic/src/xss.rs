@@ -518,8 +518,9 @@ fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-/// Strip CSS `/* ... */` block comments (so `expr/*XSS*/ession(` normalises to
-/// `expression(`) and check for active CSS execution constructs.
+/// Strip CSS `/* ... */` block comments and decode CSS `\H{1,6}` hex escapes
+/// (so `expr/*XSS*/ession(` and `\65 xpression(` normalise to `expression(`)
+/// and check for active CSS execution constructs.
 fn check_css_exec(val: &[u8]) -> bool {
     let mut cleaned = Vec::with_capacity(val.len());
     let mut i = 0usize;
@@ -530,6 +531,39 @@ fn check_css_exec(val: &[u8]) -> bool {
                 i += 1;
             }
             i = (i + 2).min(val.len());
+        } else if val[i] == b'\\' && i + 1 < val.len() {
+            let mut j = i + 1;
+            let mut cp: u32 = 0;
+            let mut digits = 0usize;
+            while j < val.len() && digits < 6 {
+                let d = match val[j] {
+                    b'0'..=b'9' => Some((val[j] - b'0') as u32),
+                    b'a'..=b'f' => Some((val[j] - b'a' + 10) as u32),
+                    b'A'..=b'F' => Some((val[j] - b'A' + 10) as u32),
+                    _ => None,
+                };
+                if let Some(d) = d {
+                    cp = (cp << 4) | d;
+                    digits += 1;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if digits > 0 {
+                // CSS Syntax §4.3.7: a single trailing whitespace character after a hex escape is consumed.
+                if j < val.len() && matches!(val[j], b' ' | b'\t' | b'\r' | b'\n' | 0x0c) {
+                    j += 1;
+                }
+                if (0x20..=0x7e).contains(&cp) {
+                    cleaned.push(cp as u8);
+                }
+                i = j;
+            } else {
+                // Escaped non-hex literal character (`\e` -> `e`).
+                cleaned.push(val[i + 1]);
+                i += 2;
+            }
         } else {
             cleaned.push(val[i]);
             i += 1;
@@ -539,6 +573,7 @@ fn check_css_exec(val: &[u8]) -> bool {
         || contains_ci(&cleaned, b"-moz-binding")
         || contains_ci(&cleaned, b"javascript:")
         || contains_ci(&cleaned, b"vbscript:")
+        || contains_ci(&cleaned, b"data:text/html")
         || contains_ci(&cleaned, b"@import")
         || contains_ci(&cleaned, b"behavior:")
 }
@@ -580,6 +615,7 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
 fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut Option<Finding>) {
     let mut i = 0usize;
     let mut tokens = 0usize;
+    let mut foreign_depth = 0u32;
 
     while i < input.len() {
         if tokens >= MAX_TOKENS {
@@ -644,6 +680,9 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                 j += 1;
             }
             let close_name = &input[name_start..j];
+            if close_name.eq_ignore_ascii_case(b"svg") || close_name.eq_ignore_ascii_case(b"math") {
+                foreign_depth = foreign_depth.saturating_sub(1);
+            }
             if close_name.eq_ignore_ascii_case(b"script") && j < input.len() {
                 // Closing script tag breakout: followed by another tag/payload, or
                 // preceded by a JS/attribute breakout character (`"`, `'`, `;`, `)`).
@@ -727,10 +766,18 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
             continue;
         }
 
+        if tag_name.eq_ignore_ascii_case(b"svg") || tag_name.eq_ignore_ascii_case(b"math") {
+            foreign_depth = foreign_depth.saturating_add(1);
+        }
+
         let mut has_src = false;
         let mut has_prose_comma = false;
         let mut meta_equiv: Option<&[u8]> = None;
         let mut meta_content: Option<&[u8]> = None;
+        let is_anim_tag =
+            tag_name.eq_ignore_ascii_case(b"animate") || tag_name.eq_ignore_ascii_case(b"set");
+        let mut anim_attr_name: Option<&[u8]> = None;
+        let mut anim_val: Option<&[u8]> = None;
 
         // Parse attributes inside `<tag ...>`.
         while i < input.len() && input[i] != b'>' && tokens < MAX_TOKENS {
@@ -961,10 +1008,22 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                     }
                 }
 
-                // `srcdoc="<script>..."`
-                if allow_srcdoc && attr_name.eq_ignore_ascii_case(b"srcdoc") && val.contains(&b'<')
-                {
-                    scan_html(val, "srcdoc", false, best);
+                // `srcdoc="<script>..."` or entity-encoded `srcdoc="&lt;script&gt;..."`
+                if allow_srcdoc && attr_name.eq_ignore_ascii_case(b"srcdoc") {
+                    let decoded_srcdoc;
+                    let srcdoc_val = if val.contains(&b'&') {
+                        if let Some(d) = crate::decode::decode_html_entities(val) {
+                            decoded_srcdoc = d;
+                            decoded_srcdoc.as_slice()
+                        } else {
+                            val
+                        }
+                    } else {
+                        val
+                    };
+                    if srcdoc_val.contains(&b'<') {
+                        scan_html(srcdoc_val, "srcdoc", false, best);
+                    }
                 }
 
                 // `style="width:expression(alert(1))"`
@@ -978,6 +1037,18 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                             span: tag_start..i.min(input.len()),
                         },
                     );
+                }
+
+                // `<animate attributeName="href" to="javascript:alert(1)">` / `<set attributeName="onbegin" to="alert(1)">`
+                if is_anim_tag {
+                    if attr_name.eq_ignore_ascii_case(b"attributename") {
+                        anim_attr_name = Some(val);
+                    } else if attr_name.eq_ignore_ascii_case(b"to")
+                        || attr_name.eq_ignore_ascii_case(b"values")
+                        || attr_name.eq_ignore_ascii_case(b"from")
+                    {
+                        anim_val = Some(val);
+                    }
                 }
 
                 // `<meta http-equiv="refresh"|"set-cookie"|"link"|"content-type" content="...">`
@@ -995,6 +1066,29 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
         let closed = i < input.len() && input[i] == b'>';
         if closed {
             i += 1;
+        }
+
+        if let (Some(aname), Some(aval)) = (anim_attr_name, anim_val) {
+            let trimmed_name = aname.trim_ascii();
+            let anim_danger = if is_url_attr(trimmed_name) {
+                aval.split(|&b| b == b';')
+                    .any(|part| check_dangerous_uri(part).is_some())
+            } else if is_known_event_handler(trimmed_name) {
+                js_is_executable(aval)
+            } else {
+                false
+            };
+            if anim_danger {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::High,
+                        construct: "xss.svg_animate",
+                        context,
+                        span: tag_start..i,
+                    },
+                );
+            }
         }
 
         if let (Some(equiv), Some(content)) = (meta_equiv, meta_content) {
@@ -1088,7 +1182,8 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                 .position(|w| w.eq_ignore_ascii_case(b"</style>"))
                 .map(|rel| i + rel)
                 .unwrap_or(input.len());
-            if check_css_exec(&input[body_start..body_end]) {
+            let style_body = &input[body_start..body_end];
+            if check_css_exec(style_body) {
                 update_best(
                     best,
                     Finding {
@@ -1098,6 +1193,28 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                         span: tag_start..body_end,
                     },
                 );
+            }
+            // HTML5 foreign-content mXSS: inside `<svg>`/`<math>`, `<style>` is NOT
+            // RAWTEXT — browsers decode HTML entities and CDATA inside it into live DOM tags.
+            if allow_srcdoc && foreign_depth > 0 {
+                if style_body.contains(&b'&')
+                    && let Some(decoded) = crate::decode::decode_html_entities(style_body)
+                    && decoded.contains(&b'<')
+                {
+                    scan_html(&decoded, "foreign_mxss", false, best);
+                } else if let Some(cdata) = style_body
+                    .windows(9)
+                    .position(|w| w.eq_ignore_ascii_case(b"<![cdata["))
+                {
+                    let inner = &style_body[cdata + 9..];
+                    let end = inner
+                        .windows(3)
+                        .position(|w| w == b"]]>")
+                        .unwrap_or(inner.len());
+                    if inner[..end].contains(&b'<') {
+                        scan_html(&inner[..end], "foreign_mxss", false, best);
+                    }
+                }
             }
         } else if is_dangerous_embed_tag(tag_name) && closed && (!is_plain_close || has_src) {
             update_best(
@@ -1178,6 +1295,28 @@ fn scan_attr_breakout(input: &[u8], best: &mut Option<Finding>) {
                         Finding {
                             tier,
                             construct: "xss.attr_breakout",
+                            context: ctx,
+                            span: pos..input.len(),
+                        },
+                    );
+                } else if attr.eq_ignore_ascii_case(b"style") && check_css_exec(val) {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: Tier::High,
+                            construct: "xss.css_expression",
+                            context: ctx,
+                            span: pos..input.len(),
+                        },
+                    );
+                } else if is_url_attr(attr)
+                    && let Some((tier, construct)) = check_dangerous_uri(val)
+                {
+                    update_best(
+                        best,
+                        Finding {
+                            tier,
+                            construct,
                             context: ctx,
                             span: pos..input.len(),
                         },

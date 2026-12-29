@@ -173,6 +173,51 @@ fn find_php_tag(slice: &[u8]) -> Option<Finding> {
     None
 }
 
+/// Detect JSP / ASP.NET server-side directives (`<%@ page import="..." %>`,
+/// `<%@ Register ... %>`, `<%@ Assembly ... %>`, `<%@ Import ... %>`).
+fn find_jsp_aspnet_directive(slice: &[u8]) -> Option<Finding> {
+    let mut i = 0usize;
+    while i + 8 < slice.len() {
+        if slice[i] == b'<' && slice[i + 1] == b'%' && slice[i + 2] == b'@' {
+            let mut j = i + 3;
+            while j < slice.len() && slice[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let kw_start = j;
+            while j < slice.len() && slice[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let kw = &slice[kw_start..j];
+            let is_directive = kw.eq_ignore_ascii_case(b"page")
+                || kw.eq_ignore_ascii_case(b"import")
+                || kw.eq_ignore_ascii_case(b"include")
+                || kw.eq_ignore_ascii_case(b"taglib")
+                || kw.eq_ignore_ascii_case(b"register")
+                || kw.eq_ignore_ascii_case(b"assembly")
+                || kw.eq_ignore_ascii_case(b"control");
+            if is_directive
+                && slice.get(j).is_some_and(u8::is_ascii_whitespace)
+                && let Some(rel_end) = slice[j..].windows(2).position(|w| w == b"%>")
+            {
+                let body = &slice[j..j + rel_end];
+                let has_attr = body.contains(&b'=');
+                if has_attr {
+                    return Some(Finding {
+                        tier: Tier::High,
+                        construct: "template.jsp_aspnet_directive",
+                        context: "jsp_aspnet",
+                        span: i..(j + rel_end + 2),
+                    });
+                }
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 /// Detect ServiceNow / Apache Commons Jelly `<g:evaluate ...>` or `<g2:evaluate ...>`
 /// server-side script evaluation tags (e.g. CVE-2024-4879, CVE-2024-5217).
 fn find_jelly_evaluate(slice: &[u8]) -> Option<Finding> {
@@ -251,6 +296,14 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     }
     let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
     let mut best: Option<Finding> = None;
+
+    if profile.has(ByteClass::Lt)
+        && profile.has(ByteClass::Percent)
+        && slice.contains(&b'@')
+        && let Some(dir) = find_jsp_aspnet_directive(slice)
+    {
+        return Some(dir);
+    }
 
     if profile.has(ByteClass::Lt)
         && profile.has(ByteClass::Colon)

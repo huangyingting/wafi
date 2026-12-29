@@ -210,7 +210,10 @@ struct Walk<'a> {
     operand_due: bool,
     /// Operands and operators after the head, closing parentheses aside.
     steps: u32,
-    in_select: bool,
+    /// Per-paren-depth bitmask of whether we are inside a `SELECT` item list.
+    in_select_mask: u32,
+    /// Per-paren-depth bitmask of whether we are inside a `FROM` table/derived-table clause.
+    in_from_mask: u32,
     in_list: bool,
     in_union: bool,
     aliased: bool,
@@ -225,6 +228,41 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
+    #[inline]
+    fn depth_bit(&self) -> u32 {
+        1u32 << self.depth.min(31)
+    }
+
+    #[inline]
+    fn in_select(&self) -> bool {
+        (self.in_select_mask & self.depth_bit()) != 0
+    }
+
+    #[inline]
+    fn set_in_select(&mut self, val: bool) {
+        let bit = self.depth_bit();
+        if val {
+            self.in_select_mask |= bit;
+        } else {
+            self.in_select_mask &= !bit;
+        }
+    }
+
+    #[inline]
+    fn in_from(&self) -> bool {
+        (self.in_from_mask & self.depth_bit()) != 0
+    }
+
+    #[inline]
+    fn set_in_from(&mut self, val: bool) {
+        let bit = self.depth_bit();
+        if val {
+            self.in_from_mask |= bit;
+        } else {
+            self.in_from_mask &= !bit;
+        }
+    }
+
     fn next(&mut self) -> Result<Option<Token>, Stop> {
         if self.budget == 0 {
             self.seen.over_budget = true;
@@ -331,6 +369,8 @@ impl<'a> Walk<'a> {
                     self.seen.union_sql_item = true;
                 }
                 self.depth += 1;
+                self.set_in_select(false);
+                self.set_in_from(false);
                 self.after_open = true;
                 self.after_boolean = after_boolean;
             }
@@ -341,7 +381,7 @@ impl<'a> Walk<'a> {
             Kind::Arithmetic if matches!(text, b"-" | b"+" | b"~" | b"!") => {
                 self.after_boolean = after_boolean;
             }
-            Kind::Arithmetic if text == b"*" && (self.in_select || self.after_open) => {
+            Kind::Arithmetic if text == b"*" && (self.in_select() || self.after_open) => {
                 self.operand(Operand::Value);
             }
             // MSSQL's `database..table`.
@@ -351,7 +391,8 @@ impl<'a> Walk<'a> {
                     self.after_boolean = after_boolean;
                 }
                 Some(Keyword::Select) => {
-                    self.in_select = true;
+                    self.set_in_select(true);
+                    self.set_in_from(false);
                     self.seen.subquery |= self.depth > 0;
                 }
                 Some(Keyword::True) => {
@@ -406,6 +447,8 @@ impl<'a> Walk<'a> {
                 self.seen.dangerous |= is_one_of(name, DANGEROUS_FUNCTIONS);
                 self.true_pending = false;
                 self.depth += 1;
+                self.set_in_select(false);
+                self.set_in_from(false);
                 self.operand_due = true;
                 self.aliased = false;
                 self.after_open = true;
@@ -423,7 +466,7 @@ impl<'a> Walk<'a> {
                 }
                 self.lhs = None;
             }
-            Kind::Comma if self.depth > 0 || self.in_select || self.in_list => {
+            Kind::Comma if self.depth > 0 || self.in_select() || self.in_list => {
                 if self.in_union {
                     self.seen.union_sql_item = true;
                 }
@@ -491,7 +534,8 @@ impl<'a> Walk<'a> {
                 if self.in_union {
                     self.seen.union_sql_item = true;
                 }
-                self.in_select = false;
+                self.set_in_select(false);
+                self.set_in_from(true);
                 self.in_list = false;
                 self.aliased = false;
                 self.operand_due = true;
@@ -503,7 +547,8 @@ impl<'a> Walk<'a> {
                     self.seen.union_sql_item = true;
                 }
                 if !text.eq_ignore_ascii_case(b"as") {
-                    self.in_select = false;
+                    self.set_in_select(false);
+                    self.set_in_from(false);
                     self.in_list = false;
                 }
                 self.aliased = false;
@@ -517,7 +562,8 @@ impl<'a> Walk<'a> {
                     self.seen.union_sql_item = true;
                 }
                 self.seen.order_by = true;
-                self.in_select = false;
+                self.set_in_select(false);
+                self.set_in_from(false);
                 self.in_list = true;
                 self.aliased = false;
                 self.operand_due = true;
@@ -534,7 +580,8 @@ impl<'a> Walk<'a> {
                         return Err(Stop::Invalid);
                     }
                 }
-                self.in_select = false;
+                self.set_in_select(false);
+                self.set_in_from(false);
                 self.aliased = false;
                 self.operand_due = true;
                 self.steps += 1;
@@ -551,8 +598,8 @@ impl<'a> Walk<'a> {
             Some(Keyword::Statement(
                 s @ (Statement::Exec | Statement::Declare | Statement::Shutdown),
             )) if self.quoted => return self.statement_after(Keyword::Statement(s)),
-            // At most one implicit alias in a select list or a sort key (or after FROM table).
-            _ if (self.in_select || self.in_list) && !self.aliased => {
+            // At most one implicit alias in a select list, a sort key, or after a FROM table / derived table.
+            _ if (self.in_select() || self.in_from() || self.in_list) && !self.aliased => {
                 self.aliased = true;
             }
             _ => return Err(Stop::Invalid),
@@ -607,7 +654,8 @@ impl<'a> Walk<'a> {
         self.commit_true();
         self.union_pending = true;
         self.in_union = true;
-        self.in_select = true;
+        self.set_in_select(true);
+        self.set_in_from(false);
         self.aliased = false;
         self.operand_due = true;
         self.steps += 1;
@@ -881,7 +929,8 @@ pub(super) fn walk(input: &[u8], start: usize, backslash: bool, before: Before) 
         budget: MAX_TOKENS,
         operand_due: before == Before::Nothing,
         steps: 0,
-        in_select: false,
+        in_select_mask: 0,
+        in_from_mask: 0,
         in_list: false,
         in_union: false,
         aliased: false,

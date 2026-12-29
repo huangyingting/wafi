@@ -263,19 +263,54 @@ fn judge_redis_argv(
                 },
             );
         }
+        b"SCAN"
+            if argv.len() >= 4
+                && argv[1].iter().all(u8::is_ascii_digit)
+                && !argv[1].is_empty()
+                && (argv[2].eq_ignore_ascii_case(b"COUNT")
+                    || argv[2].eq_ignore_ascii_case(b"MATCH")) =>
+        {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct: "nosql.redis_command",
+                    context: if from_resp { "redis_resp" } else { "redis" },
+                    span,
+                },
+            );
+        }
+        b"DUMP"
+            if argv.len() == 2
+                && (from_resp
+                    || argv[1].contains(&b'_')
+                    || argv[1].contains(&b':')
+                    || argv[1].contains(&b'-')) =>
+        {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::High,
+                    construct: "nosql.redis_command",
+                    context: if from_resp { "redis_resp" } else { "redis" },
+                    span,
+                },
+            );
+        }
         b"LPUSH" | b"RPUSH"
             // `LPUSH <key> <element> [element ...]`
-            if argv.len() >= 3 => {
-                update_best(
-                    best,
-                    Finding {
-                        tier: Tier::Medium,
-                        construct: "nosql.redis_command",
-                        context: if from_resp { "redis_resp" } else { "redis" },
-                        span,
-                    },
-                );
-            }
+            if argv.len() >= 3 =>
+        {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::Medium,
+                    construct: "nosql.redis_command",
+                    context: if from_resp { "redis_resp" } else { "redis" },
+                    span,
+                },
+            );
+        }
         _ => {}
     }
 }
@@ -297,14 +332,49 @@ pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
         }
     }
 
-    // 2. Inline Redis command lines (single line or CRLF-smuggled lines, bounded).
+    // 2. Inline Redis command lines (single line, real CRLF, or literal `\r\n` escaped CRLF smuggling).
     if input.len() <= 512 {
-        for (idx, line) in input
+        let unescaped_owned;
+        let effective: &[u8] = if input.windows(2).any(|w| w == b"\\r" || w == b"\\n") {
+            let mut buf = Vec::with_capacity(input.len());
+            let mut i = 0;
+            while i < input.len() {
+                if input[i] == b'\\' && i + 1 < input.len() {
+                    match input[i + 1] {
+                        b'r' => {
+                            buf.push(b'\r');
+                            i += 2;
+                            continue;
+                        }
+                        b'n' => {
+                            buf.push(b'\n');
+                            i += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                buf.push(input[i]);
+                i += 1;
+            }
+            unescaped_owned = buf;
+            &unescaped_owned
+        } else {
+            input
+        };
+
+        for (idx, line) in effective
             .split(|&b| b == b'\n')
             .take(MAX_INLINE_LINES)
             .enumerate()
         {
-            let line = line.strip_suffix(b"\r").unwrap_or(line).trim_ascii();
+            let mut line = line.strip_suffix(b"\r").unwrap_or(line).trim_ascii();
+            if line.len() >= 2
+                && ((line[0] == b'"' && line[line.len() - 1] == b'"')
+                    || (line[0] == b'\'' && line[line.len() - 1] == b'\''))
+            {
+                line = &line[1..line.len() - 1];
+            }
             if line.is_empty() || line.len() > 256 {
                 continue;
             }

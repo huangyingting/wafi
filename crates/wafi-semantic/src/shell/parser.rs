@@ -121,7 +121,170 @@ pub(crate) fn parse<'a>(src: &'a [u8]) -> ParsedShell<'a> {
         );
     }
 
+    fold_shell_variables(&mut out.commands);
+
     out
+}
+
+/// Bounded forward variable-assignment folding (`a=ca;b=t;$a$b /etc/passwd`,
+/// `${a}${b}`, `set a=who&set b=ami&%a%%b%`).
+fn fold_shell_variables(commands: &mut [CommandNode<'_>]) {
+    const MAX_VARS: usize = 16;
+    const MAX_VAL_LEN: usize = 128;
+    const MAX_EXPANDED: usize = 256;
+
+    // Fast path: skip allocation unless at least one assignment exists.
+    let has_assign = commands.iter().any(|c| {
+        !c.env_assigns.is_empty()
+            || (c.argv.len() >= 2
+                && c.argv[0].norm.eq_ignore_ascii_case(b"set")
+                && c.argv[1].norm.contains(&b'='))
+    });
+    if !has_assign {
+        return;
+    }
+
+    let mut env: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let set_var = |env: &mut Vec<(Vec<u8>, Vec<u8>)>, k: &[u8], v: &[u8]| {
+        if k.is_empty() || k.len() > 32 || v.len() > MAX_VAL_LEN {
+            return;
+        }
+        if let Some(slot) = env.iter_mut().find(|(ek, _)| ek.as_slice() == k) {
+            slot.1.clear();
+            slot.1.extend_from_slice(v);
+        } else if env.len() < MAX_VARS {
+            env.push((k.to_vec(), v.to_vec()));
+        }
+    };
+
+    for node in commands.iter_mut() {
+        // Pure POSIX assignment (`a=ca; b=t;`).
+        if node.argv.is_empty() && !node.env_assigns.is_empty() {
+            for (k, v) in &node.env_assigns {
+                set_var(&mut env, k, v);
+            }
+            continue;
+        }
+        // Windows `set a=who` assignment.
+        if node.argv.len() >= 2
+            && node.argv[0].norm.eq_ignore_ascii_case(b"set")
+            && let Some(eq) = node.argv[1].norm.iter().position(|&b| b == b'=')
+            && eq > 0
+        {
+            let k = &node.argv[1].norm[..eq];
+            let v = &node.argv[1].norm[eq + 1..];
+            if k.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_') {
+                set_var(&mut env, k, v);
+                continue;
+            }
+        }
+        if env.is_empty() {
+            continue;
+        }
+        for w in &mut node.argv {
+            if !w.norm.contains(&b'$') && !w.norm.contains(&b'%') {
+                continue;
+            }
+            if let Some(expanded) = expand_vars_in_word(&w.norm, &env, MAX_EXPANDED) {
+                w.norm = Cow::Owned(expanded);
+                w.obfuscated = true;
+            }
+        }
+    }
+}
+
+fn expand_vars_in_word(raw: &[u8], env: &[(Vec<u8>, Vec<u8>)], max_len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len().min(max_len));
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < raw.len() && out.len() < max_len {
+        if raw[i] == b'$' {
+            if raw.get(i + 1) == Some(&b'{')
+                && let Some(rel_end) = raw[i + 2..].iter().take(40).position(|&c| c == b'}')
+            {
+                let spec = &raw[i + 2..i + 2 + rel_end];
+                let (name, slice_spec) = match spec.iter().position(|&c| c == b':') {
+                    Some(c) => (&spec[..c], Some(&spec[c + 1..])),
+                    None => (spec, None),
+                };
+                if let Some((_, val)) = env.iter().find(|(k, _)| k.as_slice() == name) {
+                    let sub = apply_var_slice(val, slice_spec);
+                    let take = sub.len().min(max_len - out.len());
+                    out.extend_from_slice(&sub[..take]);
+                    changed = true;
+                    i = i + 2 + rel_end + 1;
+                    continue;
+                }
+            } else if raw
+                .get(i + 1)
+                .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+            {
+                let mut end = i + 2;
+                while end < raw.len() && (raw[end].is_ascii_alphanumeric() || raw[end] == b'_') {
+                    end += 1;
+                }
+                let name = &raw[i + 1..end];
+                if let Some((_, val)) = env.iter().find(|(k, _)| k.as_slice() == name) {
+                    let take = val.len().min(max_len - out.len());
+                    out.extend_from_slice(&val[..take]);
+                    changed = true;
+                    i = end;
+                    continue;
+                }
+            }
+        } else if raw[i] == b'%'
+            && let Some(rel_end) = raw[i + 1..].iter().take(40).position(|&c| c == b'%')
+            && rel_end > 0
+        {
+            let spec = &raw[i + 1..i + 1 + rel_end];
+            let (name, slice_spec) = if let Some(c) = spec.windows(2).position(|w| w == b":~") {
+                (&spec[..c], Some(&spec[c + 2..]))
+            } else {
+                (spec, None)
+            };
+            if let Some((_, val)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                let sub = apply_var_slice(val, slice_spec);
+                let take = sub.len().min(max_len - out.len());
+                out.extend_from_slice(&sub[..take]);
+                changed = true;
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+fn apply_var_slice<'a>(val: &'a [u8], spec: Option<&[u8]>) -> &'a [u8] {
+    let Some(s) = spec else {
+        return val;
+    };
+    // Handles both POSIX `${v:start:len}` and cmd `%v:~start,len%`.
+    let sep = s.iter().position(|&c| c == b':' || c == b',');
+    let (start_b, len_b) = match sep {
+        Some(p) => (&s[..p], Some(&s[p + 1..])),
+        None => (s, None),
+    };
+    let Ok(start_str) = std::str::from_utf8(start_b) else {
+        return val;
+    };
+    let Ok(start) = start_str.trim().parse::<usize>() else {
+        return val;
+    };
+    if start >= val.len() {
+        return b"";
+    }
+    let rest = &val[start..];
+    if let Some(lb) = len_b
+        && let Ok(ls) = std::str::from_utf8(lb)
+        && let Ok(len) = ls.trim().parse::<usize>()
+    {
+        &rest[..rest.len().min(len)]
+    } else {
+        rest
+    }
 }
 
 fn parse_tokens<'a>(
