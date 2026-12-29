@@ -34,7 +34,7 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
   `TX.3 = decode_path`, `TX.4 = matched_snippet`, `TX.5 = also_matched`;
   `@detectSQLi` and `@detectXSS` are unchanged):
   - Phase 1: `sql` (`@detectSQLi2`), `lookup` (`@detectLookup`: Log4j/Text4Shell/EL/SpEL/OGNL), `path` (`@detectPath`: traversal, PHP wrappers, K8s/AWS/Docker/Actuator secrets, `/proc/<pid>/`, nginx alias traversal, Windows UNC)
-  - Phase 2: `xss` (`@detectXSS2`: HTML5 tokenizer with monotonic O(N) caches, Alpine/htmx/Vue/Angular directives, `<noscript>`/`<svg><style>` mXSS, shared ECMAScript parser `js.rs` with tail-window budget coverage), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell / argument injection)
+  - Phase 2: `xss` (`@detectXSS2`: HTML5 tokenizer with monotonic O(N) caches, Alpine/htmx/Vue/Angular directives, `<noscript>`/`<svg><style>` mXSS, shared ECMAScript parser `js.rs` with tail-window budget coverage), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell / argument injection; a POSIX command counts only if its line parses as `sh`, `shell/posix.rs`)
   - Phase 3: `template` (`@detectSSTI`: Jinja2/Twig/Freemarker/ERB/Velocity/Thymeleaf/Smarty/Razor/Handlebars/HFS/XWiki/Jelly/Pug), `nosql` (`@detectNoSQL`: MongoDB JSON/JS/`$where` + Redis RESP/inline/Lua), `ssrf` (`@detectSSRF`: WHATWG slash/IP spellings, K8s internal services, cloud metadata, OAST, strict per-directive W3C CSP check), `xml` (`@detectXXE`: XXE/DTD/XInclude/XSLT/Billion Laughs + W3C/Apple plist DTD allowlist)
   - Phase 4 (#164): `deser` (`@detectDeser`: Java `rO0ABX`/raw/hex with `Low` unknown-stream clue, Fastjson/Jackson `@type` & arrays, XStream/`XMLDecoder`, PHP `serialize`, Python `pickle`, .NET `$type`/`BinaryFormatter`, Ruby `Marshal`/YAML, `node-serialize`, YAML alias bombs, Prototype Pollution), `ldap` (`@detectLDAP`: RFC 4515/4526 filters + standalone distinction), `xpath` (`@detectXPath`: XPath 1.0/2.0 breakouts vs standalone queries), `code` (`@detectCode`: PHP/Python/Node.js/Java/Ruby code exec, JSP/ASP.NET & SSI directives)
 - **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [fail_open_budget] [incomplete=pass|structural|match] [oast=...] [langs=...]`)**:
@@ -517,6 +517,58 @@ not kept, because each broke an invariant or the false-positive rate:
 
 A per-segment decoder (decode only the bytes around an encoding, rather
 than copying the whole value) is the next step.
+
+### Shell: a command must be one `sh` would run (#163)
+
+v2.5 added command words (`make`, `cc`, `vi`, `git`, `timeout`, ...) and
+v2.5's #159 fix removed the noise exemptions, so the shell analyser's
+`benign_hard` Medium+ findings went from 13 (v2.4) to 47: command words in
+bot-telemetry blobs (Akamai `sensor_data`: `|{id>i}~T`, `)cp>4iQ6sr}`,
+`` `h=zA=2#)mv>6z` ``). The command parser reads `sh`, `cmd.exe` and
+PowerShell at once and splits words at `{`, `}`, `(`, `)` anywhere, which is
+what finds obfuscated payloads and also what finds these.
+
+They are now told apart by the shell grammar, not by how random the bytes
+look (`shell/posix.rs`): bash and dash parse a whole line before running
+any of it, and stop at a syntax error (`echo a; )` prints nothing). So a
+POSIX command counts only if it starts where `sh` starts a simple command
+and the rest of its line parses. One linear pass per value, only once a
+dangerous command word is found. What is not held against a command,
+because the value is one piece of a larger command line or document:
+
+- text before it: after a syntax error the scan restarts as if the value
+  began there (`x(y;cat /etc/passwd` is detected);
+- anything left open at the end (a quote, `(`, `{`, `$(`), which the
+  application's suffix may close;
+- a `)` or `}` with no opener, which closes a group the application opened
+  (`1;cat /etc/passwd)`); only a separator or redirection may follow it;
+- empty commands (`a; ;cat /etc/passwd`, a CSP list in front);
+- the text around a command substitution: `` `id` `` and `$(id)` also run
+  inside PHP, Ruby and Perl code, so each body is read on its own
+  (`` <%= `id` %> ``, `<language>$(echo x>y)</language>`);
+- `() { :;};` at the start (Shellshock: the application writes the name).
+
+zsh also reads `{id}` as a group, so a command zsh would run is kept
+(`;{id}`), but only when the group closes (`{id>i}~T` never does).
+cmd.exe and PowerShell commands are not checked (`;` separates nothing
+there and `^` escapes). Four more checks follow from how commands run: an
+output redirection to a directory (`tr>.`) fails first; an interpreter
+with no arguments and nothing piped or redirected into it (`cmd>D[`)
+reads empty input; a utility that needs operands (`cp`, `tr`, `curl`)
+fails without them; `reg` needs a subcommand and `make` an option
+(`make it manually` is prose).
+
+Dev (`semantic_eval` with decode, Medium+ per request, against the
+`a20ac36` baseline):
+
+| Slice | Before | After |
+| --- | ---: | ---: |
+| `attacks_in_scope` (176,660) | 151,613 | 151,613: none lost (4 `High` -> `Medium`: a PHP `pearcmd` payload, not shell) |
+| `benign_hard` (272,340) | 463 | 419: 44 gone, none new; shell 47 -> 2 requests |
+| `benign_full` (876,585) | 1,686 | 1,631: 55 gone, none new |
+
+Tests: `tests/review_rows.rs` `shell_commands_must_be_runnable` (one
+synthetic blob per rule, and the attacks each rule must keep).
 
 ## How it is measured
 

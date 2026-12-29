@@ -1,0 +1,561 @@
+//! POSIX `sh` syntax view of a value: where a simple command can start, and
+//! which commands no shell would run because of a syntax error after them.
+//!
+//! The command parser (`parser.rs`) is deliberately permissive: it reads
+//! `sh`, `cmd.exe` and PowerShell at once, so it splits words at `{`, `}`,
+//! `(` and `)` anywhere. That finds obfuscated payloads, but it also finds
+//! "commands" in high-entropy blobs (`|{id>i}~T`, `5|dd uej/:"i"f^M"("}*|`)
+//! that `sh` would never run: bash and dash parse a whole line before
+//! running any of it (`echo a; )` prints nothing), so an injected command
+//! runs only if the rest of its line parses (#163).
+//!
+//! What the view does not hold against a command, because the value may be
+//! one piece of a larger document or command line:
+//! - anything before it: after a syntax error the scan restarts as if the
+//!   value began there, so only errors *after* a command (on its line) count;
+//! - anything still open at the end (a quote, `(`, `{`, `$(`, a backtick),
+//!   which the application's suffix may close;
+//! - a `)` or `}` with no opener (`(ping 1;id)`), which closes a group the
+//!   application opened (only a separator or redirection may follow it);
+//! - empty commands (`a; ;b`), common in values spliced into a list;
+//! - the text around a command substitution: `` `...` `` and `$(...)` also
+//!   run inside PHP, Ruby or Perl code, so each body is read on its own.
+//!
+//! One linear pass per body with an explicit stack (no recursion); bodies are
+//! queued and scanned once each, up to [`MAX_DEPTH`] levels.
+
+use std::ops::Range;
+
+const MAX_DEPTH: usize = super::lexer::MAX_SUBSHELL_DEPTH;
+const MAX_FRAMES: usize = 256;
+
+/// The POSIX reading of one value.
+#[derive(Debug, Default)]
+pub(crate) struct PosixView {
+    /// Offsets where a simple command starts (its first word or redirection),
+    /// with the body they are in (its start offset), sorted.
+    starts: Vec<(usize, usize)>,
+    /// Commands starting in these ranges of a body have a syntax error later
+    /// on their line.
+    dead: Vec<(Range<usize>, usize)>,
+}
+
+impl PosixView {
+    /// Whether a command starting at `pos` would be run by `sh`.
+    pub(crate) fn runs_command_at(&self, pos: usize) -> bool {
+        let first = self.starts.partition_point(|&(p, _)| p < pos);
+        self.starts[first..]
+            .iter()
+            .take_while(|&&(p, _)| p == pos)
+            .any(|&(_, body)| {
+                !self
+                    .dead
+                    .iter()
+                    .any(|(r, b)| *b == body && r.contains(&pos))
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Start of the value (or after a syntax error): the application's
+    /// words may precede it.
+    Initial,
+    /// After `;`, `&`, a newline, `(` or `{`: a command may start.
+    CmdStart,
+    /// After `|`, `&&`, `||` or `!`: a command must follow.
+    CmdRequired,
+    /// Inside a simple command.
+    InSimple,
+    /// After `)` or `}` closing a group: only redirections or separators.
+    AfterClose,
+    /// After a redirection operator: a word must follow.
+    RedirTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    /// The body itself.
+    Top,
+    /// `( ... )`.
+    Paren,
+    /// `{ ...; }`.
+    Brace,
+    /// `<( ... )` / `>( ... )`, a word.
+    ProcSubst,
+    /// `"..."`.
+    Dquote,
+}
+
+/// Parse `src` as POSIX `sh` (bash, dash), or with `zsh`'s braces: there
+/// `{` opens a group in command position without a blank after it, and a
+/// `}` that ends a word closes it (`;{id}` runs `id` in zsh only).
+pub(crate) fn view(src: &[u8], zsh: bool) -> PosixView {
+    let mut out = PosixView::default();
+    let mut queue: Vec<(Range<usize>, usize)> = vec![(0..src.len(), 0)];
+    while let Some((range, depth)) = queue.pop() {
+        scan_body(src, range, depth, zsh, &mut queue, &mut out);
+    }
+    out.starts.sort_unstable();
+    out.starts.dedup();
+    out
+}
+
+#[inline]
+fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+#[inline]
+fn is_meta(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+    )
+}
+
+/// End of a single-quoted string whose opening quote is at `i - 1`.
+fn skip_single(src: &[u8], mut i: usize, end: usize) -> Option<usize> {
+    while i < end {
+        if src[i] == b'\'' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// End of a backtick substitution whose opening backtick is at `i - 1`.
+fn skip_backtick(src: &[u8], mut i: usize, end: usize) -> Option<usize> {
+    while i < end {
+        match src[i] {
+            b'\\' => i += 2,
+            b'`' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// End of a `$(...)` body starting at `i` (after the `(`), honouring quotes
+/// and nested parentheses.
+fn skip_dollar(src: &[u8], mut i: usize, end: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    while i < end {
+        match src[i] {
+            b'\\' => i += 1,
+            b'\'' => i = skip_single(src, i + 1, end)? - 1,
+            b'"' => {
+                i += 1;
+                while i < end && src[i] != b'"' {
+                    if src[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// End of `${...}` or `$((...))` starting at `i` (after the opener), with
+/// `open`/`close` nesting.
+fn skip_nested(
+    src: &[u8],
+    mut i: usize,
+    end: usize,
+    open: u8,
+    close: u8,
+    mut depth: usize,
+) -> Option<usize> {
+    while i < end {
+        let b = src[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where a substitution starting at `i` (`$(`, `$((`, `${` or a backtick)
+/// ends, queueing a command body on the way. `None`: the rest of the body
+/// is inside it (unclosed; the rest was queued as its body).
+fn skip_substitution(
+    src: &[u8],
+    i: usize,
+    end: usize,
+    depth: usize,
+    queue: &mut Vec<(Range<usize>, usize)>,
+) -> Option<usize> {
+    let mut body = |range: Range<usize>| {
+        if depth < MAX_DEPTH && !range.is_empty() {
+            queue.push((range, depth + 1));
+        }
+    };
+    if src[i] == b'`' {
+        let e = skip_backtick(src, i + 1, end);
+        body(i + 1..e.map_or(end, |e| e - 1));
+        return e;
+    }
+    match src.get(i + 1) {
+        Some(b'(') if src.get(i + 2) == Some(&b'(') => skip_nested(src, i + 3, end, b'(', b')', 2),
+        Some(b'(') => {
+            let e = skip_dollar(src, i + 2, end);
+            body(i + 2..e.map_or(end, |e| e - 1));
+            e
+        }
+        Some(b'{') => skip_nested(src, i + 2, end, b'{', b'}', 1),
+        _ => Some(i + 1),
+    }
+}
+
+fn scan_body(
+    src: &[u8],
+    range: Range<usize>,
+    depth: usize,
+    zsh: bool,
+    queue: &mut Vec<(Range<usize>, usize)>,
+    out: &mut PosixView,
+) {
+    let end = range.end;
+    let body = range.start;
+    let mut i = range.start;
+    let mut stack: Vec<(Frame, State)> = Vec::new();
+    let mut frame = Frame::Top;
+    let mut state = State::Initial;
+    let mut in_word = false;
+    // State to resume after a redirection target word.
+    let mut after_redir = State::InSimple;
+    // Commands from here to an error are on the error's line.
+    let mut seg_start = i;
+
+    // A syntax error at `i`: the commands of its line before it never run.
+    // Restart after it as if the value began there.
+    macro_rules! error {
+        () => {{
+            out.dead.push((seg_start..i + 1, body));
+            i += 1;
+            seg_start = i;
+            stack.clear();
+            frame = Frame::Top;
+            state = State::Initial;
+            in_word = false;
+            continue;
+        }};
+    }
+
+    // A word (or the start of one) at `i`.
+    macro_rules! word_start {
+        () => {{
+            if !in_word {
+                match state {
+                    State::Initial | State::CmdStart | State::CmdRequired => {
+                        out.starts.push((i, body));
+                        // `${IFS}cat`: the shell splits the leading `$IFS` away.
+                        let mut k = i;
+                        while let Some(len) = super::lexer::match_ifs_sep(src, k) {
+                            k += len;
+                        }
+                        if k != i {
+                            out.starts.push((k, body));
+                        }
+                        state = State::InSimple;
+                    }
+                    State::RedirTarget => state = after_redir,
+                    State::AfterClose => error!(),
+                    State::InSimple => {}
+                }
+            }
+            in_word = true;
+        }};
+    }
+
+    while i < end {
+        let b = src[i];
+        if frame == Frame::Dquote {
+            match b {
+                b'"' => {
+                    (frame, state) = stack.pop().unwrap_or((Frame::Top, State::InSimple));
+                    i += 1;
+                }
+                b'\\' => i += 2,
+                b'`' | b'$' => match skip_substitution(src, i, end, depth, queue) {
+                    Some(e) => i = e,
+                    None => return,
+                },
+                _ => i += 1,
+            }
+            continue;
+        }
+        match b {
+            b' ' | b'\t' => {
+                in_word = false;
+                i += 1;
+            }
+            b'\n' | b'\r' => {
+                in_word = false;
+                if state == State::RedirTarget {
+                    error!();
+                }
+                if matches!(state, State::InSimple | State::AfterClose | State::Initial) {
+                    state = State::CmdStart;
+                }
+                i += 1;
+                if frame == Frame::Top && stack.is_empty() {
+                    seg_start = i;
+                }
+            }
+            b'#' if !in_word => {
+                while i < end && src[i] != b'\n' && src[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'&' if src.get(i + 1) == Some(&b'>') => {
+                // `&>file` / `&>>file`.
+                if state == State::RedirTarget {
+                    error!();
+                }
+                if matches!(state, State::Initial | State::CmdStart | State::CmdRequired) {
+                    out.starts.push((i, body));
+                    after_redir = State::InSimple;
+                } else {
+                    after_redir = state;
+                }
+                state = State::RedirTarget;
+                in_word = false;
+                i += if src.get(i + 2) == Some(&b'>') { 3 } else { 2 };
+            }
+            b';' | b'&' | b'|' => {
+                // An empty command (`a; ;b`, `a | ;b`) is a syntax error in
+                // `sh` too, but values spliced into a list, and payloads
+                // written for several contexts at once, have them.
+                if state == State::RedirTarget {
+                    error!();
+                }
+                in_word = false;
+                let (len, required) = match (b, src.get(i + 1).copied()) {
+                    (b';', Some(b';')) => (2, false),
+                    (b'&', Some(b'&')) | (b'|', Some(b'|')) | (b'|', Some(b'&')) => (2, true),
+                    (b'|', _) => (1, true),
+                    _ => (1, false),
+                };
+                state = if required {
+                    State::CmdRequired
+                } else {
+                    State::CmdStart
+                };
+                i += len;
+            }
+            b'(' => {
+                match state {
+                    State::Initial
+                        if {
+                            let mut k = i + 1;
+                            while k < end && is_blank(src[k]) {
+                                k += 1;
+                            }
+                            src.get(k) == Some(&b')')
+                        } =>
+                    {
+                        // `() { :;}; cmd`: a function definition whose name
+                        // the application wrote (Shellshock).
+                        while src[i] != b')' {
+                            i += 1;
+                        }
+                        state = State::CmdStart;
+                    }
+                    State::Initial | State::CmdStart | State::CmdRequired => {
+                        if stack.len() >= MAX_FRAMES {
+                            return;
+                        }
+                        stack.push((frame, State::AfterClose));
+                        frame = Frame::Paren;
+                        state = State::CmdStart;
+                    }
+                    State::RedirTarget => {
+                        if stack.len() >= MAX_FRAMES {
+                            return;
+                        }
+                        stack.push((frame, after_redir));
+                        frame = Frame::ProcSubst;
+                        state = State::CmdStart;
+                    }
+                    State::InSimple => {
+                        // `name()` function definition; anything else is an error.
+                        let mut k = i + 1;
+                        while k < end && is_blank(src[k]) {
+                            k += 1;
+                        }
+                        if in_word && src.get(k) == Some(&b')') {
+                            state = State::CmdStart;
+                            i = k;
+                        } else {
+                            error!();
+                        }
+                    }
+                    State::AfterClose => error!(),
+                }
+                in_word = false;
+                i += 1;
+            }
+            b')' => {
+                match frame {
+                    Frame::Paren | Frame::ProcSubst => {
+                        if matches!(state, State::CmdRequired | State::RedirTarget) {
+                            error!();
+                        }
+                        let closed = frame;
+                        (frame, state) = stack.pop().unwrap_or((Frame::Top, State::InSimple));
+                        // `<(...)` ends inside a word.
+                        in_word = closed == Frame::ProcSubst;
+                    }
+                    // Closes a group the application opened (`(ping 1;id)`);
+                    // only a separator or redirection may follow.
+                    Frame::Top if !matches!(state, State::CmdRequired | State::RedirTarget) => {
+                        state = State::AfterClose;
+                        in_word = false;
+                    }
+                    _ => error!(),
+                }
+                i += 1;
+            }
+            b'<' | b'>' => {
+                in_word = false;
+                if state == State::RedirTarget {
+                    error!();
+                }
+                if matches!(state, State::Initial | State::CmdStart | State::CmdRequired) {
+                    out.starts.push((i, body));
+                    after_redir = State::InSimple;
+                } else {
+                    after_redir = state;
+                }
+                let rest = &src[i..end];
+                if rest.starts_with(b"<<<") {
+                    i += 3;
+                } else if rest.starts_with(b"<<") {
+                    // A here-document: the next lines are its body, not commands.
+                    return;
+                } else if rest.starts_with(b"<>")
+                    || rest.starts_with(b"<&")
+                    || rest.starts_with(b">>")
+                    || rest.starts_with(b">&")
+                    || rest.starts_with(b">|")
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                state = State::RedirTarget;
+            }
+            b'}' if zsh
+                && in_word
+                && frame == Frame::Brace
+                && src.get(i + 1).is_none_or(|&c| is_meta(c)) =>
+            {
+                (frame, state) = stack.pop().unwrap_or((Frame::Top, State::InSimple));
+                in_word = false;
+                i += 1;
+            }
+            b'{' | b'}' | b'!'
+                if !in_word
+                    && !matches!(state, State::InSimple | State::RedirTarget)
+                    && (src.get(i + 1).is_none_or(|&c| is_meta(c))
+                        || (zsh
+                            && b == b'{'
+                            && matches!(
+                                state,
+                                State::Initial | State::CmdStart | State::CmdRequired
+                            ))) =>
+            {
+                // Reserved words `{`, `}`, `!` (whole words in command position).
+                match b {
+                    b'{' | b'!' if state == State::AfterClose => error!(),
+                    b'{' => {
+                        if stack.len() >= MAX_FRAMES {
+                            return;
+                        }
+                        stack.push((frame, State::AfterClose));
+                        frame = Frame::Brace;
+                        state = State::CmdStart;
+                    }
+                    b'!' => state = State::CmdRequired,
+                    _ => {
+                        if frame == Frame::Brace && state != State::CmdRequired {
+                            (frame, state) = stack.pop().unwrap_or((Frame::Top, State::InSimple));
+                        } else if frame == Frame::Top && state != State::CmdRequired {
+                            state = State::AfterClose;
+                        } else {
+                            error!();
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b'\'' => {
+                word_start!();
+                match skip_single(src, i + 1, end) {
+                    Some(e) => i = e,
+                    None => return,
+                }
+            }
+            b'"' => {
+                word_start!();
+                if stack.len() >= MAX_FRAMES {
+                    return;
+                }
+                stack.push((frame, state));
+                frame = Frame::Dquote;
+                i += 1;
+            }
+            b'`' | b'$' => {
+                word_start!();
+                match skip_substitution(src, i, end, depth, queue) {
+                    Some(e) => i = e,
+                    None => return,
+                }
+            }
+            b'\\' => {
+                if src.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                    continue;
+                }
+                word_start!();
+                i += 2;
+            }
+            _ => {
+                word_start!();
+                i += 1;
+            }
+        }
+    }
+    // A redirection with no target at the end is an error; anything else
+    // still open may be closed by the application's suffix, except a zsh
+    // brace group: it is read only when closed, as zsh would (`{id>i}~T`
+    // never closes).
+    let zsh_open_brace =
+        zsh && (frame == Frame::Brace || stack.iter().any(|(f, _)| *f == Frame::Brace));
+    if state == State::RedirTarget || zsh_open_brace {
+        out.dead.push((seg_start..end, body));
+    }
+}

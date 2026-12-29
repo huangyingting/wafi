@@ -99,7 +99,7 @@ fn hex_val(b: u8) -> Option<u8> {
 
 /// Check if `src[pos..]` starts with `$IFS`, `${IFS}`, `${IFS:...}`, or `$IFS$9`.
 /// Returns the byte length consumed by the IFS separator if matched.
-fn match_ifs_sep(src: &[u8], pos: usize) -> Option<usize> {
+pub(crate) fn match_ifs_sep(src: &[u8], pos: usize) -> Option<usize> {
     if pos >= src.len() || src[pos] != b'$' {
         return None;
     }
