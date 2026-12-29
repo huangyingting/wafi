@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod decode;
+pub(crate) mod js;
 pub mod lookup;
 pub mod nosql;
 pub mod path;

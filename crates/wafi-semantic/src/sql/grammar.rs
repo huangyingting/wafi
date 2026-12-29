@@ -373,6 +373,11 @@ impl<'a> Walk<'a> {
             Kind::Comma if self.depth > 0 || self.in_select || self.in_list => {
                 self.operand_due = true;
             }
+            // Value list preceding a closing paren: `1,2) AND ...`, `0,1) AS T UNION SELECT ...`.
+            Kind::Comma if self.depth == 0 && self.steps == 0 => {
+                self.in_list = true;
+                self.operand_due = true;
+            }
             // A column list the application left open: `1,(select ..)`.
             Kind::Comma if self.opens_subquery() => {
                 self.in_list = true;
@@ -407,6 +412,15 @@ impl<'a> Walk<'a> {
             Some(Keyword::Not | Keyword::Join | Keyword::Trailer) => {}
             Some(Keyword::Compare)
                 if text.eq_ignore_ascii_case(b"in") && self.full_text_mode()? => {}
+            Some(Keyword::Compare) if text.eq_ignore_ascii_case(b"sounds") => {
+                let mut peek = self.lexer.clone();
+                if peek.next_token().is_some_and(|t| {
+                    t.kind == Kind::Word && peek.text(t).eq_ignore_ascii_case(b"like")
+                }) {
+                    let _ = self.next()?;
+                }
+                self.compare();
+            }
             Some(Keyword::Compare) => self.compare(),
             Some(Keyword::Arithmetic) => self.operator(),
             Some(Keyword::Union) => return self.union(),

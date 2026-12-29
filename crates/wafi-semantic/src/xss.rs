@@ -6,7 +6,30 @@ use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
-const MAX_TOKENS: usize = 4096;
+const MAX_TOKENS: usize = 16_384;
+
+/// Heuristic check for raw binary payloads (PNG/JPEG/GZIP/PDF/ZIP or dense
+/// control bytes) that should not trigger `over_budget` or waste CPU in JS parsing.
+fn is_likely_binary(input: &[u8]) -> bool {
+    if input.len() >= 4
+        && (input.starts_with(b"\x89PNG")
+            || input.starts_with(b"\xff\xd8\xff")
+            || input.starts_with(b"\x1f\x8b\x08")
+            || input.starts_with(b"PK\x03\x04")
+            || input.starts_with(b"%PDF-"))
+    {
+        return true;
+    }
+    let sample = &input[..input.len().min(512)];
+    if sample.len() < 32 {
+        return false;
+    }
+    let ctl = sample
+        .iter()
+        .filter(|&&b| (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f)
+        .count();
+    ctl * 10 >= sample.len()
+}
 
 /// Fast prefilter: XSS requires `<`, or `=` (attribute breakout), or `:`
 /// (URL schemes), or a quote paired with `(` / `` ` `` / `;`, or `.`/`[` + `(`.
@@ -238,7 +261,7 @@ fn is_dangerous_embed_tag(name: &[u8]) -> bool {
 /// Return true for harmless no-op `javascript:` placeholder URIs such as
 /// `javascript:void(0)`, `javascript:void(0);`, `javascript:void 0`, `javascript:;`.
 fn is_benign_js_noop(rest: &[u8]) -> bool {
-    let mut cleaned = [0u8; 24];
+    let mut cleaned = [0u8; 32];
     let mut len = 0usize;
     for &b in rest {
         if b.is_ascii_whitespace() || b == b';' {
@@ -251,13 +274,103 @@ fn is_benign_js_noop(rest: &[u8]) -> bool {
         len += 1;
     }
     let s = &cleaned[..len];
-    s.is_empty()
+    if s.is_empty()
         || s == b"void(0)"
         || s == b"void0"
         || s == b"void(0x0)"
+        || s == b"void('')"
+        || s == b"void(\"\")"
         || s == b"//"
         || s == b"false"
         || s == b"returnfalse"
+        || s == b"null"
+        || s == b"undefined"
+        || s == b"0"
+    {
+        return true;
+    }
+    // Semver SDK tag strings like `javascript:2.8.18` (dotted version >= 2 dots
+    // is a JS SyntaxError and cannot execute in any browser).
+    let ver = s.strip_prefix(b"v").unwrap_or(s);
+    let dots = ver.iter().filter(|&&b| b == b'.').count();
+    dots >= 2
+        && ver.first().is_some_and(u8::is_ascii_digit)
+        && ver
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Check whether an inline `image/svg+xml` data URI payload contains active
+/// SVG scripting/execution constructs (as opposed to static `<path>` icons).
+fn svg_payload_is_active(payload: &[u8], is_base64: bool) -> bool {
+    let decoded_b64;
+    let trimmed_payload = payload.trim_ascii_start();
+    let body = if is_base64 && !trimmed_payload.starts_with(b"<") {
+        let compact: Vec<u8> = trimmed_payload
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        if let Some(d) = crate::decode::decode_base64_slice(&compact) {
+            decoded_b64 = d;
+            decoded_b64.as_slice()
+        } else {
+            return true;
+        }
+    } else {
+        trimmed_payload
+    };
+    let decoded_url;
+    let body = if body.contains(&b'%') {
+        let mut out = Vec::with_capacity(body.len());
+        let mut i = 0;
+        while i < body.len() {
+            if body[i] == b'%'
+                && i + 2 < body.len()
+                && let (Some(hi), Some(lo)) = (
+                    (body[i + 1] as char).to_digit(16),
+                    (body[i + 2] as char).to_digit(16),
+                )
+            {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            } else {
+                out.push(body[i]);
+                i += 1;
+            }
+        }
+        decoded_url = out;
+        decoded_url.as_slice()
+    } else {
+        body
+    };
+    if contains_ci(body, b"<script")
+        || contains_ci(body, b"javascript:")
+        || contains_ci(body, b"vbscript:")
+        || contains_ci(body, b"<foreignobject")
+        || contains_ci(body, b"<animate")
+        || contains_ci(body, b"<set")
+        || contains_ci(body, b"<use")
+        || contains_ci(body, b"<iframe")
+        || contains_ci(body, b"<object")
+        || contains_ci(body, b"<embed")
+        || contains_ci(body, b"<handler")
+        || contains_ci(body, b"xlink:href")
+        || contains_ci(body, b"href=")
+        || contains_ci(body, b"&#")
+    {
+        return true;
+    }
+    // Check for any `on<event>=` attribute inside the SVG markup.
+    for w in body.windows(4) {
+        if (w[0].is_ascii_whitespace() || matches!(w[0], b'/' | b'<' | b'"' | b'\''))
+            && w[1..3].eq_ignore_ascii_case(b"on")
+            && w[3].is_ascii_alphabetic()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Strip ASCII whitespace and control chars (WHATWG URL scheme normalization)
@@ -275,15 +388,29 @@ fn check_dangerous_uri(val: &[u8]) -> Option<(Tier, &'static str)> {
     } else {
         val
     };
-    // Strip leading whitespace/control and ignore embedded tab/CR/LF in scheme.
+    // Strip leading whitespace/control and ignore embedded tab/CR/LF (raw or `%09`/`%0a`/`%0d`/`%00`) in scheme.
     let mut scheme = [0u8; 24];
     let mut slen = 0usize;
     let mut colon_pos = None;
-    for (idx, &b) in val.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < val.len() {
+        let b = val[idx];
         if slen == 0 && (b <= 0x20 || b == 0x7f) {
+            idx += 1;
             continue;
         }
         if b == b'\t' || b == b'\r' || b == b'\n' || b == 0 {
+            idx += 1;
+            continue;
+        }
+        if b == b'%'
+            && idx + 2 < val.len()
+            && (val[idx..idx + 3].eq_ignore_ascii_case(b"%09")
+                || val[idx..idx + 3].eq_ignore_ascii_case(b"%0a")
+                || val[idx..idx + 3].eq_ignore_ascii_case(b"%0d")
+                || val[idx..idx + 3].eq_ignore_ascii_case(b"%00"))
+        {
+            idx += 3;
             continue;
         }
         if b == b':' {
@@ -296,6 +423,7 @@ fn check_dangerous_uri(val: &[u8]) -> Option<(Tier, &'static str)> {
         } else {
             return None;
         }
+        idx += 1;
     }
     let colon = colon_pos?;
     let s = &scheme[..slen];
@@ -333,12 +461,22 @@ fn check_dangerous_uri(val: &[u8]) -> Option<(Tier, &'static str)> {
         }
         let m = &mime[..mlen];
         if m == b"text/html"
-            || m == b"image/svg+xml"
             || m == b"application/xhtml+xml"
             || m == b"text/javascript"
             || m == b"application/javascript"
         {
-            return Some((Tier::High, "xss.data_uri"));
+            if rest.contains(&b',') {
+                return Some((Tier::High, "xss.data_uri"));
+            }
+        } else if m == b"image/svg+xml"
+            && let Some(comma) = rest.iter().position(|&b| b == b',')
+        {
+            let meta = &rest[..comma];
+            let payload = &rest[comma + 1..];
+            let is_b64 = contains_ci(meta, b";base64");
+            if svg_payload_is_active(payload, is_b64) {
+                return Some((Tier::High, "xss.data_uri"));
+            }
         }
     }
 
@@ -390,200 +528,10 @@ fn check_css_exec(val: &[u8]) -> bool {
         || contains_ci(&cleaned, b"behavior:")
 }
 
-/// Bounded linear JS analyser: checks whether `src` contains an executable JS
-/// construct (call expression, tagged template call, sink assignment,
-/// `eval`/`Function`/`import`, or `throw onerror=...`).
+/// Bounded linear JS analyser (delegating to the shared ECMAScript parser in
+/// `crate::js`): checks whether `src` contains an executable JS construct.
 pub(crate) fn js_is_executable(src: &[u8]) -> bool {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Prev {
-        None,
-        Ident,
-        SinkIdent,
-        CloseParen,
-        CloseBracket,
-        KeywordNew,
-        KeywordThrow,
-        Dot,
-    }
-
-    let mut i = 0usize;
-    let mut tokens = 0usize;
-    let mut prev = Prev::None;
-
-    while i < src.len() && tokens < 1024 {
-        let b = src[i];
-        // Skip whitespace.
-        if b.is_ascii_whitespace() || b == 0 {
-            i += 1;
-            continue;
-        }
-        // Skip line comments `//...`
-        if b == b'/' && i + 1 < src.len() && src[i + 1] == b'/' {
-            i += 2;
-            while i < src.len() && src[i] != b'\n' && src[i] != b'\r' {
-                i += 1;
-            }
-            continue;
-        }
-        // Skip block comments `/*...*/`
-        if b == b'/' && i + 1 < src.len() && src[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(src.len());
-            continue;
-        }
-        // Skip string literals `'...'` or `"..."`
-        if b == b'\'' || b == b'"' {
-            let q = b;
-            i += 1;
-            while i < src.len() {
-                if src[i] == b'\\' && i + 1 < src.len() {
-                    i += 2;
-                } else if src[i] == q {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            tokens += 1;
-            prev = Prev::None;
-            continue;
-        }
-        // Template literal: tagged template call ``ident`...` `` or `${...}` inside.
-        if b == b'`' {
-            if matches!(
-                prev,
-                Prev::Ident | Prev::SinkIdent | Prev::CloseParen | Prev::CloseBracket
-            ) {
-                return true;
-            }
-            i += 1;
-            while i < src.len() {
-                if src[i] == b'\\' && i + 1 < src.len() {
-                    i += 2;
-                } else if src[i] == b'`' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            tokens += 1;
-            prev = Prev::None;
-            continue;
-        }
-        // Identifier.
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
-            let start = i;
-            i += 1;
-            while i < src.len()
-                && (src[i].is_ascii_alphanumeric() || src[i] == b'_' || src[i] == b'$')
-            {
-                i += 1;
-            }
-            let ident = &src[start..i];
-            tokens += 1;
-
-            if ident == b"new" {
-                prev = Prev::KeywordNew;
-            } else if ident == b"throw" {
-                prev = Prev::KeywordThrow;
-            } else if prev == Prev::KeywordThrow && ident.eq_ignore_ascii_case(b"onerror") {
-                return true;
-            } else if matches!(
-                ident,
-                b"if"
-                    | b"for"
-                    | b"while"
-                    | b"switch"
-                    | b"catch"
-                    | b"with"
-                    | b"return"
-                    | b"typeof"
-                    | b"void"
-                    | b"delete"
-                    | b"in"
-                    | b"of"
-                    | b"else"
-                    | b"case"
-                    | b"var"
-                    | b"let"
-                    | b"const"
-                    | b"function"
-                    | b"class"
-            ) {
-                prev = Prev::None;
-            } else if is_js_sink_ident(ident) {
-                prev = Prev::SinkIdent;
-            } else {
-                prev = Prev::Ident;
-            }
-            continue;
-        }
-
-        // Call expression: `ident(`, `)(`, `](`
-        if b == b'(' {
-            if matches!(
-                prev,
-                Prev::Ident | Prev::SinkIdent | Prev::CloseParen | Prev::CloseBracket
-            ) {
-                return true;
-            }
-            tokens += 1;
-            prev = Prev::None;
-            i += 1;
-            continue;
-        }
-
-        // Assignment to a DOM sink: `location = ...`, `innerHTML = ...`, `onerror = ...`
-        if b == b'=' && src.get(i + 1) != Some(&b'=') && src.get(i + 1) != Some(&b'>') {
-            if prev == Prev::SinkIdent {
-                return true;
-            }
-            tokens += 1;
-            prev = Prev::None;
-            i += 1;
-            continue;
-        }
-
-        tokens += 1;
-        prev = match b {
-            b')' => Prev::CloseParen,
-            b']' => Prev::CloseBracket,
-            b'.' => Prev::Dot,
-            _ => Prev::None,
-        };
-        i += 1;
-    }
-
-    false
-}
-
-fn is_js_sink_ident(ident: &[u8]) -> bool {
-    const SINKS: &[&[u8]] = &[
-        b"location",
-        b"href",
-        b"cookie",
-        b"domain",
-        b"innerHTML",
-        b"outerHTML",
-        b"srcdoc",
-        b"onerror",
-        b"onload",
-        b"eval",
-        b"Function",
-        b"setTimeout",
-        b"setInterval",
-        b"import",
-        b"alert",
-        b"confirm",
-        b"prompt",
-        b"fetch",
-    ];
-    SINKS.contains(&ident)
+    crate::js::analyze_script(src).is_xss_executable()
 }
 
 #[inline]
@@ -620,15 +568,17 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
 
     while i < input.len() {
         if tokens >= MAX_TOKENS {
-            update_best(
-                best,
-                Finding {
-                    tier: Tier::Medium,
-                    construct: "xss.over_budget",
-                    context,
-                    span: 0..input.len(),
-                },
-            );
+            if !is_likely_binary(input) {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::Medium,
+                        construct: "xss.over_budget",
+                        context,
+                        span: 0..input.len(),
+                    },
+                );
+            }
             return;
         }
         if input[i] != b'<' {
@@ -640,13 +590,23 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
         if i >= input.len() {
             break;
         }
-        // HTML comment `<!-- ... -->`
+        // HTML comment `<!-- ... -->`.
+        // Guard against mXSS unclosed comments inside rawtext elements like
+        // `<style><!--</style><img src=x onerror=alert(1)//>`: only skip to
+        // `-->` if a closing `-->` actually exists before a closing rawtext tag.
         if input[i..].starts_with(b"!--") {
-            i += 3;
-            while i + 2 < input.len() && &input[i..i + 3] != b"-->" {
-                i += 1;
+            let body = &input[i + 3..];
+            let close_rel = body.windows(3).position(|w| w == b"-->");
+            let rawtext_close = body.windows(8).position(|w| {
+                w.eq_ignore_ascii_case(b"</style>") || w.eq_ignore_ascii_case(b"</title>")
+            });
+            if let Some(rel) = close_rel
+                && rawtext_close.is_none_or(|rt| rel < rt)
+            {
+                i = (i + 3 + rel + 3).min(input.len());
+            } else {
+                i += 3;
             }
-            i = (i + 3).min(input.len());
             tokens += 1;
             continue;
         }
@@ -778,6 +738,26 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                 } else {
                     let vstart = k;
                     while k < input.len() && !is_html_space(input[k]) && input[k] != b'>' {
+                        // In `<img/src=x/onerror=alert(1)>`, `/` separates an unquoted
+                        // non-URL attribute value from a following `on<event>=` handler.
+                        if input[k] == b'/' && k > vstart && !is_known_event_handler(attr_name) {
+                            let after_slash = &input[k + 1..];
+                            if after_slash.len() >= 5
+                                && after_slash[..2].eq_ignore_ascii_case(b"on")
+                            {
+                                let mut a = 2;
+                                while a < after_slash.len() && after_slash[a].is_ascii_alphabetic()
+                                {
+                                    a += 1;
+                                }
+                                if a >= 4
+                                    && after_slash.get(a) == Some(&b'=')
+                                    && is_known_event_handler(&after_slash[..a])
+                                {
+                                    break;
+                                }
+                            }
+                        }
                         k += 1;
                     }
                     let val = &input[vstart..k];
@@ -794,7 +774,18 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                 }
                 // Event handler attribute: `onerror=...`, `onload=...`, etc.
                 if is_known_event_handler(attr_name) {
-                    let tier = if js_is_executable(val) {
+                    let decoded_ev;
+                    let ev_val = if val.contains(&b'&') {
+                        if let Some(d) = crate::decode::decode_html_entities(val) {
+                            decoded_ev = d;
+                            decoded_ev.as_slice()
+                        } else {
+                            val
+                        }
+                    } else {
+                        val
+                    };
+                    let tier = if js_is_executable(ev_val) {
                         Tier::High
                     } else if !val.is_empty() {
                         Tier::Medium
@@ -1112,8 +1103,13 @@ fn scan_attr_breakout(input: &[u8], best: &mut Option<Finding>) {
 
 /// Script-body string breakout context: e.g. `';alert(1)//`, `"-alert(1)-"`,
 /// `\";alert('XSS');//`, `` `${alert(1)}` ``, and bracket-indexed DOM sinks
-/// (`window['alert'](...)`, `parent['eval'](...)`, `.constructor.prototype`).
+/// (`window['alert'](...)`, `parent['eval'](...)`, `window['al'+'ert'](1)`).
+/// Uses the real ECMAScript parser in `crate::js` in strict breakout mode so
+/// random punctuation noise is rejected by grammar rather than heuristics.
 fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
+    if is_likely_binary(input) {
+        return;
+    }
     for (quote, ctx) in [(b'\'', "js_single"), (b'"', "js_double")] {
         let mut i = 0usize;
         while i < input.len() {
@@ -1132,15 +1128,13 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
                     )
                 {
                     let stmt_full = &trimmed[1..];
-                    // Bound breakout body to the immediate statement (up to newline or 256 bytes)
-                    // so unrelated JSON/telemetry text kilobytes later does not false-positive.
                     let stmt_end = stmt_full
                         .iter()
                         .position(|&b| b == b'\n' || b == b'\r')
                         .unwrap_or(stmt_full.len())
-                        .min(256);
+                        .min(512);
                     let stmt = stmt_full[..stmt_end].trim_ascii_start();
-                    // Skip JSON object field separator `","key":` and non-ASCII/binary garbage.
+                    // Skip JSON object field separator `","key":`.
                     let looks_like_json_field = first == b','
                         && stmt.starts_with(b"\"")
                         && stmt[1..]
@@ -1149,11 +1143,9 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
                             .is_some_and(|qend| {
                                 stmt[1 + qend + 1..].trim_ascii_start().starts_with(b":")
                             });
-                    let has_binary_ctl = stmt
-                        .iter()
-                        .take(32)
-                        .any(|&b| (b < 0x20 && !b.is_ascii_whitespace()) || b == 0x7f || b >= 0x80);
-                    if !looks_like_json_field && !has_binary_ctl && js_is_executable(stmt) {
+                    if !looks_like_json_field
+                        && crate::js::analyze_breakout(stmt, Some(quote)).is_breakout_executable()
+                    {
                         update_best(
                             best,
                             Finding {
@@ -1175,7 +1167,7 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
     if let Some(pos) = input.windows(2).position(|w| w == b"${") {
         let after = &input[pos + 2..];
         if let Some(end) = after.iter().position(|&b| b == b'}')
-            && js_is_executable(&after[..end])
+            && crate::js::analyze_breakout(&after[..end], None).is_breakout_executable()
         {
             update_best(
                 best,
@@ -1189,9 +1181,7 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
         }
     }
 
-    // Bracket-indexed global/DOM execution sinks: `window['alert'](...)`, `parent['eval'](...)`.
-    // Require `[<index>]` to be immediately followed by a call `(` or tagged template `` ` ``,
-    // so benign array indexing like `this[i]` does not match.
+    // Bracket-indexed global/DOM execution sinks: `window['alert'](...)`, `window['al'+'ert'](1)`.
     const GLOBAL_ROOTS: &[&[u8]] = &[
         b"window[",
         b"parent[",
@@ -1204,23 +1194,20 @@ fn scan_js_breakout(input: &[u8], best: &mut Option<Finding>) {
         let mut off = 0usize;
         while let Some(rel) = input[off..].windows(root.len()).position(|w| w == *root) {
             let pos = off + rel;
-            let idx_start = pos + root.len();
-            if let Some(close_rel) = input[idx_start..].iter().take(64).position(|&b| b == b']') {
-                let after_close = input[idx_start + close_rel + 1..].trim_ascii_start();
-                if matches!(after_close.first(), Some(b'(' | b'`')) {
-                    update_best(
-                        best,
-                        Finding {
-                            tier: Tier::High,
-                            construct: "xss.js_breakout",
-                            context: "js_bracket",
-                            span: pos..(idx_start + close_rel + 2).min(input.len()),
-                        },
-                    );
-                    break;
-                }
+            let end = (pos + 256).min(input.len());
+            if crate::js::analyze_breakout(&input[pos..end], None).is_breakout_executable() {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::High,
+                        construct: "xss.js_breakout",
+                        context: "js_global",
+                        span: pos..end,
+                    },
+                );
+                break;
             }
-            off = idx_start;
+            off = pos + root.len();
         }
     }
 
@@ -1286,6 +1273,21 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
         } else if pos >= 1 && matches!(slice[pos - 1], b'"' | b'\'' | b'`') {
             let q = slice[pos - 1];
             tail.iter().position(|&b| b == q).unwrap_or(tail.len())
+        } else if pos >= 1 && slice[pos - 1] == b'=' {
+            // Query/cookie `key=javascript:...` pair: stop at single `&`
+            // parameter separator (preserving JS `&&`) or HTML/line delimiters.
+            let mut k = 0usize;
+            while k < tail.len() {
+                let b = tail[k];
+                if matches!(b, b'<' | b'>' | b'\r' | b'\n' | b'"' | b'\'') {
+                    break;
+                }
+                if b == b'&' && (k == 0 || tail[k - 1] != b'&') && tail.get(k + 1) != Some(&b'&') {
+                    break;
+                }
+                k += 1;
+            }
+            k
         } else {
             tail.iter()
                 .position(|&b| matches!(b, b'<' | b'>' | b'\r' | b'\n'))

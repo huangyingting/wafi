@@ -7,7 +7,7 @@ use crate::profile::{ByteClass, ByteProfile};
 use crate::{Analyser, Finding, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
-const MAX_SEGMENTS: usize = 512;
+const MAX_SEGMENTS: usize = 4096;
 
 /// Fast prefilter: path attacks need `.`, `/`, `\`, or `%`.
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
@@ -54,8 +54,9 @@ struct Normalized {
     had_nul: bool,
 }
 
-/// Decode up to two rounds of `%XX` (handling overlong UTF-8 path bytes like
-/// `%c0%af` -> `/`, `%c0%ae` -> `.`, `%c1%9c` -> `\`) and truncate at NUL.
+/// Decode up to two rounds of `%XX` / `%uXXXX` (handling overlong UTF-8,
+/// IIS malformed overlong `%c0%2e`/`%c1%1c`, 3-byte `%e0%80%af`, and Unicode
+/// confusable slash/dot encodings) and truncate at NUL.
 fn normalize(input: &[u8]) -> Normalized {
     let mut cur = input.to_vec();
     let mut had_encoded_path_char = false;
@@ -71,29 +72,113 @@ fn normalize(input: &[u8]) -> Normalized {
         let mut changed = false;
         let mut i = 0;
         while i < cur.len() {
+            // IIS nibble-overflow encoding `%bg%qf` -> `/`.
+            if cur[i] == b'%' && i + 5 < cur.len() && cur[i..i + 6].eq_ignore_ascii_case(b"%bg%qf")
+            {
+                had_overlong_utf8 = true;
+                had_encoded_path_char = true;
+                next.push(b'/');
+                changed = true;
+                i += 6;
+                continue;
+            }
+            // IIS `%uXXXX` Unicode slash/dot confusables (`%u2215`, `%u2216`, `%uff0f`, `%uff3c`, `%uff0e`).
+            if cur[i] == b'%'
+                && i + 5 < cur.len()
+                && (cur[i + 1] == b'u' || cur[i + 1] == b'U')
+                && let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
+                    hex_val(cur[i + 2]),
+                    hex_val(cur[i + 3]),
+                    hex_val(cur[i + 4]),
+                    hex_val(cur[i + 5]),
+                )
+            {
+                let cp =
+                    ((d0 as u32) << 12) | ((d1 as u32) << 8) | ((d2 as u32) << 4) | (d3 as u32);
+                let mapped = match cp {
+                    0x002f | 0x2215 | 0xff0f => Some(b'/'),
+                    0x005c | 0x2216 | 0xff3c => {
+                        had_backslash = true;
+                        Some(b'\\')
+                    }
+                    0x002e | 0xff0e => Some(b'.'),
+                    _ => None,
+                };
+                if let Some(ch) = mapped {
+                    had_overlong_utf8 |= cp > 0x7f;
+                    had_encoded_path_char = true;
+                    next.push(ch);
+                    changed = true;
+                    i += 6;
+                    continue;
+                }
+            }
             if cur[i] == b'%'
                 && i + 2 < cur.len()
                 && let (Some(hi), Some(lo)) = (hex_val(cur[i + 1]), hex_val(cur[i + 2]))
             {
                 let b = (hi << 4) | lo;
-                // Check for 2-byte overlong UTF-8 encoding of ASCII `/` (0x2F), `\` (0x5C), `.` (0x2E).
+                // 3-byte overlong UTF-8: `%e0%80%af` (`/`), `%e0%80%ae` (`.`), `%e0%81%9c` (`\`).
+                if b == 0xe0
+                    && i + 8 < cur.len()
+                    && cur[i + 3] == b'%'
+                    && cur[i + 6] == b'%'
+                    && let (Some(h2), Some(l2), Some(h3), Some(l3)) = (
+                        hex_val(cur[i + 4]),
+                        hex_val(cur[i + 5]),
+                        hex_val(cur[i + 7]),
+                        hex_val(cur[i + 8]),
+                    )
+                {
+                    let b2 = (h2 << 4) | l2;
+                    let b3 = (h3 << 4) | l3;
+                    if (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 {
+                        let cp = ((b2 as u32 & 0x3f) << 6) | (b3 as u32 & 0x3f);
+                        if cp == b'/' as u32 || cp == b'\\' as u32 || cp == b'.' as u32 {
+                            had_overlong_utf8 = true;
+                            had_encoded_path_char = true;
+                            next.push(cp as u8);
+                            changed = true;
+                            i += 9;
+                            continue;
+                        }
+                    }
+                }
+                // Check for 2-byte overlong UTF-8 (standard + IIS malformed `%c0%2e`, `%c0%2f`, `%c1%1c`).
                 if (b == 0xc0 || b == 0xc1)
                     && i + 5 < cur.len()
                     && cur[i + 3] == b'%'
                     && let (Some(hi2), Some(lo2)) = (hex_val(cur[i + 4]), hex_val(cur[i + 5]))
                 {
                     let b2 = (hi2 << 4) | lo2;
-                    if (b2 & 0xc0) == 0x80 {
-                        let cp = ((b as u32 & 0x1f) << 6) | (b2 as u32 & 0x3f);
-                        if cp == b'/' as u32 || cp == b'\\' as u32 || cp == b'.' as u32 {
-                            had_overlong_utf8 = true;
-                            had_encoded_path_char = true;
-                            next.push(cp as u8);
-                            changed = true;
-                            i += 6;
-                            continue;
-                        }
+                    let cp = if (b2 & 0xc0) == 0x80 {
+                        Some(((b as u32 & 0x1f) << 6) | (b2 as u32 & 0x3f))
+                    } else if b == 0xc0 && (b2 == b'.' || b2 == b'/') {
+                        Some(b2 as u32)
+                    } else if b == 0xc1 && b2 == 0x1c {
+                        Some(b'\\' as u32)
+                    } else {
+                        None
+                    };
+                    if let Some(cp) = cp
+                        && (cp == b'/' as u32 || cp == b'\\' as u32 || cp == b'.' as u32)
+                    {
+                        had_overlong_utf8 = true;
+                        had_encoded_path_char = true;
+                        next.push(cp as u8);
+                        changed = true;
+                        i += 6;
+                        continue;
                     }
+                }
+                // IIS malformed `%c0.` / `%c0/` (literal ASCII byte after `%c0`).
+                if b == 0xc0 && i + 3 < cur.len() && (cur[i + 3] == b'.' || cur[i + 3] == b'/') {
+                    had_overlong_utf8 = true;
+                    had_encoded_path_char = true;
+                    next.push(cur[i + 3]);
+                    changed = true;
+                    i += 4;
+                    continue;
                 }
                 if b == b'/' || b == b'\\' || b == b'.' {
                     had_encoded_path_char = true;
@@ -118,7 +203,7 @@ fn normalize(input: &[u8]) -> Normalized {
         }
     }
 
-    // Also catch raw overlong UTF-8 bytes in `cur` (0xC0 0xAF / 0xC0 0xAE / 0xC1 0x9C).
+    // Also catch raw overlong UTF-8 bytes and Unicode confusable slashes/dots in `cur`.
     let mut cleaned = Vec::with_capacity(cur.len());
     let mut i = 0;
     while i < cur.len() {
@@ -126,11 +211,61 @@ fn normalize(input: &[u8]) -> Normalized {
             had_nul = true;
             break;
         }
-        if (cur[i] == 0xc0 || cur[i] == 0xc1) && i + 1 < cur.len() && (cur[i + 1] & 0xc0) == 0x80 {
-            let cp = ((cur[i] as u32 & 0x1f) << 6) | (cur[i + 1] as u32 & 0x3f);
-            if cp == b'/' as u32 || cp == b'\\' as u32 || cp == b'.' as u32 {
+        // Raw 3-byte overlong (`0xE0 0x80 0xAF`/`0xAE`) and Unicode confusables:
+        // U+2215 (E2 88 95 `/`), U+2216 (E2 88 96 `\`), U+FF0F (EF BC 8F `/`),
+        // U+FF3C (EF BC BC `\`), U+FF0E (EF BC 8E `.`).
+        if i + 2 < cur.len() {
+            let tri = [cur[i], cur[i + 1], cur[i + 2]];
+            let mapped = match tri {
+                [0xe2, 0x88, 0x95] | [0xef, 0xbc, 0x8f] => Some(b'/'),
+                [0xe2, 0x88, 0x96] | [0xef, 0xbc, 0xbc] => {
+                    had_backslash = true;
+                    Some(b'/')
+                }
+                [0xef, 0xbc, 0x8e] => Some(b'.'),
+                [0xe0, b2, b3] if (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 => {
+                    let cp = ((b2 as u32 & 0x3f) << 6) | (b3 as u32 & 0x3f);
+                    match cp {
+                        0x2f => Some(b'/'),
+                        0x5c => {
+                            had_backslash = true;
+                            Some(b'/')
+                        }
+                        0x2e => Some(b'.'),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(ch) = mapped {
                 had_overlong_utf8 = true;
-                cleaned.push(cp as u8);
+                cleaned.push(ch);
+                i += 3;
+                continue;
+            }
+        }
+        if (cur[i] == 0xc0 || cur[i] == 0xc1) && i + 1 < cur.len() {
+            let b = cur[i];
+            let b2 = cur[i + 1];
+            let cp = if (b2 & 0xc0) == 0x80 {
+                Some(((b as u32 & 0x1f) << 6) | (b2 as u32 & 0x3f))
+            } else if b == 0xc0 && (b2 == b'.' || b2 == b'/') {
+                Some(b2 as u32)
+            } else if b == 0xc1 && b2 == 0x1c {
+                Some(b'\\' as u32)
+            } else {
+                None
+            };
+            if let Some(cp) = cp
+                && (cp == b'/' as u32 || cp == b'\\' as u32 || cp == b'.' as u32)
+            {
+                had_overlong_utf8 = true;
+                if cp == b'\\' as u32 {
+                    had_backslash = true;
+                    cleaned.push(b'/');
+                } else {
+                    cleaned.push(cp as u8);
+                }
                 i += 2;
                 continue;
             }
@@ -187,6 +322,7 @@ const SENSITIVE_PATHS: &[&[u8]] = &[
     b"/inetpub/wwwroot/",
     b"/.git/config",
     b"/.git/head",
+    b"/.svn/",
     b"/.ssh/id_rsa",
     b"/.ssh/authorized_keys",
     b"/web-inf/web.xml",
@@ -209,6 +345,7 @@ const SENSITIVE_TAIL_FILES: &[&[u8]] = &[
     b".ssh/id_rsa",
     b"web-inf/web.xml",
     b"wp-config.php",
+    b"composer.json",
     b"httpd.conf",
     b"smb.conf",
     b"php.ini",
@@ -347,7 +484,40 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
     abs_canon.push(b'/');
     abs_canon.extend_from_slice(&canon);
 
-    let hits_sensitive = SENSITIVE_PATHS.iter().any(|p| contains_ci(&abs_canon, p))
+    let is_static_webjar_asset = parent_segments == 0
+        && contains_ci(&abs_canon, b"/meta-inf/")
+        && [
+            b".css".as_slice(),
+            b".js",
+            b".png",
+            b".jpg",
+            b".jpeg",
+            b".gif",
+            b".svg",
+            b".woff",
+            b".woff2",
+            b".ttf",
+            b".eot",
+            b".ico",
+            b".map",
+        ]
+        .iter()
+        .any(|ext| ends_with_ci(&canon, ext));
+    let has_dotenv_variant = stack.iter().any(|seg| {
+        if seg.len() > 5 && seg[..5].eq_ignore_ascii_case(b".env.") {
+            let suffix = &seg[5..];
+            !suffix.eq_ignore_ascii_case(b"example")
+                && !suffix.eq_ignore_ascii_case(b"sample")
+                && !suffix.eq_ignore_ascii_case(b"template")
+                && suffix
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        } else {
+            false
+        }
+    });
+    let hits_sensitive = has_dotenv_variant
+        || (!is_static_webjar_asset && SENSITIVE_PATHS.iter().any(|p| contains_ci(&abs_canon, p)))
         || SENSITIVE_TAIL_FILES.iter().any(|f| {
             ends_with_ci(&canon, f)
                 && (canon.len() == f.len() || canon.get(canon.len() - f.len() - 1) == Some(&b'/'))
@@ -386,12 +556,19 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
     }
 
     // Direct absolute/drive/UNC sensitive system file path (e.g. `/etc/passwd`, `C:\Windows\win.ini`).
+    // Also detect embedded high-signal Unix targets (`/etc/passwd`, `/etc/shadow`, `/proc/self/`)
+    // inside structured wrappers like `arn:aws-debug:file:::/etc/passwd` or `#+INCLUDE: "/etc/passwd"`.
     let is_abs_or_drive = path.starts_with(b"/") || is_windows_drive(path);
+    let embedded_unix_target = contains_ci(&abs_canon, b"/etc/passwd")
+        || contains_ci(&abs_canon, b"/etc/shadow")
+        || contains_ci(&abs_canon, b"/proc/self/environ")
+        || contains_ci(&abs_canon, b"/proc/self/cmdline");
     if hits_sensitive
         && (is_abs_or_drive
             || parent_segments > 0
             || norm.had_nul
             || norm.had_encoded_path_char
+            || embedded_unix_target
             || contains_ci(&canon, b"web-inf/web.xml"))
     {
         return Some(Finding {

@@ -163,5 +163,117 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
     for &backslash in modes {
         consider(0, backslash, Before::Value, "after_value");
     }
+
+    // Embedded breakout after an arbitrary prefix (e.g. a URL path `/blog)) UNION ALL SELECT ...`,
+    // a random token `foo-1 waitfor delay '0:0:15' --`, or `prefix) AND (SELECT ...)`).
+    if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+        let scan_len = input.len().min(64 * 1024);
+        let bytes = &input[..scan_len];
+        let mut i = 1usize;
+        let mut probes = 0usize;
+        while i < scan_len && probes < 8 {
+            let b = bytes[i];
+            if b == b')' && bytes[i - 1] != b')' {
+                let mut k = i;
+                while k < scan_len && bytes[k] == b')' {
+                    k += 1;
+                }
+                let mut ws = k;
+                while ws < scan_len && bytes[ws] <= 0x20 {
+                    ws += 1;
+                }
+                let rest = &bytes[ws..];
+                let starts_clause = ws > k
+                    && ((rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"union"))
+                        || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"waitfor"))
+                        || (rest.len() >= 3
+                            && rest[..3].eq_ignore_ascii_case(b"and")
+                            && rest.get(3).is_some_and(|&c| c <= 0x20 || c == b'('))
+                        || (rest.len() >= 2
+                            && rest[..2].eq_ignore_ascii_case(b"or")
+                            && rest.get(2).is_some_and(|&c| c <= 0x20 || c == b'('))
+                        || (rest.len() >= 2
+                            && rest[..2].eq_ignore_ascii_case(b"as")
+                            && rest.get(2).is_some_and(|&c| c <= 0x20)));
+                if starts_clause {
+                    probes += 1;
+                    let seen = grammar::walk(input, i, true, Before::Value);
+                    if let Some((tier, construct)) = judge(&seen, false) {
+                        let strong = seen.union_select
+                            || seen.stacked
+                            || seen.dangerous
+                            || seen.subquery
+                            || (seen.boolean && seen.constant_comparison);
+                        if strong && best.as_ref().is_none_or(|cur| tier > cur.tier) {
+                            best = Some(Finding {
+                                tier,
+                                construct,
+                                context: "embedded_paren",
+                                span: i..input.len(),
+                            });
+                        }
+                    }
+                    i = k;
+                    continue;
+                }
+            } else if (b == b'w' || b == b'W')
+                && i + 12 <= scan_len
+                && !bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[i - 1] != b'_'
+                && bytes[i..i + 7].eq_ignore_ascii_case(b"waitfor")
+                && bytes.get(i + 7).is_some_and(|&c| c <= 0x20)
+            {
+                probes += 1;
+                let seen = grammar::walk(input, i, true, Before::Value);
+                if seen.stacked && best.as_ref().is_none_or(|cur| Tier::High > cur.tier) {
+                    best = Some(Finding {
+                        tier: Tier::High,
+                        construct: "sql.stacked_statement",
+                        context: "embedded_waitfor",
+                        span: i..input.len(),
+                    });
+                }
+                i += 7;
+                continue;
+            } else if (b == b'u' || b == b'U')
+                && i + 12 <= scan_len
+                && matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'/' | b',' | b'+'
+                )
+                && bytes[i..i + 5].eq_ignore_ascii_case(b"union")
+                && bytes.get(i + 5).is_some_and(|&c| c <= 0x20 || c == b'/')
+            {
+                // Avoid matching English prose like "How do I use UNION SELECT 1,2 in MySQL?".
+                let prefix = &bytes[..i];
+                let prose_words = prefix
+                    .split(|&c| c <= 0x20)
+                    .filter(|w| !w.is_empty() && w.iter().all(u8::is_ascii_alphabetic))
+                    .count();
+                if prose_words < 2 {
+                    probes += 1;
+                    let seen = grammar::walk(input, i, true, Before::Nothing);
+                    if seen.union_select && (seen.complete || seen.truncated || seen.dangerous) {
+                        let tier = if seen.complete {
+                            Tier::High
+                        } else {
+                            Tier::Medium
+                        };
+                        if best.as_ref().is_none_or(|cur| tier > cur.tier) {
+                            best = Some(Finding {
+                                tier,
+                                construct: "sql.union_select",
+                                context: "embedded_union",
+                                span: i..input.len(),
+                            });
+                        }
+                    }
+                }
+                i += 5;
+                continue;
+            }
+            i += 1;
+        }
+    }
     best
 }

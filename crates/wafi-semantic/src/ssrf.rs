@@ -102,6 +102,29 @@ fn parse_ipv4_any_spelling(host: &[u8]) -> Option<[u8; 4]> {
     if count == 0 {
         return None;
     }
+    // Check for overflow-wrapping IPv4 evasion (e.g. `425.510.425.510` -> `169.254.169.254`,
+    // or 64-bit integer `7147006462` / `0x41414141A9FEA9FE` -> `169.254.169.254`).
+    // Only accept overflowed values when they wrap to a high-signal metadata/loopback IP
+    // so benign dotted numbers like `2025.10.12.1` never false-positive.
+    if count == 4 && parts.iter().any(|&p| p > 255) && parts.iter().all(|&p| p <= 1023) {
+        let wrapped = [
+            (parts[0] & 0xff) as u8,
+            (parts[1] & 0xff) as u8,
+            (parts[2] & 0xff) as u8,
+            (parts[3] & 0xff) as u8,
+        ];
+        if classify_ipv4(wrapped).is_some_and(|(t, _)| t == Tier::High) {
+            return Some(wrapped);
+        }
+        return None;
+    }
+    if count == 1 && parts[0] > u32::MAX as u64 {
+        let wrapped = (parts[0] as u32).to_be_bytes();
+        if classify_ipv4(wrapped).is_some_and(|(t, _)| t == Tier::High) {
+            return Some(wrapped);
+        }
+        return None;
+    }
     // All parts except the last must fit in a byte (0..=255).
     for &p in &parts[..count - 1] {
         if p > 255 {
@@ -223,8 +246,8 @@ fn classify_ipv4(ip: [u8; 4]) -> Option<(Tier, &'static str)> {
     if ip == [169, 254, 169, 254] || ip == [169, 254, 170, 2] || ip == [100, 100, 100, 200] {
         return Some((Tier::High, "ssrf.cloud_metadata"));
     }
-    // Loopback (127.0.0.0/8) and unspecified (0.0.0.0/8).
-    if ip[0] == 127 || ip[0] == 0 {
+    // Loopback (127.0.0.0/8) and unspecified 0.0.0.0 (not 0.0.0.1 shard paths).
+    if ip[0] == 127 || ip == [0, 0, 0, 0] {
         return Some((Tier::High, "ssrf.loopback"));
     }
     // Link-local (169.254.0.0/16).
@@ -270,13 +293,18 @@ fn classify_hostname(host: &[u8]) -> Option<(Tier, &'static str)> {
     if trimmed.is_empty() {
         return None;
     }
-    // Bracketed IPv6 literal.
+    // Bracketed IPv6 literal, or unbracketed IPv6 (`http://fd00:ec2::254/...`).
     if trimmed.starts_with(b"[") && trimmed.ends_with(b"]") {
         let inner = &trimmed[1..trimmed.len() - 1];
         if let Some(v6) = parse_ipv6(inner) {
             return classify_ipv6(v6);
         }
         return None;
+    }
+    if trimmed.iter().filter(|&&b| b == b':').count() >= 2
+        && let Some(v6) = parse_ipv6(trimmed)
+    {
+        return classify_ipv6(v6);
     }
     // Metadata hostnames.
     const METADATA_HOSTS: &[&[u8]] = &[
@@ -292,13 +320,37 @@ fn classify_hostname(host: &[u8]) -> Option<(Tier, &'static str)> {
     {
         return Some((Tier::High, "ssrf.cloud_metadata"));
     }
-    // Loopback hostnames.
+    // Loopback hostnames (including wildcard loopback DNS services).
     if trimmed.eq_ignore_ascii_case(b"localhost")
         || trimmed.eq_ignore_ascii_case(b"ip6-localhost")
         || trimmed.eq_ignore_ascii_case(b"ip6-loopback")
+        || trimmed.eq_ignore_ascii_case(b"localtest.me")
+        || trimmed.eq_ignore_ascii_case(b"lvh.me")
         || (trimmed.len() > 10 && trimmed[trimmed.len() - 10..].eq_ignore_ascii_case(b".localhost"))
+        || (trimmed.len() > 13
+            && trimmed[trimmed.len() - 13..].eq_ignore_ascii_case(b".localtest.me"))
+        || (trimmed.len() > 7 && trimmed[trimmed.len() - 7..].eq_ignore_ascii_case(b".lvh.me"))
     {
         return Some((Tier::High, "ssrf.loopback"));
+    }
+    // Wildcard IP-resolving DNS services (`169.254.169.254.nip.io`, `127-0-0-1.sslip.io`, `.xip.io`).
+    for suffix in [b".nip.io".as_slice(), b".xip.io", b".sslip.io"] {
+        if trimmed.len() > suffix.len()
+            && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            let prefix = &trimmed[..trimmed.len() - suffix.len()];
+            if let Some(v4) = parse_ipv4_any_spelling(prefix) {
+                return classify_ipv4(v4);
+            }
+            // Dashed form `169-254-169-254.nip.io` or `<label>.169.254.169.254.nip.io`.
+            let dashed: Vec<u8> = prefix
+                .iter()
+                .map(|&b| if b == b'-' { b'.' } else { b })
+                .collect();
+            if let Some(v4) = parse_ipv4_any_spelling(&dashed) {
+                return classify_ipv4(v4);
+            }
+        }
     }
     // IPv4 in any spelling.
     if let Some(v4) = parse_ipv4_any_spelling(trimmed) {
@@ -308,7 +360,7 @@ fn classify_hostname(host: &[u8]) -> Option<(Tier, &'static str)> {
 }
 
 /// Extract host from an authority slice (handling `userinfo@host:port`,
-/// backslash confusion `a\@host`, and bracketed `[ipv6]:port`).
+/// backslash confusion `a\@host`, bracketed `[ipv6]:port`, and unbracketed IPv6).
 fn extract_host(authority: &[u8]) -> &[u8] {
     // Take part after the last `@` (standard authority host).
     let after_at = match authority.iter().rposition(|&b| b == b'@') {
@@ -319,6 +371,10 @@ fn extract_host(authority: &[u8]) -> &[u8] {
         if let Some(end) = after_at.iter().position(|&b| b == b']') {
             return &after_at[..=end];
         }
+        return after_at;
+    }
+    // Unbracketed IPv6 literal (`fd00:ec2::254`, `::1`): keep all colons.
+    if after_at.iter().filter(|&&b| b == b':').count() >= 2 {
         return after_at;
     }
     match after_at.iter().position(|&b| b == b':') {
@@ -346,7 +402,11 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
             .map(|r| auth_start + r)
             .unwrap_or(slice.len());
         let host = extract_host(&slice[auth_start..auth_end]);
-        if let Some((tier, construct)) = classify_hostname(host) {
+        // Reject tiny bare decimal path segments like `//1/payments-portal-log/...`
+        // or `//0/api/...` that arise from double-slash URI paths rather than SSRF.
+        let is_tiny_bare_int =
+            !host.is_empty() && host.len() <= 5 && host.iter().all(|b| b.is_ascii_digit());
+        if !is_tiny_bare_int && let Some((tier, construct)) = classify_hostname(host) {
             update_best(
                 best,
                 Finding {
@@ -377,10 +437,43 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
     let after_colon = &slice[colon + 1..];
 
     // Dangerous non-HTTP schemes (`gopher://`, `dict://`, `file:///`, `php://`, etc.).
-    if is_dangerous_scheme(scheme)
-        && (after_colon.starts_with(b"//")
-            || (scheme.eq_ignore_ascii_case(b"file") && after_colon.starts_with(b"/")))
-    {
+    // For single-slash `file:/...` (not `file://`), require a system path root so
+    // app-internal route markers like `url[file:/product/main]` do not false-positive.
+    let single_slash_file_system = scheme.eq_ignore_ascii_case(b"file")
+        && after_colon.starts_with(b"/")
+        && !after_colon.starts_with(b"//")
+        && (after_colon
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"/etc/"))
+            || after_colon
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"/proc/"))
+            || after_colon
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"/var/"))
+            || after_colon
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"/root/"))
+            || after_colon
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"/dev/"))
+            || after_colon
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"/tmp/"))
+            || after_colon
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"/usr/"))
+            || after_colon
+                .get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"/windows/"))
+            || after_colon
+                .get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"/boot.ini"))
+            || after_colon.windows(2).any(|w| w == b"..")
+            || (after_colon.len() >= 3
+                && after_colon[1].is_ascii_alphabetic()
+                && after_colon[2] == b':'));
+    if is_dangerous_scheme(scheme) && (after_colon.starts_with(b"//") || single_slash_file_system) {
         update_best(
             best,
             Finding {
@@ -421,6 +514,22 @@ fn inspect_url_at(input: &[u8], start: usize, best: &mut Option<Finding>) {
 
     // Check both the post-`@` host and (in case of `@` parser differential) pre-`@` host.
     let host = extract_host(authority);
+    let url_tail = &auth_slice[auth_end..];
+    if host.eq_ignore_ascii_case(b"metadata")
+        && url_tail
+            .windows(16)
+            .any(|w| w.eq_ignore_ascii_case(b"/computemetadata"))
+    {
+        update_best(
+            best,
+            Finding {
+                tier: Tier::High,
+                construct: "ssrf.cloud_metadata",
+                context: "url",
+                span: start..start + colon + 3 + auth_end,
+            },
+        );
+    }
     if let Some((tier, construct)) = classify_hostname(host) {
         update_best(
             best,

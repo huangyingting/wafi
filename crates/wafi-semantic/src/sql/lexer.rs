@@ -121,6 +121,15 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 continue;
             }
+            // MySQL scientific-notation whitespace tamper filler (`1.e(`, `1.e,`, `1.e)`).
+            if self.at(self.pos).is_ascii_digit()
+                && self.at(self.pos + 1) == b'.'
+                && (self.at(self.pos + 2) | 0x20) == b'e'
+                && matches!(self.at(self.pos + 3), b'(' | b',' | b')')
+            {
+                self.pos += 3;
+                continue;
+            }
             let (b, next) = (self.at(self.pos), self.at(self.pos + 1));
             if b == b'#' || (b == b'-' && next == b'-') {
                 let start = self.pos;

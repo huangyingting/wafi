@@ -1,0 +1,1675 @@
+//! Bounded, iterative ECMAScript (JavaScript) lexer and expression/statement
+//! parser shared by the XSS and NoSQL (`$where` / Lua-like) semantic analysers.
+//!
+//! Parses real JS token structure (identifiers with `\uXXXX` escapes, quoted
+//! strings with escape decoding and constant `+` concatenation folding,
+//! template literals, regex literals, member/computed-member chains, call
+//! expressions, assignments, `return`/`throw`/`new` statements) within strict
+//! byte, token, and nesting budgets.
+
+use std::borrow::Cow;
+use std::ops::Range;
+
+const MAX_JS_BYTES: usize = 16 * 1024;
+const MAX_JS_TOKENS: usize = 1024;
+const MAX_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokKind {
+    Ident,
+    String,
+    /// Complete template literal without `${...}` (`...`).
+    TemplateNoSub,
+    /// Opening segment of template literal ending with `${`.
+    TemplateHead,
+    /// Closing/middle segment of template literal starting after `}`.
+    TemplateTail,
+    Number,
+    Regex,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Dot,
+    OptChain,
+    Comma,
+    Semicolon,
+    Colon,
+    Question,
+    Assign,
+    Arrow,
+    Eq,
+    Rel,
+    LogAnd,
+    LogOr,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Bang,
+    BitOp,
+    Invalid,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Token {
+    pub kind: TokKind,
+    pub span: Range<usize>,
+    pub unterminated: bool,
+}
+
+/// Summary of parsed JavaScript constructs in a slice.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct JsAnalysis {
+    /// True if all parsed tokens formed valid JS syntax (no `Invalid` tokens
+    /// and no unclosed quotes/delimiters in the active statement prefix).
+    pub valid_syntax: bool,
+    /// Any syntactically valid call expression (`fn(...)`, `fn\`...\``, `new Fn(...)`, `import(...)`).
+    pub has_call: bool,
+    /// Call to a known JS/DOM execution sink, computed member call (`w['al'+'ert'](1)`),
+    /// or IIFE (`(function(){})()` / `(()=>...)()`).
+    pub has_high_call: bool,
+    /// Assignment to a DOM/location/event-handler sink (`location=...`, `document.cookie=...`, `onerror=...`).
+    pub has_sink_assign: bool,
+    /// `throw` paired with a handler assignment (`throw onerror=alert,1`).
+    pub has_throw_handler: bool,
+    /// `return <truthy-or-expr>` statement (MongoDB `$where` breakout).
+    pub has_return_truthy: bool,
+    /// `this.<prop>` or `this['<prop>']` member access (MongoDB `$where`).
+    pub has_this_access: bool,
+    /// `db.<collection>.<method>(...)` MongoDB shell/JS call.
+    pub has_mongo_db_call: bool,
+    /// Logical operator (`&&`/`||`) followed by a constant/self comparison (`1==1`, `'a'=='a'`, `true`).
+    pub has_logical_tautology: bool,
+    /// `redis.call(...)` / `redis.pcall(...)` Lua/JS-syntax invocation.
+    pub has_redis_call: bool,
+}
+
+impl JsAnalysis {
+    /// Whether the parsed JS contains an executable XSS construct.
+    pub fn is_xss_executable(&self) -> bool {
+        self.has_call || self.has_sink_assign || self.has_throw_handler
+    }
+
+    /// Whether the parsed JS contains a high-confidence XSS construct suitable
+    /// for a breakout context (stricter than inside `<script>` / `on*=`).
+    pub fn is_breakout_executable(&self) -> bool {
+        self.valid_syntax && (self.has_high_call || self.has_sink_assign || self.has_throw_handler)
+    }
+}
+
+/// Decode `\uXXXX` and `\u{X..}` escapes in a JS identifier.
+pub(crate) fn decode_js_ident(raw: &[u8]) -> Cow<'_, [u8]> {
+    if !raw.contains(&b'\\') {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\'
+            && i + 1 < raw.len()
+            && raw[i + 1] == b'u'
+            && let Some((cp, next)) = parse_unicode_escape(raw, i + 2)
+        {
+            if let Some(ch) = char::from_u32(cp) {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            i = next;
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    Cow::Owned(out)
+}
+
+/// Decode a JS quoted string literal (stripping outer quotes and unescaping `\xHH`, `\uXXXX`, `\u{...}`).
+pub(crate) fn decode_js_string(raw: &[u8]) -> Vec<u8> {
+    if raw.len() < 2 {
+        return Vec::new();
+    }
+    let q = raw[0];
+    let inner = if raw.len() >= 2 && raw[raw.len() - 1] == q {
+        &raw[1..raw.len() - 1]
+    } else {
+        &raw[1..]
+    };
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            match inner[i + 1] {
+                b'x' if i + 3 < inner.len() => {
+                    if let (Some(hi), Some(lo)) = (hex_val(inner[i + 2]), hex_val(inner[i + 3])) {
+                        out.push((hi << 4) | lo);
+                        i += 4;
+                        continue;
+                    }
+                }
+                b'u' => {
+                    if let Some((cp, next)) = parse_unicode_escape(inner, i + 2) {
+                        if let Some(ch) = char::from_u32(cp) {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        i = next;
+                        continue;
+                    }
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                    continue;
+                }
+                b => {
+                    out.push(b);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(inner[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_unicode_escape(buf: &[u8], pos: usize) -> Option<(u32, usize)> {
+    if pos >= buf.len() {
+        return None;
+    }
+    if buf[pos] == b'{' {
+        let mut p = pos + 1;
+        let mut val = 0u32;
+        let mut digits = 0usize;
+        while p < buf.len() && buf[p] != b'}' && digits < 6 {
+            val = (val << 4) | hex_val(buf[p])? as u32;
+            p += 1;
+            digits += 1;
+        }
+        if digits > 0 && p < buf.len() && buf[p] == b'}' {
+            return Some((val, p + 1));
+        }
+        return None;
+    }
+    if pos + 4 <= buf.len() {
+        let mut val = 0u32;
+        for &b in &buf[pos..pos + 4] {
+            val = (val << 4) | hex_val(b)? as u32;
+        }
+        return Some((val, pos + 4));
+    }
+    None
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Whether a `/` token at this point in the token stream begins a regex literal
+/// rather than a division operator.
+fn regex_allowed_after(prev: Option<TokKind>, prev_text: &[u8]) -> bool {
+    match prev {
+        None => true,
+        Some(
+            TokKind::LParen
+            | TokKind::LBracket
+            | TokKind::LBrace
+            | TokKind::Comma
+            | TokKind::Semicolon
+            | TokKind::Colon
+            | TokKind::Question
+            | TokKind::Assign
+            | TokKind::Arrow
+            | TokKind::Eq
+            | TokKind::Rel
+            | TokKind::LogAnd
+            | TokKind::LogOr
+            | TokKind::Plus
+            | TokKind::Minus
+            | TokKind::Star
+            | TokKind::Slash
+            | TokKind::Percent
+            | TokKind::Bang
+            | TokKind::BitOp
+            | TokKind::TemplateHead,
+        ) => true,
+        Some(TokKind::Ident) => matches!(
+            prev_text,
+            b"return" | b"throw" | b"typeof" | b"void" | b"delete" | b"in" | b"of" | b"case"
+        ),
+        _ => false,
+    }
+}
+
+/// Tokenize JS source bytes into a bounded token stream.
+/// If `stop_at_quote` is `Some(q)`, stops cleanly right before an unescaped
+/// quote `q` at top-level depth (useful for JS string-breakout tails like
+/// `';alert(1);//` or `'+alert(1)+'`).
+pub(crate) fn lex(src: &[u8], stop_at_quote: Option<u8>) -> Vec<Token> {
+    let src = &src[..src.len().min(MAX_JS_BYTES)];
+    let mut tokens = Vec::with_capacity(64);
+    let mut i = 0usize;
+    let mut tpl_brace_stack: Vec<usize> = Vec::new();
+    let mut brace_depth = 0usize;
+
+    while i < src.len() && tokens.len() < MAX_JS_TOKENS {
+        let b = src[i];
+        // Whitespace (and NUL padding).
+        if b.is_ascii_whitespace() || b == 0 {
+            i += 1;
+            continue;
+        }
+        // Line comment `//...`
+        if b == b'/' && i + 1 < src.len() && src[i + 1] == b'/' {
+            i += 2;
+            while i < src.len() && src[i] != b'\n' && src[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/*...*/`
+        if b == b'/' && i + 1 < src.len() && src[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(src.len());
+            continue;
+        }
+        // HTML-in-JS line comment `<!-- ...`
+        if b == b'<' && src[i..].starts_with(b"<!--") {
+            i += 4;
+            while i < src.len() && src[i] != b'\n' && src[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // String literal `'...'` or `"..."`
+        if b == b'\'' || b == b'"' {
+            // In breakout mode, an unclosed trailing quote re-enters the host JS string (`'+alert(1)+'`).
+            let start = i;
+            let q = b;
+            i += 1;
+            let mut closed = false;
+            while i < src.len() {
+                if src[i] == b'\\' && i + 1 < src.len() {
+                    i += 2;
+                    continue;
+                }
+                if src[i] == q {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if src[i] == b'\n' || src[i] == b'\r' {
+                    break;
+                }
+                i += 1;
+            }
+            if !closed && stop_at_quote == Some(q) && brace_depth == 0 {
+                // Re-entered the original host string literal cleanly; stop lexing.
+                break;
+            }
+            tokens.push(Token {
+                kind: TokKind::String,
+                span: start..i,
+                unterminated: !closed,
+            });
+            continue;
+        }
+
+        // Template literal `` `...` ``
+        if b == b'`' {
+            let start = i;
+            i += 1;
+            let mut head = false;
+            let mut closed = false;
+            while i < src.len() {
+                if src[i] == b'\\' && i + 1 < src.len() {
+                    i += 2;
+                    continue;
+                }
+                if src[i] == b'$' && i + 1 < src.len() && src[i + 1] == b'{' {
+                    i += 2;
+                    head = true;
+                    closed = true;
+                    tpl_brace_stack.push(brace_depth);
+                    brace_depth += 1;
+                    break;
+                }
+                if src[i] == b'`' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed && stop_at_quote == Some(b'`') && brace_depth == 0 {
+                break;
+            }
+            tokens.push(Token {
+                kind: if head {
+                    TokKind::TemplateHead
+                } else {
+                    TokKind::TemplateNoSub
+                },
+                span: start..i,
+                unterminated: !closed,
+            });
+            continue;
+        }
+
+        // Closing `}` of a template `${...}` interpolation
+        if b == b'}'
+            && tpl_brace_stack
+                .last()
+                .is_some_and(|&d| d + 1 == brace_depth)
+        {
+            let start = i;
+            tpl_brace_stack.pop();
+            brace_depth -= 1;
+            i += 1;
+            let mut head = false;
+            let mut closed = false;
+            while i < src.len() {
+                if src[i] == b'\\' && i + 1 < src.len() {
+                    i += 2;
+                    continue;
+                }
+                if src[i] == b'$' && i + 1 < src.len() && src[i + 1] == b'{' {
+                    i += 2;
+                    head = true;
+                    closed = true;
+                    tpl_brace_stack.push(brace_depth);
+                    brace_depth += 1;
+                    break;
+                }
+                if src[i] == b'`' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(Token {
+                kind: if head {
+                    TokKind::TemplateHead
+                } else {
+                    TokKind::TemplateTail
+                },
+                span: start..i,
+                unterminated: !closed,
+            });
+            continue;
+        }
+
+        // Identifier (including `\uXXXX` escapes)
+        if is_ident_start(b) || (b == b'\\' && i + 1 < src.len() && src[i + 1] == b'u') {
+            let start = i;
+            while i < src.len() {
+                if is_ident_cont(src[i]) {
+                    i += 1;
+                } else if src[i] == b'\\' && i + 1 < src.len() && src[i + 1] == b'u' {
+                    if let Some((_, next)) = parse_unicode_escape(src, i + 2) {
+                        i = next;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if i == start {
+                tokens.push(Token {
+                    kind: TokKind::Invalid,
+                    span: start..start + 1,
+                    unterminated: false,
+                });
+                i += 1;
+            } else {
+                tokens.push(Token {
+                    kind: TokKind::Ident,
+                    span: start..i,
+                    unterminated: false,
+                });
+            }
+            continue;
+        }
+
+        // Number literal
+        if b.is_ascii_digit() {
+            let start = i;
+            if b == b'0'
+                && i + 1 < src.len()
+                && matches!(src[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+            {
+                i += 2;
+                while i < src.len() && (src[i].is_ascii_hexdigit() || src[i] == b'_') {
+                    i += 1;
+                }
+            } else {
+                while i < src.len() && (src[i].is_ascii_digit() || src[i] == b'_') {
+                    i += 1;
+                }
+                if i < src.len() && src[i] == b'.' && src.get(i + 1).is_some_and(u8::is_ascii_digit)
+                {
+                    i += 1;
+                    while i < src.len() && (src[i].is_ascii_digit() || src[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if i < src.len() && matches!(src[i], b'e' | b'E') {
+                    let save = i;
+                    i += 1;
+                    if i < src.len() && matches!(src[i], b'+' | b'-') {
+                        i += 1;
+                    }
+                    if i < src.len() && src[i].is_ascii_digit() {
+                        while i < src.len() && src[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    } else {
+                        i = save;
+                    }
+                }
+            }
+            // ECMAScript spec: a numeric literal cannot be immediately followed by an IdentifierStart (`34o`).
+            if i < src.len() && is_ident_start(src[i]) {
+                while i < src.len() && is_ident_cont(src[i]) {
+                    i += 1;
+                }
+                tokens.push(Token {
+                    kind: TokKind::Invalid,
+                    span: start..i,
+                    unterminated: false,
+                });
+            } else {
+                tokens.push(Token {
+                    kind: TokKind::Number,
+                    span: start..i,
+                    unterminated: false,
+                });
+            }
+            continue;
+        }
+
+        // Regex literal `/.../` when syntactically allowed
+        if b == b'/' {
+            let (prev_kind, prev_text) = match tokens.last() {
+                Some(t) => (Some(t.kind), &src[t.span.clone()]),
+                None => (None, &[][..]),
+            };
+            if regex_allowed_after(prev_kind, prev_text) {
+                let start = i;
+                let mut p = i + 1;
+                let mut in_class = false;
+                let mut closed = false;
+                while p < src.len() {
+                    let c = src[p];
+                    if c == b'\n' || c == b'\r' {
+                        break;
+                    }
+                    if c == b'\\' && p + 1 < src.len() {
+                        p += 2;
+                        continue;
+                    }
+                    if c == b'[' {
+                        in_class = true;
+                    } else if c == b']' {
+                        in_class = false;
+                    } else if c == b'/' && !in_class {
+                        p += 1;
+                        while p < src.len() && src[p].is_ascii_alphabetic() {
+                            p += 1;
+                        }
+                        closed = true;
+                        break;
+                    }
+                    p += 1;
+                }
+                if closed {
+                    tokens.push(Token {
+                        kind: TokKind::Regex,
+                        span: start..p,
+                        unterminated: false,
+                    });
+                    i = p;
+                    continue;
+                }
+            }
+        }
+
+        // Multi-byte and single-byte punctuation
+        let start = i;
+        let kind = match b {
+            b'(' => {
+                i += 1;
+                TokKind::LParen
+            }
+            b')' => {
+                i += 1;
+                TokKind::RParen
+            }
+            b'[' => {
+                i += 1;
+                TokKind::LBracket
+            }
+            b']' => {
+                i += 1;
+                TokKind::RBracket
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+                TokKind::LBrace
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                TokKind::RBrace
+            }
+            b'.' => {
+                i += 1;
+                TokKind::Dot
+            }
+            b',' => {
+                i += 1;
+                TokKind::Comma
+            }
+            b';' => {
+                i += 1;
+                TokKind::Semicolon
+            }
+            b':' => {
+                i += 1;
+                TokKind::Colon
+            }
+            b'?' => {
+                if src.get(i + 1) == Some(&b'.') && !src.get(i + 2).is_some_and(u8::is_ascii_digit)
+                {
+                    i += 2;
+                    TokKind::OptChain
+                } else if src.get(i + 1) == Some(&b'?') {
+                    i += 2;
+                    TokKind::LogOr
+                } else {
+                    i += 1;
+                    TokKind::Question
+                }
+            }
+            b'=' => {
+                if src.get(i + 1) == Some(&b'>') {
+                    i += 2;
+                    TokKind::Arrow
+                } else if src.get(i + 1) == Some(&b'=') {
+                    i += if src.get(i + 2) == Some(&b'=') { 3 } else { 2 };
+                    TokKind::Eq
+                } else {
+                    i += 1;
+                    TokKind::Assign
+                }
+            }
+            b'!' => {
+                if src.get(i + 1) == Some(&b'=') {
+                    i += if src.get(i + 2) == Some(&b'=') { 3 } else { 2 };
+                    TokKind::Eq
+                } else {
+                    i += 1;
+                    TokKind::Bang
+                }
+            }
+            b'<' | b'>' => {
+                if src.get(i + 1) == Some(&b) {
+                    i += if b == b'>' && src.get(i + 2) == Some(&b'>') {
+                        3
+                    } else {
+                        2
+                    };
+                    TokKind::BitOp
+                } else if src.get(i + 1) == Some(&b'=') {
+                    i += 2;
+                    TokKind::Rel
+                } else {
+                    i += 1;
+                    TokKind::Rel
+                }
+            }
+            b'&' => {
+                if src.get(i + 1) == Some(&b'&') {
+                    i += 2;
+                    TokKind::LogAnd
+                } else {
+                    i += 1;
+                    TokKind::BitOp
+                }
+            }
+            b'|' => {
+                if src.get(i + 1) == Some(&b'|') {
+                    i += 2;
+                    TokKind::LogOr
+                } else {
+                    i += 1;
+                    TokKind::BitOp
+                }
+            }
+            b'+' => {
+                if src.get(i + 1) == Some(&b'=') {
+                    i += 2;
+                    TokKind::Assign
+                } else if src.get(i + 1) == Some(&b'+') {
+                    i += 2;
+                    TokKind::Plus
+                } else {
+                    i += 1;
+                    TokKind::Plus
+                }
+            }
+            b'-' => {
+                if src.get(i + 1) == Some(&b'=') {
+                    i += 2;
+                    TokKind::Assign
+                } else if src.get(i + 1) == Some(&b'-') {
+                    i += 2;
+                    TokKind::Minus
+                } else {
+                    i += 1;
+                    TokKind::Minus
+                }
+            }
+            b'*' => {
+                if src.get(i + 1) == Some(&b'=') {
+                    i += 2;
+                    TokKind::Assign
+                } else {
+                    i += 1;
+                    TokKind::Star
+                }
+            }
+            b'/' => {
+                i += 1;
+                TokKind::Slash
+            }
+            b'%' => {
+                i += 1;
+                TokKind::Percent
+            }
+            b'^' | b'~' => {
+                i += 1;
+                TokKind::BitOp
+            }
+            _ => {
+                i += 1;
+                TokKind::Invalid
+            }
+        };
+        tokens.push(Token {
+            kind,
+            span: start..i,
+            unterminated: false,
+        });
+    }
+
+    tokens
+}
+
+fn is_js_exec_sink_ident(ident: &[u8]) -> bool {
+    const SINKS: &[&[u8]] = &[
+        b"alert",
+        b"confirm",
+        b"prompt",
+        b"eval",
+        b"Function",
+        b"setTimeout",
+        b"setInterval",
+        b"execScript",
+        b"import",
+        b"fetch",
+        b"open",
+        b"atob",
+        b"btoa",
+        b"print",
+        b"fromCharCode",
+        b"write",
+        b"writeln",
+        b"createElement",
+        b"appendChild",
+        b"insertAdjacentHTML",
+        b"replace",
+        b"assign",
+        b"apply",
+        b"call",
+        b"constructor",
+        b"exec",
+        b"sleep",
+        b"sendBeacon",
+        b"postMessage",
+        b"XMLHttpRequest",
+    ];
+    SINKS.iter().any(|s| ident.eq_ignore_ascii_case(s))
+}
+
+fn is_dom_assign_sink(ident: &[u8]) -> bool {
+    const SINKS: &[&[u8]] = &[
+        b"location",
+        b"href",
+        b"cookie",
+        b"domain",
+        b"innerHTML",
+        b"outerHTML",
+        b"srcdoc",
+        b"src",
+        b"action",
+        b"onerror",
+        b"onload",
+        b"onclick",
+        b"onfocus",
+        b"onmouseover",
+        b"onhashchange",
+    ];
+    SINKS.iter().any(|s| ident.eq_ignore_ascii_case(s))
+}
+
+fn is_mongo_method(ident: &[u8]) -> bool {
+    const METHODS: &[&[u8]] = &[
+        b"insert",
+        b"insertOne",
+        b"insertMany",
+        b"find",
+        b"findOne",
+        b"update",
+        b"updateOne",
+        b"updateMany",
+        b"remove",
+        b"deleteOne",
+        b"deleteMany",
+        b"drop",
+        b"mapReduce",
+        b"aggregate",
+        b"eval",
+        b"runCommand",
+        b"adminCommand",
+        b"getCollectionNames",
+        b"getCollection",
+        b"getSiblingDB",
+        b"createUser",
+        b"auth",
+    ];
+    METHODS.iter().any(|m| ident.eq_ignore_ascii_case(m))
+}
+
+fn is_js_keyword_non_callee(ident: &[u8]) -> bool {
+    matches!(
+        ident,
+        b"if"
+            | b"for"
+            | b"while"
+            | b"switch"
+            | b"catch"
+            | b"with"
+            | b"function"
+            | b"return"
+            | b"throw"
+            | b"typeof"
+            | b"void"
+            | b"delete"
+            | b"else"
+            | b"do"
+            | b"try"
+            | b"finally"
+            | b"var"
+            | b"let"
+            | b"const"
+            | b"class"
+            | b"case"
+            | b"in"
+            | b"of"
+            | b"instanceof"
+    )
+}
+
+/// Bounded recursive-descent JS statement/expression analyser.
+struct JsParser<'a> {
+    src: &'a [u8],
+    tokens: &'a [Token],
+    pos: usize,
+    depth: usize,
+    strict_breakout: bool,
+    out: JsAnalysis,
+    saw_syntax_error: bool,
+    saw_throw: bool,
+}
+
+impl<'a> JsParser<'a> {
+    fn new(src: &'a [u8], tokens: &'a [Token], strict_breakout: bool) -> Self {
+        Self {
+            src,
+            tokens,
+            pos: 0,
+            depth: 0,
+            strict_breakout,
+            out: JsAnalysis {
+                valid_syntax: true,
+                ..JsAnalysis::default()
+            },
+            saw_syntax_error: false,
+            saw_throw: false,
+        }
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_kind(&self) -> Option<TokKind> {
+        self.tokens.get(self.pos).map(|t| t.kind)
+    }
+
+    fn text(&self, tok: &Token) -> &'a [u8] {
+        &self.src[tok.span.clone()]
+    }
+
+    fn bump(&mut self) -> Option<&Token> {
+        let t = self.tokens.get(self.pos)?;
+        self.pos += 1;
+        Some(t)
+    }
+
+    fn run(mut self) -> JsAnalysis {
+        // In strict breakout mode, any `Invalid` token anywhere in the active
+        // breakout prefix invalidates syntax immediately (eliminates random
+        // high-entropy ciphertext like Akamai `sensor_data`).
+        // Allow an unterminated string ONLY if it is the very last token of a
+        // multi-statement breakout (e.g. `";return(true);var xyz='a` balancing
+        // a trailing host quote with a different quote char).
+        if self.strict_breakout {
+            let last_idx = self.tokens.len().saturating_sub(1);
+            let bad = self.tokens.iter().enumerate().any(|(idx, t)| {
+                t.kind == TokKind::Invalid
+                    || (t.unterminated
+                        && !(idx == last_idx && idx >= 2 && t.kind == TokKind::String))
+            });
+            if bad {
+                self.out.valid_syntax = false;
+                return self.out;
+            }
+        }
+
+        // Skip leading statement separators (`;`, `,`, `)`, `}`) left over from host context.
+        while matches!(
+            self.peek_kind(),
+            Some(TokKind::Semicolon | TokKind::Comma | TokKind::RParen | TokKind::RBrace)
+        ) {
+            self.bump();
+        }
+
+        let mut stmts = 0usize;
+        while self.pos < self.tokens.len() && stmts < 128 {
+            stmts += 1;
+            let before = self.pos;
+            self.parse_stmt();
+            // Consume optional statement terminators.
+            while matches!(self.peek_kind(), Some(TokKind::Semicolon)) {
+                self.bump();
+            }
+            if self.pos == before {
+                self.saw_syntax_error = true;
+                self.bump();
+            }
+            // In strict breakout mode, once we have parsed a clean executable
+            // statement followed by `;` or EOF (or error), check syntax cleanly.
+            if self.strict_breakout && self.saw_syntax_error {
+                break;
+            }
+        }
+
+        if self.saw_throw && self.out.has_sink_assign {
+            self.out.has_throw_handler = true;
+        }
+        self.out.valid_syntax = !self.saw_syntax_error;
+        self.out
+    }
+
+    fn parse_stmt(&mut self) {
+        if self.depth >= MAX_DEPTH {
+            return;
+        }
+        let Some(tok) = self.peek().cloned() else {
+            return;
+        };
+        if tok.kind == TokKind::Invalid {
+            self.saw_syntax_error = true;
+            self.bump();
+            return;
+        }
+        if tok.kind == TokKind::LBrace {
+            self.depth += 1;
+            self.bump();
+            let mut n = 0;
+            while self.pos < self.tokens.len()
+                && self.peek_kind() != Some(TokKind::RBrace)
+                && n < 64
+            {
+                n += 1;
+                let before = self.pos;
+                self.parse_stmt();
+                while self.peek_kind() == Some(TokKind::Semicolon) {
+                    self.bump();
+                }
+                if self.pos == before {
+                    self.saw_syntax_error = true;
+                    self.bump();
+                }
+            }
+            if self.peek_kind() == Some(TokKind::RBrace) {
+                self.bump();
+            } else {
+                self.saw_syntax_error = true;
+            }
+            self.depth -= 1;
+            return;
+        }
+        if tok.kind == TokKind::Ident {
+            let ident = decode_js_ident(self.text(&tok));
+            if ident.as_ref() == b"return" {
+                self.bump();
+                if let Some(next) = self.peek().cloned() {
+                    let next_text = self.text(&next);
+                    if (next.kind == TokKind::Ident && next_text == b"true")
+                        || (next.kind == TokKind::Number && next_text != b"0")
+                        || next.kind == TokKind::String
+                        || next.kind == TokKind::LParen
+                    {
+                        self.out.has_return_truthy = true;
+                    }
+                    if !matches!(next.kind, TokKind::Semicolon | TokKind::RBrace) {
+                        self.parse_expr_list();
+                    }
+                }
+                return;
+            }
+            if ident.as_ref() == b"throw" {
+                self.saw_throw = true;
+                self.bump();
+                self.parse_expr_list();
+                return;
+            }
+            if matches!(ident.as_ref(), b"var" | b"let" | b"const") {
+                self.bump();
+                self.parse_expr_list();
+                return;
+            }
+            if matches!(ident.as_ref(), b"if" | b"while" | b"with" | b"switch") {
+                self.bump();
+                if self.peek_kind() == Some(TokKind::LParen) {
+                    self.parse_paren_group();
+                }
+                self.parse_stmt();
+                return;
+            }
+            if ident.as_ref() == b"for" {
+                self.bump();
+                if self.peek_kind() == Some(TokKind::LParen) {
+                    self.parse_paren_group();
+                }
+                self.parse_stmt();
+                return;
+            }
+            if ident.as_ref() == b"try" {
+                self.bump();
+                self.parse_stmt();
+                return;
+            }
+            if ident.as_ref() == b"catch" {
+                self.bump();
+                if self.peek_kind() == Some(TokKind::LParen) {
+                    self.parse_paren_group();
+                }
+                self.parse_stmt();
+                return;
+            }
+            if ident.as_ref() == b"else" || ident.as_ref() == b"finally" {
+                self.bump();
+                self.parse_stmt();
+                return;
+            }
+        }
+        self.parse_expr_list();
+    }
+
+    fn parse_expr_list(&mut self) {
+        self.parse_expr();
+        while self.peek_kind() == Some(TokKind::Comma) {
+            self.bump();
+            self.parse_expr();
+        }
+    }
+
+    fn parse_expr(&mut self) {
+        if self.depth >= MAX_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        let lhs = self.parse_unary_or_postfix();
+
+        // Assignment (`lhs = rhs`, `lhs += rhs`)
+        if self.peek_kind() == Some(TokKind::Assign) {
+            self.bump();
+            if lhs.is_sink_target {
+                self.out.has_sink_assign = true;
+            }
+            self.parse_expr();
+            self.depth -= 1;
+            return;
+        }
+
+        // Binary / logical / comparison operators (flat loop, no stack growth).
+        let mut ops = 0usize;
+        while ops < 64 {
+            let Some(op) = self.peek_kind() else {
+                break;
+            };
+            let is_bin = matches!(
+                op,
+                TokKind::LogAnd
+                    | TokKind::LogOr
+                    | TokKind::Eq
+                    | TokKind::Rel
+                    | TokKind::Plus
+                    | TokKind::Minus
+                    | TokKind::Star
+                    | TokKind::Slash
+                    | TokKind::Percent
+                    | TokKind::BitOp
+                    | TokKind::Question
+                    | TokKind::Arrow
+            );
+            if !is_bin {
+                // Check `in` / `instanceof` keyword binary operators.
+                if op == TokKind::Ident {
+                    let t = self.text(&self.tokens[self.pos]);
+                    if t == b"in" || t == b"instanceof" {
+                        self.bump();
+                        self.parse_unary_or_postfix();
+                        ops += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            ops += 1;
+            self.bump();
+
+            if op == TokKind::Question {
+                self.parse_expr();
+                if self.peek_kind() == Some(TokKind::Colon) {
+                    self.bump();
+                    self.parse_expr();
+                }
+                continue;
+            }
+            if op == TokKind::Arrow {
+                if self.peek_kind() == Some(TokKind::LBrace) {
+                    self.parse_stmt();
+                } else {
+                    self.parse_expr();
+                }
+                continue;
+            }
+
+            let rhs = self.parse_unary_or_postfix();
+
+            // Check logical tautology for NoSQL `$where` (`' || '1'=='1`, `' || 1==1`, `' || true`).
+            if matches!(op, TokKind::LogOr | TokKind::LogAnd) {
+                if rhs.is_const_truthy {
+                    self.out.has_logical_tautology = true;
+                } else if self.peek_kind() == Some(TokKind::Eq) {
+                    let cmp_tok = self.tokens[self.pos].clone();
+                    let cmp_text = self.text(&cmp_tok);
+                    let is_eq = cmp_text.starts_with(b"==");
+                    self.bump();
+                    let rhs2 = self.parse_unary_or_postfix();
+                    if is_eq
+                        && ((rhs.const_val.is_some() && rhs.const_val == rhs2.const_val)
+                            || (rhs.is_this_chain && rhs2.is_this_chain))
+                    {
+                        self.out.has_logical_tautology = true;
+                    }
+                }
+            } else if op == TokKind::Eq && lhs.const_val.is_some() && lhs.const_val == rhs.const_val
+            {
+                let cmp_text = self.text(&self.tokens[self.pos.saturating_sub(1)]);
+                if cmp_text.starts_with(b"==") {
+                    self.out.has_logical_tautology = true;
+                }
+            }
+        }
+
+        // Strict breakout check: two adjacent primary tokens with no operator/separator
+        // between them (e.g. `foo bar` on the same line, or stray closing tokens) is not valid JS.
+        if self.strict_breakout
+            && matches!(
+                self.peek_kind(),
+                Some(TokKind::Ident | TokKind::Number | TokKind::String | TokKind::Invalid)
+            )
+        {
+            // Allow ASI only if a newline separated the tokens.
+            let prev_end = self
+                .pos
+                .checked_sub(1)
+                .map(|p| self.tokens[p].span.end)
+                .unwrap_or(0);
+            let next_start = self.tokens[self.pos].span.start;
+            let between = &self.src[prev_end..next_start];
+            if !between.contains(&b'\n') && !between.contains(&b'\r') {
+                self.saw_syntax_error = true;
+            }
+        }
+
+        self.depth -= 1;
+    }
+
+    fn parse_unary_or_postfix(&mut self) -> ExprInfo {
+        let mut is_new = false;
+        // Unary prefix operators (`!`, `+`, `-`, `~`, `typeof`, `void`, `delete`, `new`, `await`).
+        let mut prefixes = 0;
+        while prefixes < 8 {
+            let Some(tok) = self.peek().cloned() else {
+                break;
+            };
+            if matches!(
+                tok.kind,
+                TokKind::Bang | TokKind::Plus | TokKind::Minus | TokKind::BitOp
+            ) {
+                self.bump();
+                prefixes += 1;
+                continue;
+            }
+            if tok.kind == TokKind::Ident {
+                let ident = decode_js_ident(self.text(&tok));
+                if ident.as_ref() == b"new" {
+                    is_new = true;
+                    self.bump();
+                    prefixes += 1;
+                    continue;
+                }
+                if matches!(ident.as_ref(), b"typeof" | b"void" | b"delete" | b"await") {
+                    self.bump();
+                    prefixes += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let mut info = self.parse_primary();
+        if is_new && info.last_ident.is_some() {
+            // `new Function(...)` or `new Image()` handled when `(` follows below;
+            // even `new Foo` without parens is a valid constructor call in JS.
+            if let Some(ref name) = info.last_ident
+                && is_js_exec_sink_ident(name)
+            {
+                self.out.has_call = true;
+                self.out.has_high_call = true;
+            }
+        }
+
+        // Postfix chain: `.prop`, `?.prop`, `[expr]`, `(args)`, `` `template` ``
+        let mut steps = 0usize;
+        while steps < 64 {
+            let Some(kind) = self.peek_kind() else {
+                break;
+            };
+            match kind {
+                TokKind::Dot | TokKind::OptChain => {
+                    self.bump();
+                    if let Some(prop_tok) = self.peek().cloned()
+                        && prop_tok.kind == TokKind::Ident
+                    {
+                        let prop = decode_js_ident(self.text(&prop_tok)).into_owned();
+                        self.bump();
+                        info.push_member(prop, false);
+                        if info.is_this_chain {
+                            self.out.has_this_access = true;
+                        }
+                    } else {
+                        self.saw_syntax_error = true;
+                        break;
+                    }
+                }
+                TokKind::LBracket => {
+                    self.bump();
+                    let folded = self.parse_computed_member_key();
+                    if self.peek_kind() == Some(TokKind::RBracket) {
+                        self.bump();
+                    } else {
+                        self.saw_syntax_error = true;
+                    }
+                    if let Some(key) = folded {
+                        info.push_member(key, true);
+                    } else {
+                        info.had_computed_member = true;
+                        info.is_sink_target = false;
+                    }
+                    if info.is_this_chain {
+                        self.out.has_this_access = true;
+                    }
+                }
+                TokKind::LParen => {
+                    let arg_ok = self.parse_paren_group();
+                    if !arg_ok {
+                        self.saw_syntax_error = true;
+                    }
+                    if info.is_callable {
+                        self.out.has_call = true;
+                        if info.is_high_callee(is_new) {
+                            self.out.has_high_call = true;
+                        }
+                        if info.is_mongo_db_method_call() {
+                            self.out.has_mongo_db_call = true;
+                        }
+                        if info.is_redis_call() {
+                            self.out.has_redis_call = true;
+                        }
+                    }
+                    // Result of a call can itself be called (`Function('...')()`).
+                    info.is_callable = true;
+                    info.is_iife_or_chain_call = true;
+                    info.is_sink_target = false;
+                    info.const_val = None;
+                    info.is_const_truthy = false;
+                }
+                TokKind::TemplateNoSub | TokKind::TemplateHead => {
+                    self.parse_template_literal();
+                    if info.is_callable {
+                        self.out.has_call = true;
+                        if info.is_high_callee(is_new) {
+                            self.out.has_high_call = true;
+                        }
+                    }
+                    info.is_callable = true;
+                    info.is_sink_target = false;
+                }
+                _ => break,
+            }
+            steps += 1;
+        }
+
+        info
+    }
+
+    /// Parse `[ ... ]`, returning the folded constant string if the key is a
+    /// string literal or `'a' + 'b'` concatenation (e.g. `window['al'+'ert']`).
+    fn parse_computed_member_key(&mut self) -> Option<Vec<u8>> {
+        let start = self.pos;
+        let mut folded = Vec::new();
+        if let Some(tok) = self.peek().cloned()
+            && tok.kind == TokKind::String
+        {
+            folded.extend_from_slice(&decode_js_string(self.text(&tok)));
+            self.bump();
+            let mut all_strings = true;
+            while self.peek_kind() == Some(TokKind::Plus) {
+                if let Some(next) = self.tokens.get(self.pos + 1).cloned()
+                    && next.kind == TokKind::String
+                {
+                    self.bump(); // '+'
+                    self.bump(); // string
+                    folded.extend_from_slice(&decode_js_string(self.text(&next)));
+                } else {
+                    all_strings = false;
+                    break;
+                }
+            }
+            if all_strings && self.peek_kind() == Some(TokKind::RBracket) {
+                return Some(folded);
+            }
+        }
+        // Fallback: rewind and parse general expression inside `[ ... ]`.
+        self.pos = start;
+        if self.peek_kind() != Some(TokKind::RBracket) {
+            self.parse_expr_list();
+        }
+        None
+    }
+
+    fn parse_primary(&mut self) -> ExprInfo {
+        let Some(tok) = self.peek().cloned() else {
+            return ExprInfo::default();
+        };
+        match tok.kind {
+            TokKind::Ident => {
+                let ident = decode_js_ident(self.text(&tok)).into_owned();
+                self.bump();
+                if ident.as_slice() == b"function" {
+                    // Function expression `function [name](params) { body }`
+                    if self.peek_kind() == Some(TokKind::Ident) {
+                        self.bump();
+                    }
+                    if self.peek_kind() == Some(TokKind::LParen) {
+                        self.parse_paren_group();
+                    }
+                    if self.peek_kind() == Some(TokKind::LBrace) {
+                        self.parse_stmt();
+                    }
+                    return ExprInfo {
+                        is_callable: true,
+                        is_iife_or_chain_call: true,
+                        ..ExprInfo::default()
+                    };
+                }
+                let is_const_truthy = ident.as_slice() == b"true";
+                let is_this = ident.as_slice() == b"this";
+                let is_db = ident.eq_ignore_ascii_case(b"db");
+                let is_redis = ident.eq_ignore_ascii_case(b"redis");
+                let is_sink = is_dom_assign_sink(&ident);
+                let callable = !is_js_keyword_non_callee(&ident) || ident.as_slice() == b"import";
+                ExprInfo {
+                    root_ident: Some(ident.clone()),
+                    last_ident: Some(ident),
+                    member_depth: 0,
+                    had_computed_member: false,
+                    is_callable: callable,
+                    is_iife_or_chain_call: false,
+                    is_sink_target: is_sink,
+                    is_this_chain: is_this,
+                    is_db_root: is_db,
+                    is_redis_root: is_redis,
+                    is_const_truthy,
+                    const_val: if is_const_truthy {
+                        Some(b"true".to_vec())
+                    } else {
+                        None
+                    },
+                }
+            }
+            TokKind::String => {
+                let decoded = decode_js_string(self.text(&tok));
+                self.bump();
+                ExprInfo {
+                    const_val: Some(decoded),
+                    ..ExprInfo::default()
+                }
+            }
+            TokKind::Number => {
+                let raw = self.text(&tok).to_vec();
+                let truthy = raw.as_slice() != b"0";
+                self.bump();
+                ExprInfo {
+                    is_const_truthy: truthy,
+                    const_val: Some(raw),
+                    ..ExprInfo::default()
+                }
+            }
+            TokKind::Regex => {
+                self.bump();
+                ExprInfo::default()
+            }
+            TokKind::TemplateNoSub | TokKind::TemplateHead => {
+                self.parse_template_literal();
+                ExprInfo::default()
+            }
+            TokKind::LParen => {
+                let ok = self.parse_paren_group();
+                if !ok {
+                    self.saw_syntax_error = true;
+                }
+                // Check for arrow function `(...) => ...`
+                if self.peek_kind() == Some(TokKind::Arrow) {
+                    self.bump();
+                    if self.peek_kind() == Some(TokKind::LBrace) {
+                        self.parse_stmt();
+                    } else {
+                        self.parse_expr();
+                    }
+                    return ExprInfo {
+                        is_callable: true,
+                        is_iife_or_chain_call: true,
+                        ..ExprInfo::default()
+                    };
+                }
+                // Parenthesized expression may itself be an IIFE callee `(alert)(1)` or `(0,eval)('...')`.
+                ExprInfo {
+                    is_callable: true,
+                    is_iife_or_chain_call: true,
+                    ..ExprInfo::default()
+                }
+            }
+            TokKind::LBracket => {
+                self.bump();
+                let mut n = 0;
+                while self.pos < self.tokens.len()
+                    && self.peek_kind() != Some(TokKind::RBracket)
+                    && n < 64
+                {
+                    n += 1;
+                    if self.peek_kind() == Some(TokKind::Comma) {
+                        self.bump();
+                        continue;
+                    }
+                    let before = self.pos;
+                    self.parse_expr();
+                    if self.pos == before {
+                        self.saw_syntax_error = true;
+                        self.bump();
+                    }
+                }
+                if self.peek_kind() == Some(TokKind::RBracket) {
+                    self.bump();
+                } else {
+                    self.saw_syntax_error = true;
+                }
+                ExprInfo::default()
+            }
+            TokKind::LBrace => {
+                // Object literal `{ k: v, ... }`
+                self.bump();
+                let mut n = 0;
+                while self.pos < self.tokens.len()
+                    && self.peek_kind() != Some(TokKind::RBrace)
+                    && n < 64
+                {
+                    n += 1;
+                    let before = self.pos;
+                    self.parse_expr();
+                    if self.peek_kind() == Some(TokKind::Colon) {
+                        self.bump();
+                        self.parse_expr();
+                    }
+                    if self.peek_kind() == Some(TokKind::Comma) {
+                        self.bump();
+                    }
+                    if self.pos == before {
+                        self.saw_syntax_error = true;
+                        self.bump();
+                    }
+                }
+                if self.peek_kind() == Some(TokKind::RBrace) {
+                    self.bump();
+                } else {
+                    self.saw_syntax_error = true;
+                }
+                ExprInfo::default()
+            }
+            _ => {
+                if self.strict_breakout {
+                    self.saw_syntax_error = true;
+                }
+                ExprInfo::default()
+            }
+        }
+    }
+
+    fn parse_paren_group(&mut self) -> bool {
+        if self.depth >= MAX_DEPTH || self.peek_kind() != Some(TokKind::LParen) {
+            return false;
+        }
+        self.depth += 1;
+        self.bump(); // '('
+        let mut n = 0;
+        while self.pos < self.tokens.len() && self.peek_kind() != Some(TokKind::RParen) && n < 64 {
+            n += 1;
+            let before = self.pos;
+            self.parse_expr();
+            if self.peek_kind() == Some(TokKind::Comma) {
+                self.bump();
+            } else if self.peek_kind() == Some(TokKind::Semicolon) {
+                // `for (a; b; c)`
+                self.bump();
+            } else if self.pos == before {
+                self.saw_syntax_error = true;
+                self.bump();
+            }
+        }
+        let closed = if self.peek_kind() == Some(TokKind::RParen) {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        self.depth -= 1;
+        closed
+    }
+
+    fn parse_template_literal(&mut self) {
+        let Some(tok) = self.bump().cloned() else {
+            return;
+        };
+        if tok.kind == TokKind::TemplateNoSub {
+            return;
+        }
+        let mut parts = 0;
+        while self.pos < self.tokens.len() && parts < 32 {
+            parts += 1;
+            self.parse_expr_list();
+            match self.peek_kind() {
+                Some(TokKind::TemplateTail) => {
+                    self.bump();
+                    break;
+                }
+                Some(TokKind::TemplateHead) => {
+                    self.bump();
+                }
+                _ => {
+                    self.saw_syntax_error = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExprInfo {
+    root_ident: Option<Vec<u8>>,
+    last_ident: Option<Vec<u8>>,
+    member_depth: usize,
+    had_computed_member: bool,
+    is_callable: bool,
+    is_iife_or_chain_call: bool,
+    is_sink_target: bool,
+    is_this_chain: bool,
+    is_db_root: bool,
+    is_redis_root: bool,
+    is_const_truthy: bool,
+    const_val: Option<Vec<u8>>,
+}
+
+impl ExprInfo {
+    fn push_member(&mut self, prop: Vec<u8>, computed: bool) {
+        self.member_depth += 1;
+        if computed {
+            self.had_computed_member = true;
+        }
+        self.is_sink_target = is_dom_assign_sink(&prop);
+        self.is_callable = true;
+        self.last_ident = Some(prop);
+        self.const_val = None;
+        self.is_const_truthy = false;
+    }
+
+    fn is_high_callee(&self, is_new: bool) -> bool {
+        if let Some(ref name) = self.last_ident
+            && is_js_exec_sink_ident(name)
+        {
+            return true;
+        }
+        // Dynamic computed member call on a known global (`window['...']()`, `self[...]()`),
+        // or chained/IIFE call (`(function(){})()`, `Function('...')()`), or `new Function(...)`.
+        if self.had_computed_member
+            && self.root_ident.as_deref().is_some_and(|r| {
+                r.eq_ignore_ascii_case(b"window")
+                    || r.eq_ignore_ascii_case(b"self")
+                    || r.eq_ignore_ascii_case(b"top")
+                    || r.eq_ignore_ascii_case(b"parent")
+                    || r.eq_ignore_ascii_case(b"globalThis")
+                    || r.eq_ignore_ascii_case(b"document")
+                    || r.eq_ignore_ascii_case(b"this")
+            })
+        {
+            return true;
+        }
+        if self.is_iife_or_chain_call {
+            return true;
+        }
+        is_new
+            && self
+                .last_ident
+                .as_deref()
+                .is_some_and(is_js_exec_sink_ident)
+    }
+
+    fn is_mongo_db_method_call(&self) -> bool {
+        self.is_db_root
+            && self.member_depth >= 1
+            && self.last_ident.as_deref().is_some_and(is_mongo_method)
+    }
+
+    fn is_redis_call(&self) -> bool {
+        self.is_redis_root
+            && self.member_depth == 1
+            && self.last_ident.as_deref().is_some_and(|m| {
+                m.eq_ignore_ascii_case(b"call") || m.eq_ignore_ascii_case(b"pcall")
+            })
+    }
+}
+
+/// Analyse a JavaScript body (`<script>`, `on*=` handler, or `javascript:` URI).
+pub(crate) fn analyze_script(src: &[u8]) -> JsAnalysis {
+    let tokens = lex(src, None);
+    JsParser::new(src, &tokens, false).run()
+}
+
+/// Analyse a candidate JavaScript string/template breakout tail (strict syntax).
+pub(crate) fn analyze_breakout(src: &[u8], host_quote: Option<u8>) -> JsAnalysis {
+    let tokens = lex(src, host_quote);
+    JsParser::new(src, &tokens, true).run()
+}

@@ -25,16 +25,30 @@ caught. Deterministic, in-process, linear time, no online learning.
 - **Step 3 (analysers)** and **`wafi-modsec` operators** (each accepts an
   optional `[low|medium|high]` tier, defaulting to `medium`, and captures the
   construct name in `%{TX.0}`; `@detectSQLi` and `@detectXSS` are unchanged):
-  - Phase 1: `sql` (`@detectSQLi2`), `lookup` (`@detectLookup`: Log4j/EL/SpEL/OGNL static evaluator), `path` (`@detectPath`: traversal, overlong UTF-8, sensitive files)
-  - Phase 2: `xss` (`@detectXSS2`: HTML5 tag/attribute tokenizer, URI/CSS/srcdoc, breakout contexts, linear JS analyser), `shell` (`@detectRCE`: POSIX sh, cmd.exe, PowerShell, `$IFS`/quote de-obfuscation)
-  - Phase 3: `template` (`@detectSSTI`: Jinja2/Twig/ERB/Freemarker/Velocity/Thymeleaf), `nosql` (`@detectNoSQL`: JSON/bracket/bare `$` operators), `ssrf` (`@detectSSRF`: URL authority + WHATWG IPv4/IPv6 spellings + cloud metadata), `xml` (`@detectXXE`: external entities/DTDs, XInclude, entity-expansion chains)
+  - Phase 1: `sql` (`@detectSQLi2`: multi-dialect lexer + non-recursive grammar), `lookup` (`@detectLookup`: Log4j/EL/SpEL/OGNL static evaluator), `path` (`@detectPath`: canonicaliser, traversal, overlong UTF-8, sensitive files)
+  - Phase 2: `xss` (`@detectXSS2`: HTML5 tag/attribute tokenizer, URI/CSS/srcdoc, breakout contexts, shared ECMAScript lexer/parser `js.rs`), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell lexer + iterative pipeline/subshell IR parser + `$IFS`/quote/ANSI-C de-obfuscation)
+  - Phase 3: `template` (`@detectSSTI`: multi-engine block extractor including `[[…]]`, expression lexer with escape/concat folding, structural parser), `nosql` (`@detectNoSQL`: structural JSON/JS-object/bracket parser, shared `js.rs` MongoDB/Lua parser, Redis RESP/inline command parser), `ssrf` (`@detectSSRF`: URL authority + WHATWG IPv4/IPv6 spellings + cloud metadata), `xml` (`@detectXXE`: XML 1.0/DTD/PI tokenizer with CDATA-smuggled DTD descent, XInclude/XSLT judge, entity-expansion dependency graph)
 - **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [langs=...]`)**:
   orchestrates optional bounded decoding, byte-profile prefiltering, selected
   languages, and configurable `fail_closed_over_budget`.
 - **Fuzz targets**: `sql_detect` and `semantic_detect`.
 
-Quality evaluation and per-language tuning follow next, starting from the SQL
-phase 1 baseline below.
+### Compiler-frontend parser evaluation (v1 → v2)
+
+Measured with `wafi-modsec`'s `semantic_eval` (`decode=true`) against the
+multi-source evaluation corpus (`modsec30d`, `nuclei-cves`, `waftester`,
+`wamm`, `openappsec-legit`) split into Dev and locked Holdout:
+
+| Slice | Metric | v1 (M / H) | v2 (M / H) | Delta (M / H) |
+| --- | --- | ---: | ---: | ---: |
+| Dev attacks (`strong_construct`, 155,625) | Any recall | 82.48% / 68.42% | **92.72% / 83.89%** | +10.23% / +15.47% |
+| Dev attacks (`strong_construct`, 155,625) | Exact recall | 78.05% / 63.85% | **88.65% / 79.81%** | +10.60% / +15.96% |
+| Dev `benign_hard` (272,340) | FPR | 1.72% / 0.89% | **0.20% / 0.17%** | -1.53% / -0.72% |
+| Dev `benign_full` (876,585) | FPR | 0.82% / 0.36% | **0.20% / 0.07%** | -0.62% / -0.29% |
+| Holdout attacks (`strong_construct`, 37,734) | Any recall | 84.78% / 69.93% | **94.89% / 85.70%** | +10.11% / +15.77% |
+| Holdout attacks (`strong_construct`, 37,734) | Exact recall | 80.24% / 65.30% | **90.58% / 81.37%** | +10.35% / +16.07% |
+| Holdout `benign_hard` (75,110) | FPR | 1.37% / 0.90% | **0.23% / 0.11%** | -1.14% / -0.78% |
+| Holdout `benign_full` (217,634) | FPR | 0.64% / 0.33% | **0.19% / 0.05%** | -0.46% / -0.28% |
 
 ### Phase 1 SQL baseline
 

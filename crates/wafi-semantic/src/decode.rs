@@ -390,15 +390,116 @@ pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
     changed.then_some(out)
 }
 
+fn map_confusable_cp(cp: u32) -> Option<u8> {
+    match cp {
+        0xff01..=0xff5e => Some((cp - 0xfee0) as u8),
+        0x2215 => Some(b'/'),
+        0x2216 => Some(b'\\'),
+        _ => None,
+    }
+}
+
 fn decode_unicode_escapes(input: &[u8]) -> Option<Vec<u8>> {
-    if !input.contains(&b'\\') {
+    let has_bs = input.contains(&b'\\');
+    let has_nul = input.contains(&0);
+    let has_high = input.iter().any(|&b| b >= 0xc0);
+    let has_utf7 = input.windows(3).any(|w| w == b"+AD" || w == b"+AC");
+    if !has_bs && !has_nul && !has_high && !has_utf7 {
         return None;
     }
+
+    // UTF-16 / UTF-32 NUL-interleaved ASCII (e.g. `\0\0\0<\0\0\0s\0\0\0v\0\0\0g`).
+    if has_nul && input.len() >= 8 {
+        let mut nuls = 0usize;
+        let mut non_nuls = 0usize;
+        let mut printable_non_nuls = 0usize;
+        for &b in input {
+            if b == 0 {
+                nuls += 1;
+            } else {
+                non_nuls += 1;
+                if (0x20..=0x7e).contains(&b) || matches!(b, b'\t' | b'\r' | b'\n') {
+                    printable_non_nuls += 1;
+                }
+            }
+        }
+        if non_nuls >= 4 && nuls * 10 >= input.len() * 4 && printable_non_nuls * 20 >= non_nuls * 17
+        {
+            let stripped: Vec<u8> = input.iter().copied().filter(|&b| b != 0).collect();
+            return Some(stripped);
+        }
+    }
+
     let mut out = Vec::with_capacity(input.len());
     let mut changed = false;
     let mut i = 0;
     while i < input.len() {
-        if input[i] == b'\\' && i + 1 < input.len() {
+        // Common UTF-7 HTML/XML active-character shifts (`+ADw-` = `<`, `+AD4-` = `>`, etc.).
+        if has_utf7 && input[i] == b'+' && i + 4 < input.len() && input[i + 4] == b'-' {
+            let mapped = match &input[i..i + 5] {
+                b"+ADw-" => Some(b'<'),
+                b"+AD4-" => Some(b'>'),
+                b"+ACI-" => Some(b'"'),
+                b"+ACc-" => Some(b'\''),
+                b"+AD0-" => Some(b'='),
+                b"+AC8-" => Some(b'/'),
+                b"+ACg-" => Some(b'('),
+                b"+ACk-" => Some(b')'),
+                _ => None,
+            };
+            if let Some(ch) = mapped {
+                out.push(ch);
+                changed = true;
+                i += 5;
+                continue;
+            }
+        }
+        // Raw 2-byte overlong UTF-8 (`0xC0`/`0xC1` + `0x80..=0xBF` -> ASCII `0x00..=0x7F`).
+        if has_high
+            && (input[i] == 0xc0 || input[i] == 0xc1)
+            && i + 1 < input.len()
+            && (input[i + 1] & 0xc0) == 0x80
+        {
+            let cp = ((input[i] as u32 & 0x1f) << 6) | (input[i + 1] as u32 & 0x3f);
+            if (0x20..=0x7e).contains(&cp) {
+                out.push(cp as u8);
+                changed = true;
+                i += 2;
+                continue;
+            }
+        }
+        // Raw 3-byte overlong UTF-8 (`0xE0 0x80..0x81 0x80..0xBF`) & fullwidth/slash confusables.
+        if has_high && i + 2 < input.len() {
+            let (b0, b1, b2) = (input[i], input[i + 1], input[i + 2]);
+            if b0 == 0xe0 && (b1 == 0x80 || b1 == 0x81) && (b2 & 0xc0) == 0x80 {
+                let cp = ((b1 as u32 & 0x3f) << 6) | (b2 as u32 & 0x3f);
+                if (0x20..=0x7e).contains(&cp) {
+                    out.push(cp as u8);
+                    changed = true;
+                    i += 3;
+                    continue;
+                }
+            } else if b0 == 0xef && (b1 == 0xbc || b1 == 0xbd) && (b2 & 0xc0) == 0x80 {
+                let cp = ((0x0fu32) << 12) | ((b1 as u32 & 0x3f) << 6) | (b2 as u32 & 0x3f);
+                if let Some(ch) = map_confusable_cp(cp) {
+                    out.push(ch);
+                    changed = true;
+                    i += 3;
+                    continue;
+                }
+            } else if [b0, b1, b2] == [0xe2, 0x88, 0x95] {
+                out.push(b'/');
+                changed = true;
+                i += 3;
+                continue;
+            } else if [b0, b1, b2] == [0xe2, 0x88, 0x96] {
+                out.push(b'\\');
+                changed = true;
+                i += 3;
+                continue;
+            }
+        }
+        if has_bs && input[i] == b'\\' && i + 1 < input.len() {
             match input[i + 1] {
                 b'x' | b'X' if i + 3 < input.len() => {
                     if let (Some(hi), Some(lo)) = (hex_val(input[i + 2]), hex_val(input[i + 3])) {
@@ -427,8 +528,12 @@ fn decode_unicode_escapes(input: &[u8]) -> Option<Vec<u8>> {
                             && input[j] == b'}'
                             && let Some(ch) = char::from_u32(cp)
                         {
-                            let mut buf = [0u8; 4];
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            if let Some(ascii) = map_confusable_cp(cp) {
+                                out.push(ascii);
+                            } else {
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
                             changed = true;
                             i = j + 1;
                             continue;
@@ -446,8 +551,12 @@ fn decode_unicode_escapes(input: &[u8]) -> Option<Vec<u8>> {
                             | ((d2 as u32) << 4)
                             | (d3 as u32);
                         if let Some(ch) = char::from_u32(cp) {
-                            let mut buf = [0u8; 4];
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            if let Some(ascii) = map_confusable_cp(cp) {
+                                out.push(ascii);
+                            } else {
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
                             changed = true;
                             i += 6;
                             continue;
@@ -484,11 +593,16 @@ fn looks_like_text(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
-    let printable = bytes
-        .iter()
-        .filter(|&&b| (0x20..=0x7e).contains(&b) || b == b'\t' || b == b'\r' || b == b'\n')
-        .count();
-    printable * 10 >= bytes.len() * 9
+    let mut printable = 0usize;
+    for &b in bytes {
+        if (0x20..=0x7e).contains(&b) || b == b'\t' || b == b'\r' || b == b'\n' {
+            printable += 1;
+        } else if b < 0x20 || b == 0x7f {
+            // Reject binary/control bytes (e.g. protobuf/numeric hex artifacts).
+            return false;
+        }
+    }
+    printable * 20 >= bytes.len() * 19
 }
 
 pub(crate) fn decode_base64_slice(src: &[u8]) -> Option<Vec<u8>> {
@@ -589,7 +703,9 @@ fn decode_hex_runs(input: &[u8], min_run: usize) -> Option<Vec<u8>> {
                     decoded.push((hi << 4) | lo);
                     k += 2;
                 }
-                if looks_like_text(&decoded) {
+                let has_alpha_word =
+                    prefix || decoded.iter().filter(|b| b.is_ascii_alphabetic()).count() >= 3;
+                if has_alpha_word && looks_like_text(&decoded) {
                     out.extend_from_slice(&decoded);
                     changed = true;
                     i = j;

@@ -33,7 +33,8 @@ use wafi_semantic::{Config, DetailedFinding, Engine, Language, LanguageSet, Tier
 
 const MAX_RAW_BODY_INSPECT: usize = 256 * 1024;
 const BATCH_SIZE: usize = 256;
-const MAX_SAMPLES: usize = 50;
+const MAX_SAMPLES_PER_BUCKET: usize = 6;
+const MAX_TOTAL_SAMPLES: usize = 240;
 
 #[derive(Debug, Deserialize)]
 struct EvalRecord {
@@ -390,6 +391,7 @@ struct SampleEvent {
     language: String,
     tier: String,
     construct: String,
+    decode_path: String,
     snippet: String,
 }
 
@@ -465,12 +467,23 @@ impl EvalStats {
             other.detected_construct_high,
         );
         for s in other.sample_benign_fps.drain(..) {
-            if self.sample_benign_fps.len() < MAX_SAMPLES {
+            let count = self
+                .sample_benign_fps
+                .iter()
+                .filter(|x| x.construct == s.construct)
+                .count();
+            if count < MAX_SAMPLES_PER_BUCKET && self.sample_benign_fps.len() < MAX_TOTAL_SAMPLES {
                 self.sample_benign_fps.push(s);
             }
         }
         for s in other.sample_strong_misses.drain(..) {
-            if self.sample_strong_misses.len() < MAX_SAMPLES {
+            let count = self
+                .sample_strong_misses
+                .iter()
+                .filter(|x| x.source == s.source && x.expected_langs == s.expected_langs)
+                .count();
+            if count < MAX_SAMPLES_PER_BUCKET && self.sample_strong_misses.len() < MAX_TOTAL_SAMPLES
+            {
                 self.sample_strong_misses.push(s);
             }
         }
@@ -665,49 +678,71 @@ fn eval_one(rec: &EvalRecord, engine_all: &Engine, engine_doc: &Engine, stats: &
             .or_insert(0) += 1;
     }
 
-    // Collect diagnostic samples (benign FPs at Medium+, or missed strong attacks at Medium+)
+    // Collect stratified diagnostic samples (up to MAX_SAMPLES_PER_BUCKET per construct / (source, lang))
     if rec.label == "benign" {
-        if max_any.is_some_and(|t| t >= Tier::Medium) && stats.sample_benign_fps.len() < MAX_SAMPLES
+        if max_any.is_some_and(|t| t >= Tier::Medium)
+            && stats.sample_benign_fps.len() < MAX_TOTAL_SAMPLES
         {
             if let Some((surf, key, df, snippet)) = best_finding {
-                stats.sample_benign_fps.push(SampleEvent {
-                    id: rec.id.clone(),
-                    source: rec.source.clone(),
-                    attack_class: rec.attack_class.clone(),
-                    expected_langs: rec.expected_langs.clone(),
-                    construct_grade: rec.construct_grade.clone(),
-                    surface: surf.as_str().to_string(),
-                    key,
-                    language: df.language.as_str().to_string(),
-                    tier: df.finding.tier.as_str().to_string(),
-                    construct: df.finding.construct.to_string(),
-                    snippet,
-                });
+                let count = stats
+                    .sample_benign_fps
+                    .iter()
+                    .filter(|x| x.construct == df.finding.construct)
+                    .count();
+                if count < MAX_SAMPLES_PER_BUCKET {
+                    stats.sample_benign_fps.push(SampleEvent {
+                        id: rec.id.clone(),
+                        source: rec.source.clone(),
+                        attack_class: rec.attack_class.clone(),
+                        expected_langs: rec.expected_langs.clone(),
+                        construct_grade: rec.construct_grade.clone(),
+                        surface: surf.as_str().to_string(),
+                        key,
+                        language: df.language.as_str().to_string(),
+                        tier: df.finding.tier.as_str().to_string(),
+                        construct: df.finding.construct.to_string(),
+                        decode_path: df
+                            .decode_path
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join("->"),
+                        snippet,
+                    });
+                }
             }
         }
     } else if is_strong
         && max_any.is_none_or(|t| t < Tier::Medium)
-        && stats.sample_strong_misses.len() < MAX_SAMPLES
+        && stats.sample_strong_misses.len() < MAX_TOTAL_SAMPLES
     {
-        stats.sample_strong_misses.push(SampleEvent {
-            id: rec.id.clone(),
-            source: rec.source.clone(),
-            attack_class: rec.attack_class.clone(),
-            expected_langs: rec.expected_langs.clone(),
-            construct_grade: rec.construct_grade.clone(),
-            surface: "none".to_string(),
-            key: String::new(),
-            language: "none".to_string(),
-            tier: max_any.map_or("none", Tier::as_str).to_string(),
-            construct: best_finding
-                .as_ref()
-                .map_or("none", |(_, _, d, _)| d.finding.construct)
-                .to_string(),
-            snippet: truncate_snippet(
-                format!("{} {} | body={}", rec.method, rec.uri, rec.body).as_bytes(),
-                180,
-            ),
-        });
+        let count = stats
+            .sample_strong_misses
+            .iter()
+            .filter(|x| x.source == rec.source && x.expected_langs == rec.expected_langs)
+            .count();
+        if count < MAX_SAMPLES_PER_BUCKET {
+            stats.sample_strong_misses.push(SampleEvent {
+                id: rec.id.clone(),
+                source: rec.source.clone(),
+                attack_class: rec.attack_class.clone(),
+                expected_langs: rec.expected_langs.clone(),
+                construct_grade: rec.construct_grade.clone(),
+                surface: "none".to_string(),
+                key: String::new(),
+                language: "none".to_string(),
+                tier: max_any.map_or("none", Tier::as_str).to_string(),
+                construct: best_finding
+                    .as_ref()
+                    .map_or("none", |(_, _, d, _)| d.finding.construct)
+                    .to_string(),
+                decode_path: String::new(),
+                snippet: truncate_snippet(
+                    format!("{} {} | body={}", rec.method, rec.uri, rec.body).as_bytes(),
+                    180,
+                ),
+            });
+        }
     }
 }
 
