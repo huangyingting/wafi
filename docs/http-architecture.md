@@ -118,6 +118,55 @@ What stays version-specific, on purpose:
   stream. `Host` counts as a field in HTTP/1.1; `:authority` does not count
   in HTTP/2 or HTTP/3.
 
+HTTP/2 streams run in the connection's task (2026-12-29). Each stream's
+handler and response body are a driver future that the connection polls
+itself (`server/h2.rs`, `DriverSlot`), instead of a `tokio::spawn`ed task
+with a response channel:
+- Each driver slot has its own waker: a wake queues the slot and wakes the
+  connection, which polls only the queued slots (no scan of every stream).
+- Drivers put their events (head, data, trailers, end) in a queue the
+  connection reads right after polling them; nothing is woken for it.
+- Slots are reused, the future set in place in its box, and given back
+  with the rest of the stream state once the connection is idle.
+- A client reset drops the stream's driver at once (the handler is
+  cancelled, as `abort` did). A panicking handler resets its own stream
+  with INTERNAL_ERROR; before, its task died and the stream was never
+  answered.
+- The chunk semaphore of a streamed response, and the queued-chunk counter
+  of a streamed request body, are made only for those.
+
+Flow control, the write queue's fairness, every limit and the flood
+defences are unchanged. Per request (`alloc_per_request h2`, one stream at
+a time, callgrind on the build VM, three runs each):
+
+| | allocations | instructions |
+| --- | ---: | ---: |
+| before (b6a9f3c) | 57.0 | 81,654–82,088 |
+| streams in the connection's task | 53.0 | 75,786–76,517 |
+
+A handler that never completes holds its stream as a spawned task did:
+it counts against `max_concurrent_streams` until the client resets the
+stream or the connection ends (keepalive timeout, drain deadline, GOAWAY),
+which drops it; the server sets no per-stream handler timeout, before or
+after, and the gateway's own timeouts (upstream first byte, total) run
+inside the handler as before. Control frames (PING, SETTINGS, WINDOW_UPDATE)
+are answered while handlers are pending, and a pending or slow stream
+holds up no other (`stream_drivers_interleave_contain_panics_and_cancel_on_reset`).
+
+A handler that never completes holds its stream as a spawned task did:
+it counts against `max_concurrent_streams` until the client resets the
+stream or the connection ends (keepalive timeout, drain deadline, GOAWAY),
+which drops it; the server sets no per-stream handler timeout, before or
+after, and the gateway's own timeouts (upstream first byte, total) run
+inside the handler as before. Control frames (PING, SETTINGS, WINDOW_UPDATE)
+are answered while handlers are pending, and a pending or slow stream
+holds up no other (`stream_drivers_interleave_contain_panics_and_cancel_on_reset`).
+
+On a multi-threaded runtime the
+streams of one connection now share its thread; the gateway runs one
+current-thread runtime a core (`edge.per_core_runtime`), where a spawned
+stream task ran on the connection's thread anyway.
+
 Behaviour that changed when h1 and h2 moved onto the shared rules
 (2026-12-28):
 - HTTP/2 and HTTP/3 accept a `Content-Length` list of one value (`5, 5`),

@@ -3588,3 +3588,103 @@ async fn idle_exchange(client: &mut RawH2Client<tokio::io::DuplexStream>, get: u
     let (_, body, _) = client.read_complete_response(post).await;
     assert_eq!(body.len(), payload.len());
 }
+
+/// Streams are driven inside the connection's task: a handler waiting on
+/// something holds up no other stream nor the answers to control frames
+/// (PING, SETTINGS), a panicking one resets only its own stream
+/// (INTERNAL_ERROR), and a client reset drops (cancels) the handler.
+#[tokio::test]
+async fn stream_drivers_interleave_contain_panics_and_cancel_on_reset() {
+    struct SetOnDrop(Arc<AtomicUsize>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let release = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (r, d) = (release.clone(), dropped.clone());
+    let handler = move |req: Request<H2RecvBody>| {
+        let (release, dropped) = (r.clone(), d.clone());
+        async move {
+            match req.uri().path() {
+                "/wait" => release.notified().await,
+                "/panic" => panic!("handler panics"),
+                "/hang" => {
+                    let _guard = SetOnDrop(dropped);
+                    std::future::pending::<()>().await;
+                }
+                _ => {}
+            }
+            Response::new(Body::from("ok"))
+        }
+    };
+    let hooks = SharedHooks::new();
+    let (io, _drain, server_task) =
+        spawn_server(H2ServerConfig::default(), vec![], hooks.clone(), handler);
+    let mut client = RawH2Client::new(io);
+    client.handshake().await;
+    let get = |path: &'static [u8]| {
+        [
+            (&b":method"[..], &b"GET"[..]),
+            (b":scheme", b"https"),
+            (b":authority", b"drivers.example"),
+            (b":path", path),
+        ]
+    };
+    client.send_headers(1, &get(b"/wait"), true).await;
+    client.send_headers(3, &get(b"/panic"), true).await;
+    assert_eq!(client.read_until_rst(3).await, ErrorCode::InternalError);
+    client.send_headers(5, &get(b"/now"), true).await;
+    let (_, body, _) = client.read_complete_response(5).await;
+    assert_eq!(body, b"ok");
+    // Control frames are answered while stream 1's handler is pending.
+    client.send_ping(*b"pendping", false).await;
+    let mut settings = Vec::new();
+    frame::write_settings(&mut settings, &[Setting::InitialWindowSize(70_000)]);
+    client.send_raw(&settings).await;
+    client.send_window_update(0, 1 << 20).await;
+    let (mut pong, mut settings_ack) = (false, false);
+    while !(pong && settings_ack) {
+        match client.read_frame().await.expect("connection open") {
+            Frame::Ping {
+                ack: true,
+                opaque_data,
+            } => {
+                assert_eq!(&opaque_data, b"pendping");
+                pong = true;
+            }
+            Frame::Settings { ack: true, .. } => settings_ack = true,
+            Frame::WindowUpdate { .. } => {}
+            other => panic!("unexpected frame while a handler is pending: {other:?}"),
+        }
+    }
+    // Stream 1 still waits; released, it answers on the same connection.
+    release.notify_one();
+    let (_, body, _) = client.read_complete_response(1).await;
+    assert_eq!(body, b"ok");
+
+    client.send_headers(7, &get(b"/hang"), true).await;
+    for _ in 0..100 {
+        if hooks.starts() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    client.send_rst(7, ErrorCode::Cancel).await;
+    for _ in 0..100 {
+        if dropped.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "reset drops the handler");
+    client.send_headers(9, &get(b"/again"), true).await;
+    let (_, body, _) = client.read_complete_response(9).await;
+    assert_eq!(body, b"ok");
+    assert_eq!(hooks.starts(), 5);
+    assert_eq!(hooks.ends(), 5);
+    drop(client);
+    let _ = server_task.await;
+}

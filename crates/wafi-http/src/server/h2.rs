@@ -407,7 +407,15 @@ where
         read_buf.extend_from_slice(prefix);
     }
     let preface_deadline = tokio::time::Instant::now() + config.header_read_timeout;
-    let mut conn = Connection::new(io, read_buf, config, drain, hooks, handler);
+    let mut conn = Connection::new(
+        io,
+        read_buf,
+        config,
+        drain,
+        hooks,
+        handler,
+        drive_handler::<F, Fut, B>,
+    );
     async move {
         // 1. Validate exact 24-byte client connection preface within header_read_timeout.
         loop {
@@ -632,11 +640,13 @@ enum StreamEvent {
         data: Bytes,
         trailers: Option<HeaderMap>,
     },
-    /// Streaming response head (optionally accompanied by a ready first chunk).
+    /// Streaming response head (optionally accompanied by a ready first chunk),
+    /// with the permits the driver takes for each further chunk.
     ResponseHead {
         stream_id: u32,
         head: ResponseHead,
         first_data: Option<Bytes>,
+        send_sem: Arc<Semaphore>,
     },
     ResponseData {
         stream_id: u32,
@@ -676,7 +686,8 @@ struct StreamState {
     expected_content_length: Option<u64>,
     received_data_bytes: u64,
     body_tx: Option<mpsc::UnboundedSender<RecvBodyItem>>,
-    queued_chunks: Arc<std::sync::atomic::AtomicUsize>,
+    /// Request body chunks queued and unread (a streamed request body only).
+    queued_chunks: Option<Arc<std::sync::atomic::AtomicUsize>>,
     recv_body_dropped: bool,
     pending_head: Option<ResponseHead>,
     headers_sent: bool,
@@ -685,8 +696,10 @@ struct StreamState {
     body_finished: bool,
     queued_for_write: bool,
     waiting_hook_active: bool,
-    send_sem: Arc<Semaphore>,
-    task_handle: Option<tokio::task::JoinHandle<()>>,
+    /// The response's chunk permits (a streamed response only).
+    send_sem: Option<Arc<Semaphore>>,
+    /// The slot of the stream's driver while it runs (`Connection::drivers`).
+    driver: Option<usize>,
 }
 
 impl StreamState {
@@ -732,37 +745,101 @@ struct TerminalGoAway {
 // Core HTTP/2 Connection State Machine
 // ---------------------------------------------------------------------------
 
-/// What stream tasks and request bodies send the connection.
+/// What request bodies send the connection.
 struct Chans {
-    resp_tx: mpsc::UnboundedSender<StreamEvent>,
-    resp_rx: mpsc::UnboundedReceiver<StreamEvent>,
     cmd_tx: mpsc::UnboundedSender<ConnCmd>,
     cmd_rx: mpsc::UnboundedReceiver<ConnCmd>,
 }
 
 impl Chans {
     fn new() -> Self {
-        let (resp_tx, resp_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        Self {
-            resp_tx,
-            resp_rx,
-            cmd_tx,
-            cmd_rx,
-        }
+        Self { cmd_tx, cmd_rx }
     }
 
-    /// No stream task or request body holds a sender, and nothing waits to
-    /// be read: dropping the channels loses nothing.
+    /// No request body holds a sender, and nothing waits to be read:
+    /// dropping the channel loses nothing.
     fn unused(&self) -> bool {
-        self.resp_tx.strong_count() == 1
-            && self.cmd_tx.strong_count() == 1
-            && self.resp_rx.is_empty()
-            && self.cmd_rx.is_empty()
+        self.cmd_tx.strong_count() == 1 && self.cmd_rx.is_empty()
     }
 }
 
-struct Connection<IO, S, F, Fut, B>
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the connection shares with its stream drivers (`DriverSlot`). A
+/// driver runs only while the connection polls it, so its events are read
+/// right after and need no wake-up; a driver woken by what it waits on (the
+/// upstream, a request body, its chunk permits) is queued in `ready` and
+/// wakes the connection.
+#[derive(Default)]
+struct DriverShared {
+    events: std::sync::Mutex<Vec<StreamEvent>>,
+    ready: std::sync::Mutex<Vec<usize>>,
+    conn_waker: std::sync::Mutex<Option<Waker>>,
+}
+
+impl DriverShared {
+    #[inline]
+    fn send(&self, ev: StreamEvent) {
+        lock(&self.events).push(ev);
+    }
+
+    fn register(&self, waker: &Waker) {
+        let mut w = lock(&self.conn_waker);
+        if !w.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            *w = Some(waker.clone());
+        }
+    }
+}
+
+/// The waker of one driver slot.
+struct DriverWaker {
+    slot: usize,
+    queued: std::sync::atomic::AtomicBool,
+    shared: Arc<DriverShared>,
+}
+
+impl std::task::Wake for DriverWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !self.queued.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            lock(&self.shared.ready).push(self.slot);
+            if let Some(w) = lock(&self.shared.conn_waker).as_ref() {
+                w.wake_by_ref();
+            }
+        }
+    }
+}
+
+/// A stream's handler and response body, driven inside the connection's
+/// task (no task, join handle or channel per stream). Slots are reused: the
+/// future is set in place in its box.
+struct DriverSlot<D> {
+    fut: Pin<Box<Option<D>>>,
+    stream_id: u32,
+    wake: Arc<DriverWaker>,
+    waker: Waker,
+}
+
+impl<D> DriverSlot<D> {
+    /// Drops the slot's future. A panic in its drop is contained (the slot
+    /// holds `None` after it all the same).
+    fn clear(&mut self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.fut.as_mut().set(None);
+        }));
+    }
+}
+
+/// Makes a stream's driver future (`drive_handler`).
+type MakeDriver<F, D> = fn(u32, bool, Request<H2RecvBody>, F, Arc<DriverShared>) -> D;
+
+struct Connection<IO, S, F, Fut, B, D>
 where
     S: H2ServerHooks,
 {
@@ -813,10 +890,18 @@ where
     control_bucket: TokenBucket,
     fingerprint: H2FingerprintExtractor,
 
-    /// The streams' channels to the connection, made for the first stream
-    /// and dropped once the connection is idle with no sender left (each
-    /// channel allocates its first block of 32 messages, ~5 KB, when made).
+    /// The request bodies' channel to the connection, made for the first
+    /// streamed body and dropped once the connection is idle with no sender
+    /// left (the channel allocates its first block of 32 messages when made).
     chans: Option<Chans>,
+    /// The streams' drivers, polled by this task; `free_drivers` are the
+    /// empty slots. Given back when idle with every slot empty.
+    make_driver: MakeDriver<F, D>,
+    drivers: Vec<DriverSlot<D>>,
+    free_drivers: Vec<usize>,
+    driver_shared: Option<Arc<DriverShared>>,
+    ready_scratch: Vec<usize>,
+    event_scratch: Vec<StreamEvent>,
     /// When the connection went idle with stream state still held; the
     /// state is released `IDLE_RELEASE_AFTER` later. `None` while streams are
     /// open, and once released until the next stream.
@@ -836,16 +921,14 @@ where
     done: bool,
 }
 
-impl<IO, S, F, Fut, B> Drop for Connection<IO, S, F, Fut, B>
+impl<IO, S, F, Fut, B, D> Drop for Connection<IO, S, F, Fut, B, D>
 where
     S: H2ServerHooks,
 {
     fn drop(&mut self) {
         self.socket_write_waiting.clear();
+        // The drivers (handlers) are dropped with the connection.
         for (sid, mut st) in self.active_streams.drain() {
-            if let Some(handle) = st.task_handle.take() {
-                handle.abort();
-            }
             if st.waiting_hook_active {
                 st.waiting_hook_active = false;
                 self.hooks.on_stream_waiting(sid, false);
@@ -855,7 +938,7 @@ where
     }
 }
 
-impl<IO, S, F, Fut, B> Connection<IO, S, F, Fut, B>
+impl<IO, S, F, Fut, B, D> Connection<IO, S, F, Fut, B, D>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: H2ServerHooks,
@@ -863,6 +946,7 @@ where
     Fut: Future<Output = Response<B>> + Send + 'static,
     B: HttpBody<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    D: Future<Output = ()> + Send + 'static,
 {
     fn new(
         io: IO,
@@ -871,6 +955,7 @@ where
         mut drain: watch::Receiver<bool>,
         hooks: S,
         handler: F,
+        make_driver: MakeDriver<F, D>,
     ) -> Self {
         let now = Instant::now();
         let effective_max_frame_size = config.effective_max_frame_size();
@@ -939,6 +1024,12 @@ where
             fingerprint: H2FingerprintExtractor::default(),
 
             chans: None,
+            make_driver,
+            drivers: Vec::new(),
+            free_drivers: Vec::new(),
+            driver_shared: None,
+            ready_scratch: Vec::new(),
+            event_scratch: Vec::new(),
             idle_since: None,
             idle_released: false,
 
@@ -989,6 +1080,13 @@ where
     fn release_idle_state(&mut self) {
         if self.chans.as_ref().is_some_and(Chans::unused) {
             self.chans = None;
+        }
+        if self.free_drivers.len() == self.drivers.len() {
+            self.drivers = Vec::new();
+            self.free_drivers = Vec::new();
+            self.driver_shared = None;
+            self.ready_scratch = Vec::new();
+            self.event_scratch = Vec::new();
         }
         self.active_streams.shrink_to(0);
         self.write_queue.shrink_to(0);
@@ -1094,11 +1192,9 @@ where
                 }
             }
 
-            // 5. Drain handler response events.
-            while let Some(chans) = &mut self.chans
-                && let Poll::Ready(Some(ev)) = chans.resp_rx.poll_recv(cx)
-            {
-                self.handle_stream_event(ev);
+            // 5. Poll the stream drivers that are ready and take their
+            //    response events.
+            if self.driver_shared.is_some() && self.poll_drivers(cx) {
                 progressed = true;
             }
 
@@ -2124,21 +2220,22 @@ where
         };
 
         let is_head = validated.method == Method::HEAD;
-        let stream_queued_chunks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (body, body_tx) = if end_stream {
-            (H2RecvBody::empty(), None)
+        let (body, body_tx, queued_chunks) = if end_stream {
+            (H2RecvBody::empty(), None, None)
         } else {
             let (tx, rx) = mpsc::unbounded_channel();
+            let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             (
                 H2RecvBody::streaming(
                     stream_id,
                     rx,
                     self.chans.get_or_insert_with(Chans::new).cmd_tx.clone(),
-                    stream_queued_chunks.clone(),
+                    queued.clone(),
                     self.conn_queued_chunks.clone(),
                     validated.content_length,
                 ),
                 Some(tx),
+                Some(queued),
             )
         };
 
@@ -2148,16 +2245,39 @@ where
         *req.version_mut() = Version::HTTP_2;
         *req.headers_mut() = validated.headers;
 
-        let send_sem = Arc::new(Semaphore::new(RESPONSE_CHUNK_PERMITS));
-        let handler = self.handler.clone();
         self.idle_since = None;
         self.idle_released = false;
-        let resp_tx = self.chans.get_or_insert_with(Chans::new).resp_tx.clone();
-        let task_sem = send_sem.clone();
-
-        let task_handle = tokio::spawn(async move {
-            drive_handler(stream_id, is_head, req, handler, resp_tx, task_sem).await;
+        let shared = self
+            .driver_shared
+            .get_or_insert_with(|| Arc::new(DriverShared::default()))
+            .clone();
+        let fut = (self.make_driver)(stream_id, is_head, req, self.handler.clone(), shared);
+        let slot = self.free_drivers.pop().unwrap_or_else(|| {
+            let shared = self.driver_shared.clone().unwrap_or_default();
+            let wake = Arc::new(DriverWaker {
+                slot: self.drivers.len(),
+                queued: std::sync::atomic::AtomicBool::new(false),
+                shared,
+            });
+            self.drivers.push(DriverSlot {
+                fut: Box::pin(None),
+                stream_id: 0,
+                waker: Waker::from(wake.clone()),
+                wake,
+            });
+            self.drivers.len() - 1
         });
+        let d = &mut self.drivers[slot];
+        d.fut.as_mut().set(Some(fut));
+        d.stream_id = stream_id;
+        // Polled first later in this turn (`poll_drivers`): no wake-up.
+        if !d
+            .wake
+            .queued
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            lock(&d.wake.shared.ready).push(slot);
+        }
 
         self.hooks.on_stream_start();
         self.active_streams.insert(
@@ -2171,7 +2291,7 @@ where
                 expected_content_length: validated.content_length,
                 received_data_bytes: 0,
                 body_tx,
-                queued_chunks: stream_queued_chunks,
+                queued_chunks,
                 recv_body_dropped: false,
                 pending_head: None,
                 headers_sent: false,
@@ -2180,8 +2300,8 @@ where
                 body_finished: false,
                 queued_for_write: false,
                 waiting_hook_active: false,
-                send_sem,
-                task_handle: Some(task_handle),
+                send_sem: None,
+                driver: Some(slot),
             },
         );
     }
@@ -2302,8 +2422,8 @@ where
                     reset_early_no_error = true;
                 }
             } else if !data.is_empty() {
-                if let Some(tx) = &st.body_tx {
-                    let stream_q = st.queued_chunks.load(std::sync::atomic::Ordering::Relaxed);
+                if let (Some(tx), Some(queued)) = (&st.body_tx, &st.queued_chunks) {
+                    let stream_q = queued.load(std::sync::atomic::Ordering::Relaxed);
                     let conn_q = self
                         .conn_queued_chunks
                         .load(std::sync::atomic::Ordering::Relaxed);
@@ -2317,13 +2437,11 @@ where
                         );
                         return;
                     }
-                    st.queued_chunks
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.conn_queued_chunks
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if tx.send(RecvBodyItem::Data(data)).is_err() {
-                        st.queued_chunks
-                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        queued.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         self.conn_queued_chunks
                             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         st.recv_body_dropped = true;
@@ -2446,6 +2564,72 @@ where
     // Handler Response Events & Fair Multiplexed Outgoing Framing
     // -----------------------------------------------------------------------
 
+    /// Polls the drivers woken since the last turn (and new streams'), then
+    /// handles the events they gave. True if there were any.
+    fn poll_drivers(&mut self, cx: &mut Context<'_>) -> bool {
+        let mut ready = std::mem::take(&mut self.ready_scratch);
+        if let Some(shared) = &self.driver_shared {
+            shared.register(cx.waker());
+            std::mem::swap(&mut *lock(&shared.ready), &mut ready);
+        }
+        for &slot in &ready {
+            let Some(d) = self.drivers.get_mut(slot) else {
+                continue;
+            };
+            // Cleared first: a wake during the poll queues it again.
+            d.wake
+                .queued
+                .store(false, std::sync::atomic::Ordering::Release);
+            let Some(fut) = d.fut.as_mut().as_pin_mut() else {
+                continue;
+            };
+            let mut dcx = Context::from_waker(&d.waker);
+            // A panicking handler resets its stream, not the connection.
+            let polled =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.poll(&mut dcx)));
+            if matches!(polled, Ok(Poll::Pending)) {
+                continue;
+            }
+            let stream_id = d.stream_id;
+            d.clear();
+            self.free_drivers.push(slot);
+            if let Some(st) = self.active_streams.get_mut(&stream_id)
+                && st.driver == Some(slot)
+            {
+                st.driver = None;
+            }
+            if polled.is_err()
+                && let Some(shared) = &self.driver_shared
+            {
+                shared.send(StreamEvent::ResponseError { stream_id });
+            }
+        }
+        ready.clear();
+        self.ready_scratch = ready;
+
+        let mut events = std::mem::take(&mut self.event_scratch);
+        if let Some(shared) = &self.driver_shared {
+            std::mem::swap(&mut *lock(&shared.events), &mut events);
+        }
+        let any = !events.is_empty();
+        for ev in events.drain(..) {
+            self.handle_stream_event(ev);
+        }
+        self.event_scratch = events;
+        any
+    }
+
+    /// Drops a stream's driver if it still runs (the handler is cancelled).
+    fn abort_driver(&mut self, slot: Option<usize>) {
+        if let Some(slot) = slot
+            && let Some(d) = self.drivers.get_mut(slot)
+            && d.fut.is_some()
+        {
+            d.clear();
+            self.free_drivers.push(slot);
+        }
+    }
+
     fn handle_stream_event(&mut self, ev: StreamEvent) {
         match ev {
             StreamEvent::CompleteResponse {
@@ -2471,8 +2655,10 @@ where
                 stream_id,
                 head,
                 first_data,
+                send_sem,
             } => {
                 if let Some(st) = self.active_streams.get_mut(&stream_id) {
+                    st.send_sem = Some(send_sem);
                     if st.local_end_stream {
                         return;
                     }
@@ -2487,12 +2673,10 @@ where
             }
             StreamEvent::ResponseData { stream_id, data } => {
                 if let Some(st) = self.active_streams.get_mut(&stream_id) {
-                    if st.local_end_stream {
-                        st.send_sem.add_permits(1);
-                        return;
-                    }
-                    if data.is_empty() {
-                        st.send_sem.add_permits(1);
+                    if st.local_end_stream || data.is_empty() {
+                        if let Some(sem) = &st.send_sem {
+                            sem.add_permits(1);
+                        }
                         return;
                     }
                     st.pending_data.push_back((data, true));
@@ -2639,8 +2823,8 @@ where
                 let max_send = (avail as usize).min(max_frame).max(1);
                 let (chunk, releases_permit) = st.pending_data.pop_front().unwrap();
                 let send_bytes = if chunk.len() <= max_send {
-                    if releases_permit {
-                        st.send_sem.add_permits(1);
+                    if releases_permit && let Some(sem) = &st.send_sem {
+                        sem.add_permits(1);
                     }
                     chunk
                 } else {
@@ -2796,9 +2980,7 @@ where
                         format!("HTTP/2 stream {stream_id} reset"),
                     ))));
                 }
-                if let Some(handle) = st.task_handle.take() {
-                    handle.abort();
-                }
+                self.abort_driver(st.driver.take());
             }
             st.set_waiting(stream_id, false, &self.hooks);
             self.hooks.on_stream_end();
@@ -2816,22 +2998,22 @@ where
 
     fn abort_all_active_streams(&mut self) {
         self.clear_socket_write_waiting();
-        for (sid, mut st) in self.active_streams.drain() {
+        let mut streams = std::mem::take(&mut self.active_streams);
+        for (sid, mut st) in streams.drain() {
             if let Some(tx) = st.body_tx.take() {
                 let _ = tx.send(RecvBodyItem::Error(BodyError::new(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "HTTP/2 connection closed",
                 ))));
             }
-            if let Some(handle) = st.task_handle.take() {
-                handle.abort();
-            }
+            self.abort_driver(st.driver.take());
             if st.waiting_hook_active {
                 st.waiting_hook_active = false;
                 self.hooks.on_stream_waiting(sid, false);
             }
             self.hooks.on_stream_end();
         }
+        self.active_streams = streams;
     }
 
     fn set_terminal_goaway(&mut self, error_code: ErrorCode, debug_data: &'static [u8]) {
@@ -2858,8 +3040,7 @@ async fn drive_handler<F, Fut, B>(
     is_head: bool,
     req: Request<H2RecvBody>,
     handler: F,
-    resp_tx: mpsc::UnboundedSender<StreamEvent>,
-    send_sem: Arc<Semaphore>,
+    events: Arc<DriverShared>,
 ) where
     F: Fn(Request<H2RecvBody>) -> Fut,
     Fut: Future<Output = Response<B>>,
@@ -2875,7 +3056,7 @@ async fn drive_handler<F, Fut, B>(
 
     // HEAD, 204, 304 never transmit a message body.
     if is_head || matches!(head.status.as_u16(), 204 | 304) {
-        let _ = resp_tx.send(StreamEvent::CompleteResponse {
+        events.send(StreamEvent::CompleteResponse {
             stream_id,
             head,
             data: Bytes::new(),
@@ -2884,10 +3065,12 @@ async fn drive_handler<F, Fut, B>(
         return;
     }
 
-    let mut body = Box::pin(body);
+    let mut body = std::pin::pin!(body);
+    // Made with the first streamed head: a complete response needs none.
+    let mut send_sem: Option<Arc<Semaphore>> = None;
 
     if body.is_end_stream() {
-        let _ = resp_tx.send(StreamEvent::CompleteResponse {
+        events.send(StreamEvent::CompleteResponse {
             stream_id,
             head,
             data: Bytes::new(),
@@ -2902,7 +3085,7 @@ async fn drive_handler<F, Fut, B>(
     let mut first_data: Option<Bytes> = None;
     match poll_frame_now(body.as_mut()) {
         Poll::Ready(None) => {
-            let _ = resp_tx.send(StreamEvent::CompleteResponse {
+            events.send(StreamEvent::CompleteResponse {
                 stream_id,
                 head,
                 data: Bytes::new(),
@@ -2911,13 +3094,13 @@ async fn drive_handler<F, Fut, B>(
             return;
         }
         Poll::Ready(Some(Err(_))) => {
-            let _ = resp_tx.send(StreamEvent::ResponseError { stream_id });
+            events.send(StreamEvent::ResponseError { stream_id });
             return;
         }
         Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
             Ok(data) => {
                 if body.is_end_stream() {
-                    let _ = resp_tx.send(StreamEvent::CompleteResponse {
+                    events.send(StreamEvent::CompleteResponse {
                         stream_id,
                         head,
                         data,
@@ -2928,7 +3111,7 @@ async fn drive_handler<F, Fut, B>(
                 // Check if the stream ends or yields trailers immediately next.
                 match poll_frame_now(body.as_mut()) {
                     Poll::Ready(None) => {
-                        let _ = resp_tx.send(StreamEvent::CompleteResponse {
+                        events.send(StreamEvent::CompleteResponse {
                             stream_id,
                             head,
                             data,
@@ -2937,12 +3120,12 @@ async fn drive_handler<F, Fut, B>(
                         return;
                     }
                     Poll::Ready(Some(Err(_))) => {
-                        let _ = resp_tx.send(StreamEvent::ResponseError { stream_id });
+                        events.send(StreamEvent::ResponseError { stream_id });
                         return;
                     }
                     Poll::Ready(Some(Ok(frame2))) => match frame2.into_trailers() {
                         Ok(tr) => {
-                            let _ = resp_tx.send(StreamEvent::CompleteResponse {
+                            events.send(StreamEvent::CompleteResponse {
                                 stream_id,
                                 head,
                                 data,
@@ -2951,54 +3134,42 @@ async fn drive_handler<F, Fut, B>(
                             return;
                         }
                         Err(frame2) => {
-                            if resp_tx
-                                .send(StreamEvent::ResponseHead {
-                                    stream_id,
-                                    head,
-                                    first_data: Some(data),
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
+                            events.send(StreamEvent::ResponseHead {
+                                stream_id,
+                                head,
+                                first_data: Some(data),
+                                send_sem: new_send_sem(&mut send_sem),
+                            });
                             if let Ok(d2) = frame2.into_data()
                                 && !d2.is_empty()
                             {
-                                let Ok(permit) = send_sem.acquire().await else {
+                                let Ok(permit) = new_send_sem(&mut send_sem).acquire_owned().await
+                                else {
                                     return;
                                 };
                                 permit.forget();
-                                if resp_tx
-                                    .send(StreamEvent::ResponseData {
-                                        stream_id,
-                                        data: d2,
-                                    })
-                                    .is_err()
-                                {
-                                    return;
-                                }
+                                events.send(StreamEvent::ResponseData {
+                                    stream_id,
+                                    data: d2,
+                                });
                             }
                         }
                     },
                     Poll::Pending => {
                         first_data = Some(data);
-                        if resp_tx
-                            .send(StreamEvent::ResponseHead {
-                                stream_id,
-                                head,
-                                first_data: first_data.take(),
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
+                        events.send(StreamEvent::ResponseHead {
+                            stream_id,
+                            head,
+                            first_data: first_data.take(),
+                            send_sem: new_send_sem(&mut send_sem),
+                        });
                     }
                 }
             }
             Err(frame) => {
                 if let Ok(tr) = frame.into_trailers() {
                     // Trailers-only response (e.g. gRPC status-only response).
-                    let _ = resp_tx.send(StreamEvent::CompleteResponse {
+                    events.send(StreamEvent::CompleteResponse {
                         stream_id,
                         head,
                         data: Bytes::new(),
@@ -3006,33 +3177,26 @@ async fn drive_handler<F, Fut, B>(
                     });
                     return;
                 }
-                if resp_tx
-                    .send(StreamEvent::ResponseHead {
-                        stream_id,
-                        head,
-                        first_data: None,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
+                events.send(StreamEvent::ResponseHead {
+                    stream_id,
+                    head,
+                    first_data: None,
+                    send_sem: new_send_sem(&mut send_sem),
+                });
             }
         },
         Poll::Pending => {
-            if resp_tx
-                .send(StreamEvent::ResponseHead {
-                    stream_id,
-                    head,
-                    first_data: first_data.take(),
-                })
-                .is_err()
-            {
-                return;
-            }
+            events.send(StreamEvent::ResponseHead {
+                stream_id,
+                head,
+                first_data: first_data.take(),
+                send_sem: new_send_sem(&mut send_sem),
+            });
         }
     }
 
     // Stream remaining frames with bounded per-stream backpressure.
+    let send_sem = new_send_sem(&mut send_sem);
     loop {
         let next = std::future::poll_fn(|cx| match body.as_mut().poll_frame(cx) {
             Poll::Pending => Poll::Pending,
@@ -3043,11 +3207,11 @@ async fn drive_handler<F, Fut, B>(
         .await;
         match next {
             None => {
-                let _ = resp_tx.send(StreamEvent::ResponseEnd { stream_id });
+                events.send(StreamEvent::ResponseEnd { stream_id });
                 return;
             }
             Some(Err(())) => {
-                let _ = resp_tx.send(StreamEvent::ResponseError { stream_id });
+                events.send(StreamEvent::ResponseError { stream_id });
                 return;
             }
             Some(Ok(frame)) => match frame.into_data() {
@@ -3059,16 +3223,11 @@ async fn drive_handler<F, Fut, B>(
                         return;
                     };
                     permit.forget();
-                    if resp_tx
-                        .send(StreamEvent::ResponseData { stream_id, data })
-                        .is_err()
-                    {
-                        return;
-                    }
+                    events.send(StreamEvent::ResponseData { stream_id, data });
                 }
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        let _ = resp_tx.send(StreamEvent::ResponseTrailers {
+                        events.send(StreamEvent::ResponseTrailers {
                             stream_id,
                             trailers,
                         });
@@ -3078,6 +3237,12 @@ async fn drive_handler<F, Fut, B>(
             },
         }
     }
+}
+
+/// The streamed response's chunk permits, made on first use.
+fn new_send_sem(sem: &mut Option<Arc<Semaphore>>) -> Arc<Semaphore> {
+    sem.get_or_insert_with(|| Arc::new(Semaphore::new(RESPONSE_CHUNK_PERMITS)))
+        .clone()
 }
 
 /// Performs a single non-blocking `poll_frame` using a no-op waker, erasing
