@@ -49,6 +49,7 @@ pub mod site_proxy;
 pub mod sites;
 pub mod static_files;
 pub mod tcp;
+pub mod tls_stream;
 pub mod trace;
 pub mod udp;
 pub mod upstream_auth;

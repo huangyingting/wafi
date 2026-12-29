@@ -123,13 +123,15 @@ impl TlsConn {
     }
 }
 
-/// Who does the connection's TLS: rustls, or the kernel (`edge.ktls`).
+/// Who does the connection's TLS: rustls (its unbuffered API, with buffers
+/// an idle connection gives back), or the kernel (`edge.ktls`).
 // Rustls is the usual case: boxing it would add an allocation to every
-// connection to shrink the rare kernel one; the enum is no larger than the
-// rustls stream alone was.
+// connection to shrink the rare others.
 #[allow(clippy::large_enum_variant)]
 enum TlsIo {
-    Rustls(tokio_rustls::server::TlsStream<crate::ktls::CorkStream>),
+    Rustls(crate::tls_stream::TlsStream),
+    /// rustls's buffered stream: a kTLS handshake the kernel could not take.
+    Buffered(Box<tokio_rustls::server::TlsStream<crate::ktls::CorkStream>>),
     Kernel {
         stream: crate::ktls::KtlsStream,
         alpn: Option<Box<[u8]>>,
@@ -142,7 +144,8 @@ impl ConnInfo for TlsConn {
     }
     fn alpn(&self) -> Option<&[u8]> {
         match &self.inner {
-            TlsIo::Rustls(tls) => tls.get_ref().1.alpn_protocol(),
+            TlsIo::Rustls(tls) => tls.connection().alpn_protocol(),
+            TlsIo::Buffered(tls) => tls.get_ref().1.alpn_protocol(),
             TlsIo::Kernel { alpn, .. } => alpn.as_deref(),
         }
     }
@@ -154,6 +157,10 @@ macro_rules! tls_io {
         match &mut $self.get_mut().inner {
             TlsIo::Rustls($s) => {
                 let $s = Pin::new($s);
+                $call
+            }
+            TlsIo::Buffered($s) => {
+                let $s = Pin::new(&mut **$s);
                 $call
             }
             TlsIo::Kernel { stream: $s, .. } => {
@@ -198,6 +205,7 @@ impl AsyncWrite for TlsConn {
     fn is_write_vectored(&self) -> bool {
         match &self.inner {
             TlsIo::Rustls(tls) => tls.is_write_vectored(),
+            TlsIo::Buffered(tls) => tls.is_write_vectored(),
             TlsIo::Kernel { stream, .. } => stream.is_write_vectored(),
         }
     }
@@ -229,7 +237,7 @@ async fn hand_over(
         };
     if !can {
         tls.get_mut().0.uncork();
-        return Ok(TlsIo::Rustls(tls));
+        return Ok(TlsIo::Buffered(Box::new(tls)));
     }
     let alpn = conn.alpn_protocol().map(Box::<[u8]>::from);
     // The records rustls still holds (session tickets) go out under its
@@ -1084,9 +1092,9 @@ fn prefers_chacha(hello: &rustls::server::ClientHello<'_>) -> bool {
 /// puts ChaCha20 first, `config` choosing in the client's order.
 fn suite_order_for(
     config: Arc<rustls::ServerConfig>,
-    hello: &rustls::server::ClientHello<'_>,
+    chacha_first: bool,
 ) -> Arc<rustls::ServerConfig> {
-    if !config.ignore_client_order || !prefers_chacha(hello) {
+    if !config.ignore_client_order || !chacha_first {
         return config;
     }
     let mut config = (*config).clone();
@@ -1473,57 +1481,103 @@ fn with_secret_extraction(config: &Arc<rustls::ServerConfig>) -> Arc<rustls::Ser
     Arc::new(config)
 }
 
+/// What the handshake's configuration depends on in a ClientHello.
+struct HelloFacts {
+    /// The server name, lowercase (as rustls keeps it).
+    name: Option<String>,
+    /// An ACME validation server's (TLS-ALPN-01).
+    acme_validation: bool,
+    chacha_first: bool,
+}
+
+impl HelloFacts {
+    fn of(hello: &rustls::server::ClientHello<'_>) -> Self {
+        Self {
+            name: hello.server_name().map(str::to_ascii_lowercase),
+            acme_validation: hello
+                .alpn()
+                .is_some_and(|mut protocols| protocols.any(|p| p == crate::acme::ACME_TLS_ALPN)),
+            chacha_first: prefers_chacha(hello),
+        }
+    }
+}
+
+impl TlsAcceptor {
+    /// The configuration for a ClientHello, and whether it asks for a
+    /// client certificate. A name without a certificate gets one on demand
+    /// (when ACME allows it) first.
+    async fn config_for(&self, hello: &HelloFacts) -> (Arc<rustls::ServerConfig>, bool) {
+        if let Some(acme) = self.acme.as_ref().filter(|a| a.on_demand())
+            && let (Some(name), false) = (&hello.name, hello.acme_validation)
+            && acme.lookup(name).is_none()
+        {
+            let (acme, name) = (acme.clone(), name.clone());
+            let task = tokio::spawn(async move { acme.ensure(&name).await });
+            let _ = tokio::time::timeout(self.wait, task).await;
+        }
+        // Sites with client certificates get a handshake that asks for
+        // one; the others are spared the browser's certificate prompt.
+        let (config, asked) = match &self.client_auth {
+            Some(auth) if auth.asks(hello.name.as_deref()) => (auth.config.clone(), true),
+            _ => (self.config.clone(), false),
+        };
+        (suite_order_for(config, hello.chacha_first), asked)
+    }
+
+    /// The handshake on rustls's unbuffered API (`tls_stream`).
+    async fn handshake(&self, mut stream: TcpStream) -> io::Result<(TlsIo, TlsInfo)> {
+        let (accepted, received) = crate::tls_stream::read_client_hello(&mut stream).await?;
+        let hello = HelloFacts::of(&accepted.client_hello());
+        drop(accepted);
+        let (config, asked) = self.config_for(&hello).await;
+        let mut tls = crate::tls_stream::TlsStream::new(stream, config, received)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        tls.handshake().await?;
+        let info = TlsInfo {
+            server_name: hello.name,
+            asked,
+            client_cert: tls
+                .connection()
+                .peer_certificates()
+                .and_then(ClientCert::new),
+        };
+        Ok((TlsIo::Rustls(tls), info))
+    }
+
+    /// The handshake on rustls's buffered stream, for the kernel to take
+    /// over (`edge.ktls`).
+    async fn kernel_handshake(&self, stream: TcpStream) -> io::Result<(TlsIo, TlsInfo)> {
+        // The handshake reads one record at a time (nothing of the first
+        // request is read before the hand-over).
+        let stream = crate::ktls::CorkStream::new(stream, true);
+        let start =
+            tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+                .await?;
+        let hello = HelloFacts::of(&start.client_hello());
+        let (config, asked) = self.config_for(&hello).await;
+        let tls = start.into_stream(config).await?;
+        let connection = tls.get_ref().1;
+        let info = TlsInfo {
+            server_name: connection.server_name().map(str::to_string),
+            asked,
+            client_cert: connection.peer_certificates().and_then(ClientCert::new),
+        };
+        Ok((hand_over(tls).await?, info))
+    }
+}
+
 impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
     type Stream = TlsConn;
     type Service = S;
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, S)>> + Send>>;
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
-        let (config, acme, wait) = (self.config.clone(), self.acme.clone(), self.wait);
-        let client_auth = self.client_auth.clone();
-        let ktls = self.ktls;
+        let acceptor = self.clone();
         Box::pin(async move {
-            // With kernel TLS, the handshake reads one record at a time
-            // (nothing of the first request is read before the hand-over).
-            let stream = crate::ktls::CorkStream::new(stream, ktls);
-            let start =
-                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
-                    .await?;
-            if let Some(acme) = acme.filter(|a| a.on_demand()) {
-                let hello = start.client_hello();
-                let validation = hello.alpn().is_some_and(|mut protocols| {
-                    protocols.any(|p| p == crate::acme::ACME_TLS_ALPN)
-                });
-                let name = hello.server_name().map(str::to_ascii_lowercase);
-                if let (Some(name), false) = (name, validation)
-                    && acme.lookup(&name).is_none()
-                {
-                    let task = tokio::spawn(async move { acme.ensure(&name).await });
-                    let _ = tokio::time::timeout(wait, task).await;
-                }
-            }
-            // Sites with client certificates get a handshake that asks for
-            // one; the others are spared the browser's certificate prompt.
-            let name = start
-                .client_hello()
-                .server_name()
-                .map(str::to_ascii_lowercase);
-            let (config, asked) = match &client_auth {
-                Some(auth) if auth.asks(name.as_deref()) => (auth.config.clone(), true),
-                _ => (config, false),
-            };
-            let config = suite_order_for(config, &start.client_hello());
-            let tls = start.into_stream(config).await?;
-            let connection = tls.get_ref().1;
-            let info = TlsInfo {
-                server_name: connection.server_name().map(str::to_string),
-                asked,
-                client_cert: connection.peer_certificates().and_then(ClientCert::new),
-            };
-            let inner = if ktls {
-                hand_over(tls).await?
+            let (inner, info) = if acceptor.ktls {
+                acceptor.kernel_handshake(stream).await?
             } else {
-                TlsIo::Rustls(tls)
+                acceptor.handshake(stream).await?
             };
             Ok((
                 TlsConn {
@@ -1888,16 +1942,16 @@ where
 /// Serve HTTP/2 on `stream`: the server's future itself, for the reason
 /// given at [`serve_h1`].
 #[allow(clippy::too_many_arguments)]
-fn serve_h2<'a, S>(
+fn serve_h2<S>(
     stream: GuardedStream<S>,
-    prefix: &'a [u8],
+    prefix: &[u8],
     counters: EdgeCounters,
     peer: SocketAddr,
     tls: Option<Arc<TlsInfo>>,
     public: crate::PublicService,
     cfg: wafi_http::server::h2::H2ServerConfig,
     drain: tokio::sync::watch::Receiver<bool>,
-) -> impl Future<Output = std::io::Result<()>> + 'a
+) -> impl Future<Output = std::io::Result<()>> + use<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1994,44 +2048,116 @@ async fn sniff_h2_or_h1<S: AsyncRead + Unpin>(
     }
 }
 
-/// A connection whose protocol ALPN did not name: HTTP/2's preface or
-/// HTTP/1.1, by its first bytes, then served.
-#[allow(clippy::too_many_arguments)]
-async fn sniff_then_serve<S>(
-    mut stream: GuardedStream<S>,
-    counters: EdgeCounters,
-    peer: SocketAddr,
-    tls: Option<Arc<TlsInfo>>,
+/// A connection's serving future, boxed: the task awaiting it keeps room
+/// for a pointer, whatever the protocol.
+type Serving = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
+
+/// A connection ALPN named no protocol for, once its first bytes told
+/// HTTP/2's preface from HTTP/1.1: the stream, whether it is HTTP/2, the
+/// bytes read, and the drain signal back.
+type Sniffed<S> = (
+    GuardedStream<S>,
+    bool,
+    wafi_http::buf::ConnBuf,
+    tokio::sync::watch::Receiver<bool>,
+);
+
+/// What an accepted connection does next.
+enum Next<S> {
+    Serve(Serving),
+    /// ALPN named no protocol: read the first bytes. The stream comes back
+    /// to be served instead of being served by the sniffing future, which
+    /// would keep room for it as long.
+    Sniff(Pin<Box<dyn Future<Output = Option<Sniffed<S>>> + Send>>),
+}
+
+/// What each of a listener's connections needs from it, shared: a
+/// connection's task holds one reference instead of a copy of each.
+struct ConnSetup<A> {
+    acceptor: EdgeAcceptor<A>,
     public: crate::PublicService,
-    (h1, h2): (
-        wafi_http::server::h1::ServerConfig,
-        wafi_http::server::h2::H2ServerConfig,
-    ),
+    tls_details: bool,
+    h1: wafi_http::server::h1::ServerConfig,
+    h2: wafi_http::server::h2::H2ServerConfig,
+    counters: EdgeCounters,
     header_timeout: Duration,
-    mut drain: tokio::sync::watch::Receiver<bool>,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+}
+
+impl<A> ConnSetup<A>
+where
+    A: Accept<TcpStream, ()> + Clone + Send + Sync + 'static,
+    A::Future: Send + 'static,
+    A::Stream: AsyncRead + AsyncWrite + Unpin + Send + ConnInfo + 'static,
 {
-    let Some((is_h2, buf)) = sniff_h2_or_h1(&mut stream, header_timeout, &mut drain).await else {
-        return;
-    };
-    if is_h2 {
-        let _ = Box::pin(serve_h2(
-            stream,
-            buf.filled(),
-            counters,
-            peer,
-            tls,
-            public,
-            h2,
-            drain,
-        ))
-        .await;
-    } else {
-        let _ = Box::pin(serve_h1(
-            stream, buf, counters, peer, tls, public, h1, drain,
-        ))
-        .await;
+    /// Serve a connection ALPN named the protocol of, or sniff it.
+    fn next(
+        &self,
+        mut stream: GuardedStream<A::Stream>,
+        peer: SocketAddr,
+        mut drain: tokio::sync::watch::Receiver<bool>,
+    ) -> Next<A::Stream> {
+        let tls = stream.tls.clone().filter(|_| self.tls_details);
+        let (public, counters) = (self.public.clone(), self.counters.clone());
+        match stream.alpn() {
+            Some(b"http/1.1") => Next::Serve(Box::pin(serve_h1(
+                stream,
+                wafi_http::buf::ConnBuf::new(),
+                counters,
+                peer,
+                tls,
+                public,
+                self.h1,
+                drain,
+            ))),
+            Some(b"h2") => Next::Serve(Box::pin(serve_h2(
+                stream,
+                &[],
+                counters,
+                peer,
+                tls,
+                public,
+                self.h2,
+                drain,
+            ))),
+            _ => {
+                let header_timeout = self.header_timeout;
+                // (An async block, not an `async fn`, which would keep a
+                // second copy of the stream: see
+                // `wafi_http::server::h1::serve`.)
+                Next::Sniff(Box::pin(async move {
+                    let (is_h2, buf) =
+                        sniff_h2_or_h1(&mut stream, header_timeout, &mut drain).await?;
+                    Some((stream, is_h2, buf, drain))
+                }))
+            }
+        }
+    }
+
+    /// Serve a sniffed connection.
+    fn sniffed(
+        &self,
+        (stream, is_h2, buf, drain): Sniffed<A::Stream>,
+        peer: SocketAddr,
+    ) -> Serving {
+        let tls = stream.tls.clone().filter(|_| self.tls_details);
+        let (public, counters) = (self.public.clone(), self.counters.clone());
+        if is_h2 {
+            // (The bytes read are copied: the buffer goes back here.)
+            Box::pin(serve_h2(
+                stream,
+                buf.filled(),
+                counters,
+                peer,
+                tls,
+                public,
+                self.h2,
+                drain,
+            ))
+        } else {
+            Box::pin(serve_h1(
+                stream, buf, counters, peer, tls, public, self.h1, drain,
+            ))
+        }
     }
 }
 
@@ -2052,6 +2178,15 @@ where
     A::Future: Send + 'static,
     A::Stream: AsyncRead + AsyncWrite + Unpin + Send + ConnInfo + 'static,
 {
+    let setup = Arc::new(ConnSetup {
+        acceptor,
+        public,
+        tls_details,
+        h1,
+        h2,
+        counters,
+        header_timeout,
+    });
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut connections = tokio::task::JoinSet::new();
     let stopped = until_set(stop);
@@ -2070,56 +2205,28 @@ where
                         continue;
                     }
                 };
-                let (acceptor, public, counters) =
-                    (acceptor.clone(), public.clone(), counters.clone());
+                let setup = setup.clone();
                 let drain = drain_rx.clone();
                 connections.spawn(async move {
-                    let stream = match acceptor.accept(tcp, ()).await {
-                        Ok((stream, _)) => stream,
+                    // Only boxed futures and references are kept across the
+                    // awaits here: a binding of the stream would keep room
+                    // for it in the task as long as the connection lasts,
+                    // besides the stream in the serving future.
+                    let next = match setup.acceptor.accept(tcp, ()).await {
+                        Ok((stream, _)) => setup.next(stream, peer, drain),
                         Err(e) => {
                             tracing::debug!(%peer, error = %e, "connection refused or handshake failed");
                             return;
                         }
                     };
-                    let tls = stream.tls.clone().filter(|_| tls_details);
-                    match stream.alpn() {
-                        // (Each protocol's future boxed: the task itself then
-                        // is the size of the handshake, not of the largest of
-                        // the protocols.)
-                        Some(b"http/1.1") => {
-                            let _ = Box::pin(serve_h1(
-                                stream,
-                                wafi_http::buf::ConnBuf::new(),
-                                counters,
-                                peer,
-                                tls,
-                                public,
-                                h1,
-                                drain,
-                            ))
-                            .await;
-                        }
-                        Some(b"h2") => {
-                            let _ = Box::pin(serve_h2(stream, &[], counters, peer, tls, public, h2, drain))
-                                .await;
-                        }
-                        // Boxed too: awaited here, the sniff would keep room
-                        // for the stream and its buffer in every connection's
-                        // task, whatever protocol ALPN chose.
-                        _ => {
-                            Box::pin(sniff_then_serve(
-                                stream,
-                                counters,
-                                peer,
-                                tls,
-                                public,
-                                (h1, h2),
-                                header_timeout,
-                                drain,
-                            ))
-                            .await;
-                        }
-                    }
+                    let serving = match next {
+                        Next::Serve(serving) => serving,
+                        Next::Sniff(sniffing) => match sniffing.await {
+                            Some(sniffed) => setup.sniffed(sniffed, peer),
+                            None => return,
+                        },
+                    };
+                    let _ = serving.await;
                 });
             }
         }
@@ -2393,7 +2500,7 @@ mod tests {
             c.write_tls(&mut buf).unwrap();
             acceptor.read_tls(&mut buf.as_slice()).unwrap();
             let accepted = acceptor.accept().unwrap().unwrap();
-            let config = suite_order_for(server, &accepted.client_hello());
+            let config = suite_order_for(server, prefers_chacha(&accepted.client_hello()));
             let mut s = accepted.into_connection(config).unwrap();
             for _ in 0..16 {
                 let mut buf = Vec::new();

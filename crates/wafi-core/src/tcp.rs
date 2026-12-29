@@ -311,7 +311,7 @@ struct Listener {
     limiter: Arc<ConnectionLimiter>,
     ip_limiter: Option<IpRateLimiter>,
     /// TLS termination (ALPN cleared: no HTTP here).
-    tls: Option<tokio_rustls::TlsAcceptor>,
+    tls: Option<Arc<rustls::ServerConfig>>,
     /// TLS to upstreams with settings (client certificate, private CA).
     upstream_tls: Option<crate::upstream_tls::TlsClients>,
     default_pool: UpstreamPool,
@@ -454,7 +454,7 @@ pub async fn serve(
         (TcpTls::Terminate, Some(config)) => {
             let mut config = (*config).clone();
             config.alpn_protocols.clear();
-            Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+            Some(Arc::new(config))
         }
         (TcpTls::Terminate, None) => bail!("tcp {}: TLS termination without [tls]", proxy.name),
         _ => None,
@@ -712,14 +712,15 @@ async fn connection(
     };
 
     let mut client: Box<dyn Io> = match &state.tls {
-        Some(acceptor) => {
-            let stream = tokio::time::timeout(handshake, acceptor.accept(tcp))
-                .await
-                .context("TLS handshake timed out")??;
-            if proxy.require_client_cert && stream.get_ref().1.peer_certificates().is_none() {
+        Some(config) => {
+            let (stream, name) =
+                tokio::time::timeout(handshake, crate::tls_stream::accept(tcp, config.clone()))
+                    .await
+                    .context("TLS handshake timed out")??;
+            if proxy.require_client_cert && stream.connection().peer_certificates().is_none() {
                 return Ok("no_client_cert");
             }
-            server_name = stream.get_ref().1.server_name().map(str::to_string);
+            server_name = name;
             Box::new(stream)
         }
         None => Box::new(tcp),

@@ -16,6 +16,8 @@
 //!   mode: plain | waf-get | waf-json | waf-sites | waf-large (a body inspected off the core)
 //!         (WAF: the shipped config + CRS, PL1)
 //!       | waf-sites    (waf-get with five sites, four tuned: alloc_sites.toml)
+//!       | tls          (plain over TLS 1.3 through the edge listener, as served:
+//!                       the counts include the client's rustls)
 //! ```
 //!
 //! Instructions per request, or allocations by call site: run it under
@@ -72,6 +74,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
 const RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nok";
 
@@ -92,7 +97,7 @@ fn head_end(buf: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Read one message (head and Content-Length body) into `buf`; false at EOF.
-fn read_message(stream: &mut TcpStream, buf: &mut [u8]) -> bool {
+fn read_message(stream: &mut impl Read, buf: &mut [u8]) -> bool {
     let mut n = 0;
     loop {
         if let Some((end, length)) = head_end(&buf[..n])
@@ -137,7 +142,7 @@ fn main() {
     let mode = args.next().unwrap_or_else(|| "waf-get".into());
     let requests: u64 = args.next().map_or(10_000, |n| n.parse().unwrap());
     let request: Vec<u8> = match mode.as_str() {
-        "plain" | "waf-get" | "waf-sites" => b"GET /products?category=books&page=2&sort=price HTTP/1.1\r\n\
+        "plain" | "waf-get" | "waf-sites" | "tls" => b"GET /products?category=books&page=2&sort=price HTTP/1.1\r\n\
             Host: shop.example\r\n\
             User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n\
             Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n\
@@ -173,7 +178,8 @@ fn main() {
         other => panic!("unknown mode {other}"),
     };
     let up = upstream();
-    let waf = (mode != "plain").then(|| WafConfig {
+    let tls = mode == "tls";
+    let waf = (mode != "plain" && !tls).then(|| WafConfig {
         mode: WafMode::Block,
         rules: vec![
             repo("deploy/gateway/waf/wafi-engine.conf"),
@@ -186,7 +192,7 @@ fn main() {
         hosts: vec![host.into()],
         kind: SiteKind::proxy(),
         upstreams: vec![format!("http://127.0.0.1:{up}")],
-        waf: Some(if mode == "plain" {
+        waf: Some(if mode == "plain" || tls {
             WafMode::Off
         } else {
             WafMode::Block
@@ -211,6 +217,19 @@ fn main() {
     }
     config.edge.requests_per_minute_per_ip = u32::MAX;
     config.edge.max_connections_per_ip = 1 << 20;
+    let cert = rcgen::generate_simple_self_signed(vec!["shop.example".to_string()]).unwrap();
+    if tls {
+        let dir = std::env::temp_dir().join(format!("alloc-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cert.pem"), cert.cert.pem()).unwrap();
+        std::fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+        config.tls = Some(wafi_core::config::Tls::Files {
+            cert_file: dir.join("cert.pem"),
+            key_file: dir.join("key.pem"),
+        });
+        // The edge listener on this one runtime.
+        config.edge.per_core_runtime = false;
+    }
 
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -220,6 +239,23 @@ fn main() {
             .unwrap();
         runtime.block_on(async move {
             let app = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+            if tls {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let setup = wafi_core::edge::tls_config(&app.app).unwrap();
+                let (_stop, stop) = tokio::sync::watch::channel(false);
+                wafi_core::edge::serve_public(
+                    app.app.clone(),
+                    wafi_core::public_service(app),
+                    listener,
+                    setup,
+                    stop,
+                )
+                .await
+                .unwrap();
+                return;
+            }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             addr_tx.send(listener.local_addr().unwrap()).unwrap();
             wafi_http::router::serve(listener, public_router(app))
@@ -229,8 +265,28 @@ fn main() {
     });
     let addr = addr_rx.recv().unwrap();
 
-    let mut client = TcpStream::connect(addr).unwrap();
-    client.set_nodelay(true).unwrap();
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    let mut client: Box<dyn ReadWrite> = if tls {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let conn = rustls::ClientConnection::new(
+            std::sync::Arc::new(config),
+            "shop.example".try_into().unwrap(),
+        )
+        .unwrap();
+        Box::new(rustls::StreamOwned::new(conn, tcp))
+    } else {
+        Box::new(tcp)
+    };
     let mut buf = vec![0u8; 1 << 20];
     let mut send = |n: u64| {
         for _ in 0..n {
