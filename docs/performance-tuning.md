@@ -939,3 +939,72 @@ overlay would be a second header representation behind the whole
 `HeaderMap` API (or a lazy mode inside it, materialising on every
 method) plus raw-block writers in `server/h1.rs`, `h2.rs` and `h3.rs`.
 The ceiling is the 2.8k left above, about 5% of a plain request.
+
+## 26. Where the cycles go: cache, branch and atomic costs per request (2026-12-29)
+
+Azure VMs expose no hardware performance counters (no `cpu` PMU under
+`/sys/bus/event_source/devices`), so `perf stat` cannot give instructions
+per cycle, cache misses or branch misses on the rigs or the build VM. What
+was measured instead, on `security/review` at `f5aa57a`, gateway thread only
+(`alloc_per_request`, `UPSTREAM=nginx`, one keep-alive connection):
+- **Instructions and simulated misses:** callgrind with cache and branch
+  simulation (`scripts/profile/cg-sim.sh`, `cg_costs.py`): Ice Lake's L1I
+  32K, L1D 48K and L2 1.25M as the last level, 300 and 900 requests, the
+  difference per request. The branch simulator is a simple one (2-bit
+  counters, a small target buffer): its misprediction rates are far above
+  a real Ice Lake's and are read only as a ranking of functions.
+- **Cycles:** the same binary natively on rig 2's proxy (D4s_v5), the
+  gateway thread alone on a physical core (`scripts/profile/native-cpu.sh`),
+  its user CPU time per request (`CPU_STATS=1`, three rounds of 40,000),
+  at the core's clock under load, 3.47 GHz (`scripts/profile/freq.c`).
+- **Atomic instructions:** callgrind's count of every executed instruction
+  with a `lock` prefix (or `xchg` with memory), from `objdump`, less the two
+  the example's counting allocator adds per allocation.
+
+| Mode | Instructions | User cycles | IPC | L1I misses /1k | L1D misses /1k | L2 data misses | Atomics |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| plain | 42,148 | 41.1k | 1.03 | 46.5 | 9.4 | 0 | 136 |
+| tls | 44,372 | 45.4k | 0.98 | 48.8 | 12.1 | 0 | 113 |
+| h2 | 63,820 | 58.4k | 1.09 | 46.5 | 13.1 | 0 | 242 |
+| WAF GET | 399,001 | 277k | 1.44 | 17.9 | 18.2 | 2 | 155 |
+| WAF JSON | 405,092 | 330k | 1.23 | 20.9 | 21.1 | 72 | 184 |
+
+The kernel's share comes on top: 22–30 µs of system time per request in
+every mode (loopback here), against 12–17 µs of user time without the WAF.
+
+What it says:
+- **The front end is the first limit.** 46–49 instruction-cache misses
+  per 1,000 instructions on the HTTP paths (about 2,000 a request: some
+  125 KB of code touched per request, against a 32 KB cache), 18–21 on the
+  WAF paths (7,000–8,400 a request). At an L2 hit of about 10 cycles that
+  is roughly half of a plain request's cycles and a quarter of a WAF
+  request's, and on hardware the kernel's work between requests evicts the
+  code again. Typical server code that is not front-end bound runs under
+  10. Remedies are code layout, not instructions: PGO and BOLT (hot paths
+  together, cold code out of line), fewer copies of the same generic code
+  on one path (`serve::<TcpStream, …>` and `serve::<GuardedStream<TlsConn>,
+  …>`), less inlining of cold paths into hot functions.
+- **The WAF is next bound by its data walk, not by memory.** L1D misses
+  are 7,200–8,600 a request, a third of them in `run_rules_from` and
+  `evaluate_rule` (the rules' plans and gates, read once per rule per
+  transaction), at an L2 hit each: about a third of a WAF request's cycles.
+  Almost nothing misses L2: the CRS's plans fit in it, and so do the parts
+  of the 14 MB literal DFAs these values touch (`mark` has 0.5–3 L2
+  misses a request). A denser layout of what the rule loop reads (hot
+  fields of each rule together, in rule order) is the data-layout step;
+  a SIMD literal prefilter (Teddy) would save instructions in `mark`
+  (8–15k a request, 2–4%), not cache misses.
+- **Atomics are 110–240 a request**, about 20 cycles each uncontended:
+  5–8% of a plain or HTTP/2 request's cycles, 1% of a WAF request's. The
+  largest groups: `bytes::Bytes` reference counts (`shared_drop`,
+  `shared_clone`, `promotable_even_clone`, `shallow_clone_vec`: 50–80 a
+  request), tokio's wakers and timers, the HTTP/2 driver's registration,
+  and tokio's child-process reaping (`GlobalOrphanQueue::reap_orphans`,
+  8–9 a request, on every park of every runtime because `wafi-core`
+  enables tokio's `process` feature for one rarely used ACME DNS hook).
+- **Branches:** `run_rules_from` has the most mispredictions by far (about
+  1,000 a request in the simulator), then `evaluate_rule`, `summary` and
+  `memcpy`. On real hardware the rates are lower; the ranking is what to
+  use.
+- **Copies:** `memcpy` is 3.2k instructions a plain request and 13.5k a
+  WAF JSON one, with the second-most L1D and L2 misses on the JSON path.
