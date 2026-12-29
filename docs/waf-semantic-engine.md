@@ -570,6 +570,24 @@ Dev (`semantic_eval` with decode, Medium+ per request, against the
 Tests: `tests/review_rows.rs` `shell_commands_must_be_runnable` (one
 synthetic blob per rule, and the attacks each rule must keep).
 
+### #163 rows still missed after v2.5
+
+- **Framework directives.** Alpine `x-init`/`x-effect`/`x-on:*`, htmx
+  `hx-on:*`, Vue `v-on:*` and the `@event` shorthand of both run their
+  value like an `on*` handler, in a tag (`<div @click="alert(1)">`) and as
+  an attribute breakout (`" x-init="alert(1)`, `" hx-on:click="...`, which
+  were missed). Attribute names now also take `@` and `.`
+  (`@click.prevent`). Random text forms `@name=` too
+  (`<GMNa/@wwA=Eqal(W@6`: 97 new `benign_hard` findings in a first try),
+  so `@` needs a well-formed script with a dangerous call or sink, as
+  breakouts do. No Dev change in either direction.
+- **PHP complex syntax.** `{${expr}}` in a double-quoted string or `eval`
+  evaluates `expr`; any call in it runs, so `{${sleep(20)}}` is High
+  `code.php_exec` (E9 lost it in v2.5). The call must close and the
+  construct end with `}}`, as PHP requires (telemetry `{${ziR(` does not).
+  Dev: attacks +92 (Medium+ 151,613 -> 151,705), no new benign finding.
+  Tests: `framework_directive_rows`, `php_complex_syntax_call`.
+
 ## How it is measured
 
 | Set | Shows |

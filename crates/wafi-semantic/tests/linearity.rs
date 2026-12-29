@@ -36,6 +36,12 @@ fn pathological_inputs_scale_linearly_across_all_analysers() {
         "&a ",
         ")(",
         "|//",
+        ";id ",
+        ";id>(",
+        "`id;)",
+        "$(id \"",
+        "{${a(",
+        "{${a(\"",
     ];
 
     std::thread::Builder::new()

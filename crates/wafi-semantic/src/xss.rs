@@ -575,9 +575,27 @@ fn is_tag_name_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b':' || b == b'_'
 }
 
+/// HTML5 attribute names may hold any byte but space, `/`, `>`, `=` and
+/// quotes; this keeps the ones real markup uses, including the `@` and `.`
+/// of framework directives (`@click.prevent`).
 #[inline]
 fn is_attr_name_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b':' || b == b'_'
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_' | b'@' | b'.')
+}
+
+/// Attributes whose value a frontend framework runs as a JavaScript
+/// statement or expression, like an `on*` handler (#163): Alpine `x-init`,
+/// `x-effect`, `x-on:*` and its `@*` shorthand, htmx `hx-on:*`/`hx-on-*`,
+/// Vue `v-on:*` and the same `@*` shorthand.
+fn is_framework_script_attr(name: &[u8]) -> bool {
+    let has_prefix = |p: &[u8]| name.len() > p.len() && name[..p.len()].eq_ignore_ascii_case(p);
+    name.eq_ignore_ascii_case(b"x-init")
+        || name.eq_ignore_ascii_case(b"x-effect")
+        || has_prefix(b"x-on:")
+        || has_prefix(b"hx-on:")
+        || has_prefix(b"hx-on-")
+        || has_prefix(b"v-on:")
+        || (name.len() > 1 && name[0] == b'@' && name[1].is_ascii_alphabetic())
 }
 
 /// Update `best` if `candidate` has strictly higher tier.
@@ -1129,17 +1147,20 @@ fn scan_html(
                         );
                     }
                 }
-                // Frontend framework execution directives: Alpine (`x-init`, `x-on:*`),
-                // htmx (`hx-on:*`, `hx-on-*`), Vue (`v-html` carrying HTML/script) (#163).
-                if attr_name.eq_ignore_ascii_case(b"x-init")
-                    || (attr_name.len() > 5 && attr_name[..5].eq_ignore_ascii_case(b"x-on:"))
-                    || (attr_name.len() > 6
-                        && (attr_name[..6].eq_ignore_ascii_case(b"hx-on:")
-                            || attr_name[..6].eq_ignore_ascii_case(b"hx-on-")))
-                {
+                // Frontend framework execution directives (`is_framework_script_attr`),
+                // and Vue `v-html` carrying HTML/script (#163).
+                if is_framework_script_attr(attr_name) {
                     let parsed = crate::js::analyze_script(val);
                     *over_budget |= parsed.over_budget;
-                    if parsed.is_xss_executable() {
+                    // `@name` is also what random symbol soup looks like
+                    // (`<GMNa/@wwA=Eqal(W@6`), so it needs a well-formed
+                    // script with a dangerous call or sink.
+                    let executes = if attr_name[0] == b'@' {
+                        parsed.is_breakout_executable()
+                    } else {
+                        parsed.is_xss_executable()
+                    };
+                    if executes {
                         update_best(
                             best,
                             Finding {
@@ -1706,7 +1727,19 @@ fn scan_attr_breakout(input: &[u8], best: &mut Option<Finding>) {
                     &rest[vs..k]
                 };
                 i = k;
-                if is_known_event_handler(attr) && !val.is_empty() {
+                if is_framework_script_attr(attr)
+                    && crate::js::analyze_script(val).is_breakout_executable()
+                {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: Tier::High,
+                            construct: "xss.attr_breakout",
+                            context: ctx,
+                            span: pos..input.len(),
+                        },
+                    );
+                } else if is_known_event_handler(attr) && !val.is_empty() {
                     let tier = if js_is_executable(val) {
                         Tier::High
                     } else {

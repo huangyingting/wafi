@@ -707,7 +707,92 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
             return Some(f);
         }
     }
+    if profile.has(ByteClass::Dollar)
+        && profile.has(ByteClass::Brace)
+        && let Some(f) = find_php_complex_call(slice)
+    {
+        return Some(f);
+    }
     find_bare_code_exec(slice, profile)
+}
+
+/// The end of the PHP argument list opening at `slice[open] == b'('`, or
+/// `None` when it does not close before an unquoted `{`, `}` or `;` (which
+/// cannot appear in a call inside `${...}`). Quoted strings are skipped, so
+/// a scan is long only across a string, and two scans never read the same
+/// string: the cost over all calls in a value stays linear.
+fn php_call_close(slice: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < slice.len() {
+        match slice[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                while i < slice.len() && slice[i] != q {
+                    if slice[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' | b'}' | b';' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// PHP's complex (curly) syntax in a double-quoted string or `eval`:
+/// `{${expr}}` evaluates `expr` to name a variable, so `{${sleep(20)}}` or
+/// `{${system('id')}}` calls the function (#163). Any call counts: the
+/// construct has no other use than evaluating an expression. The call must
+/// close and the construct end with `}}`, as PHP requires.
+fn find_php_complex_call(slice: &[u8]) -> Option<Finding> {
+    let mut from = 0usize;
+    while let Some(rel) = find_ci(&slice[from..], b"{${") {
+        let start = from + rel;
+        let mut k = start + 3;
+        while k < slice.len() && slice[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        let ident = k;
+        while k < slice.len()
+            && (slice[k].is_ascii_alphanumeric() || matches!(slice[k], b'_' | b'\\'))
+        {
+            k += 1;
+        }
+        let named = k > ident
+            && (slice[ident].is_ascii_alphabetic() || matches!(slice[ident], b'_' | b'\\'));
+        while k < slice.len() && slice[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if named
+            && slice.get(k) == Some(&b'(')
+            && let Some(close) = php_call_close(slice, k)
+            && slice[close..]
+                .iter()
+                .filter(|b| !b.is_ascii_whitespace())
+                .take(2)
+                .eq(b"}}".iter())
+        {
+            return Some(Finding {
+                tier: Tier::High,
+                construct: "code.php_exec",
+                context: "php_complex_syntax",
+                span: start..(k + 1).min(slice.len()),
+            });
+        }
+        from = start + 3;
+    }
+    None
 }
 
 /// Detect server-side code injection in `input`.
