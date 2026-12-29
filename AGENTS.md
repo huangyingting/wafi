@@ -43,7 +43,8 @@ Spot GPU LLM service for Asia (README.md).
    untrusted-input path are replaced with in-house code, kept only if it is
    conformant (official suites, differential tests against the replaced
    crate), safe (fuzzed, limits tested), and faster than the replaced crate
-   in every measured case: single-threaded, on the portable (no-SIMD) path,
+   in every measured case: single-threaded, on the portable path (the
+   architecture's baseline only: no run-time-selected instructions),
    and on every CPU family (docs/testing.md).
 3. **Best in class.** Benchmark and read the fastest implementation in each
    class: nginx (HTTP), simdjson/sonic-rs (JSON), Hyperscan/Vectorscan
@@ -60,8 +61,9 @@ Spot GPU LLM service for Asia (README.md).
 - The portable path must win on its own. If a third-party crate is faster
   without SIMD, read its source to find out why before closing the gap.
 - CPU instructions are selected at run time per CPU family, cached once,
-  with a portable fallback. `WAFI_SIMD=portable` forces the plain code;
-  tests run every path against the portable one.
+  with a portable fallback. `WAFI_SIMD=portable` forces the baseline code
+  (SSE2 on x86-64 and NEON on aarch64 are baseline); tests run every path
+  against the portable one.
 - In `#![deny(unsafe_code)]` crates, allow one narrow, `SAFETY`-commented
   call site per kernel; keep the crate-wide deny.
 - Classifier precision: `f16` is the default (identical verdicts);

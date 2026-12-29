@@ -238,6 +238,11 @@ timings lie.
 1. **The portable path must win on its own.** Every SIMD path has a
    portable twin, forced with `WAFI_SIMD=portable`, tested against it, and
    compared against the reference's portable path in its own table (#95).
+   Portable means what every CPU of the architecture runs: its baseline,
+   which includes SSE2 on x86-64 and NEON on aarch64. Code using only those
+   is portable and needs no dispatch (wafi-mem, the SHA-1 schedule);
+   `WAFI_SIMD=portable` turns off what is chosen at run time above the
+   baseline. Keep a plain-Rust reference for such kernels in the tests.
 2. **Detect standard levels at run time, never vendors or models,** once
    (`OnceLock`): x86-64-v2/v3/v4 and extensions (VBMI, VNNI, SHA), Armv8
    NEON/SHA/dot/BF16/I8MM. SSE2 and NEON are baseline and need no
