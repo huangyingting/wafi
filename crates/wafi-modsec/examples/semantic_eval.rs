@@ -6,11 +6,32 @@
 //! evaluates all 9 semantic languages across Low/Medium/High tiers in a single
 //! multi-threaded pass.
 //!
+//! The numbers are the engine's on the evaluator's own field extraction (an
+//! upper bound for the shipped rule file, which inspects fewer headers and
+//! runs only rule 210003's languages on an unstructured body). The raw-body
+//! check of a structured body runs the languages rule 210003 of
+//! `scripts/bench/eval/semantic-rules.conf` runs (read from that file).
+//! `scripts/bench/eval/semantic-eval.sh` runs it over the Dev slices and
+//! prints the tables docs/waf-semantic-engine.md quotes.
+//!
 //! Usage:
 //!   # Evaluate one JSONL / .jsonl.zst slice (multi-threaded):
 //!   cargo run --release -p wafi-modsec --example semantic_eval -- \
 //!     --eval /data/wafi-datasets/semantic-eval/dev/attacks_in_scope.jsonl.zst \
-//!     [--no-decode] [--threads 8] [--json-out report.json]
+//!     [--no-decode] [--threads 8] [--json-out report.json] \
+//!     [--detect-request] [--mutations [--mutations-out mutated.jsonl.zst]] \
+//!     [--no-samples]
+//!
+//!   --detect-request also runs `Engine::detect_request` (#165) on the same
+//!   fields and reports, per tier, what each of its steps adds over the
+//!   per-field verdict: field context (surface policies, key and key=value
+//!   checks), HPP assembly, and cross-field promotion, with the time each
+//!   path takes.
+//!
+//!   --mutations derives a mutation set from the slice (the transforms in
+//!   `Mutation`, each keeping the attack's meaning) and reports retention:
+//!   of the requests detected before a transform, the share still detected
+//!   after it (#160).
 //!
 //!   # Dump deduplicated value-level slices using the exact same wafi-inspect parser:
 //!   cargo run --release -p wafi-modsec --example semantic_eval -- \
@@ -20,6 +41,10 @@
 //!     --benign /data/wafi-datasets/semantic-eval/dev/benign_hard.jsonl.zst \
 //!     --benign /data/wafi-datasets/semantic-eval/holdout/benign_hard.jsonl.zst
 
+#[path = "common/semantic_rules.rs"]
+mod semantic_rules;
+
+use semantic_rules::raw_body_doc_langs;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -29,6 +54,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Instant;
 use wafi_inspect::model::{RequestData, XmlArgsMode};
+use wafi_semantic::context::{Field as CtxField, Surface as CtxSurface};
 use wafi_semantic::{Config, DetailedFinding, Engine, Language, LanguageSet, Tier};
 
 const MAX_RAW_BODY_INSPECT: usize = 256 * 1024;
@@ -36,7 +62,7 @@ const BATCH_SIZE: usize = 256;
 const MAX_SAMPLES_PER_BUCKET: usize = 6;
 const MAX_TOTAL_SAMPLES: usize = 240;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 struct EvalRecord {
     id: String,
     source: String,
@@ -65,6 +91,9 @@ struct EvalRecord {
     body: String,
     #[serde(default)]
     body_b64: Option<String>,
+    /// The transform that derived this record (`--mutations-out`), if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    mutation: String,
 }
 
 fn default_http_ver() -> String {
@@ -108,8 +137,12 @@ struct ExtractedField {
     key: String,
     value: Vec<u8>,
     /// Languages to run on this field (`LanguageSet::ALL` for normal fields;
-    /// `Xml | NoSql` for structured raw bodies already flattened into `args_post`).
+    /// rule 210003's languages for structured raw bodies already flattened
+    /// into `args_post`).
     langs: LanguageSet,
+    /// The field as `Engine::detect_request` sees it.
+    ctx_surface: CtxSurface,
+    ctx_name: Option<String>,
 }
 
 fn is_inspectable_header(lower_name: &str) -> bool {
@@ -188,7 +221,7 @@ fn starts_with_query_kv(rest: &[u8]) -> bool {
 
 /// Parse an `EvalRecord` with the exact production `wafi_inspect::model::RequestData`
 /// and return all extracted `(surface, key, value, langs)` slices to inspect.
-fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
+fn extract_fields(rec: &EvalRecord, doc_langs: LanguageSet) -> Vec<ExtractedField> {
     let mut req = RequestData::new();
     req.set_method(&rec.method);
     req.set_protocol(&rec.http_version);
@@ -208,12 +241,15 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
         rec.body.as_bytes().to_vec()
     };
 
+    // How `detect_request` sees a parsed body argument.
+    let mut body_arg_surface = CtxSurface::FormField;
     if !body_bytes.is_empty() {
         req.append_body(&body_bytes);
         let ct_lower = content_type.to_ascii_lowercase();
         if ct_lower.contains("multipart/form-data") {
             let _ = req.parse_multipart_body(&content_type);
         } else if ct_lower.contains("application/json") || ct_lower.contains("+json") {
+            body_arg_surface = CtxSurface::JsonField;
             let _ = req.parse_json_body(false);
         } else if ct_lower.contains("xml") {
             let _ = req.parse_xml_body(XmlArgsMode::Off);
@@ -227,6 +263,7 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 .find(|b| !b.is_ascii_whitespace());
             match trimmed {
                 Some(b'{') | Some(b'[') => {
+                    body_arg_surface = CtxSurface::JsonField;
                     let _ = req.parse_json_body(false);
                 }
                 Some(b'<') => {
@@ -249,6 +286,8 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
             key: "path".to_string(),
             value: req.path.as_bytes().to_vec(),
             langs: LanguageSet::ALL,
+            ctx_surface: CtxSurface::UriPath,
+            ctx_name: None,
         });
     }
 
@@ -260,6 +299,8 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 key: format!("name:{k}"),
                 value: k.as_bytes().to_vec(),
                 langs: LanguageSet::ALL,
+                ctx_surface: CtxSurface::QueryKey,
+                ctx_name: None,
             });
         }
         if !v.is_empty() {
@@ -268,6 +309,8 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 key: k.to_string(),
                 value: v.as_bytes().to_vec(),
                 langs: LanguageSet::ALL,
+                ctx_surface: CtxSurface::QueryValue,
+                ctx_name: Some(k.to_string()),
             });
         }
     }
@@ -277,6 +320,8 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
             key: "raw_query".to_string(),
             value: smuggled.to_vec(),
             langs: LanguageSet::single(Language::Shell).with(Language::NoSql),
+            ctx_surface: CtxSurface::QueryValue,
+            ctx_name: None,
         });
     }
 
@@ -290,6 +335,8 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 key: format!("name:{k}"),
                 value: k.as_bytes().to_vec(),
                 langs: LanguageSet::ALL,
+                ctx_surface: body_arg_surface,
+                ctx_name: None,
             });
         }
         if !v.is_empty() {
@@ -298,6 +345,8 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 key: k.to_string(),
                 value: v.as_bytes().to_vec(),
                 langs: LanguageSet::ALL,
+                ctx_surface: body_arg_surface,
+                ctx_name: Some(k.to_string()),
             });
         }
     }
@@ -309,6 +358,8 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 key: format!("xml:{k}"),
                 value: v.as_bytes().to_vec(),
                 langs: LanguageSet::ALL,
+                ctx_surface: CtxSurface::XmlBody,
+                ctx_name: Some(k.to_string()),
             });
         }
     }
@@ -320,13 +371,16 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 key: format!("filename:{k}"),
                 value: v.as_bytes().to_vec(),
                 langs: LanguageSet::ALL,
+                ctx_surface: CtxSurface::FormField,
+                ctx_name: Some(k.to_string()),
             });
         }
     }
 
     // 4. Raw body:
-    //    - Always run Xml (XXE DOCTYPE/ENTITY) & NoSql (JSON object operator context)
-    //      on raw XML/JSON bodies because flattened args discard DOCTYPE/object structure.
+    //    - Always run rule 210003's languages (XXE DOCTYPE/ENTITY, JSON object
+    //      operators, serialization streams, code tags) on raw XML/JSON bodies
+    //      because flattened args discard that structure.
     //    - If no structured body processor extracted any args, inspect raw body with ALL languages.
     if !req.body.is_empty() {
         let cap = req.body.len().min(MAX_RAW_BODY_INSPECT);
@@ -337,14 +391,17 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 key: "body".to_string(),
                 value: raw_slice.to_vec(),
                 langs: LanguageSet::ALL,
+                ctx_surface: CtxSurface::RawBody,
+                ctx_name: None,
             });
         } else {
-            let doc_langs = LanguageSet::single(Language::Xml).with(Language::NoSql);
             out.push(ExtractedField {
                 surface: Surface::RawBody,
                 key: "body_doc".to_string(),
                 value: raw_slice.to_vec(),
                 langs: doc_langs,
+                ctx_surface: CtxSurface::RawBody,
+                ctx_name: None,
             });
         }
     }
@@ -357,6 +414,8 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 key: format!("name:{k}"),
                 value: k.as_bytes().to_vec(),
                 langs: LanguageSet::ALL,
+                ctx_surface: CtxSurface::Cookie,
+                ctx_name: None,
             });
         }
         if !v.is_empty() {
@@ -365,6 +424,8 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 key: k.to_string(),
                 value: v.as_bytes().to_vec(),
                 langs: LanguageSet::ALL,
+                ctx_surface: CtxSurface::Cookie,
+                ctx_name: Some(k.to_string()),
             });
         }
     }
@@ -377,6 +438,8 @@ fn extract_fields(rec: &EvalRecord) -> Vec<ExtractedField> {
                 key: k.to_string(),
                 value: v.as_bytes().to_vec(),
                 langs: LanguageSet::ALL,
+                ctx_surface: CtxSurface::Header,
+                ctx_name: Some(k.to_string()),
             });
         }
     }
@@ -437,6 +500,697 @@ impl TierCounts {
     }
 }
 
+/// Requests at each tier under one verdict path.
+#[derive(Debug, Default, Clone, Serialize)]
+struct TierHits {
+    low: u64,
+    medium: u64,
+    high: u64,
+}
+
+impl TierHits {
+    fn record(&mut self, t: Option<Tier>) {
+        self.low += u64::from(t >= Some(Tier::Low));
+        self.medium += u64::from(t >= Some(Tier::Medium));
+        self.high += u64::from(t >= Some(Tier::High));
+    }
+
+    fn merge(&mut self, o: &Self) {
+        self.low += o.low;
+        self.medium += o.medium;
+        self.high += o.high;
+    }
+}
+
+/// A request whose `detect_request` tier differs from its per-field tier.
+#[derive(Debug, Clone, Serialize)]
+struct RequestDelta {
+    id: String,
+    source: String,
+    label: String,
+    per_field: String,
+    detect_request: String,
+    /// Which step raised (or lowered) it: `field_context`, `hpp`, `promotion`.
+    step: String,
+    construct: String,
+    field: String,
+}
+
+const MAX_REQUEST_DELTAS: usize = 60;
+
+/// `--detect-request`: the per-field verdict against `Engine::detect_request`
+/// on the same fields (#165), split by the step that changed it. Fields with
+/// their own language set (structured raw body, raw-query smuggling) are not
+/// passed to `detect_request`; their tier is folded into every path alike.
+#[derive(Debug, Default, Serialize)]
+struct RequestStats {
+    total: u64,
+    /// Per-field `Engine::inspect` (the main tables' verdict).
+    per_field: TierHits,
+    /// `detect_request`'s field findings only: surface policies and the
+    /// key / `key=value` checks of `inspect_field`.
+    field_context: TierHits,
+    /// Plus HPP split-payload assembly.
+    with_hpp: TierHits,
+    /// Plus cross-field promotion: `detect_request`'s `effective_tier`.
+    detect_request: TierHits,
+    /// Requests promoted Medium -> High by cross-field promotion.
+    promoted: u64,
+    /// Requests whose tier HPP assembly raised.
+    hpp_raised: u64,
+    /// Nanoseconds in per-field `inspect` and in `detect_request` (same fields).
+    per_field_ns: u64,
+    detect_request_ns: u64,
+    deltas: Vec<RequestDelta>,
+}
+
+impl RequestStats {
+    fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    fn record(
+        &mut self,
+        rec: &EvalRecord,
+        fields: &[ExtractedField],
+        engine: &Engine,
+        restricted: Option<Tier>,
+        samples: bool,
+    ) {
+        let ctx: Vec<CtxField<'_>> = fields
+            .iter()
+            .filter(|f| f.langs == LanguageSet::ALL)
+            .map(|f| CtxField::new(f.ctx_surface, f.ctx_name.as_deref(), &f.value))
+            .collect();
+        let t0 = Instant::now();
+        let mut per_field = None;
+        for f in &ctx {
+            per_field = per_field.max(engine.inspect(f.value).best.map(|d| d.finding.tier));
+        }
+        let t1 = Instant::now();
+        let verdict = engine.detect_request(&ctx);
+        let t2 = Instant::now();
+        let per_field = per_field.max(restricted);
+        self.per_field_ns += (t1 - t0).as_nanos() as u64;
+        self.detect_request_ns += (t2 - t1).as_nanos() as u64;
+
+        let tier_of = |hpp: bool| {
+            verdict
+                .findings
+                .iter()
+                .filter(|f| hpp || !f.from_hpp_assembly)
+                .map(|f| f.detail.finding.tier)
+                .max()
+                .max(restricted)
+        };
+        let field_context = tier_of(false);
+        let with_hpp = tier_of(true);
+        let request = verdict.effective_tier.max(restricted);
+        self.total += 1;
+        self.per_field.record(per_field);
+        self.field_context.record(field_context);
+        self.with_hpp.record(with_hpp);
+        self.detect_request.record(request);
+        self.promoted += u64::from(request > with_hpp);
+        self.hpp_raised += u64::from(with_hpp > field_context);
+
+        if samples && request != per_field && self.deltas.len() < MAX_REQUEST_DELTAS {
+            let step = if request > with_hpp {
+                "promotion"
+            } else if with_hpp > field_context {
+                "hpp"
+            } else {
+                "field_context"
+            };
+            let best = verdict
+                .findings
+                .iter()
+                .max_by_key(|f| f.detail.finding.tier);
+            self.deltas.push(RequestDelta {
+                id: rec.id.clone(),
+                source: rec.source.clone(),
+                label: rec.label.clone(),
+                per_field: per_field.map_or("none", Tier::as_str).to_string(),
+                detect_request: request.map_or("none", Tier::as_str).to_string(),
+                step: step.to_string(),
+                construct: best
+                    .map_or("none", |f| f.detail.finding.construct)
+                    .to_string(),
+                field: best.and_then(|f| f.field_name.clone()).unwrap_or_default(),
+            });
+        }
+    }
+
+    fn merge(&mut self, o: Self) {
+        self.total += o.total;
+        self.per_field.merge(&o.per_field);
+        self.field_context.merge(&o.field_context);
+        self.with_hpp.merge(&o.with_hpp);
+        self.detect_request.merge(&o.detect_request);
+        self.promoted += o.promoted;
+        self.hpp_raised += o.hpp_raised;
+        self.per_field_ns += o.per_field_ns;
+        self.detect_request_ns += o.detect_request_ns;
+        for d in o.deltas {
+            if self.deltas.len() < MAX_REQUEST_DELTAS {
+                self.deltas.push(d);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mutation retention (#160): transforms that keep an attack's meaning
+// ---------------------------------------------------------------------------
+
+/// A transform of an attack request that keeps what it does. `class` says
+/// why it keeps it: `wire` changes only the encoding the parser removes,
+/// `surface` moves the arguments to another place the application reads
+/// them from, `language` rewrites the payload into an equivalent in its own
+/// language, `decode` assumes the application decodes twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mutation {
+    /// Every byte of every query and form-body value percent-encoded.
+    ArgPctAll,
+    /// Query and form-body values with a space re-encoded as a form: spaces
+    /// as `+`, only reserved bytes percent-encoded.
+    ArgPlusSpace,
+    /// Query and form-body values form-encoded, then every `%` encoded
+    /// again (`%2527`).
+    ArgDoublePct,
+    /// A body-less request's query moved, as is, into an
+    /// `application/x-www-form-urlencoded` POST body.
+    QueryToForm,
+    /// A body-less request's query arguments (unique names) moved into a
+    /// JSON object POST body.
+    QueryToJson,
+    /// In a JSON body, every ASCII punctuation byte inside a string other
+    /// than `"` and `\` written as `\u00XX`.
+    JsonUnicodeEscape,
+    /// SQL only: spaces in query and form-body values replaced by `/**/`.
+    SqlInlineComment,
+    /// SQL only: SQL keywords in query and form-body values in alternating
+    /// case (`SeLeCt`).
+    SqlKeywordCase,
+    /// XSS only: HTML tag names in query and form-body values in
+    /// alternating case (`<ScRiPt>`).
+    XssTagCase,
+    /// Path only: every `../` in the URI path and in query and form-body
+    /// values written as `.././`.
+    PathDotSegment,
+    /// Shell only: spaces in query and form-body values replaced by tabs
+    /// (a separator in sh, cmd.exe and PowerShell alike).
+    ShellTab,
+}
+
+impl Mutation {
+    const ALL: [Mutation; 11] = [
+        Mutation::ArgPctAll,
+        Mutation::ArgPlusSpace,
+        Mutation::ArgDoublePct,
+        Mutation::QueryToForm,
+        Mutation::QueryToJson,
+        Mutation::JsonUnicodeEscape,
+        Mutation::SqlInlineComment,
+        Mutation::SqlKeywordCase,
+        Mutation::XssTagCase,
+        Mutation::PathDotSegment,
+        Mutation::ShellTab,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::ArgPctAll => "arg_pct_all",
+            Self::ArgPlusSpace => "arg_plus_space",
+            Self::ArgDoublePct => "arg_double_pct",
+            Self::QueryToForm => "query_to_form",
+            Self::QueryToJson => "query_to_json",
+            Self::JsonUnicodeEscape => "json_unicode_escape",
+            Self::SqlInlineComment => "sql_inline_comment",
+            Self::SqlKeywordCase => "sql_keyword_case",
+            Self::XssTagCase => "xss_tag_case",
+            Self::PathDotSegment => "path_dot_segment",
+            Self::ShellTab => "shell_tab",
+        }
+    }
+
+    const fn class(self) -> &'static str {
+        match self {
+            Self::ArgPctAll | Self::ArgPlusSpace | Self::JsonUnicodeEscape => "wire",
+            Self::QueryToForm | Self::QueryToJson => "surface",
+            Self::SqlInlineComment
+            | Self::SqlKeywordCase
+            | Self::XssTagCase
+            | Self::PathDotSegment
+            | Self::ShellTab => "language",
+            Self::ArgDoublePct => "decode",
+        }
+    }
+
+    /// The mutated request, or `None` when the transform does not apply.
+    fn apply(self, rec: &EvalRecord, lang: Option<&str>) -> Option<EvalRecord> {
+        let (path, query) = match rec.uri.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (rec.uri.as_str(), None),
+        };
+        let has_body = !rec.body.is_empty() || rec.body_b64.is_some();
+        let mut out = rec.clone();
+        out.mutation = self.name().to_string();
+        out.id = format!("{}#{}", rec.id, self.name());
+        match self {
+            Self::ArgPctAll => rewrite_args(&mut out, |v| Some(pct_encode_all(&v)))?,
+            Self::ArgPlusSpace => {
+                rewrite_args(&mut out, |v| v.contains(&b' ').then(|| form_encode(&v)))?
+            }
+            Self::ArgDoublePct => rewrite_args(&mut out, |v| {
+                let once = form_encode(&v);
+                once.contains('%').then(|| once.replace('%', "%25"))
+            })?,
+            Self::SqlInlineComment if lang == Some("sql") => rewrite_args(&mut out, |v| {
+                v.contains(&b' ')
+                    .then(|| form_encode(&replace_bytes(&v, b" ", b"/**/")))
+            })?,
+            Self::SqlKeywordCase if lang == Some("sql") => rewrite_args(&mut out, |v| {
+                alternate_sql_keywords(&v).map(|m| form_encode(&m))
+            })?,
+            Self::XssTagCase if lang == Some("xss") => rewrite_args(&mut out, |v| {
+                alternate_tag_names(&v).map(|m| form_encode(&m))
+            })?,
+            Self::PathDotSegment if lang == Some("path") => {
+                let in_path = path.contains("../");
+                if in_path {
+                    let rest = &rec.uri[path.len()..];
+                    out.uri = format!("{}{rest}", path.replace("../", ".././"));
+                }
+                let in_args = rewrite_args(&mut out, |v| {
+                    v.windows(3)
+                        .any(|w| w == b"../")
+                        .then(|| form_encode(&replace_bytes(&v, b"../", b".././")))
+                });
+                if !in_path && in_args.is_none() {
+                    return None;
+                }
+            }
+            Self::ShellTab if lang == Some("shell") => rewrite_args(&mut out, |v| {
+                v.contains(&b' ')
+                    .then(|| form_encode(&replace_bytes(&v, b" ", b"\t")))
+            })?,
+            Self::SqlInlineComment
+            | Self::SqlKeywordCase
+            | Self::XssTagCase
+            | Self::PathDotSegment
+            | Self::ShellTab => return None,
+            Self::QueryToForm | Self::QueryToJson => {
+                let query = query.filter(|q| !q.is_empty() && !has_body)?;
+                let body = if self == Self::QueryToForm {
+                    query.to_string()
+                } else {
+                    query_to_json(query)?
+                };
+                let ct = if self == Self::QueryToForm {
+                    "application/x-www-form-urlencoded"
+                } else {
+                    "application/json"
+                };
+                out.method = "POST".to_string();
+                out.uri = path.to_string();
+                out.headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("content-type")
+                        && !k.eq_ignore_ascii_case("content-length")
+                        && !k.eq_ignore_ascii_case("transfer-encoding")
+                });
+                out.headers
+                    .push(("Content-Type".to_string(), ct.to_string()));
+                out.headers
+                    .push(("Content-Length".to_string(), body.len().to_string()));
+                out.body = body;
+            }
+            Self::JsonUnicodeEscape => {
+                let is_json = rec.headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("content-type")
+                        && v.to_ascii_lowercase().contains("json")
+                });
+                if !is_json || rec.body_b64.is_some() {
+                    return None;
+                }
+                out.body = json_unicode_escape(&rec.body)?;
+                for (k, v) in &mut out.headers {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        *v = out.body.len().to_string();
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Rewrite the values of the query and of a form body with `f`; `None`
+/// when `f` rewrote nothing.
+fn rewrite_args(rec: &mut EvalRecord, f: impl Fn(Vec<u8>) -> Option<String>) -> Option<()> {
+    let mut changed = false;
+    if let Some((path, query)) = rec.uri.split_once('?') {
+        if let Some(q) = rewrite_pairs(query, &f) {
+            rec.uri = format!("{path}?{q}");
+            changed = true;
+        }
+    }
+    let is_form = rec.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type")
+            && v.to_ascii_lowercase()
+                .contains("application/x-www-form-urlencoded")
+    });
+    if is_form && rec.body_b64.is_none() {
+        if let Some(b) = rewrite_pairs(&rec.body, &f) {
+            rec.body = b;
+            for (k, v) in &mut rec.headers {
+                if k.eq_ignore_ascii_case("content-length") {
+                    *v = rec.body.len().to_string();
+                }
+            }
+            changed = true;
+        }
+    }
+    changed.then_some(())
+}
+
+/// Rebuild `name=value&...` with each value `f` rewrites (from its decoded
+/// bytes); names and values `f` leaves (`None`) are kept as they were.
+/// `None` when `f` rewrote nothing.
+fn rewrite_pairs(query: &str, f: impl Fn(Vec<u8>) -> Option<String>) -> Option<String> {
+    let mut changed = false;
+    let mut parts = Vec::new();
+    for pair in query.split('&') {
+        match pair.split_once('=') {
+            Some((k, v)) if !v.is_empty() => match f(pct_decode(v)) {
+                Some(nv) => {
+                    changed = true;
+                    parts.push(format!("{k}={nv}"));
+                }
+                None => parts.push(pair.to_string()),
+            },
+            _ => parts.push(pair.to_string()),
+        }
+    }
+    changed.then(|| parts.join("&"))
+}
+
+fn pct_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push(h << 4 | l);
+                    i += 3;
+                    continue;
+                }
+                _ => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    (c as char).to_digit(16).map(|d| d as u8)
+}
+
+fn pct_encode_all(v: &[u8]) -> String {
+    v.iter().map(|b| format!("%{b:02X}")).collect()
+}
+
+fn form_encode(v: &[u8]) -> String {
+    let mut out = String::with_capacity(v.len() * 2);
+    for &b in v {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn replace_bytes(v: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len());
+    let mut i = 0;
+    while i < v.len() {
+        if v[i..].starts_with(from) {
+            out.extend_from_slice(to);
+            i += from.len();
+        } else {
+            out.push(v[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+const SQL_KEYWORDS: &[&str] = &[
+    "select",
+    "union",
+    "all",
+    "from",
+    "where",
+    "and",
+    "or",
+    "not",
+    "order",
+    "by",
+    "group",
+    "having",
+    "limit",
+    "offset",
+    "insert",
+    "into",
+    "values",
+    "update",
+    "set",
+    "delete",
+    "drop",
+    "table",
+    "like",
+    "null",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
+    "exec",
+    "waitfor",
+    "delay",
+    "sleep",
+    "benchmark",
+    "concat",
+    "char",
+    "substring",
+    "ascii",
+    "information_schema",
+];
+
+/// SQL keywords (whole ASCII words) in alternating case; `None` if none.
+fn alternate_sql_keywords(v: &[u8]) -> Option<Vec<u8>> {
+    let mut out = v.to_vec();
+    let mut changed = false;
+    let mut i = 0;
+    while i < v.len() {
+        if !(v[i].is_ascii_alphabetic() || v[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < v.len() && (v[i].is_ascii_alphanumeric() || v[i] == b'_') {
+            i += 1;
+        }
+        let word = &v[start..i];
+        if SQL_KEYWORDS
+            .iter()
+            .any(|k| k.as_bytes().eq_ignore_ascii_case(word))
+        {
+            for (j, c) in out[start..i].iter_mut().enumerate() {
+                *c = if j % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                };
+            }
+            changed |= out[start..i] != *word;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// HTML tag names (after `<` or `</`) in alternating case; `None` if none.
+fn alternate_tag_names(v: &[u8]) -> Option<Vec<u8>> {
+    let mut out = v.to_vec();
+    let mut changed = false;
+    let mut i = 0;
+    while i < v.len() {
+        if v[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if v.get(i) == Some(&b'/') {
+            i += 1;
+        }
+        let start = i;
+        while i < v.len() && v[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i > start && v[start].is_ascii_alphabetic() {
+            for (j, c) in out[start..i].iter_mut().enumerate() {
+                *c = if j % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                };
+            }
+            changed |= out[start..i] != v[start..i];
+        }
+    }
+    changed.then_some(out)
+}
+
+/// The query's arguments as a JSON object of strings; `None` when a name
+/// repeats or a name or value is not UTF-8.
+fn query_to_json(query: &str) -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut members = Vec::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = String::from_utf8(pct_decode(k)).ok()?;
+        let v = String::from_utf8(pct_decode(v)).ok()?;
+        if !seen.insert(k.clone()) {
+            return None;
+        }
+        members.push(format!(
+            "{}:{}",
+            wafi_common::json::to_string(&k).ok()?,
+            wafi_common::json::to_string(&v).ok()?
+        ));
+    }
+    (!members.is_empty()).then(|| format!("{{{}}}", members.join(",")))
+}
+
+/// Punctuation inside JSON strings as `\u00XX`; `None` if nothing changed.
+fn json_unicode_escape(body: &str) -> Option<String> {
+    let mut out = String::with_capacity(body.len() * 2);
+    let (mut in_string, mut escaped, mut changed) = (false, false, false);
+    for c in body.chars() {
+        if in_string && !escaped && c.is_ascii_punctuation() && c != '"' && c != '\\' {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+            changed = true;
+            continue;
+        }
+        out.push(c);
+        if escaped {
+            escaped = false;
+        } else if in_string && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            in_string = !in_string;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Retention counts of one transform on one language.
+#[derive(Debug, Default, Clone, Serialize)]
+struct Retention {
+    class: &'static str,
+    /// Requests the transform applies to.
+    applicable: u64,
+    /// Of those, detected before the transform, and still detected after it.
+    base_medium: u64,
+    kept_medium: u64,
+    base_high: u64,
+    kept_high: u64,
+    /// Detected at Medium+ only after the transform.
+    gained_medium: u64,
+    /// Sample ids no longer detected at Medium+ after the transform.
+    lost: Vec<String>,
+}
+
+const MAX_LOST_SAMPLES: usize = 8;
+
+impl Retention {
+    fn merge(&mut self, o: &Self) {
+        self.class = o.class;
+        self.applicable += o.applicable;
+        self.base_medium += o.base_medium;
+        self.kept_medium += o.kept_medium;
+        self.base_high += o.base_high;
+        self.kept_high += o.kept_high;
+        self.gained_medium += o.gained_medium;
+        for id in &o.lost {
+            if self.lost.len() < MAX_LOST_SAMPLES {
+                self.lost.push(id.clone());
+            }
+        }
+    }
+}
+
+/// transform -> language (`all`, or the strict single language of a
+/// `strong_construct` attack) -> retention.
+type MutationStats = BTreeMap<String, BTreeMap<String, Retention>>;
+
+fn record_mutations(
+    stats: &mut MutationStats,
+    rec: &EvalRecord,
+    engines: &Engines,
+    base: Option<Tier>,
+    out: Option<&Mutex<ZstdWriter>>,
+    samples: bool,
+) {
+    if rec.label == "benign" {
+        return;
+    }
+    let lang = (rec.eval_label_trust == "strict"
+        && rec.construct_grade == "strong_construct"
+        && rec.expected_langs.len() == 1)
+        .then(|| rec.expected_langs[0].as_str());
+    for m in Mutation::ALL {
+        let Some(mutated) = m.apply(rec, lang) else {
+            continue;
+        };
+        let after = engines.request_tier(&mutated);
+        if let Some(w) = out {
+            if let Ok(js) = wafi_common::json::to_string(&mutated) {
+                let _ = w.lock().unwrap().write_line(&js);
+            }
+        }
+        let by_lang = stats.entry(m.name().to_string()).or_default();
+        for key in ["all"].into_iter().chain(lang) {
+            let r = by_lang.entry(key.to_string()).or_default();
+            r.class = m.class();
+            r.applicable += 1;
+            if base >= Some(Tier::Medium) {
+                r.base_medium += 1;
+                if after >= Some(Tier::Medium) {
+                    r.kept_medium += 1;
+                } else if samples && r.lost.len() < MAX_LOST_SAMPLES {
+                    r.lost.push(rec.id.clone());
+                }
+            } else {
+                r.gained_medium += u64::from(after >= Some(Tier::Medium));
+            }
+            if base >= Some(Tier::High) {
+                r.base_high += 1;
+                r.kept_high += u64::from(after >= Some(Tier::High));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct SampleEvent {
     id: String,
@@ -482,6 +1236,12 @@ struct EvalStats {
     sample_benign_fps: Vec<SampleEvent>,
     /// Sample missed `strong_construct` attacks (at Medium+).
     sample_strong_misses: Vec<SampleEvent>,
+    /// `--detect-request`: per-field against `detect_request` (#165).
+    #[serde(skip_serializing_if = "RequestStats::is_empty")]
+    request: RequestStats,
+    /// `--mutations`: retention per transform and language (#160).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    mutation: MutationStats,
 }
 
 impl EvalStats {
@@ -511,6 +1271,13 @@ impl EvalStats {
         merge_tc_map(&mut self.by_grade, other.by_grade);
         merge_tc_map(&mut self.by_trust, other.by_trust);
         merge_tc_map(&mut self.by_anon_hash, other.by_anon_hash);
+        self.request.merge(std::mem::take(&mut other.request));
+        for (m, by_lang) in std::mem::take(&mut other.mutation) {
+            let dst = self.mutation.entry(m).or_default();
+            for (lang, r) in by_lang {
+                dst.entry(lang).or_default().merge(&r);
+            }
+        }
         merge_u64_map(&mut self.detected_lang_medium, other.detected_lang_medium);
         merge_u64_map(
             &mut self.detected_surface_medium,
@@ -570,14 +1337,56 @@ fn truncate_snippet(bytes: &[u8], max_chars: usize) -> String {
     clean
 }
 
-fn eval_one(
-    rec: &EvalRecord,
-    engine_all: &Engine,
-    engine_doc: &Engine,
-    engine_smuggle: &Engine,
-    stats: &mut EvalStats,
-) {
-    let fields = extract_fields(rec);
+/// The engines a field runs through, chosen by its language set.
+struct Engines {
+    all: Engine,
+    doc: Engine,
+    smuggle: Engine,
+    doc_langs: LanguageSet,
+}
+
+impl Engines {
+    fn new(use_decode: bool) -> Self {
+        let doc_langs = raw_body_doc_langs();
+        let engine = |langs: LanguageSet| {
+            let mut cfg = Config::default()
+                .with_min_tier(Tier::Low)
+                .with_languages(langs);
+            if use_decode {
+                cfg = cfg.with_decode();
+            }
+            Engine::new(cfg)
+        };
+        Self {
+            all: engine(LanguageSet::ALL),
+            doc: engine(doc_langs),
+            smuggle: engine(LanguageSet::single(Language::Shell).with(Language::NoSql)),
+            doc_langs,
+        }
+    }
+
+    fn for_field(&self, f: &ExtractedField) -> &Engine {
+        if f.langs == LanguageSet::ALL {
+            &self.all
+        } else if f.langs.contains(Language::Shell) {
+            &self.smuggle
+        } else {
+            &self.doc
+        }
+    }
+
+    /// The request's highest per-field tier (the main tables' verdict).
+    fn request_tier(&self, rec: &EvalRecord) -> Option<Tier> {
+        extract_fields(rec, self.doc_langs)
+            .iter()
+            .filter_map(|f| self.for_field(f).inspect(&f.value).best)
+            .map(|d| d.finding.tier)
+            .max()
+    }
+}
+
+fn eval_one(rec: &EvalRecord, engines: &Engines, opts: &EvalOptions, stats: &mut EvalStats) {
+    let fields = extract_fields(rec, engines.doc_langs);
     stats.total_records += 1;
     stats.total_fields_inspected += fields.len() as u64;
 
@@ -596,17 +1405,16 @@ fn eval_one(
     let mut med_constructs: Vec<&'static str> = Vec::new();
     let mut high_constructs: Vec<&'static str> = Vec::new();
 
+    // The highest tier of the fields `detect_request` does not see (those
+    // with their own language set), for the `--detect-request` comparison.
+    let mut restricted_max: Option<Tier> = None;
     for f in &fields {
-        let eng = if f.langs == LanguageSet::ALL {
-            engine_all
-        } else if f.langs.contains(Language::Shell) {
-            engine_smuggle
-        } else {
-            engine_doc
-        };
-        let findings = eng.analyze(&f.value);
+        let findings = engines.for_field(f).analyze(&f.value);
         for df in findings {
             let t = df.finding.tier;
+            if f.langs != LanguageSet::ALL {
+                restricted_max = restricted_max.max(Some(t));
+            }
             if max_any.is_none_or(|cur| t > cur) {
                 max_any = Some(t);
             }
@@ -638,6 +1446,21 @@ fn eval_one(
     }
 
     stats.overall.record(max_any, max_exact);
+    if opts.detect_request {
+        stats
+            .request
+            .record(rec, &fields, &engines.all, restricted_max, opts.samples);
+    }
+    if opts.mutations {
+        record_mutations(
+            &mut stats.mutation,
+            rec,
+            engines,
+            max_any,
+            opts.mutations_out.as_ref(),
+            opts.samples,
+        );
+    }
     if rec.is_payload_unique {
         stats.overall_payload_unique.record(max_any, max_exact);
     }
@@ -745,7 +1568,8 @@ fn eval_one(
     }
 
     // Collect stratified diagnostic samples (up to MAX_SAMPLES_PER_BUCKET per construct / (source, lang))
-    if rec.label == "benign" {
+    if !opts.samples {
+    } else if rec.label == "benign" {
         if max_any.is_some_and(|t| t >= Tier::Medium)
             && stats.sample_benign_fps.len() < MAX_TOTAL_SAMPLES
         {
@@ -865,33 +1689,24 @@ impl LineSource {
     }
 }
 
+struct EvalOptions {
+    detect_request: bool,
+    mutations: bool,
+    /// Where `--mutations-out` writes the mutation set.
+    mutations_out: Option<Mutex<ZstdWriter>>,
+    /// Keep sample requests (misses, false positives, changed verdicts);
+    /// off for the Holdout, whose records nobody looks at.
+    samples: bool,
+}
+
 fn run_eval(
     input: &Path,
     use_decode: bool,
     threads: usize,
     json_out: Option<&Path>,
+    mut opts: EvalOptions,
 ) -> io::Result<()> {
-    let mut cfg_all = Config::default().with_min_tier(Tier::Low);
-    if use_decode {
-        cfg_all = cfg_all.with_decode();
-    }
-    let mut cfg_doc = Config::default()
-        .with_min_tier(Tier::Low)
-        .with_languages(LanguageSet::single(Language::Xml).with(Language::NoSql));
-    if use_decode {
-        cfg_doc = cfg_doc.with_decode();
-    }
-
-    let mut cfg_smuggle = Config::default()
-        .with_min_tier(Tier::Low)
-        .with_languages(LanguageSet::single(Language::Shell).with(Language::NoSql));
-    if use_decode {
-        cfg_smuggle = cfg_smuggle.with_decode();
-    }
-
-    let engine_all = Engine::new(cfg_all);
-    let engine_doc = Engine::new(cfg_doc);
-    let engine_smuggle = Engine::new(cfg_smuggle);
+    let engines = Engines::new(use_decode);
 
     let start = Instant::now();
     let mut src = LineSource::open(input)?;
@@ -926,13 +1741,7 @@ fn run_eval(
                     }
                     for line in &batch {
                         match wafi_common::json::from_str::<EvalRecord>(line) {
-                            Ok(rec) => eval_one(
-                                &rec,
-                                &engine_all,
-                                &engine_doc,
-                                &engine_smuggle,
-                                &mut local,
-                            ),
+                            Ok(rec) => eval_one(&rec, &engines, &opts, &mut local),
                             Err(_) => local.parse_errors += 1,
                         }
                     }
@@ -942,6 +1751,10 @@ fn run_eval(
         }
     });
     src.close()?;
+    if let Some(w) = opts.mutations_out.take() {
+        let n = w.into_inner().unwrap().finish()?;
+        println!("mutation set: {n} records");
+    }
 
     let elapsed = start.elapsed();
     let stats = merged.into_inner().unwrap();
@@ -1001,6 +1814,9 @@ fn run_eval(
         }
     }
 
+    print_request_stats(&stats.request);
+    print_mutation_stats(&stats.mutation);
+
     if let Some(out_path) = json_out {
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
@@ -1008,6 +1824,7 @@ fn run_eval(
         #[derive(Serialize)]
         struct JsonReport<'a> {
             input: String,
+            raw_body_doc_langs: Vec<&'static str>,
             decode: bool,
             threads: usize,
             elapsed_sec: f64,
@@ -1017,6 +1834,7 @@ fn run_eval(
         }
         let report = JsonReport {
             input: input.display().to_string(),
+            raw_body_doc_langs: engines.doc_langs.iter().map(Language::as_str).collect(),
             decode: use_decode,
             threads,
             elapsed_sec: secs,
@@ -1030,6 +1848,59 @@ fn run_eval(
         println!("Wrote JSON report -> {}", out_path.display());
     }
     Ok(())
+}
+
+fn print_request_stats(r: &RequestStats) {
+    if r.is_empty() {
+        return;
+    }
+    println!("\n-- detect_request against per-field (#165) --");
+    let row = |name: &str, h: &TierHits| {
+        println!(
+            "  {name:16} L={:9} M={:9} H={:9} (M {:+} / H {:+})",
+            h.low,
+            h.medium,
+            h.high,
+            h.medium as i64 - r.per_field.medium as i64,
+            h.high as i64 - r.per_field.high as i64
+        );
+    };
+    row("per_field", &r.per_field);
+    row("field_context", &r.field_context);
+    row("with_hpp", &r.with_hpp);
+    row("detect_request", &r.detect_request);
+    println!(
+        "  promoted M->H={} hpp_raised={} | per_field {:.2} us/req, detect_request {:.2} us/req ({:+.1}%)",
+        r.promoted,
+        r.hpp_raised,
+        r.per_field_ns as f64 / 1e3 / r.total.max(1) as f64,
+        r.detect_request_ns as f64 / 1e3 / r.total.max(1) as f64,
+        (r.detect_request_ns as f64 / r.per_field_ns.max(1) as f64 - 1.0) * 100.0
+    );
+}
+
+fn print_mutation_stats(m: &MutationStats) {
+    if m.is_empty() {
+        return;
+    }
+    println!("\n-- Mutation retention (#160): still detected after the transform --");
+    for (name, by_lang) in m {
+        let Some(all) = by_lang.get("all") else {
+            continue;
+        };
+        println!(
+            "  {name:20} {:8} n={:7} | M: {:7}/{:7} = {:6.2}% | H: {:7}/{:7} = {:6.2}% | gained M={}",
+            all.class,
+            all.applicable,
+            all.kept_medium,
+            all.base_medium,
+            pct(all.kept_medium, all.base_medium),
+            all.kept_high,
+            all.base_high,
+            pct(all.kept_high, all.base_high),
+            all.gained_medium
+        );
+    }
 }
 
 fn pct(n: u64, d: u64) -> f64 {
@@ -1132,6 +2003,7 @@ fn run_dump_values(
     benign_inputs: &[PathBuf],
 ) -> io::Result<()> {
     let start = Instant::now();
+    let doc_langs = raw_body_doc_langs();
     fs::create_dir_all(out_dir.join("by_lang"))?;
 
     let mut writers: BTreeMap<String, ZstdWriter> = BTreeMap::new();
@@ -1158,7 +2030,7 @@ fn run_dump_values(
                         if let (Some(w), Some(seen)) =
                             (writers.get_mut(lang_name), seen_attack.get_mut(lang_name))
                         {
-                            let fields = extract_fields(&rec);
+                            let fields = extract_fields(&rec, doc_langs);
                             let wide = fields.len() > 8;
                             for f in fields {
                                 if f.value.len() < 2 || f.value.len() > 32 * 1024 {
@@ -1226,7 +2098,7 @@ fn run_dump_values(
                         line.clear();
                         continue;
                     }
-                    for f in extract_fields(&rec) {
+                    for f in extract_fields(&rec, doc_langs) {
                         if f.value.len() < 3 || f.value.len() > 16 * 1024 {
                             continue;
                         }
@@ -1283,6 +2155,10 @@ fn main() -> io::Result<()> {
         .map(|n| n.get())
         .unwrap_or(4);
     let mut json_out: Option<PathBuf> = None;
+    let mut detect_request = false;
+    let mut mutations = false;
+    let mut samples = true;
+    let mut mutations_out: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1296,6 +2172,15 @@ fn main() -> io::Result<()> {
             }
             "--benign" => {
                 dump_benign.push(PathBuf::from(args.next().expect("--benign requires path")));
+            }
+            "--detect-request" => detect_request = true,
+            "--no-samples" => samples = false,
+            "--mutations" => mutations = true,
+            "--mutations-out" => {
+                mutations = true;
+                mutations_out = Some(PathBuf::from(
+                    args.next().expect("--mutations-out requires path"),
+                ));
             }
             "--no-decode" => use_decode = false,
             "--decode" => use_decode = true,
@@ -1327,10 +2212,25 @@ fn main() -> io::Result<()> {
     if let Some(dir) = mode_dump {
         run_dump_values(&dir, &dump_attacks, &dump_benign)
     } else if let Some(path) = mode_eval {
-        run_eval(&path, use_decode, threads, json_out.as_deref())
+        run_eval(
+            &path,
+            use_decode,
+            threads,
+            json_out.as_deref(),
+            EvalOptions {
+                detect_request,
+                mutations,
+                mutations_out: mutations_out
+                    .as_deref()
+                    .map(ZstdWriter::create)
+                    .transpose()?
+                    .map(Mutex::new),
+                samples,
+            },
+        )
     } else {
         eprintln!(
-            "Usage:\n  semantic_eval --eval <slice.jsonl.zst> [--no-decode] [--threads N] [--json-out out.json]\n  semantic_eval --dump-values <out_dir> <attacks.jsonl.zst>... --benign <benign.jsonl.zst>..."
+            "Usage:\n  semantic_eval --eval <slice.jsonl.zst> [--no-decode] [--threads N] [--json-out out.json] [--detect-request] [--mutations] [--mutations-out set.jsonl.zst] [--no-samples]\n  semantic_eval --dump-values <out_dir> <attacks.jsonl.zst>... --benign <benign.jsonl.zst>..."
         );
         std::process::exit(2);
     }

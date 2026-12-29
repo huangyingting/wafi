@@ -6,6 +6,10 @@
 //!     --eval /data/wafi-datasets/semantic-eval/holdout/attacks_in_scope.jsonl.zst \
 //!     [--crs-dir third_party/coreruleset] [--threads 40] [--json-out report.json]
 
+#[path = "common/semantic_rules.rs"]
+mod semantic_rules;
+
+use semantic_rules::raw_body_doc_langs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -231,7 +235,7 @@ fn extract_fields(rec: &EvalRecord, body_bytes: &[u8]) -> Vec<ExtractedField> {
             if matches!(trimmed, Some(b'<' | b'{' | b'[')) {
                 out.push(ExtractedField {
                     value: raw_slice.to_vec(),
-                    langs: LanguageSet::single(Language::Xml).with(Language::NoSql),
+                    langs: raw_body_doc_langs(),
                 });
             }
         }
@@ -616,7 +620,7 @@ fn main() {
     let doc_engine = Engine::new(
         Config::default()
             .with_decode()
-            .with_languages(LanguageSet::single(Language::Xml).with(Language::NoSql)),
+            .with_languages(raw_body_doc_langs()),
     );
     let smuggle_engine = Engine::new(
         Config::default()
