@@ -5,7 +5,7 @@
 mod grammar;
 mod lexer;
 
-use crate::profile::{ByteClass, ByteProfile, is_verified_binary};
+use crate::profile::{ByteClass, ByteProfile, binary_policy, is_verified_binary};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use grammar::{Before, Seen};
 
@@ -149,9 +149,7 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
 }
 
 pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
-    if is_verified_binary(input, profile) {
-        return AnalysisOutcome::default();
-    }
+    let is_binary = is_verified_binary(input, profile);
     let mut best: Option<Finding> = None;
     let mut saw_over_budget = false;
     let mut consider =
@@ -431,7 +429,7 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
     };
 
     AnalysisOutcome {
-        finding: best,
+        finding: binary_policy(best, is_binary),
         incomplete,
     }
 }

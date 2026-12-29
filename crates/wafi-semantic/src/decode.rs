@@ -604,6 +604,38 @@ fn map_confusable_cp(cp: u32) -> Option<u8> {
     }
 }
 
+/// End of a run of at least four UTF-16 or UTF-32 code units holding
+/// printable ASCII (`<\0s\0`, `\0<\0s`, `<\0\0\0s\0\0\0`) that starts at `start`.
+/// Each attempt reads a bounded number of units past a failing one, and a run
+/// found is consumed whole, so a scan over every start stays linear.
+fn nul_interleaved_run_end(input: &[u8], start: usize) -> Option<usize> {
+    const MIN_UNITS: usize = 4;
+    let printable = |b: u8| (0x20..=0x7e).contains(&b) || matches!(b, b'\t' | b'\r' | b'\n');
+    for width in [2usize, 4] {
+        for big_endian in [false, true] {
+            let mut units = 0usize;
+            let mut k = start;
+            while k + width <= input.len() {
+                let unit = &input[k..k + width];
+                let (ch, zeros) = if big_endian {
+                    (unit[width - 1], &unit[..width - 1])
+                } else {
+                    (unit[0], &unit[1..])
+                };
+                if !printable(ch) || zeros.iter().any(|&z| z != 0) {
+                    break;
+                }
+                units += 1;
+                k += width;
+            }
+            if units >= MIN_UNITS {
+                return Some(k);
+            }
+        }
+    }
+    None
+}
+
 fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Vec<u8>> {
     let has_bs = profile.has(ByteClass::Backslash);
     let has_nul = profile.has(ByteClass::Nul);
@@ -613,25 +645,25 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
         return None;
     }
 
-    // UTF-16 / UTF-32 NUL-interleaved ASCII (e.g. `\0\0\0<\0\0\0s\0\0\0v\0\0\0g`).
+    // UTF-16 / UTF-32 NUL-interleaved ASCII (e.g. `\0\0\0<\0\0\0s\0\0\0v\0\0\0g`),
+    // found per segment rather than by the share of NULs in the whole value, so
+    // ASCII padding around a segment cannot switch the decoding off (#158).
     if has_nul && input.len() >= 8 {
-        let mut nuls = 0usize;
-        let mut non_nuls = 0usize;
-        let mut printable_non_nuls = 0usize;
-        for &b in input {
-            if b == 0 {
-                nuls += 1;
+        let mut out = Vec::with_capacity(input.len());
+        let mut changed = false;
+        let mut i = 0usize;
+        while i < input.len() {
+            if let Some(end) = nul_interleaved_run_end(input, i) {
+                out.extend(input[i..end].iter().copied().filter(|&b| b != 0));
+                changed = true;
+                i = end;
             } else {
-                non_nuls += 1;
-                if (0x20..=0x7e).contains(&b) || matches!(b, b'\t' | b'\r' | b'\n') {
-                    printable_non_nuls += 1;
-                }
+                out.push(input[i]);
+                i += 1;
             }
         }
-        if non_nuls >= 4 && nuls * 10 >= input.len() * 4 && printable_non_nuls * 20 >= non_nuls * 17
-        {
-            let stripped: Vec<u8> = input.iter().copied().filter(|&b| b != 0).collect();
-            return Some(stripped);
+        if changed {
+            return Some(out);
         }
     }
 

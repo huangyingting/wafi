@@ -13,7 +13,6 @@ use std::ops::Range;
 use crate::js::decode_js_string;
 use crate::{Finding, Tier};
 
-const MAX_TOKENS: usize = 4096;
 const MAX_DEPTH: usize = 64;
 
 /// Code-executing NoSQL operators.
@@ -235,7 +234,9 @@ pub(crate) fn parse_structured_operators(input: &[u8], best: &mut Option<Finding
     let mut i = 0usize;
     let mut tokens = 0usize;
 
-    while i < input.len() && tokens < MAX_TOKENS {
+    // Every iteration consumes at least one byte, so the pass is linear without
+    // a token cap (a cap here used to end the scan silently, #158).
+    while i < input.len() {
         let b = input[i];
         if b.is_ascii_whitespace() {
             i += 1;

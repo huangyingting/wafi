@@ -11,14 +11,75 @@ use crate::error::{Error, Result};
 use crate::libinjection;
 use wafi_semantic::{Config, Engine, Language, LanguageSet, Tier};
 
-/// Parse an optional `[low|medium|high]` tier argument for a single-language
-/// semantic operator.
-fn parse_tier_arg(op_name: &str, argument: &str) -> Result<Tier> {
-    match argument.trim() {
-        "" => Ok(Tier::Medium),
-        other => Tier::parse(other).ok_or_else(|| Error::Config {
-            message: format!("invalid @{op_name} tier '{other}': expected low, medium or high"),
+/// Parse the arguments of a single-language semantic operator:
+/// `[low|medium|high] [incomplete=pass|match]` (tier `medium` when absent).
+fn parse_single_args(op_name: &str, argument: &str) -> Result<(Tier, bool)> {
+    let mut tier = Tier::Medium;
+    let mut match_incomplete = false;
+    for token in argument.split_whitespace() {
+        if let Some(policy) = token.strip_prefix("incomplete=") {
+            match_incomplete = parse_incomplete_policy(op_name, policy)?;
+        } else {
+            tier = Tier::parse(token).ok_or_else(|| Error::Config {
+                message: format!("invalid @{op_name} tier '{token}': expected low, medium or high"),
+            })?;
+        }
+    }
+    Ok((tier, match_incomplete))
+}
+
+/// `incomplete=pass` (false) or `incomplete=match` (true).
+fn parse_incomplete_policy(op_name: &str, policy: &str) -> Result<bool> {
+    match policy.to_ascii_lowercase().as_str() {
+        "pass" => Ok(false),
+        "match" => Ok(true),
+        _ => Err(Error::Config {
+            message: format!(
+                "invalid @{op_name} incomplete policy '{policy}': expected pass or match"
+            ),
         }),
+    }
+}
+
+/// The match for an inspection that found nothing but hit a budget (#158).
+fn incomplete_match(inc: &wafi_semantic::IncompleteInspection) -> OperatorResult {
+    OperatorResult::matched_with_captures(
+        "semantic.incomplete".to_string(),
+        vec![
+            inc.language.map(Language::as_str).unwrap_or("").to_string(),
+            "incomplete".to_string(),
+            String::new(),
+            inc.reason.to_string(),
+            String::new(),
+        ],
+    )
+}
+
+/// One language analyser on `value`: a finding at or above `tier`, else
+/// (under `incomplete=match`) a budget the analyser hit.
+fn single_language(
+    language: Language,
+    tier: Tier,
+    match_incomplete: bool,
+    value: &str,
+) -> OperatorResult {
+    let bytes = crate::bytes::request_bytes(value);
+    let profile = wafi_semantic::profile::ByteProfile::of(&bytes);
+    let outcome = wafi_semantic::analyser(language).inspect_with_profile(&bytes, &profile);
+    match outcome.finding {
+        Some(finding) if finding.tier >= tier => OperatorResult::matched_with_captures(
+            finding.construct.to_string(),
+            vec![
+                language.as_str().to_string(),
+                finding.tier.as_str().to_string(),
+                String::new(),
+                snippet_from(&bytes, finding.span),
+            ],
+        ),
+        _ => match outcome.incomplete {
+            Some(inc) if match_incomplete => incomplete_match(&inc),
+            _ => OperatorResult::no_match(),
+        },
     }
 }
 
@@ -26,13 +87,16 @@ fn parse_tier_arg(op_name: &str, argument: &str) -> Result<Tier> {
 /// finding at or above the argument's risk tier (`medium` when empty).
 pub struct DetectSqli2Operator {
     tier: Tier,
+    match_incomplete: bool,
 }
 
 impl DetectSqli2Operator {
-    /// `argument` is `low`, `medium`, `high` or empty.
+    /// `argument` is `[low|medium|high] [incomplete=pass|match]`.
     pub fn new(argument: &str) -> Result<Self> {
+        let (tier, match_incomplete) = parse_single_args("detectSQLi2", argument)?;
         Ok(Self {
-            tier: parse_tier_arg("detectSQLi2", argument)?,
+            tier,
+            match_incomplete,
         })
     }
 }
@@ -77,19 +141,7 @@ fn format_lang_set(set: LanguageSet) -> String {
 
 impl Operator for DetectSqli2Operator {
     fn execute(&self, value: &str) -> OperatorResult {
-        let bytes = crate::bytes::request_bytes(value);
-        match wafi_semantic::sql::detect(&bytes) {
-            Some(finding) if finding.tier >= self.tier => OperatorResult::matched_with_captures(
-                finding.construct.to_string(),
-                vec![
-                    Language::Sql.as_str().to_string(),
-                    finding.tier.as_str().to_string(),
-                    String::new(),
-                    snippet_from(&bytes, finding.span),
-                ],
-            ),
-            _ => OperatorResult::no_match(),
-        }
+        single_language(Language::Sql, self.tier, self.match_incomplete, value)
     }
 
     fn name(&self) -> &'static str {
@@ -109,34 +161,26 @@ pub struct SemanticLanguageOperator {
     language: Language,
     op_name: &'static str,
     tier: Tier,
+    match_incomplete: bool,
 }
 
 impl SemanticLanguageOperator {
-    /// Create a single-language semantic operator with an optional tier argument.
+    /// Create a single-language semantic operator; `argument` is
+    /// `[low|medium|high] [incomplete=pass|match]`.
     pub fn new(language: Language, op_name: &'static str, argument: &str) -> Result<Self> {
+        let (tier, match_incomplete) = parse_single_args(op_name, argument)?;
         Ok(Self {
             language,
             op_name,
-            tier: parse_tier_arg(op_name, argument)?,
+            tier,
+            match_incomplete,
         })
     }
 }
 
 impl Operator for SemanticLanguageOperator {
     fn execute(&self, value: &str) -> OperatorResult {
-        let bytes = crate::bytes::request_bytes(value);
-        match wafi_semantic::analyser(self.language).detect(&bytes) {
-            Some(finding) if finding.tier >= self.tier => OperatorResult::matched_with_captures(
-                finding.construct.to_string(),
-                vec![
-                    self.language.as_str().to_string(),
-                    finding.tier.as_str().to_string(),
-                    String::new(),
-                    snippet_from(&bytes, finding.span),
-                ],
-            ),
-            _ => OperatorResult::no_match(),
-        }
+        single_language(self.language, self.tier, self.match_incomplete, value)
     }
 
     fn name(&self) -> &'static str {
@@ -154,6 +198,9 @@ impl Operator for SemanticLanguageOperator {
 /// - `low` | `medium` | `high` (or `tier=…`): minimum tier (default: `medium`)
 /// - `decode` | `nodecode`: enable/disable bounded multi-layer decoding (default: off)
 /// - `fail_open_budget`: ignore `*.over_budget` findings (default: fail-closed)
+/// - `incomplete=pass` | `incomplete=match`: what a value whose inspection hit a
+///   budget (`InspectionReport::incomplete`, #158) and produced no finding does;
+///   `match` matches it as `semantic.incomplete` (default: `pass`)
 /// - `oast=d1,d2,…`: additional SSRF OAST callback domains
 /// - `langs=sql,xss,!deser,…` (or bare language names): restrict inspected languages
 ///   (default: all 13). Legacy umbrella names (`nosql`, `lookup`, `xml`, `template`)
@@ -169,6 +216,7 @@ impl Operator for SemanticLanguageOperator {
 /// - `TX.5`: secondary languages matching at the same tier (comma-separated, if any)
 pub struct DetectSemanticOperator {
     engine: Engine,
+    match_incomplete: bool,
 }
 
 impl DetectSemanticOperator {
@@ -178,6 +226,7 @@ impl DetectSemanticOperator {
         let mut config = Config::default();
         let mut explicit_langs: Option<LanguageSet> = None;
         let mut excluded_langs = LanguageSet::EMPTY;
+        let mut match_incomplete = false;
 
         for token in argument.split_whitespace() {
             if let Some(tier) = Tier::parse(token) {
@@ -194,6 +243,8 @@ impl DetectSemanticOperator {
                 config.decode = None;
             } else if token.eq_ignore_ascii_case("fail_open_budget") {
                 config.fail_closed_over_budget = false;
+            } else if let Some(policy) = token.strip_prefix("incomplete=") {
+                match_incomplete = parse_incomplete_policy("detectSemantic", policy)?;
             } else if let Some(domains) = token.strip_prefix("oast=") {
                 config = config.with_ssrf_oast_domains(domains.split(','));
             } else if let Some(list) = token.strip_prefix("langs=") {
@@ -250,6 +301,7 @@ impl DetectSemanticOperator {
 
         Ok(Self {
             engine: Engine::new(config),
+            match_incomplete,
         })
     }
 }
@@ -269,12 +321,15 @@ impl Operator for DetectSemanticOperator {
                     format_lang_set(detailed.also_matched),
                 ],
             ),
-            None => OperatorResult::no_match(),
+            None => match report.incomplete.first() {
+                Some(inc) if self.match_incomplete => incomplete_match(inc),
+                _ => OperatorResult::no_match(),
+            },
         }
     }
 
     fn execute_for_rule(&self, value: &str, negated: bool) -> OperatorResult {
-        if negated {
+        if negated && !self.match_incomplete {
             let bytes = crate::bytes::request_bytes(value);
             return match self.engine.detect(&bytes) {
                 Some(detailed) => OperatorResult::matched(detailed.finding.construct.to_string()),
@@ -457,5 +512,38 @@ mod tests {
                 assert!(!DetectXssOperator.execute(&with(template, byte)).matched);
             }
         }
+    }
+
+    /// #158: a value whose inspection hit a budget and found nothing passes by
+    /// default and matches as `semantic.incomplete` under `incomplete=match`.
+    #[test]
+    fn detect_semantic_incomplete_policy() {
+        let enc = |s: &[u8]| s.iter().map(|b| format!("%{b:02x}")).collect::<String>();
+        let mut v = b"lorem ipsum".to_vec();
+        for _ in 0..6 {
+            v = enc(&v).into_bytes();
+        }
+        let value = String::from_utf8(v).unwrap();
+        let pass = DetectSemanticOperator::new("medium decode").unwrap();
+        assert!(!pass.execute(&value).matched);
+        let strict = DetectSemanticOperator::new("medium decode incomplete=match").unwrap();
+        let result = strict.execute(&value);
+        assert!(result.matched);
+        assert_eq!(result.matched_value.as_deref(), Some("semantic.incomplete"));
+        assert!(strict.execute_for_rule(&value, true).matched);
+        assert!(!strict.execute("hello world").matched);
+        assert!(DetectSemanticOperator::new("incomplete=maybe").is_err());
+
+        // The single-language operators take the same policy.
+        let json = format!("{}{{\"$where\":\"sleep(1000)\"}}", "a ".repeat(70_000));
+        let middle = format!("{json}{}", " b".repeat(70_000));
+        let nosql =
+            |arg: &str| SemanticLanguageOperator::new(Language::NoSql, "detectNoSQL", arg).unwrap();
+        assert!(nosql("").execute(&json).matched);
+        assert!(!nosql("high").execute(&middle).matched);
+        let result = nosql("high incomplete=match").execute(&middle);
+        assert_eq!(result.matched_value.as_deref(), Some("semantic.incomplete"));
+        assert!(DetectSqli2Operator::new("medium incomplete=match").is_ok());
+        assert!(DetectSqli2Operator::new("incomplete=no").is_err());
     }
 }

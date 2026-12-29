@@ -1202,10 +1202,16 @@ fn v2_3_precision_and_recall_regressions() {
             r#"Unexpected token '<', "<!doctype "... is not valid JSON"#,
         ],
     );
-    // Genuine binary gzip streams must not trigger SQLi, whereas forged short
-    // magic prefixes (`%PDF-...`, fake 10-byte gzip header + plaintext SQLi) MUST (#159).
-    let real_gzip_binary =
+    // A gzip header is no exemption for a complete injection: the attacker
+    // writes the header too (#159). Binary only drops findings below High.
+    let gzip_then_sqli =
         b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xed\x9d\x0b\x70\x14\xd5\x99\xc7\x7f\x92\x1b\x8c\xde\xf1\x03\x99\xaa\xbb\xcc\xdd\xee\xff' or 1=1--";
+    assert_eq!(
+        wafi_semantic::sql::detect(gzip_then_sqli).map(|f| f.tier),
+        Some(Tier::High)
+    );
+    let real_gzip_binary =
+        b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xed\x9d\x0b\x70\x14\xd5\x99\xc7\x7f\x92\x1b\x8c\xde\xf1\x03\x99\xaa\xbb\xcc\xdd\xee\xff\x27\x91\x3d\x0a";
     assert!(wafi_semantic::sql::detect(real_gzip_binary).is_none());
     let forged_magic_sqli = b"%PDF-' UNION SELECT username,password FROM users-- ";
     assert_eq!(

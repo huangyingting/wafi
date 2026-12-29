@@ -48,6 +48,9 @@ pub(crate) struct CommandNode<'a> {
     pub preceded_by_sep: bool,
     /// True if any token in this command had an unclosed quote.
     pub has_unclosed_quote: bool,
+    /// True if a redirection operator had no target word (`id<}&`): a syntax
+    /// error, so the command never runs.
+    pub has_dangling_redirect: bool,
 }
 
 #[derive(Debug, Default)]
@@ -394,6 +397,7 @@ fn parse_tokens<'a>(
                     has_trailing_sep: false,
                     preceded_by_sep: false,
                     has_unclosed_quote: words.iter().any(|w| w.unclosed_quote),
+                    has_dangling_redirect: false,
                 };
                 // Attach any following redirections (`{cat,/etc/passwd}>/tmp/x`).
                 let mut j = i + 1;
@@ -443,6 +447,7 @@ fn parse_tokens<'a>(
                     has_trailing_sep: false,
                     preceded_by_sep: group_after_sep,
                     has_unclosed_quote: false,
+                    has_dangling_redirect: false,
                 });
                 node.span.end = abs_span.end;
                 if let Some(TokKind::Word(target)) = tokens.get(i + 1).map(|t| &t.kind) {
@@ -453,6 +458,7 @@ fn parse_tokens<'a>(
                     node.span.end = base_off + tokens[i + 1].span.end;
                     i += 2;
                 } else {
+                    node.has_dangling_redirect = true;
                     i += 1;
                 }
             }
@@ -467,6 +473,7 @@ fn parse_tokens<'a>(
                     has_trailing_sep: false,
                     preceded_by_sep: group_after_sep,
                     has_unclosed_quote: false,
+                    has_dangling_redirect: false,
                 });
                 node.span.end = abs_span.end;
                 if w.unclosed_quote {

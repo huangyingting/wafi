@@ -2,7 +2,7 @@
 //! attribute tokenizer paired with a bounded JavaScript analyser across HTML
 //! text, attribute-breakout, URL-attribute, and script-body contexts.
 
-use crate::profile::{ByteClass, ByteProfile, head_tail_slices, is_verified_binary};
+use crate::profile::{ByteClass, ByteProfile, binary_policy, head_tail_slices, is_verified_binary};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -1498,9 +1498,19 @@ fn scan_js_breakout(
     best: &mut Option<Finding>,
     over_budget: &mut bool,
 ) {
-    if is_verified_binary(input, profile) {
-        return;
+    let mut found = None;
+    scan_js_breakout_text(input, profile, &mut found, over_budget);
+    if let Some(f) = binary_policy(found, is_verified_binary(input, profile)) {
+        update_best(best, f);
     }
+}
+
+fn scan_js_breakout_text(
+    input: &[u8],
+    profile: &ByteProfile,
+    best: &mut Option<Finding>,
+    over_budget: &mut bool,
+) {
     for (quote, cls, ctx) in [
         (b'\'', ByteClass::SingleQuote, "js_single"),
         (b'"', ByteClass::DoubleQuote, "js_double"),
@@ -1800,26 +1810,41 @@ fn scan_js_breakout(
     }
 
     // 3. Null-byte smuggled JS sink (`/%00alert(1)`, `/%00document.location=1`).
-    if profile.has(ByteClass::Nul)
-        && let Some(nul_pos) = input.iter().position(|&b| b == 0)
-    {
-        let after = &input[nul_pos + 1..];
-        let end = after
-            .iter()
-            .position(|&b| matches!(b, b'/' | b'\r' | b'\n'))
-            .unwrap_or(after.len())
-            .min(256);
-        let cand = &after[..end];
-        if !cand.is_empty() && crate::js::analyze_breakout(cand, None).is_breakout_executable() {
-            update_best(
-                best,
-                Finding {
-                    tier: Tier::High,
-                    construct: "xss.js_breakout",
-                    context: "js_nul",
-                    span: nul_pos..nul_pos + 1 + end,
-                },
-            );
+    // Every run of NULs is a candidate, not only the first: a NUL anywhere in
+    // front (a file header) must not hide a later one (#158). The candidates
+    // stop at the next NUL, so they are disjoint and the pass stays linear.
+    if profile.has(ByteClass::Nul) {
+        let mut k = 0usize;
+        while let Some(off) = input[k..].iter().position(|&b| b == 0) {
+            let nul_pos = k + off;
+            let mut start = nul_pos;
+            while start < input.len() && input[start] == 0 {
+                start += 1;
+            }
+            let after = &input[start..];
+            let end = after
+                .iter()
+                .position(|&b| matches!(b, b'/' | b'\r' | b'\n' | 0))
+                .unwrap_or(after.len())
+                .min(256);
+            let cand = &after[..end];
+            if !cand.is_empty() && crate::js::analyze_breakout(cand, None).is_breakout_executable()
+            {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::High,
+                        construct: "xss.js_breakout",
+                        context: "js_nul",
+                        span: start - 1..start + end,
+                    },
+                );
+                return;
+            }
+            k = start + end;
+            if k >= input.len() {
+                break;
+            }
         }
     }
 }

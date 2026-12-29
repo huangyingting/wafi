@@ -498,7 +498,11 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
                 let is_noisy = has_local_telemetry_noise(slice, span.clone());
                 // Reject random unknown-attribute single-item collisions sandwiched inside
                 // encrypted telemetry symbol soup on both sides (`)(M=nB*sSzj+NVX3bmj)`).
-                if is_noisy && stats.bool_ops == 0 && stats.known_attr_items == 0 {
+                if is_noisy
+                    && tier != Tier::High
+                    && stats.bool_ops == 0
+                    && stats.known_attr_items == 0
+                {
                     if pos > i {
                         i = pos;
                         continue;

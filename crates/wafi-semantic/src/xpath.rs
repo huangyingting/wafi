@@ -106,6 +106,101 @@ fn is_xpath_descendant_at(slice: &[u8], idx: usize) -> bool {
     true
 }
 
+/// Whether the union operand at `start` (a `/`) is a well-formed XPath
+/// location path (`//name`, `/*`, `//a/b[...]`, `//text()`) that ends where an
+/// injected union can end: the end of the value, another `|`, a quote that
+/// re-opens the host string, or a following `and` / `or`. Random telemetry
+/// symbol soup (`|//W]((4&1k`, `|/*[T]<g`) fails it by structure, so no noise
+/// exemption is needed (#159).
+fn union_operand_is_location_path(slice: &[u8], start: usize) -> bool {
+    const MAX_PREDICATE: usize = 256;
+    let len = slice.len();
+    let mut k = start;
+    let mut steps = 0usize;
+    while slice.get(k) == Some(&b'/') {
+        k += 1;
+        if slice.get(k) == Some(&b'/') {
+            k += 1;
+        }
+        if slice.get(k) == Some(&b'@') {
+            k += 1;
+        }
+        match slice.get(k) {
+            Some(b'*') => k += 1,
+            Some(&c) if c.is_ascii_alphabetic() || c == b'_' => {
+                while k < len
+                    && (slice[k].is_ascii_alphanumeric()
+                        || matches!(slice[k], b'_' | b'-' | b'.' | b':'))
+                {
+                    k += 1;
+                }
+                if slice[k..].starts_with(b"()") {
+                    k += 2;
+                }
+            }
+            Some(b'.') => {
+                k += 1;
+                if slice.get(k) == Some(&b'.') {
+                    k += 1;
+                }
+            }
+            _ => return false,
+        }
+        steps += 1;
+        while slice.get(k) == Some(&b'[') {
+            let limit = (k + MAX_PREDICATE).min(len);
+            let mut depth = 0usize;
+            let mut quote: Option<u8> = None;
+            loop {
+                if k >= limit {
+                    // A predicate left open at the end of the value re-opens
+                    // the host's own (`| //a['`); one cut off by the bound does not.
+                    return k == len;
+                }
+                let b = slice[k];
+                k += 1;
+                match quote {
+                    Some(q) if b == q => quote = None,
+                    Some(_) => {}
+                    None => match b {
+                        b'\'' | b'"' => quote = Some(b),
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        b'\r' | b'\n' => return false,
+                        _ => {}
+                    },
+                }
+            }
+        }
+    }
+    if steps == 0 {
+        return false;
+    }
+    let mut m = k;
+    while m < len && matches!(slice[m], b' ' | b'\t') {
+        m += 1;
+    }
+    match slice.get(m) {
+        None | Some(b'|' | b'\'' | b'"') => true,
+        Some(_) if m > k => {
+            let rest = &slice[m..];
+            [&b"or"[..], b"and"].iter().any(|kw| {
+                rest.len() >= kw.len()
+                    && rest[..kw.len()].eq_ignore_ascii_case(kw)
+                    && rest
+                        .get(kw.len())
+                        .is_none_or(|&c| !c.is_ascii_alphanumeric() && c != b'_')
+            })
+        }
+        Some(_) => false,
+    }
+}
+
 /// Check whether `slice` is a standalone, well-formed XPath selector expression
 /// (starts directly with `/` or `//`, balanced brackets/parens/quotes, no breakout).
 fn looks_like_standalone_xpath(slice: &[u8]) -> bool {
@@ -212,24 +307,22 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
                     j += 1;
                 }
                 if j + 1 < slice.len() && slice[j] == b'/' {
-                    let is_xpath_path = is_xpath_descendant_at(slice, j)
+                    let is_xpath_path = (is_xpath_descendant_at(slice, j)
                         || (slice[j + 1] == b'*'
                             && slice.get(j + 2).is_none_or(|&c| {
                                 matches!(c, b'/' | b'[' | b'|' | b' ' | b'\t' | b'\'' | b'"')
-                            }));
+                            })))
+                        && union_operand_is_location_path(slice, j);
                     if is_xpath_path {
                         let span = i..(j + 2).min(slice.len());
-                        // Reject 3-byte `|//` / `|/*` collisions sandwiched inside encrypted
-                        // telemetry symbol soup on BOTH sides (never triggered by prepending
-                        // or appending noise to a real XPath payload, #159).
-                        if !has_local_telemetry_noise(slice, span.clone()) {
-                            return Some(Finding {
-                                tier: Tier::High,
-                                construct: "xpath.injection",
-                                context: "xpath",
-                                span,
-                            });
-                        }
+                        // Structure, not surrounding noise, decides: the attacker
+                        // writes both sides of the `|` (#159).
+                        return Some(Finding {
+                            tier: Tier::High,
+                            construct: "xpath.injection",
+                            context: "xpath",
+                            span,
+                        });
                     }
                 }
             }

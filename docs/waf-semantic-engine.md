@@ -37,7 +37,7 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
   - Phase 2: `xss` (`@detectXSS2`: HTML5 tokenizer with monotonic O(N) caches, Alpine/htmx/Vue/Angular directives, `<noscript>`/`<svg><style>` mXSS, shared ECMAScript parser `js.rs` with tail-window budget coverage), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell / argument injection)
   - Phase 3: `template` (`@detectSSTI`: Jinja2/Twig/Freemarker/ERB/Velocity/Thymeleaf/Smarty/Razor/Handlebars/HFS/XWiki/Jelly/Pug), `nosql` (`@detectNoSQL`: MongoDB JSON/JS/`$where` + Redis RESP/inline/Lua), `ssrf` (`@detectSSRF`: WHATWG slash/IP spellings, K8s internal services, cloud metadata, OAST, strict per-directive W3C CSP check), `xml` (`@detectXXE`: XXE/DTD/XInclude/XSLT/Billion Laughs + W3C/Apple plist DTD allowlist)
   - Phase 4 (#164): `deser` (`@detectDeser`: Java `rO0ABX`/raw/hex with `Low` unknown-stream clue, Fastjson/Jackson `@type` & arrays, XStream/`XMLDecoder`, PHP `serialize`, Python `pickle`, .NET `$type`/`BinaryFormatter`, Ruby `Marshal`/YAML, `node-serialize`, YAML alias bombs, Prototype Pollution), `ldap` (`@detectLDAP`: RFC 4515/4526 filters + standalone distinction), `xpath` (`@detectXPath`: XPath 1.0/2.0 breakouts vs standalone queries), `code` (`@detectCode`: PHP/Python/Node.js/Java/Ruby code exec, JSP/ASP.NET & SSI directives)
-- **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [fail_open_budget] [oast=...] [langs=...]`)**:
+- **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [fail_open_budget] [incomplete=pass|match] [oast=...] [langs=...]`)**:
   orchestrates bounded decoding, single-pass `ByteProfile` reuse, containment-first
   attribution (`DETECT_ORDER`), `InspectionReport` (`best`, `findings`, `incomplete`),
   transitional legacy `langs=` expansion with `!lang` exclusion, surface/RFC-header-aware
@@ -226,7 +226,9 @@ value ─▶ 1 decode ─▶ 2 guess ─▶ 3 analyse (per language) ─▶ 4 ju
   any value the engine extracts.
 - **Bounded.** Lexers are linear. Parsers are iterative or depth-limited
   (tested on a 2 MiB stack), with a per-value budget of tokens and time;
-  over budget is a finding of its own (fail-closed, configurable). Each
+  over budget is never a silent pass: it is reported as incomplete
+  inspection, and where configured as a finding of its own (fail-closed;
+  "Budgets and exemptions" below). Each
   analyser has a fuzz target and a "grows linearly" test.
 - **Cheap when benign.** The guess stage and the engine's per-value cache
   keep the cost of benign traffic within a few percent of a WAF request.
@@ -235,6 +237,85 @@ value ─▶ 1 decode ─▶ 2 guess ─▶ 3 analyse (per language) ─▶ 4 ju
 - **General.** Grammars come from the languages' specifications and
   documented dialect quirks, never from one test set's payloads (AGENTS.md
   §2). The test sets measure; they do not define the rules.
+
+### Budgets and exemptions (#158, #159)
+
+Two rules, each with an invariant test in `tests/p0_invariants.rs` and the
+`semantic_detect` fuzz target:
+
+- **No budget ends silently.** Every cap (tokens, strings, URLs, decode
+  variants, scan windows, the engine's `max_work_bytes`, HPP groups, the
+  `key=value` pair check) either still inspects the rest (head + tail
+  windows, linear rescans) or adds an `IncompleteInspection` to the
+  report. A cap whose loop is linear anyway is removed instead (the
+  JSON-query token cap in `nosql`, the 64-string cap of the shell JSON
+  scan). A decision taken on a share of the whole value is one padding
+  controls, so it is taken per segment instead: UTF-16/UTF-32
+  NUL-interleaved text is decoded wherever a run of it is, not when NULs
+  make up 40% of the value. Likewise a check of only the first occurrence
+  is a budget of one: the XSS NUL-smuggled sink (`/%00alert(1)`) now tries
+  every NUL run, so a NUL in a file header in front cannot hide it.
+  Invariant: any length of harmless padding in
+  front of a detected sample leaves it detected or reported incomplete
+  (19 samples x 15 paddings x 16 lengths, 0 to 262 KB).
+- **An exemption may demote, never drop `High`.** An attacker writes every
+  byte an exemption looks at: a structurally valid PNG/PDF/ZIP/GZIP/JPEG
+  header, control bytes, telemetry symbol soup on both sides of the
+  payload, an extra "ciphertext" shell argument. So `is_verified_binary`
+  (`binary_policy`) and `has_local_telemetry_noise` only drop or demote
+  findings below `High`; a ciphertext argument is ignored as evidence
+  rather than vetoing the command. Transport headers (`detect_field`) skip
+  a language only when the value parses completely in the header's own
+  RFC grammar (media-range, language-range, token lists, directives,
+  without quoted strings); `Accept: 1 UNION SELECT ...` does not parse and
+  is inspected with every language. Invariant: 12 `High` samples behind 16
+  forged headers, control-byte, noise and CSP wrappers stay detected.
+
+`@detectSemantic` and the single-language operators (`@detectSQLi2`,
+`@detectXSS2`, ..., which take `[low|medium|high] [incomplete=pass|match]`)
+report a value with no finding and an incomplete inspection as no match by
+default (`incomplete=pass`); `incomplete=match` matches it as
+`semantic.incomplete` (`TX.1` language, `TX.2` `incomplete`, `TX.4`
+reason). Pass is the default because of how often normal traffic is
+incomplete (requests with at least one notice, after these changes):
+Dev `benign_hard` 1.40% (1.33% with no Medium finding; 0.016% of
+fields), Dev `benign_full` 0.81% (0.78%; 0.015% of fields), Dev
+`attacks_in_scope` 5.85% (almost all `decode_budget`). On `benign_hard`,
+by field: the `xpath`/`ldap` 16 KiB windows (4,462 / 3,539), the
+`nosql`/`ssrf`/`path`/`sql`/`xss`/`template`/`code`/`deser`/`lookup`
+128 KiB windows (about 1,000 each), `decode_budget` (2,094),
+`url_probe_budget` (1,982), `lookup:eval_budget` (1,919). Before, the
+shell's 64-string JSON cap added 4,086 `shell_budget` notices (now 8)
+and the rate was 1.75%. Log them with a `pass,log` rule using
+`incomplete=match`; block on them only where large values are not
+expected.
+
+Effect on Dev (`semantic_eval` with decode, Medium+ per request,
+2026-12-29, v2.5 `01deda4` -> this change):
+
+| Slice | Before | After |
+| --- | ---: | ---: |
+| `attacks_in_scope` (176,660) | 151,612 (85.82%) | 151,613 (85.82%): none lost, 1 gained |
+| `benign_hard` (272,340) | 472 (0.173%) | 463 (0.170%): 6 new, 15 gone |
+| `benign_full` (876,585) | 1,697 (0.194%) | 1,686 (0.192%): 7 new, 18 gone |
+
+Dropping the noise exemptions first raised `benign_hard` to 493: Akamai
+`sensor_data` symbol soup, now told apart by structure. An XPath union
+operand must be a well-formed location path that ends where an injected
+union can end (`|//W]((4&` is not one). A shell command whose input is
+redirected from no file (`id<YVw&`) or that has a redirection with no
+target (`(id<}&`, a syntax error) never starts. A `}` glued to a command
+word does not end the word (`zsh}fnS?`). What remains new: two prose
+commands whose only non-ASCII argument used to veto them (`| make my
+book® service`), two LDAP and two redirection hits in symbol soup, one
+decoded backtick `id`.
+
+CPU (callgrind instructions, whole evaluator including request parsing,
+1 thread): `benign_hard` 2,000 requests -0.22% (528.5 M -> 527.3 M),
+`attacks_in_scope` 3,000 requests -0.45% (689.2 M -> 686.1 M). A verified-binary value now runs the shell analyser (its
+`High` findings count): about +0.23 G instructions per 100 KiB random
+binary value, on top of about 1 G it already cost (`deser` 0.7 G of
+that, a #157-class follow-up).
 
 ## How it is measured
 

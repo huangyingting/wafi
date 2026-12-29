@@ -136,55 +136,114 @@ pub struct RequestVerdict {
     pub incomplete: Vec<IncompleteInspection>,
 }
 
-/// Verify whether a transport header value strictly conforms to its RFC token
-/// grammar (#159, #112). Only values that conform to their own header syntax
-/// skip noisy languages; any malformed or injected header (e.g.
-/// `Accept-Language: ' UNION SELECT ...`) is inspected with ALL enabled languages.
+/// A token from the subset of RFC 9110 `tchar` real transport headers use
+/// (no quotes, backticks, `$`, `%`, `&`, `|`, which carry other languages).
+fn is_plain_token(t: &[u8]) -> bool {
+    !t.is_empty()
+        && t.len() <= 64
+        && t.iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'+' | b'*'))
+}
+
+/// `type/subtype` or `*/*` (RFC 9110 media-range without parameters).
+fn is_media_range(t: &[u8]) -> bool {
+    let Some(slash) = t.iter().position(|&b| b == b'/') else {
+        return false;
+    };
+    is_plain_token(&t[..slash])
+        && is_plain_token(&t[slash + 1..])
+        && !t[slash + 1..].contains(&b'/')
+}
+
+/// RFC 4647 language-range: `*` or `1*8ALPHA *("-" 1*8alphanum)`.
+fn is_language_range(t: &[u8]) -> bool {
+    if t == b"*" {
+        return true;
+    }
+    let mut first = true;
+    for sub in t.split(|&b| b == b'-') {
+        let ok = (1..=8).contains(&sub.len())
+            && if first {
+                sub.iter().all(u8::is_ascii_alphabetic)
+            } else {
+                sub.iter().all(u8::is_ascii_alphanumeric)
+            };
+        if !ok {
+            return false;
+        }
+        first = false;
+    }
+    true
+}
+
+/// `token [ "=" token ]` (a Cache-Control or Pragma directive without quoted strings).
+fn is_directive(t: &[u8]) -> bool {
+    match t.iter().position(|&b| b == b'=') {
+        Some(eq) => is_plain_token(&t[..eq]) && is_plain_token(&t[eq + 1..]),
+        None => is_plain_token(t),
+    }
+}
+
+/// A `,`-separated list whose elements are `head *( OWS ";" OWS token "=" token )`.
+fn list_conforms(value: &[u8], max_len: usize, head: fn(&[u8]) -> bool, params: bool) -> bool {
+    if value.len() > max_len {
+        return false;
+    }
+    for element in value.split(|&b| b == b',') {
+        let mut parts = element.split(|&b| b == b';');
+        let first = parts.next().unwrap_or_default().trim_ascii();
+        if !head(first) {
+            return false;
+        }
+        for param in parts {
+            if !params {
+                return false;
+            }
+            let param = param.trim_ascii();
+            let Some(eq) = param.iter().position(|&b| b == b'=') else {
+                return false;
+            };
+            if !is_plain_token(&param[..eq]) || !is_plain_token(&param[eq + 1..]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether a transport header value parses in its own RFC grammar (#159, #112).
+/// Only a value that parses completely skips the languages its grammar cannot
+/// carry; any other value (`Accept-Language: ' UNION SELECT ...`,
+/// `Accept: 1 UNION SELECT ...`, a quoted parameter) is inspected with every
+/// enabled language. The header's name alone never turns a language off.
 fn transport_header_conforms_to_rfc(name: &str, value: &[u8]) -> bool {
     if value.is_empty() {
         return true;
     }
-    if name.eq_ignore_ascii_case("accept")
-        || name.eq_ignore_ascii_case("accept-encoding")
-        || name.eq_ignore_ascii_case("accept-language")
-        || name.eq_ignore_ascii_case("te")
-    {
-        return value.len() <= 512
-            && value.iter().all(|&b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(
-                        b,
-                        b' ' | b'\t' | b',' | b';' | b'=' | b'/' | b'.' | b'*' | b'+' | b'-'
-                    )
-            });
+    let is = |n: &str| name.eq_ignore_ascii_case(n);
+    if is("accept") {
+        list_conforms(value, 512, is_media_range, true)
+    } else if is("accept-language") {
+        list_conforms(value, 512, is_language_range, true)
+    } else if is("accept-encoding") || is("te") {
+        list_conforms(value, 512, is_plain_token, true)
+    } else if is("connection") {
+        list_conforms(value, 256, is_plain_token, false)
+    } else if is("cache-control") || is("pragma") {
+        list_conforms(value, 256, is_directive, false)
+    } else if is("sec-fetch-mode") || is("sec-fetch-site") || is("sec-fetch-dest") {
+        is_plain_token(value)
+    } else if is("sec-fetch-user") {
+        value == b"?1" || value == b"?0"
+    } else if is("upgrade-insecure-requests") || is("dnt") {
+        value == b"1" || value == b"0"
+    } else if is("content-type") {
+        value.len() <= 256
+            && !value.contains(&b',')
+            && list_conforms(value, 256, is_media_range, true)
+    } else {
+        false
     }
-    if name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("cache-control")
-        || name.eq_ignore_ascii_case("pragma")
-        || name.eq_ignore_ascii_case("sec-fetch-mode")
-        || name.eq_ignore_ascii_case("sec-fetch-site")
-        || name.eq_ignore_ascii_case("sec-fetch-dest")
-        || name.eq_ignore_ascii_case("sec-fetch-user")
-        || name.eq_ignore_ascii_case("upgrade-insecure-requests")
-        || name.eq_ignore_ascii_case("dnt")
-    {
-        return value.len() <= 256
-            && value.iter().all(|&b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(b, b' ' | b'\t' | b',' | b';' | b'=' | b'-' | b'?')
-            });
-    }
-    if name.eq_ignore_ascii_case("content-type") {
-        return value.len() <= 256
-            && value.iter().all(|&b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(
-                        b,
-                        b' ' | b'\t' | b'/' | b';' | b'=' | b'.' | b'+' | b'-' | b'_' | b'"'
-                    )
-            });
-    }
-    false
 }
 
 /// Compute the effective language bitset for a given [`FieldContext`] and raw `value`.
@@ -330,8 +389,10 @@ pub(crate) fn inspect_field(
         && key_has_structural_syntax(name.as_bytes())
     {
         let nb = name.as_bytes();
-        if let Some(kf) = engine
-            .detect_with_languages(nb, langs)
+        let key_rep = engine.inspect_with_languages(nb, langs);
+        report.incomplete.extend(key_rep.incomplete);
+        if let Some(kf) = key_rep
+            .best
             .and_then(|d| apply_content_kind_policy(d, ctx.content_kind, min_tier))
             && report
                 .best
@@ -348,13 +409,16 @@ pub(crate) fn inspect_field(
                 return report;
             }
         }
-        if !value.is_empty() && nb.len() + 1 + value.len() <= 2048 {
+        // No length cap: a long value must not silently skip the pair check (#158).
+        if !value.is_empty() {
             let mut pair = Vec::with_capacity(nb.len() + 1 + value.len());
             pair.extend_from_slice(nb);
             pair.push(b'=');
             pair.extend_from_slice(value);
-            if let Some(pf) = engine
-                .detect_with_languages(&pair, langs)
+            let pair_rep = engine.inspect_with_languages(&pair, langs);
+            report.incomplete.extend(pair_rep.incomplete);
+            if let Some(pf) = pair_rep
+                .best
                 .and_then(|d| apply_content_kind_policy(d, ctx.content_kind, min_tier))
                 && report
                     .best
@@ -426,7 +490,9 @@ fn assemble_hpp_window(engine: &Engine, values: &[&[u8]]) -> (Option<DetailedFin
 
     let mut hpp_best: Option<DetailedFinding> = None;
     for joined in [&comma_buf, &space_buf, &concat_buf] {
-        if let Some(d) = engine.detect(joined)
+        let rep = engine.inspect(joined);
+        over_bytes |= !rep.is_complete();
+        if let Some(d) = rep.best
             && hpp_best
                 .as_ref()
                 .is_none_or(|cur| d.finding.tier > cur.finding.tier)

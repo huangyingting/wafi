@@ -236,6 +236,18 @@ pub(crate) fn is_verified_binary(input: &[u8], profile: &ByteProfile) -> bool {
     has_non_nul_control_density(head, 20) && has_non_nul_control_density(tail, 20)
 }
 
+/// The exemption a verified binary may claim (#159): its findings below
+/// `High` are dropped, but a `High` finding is kept. Every structure
+/// `is_verified_binary` checks can be written by an attacker in front of a
+/// text payload, so it may lower noise, never hide a complete attack.
+#[inline]
+pub(crate) fn binary_policy(
+    finding: Option<crate::Finding>,
+    is_binary: bool,
+) -> Option<crate::Finding> {
+    finding.filter(|f| !is_binary || f.tier == crate::Tier::High)
+}
+
 #[inline]
 fn has_non_nul_control_density(sample: &[u8], pct: usize) -> bool {
     if sample.is_empty() {
