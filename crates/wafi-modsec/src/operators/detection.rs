@@ -41,10 +41,13 @@ fn parse_incomplete_policy(op_name: &str, policy: &str) -> Result<bool> {
     }
 }
 
-/// The match for an inspection that found nothing but hit a budget (#158).
+/// The match for an inspection that found nothing but hit a budget (#158):
+/// `TX.0` is the reason (`decode_budget`, `scan_bytes_truncated`, ...) and
+/// `TX.2` the tier `incomplete`, so a rule can record it with
+/// `setvar:'tx.semantic_%{TX.2}=%{TX.0}'` (scripts/bench/eval/semantic-rules.conf).
 fn incomplete_match(inc: &wafi_semantic::IncompleteInspection) -> OperatorResult {
     OperatorResult::matched_with_captures(
-        "semantic.incomplete".to_string(),
+        inc.reason.to_string(),
         vec![
             inc.language.map(Language::as_str).unwrap_or("").to_string(),
             "incomplete".to_string(),
@@ -200,7 +203,8 @@ impl Operator for SemanticLanguageOperator {
 /// - `fail_open_budget`: ignore `*.over_budget` findings (default: fail-closed)
 /// - `incomplete=pass` | `incomplete=match`: what a value whose inspection hit a
 ///   budget (`InspectionReport::incomplete`, #158) and produced no finding does;
-///   `match` matches it as `semantic.incomplete` (default: `pass`)
+///   `match` matches it with tier (`TX.2`) `incomplete` and the reason as
+///   `TX.0` (default: `pass`)
 /// - `oast=d1,d2,…`: additional SSRF OAST callback domains
 /// - `langs=sql,xss,!deser,…` (or bare language names): restrict inspected languages
 ///   (default: all 13). Legacy umbrella names (`nosql`, `lookup`, `xml`, `template`)
@@ -515,7 +519,7 @@ mod tests {
     }
 
     /// #158: a value whose inspection hit a budget and found nothing passes by
-    /// default and matches as `semantic.incomplete` under `incomplete=match`.
+    /// default and matches with tier `incomplete` under `incomplete=match`.
     #[test]
     fn detect_semantic_incomplete_policy() {
         let enc = |s: &[u8]| s.iter().map(|b| format!("%{b:02x}")).collect::<String>();
@@ -529,7 +533,11 @@ mod tests {
         let strict = DetectSemanticOperator::new("medium decode incomplete=match").unwrap();
         let result = strict.execute(&value);
         assert!(result.matched);
-        assert_eq!(result.matched_value.as_deref(), Some("semantic.incomplete"));
+        assert_eq!(result.matched_value.as_deref(), Some("decode_budget"));
+        assert_eq!(
+            result.captures.get(1).map(String::as_str),
+            Some("incomplete")
+        );
         assert!(strict.execute_for_rule(&value, true).matched);
         assert!(!strict.execute("hello world").matched);
         assert!(DetectSemanticOperator::new("incomplete=maybe").is_err());
@@ -542,7 +550,10 @@ mod tests {
         assert!(nosql("").execute(&json).matched);
         assert!(!nosql("high").execute(&middle).matched);
         let result = nosql("high incomplete=match").execute(&middle);
-        assert_eq!(result.matched_value.as_deref(), Some("semantic.incomplete"));
+        assert_eq!(
+            result.matched_value.as_deref(),
+            Some("scan_bytes_truncated")
+        );
         assert!(DetectSqli2Operator::new("medium incomplete=match").is_ok());
         assert!(DetectSqli2Operator::new("incomplete=no").is_err());
     }

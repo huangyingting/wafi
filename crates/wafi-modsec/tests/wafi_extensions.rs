@@ -280,6 +280,37 @@ fn semantic_phase_operators_detect_and_capture_constructs() {
     let canonical = include_str!("../../../scripts/bench/eval/semantic-rules.conf");
     assert!(ModSecurity::from_string(canonical).is_ok());
 
+    // The canonical ruleset denies on a finding, and logs and scores an
+    // incomplete inspection without blocking on it alone (#158).
+    let canonical_run = |q: &str| {
+        run(
+            &format!(
+                "{canonical}\nSecRule TX:semantic_incomplete \"@streq decode_budget\" \"id:900,phase:2,pass\"\nSecRule TX:inbound_anomaly_score_pl1 \"@eq 3\" \"id:901,phase:2,pass\""
+            ),
+            Some("application/x-www-form-urlencoded"),
+            q,
+        )
+    };
+    let attack = canonical_run("q=%27+UNION+SELECT+password+FROM+users--+");
+    assert!(
+        has(&attack, "210002") && has(&attack, "210005"),
+        "{attack:?}"
+    );
+    assert!(!has(&attack, "210006"));
+    let mut deep = b"lorem ipsum".to_vec();
+    for _ in 0..7 {
+        deep = deep
+            .iter()
+            .flat_map(|b| format!("%{b:02x}").into_bytes())
+            .collect();
+    }
+    let incomplete = canonical_run(&format!("q={}", String::from_utf8(deep).unwrap()));
+    for id in ["210002", "210006", "900", "901"] {
+        assert!(has(&incomplete, id), "{id} in {incomplete:?}");
+    }
+    assert!(!has(&incomplete, "210005"), "{incomplete:?}");
+    assert!(canonical_run("q=hello+world+2026").is_empty());
+
     // Benign query triggers nothing.
     assert!(matched("q=hello+world+2026").is_empty());
 

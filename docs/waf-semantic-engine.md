@@ -274,9 +274,14 @@ Two rules, each with an invariant test in `tests/p0_invariants.rs` and the
 `@detectSemantic` and the single-language operators (`@detectSQLi2`,
 `@detectXSS2`, ..., which take `[low|medium|high] [incomplete=pass|match]`)
 report a value with no finding and an incomplete inspection as no match by
-default (`incomplete=pass`); `incomplete=match` matches it as
-`semantic.incomplete` (`TX.1` language, `TX.2` `incomplete`, `TX.4`
-reason). Pass is the default because of how often normal traffic is
+default (`incomplete=pass`); `incomplete=match` matches it with `TX.0`
+the reason, `TX.1` the language and `TX.2` `incomplete`. The canonical
+`scripts/bench/eval/semantic-rules.conf` inspects each value once with
+`incomplete=match` and records `setvar:'tx.semantic_%{TX.2}=%{TX.0}'`:
+`tx.semantic_medium`/`tx.semantic_high` deny (210004, 210005), while
+`tx.semantic_incomplete=<reason>` is logged (audit log) and adds a warning
+(3) to `tx.inbound_anomaly_score_pl1` (210006), so it counts with other
+signals and never blocks alone. Pass is the default because of how often normal traffic is
 incomplete (requests with at least one notice, after these changes):
 Dev `benign_hard` 1.40% (1.33% with no Medium finding; 0.016% of
 fields), Dev `benign_full` 0.81% (0.78%; 0.015% of fields), Dev
@@ -286,9 +291,32 @@ by field: the `xpath`/`ldap` 16 KiB windows (4,462 / 3,539), the
 128 KiB windows (about 1,000 each), `decode_budget` (2,094),
 `url_probe_budget` (1,982), `lookup:eval_budget` (1,919). Before, the
 shell's 64-string JSON cap added 4,086 `shell_budget` notices (now 8)
-and the rate was 1.75%. Log them with a `pass,log` rule using
-`incomplete=match`; block on them only where large values are not
-expected.
+and the rate was 1.75%. Per request (Dev, at least one notice of the reason and no Medium
+finding): `benign_full` / `benign_hard` / `attacks_in_scope`
+
+| Reason | `benign_full` | `benign_hard` | `attacks_in_scope` |
+| --- | ---: | ---: | ---: |
+| `decode_budget` | 0.360% | 0.532% | 5.037% |
+| `xpath` 16 KiB window | 0.383% | 0.532% | 0.003% |
+| `ldap` 16 KiB window | 0.328% | 0.420% | 0.002% |
+| `lookup:eval_budget` | 0.256% | 0.309% | 0 |
+| `ssrf:bare_oast_window` | 0.218% | 0.281% | 0 |
+| other 128 KiB windows (each) | 0.04-0.10% | 0.08-0.16% | 0 |
+| `ssrf:url_probe_budget` | 0.035% | 0.096% | 0 |
+| `xss:xss_or_js_budget` | 0.025% | 0.080% | 0 |
+| `sql:embedded_probe_budget` | 0.007% | 0.020% | 0 |
+| `xml` 256 KiB window | 0.0009% | 0.003% | 0 |
+| `path:segment_budget` | 0.0008% | 0.003% | 0 |
+| `shell:shell_budget` | 0.0006% | 0.0007% | 0 |
+| `template:template_budget`, `sql:token_budget` | 0 | 0 | 0 (35 `token_budget`, all with a finding) |
+
+The attack figure for `decode_budget` is not a signal: 9,108 of the
+9,115 attack fields behind it are the same browser `Referer` (a Google
+sign-in URL nested five URL-encodings deep) that WAMM sends with its
+attacks. The structural budgets at the bottom of the table are rare
+enough on normal traffic to match by default, but `incomplete=` is one
+policy for all reasons today; the canonical rules score every reason
+instead (210006).
 
 Effect on Dev (`semantic_eval` with decode, Medium+ per request,
 2026-12-29, v2.5 `01deda4` -> this change):
