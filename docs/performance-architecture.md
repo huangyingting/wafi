@@ -127,7 +127,9 @@ and the modules.
   stage needs the bytes.
 - **kTLS:** only where the NIC offloads TLS (measured as a loss on Azure,
   performance-tuning.md §22).
-- **Memory per idle TLS connection:** 17 KiB against nginx's 15 KiB (#120).
+- **Memory per idle TLS connection:** 17 KiB against nginx's 15 KiB, now
+  8.1–8.6 KiB: TLS on rustls's unbuffered API, buffers given back when idle
+  (#120, 2026-12-29).
 
 ## 7. Order of work
 

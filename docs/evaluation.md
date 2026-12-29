@@ -1027,6 +1027,10 @@ Sets with injections only show recall (R).
 | R5 errors (half the answers 503) | upstream requests a client request (retries) | 1.0 | 1.0 |
 | O2 rule update under load | seconds to effect; failed requests | 2; **0** | 2; 63 |
 
+P5 since: 8.1–8.6 KiB an idle HTTP/1.1 TLS connection at 10k–50k
+connections (nginx 15.0–16.1 on the same rig), after the change of #120
+(2026-12-29, rig 3; docs/performance-tuning.md §23).
+
 Two of these are findings for the gateway, not the harness. At 512
 concurrent clients WaFi resumed 11.8% of TLS sessions where nginx resumed
 99%: WaFi sets no session ticketer, so rustls keeps resumable sessions in its

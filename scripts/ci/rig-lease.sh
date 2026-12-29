@@ -19,7 +19,13 @@ CI=$(cd "$(dirname "$0")" && pwd)
 STATE=${WAFI_CI_STATE:-$HOME/wafi-work/ci} # leases, activity marks, logs (not in the repo)
 mkdir -p "$STATE"
 L=$STATE/leases
-POOL=${RIG_POOL:-7 3 2 4 5 6}
+# The rigs that exist (their resource groups: wafi-bench-sea is rig 2,
+# wafi-bench-sea<n> rig n), unless RIG_POOL names them.
+existing_rigs() {
+  az group list --query "[?starts_with(name, 'wafi-bench-sea')].name" -o tsv 2>/dev/null |
+    sed -n 's/^wafi-bench-sea$/2/p; s/^wafi-bench-sea\([0-9][0-9]*\)$/\1/p' | sort -n | paste -sd' '
+}
+POOL=${RIG_POOL:-$(existing_rigs)}
 REPO=${REPO:-$(cd "$CI/../.." && pwd)}
 mkdir -p "$L"
 now() { date +%s; }

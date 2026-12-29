@@ -117,7 +117,9 @@ details in [evaluation.md](evaluation.md), "Azure Application Gateway WAF"):
 
 **Where WaFi does not lead in this run:**
 - Memory per idle TLS connection: 16.7–17.2 KiB against nginx's 14.9–16.1
-  and HAProxy's 15.4–15.9 (Envoy 21, Caddy 44–48).
+  and HAProxy's 15.4–15.9 (Envoy 21, Caddy 44–48). Since closed: 8.1–8.6
+  KiB after TLS moved to rustls's unbuffered API (2026-12-29, rig 3, #120;
+  docs/performance-tuning.md §23).
 - Hyperthreading gain and 2-core scaling: WaFi's single core already does
   more (42,395 against 38,458 req/s), so the ratios are lower.
 - Start-up (48 ms against nginx's 37 ms) and reload command time (0.89 s
