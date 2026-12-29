@@ -122,30 +122,34 @@ def lognormal_size(rnd, lo, hi):
             return v
 
 
-def make(rnd):
+def make(rnd, attack_share=0.02):
     r = rnd.random()
-    if r < 0.60:
-        q = {"q": rnd.choice(SEARCH), "page": rnd.randint(1, 20), "sort": rnd.choice(["price", "rating", "new"])}
-        if rnd.random() < 0.4:
-            q["utm_source"] = rnd.choice(["google", "newsletter", "twitter"])
-        return dict(kind="page", method="GET", path="/1k?" + urllib.parse.urlencode(q), headers=browser_headers(rnd))
-    if r < 0.75:
-        return dict(kind="asset", method="GET", path="/16k?v=%08x" % rnd.getrandbits(32),
-                    headers=browser_headers(rnd, "text/css,*/*;q=0.1"))
-    if r < 0.87:
-        return dict(kind="api", method="POST", path=f"/api/v1/{rnd.choice(['orders', 'profile', 'comments', 'cart'])}",
-                    headers=api_headers(rnd), body=json_body(rnd, lognormal_size(rnd, 300, 8192)))
-    if r < 0.94:
-        h = browser_headers(rnd)
-        h["Content-Type"] = "application/x-www-form-urlencoded"
-        return dict(kind="form", method="POST", path=f"/account/{rnd.choice(['update', 'address', 'contact'])}",
-                    headers=h, body=form_body(rnd, lognormal_size(rnd, 200, 4096)))
-    if r < 0.95:
-        size = min(int(65536 * rnd.paretovariate(1.8)), 1 << 20)
-        h = browser_headers(rnd)
-        h["Content-Type"] = "multipart/form-data; boundary=----WebKitFormBoundaryMix7a"
-        return dict(kind="upload", method="POST", path="/upload", headers=h, upload=size)
-    if r < 0.98:
+    benign_cap = 1.0 - attack_share
+    if r < benign_cap:
+        # Scale standard benign buckets (0.60, 0.15, 0.12, 0.07, 0.01, 0.03 = 0.98)
+        # identically when attack_share == 0.02, and proportionally otherwise.
+        br = r if attack_share == 0.02 else r * (0.98 / benign_cap)
+        if br < 0.60:
+            q = {"q": rnd.choice(SEARCH), "page": rnd.randint(1, 20), "sort": rnd.choice(["price", "rating", "new"])}
+            if rnd.random() < 0.4:
+                q["utm_source"] = rnd.choice(["google", "newsletter", "twitter"])
+            return dict(kind="page", method="GET", path="/1k?" + urllib.parse.urlencode(q), headers=browser_headers(rnd))
+        if br < 0.75:
+            return dict(kind="asset", method="GET", path="/16k?v=%08x" % rnd.getrandbits(32),
+                        headers=browser_headers(rnd, "text/css,*/*;q=0.1"))
+        if br < 0.87:
+            return dict(kind="api", method="POST", path=f"/api/v1/{rnd.choice(['orders', 'profile', 'comments', 'cart'])}",
+                        headers=api_headers(rnd), body=json_body(rnd, lognormal_size(rnd, 300, 8192)))
+        if br < 0.94:
+            h = browser_headers(rnd)
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+            return dict(kind="form", method="POST", path=f"/account/{rnd.choice(['update', 'address', 'contact'])}",
+                        headers=h, body=form_body(rnd, lognormal_size(rnd, 200, 4096)))
+        if br < 0.95:
+            size = min(int(65536 * rnd.paretovariate(1.8)), 1 << 20)
+            h = browser_headers(rnd)
+            h["Content-Type"] = "multipart/form-data; boundary=----WebKitFormBoundaryMix7a"
+            return dict(kind="upload", method="POST", path="/upload", headers=h, upload=size)
         # (A conditional GET where a HEAD might be: wrk waits for the body a
         # HEAD response announces.)
         m = rnd.choice(["PUT", "DELETE", "GET", "OPTIONS"])
@@ -238,11 +242,14 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--seed", type=int, default=20261227)
     ap.add_argument("--count", type=int, default=2000)
+    ap.add_argument("--attack-share", type=float, default=0.02)
     ap.add_argument("--host", default="bench.test")
     ap.add_argument("--target", default="10.0.0.70")
     a = ap.parse_args()
+    if not (0.0 <= a.attack_share <= 1.0):
+        ap.error("--attack-share must be between 0.0 and 1.0")
     rnd = random.Random(a.seed)
-    reqs = [make(rnd) for _ in range(a.count)]
+    reqs = [make(rnd, a.attack_share) for _ in range(a.count)]
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "mix.jsonl"), "w") as f:
         for r in reqs:

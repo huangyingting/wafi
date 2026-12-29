@@ -254,3 +254,33 @@ on both held-out XSS (+2.7%) and SQLi (+14.0%) while covering seven
 additional attack languages, and maintains **0.09% FP on BlazeHTTP**
 (0.054% combined across 55,530 benign requests) vs CRS PL1's 15.10% FP.
 
+### Reproducible A/B evaluation & FTW regression export
+
+The canonical blocking SecLang ruleset (`scripts/bench/eval/semantic-rules.conf`,
+IDs `210001–210015`) is wired into WaFi's evaluation suite for both local
+in-process and 3-VM Azure rig A/B runs (`crs` vs `semantic` vs `crs+semantic`):
+
+```bash
+# Local in-process A/B (no Azure rig needed; supports 10%-attack mixed traffic
+# and --csic-sample 0 for all 61,065 CSIC 2010 requests):
+LOCAL=1 scripts/bench/eval/semantic.sh \
+  --profiles crs,semantic,crs+semantic \
+  --sets mix,cve,payloads,csic,blazehttp \
+  --mix-count 1000 --attack-share 0.10
+
+# Inspect per-class and per-rule verdict deltas between two profiles:
+python3 -I scripts/bench/eval/semantic_ab.py diff \
+  ~/wafi-work/reports/semantic-ab/latest/verdicts/crs-payloads.jsonl \
+  ~/wafi-work/reports/semantic-ab/latest/verdicts/crs+semantic-payloads.jsonl
+
+# Export missed attacks, FPs, or A/B deltas directly to go-ftw v2 YAML (or Rust):
+python3 -I scripts/bench/eval/semantic_ab.py export-ftw \
+  ~/wafi-work/reports/semantic-ab/latest/verdicts/crs+semantic-payloads.jsonl \
+  --baseline ~/wafi-work/reports/semantic-ab/latest/verdicts/crs-payloads.jsonl \
+  --filter delta-catch --limit 25 --out /tmp/delta.yaml
+
+# 3-VM Azure rig A/B (wafi-waf vs wafi-semantic vs wafi-waf-semantic):
+RIG=7 scripts/bench/eval/semantic.sh
+```
+
+
