@@ -261,7 +261,32 @@ suite_zstd() { # facebook/zstd v1.5.7 (BSD-3-Clause): the golden decompression
 	stamp zstd "$pin"
 }
 
-ALL=(json modsecurity libinjection test262 maxmind yaml html wpt rfc cavp hiredis safetensors jsts ucd crs_tests zstd)
+suite_coraza() { # corazawaf/coraza v3.9.0 (Apache-2.0): its engine test profiles
+	# (testing/engine) for crates/wafi-modsec/tests/ext_coraza_engine.rs
+	# (WAFI_TEST_CORAZA is $DEST/coraza), dumped with Go by
+	# coraza-profiles.sh from the pinned source and checked against the
+	# dump's own SHA-256 (the dump is deterministic); without Go, nothing.
+	local commit=c2d25b483ce63d7162c4798600bf3eccb8003272 # tag v3.9.0
+	local dump=d0421fb56f67408c0c4d03a80eb1bd388c7ef24127a9997f9414dfc818f96e6a
+	local pin="corazawaf/coraza@$commit profiles $dump"
+	fresh coraza "$pin" && return 0
+	if ! command -v go >/dev/null; then
+		echo "fetch.sh: coraza: no Go; the profiles are not dumped" >&2
+		return 0
+	fi
+	local tgz=$DL/coraza.tgz src=$DL/coraza
+	curl -sSfL --retry 3 -o "$tgz" "https://codeload.github.com/corazawaf/coraza/tar.gz/$commit"
+	check "$tgz" 202afd4a6c747ca59271f202ccb747177248c0a7f7c4d82450080639486c4644
+	mkdir -p "$src"
+	tar xzf "$tgz" -C "$src" --strip-components=1 --no-same-owner --no-same-permissions
+	rm -rf "${DEST:?}/coraza"
+	"$(dirname "$0")/coraza-profiles.sh" "$src" "$DEST/coraza" >/dev/null
+	check "$DEST/coraza/profiles.json" "$dump"
+	cp "$src/LICENSE" "$DEST/coraza/"
+	stamp coraza "$pin"
+}
+
+ALL=(json modsecurity libinjection test262 maxmind yaml html wpt rfc cavp hiredis safetensors jsts ucd crs_tests zstd coraza)
 for s in "${@:-${ALL[@]}}"; do
 	"suite_$s"
 done

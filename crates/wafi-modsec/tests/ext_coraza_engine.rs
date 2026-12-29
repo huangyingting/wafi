@@ -6,10 +6,11 @@
 //! for a body) and a 200 response (its headers and body the stage's
 //! output ones, `Content-Type: text/html` by default), every phase run.
 //!
-//! Data: `scripts/testdata/coraza-profiles.sh` dumps the profiles to
-//! `<dir>/profiles.json` beside the files they read (`testing/testdata`);
+//! Data: `scripts/testdata/fetch.sh coraza` (with Go) dumps the profiles
+//! of the pinned source to `$WAFI_TEST_DATA/coraza/profiles.json`, beside
+//! the files they read (`testing/testdata`), and checks the dump's SHA-256;
 //! the runner reads `$WAFI_TEST_CORAZA` (that directory) and is skipped
-//! when it is unset.
+//! when it is unset or empty. The gates' suites step sets it.
 //!
 //! What is compared:
 //! - triggered and not triggered rules: the rules that matched (Coraza
@@ -358,15 +359,16 @@ fn run_stage(dir: &Path, rules: &str, stage: &SubStage) -> Outcome {
 
 #[test]
 fn coraza_engine_profiles_v3_9_0() {
-    // Opt-in: the profiles are dumped with Go (scripts/testdata/coraza-profiles.sh).
-    let Some(root) = std::env::var_os("WAFI_TEST_CORAZA") else {
-        eprintln!("WAFI_TEST_CORAZA unset: skipping (see scripts/testdata/coraza-profiles.sh)");
+    // Opt-in: the profiles are dumped with Go (scripts/testdata/fetch.sh
+    // coraza); unset or empty, the suite is skipped.
+    let Some(root) = std::env::var_os("WAFI_TEST_CORAZA").filter(|v| !v.is_empty()) else {
+        eprintln!("WAFI_TEST_CORAZA unset: skipping (see scripts/testdata/fetch.sh coraza)");
         return;
     };
     let root = Path::new(&root).to_path_buf();
     let text = std::fs::read_to_string(root.join("profiles.json")).unwrap_or_else(|e| {
         panic!(
-            "{}: {e}: run scripts/testdata/coraza-profiles.sh",
+            "{}: {e}: run scripts/testdata/fetch.sh coraza",
             root.display()
         )
     });

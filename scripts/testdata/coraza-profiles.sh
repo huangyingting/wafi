@@ -2,13 +2,16 @@
 # Coraza's engine test profiles as JSON, for
 # crates/wafi-modsec/tests/ext_coraza_engine.rs: the profiles registered by
 # Coraza's testing/engine package, dumped by coraza-profiles/main.go built
-# against a Coraza source tree (scripts/testdata/fetch.sh coraza), with the
-# data files they read (testing/testdata).
+# against a Coraza source tree, with the data files they read
+# (testing/testdata). scripts/testdata/fetch.sh coraza runs it on the pinned
+# v3.9.0 source and checks the dump's SHA-256; run it by hand for another
+# source tree.
 #
 #   scripts/testdata/coraza-profiles.sh [coraza source] [output dir]
 #
 # Defaults: $WAFI_TEST_DATA/_ref/coraza-v3.9.0 and $WAFI_TEST_DATA/coraza
-# (WAFI_TEST_DATA defaults to ~/wafi-work/testdata). Needs Go.
+# (WAFI_TEST_DATA defaults to ~/wafi-work/testdata). Needs Go; go mod tidy
+# fetches Coraza's dependencies (checked against the Go checksum database).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 DATA=${WAFI_TEST_DATA:-$HOME/wafi-work/testdata}
