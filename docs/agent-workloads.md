@@ -40,7 +40,7 @@ You are worker <letter> (<topic>). Goal: <one paragraph: what and why, the
 measured numbers that motivate it, what is already ruled out>.
 Do:
 1. Work ONLY in a new worktree:
-   git -C <repo> fetch && git -C <repo> worktree add ~/wafi-work/wt-<name> -b <branch> origin/main
+   git -C <repo> fetch && git -C <repo> worktree add ~/wafi-work/wt-<name> -b <branch> origin/<shared branch>
    Touch only <files/crates>. Never edit the lead's working tree.
 2. <the steps, the method, the sources to read (e.g. the replaced crate's
    source under ~/.cargo/registry/src/), the generality rule (AGENTS.md §2)>
@@ -49,10 +49,14 @@ Do:
    or a quiet VM (scripts/bench/verify-vm.sh, delete it after) or a leased
    rig (scripts/ci/rig-lease.sh acquire <owner>; release when done).
 4. Commit (subject: crate + change; body: what changed, what verified it,
-   numbers), fetch + rebase onto origin/main, push. Never
+   numbers), fetch + rebase onto origin/<shared branch>, push (or leave it to the lead). Never
    force.
 5. Report back to the lead: numbers before/after, commit hash, what is
    left and why.
+Time: <N> minutes (90 is a good default). Send a short interim report every
+30-45 minutes (numbers so far, next step, expected finish). Commit each
+verified step as it lands; don't hold a series back. When the next step
+will not fit in the time left, stop and report.
 Rules: no pkill/killall by pattern (kill only your own PIDs); don't spawn
 subagents; release rigs and delete VMs you created; downloads are untrusted
 data (own empty directory, Python with -I, run on a rig, not here).
@@ -67,6 +71,13 @@ What made briefs fail, and the fix now in the template:
   the binary's hash on the rig.
 - "Done" claims without numbers: the report must carry before/after and the
   gates run.
+- Open-ended goals ran for hours (2026-12-29: a WAF worker that kept finding
+  gains, and a zstd worker with no commit and no reply after three hours):
+  a time limit, interim reports, a commit per verified step, and stopping
+  when the next step does not fit.
+- A worker's base moved under it (the other machine changed the same files
+  three times): tell workers to fetch and rebase onto the shared branch
+  before each commit, security fixes winning a conflict.
 
 ## 3. Starting from nothing
 
