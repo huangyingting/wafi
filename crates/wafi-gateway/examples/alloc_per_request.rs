@@ -18,7 +18,15 @@
 //!       | waf-sites    (waf-get with five sites, four tuned: alloc_sites.toml)
 //!       | tls          (plain over TLS 1.3 through the edge listener, as served:
 //!                       the counts include the client's rustls)
+//!       | tls-new      (tls, a new connection for every request: a full
+//!                       handshake, or a resumed one with RESUME=1;
+//!                       TICKETS=n sets edge.tls_tickets_per_connection)
+//!       | h2           (plain over HTTP/2 on TLS 1.3, one connection, one
+//!                       stream at a time)
 //! ```
+//!
+//! `UPSTREAM=nginx` has the upstream answer with nginx's response fields
+//! (Server, Date, Last-Modified, ETag, ...) instead of two.
 //!
 //! Instructions per request, or allocations by call site: run it under
 //! `valgrind --tool=callgrind` (or `--tool=dhat`) with two request counts and
@@ -80,6 +88,12 @@ impl<T: Read + Write> ReadWrite for T {}
 const RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nok";
 
+/// What nginx answers for a static file (`UPSTREAM=nginx`).
+const NGINX_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nServer: nginx/1.24.0 (Ubuntu)\r\n\
+    Date: Tue, 29 Dec 2026 07:00:00 GMT\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\
+    Last-Modified: Mon, 28 Dec 2026 10:00:00 GMT\r\nConnection: keep-alive\r\n\
+    ETag: \"6770cd20-2\"\r\nAccept-Ranges: bytes\r\n\r\nok";
+
 /// Where the header block ends in `buf[..n]`, and the Content-Length it gave.
 fn head_end(buf: &[u8]) -> Option<(usize, usize)> {
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
@@ -113,6 +127,11 @@ fn read_message(stream: &mut impl Read, buf: &mut [u8]) -> bool {
 }
 
 fn upstream() -> u16 {
+    let response = if std::env::var("UPSTREAM").is_ok_and(|u| u == "nginx") {
+        NGINX_RESPONSE
+    } else {
+        RESPONSE
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -121,7 +140,7 @@ fn upstream() -> u16 {
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; 1 << 20];
                 while read_message(&mut stream, &mut buf) {
-                    if stream.write_all(RESPONSE).is_err() {
+                    if stream.write_all(response).is_err() {
                         return;
                     }
                 }
@@ -142,7 +161,7 @@ fn main() {
     let mode = args.next().unwrap_or_else(|| "waf-get".into());
     let requests: u64 = args.next().map_or(10_000, |n| n.parse().unwrap());
     let request: Vec<u8> = match mode.as_str() {
-        "plain" | "waf-get" | "waf-sites" | "tls" => b"GET /products?category=books&page=2&sort=price HTTP/1.1\r\n\
+        "plain" | "waf-get" | "waf-sites" | "tls" | "tls-new" | "h2" => b"GET /products?category=books&page=2&sort=price HTTP/1.1\r\n\
             Host: shop.example\r\n\
             User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n\
             Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n\
@@ -178,7 +197,7 @@ fn main() {
         other => panic!("unknown mode {other}"),
     };
     let up = upstream();
-    let tls = mode == "tls";
+    let tls = matches!(mode.as_str(), "tls" | "tls-new" | "h2");
     let waf = (mode != "plain" && !tls).then(|| WafConfig {
         mode: WafMode::Block,
         rules: vec![
@@ -229,6 +248,9 @@ fn main() {
         });
         // The edge listener on this one runtime.
         config.edge.per_core_runtime = false;
+        if let Ok(n) = std::env::var("TICKETS") {
+            config.edge.tls_tickets_per_connection = n.parse().unwrap();
+        }
     }
 
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
@@ -265,9 +287,7 @@ fn main() {
     });
     let addr = addr_rx.recv().unwrap();
 
-    let tcp = TcpStream::connect(addr).unwrap();
-    tcp.set_nodelay(true).unwrap();
-    let mut client: Box<dyn ReadWrite> = if tls {
+    let client_config = tls.then(|| {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
         let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
@@ -277,19 +297,45 @@ fn main() {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let conn = rustls::ClientConnection::new(
-            std::sync::Arc::new(config),
-            "shop.example".try_into().unwrap(),
-        )
-        .unwrap();
-        Box::new(rustls::StreamOwned::new(conn, tcp))
-    } else {
-        Box::new(tcp)
+        config.alpn_protocols = vec![if mode == "h2" {
+            b"h2".to_vec()
+        } else {
+            b"http/1.1".to_vec()
+        }];
+        if mode == "tls-new" && std::env::var("RESUME").is_ok_and(|r| r == "1") {
+            config.resumption = rustls::client::Resumption::in_memory_sessions(64);
+        } else {
+            config.resumption = rustls::client::Resumption::disabled();
+        }
+        std::sync::Arc::new(config)
+    });
+    let connect = || -> Box<dyn ReadWrite> {
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        match &client_config {
+            Some(config) => {
+                let conn = rustls::ClientConnection::new(
+                    config.clone(),
+                    "shop.example".try_into().unwrap(),
+                )
+                .unwrap();
+                Box::new(rustls::StreamOwned::new(conn, tcp))
+            }
+            None => Box::new(tcp),
+        }
     };
+    let mut client = connect();
     let mut buf = vec![0u8; 1 << 20];
+    let mut h2 = (mode == "h2").then(|| H2Client::start(&mut client, &request));
     let mut send = |n: u64| {
         for _ in 0..n {
+            if let Some(h2) = &mut h2 {
+                h2.get(&mut client);
+                continue;
+            }
+            if mode == "tls-new" {
+                client = connect();
+            }
             client.write_all(&request).unwrap();
             assert!(read_message(&mut client, &mut buf), "connection closed");
             assert!(
@@ -312,4 +358,109 @@ fn main() {
         bytes as f64 / requests as f64,
         elapsed.as_secs_f64() * 1e6 / requests as f64
     );
+}
+
+/// A minimal HTTP/2 client: one stream at a time, the request's fields as
+/// HPACK literals without indexing (no Huffman), frames read until the
+/// stream's END_STREAM. It allocates nothing per request.
+struct H2Client {
+    block: Vec<u8>,
+    stream: u32,
+    frame: Vec<u8>,
+}
+
+impl H2Client {
+    fn start(io: &mut Box<dyn ReadWrite>, request: &[u8]) -> Self {
+        let text = std::str::from_utf8(request).unwrap();
+        let mut lines = text.split("\r\n");
+        let mut start = lines.next().unwrap().split(' ');
+        let (method, path) = (start.next().unwrap(), start.next().unwrap());
+        let mut block = Vec::new();
+        let mut field = |name: &str, value: &str| {
+            block.push(0);
+            hpack_string(&mut block, name.as_bytes());
+            hpack_string(&mut block, value.as_bytes());
+        };
+        field(":method", method);
+        field(":scheme", "https");
+        field(":path", path);
+        let mut fields = Vec::new();
+        for line in lines.take_while(|l| !l.is_empty()) {
+            let (name, value) = line.split_once(": ").unwrap();
+            if name.eq_ignore_ascii_case("host") {
+                field(":authority", value);
+            } else {
+                fields.push((name.to_ascii_lowercase(), value.to_string()));
+            }
+        }
+        for (name, value) in &fields {
+            field(name, value);
+        }
+        io.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+        // SETTINGS (empty), and a connection window large enough for any run.
+        io.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        io.write_all(&[0, 0, 4, 8, 0, 0, 0, 0, 0, 0x7f, 0xff, 0, 0])
+            .unwrap();
+        H2Client {
+            block,
+            stream: 1,
+            frame: vec![0; 1 << 16],
+        }
+    }
+
+    fn get(&mut self, io: &mut Box<dyn ReadWrite>) {
+        let id = self.stream;
+        self.stream += 2;
+        let len = self.block.len() as u32;
+        // HEADERS, END_STREAM | END_HEADERS.
+        let mut head = [0u8; 9];
+        head[..3].copy_from_slice(&len.to_be_bytes()[1..]);
+        head[3] = 1;
+        head[4] = 0x5;
+        head[5..].copy_from_slice(&id.to_be_bytes());
+        io.write_all(&head).unwrap();
+        io.write_all(&self.block).unwrap();
+        loop {
+            let mut h = [0u8; 9];
+            io.read_exact(&mut h).unwrap();
+            let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
+            let (kind, flags) = (h[3], h[4]);
+            let sid = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
+            io.read_exact(&mut self.frame[..len]).unwrap();
+            match kind {
+                // SETTINGS: acknowledge.
+                4 if flags & 1 == 0 => io.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).unwrap(),
+                // PING: answer.
+                6 if flags & 1 == 0 => {
+                    io.write_all(&[0, 0, 8, 6, 1, 0, 0, 0, 0]).unwrap();
+                    io.write_all(&self.frame[..8]).unwrap();
+                }
+                // HEADERS of the answer: `:status: 200`, indexed.
+                1 if sid == id => assert_eq!(self.frame[0], 0x88, "not 200"),
+                7 => panic!("GOAWAY"),
+                3 if sid == id => panic!("RST_STREAM"),
+                _ => {}
+            }
+            if (kind == 0 || kind == 1) && sid == id && flags & 1 != 0 {
+                return;
+            }
+        }
+    }
+}
+
+/// An HPACK string literal, not Huffman-coded.
+fn hpack_string(out: &mut Vec<u8>, s: &[u8]) {
+    let n = s.len();
+    if n < 127 {
+        out.push(n as u8);
+    } else {
+        out.push(127);
+        let mut rest = n - 127;
+        while rest >= 128 {
+            out.push((rest % 128) as u8 | 0x80);
+            rest /= 128;
+        }
+        out.push(rest as u8);
+    }
+    out.extend_from_slice(s);
 }
