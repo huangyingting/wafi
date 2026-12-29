@@ -105,7 +105,12 @@ pub(super) fn read_table_into(
         }
         start[w as usize] += len;
     }
-    Ok((used, (1u64 << log).saturating_add(fse_work)))
+    // Charge table cells plus fixed/linear work (`weights` zeroing + rank/fill loops + FSE weights).
+    let work = (1u64 << log)
+        .saturating_add(256)
+        .saturating_add(count as u64)
+        .saturating_add(fse_work);
+    Ok((used, work))
 }
 
 /// Errors of one of four Huffman streams: the start marker is named, as it
@@ -209,7 +214,9 @@ fn fse_weights(
             break;
         }
     }
-    Ok((n, 1u64 << log))
+    // Charge FSE table cells plus fixed `norm`/`next` zeroing and per-weight decode loop.
+    let work = (1u64 << log).saturating_add(256).saturating_add(n as u64);
+    Ok((n, work))
 }
 
 impl Table {

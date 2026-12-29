@@ -148,13 +148,14 @@ pub struct Decoder<'a> {
     /// A whole frame (or skippable frame) has been read: input without one
     /// is truncated, as for libzstd.
     whole: bool,
-    /// Leaky-bucket count of zero-output blocks/frames (decays only with
-    /// substantive output, not 1-byte raw blocks).
+    /// Leaky-bucket count of zero-output blocks/frames (decays only
+    /// proportionally to both consumed payload and produced output).
     empty_steps: usize,
-    /// Total output bytes produced by compressed blocks (excludes RLE/raw so
-    /// 4-byte RLE blocks cannot mint table-churn budget).
-    compressed_produced: u64,
-    /// Cumulative Huffman + FSE table cells written across all frames.
+    /// Total compressed payload bytes consumed by `kind == 2` blocks (bounds
+    /// `table_work` strictly to input size so tiny RLE-literals blocks cannot
+    /// mint table-churn budget from decompressed output).
+    compressed_in: u64,
+    /// Cumulative Huffman + FSE table rebuild work across all frames.
     table_work: u64,
 }
 
@@ -171,7 +172,7 @@ impl<'a> Decoder<'a> {
             error: None,
             whole: false,
             empty_steps: 0,
-            compressed_produced: 0,
+            compressed_in: 0,
             table_work: 0,
         }
     }
@@ -307,7 +308,7 @@ impl<'a> Decoder<'a> {
             let body = &rest[3..];
             let before = self.hist.len();
             let mut truncated = false;
-            match kind {
+            let payload_in = match kind {
                 0 => {
                     if size > frame.block_max {
                         return Err(Error::Corrupt("block larger than the block maximum"));
@@ -318,6 +319,7 @@ impl<'a> Decoder<'a> {
                     self.hist.extend_from_slice(&body[..take]);
                     truncated = take < size;
                     self.pos += 3 + take;
+                    take
                 }
                 1 => {
                     if frame.block_max < 1 {
@@ -329,6 +331,7 @@ impl<'a> Decoder<'a> {
                     }
                     self.hist.resize(before + size, b);
                     self.pos += 4;
+                    1
                 }
                 2 => {
                     if size > frame.block_max {
@@ -349,9 +352,10 @@ impl<'a> Decoder<'a> {
                         )?;
                     }
                     self.pos += 3 + size;
+                    size
                 }
                 _ => return Err(Error::Corrupt("reserved block type")),
-            }
+            };
             let new = &self.hist[before..];
             let produced = frame.produced + new.len() as u64;
             // A block taking the frame past its content size, or a last one
@@ -369,7 +373,7 @@ impl<'a> Decoder<'a> {
             let block_table_work = self.state.take_table_work();
             self.pending += added;
             if kind == 2 {
-                self.compressed_produced = self.compressed_produced.saturating_add(added as u64);
+                self.compressed_in = self.compressed_in.saturating_add(payload_in as u64);
             }
             self.table_work = self.table_work.saturating_add(block_table_work);
             if added == 0 {
@@ -377,15 +381,13 @@ impl<'a> Decoder<'a> {
                 if self.empty_steps > MAX_EMPTY_STEPS {
                     return Err(Error::Corrupt("too many empty blocks"));
                 }
-            } else {
-                // Leaky bucket: require substantive output (>= 16 B) to pay
-                // down empty steps so 1-byte raw blocks cannot reset churn.
-                self.empty_steps = self.empty_steps.saturating_sub(added / 16);
+            } else if kind != 1 {
+                // Leaky bucket: require substantive consumed input AND output
+                // (>= 16 B each) to pay down empty steps so 1-byte raw blocks,
+                // 4-byte RLE blocks, and 8-byte RLE-literals blocks cannot reset churn.
+                self.empty_steps = self.empty_steps.saturating_sub(payload_in.min(added) / 16);
             }
-            let table_budget = self
-                .compressed_produced
-                .saturating_mul(16)
-                .saturating_add(65_536);
+            let table_budget = self.compressed_in.saturating_mul(32).saturating_add(65_536);
             if self.table_work > table_budget {
                 return Err(Error::Corrupt("excessive table churn"));
             }

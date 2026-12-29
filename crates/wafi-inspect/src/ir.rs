@@ -402,10 +402,11 @@ impl<'r> Ir<'r> {
             {
                 return Vec::new();
             }
-            let mut out =
-                Vec::with_capacity(model.args_get.count() + model.multipart_args_post_spans.len());
+            let mut out = Vec::with_capacity(model.args_get.count() + model.args_post.count());
             out.resize(model.args_get.count(), None);
-            out.extend(model.multipart_args_post_spans.iter().cloned());
+            for spans in model.multipart_args_post_spans.values() {
+                out.extend(spans.iter().cloned());
+            }
             out
         })
     }

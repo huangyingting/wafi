@@ -335,7 +335,8 @@ fn table_for_into(
             let (n_sym, log, used) = read_ncount_into(src, max_symbol, max_log, &mut norm)?;
             FseTable::build_into(&norm[..n_sym], log, fse_scratch)?;
             dst.fill_from_fse(fse_scratch, log, code);
-            Ok((used, 1u64 << log))
+            // Charge both FSE build + SeqTable copy plus fixed `norm`/`next` zeroing.
+            Ok((used, (2u64 << log).saturating_add(256)))
         }
         _ => {
             if !prev_valid {

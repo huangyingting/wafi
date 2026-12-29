@@ -667,18 +667,17 @@ fn salvage_json_body_pass(
                         continue;
                     }
                     let key = if b == b'"' || b == b'\'' {
-                        match parse_lenient_json_string(
+                        let parsed = parse_lenient_json_string(
                             body,
                             &mut pos,
                             nul_colon_mode,
                             &mut saw_nul_colon,
-                        ) {
-                            Some(k) => {
-                                if saw_nul_colon && first_nul_colon_seen.is_none() {
-                                    first_nul_colon_seen = Some(seen);
-                                }
-                                k
-                            }
+                        );
+                        if saw_nul_colon && first_nul_colon_seen.is_none() {
+                            first_nul_colon_seen = Some(seen);
+                        }
+                        match parsed {
+                            Some(k) => k,
                             None => break,
                         }
                     } else if b == b']' || b == b':' {
@@ -1254,6 +1253,22 @@ mod tests {
                 .any(|(k, v)| k == "json.evil" && v == &payload),
             "Pass-2 dedup_rem failed to skip prefix duplicates before trailing \\0: key; got {} args",
             args_b.len()
+        );
+    }
+
+    #[test]
+    fn pass39_unclosed_nul_colon_key_still_triggers_salvage_pass2() {
+        // Alert #7: When Pass 1 (`DetectOnly`) sees `\0:` inside a key whose
+        // opening quote never closes before EOF, `parse_lenient_json_string`
+        // returns `None`, yet Pass 2 (`Truncate`) must still run to extract
+        // the smuggled nested object.
+        let body = "{'a\0:{\"x\":\"<script>alert(1)</script>\"}}";
+        let (args, res) = flatten(body);
+        assert!(res.is_err());
+        assert!(
+            args.iter()
+                .any(|(k, v)| k == "json.a.x" && v == "<script>alert(1)</script>"),
+            "Pass 2 failed to run on unclosed \\0: key; got {args:?}"
         );
     }
 }

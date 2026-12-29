@@ -97,6 +97,10 @@ pub struct Splitter {
     /// Cursor where boundary scanning resumes so multi-piece input is scanned
     /// once rather than `O(N^2)` per `push()`.
     scanned: usize,
+    /// Multipart: `(cand_at, checked_end)` cached when an incomplete candidate
+    /// delimiter at `cand_at` ends in trailing LWSP at EOF of `pending`, so
+    /// subsequent small pushes only check newly arrived bytes (`O(N)` total).
+    mp_cand_lwsp: Option<(usize, usize)>,
     /// SSE: carried `event:` name across `max_chunk` flushes of one event.
     sse_event: String,
     /// SSE: true when `pending` begins mid-line after a `max_chunk` flush.
@@ -128,6 +132,7 @@ impl Splitter {
             mp_finder,
             mp_delim_lwsp: None,
             scanned: 0,
+            mp_cand_lwsp: None,
             sse_event: String::new(),
             sse_mid_line: false,
             sse_in_data: false,
@@ -204,6 +209,7 @@ impl Splitter {
             let piece = self.pending.split_to(end).freeze();
             let _ = self.pending.split_to(skip);
             self.scanned = 0;
+            self.mp_cand_lwsp = None;
             self.mp_at_line_start = true;
             if let Some(chunk) = self.chunk(piece) {
                 out.push(chunk);
@@ -248,6 +254,7 @@ impl Splitter {
             let piece = self.pending.split_to(cut).freeze();
             self.mp_at_line_start = piece.ends_with(b"\n");
             self.scanned = 0;
+            self.mp_cand_lwsp = None;
             if self.in_part
                 && let Some(chunk) = self.multipart_piece(piece, false)
             {
@@ -287,6 +294,9 @@ impl Splitter {
                 let piece = self.pending.split_to(cut).freeze();
                 self.mp_at_line_start = piece.ends_with(b"\n");
                 self.scanned = self.scanned.saturating_sub(cut);
+                self.mp_cand_lwsp = self
+                    .mp_cand_lwsp
+                    .and_then(|(c, end)| (c >= cut).then(|| (c - cut, end - cut)));
                 if self.in_part
                     && let Some(chunk) = self.multipart_piece(piece, false)
                 {
@@ -316,6 +326,7 @@ impl Splitter {
                 }
                 self.pending.clear();
                 self.scanned = 0;
+                self.mp_cand_lwsp = None;
                 self.mp_delim_lwsp = Some(MpDelimLwsp {
                     is_close,
                     saw_cr,
@@ -337,6 +348,7 @@ impl Splitter {
         let piece = self.pending.split_to(cut).freeze();
         self.mp_at_line_start = piece.ends_with(b"\n");
         self.scanned = self.scanned.saturating_sub(cut);
+        self.mp_cand_lwsp = None;
         if self.in_part
             && let Some(chunk) = self.multipart_piece(piece, false)
         {
@@ -614,39 +626,55 @@ impl Splitter {
                     let after = at + d_len;
                     let rest = &p[after..];
                     let (is_close, line_end) = if rest.starts_with(b"--") {
-                        let mut k = 2;
+                        let mut k = self
+                            .mp_cand_lwsp
+                            .filter(|&(c, _)| c == at)
+                            .map_or(2, |(_, end)| {
+                                end.saturating_sub(after).max(2).min(rest.len())
+                            });
                         while rest.get(k).is_some_and(|&b| b == b' ' || b == b'\t') {
                             k += 1;
                         }
                         if rest[k..].starts_with(b"\r\n") {
+                            self.mp_cand_lwsp = None;
                             (true, k + 2)
                         } else if rest[k..].starts_with(b"\n") {
+                            self.mp_cand_lwsp = None;
                             (true, k + 1)
                         } else if k == rest.len() || (k + 1 == rest.len() && rest[k] == b'\r') {
+                            self.mp_cand_lwsp = Some((at, after + k));
                             self.scanned = at;
                             return None;
                         } else {
                             // Non-LWSP text after `--{boundary}--` is not a valid close delimiter.
+                            self.mp_cand_lwsp = None;
                             search = at + 1;
                             continue;
                         }
                     } else {
-                        let mut k = 0;
+                        let mut k = self
+                            .mp_cand_lwsp
+                            .filter(|&(c, _)| c == at)
+                            .map_or(0, |(_, end)| end.saturating_sub(after).min(rest.len()));
                         while rest.get(k).is_some_and(|&b| b == b' ' || b == b'\t') {
                             k += 1;
                         }
                         if rest[k..].starts_with(b"\r\n") {
+                            self.mp_cand_lwsp = None;
                             (false, k + 2)
                         } else if rest[k..].starts_with(b"\n") {
+                            self.mp_cand_lwsp = None;
                             (false, k + 1)
                         } else if k == rest.len()
                             || (k + 1 == rest.len()
                                 && (rest[k] == b'\r' || (k == 0 && rest[k] == b'-')))
                         {
+                            self.mp_cand_lwsp = Some((at, after + k));
                             self.scanned = at;
                             return None;
                         } else {
                             // E.g. `--boundaryX` or inline text: not a delimiter.
+                            self.mp_cand_lwsp = None;
                             search = at + 1;
                             continue;
                         }
@@ -1404,5 +1432,42 @@ mod tests {
             joined, "ATTACK",
             "preamble non-LWSP must clear mp_at_line_start so mid-line --b-- cannot terminate stream"
         );
+    }
+
+    #[test]
+    fn pass39_multipart_trailing_lwsp_one_byte_pushes_stay_linear() {
+        // Alert #14: Repeated 1-byte LWSP pushes after `--b` below `max_chunk`
+        // must resume from the cached LWSP cursor (`O(N)`), never O(N * max_chunk).
+        let mut s = Splitter::new(Framing::Multipart("b".into()), 1 << 20);
+        assert!(s.push(b"--b").is_empty());
+        let start = std::time::Instant::now();
+        for _ in 0..32_768 {
+            assert!(s.push(b" ").is_empty());
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "1-byte LWSP pushes took {:?} (expected linear)",
+            start.elapsed()
+        );
+        assert_eq!(s.mp_cand_lwsp, Some((0, 3 + 32_768)));
+        // Split `\r` then `\n` and verify close delimiter split `--` too.
+        assert!(s.push(b"\r").is_empty());
+        let mut got = s.push(b"\nContent-Disposition: form-data; name=\"x\"\r\n\r\nOK\r\n--b");
+        got.extend(s.push(b"-"));
+        got.extend(s.push(b"-"));
+        for _ in 0..1024 {
+            got.extend(s.push(b"\t"));
+        }
+        got.extend(s.push(b"\r"));
+        got.extend(s.push(b"\nEPILOGUE"));
+        got.extend(s.finish());
+        let joined: String = got
+            .iter()
+            .map(|c| match c {
+                Chunk::Part { content, .. } => String::from_utf8_lossy(content).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(joined, "OK");
     }
 }

@@ -416,6 +416,36 @@ fn json_salvage_pass2_budget_and_multipart_spans_stay_linear() {
     assert_eq!(&tricky_mp[vals[2].span().unwrap()], b"U0VDUkVU");
     assert_eq!(vals[3].text, "REAL_FIELD");
     assert_eq!(&tricky_mp[vals[3].span().unwrap()], b"REAL_FIELD");
+
+    // Pass-39 Alert #13: Interleaved duplicate field names (`a`, `b`, `a`) are
+    // grouped by key in `HashMapCollection`; spans must follow the same key order.
+    let interleaved_mp = concat!(
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nALPHA_1\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nBETA_ONLY\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nALPHA_2_LONG\r\n",
+        "--b--\r\n"
+    )
+    .as_bytes();
+    let inter_ir = ir(
+        "/mp",
+        &[("Content-Type", "multipart/form-data; boundary=b")],
+        interleaved_mp,
+    );
+    let ivals: Vec<_> = inter_ir.values_from(Source::Multipart).collect();
+    assert_eq!(ivals.len(), 3);
+    for v in &ivals {
+        let span = v.span().expect("interleaved field must have body span");
+        assert_eq!(
+            &interleaved_mp[span],
+            v.text.as_bytes(),
+            "span misaligned for field {:?} value {:?}",
+            v.name,
+            v.text
+        );
+    }
+    assert_eq!(ivals[0].text, "ALPHA_1");
+    assert_eq!(ivals[1].text, "ALPHA_2_LONG");
+    assert_eq!(ivals[2].text, "BETA_ONLY");
 }
 
 #[test]

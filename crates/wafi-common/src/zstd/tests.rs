@@ -354,4 +354,83 @@ fn zero_output_huffman_block_bomb_is_rejected() {
         decode_all(&rle_huf, Limits::default(), 1 << 20),
         Err(Error::Corrupt(_))
     ));
+
+    // Pass-39 Alert #8: An 8-byte `kind == 2` compressed block with 128 KiB
+    // RLE literals (`kind=1, format=3, size=131072`) + 0 sequences must NOT
+    // mint table_budget from decompressed output or reset empty_steps.
+    let rle_lit_block: [u8; 8] = [
+        // Block hdr: last=0, kind=2 (compressed), size=5 -> (5<<3)|4 = 0x2c
+        0x2c, 0x00, 0x00,
+        // Literals hdr: kind=1 (RLE), format=3 (20-bit size=131071=0x1FFFF):
+        // lhc = (0x1FFFF << 4) | (3 << 2) | 1 = 0x1FFFFD -> [0xFD, 0xFF, 0x1F]
+        0xfd, 0xff, 0x1f, b'A', // 0 sequences
+        0x00,
+    ];
+    let mut alert8 = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+    alert8.extend_from_slice(&rle_lit_block);
+    // Single block + 50 zero-output log=12 Huffman rebuilds (exceeds 32 * compressed_in + 65536).
+    for _ in 0..50 {
+        alert8.extend_from_slice(&zero_block_log12);
+    }
+    alert8.extend_from_slice(&[0x01, 0x00, 0x00]);
+    assert!(matches!(
+        decode_all(&alert8, Limits::default(), 1 << 20),
+        Err(Error::Corrupt("excessive table churn"))
+    ));
+
+    // Pass-39 Alert #8b: Interleaving 8-byte RLE-literals blocks with 0-output
+    // blocks must NOT reset `empty_steps` (payload_in = 5 < 16).
+    let empty_comp_block: [u8; 5] = [0x14, 0x00, 0x00, 0x00, 0x00]; // kind=2, size=2, 0 raw lit, 0 seq
+    let mut alert8b = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+    for _ in 0..80 {
+        alert8b.extend_from_slice(&empty_comp_block);
+        alert8b.extend_from_slice(&rle_lit_block);
+    }
+    alert8b.extend_from_slice(&[0x01, 0x00, 0x00]);
+    assert!(matches!(
+        decode_all(&alert8b, Limits::default(), 16 << 20),
+        Err(Error::Corrupt("too many empty blocks"))
+    ));
+
+    // Pass-39 Alert #9: Tiny `fse_weights` Huffman rebuilds (`log=5, norm=[31,-1]`,
+    // small `huf_log = 1`, emitting 1 literal byte per block to bypass empty_steps)
+    // must charge full fixed/linear work and hit `excessive table churn`.
+    // Build a valid 1-literal block using FSE-compressed Huffman weights (`norm=[31,-1]`).
+    // ncount = [0xE0, 0x03]; backward FSE stream with s1=31 (emits w=1, reads 5 bits->s1=0),
+    // s2=0 (emits w=0, reads 1 bit->s2=30) -> decodes many 0 weights + single 1 weight
+    // (total = 1, implied last weight = 1 -> valid log=1 Huffman tree!).
+    // 10 initial state bits: s1=31 (11111), s2=0 (00000) -> 0b1_11111_00000 = 0x07E0 -> [0xE0, 0x07] (only 2 weights, still charges 256+32+256+2=546 work!).
+    let fse_huf_payload: [u8; 10] = [
+        // Compressed literals: kind=2, format=0 (10-bit size=1, 10-bit csize=6):
+        // lhc = (6 << 14) | (1 << 4) | 2 = 0x018012 -> [0x12, 0x80, 0x01]
+        0x12, 0x80, 0x01,
+        // Huffman tree: header = 4 (< 128 => FSE weights of 4 bytes: ncount [0xE0, 0x03] + 2B stream [0xE0, 0x07])
+        0x04, 0xe0, 0x03, 0xe0, 0x07,
+        // 1-byte Huffman literal stream for 1 symbol (1 bit '0' + start marker '1' = 0x02)
+        0x02, // 0 sequences
+        0x00,
+    ];
+    let mut one_fse_block = Vec::with_capacity(3 + fse_huf_payload.len());
+    let hdr = ((fse_huf_payload.len() as u32) << 3) | (2 << 1);
+    one_fse_block.extend_from_slice(&hdr.to_le_bytes()[..3]);
+    one_fse_block.extend_from_slice(&fse_huf_payload);
+    // Verify a single block is valid zstd!
+    let mut single = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00];
+    let mut single_blk = one_fse_block.clone();
+    single_blk[0] |= 1;
+    single.extend_from_slice(&single_blk);
+    assert_eq!(
+        decode_all(&single, Limits::default(), 1024).unwrap().len(),
+        1
+    );
+    // Repeating 400 times (~5.2 KiB input) must hit `excessive table churn`.
+    let mut alert9 = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00];
+    for _ in 0..400 {
+        alert9.extend_from_slice(&one_fse_block);
+    }
+    alert9.extend_from_slice(&[0x01, 0x00, 0x00]);
+    assert!(matches!(
+        decode_all(&alert9, Limits::default(), 1 << 20),
+        Err(Error::Corrupt("excessive table churn"))
+    ));
 }

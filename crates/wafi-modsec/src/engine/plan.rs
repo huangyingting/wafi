@@ -6,6 +6,7 @@
 //! rule runs without a plan.
 
 use super::ruleset::CompiledRule;
+use crate::actions::SanitiseOp;
 use crate::operators::{is_dotted, is_token};
 use crate::parser::{OperatorName, Selection, VariableName, VariableSpec};
 use crate::variables::{HashMapCollection, RequestData};
@@ -92,9 +93,16 @@ impl SharedComparison {
             });
         // Every text an action holds is in its debug form: a name of the
         // matched variables anywhere in it, in any case, counts.
-        let reads_matched = format!("{:?}", rule.actions)
-            .to_ascii_lowercase()
-            .contains("matched_var");
+        // `sanitiseMatched` / `sanitiseMatchedBytes` also read `matched_vars`
+        // to redact the matched secret in audit logs.
+        let reads_matched = rule
+            .on_match
+            .sanitise_ops
+            .iter()
+            .any(|op| matches!(op, SanitiseOp::Matched | SanitiseOp::MatchedBytes(_, _)))
+            || format!("{:?}", rule.actions)
+                .to_ascii_lowercase()
+                .contains("matched_var");
         Some(Box::new(Self {
             position,
             record,

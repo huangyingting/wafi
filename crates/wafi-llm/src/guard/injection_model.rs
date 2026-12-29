@@ -1181,58 +1181,77 @@ impl InjectionModel {
                     }
                 }
             }
-            // What is scored before this text, round robin by client:
-            // this client's own queued + in-flight texts (excluding this
-            // request's own parallel segments), and of every other client's,
-            // as many windows as this client will hold.
-            let mut others: HashMap<&str, usize> = HashMap::new();
+            // What is scored before this text, round robin by client (`pick_round_robin`
+            // serves one queued job per client per turn):
+            // 1. Count this client's own queued jobs ahead of this text so we know the
+            //    exact round-robin turns (`rr_turns`) other clients can take first.
+            let mut own_jobs_ahead_all = 0usize;
+            let mut own_all_ahead = 0usize;
             let mut own_ahead = 0usize;
             for (idx, job) in state.jobs.iter().enumerate() {
                 if let Some(pos) = dedup_idx
                     && idx >= pos
-                    && *job.client == **client
                 {
+                    break;
+                }
+                if *job.client != **client {
                     continue;
                 }
+                own_jobs_ahead_all = own_jobs_ahead_all.saturating_add(1);
+                own_all_ahead = own_all_ahead.saturating_add(job.est_windows);
                 let own_request = match req_id {
                     Some(rid) => job.replies.iter().all(|(owner, _)| *owner == Some(rid)),
                     None => false,
                 };
-                if own_request {
-                    continue;
-                }
-                if *job.client == **client {
+                if !own_request {
                     own_ahead = own_ahead.saturating_add(job.est_windows);
-                } else {
-                    let w = others.entry(&job.client).or_default();
-                    *w = w.saturating_add(job.est_windows);
                 }
             }
+            let mut ext_in_flight = 0usize;
             for batch in &state.in_flight {
                 for entry in &batch.jobs {
                     let own_request = req_id.is_some() && entry.sole_req_id == req_id;
-                    if own_request {
-                        continue;
-                    }
                     if *entry.client == **client {
-                        own_ahead = own_ahead.saturating_add(entry.est_windows);
+                        own_all_ahead = own_all_ahead.saturating_add(entry.est_windows);
+                        if !own_request {
+                            own_ahead = own_ahead.saturating_add(entry.est_windows);
+                        }
                     } else {
-                        let w = others.entry(&entry.client).or_default();
-                        *w = w.saturating_add(entry.est_windows);
+                        ext_in_flight = ext_in_flight.saturating_add(entry.est_windows);
                     }
                 }
             }
-            // Derive round-robin `depth` from `own_ahead` (not raw `mine`),
-            // so segments excluded via `req_id` or `dedup_idx` cannot keep
-            // `own_ahead == 0` while inflating `external_ahead` into false
-            // `Unavailable("overloaded")` fail-open bypasses.
-            let depth = own_ahead.saturating_add(added_windows).max(est_windows);
+            // 2. Measure external work in round-robin job turns:
+            //    - `external_ahead`: in-flight external windows plus up to
+            //      `own_jobs_ahead_all + 1` queued jobs per external client
+            //      (actual drain wait for this text).
+            //    - `baseline_external`: in-flight external windows plus at most
+            //      1 queued job per external client (the genuine external load
+            //      a fresh 1-window request faces, completely independent of
+            //      this client's `own_ahead`, `dedup_idx`, or `est_windows`).
+            let rr_turns = own_jobs_ahead_all.saturating_add(1);
+            let mut ext_counts: HashMap<&str, usize> = HashMap::new();
+            let mut external_queued = 0usize;
+            let mut baseline_external_queued = 0usize;
+            for job in &state.jobs {
+                if *job.client == **client {
+                    continue;
+                }
+                let seen = ext_counts.entry(&job.client).or_default();
+                if *seen == 0 {
+                    baseline_external_queued =
+                        baseline_external_queued.saturating_add(job.est_windows);
+                }
+                if *seen < rr_turns {
+                    external_queued = external_queued.saturating_add(job.est_windows);
+                }
+                *seen += 1;
+            }
+            let external_ahead = ext_in_flight.saturating_add(external_queued);
+            let baseline_external = ext_in_flight.saturating_add(baseline_external_queued);
             own_backlog = own_ahead;
-            let external_ahead = others
-                .values()
-                .fold(0usize, |a, w| a.saturating_add((*w).min(depth)));
-            external_backlog = external_ahead;
-            let total_ahead = own_ahead.saturating_add(external_ahead);
+            external_backlog = baseline_external;
+            let total_ahead = own_all_ahead.saturating_add(external_ahead);
             let per_window =
                 effective_per_window(state.per_window, state.last_measured, Instant::now());
             own_outlasts = outlasts_timeout(
@@ -1242,9 +1261,12 @@ impl InjectionModel {
                 self.config.max_concurrency,
                 self.config.timeout_ms,
             );
+            // Evaluate external overload against un-amplified baseline external
+            // load and a single-window prompt so neither sub-floor own backlog
+            // nor multi-window prompt padding can authorize `fail_open`.
             let external_outlasts = outlasts_timeout(
-                external_ahead,
-                est_windows,
+                baseline_external,
+                1,
                 per_window,
                 self.config.max_concurrency,
                 self.config.timeout_ms,
@@ -1260,12 +1282,18 @@ impl InjectionModel {
                 self.config.timeout_ms,
             ) {
                 // Fail open (`Unavailable("overloaded")`) only when genuine
-                // external load alone outlasts `timeout_ms` and this client is
-                // within its floor. If this client's own backlog pushed a
-                // non-overloaded external queue over `timeout_ms`, throttle.
-                if own_ahead > floor || external_ahead == 0 || own_outlasts || !external_outlasts {
+                // baseline external load alone outlasts `timeout_ms` for a
+                // 1-window prompt and this client is within its floor.
+                if own_ahead > floor
+                    || own_outlasts
+                    || (own_ahead > 0 && (baseline_external == 0 || !external_outlasts))
+                {
                     GUARD_RESULTS.with_label_values(&["throttled"]).inc();
                     return Verdict::Throttled;
+                }
+                if !external_outlasts {
+                    GUARD_RESULTS.with_label_values(&["truncated"]).inc();
+                    return Verdict::Truncated(0.0);
                 }
                 GUARD_RESULTS.with_label_values(&["overloaded"]).inc();
                 return Verdict::Unavailable("overloaded".into());
@@ -1329,7 +1357,7 @@ impl InjectionModel {
                 );
                 let now_ext_outlasts = outlasts_timeout(
                     external_backlog,
-                    est_windows,
+                    1,
                     now_per_window,
                     self.config.max_concurrency,
                     self.config.timeout_ms,
@@ -1342,7 +1370,9 @@ impl InjectionModel {
                 {
                     GUARD_RESULTS.with_label_values(&["throttled"]).inc();
                     Verdict::Throttled
-                } else if own_request_windows > 1 && (external_backlog == 0 || !now_ext_outlasts) {
+                } else if own_request_windows.max(est_windows) > 1
+                    && (external_backlog == 0 || !now_ext_outlasts)
+                {
                     GUARD_RESULTS.with_label_values(&["truncated"]).inc();
                     Verdict::Truncated(0.0)
                 } else {
@@ -2356,16 +2386,20 @@ mod tests {
                     replies: vec![(None, tx)],
                 });
             }
-            state.in_flight.push(InFlightBatch {
-                id: 9002,
-                jobs: (0..4u8)
-                    .map(|c| InFlightJob {
+            for c in 0..4u8 {
+                for j in 0..4u8 {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    rxs.push(rx);
+                    state.jobs.push_back(Job {
+                        tokens: vec![3; 16],
+                        key: [200 + c * 4 + j; 32],
                         client: Arc::from(format!("other-{c}")),
-                        sole_req_id: None,
-                        est_windows: 4,
-                    })
-                    .collect(),
-            });
+                        est_windows: 1,
+                        model_tokens: 16,
+                        replies: vec![(None, tx)],
+                    });
+                }
+            }
         }
         let target_task = {
             let m = model.clone();
@@ -2395,17 +2429,185 @@ mod tests {
         drop(release_tx);
         let _ = blocker.await;
         let target_verdict = target_task.await.unwrap();
-        model
-            .queue
-            .state
-            .lock()
-            .unwrap()
-            .in_flight
-            .retain(|b| b.id != 9002);
         assert!(
             matches!(target_verdict, Verdict::Score(p) if p > 0.5),
             "dedup resend must not fabricate external overload via raw mine depth, got {target_verdict:?}"
         );
+        drop(rxs);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pass39_own_backlog_and_padded_windows_never_fabricate_external_overload() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Alerts #10 & #11: Park the single worker so `state.jobs` stays intact
+        // during deterministic pre-queue evaluation (`timeout_ms = 2500`,
+        // `per_window = 0.25s` => 10-window capacity, `floor = 32`).
+        struct GatedScorer {
+            block_next: AtomicBool,
+            entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl Scorer for GatedScorer {
+            fn score_tokens_batch(
+                &self,
+                items: &[(&[u32], bool)],
+            ) -> anyhow::Result<Vec<wafi_guard::Score>> {
+                if self.block_next.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                Ok(items
+                    .iter()
+                    .map(|&(tokens, truncated)| wafi_guard::Score {
+                        probability: 0.95,
+                        tokens: tokens.len(),
+                        windows: 1,
+                        truncated,
+                    })
+                    .collect())
+            }
+            fn prepare_tokens(&self, _text: &str) -> wafi_guard::PreparedTokens {
+                wafi_guard::PreparedTokens {
+                    tokens: vec![1; 16],
+                    windows: 1,
+                    model_tokens: 16,
+                    truncated: false,
+                }
+            }
+            fn max_model_tokens_per_text(&self) -> usize {
+                4 * 512
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let scorer = Arc::new(GatedScorer {
+            block_next: AtomicBool::new(true),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let config = InjectionModelConfig {
+            model_dir: PathBuf::new(),
+            action: Mode::Block,
+            threshold: 0.5,
+            latin_only: false,
+            threads: 1,
+            max_concurrency: 1,
+            max_batch: 4,
+            precision: "f16".into(),
+            timeout_ms: 2_500,
+            fail_open: true,
+            max_windows: 4,
+            label: "INJECTION".into(),
+            client_floor_windows: 32,
+        };
+        let model = Arc::new(InjectionModel::with_scorer(config, scorer).unwrap());
+        let blocker = {
+            let m = model.clone();
+            tokio::spawn(async move { m.check_all_for(&["blocker job"], "blocker").await })
+        };
+        entered_rx.recv().unwrap();
+
+        let mut rxs = Vec::new();
+        // Alert #10: External client `victim` has 2 queued jobs of 6 windows each
+        // (plus `blocker` = 1 in-flight window => baseline_external = 7, which
+        // fits inside 10-window timeout for a 1-window prompt). Attacker queues
+        // sub-floor R1 (`est_windows = 2`), pushing its second turn behind BOTH
+        // of victim's 6-window jobs (`total_ahead = 2 + 1 + 12 = 15 > 10`).
+        // Must return Throttled (fail-closed), NEVER Unavailable("overloaded").
+        {
+            let mut state = model.queue.state.lock().unwrap();
+            state.jobs.clear();
+            state.per_window = 0.25;
+            state.last_measured = Some(Instant::now());
+            for i in 0..2u8 {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rxs.push(rx);
+                state.jobs.push_back(Job {
+                    tokens: vec![1; 16],
+                    key: [10 + i; 32],
+                    client: Arc::from("victim"),
+                    est_windows: 6,
+                    model_tokens: 16,
+                    replies: vec![(None, tx)],
+                });
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rxs.push(rx);
+            state.jobs.push_back(Job {
+                tokens: vec![2; 16],
+                key: [20; 32],
+                client: Arc::from("attacker"),
+                est_windows: 2,
+                model_tokens: 16,
+                replies: vec![(None, tx)],
+            });
+        }
+        let attacker: Arc<str> = Arc::from("attacker");
+        let v10 = model
+            .enqueue_prepared(
+                vec![3; 16],
+                [21; 32],
+                1,
+                16,
+                1,
+                None,
+                &attacker,
+                Instant::now() + Duration::from_millis(2_500),
+            )
+            .await;
+        assert!(
+            matches!(v10, Verdict::Throttled),
+            "Alert #10: sub-floor own job must not amplify external_outlasts into fail_open, got {v10:?}"
+        );
+
+        // Alert #11: 7 external clients each hold 1x 1-window job (plus `blocker`
+        // = 1 in-flight => baseline_external = 8, so a 1-window prompt fits in
+        // 10 windows). Attacker with ZERO prior backlog sends a padded 4-window
+        // prompt (`8 + 4 = 12 > 10`). Must return Truncated(0.0), NEVER
+        // Unavailable("overloaded").
+        {
+            let mut state = model.queue.state.lock().unwrap();
+            state.jobs.clear();
+            state.per_window = 0.25;
+            state.last_measured = Some(Instant::now());
+            for c in 0..7u8 {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rxs.push(rx);
+                state.jobs.push_back(Job {
+                    tokens: vec![4; 16],
+                    key: [40 + c; 32],
+                    client: Arc::from(format!("ext-{c}")),
+                    est_windows: 1,
+                    model_tokens: 16,
+                    replies: vec![(None, tx)],
+                });
+            }
+        }
+        let padded: Arc<str> = Arc::from("padded-attacker");
+        let v11 = model
+            .enqueue_prepared(
+                vec![5; 16],
+                [50; 32],
+                4,
+                16,
+                4,
+                None,
+                &padded,
+                Instant::now() + Duration::from_millis(2_500),
+            )
+            .await;
+        assert!(
+            matches!(v11, Verdict::Truncated(_)),
+            "Alert #11: single padded 4-window prompt must not trigger fail_open overload, got {v11:?}"
+        );
+
+        drop(release_tx);
+        let _ = blocker.await;
         drop(rxs);
     }
 

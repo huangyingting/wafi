@@ -506,3 +506,43 @@ fn a_portion_that_is_the_whole_value_is_reported_as_it() {
         assert_eq!(tx_value(&tx, "last").as_deref(), Some("avocado/avocad"));
     }
 }
+
+#[test]
+fn shared_comparison_with_sanitise_matched_redacts_audit_log() {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-match-records-sanitise");
+    for (idx, (action, expected_mask)) in [
+        ("sanitiseMatched", "*********"),
+        ("sanitiseMatchedBytes:1/1", "9*******1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let log = dir.join(format!("shared-sanitise-{idx}.log"));
+        // Use `@gt 0` on a shared TX default so `SharedComparison::prepare`
+        // (which covers numeric Eq/Lt/Le/Gt/Ge) is guaranteed to execute.
+        let rules = format!(
+            "SecRuleEngine On\n\
+             SecAuditEngine On\n\
+             SecAuditLog {}\n\
+             SecAuditLogParts ABCHZ\n\
+             SecAction \"id:1,phase:1,pass,nolog,setvar:'tx.secret=987654321'\"\n\
+             SecRule REQUEST_METHOD \"@streq GET\" \"id:2,phase:1,pass,nolog\"\n\
+             SecRule TX:secret \"@gt 0\" \"id:3,phase:1,pass,auditlog,{action}\"",
+            log.display()
+        );
+        let engine = ModSecurity::from_string(&rules).expect("rules load");
+        let mut tx = engine.new_transaction();
+        tx.process_uri("/?tok=987654321", "GET", "HTTP/1.1")
+            .unwrap();
+        tx.add_request_header("Host", "shop.example").unwrap();
+        tx.add_request_header("X-Token", "987654321").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let audit = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
+        assert!(
+            !audit.contains("987654321") && audit.contains(expected_mask),
+            "shared comparison with {action} failed to redact secret into {expected_mask}:\n{audit}"
+        );
+    }
+}
