@@ -112,6 +112,14 @@ pub enum OperatorName {
     DetectSsrf,
     /// WaFi: semantic XML / XXE (`@detectXXE [low|medium|high]`).
     DetectXxe,
+    /// WaFi: semantic deserialization & prototype pollution (`@detectDeser [low|medium|high]`).
+    DetectDeser,
+    /// WaFi: semantic LDAP filter injection (`@detectLDAP [low|medium|high]`).
+    DetectLdap,
+    /// WaFi: semantic XPath injection (`@detectXPath [low|medium|high]`).
+    DetectXpath,
+    /// WaFi: semantic server-side code injection (`@detectCode [low|medium|high]`).
+    DetectCode,
     /// WaFi: unified multi-language semantic engine (`@detectSemantic [tier] [decode] [langs=...]`).
     DetectSemantic,
 
@@ -209,6 +217,10 @@ fn operator_named(name: &str) -> Option<OperatorName> {
         "detectnosql" => Some(OperatorName::DetectNosql),
         "detectssrf" => Some(OperatorName::DetectSsrf),
         "detectxxe" => Some(OperatorName::DetectXxe),
+        "detectdeser" => Some(OperatorName::DetectDeser),
+        "detectldap" => Some(OperatorName::DetectLdap),
+        "detectxpath" => Some(OperatorName::DetectXpath),
+        "detectcode" => Some(OperatorName::DetectCode),
         "detectsemantic" => Some(OperatorName::DetectSemantic),
         "validateurlencoding" => Some(OperatorName::ValidateUrlEncoding),
         "validateutf8encoding" => Some(OperatorName::ValidateUtf8Encoding),
@@ -275,6 +287,10 @@ impl OperatorName {
                 | Self::DetectNosql
                 | Self::DetectSsrf
                 | Self::DetectXxe
+                | Self::DetectDeser
+                | Self::DetectLdap
+                | Self::DetectXpath
+                | Self::DetectCode
                 | Self::DetectSemantic
                 | Self::ValidateUrlEncoding
                 | Self::ValidateUtf8Encoding

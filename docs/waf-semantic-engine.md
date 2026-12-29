@@ -12,33 +12,41 @@ application might hand it to, and only then: fewer false positives than CRS
 regexes (BlazeHTTP PL1 15%), and obfuscated payloads that regexes miss
 caught. Deterministic, in-process, linear time, no online learning.
 
-## Status: framework for Phases 1–3 implemented
+## Status: framework for Phases 1–4 implemented (`v2.5` hardened, 13 dedicated languages)
 
 `crates/wafi-semantic` implements the full 4-stage pipeline (`decode` → `guess`
-→ `analyse` → `judge`) across all 9 languages from Phases 1–3:
+→ `analyse` → `judge`) across 13 dedicated attack languages with strictly O(N)
+scanners, unified work budgeting, incomplete-inspection reporting (`InspectionReport`),
+and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
 
-- **Step 1 (`decode.rs`, #115)**: iterative bounded BFS decoder (URL, HTML
-  entities, `\uXXXX`/`\xXX`, Base64 text runs, hex text runs) with depth,
-  variant-count, byte, and work budgets and per-variant provenance.
-- **Step 2 (`profile.rs`)**: single-pass 32-bit `ByteProfile` prefilter
-  shared by every analyser's `maybe_matches` fast path.
+- **Step 1 (`decode.rs`, #115, #161)**: iterative bounded BFS decoder with
+  decoy-resistant homogeneous chains (`max_depth = 4`, `max_variants = 16`,
+  URL, expanded WHATWG HTML5 named/numeric entities, `\uXXXX`/`\xXX`/octal/RFC 2152 UTF-7,
+  boundary-aware & MIME-wrapped & UTF-16LE Base64, contiguous & space-separated Hex)
+  plus `Engine::inspect_with_variants` for pre-decoded variants.
+- **Step 2 (`profile.rs`)**: single-pass 32-bit `ByteProfile` prefilter,
+  verified structural binary detection (`is_verified_binary`), localized
+  two-sided telemetry noise checks (`has_local_telemetry_noise`), and head+tail
+  windowed scanning (`head_tail_slices`) so prefix padding never hides attacks.
 - **Step 3 (analysers)** and **`wafi-modsec` operators** (each accepts an
-  optional `[low|medium|high]` tier, defaulting to `medium`, and captures the
-  construct name in `%{TX.0}`; `@detectSQLi` and `@detectXSS` are unchanged):
-  - Phase 1: `sql` (`@detectSQLi2`: multi-dialect lexer incl. PostgreSQL dollar-quoted strings & MySQL version comments + non-recursive grammar), `lookup` (`@detectLookup`: Log4j/EL/SpEL/OGNL static evaluator + RFC 4515 LDAP filter parser `ldap.rs`), `path` (`@detectPath`: canonicaliser, traversal, overlong UTF-8, PHP stream wrappers, sensitive files)
-  - Phase 2: `xss` (`@detectXSS2`: HTML5 tag/attribute tokenizer, SVG/meta/URI/CSS/srcdoc, breakout contexts, shared ECMAScript lexer/parser `js.rs` incl. template literals), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell lexer + iterative pipeline/subshell IR parser + `$IFS`/brace/process-sub/PowerShell de-obfuscation)
-  - Phase 3: `template` (`@detectSSTI`: multi-engine block extractor including `[[…]]`, expression lexer with escape/concat folding, structural parser), `nosql` (`@detectNoSQL`: structural JSON/JS-object/bracket parser, shared `js.rs` MongoDB/Lua parser, Redis RESP/inline/CRLF parser, deserialization & prototype-pollution parser `deser.rs`), `ssrf` (`@detectSSRF`: URL authority + WHATWG IPv4/IPv6 spellings + cloud metadata + OAST), `xml` (`@detectXXE`: XML 1.0/DTD/PI tokenizer with CDATA-smuggled DTD descent, XInclude/XSLT judge, entity-expansion dependency graph, XPath 1.0/2.0 injection detector)
-- **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [langs=...]`)**:
-  orchestrates optional bounded decoding (`decode_variants_with_profile`),
-  single-pass `ByteProfile` reuse (`detect_with_profile`), containment-first
-  attribution ordering (`DETECT_ORDER`: `Xml → Lookup → Template → Xss → NoSql
-  → Sql → Shell → Ssrf → Path`), surface-aware single-field and whole-request
-  HPP/cross-field correlation (`detect_field` / `detect_request` in `context.rs`),
-  opt-in SSRF OAST domains (`Config::with_ssrf_oast_domains`), and configurable
-  `fail_closed_over_budget`.
-- **Fuzz targets**: `sql_detect` and `semantic_detect` (differential
-  `detect == detect_with_profile`, `decode_variants == decode_variants_with_profile`,
-  `Engine::detect` vs `Engine::analyze` max-tier consistency, and OAST checks).
+  optional `[low|medium|high]` tier, defaulting to `medium`, and supports
+  `capture` populating `TX.0 = construct`, `TX.1 = language`, `TX.2 = tier`,
+  `TX.3 = decode_path`, `TX.4 = matched_snippet`, `TX.5 = also_matched`;
+  `@detectSQLi` and `@detectXSS` are unchanged):
+  - Phase 1: `sql` (`@detectSQLi2`), `lookup` (`@detectLookup`: Log4j/Text4Shell/EL/SpEL/OGNL), `path` (`@detectPath`: traversal, PHP wrappers, K8s/AWS/Docker/Actuator secrets, `/proc/<pid>/`, nginx alias traversal, Windows UNC)
+  - Phase 2: `xss` (`@detectXSS2`: HTML5 tokenizer with monotonic O(N) caches, Alpine/htmx/Vue/Angular directives, `<noscript>`/`<svg><style>` mXSS, shared ECMAScript parser `js.rs` with tail-window budget coverage), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell / argument injection)
+  - Phase 3: `template` (`@detectSSTI`: Jinja2/Twig/Freemarker/ERB/Velocity/Thymeleaf/Smarty/Razor/Handlebars/HFS/XWiki/Jelly/Pug), `nosql` (`@detectNoSQL`: MongoDB JSON/JS/`$where` + Redis RESP/inline/Lua), `ssrf` (`@detectSSRF`: WHATWG slash/IP spellings, K8s internal services, cloud metadata, OAST, strict per-directive W3C CSP check), `xml` (`@detectXXE`: XXE/DTD/XInclude/XSLT/Billion Laughs + W3C/Apple plist DTD allowlist)
+  - Phase 4 (#164): `deser` (`@detectDeser`: Java `rO0ABX`/raw/hex with `Low` unknown-stream clue, Fastjson/Jackson `@type` & arrays, XStream/`XMLDecoder`, PHP `serialize`, Python `pickle`, .NET `$type`/`BinaryFormatter`, Ruby `Marshal`/YAML, `node-serialize`, YAML alias bombs, Prototype Pollution), `ldap` (`@detectLDAP`: RFC 4515/4526 filters + standalone distinction), `xpath` (`@detectXPath`: XPath 1.0/2.0 breakouts vs standalone queries), `code` (`@detectCode`: PHP/Python/Node.js/Java/Ruby code exec, JSP/ASP.NET & SSI directives)
+- **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [fail_open_budget] [oast=...] [langs=...]`)**:
+  orchestrates bounded decoding, single-pass `ByteProfile` reuse, containment-first
+  attribution (`DETECT_ORDER`), `InspectionReport` (`best`, `findings`, `incomplete`),
+  transitional legacy `langs=` expansion with `!lang` exclusion, surface/RFC-header-aware
+  `detect_field` (`ContentKind::Plain`/`Url`/`RichText`/`Code`/`QueryDsl`), and
+  deterministic cross-surface HPP `detect_request` (`context.rs`).
+- **Tests & fuzz targets**: `tests/sql.rs`, `tests/framework.rs`, `tests/linearity.rs`
+  (universal atom linearity across all 13 analysers + decoder + `detect_request` on 2 MiB stack),
+  `tests/robustness.rs` (budget/exemption/mutation-retention invariants + business-context benign checks),
+  and `fuzz/fuzz_targets/{sql_detect,semantic_detect}.rs` (with pathological seeds in `fuzz/seeds/semantic_detect/`).
 
 ### Compiler-frontend parser evaluation (v1 → v2)
 
@@ -306,6 +314,18 @@ Evaluated on the stratified multi-source corpus (`/data/wafi-datasets/semantic-e
   3. **Wave 3 — Deeper existing parsers**: PHP stream wrappers (`php://filter`, `phar://`, `expect://`, `data://`) and IIS/UNC/UTF-8 path edge cases (`path.rs`: Holdout `path` `95.90% → 96.49%`), CRLF-smuggled Redis RESP/inline commands (`nosql/redis.rs`), and Jinja2/Twig/Freemarker/Velocity/ERB/Handlebars/Mako/Pug/Thymeleaf edge cases (`template/`).
   4. **Wave 4 — Request-level context, HPP & cross-field correlation (`context.rs`)**: new `Engine::detect_field` (surface-aware language selection & header-specific policies for `Path`, `QueryArg`, `BodyArg`, `JsonValue`, `Cookie`, `Header`, `RawBody`) and `Engine::detect_request` (duplicate-key HTTP Parameter Pollution split-payload reassembly and cross-field tier escalation), plus single-pass CPU hotspot optimizations in `xml/mod.rs` (**5.3×–9.9×** faster) and `deser.rs` / `nosql/mod.rs` (**2.2×** faster).
 
+- **v2.5 (Security & Credibility Hardening, #156 / #157–#167)**: resolved every verified DoS, bypass, coverage, taxonomy, and evaluation-credibility gap from the v2.4 review:
+  1. **P0 CPU amplification eliminated (#157)**: fixed all 4 quadratic loops (`code::find_php_tag`/`find_jsp_aspnet_directive`/`find_ssi_directive`, `xss::scan_html` `<!--` and `<style>` monotonic caches, `sql` incremental `prose_words`) and `deser::check_java_serialized` (`rO0ABX` + single-pass gadget matcher + probe cap). End-to-end 64 KiB `replay_raw` latency with `scripts/bench/eval/semantic-rules.conf` dropped from **21.09 s → 7.1 ms** (`<?php `), **5.68 s → 4.9 ms** (`rO0ABQUJD`), **4.06 s → 7.2 ms** (`<style>`), **1.24 s → 8.9 ms** (`<!-- `), and **0.61 s → 6.8 ms** (`union `). Added unified `max_work_bytes` budgeting, `tests/linearity.rs`, and 5 pathological seeds in `fuzz/seeds/semantic_detect/`.
+  2. **P0 silent budget drops & forgeable exemptions eliminated (#158, #159)**: added `InspectionReport` + `IncompleteInspection`, head+tail scanning across all length-bounded analysers, JS/template tail-window parsing, decoy-resistant homogeneous BFS decoding, verified structural binary checks (`is_verified_binary`), localized two-sided noise checks (`has_local_telemetry_noise`), strict per-directive W3C CSP validation, and RFC transport-header validation in `context.rs`.
+  3. **P1 decoder, SQL, deserialization, code-exec & multi-language coverage (#161–#164)**: fixed all 10 verified decoder gaps (`data=<b64>`, `/api/<b64>`, `tok-<b64>`, MIME-wrapped Base64, UTF-16LE/control-tolerant Base64, depth 4, octal, spaced hex, full RFC 2152 UTF-7, WHATWG named entities) + `inspect_with_variants`; added Claroty PostgreSQL/MySQL/SQLite JSON operators, regex/compare/truthy SQL forms, `ATTACH DATABASE`/`HANDLER`/`PREPARE`/`DO`/`PRAGMA`/`VACUUM`/`MERGE`/`LOAD DATA`/`EXPLAIN`/`KILL`/`WITH`/`UNION TABLE`/`UNION VALUES`; promoted `Deser`, `Ldap`, `XPath`, and `Code` to dedicated `Language` variants (`Language::ALL.len() == 13`, with transitional `langs=` compat + `!lang` exclusion); added Fastjson/Jackson, XStream/`XMLDecoder`, Python `pickle`, .NET `BinaryFormatter`, Ruby `Marshal`/YAML, `node-serialize`, bare PHP/Python/Node/Java/Ruby code injection, CLI argument injection, K8s/AWS/Docker/Actuator/nginx-alias/UNC paths, Alpine/htmx/Vue/`<noscript>` mXSS, and RFC 4526 LDAP breakouts.
+  4. **P1 `detect_request`, business-context precision, canonical ruleset & rich evidence (#160, #165–#167)**: eliminated HPP evidence double-counting, made `detect_request` 100% deterministic with cross-surface Query+Form HPP and >8-value tail coverage, added `ContentKind` policies + Apple plist allowlist + standalone LDAP/XPath + Markdown backtick demotion, updated canonical `scripts/bench/eval/semantic-rules.conf` (IDs `210001–210003`) to `@detectSemantic medium decode` with `TX.0..=TX.5` captures.
+  5. **Verified v2.5 end-to-end numbers via shipped `scripts/bench/eval/semantic-rules.conf`** (`replay_raw`):
+     - **BlazeHTTP E7** (`n = 33,877`): **599/658 (91.03%) attack recall** (+15.2 pp vs v2.4 shipped rules `75.8%`, +5.0 pp vs v2.4 eval `86.0%`), **28/33,219 (0.084%) benign FPR** (web browsing corpus; lower than SafeLine Strict `0.099%`).
+     - **Payloads E9** (`n = 5,548`): **3,464/5,548 (62.44%, +98 attacks vs v2.4)** — LDAP **38.28%** (49/128, 2.04× vs v2.4), RCE **51.38%** (616/1199, +5.17 pp), LFI **53.42%**, NoSQL **82.69%**, SQLi **73.96%**, SSTI **98.10%**, XSS **58.56%**, XXE **71.57%**.
+     - **Dev `benign_hard`** (`n = 272,340`, browsing/telemetry traffic): **0.173% M+ / 0.143% H** (Dev `attacks_in_scope` `n = 176,660`: **85.82% M+ / 78.29% H**, +914 M+ / +989 H attacks vs v2.4; `detect_request` net positive: +36 H attacks vs +3 H benign).
+
+> **Reporting note (#160):** On the Locked Holdout table below, micro-averaged recall (`96.47%`) is heavily weighted toward SQL (69.3% of samples) and Path (19.9%); the unweighted 9-language macro average is **90.37%**, and classes with `n < 100` (`template` `n=87`, `xml` `n=18`, `nosql` `n=16`, `lookup` `n=9`) have wide 95% Clopper-Pearson confidence intervals (`lookup` 66%–100%, `nosql` 48%–93%, `xml` 82%–100%, `template` 69%–87%). Benign FPR figures from `openappsec-legit` and BlazeHTTP reflect general web-browsing traffic; developer UGC, query-DSL APIs, and CMS editors should configure per-field `ContentKind` policies (`context.rs`) or rule exclusions (#166).
+
 #### Locked Holdout head-to-head: `wafi-semantic` v2.4 vs OWASP CRS 4.32.0 PL1 (`crs_vs_semantic`)
 
 Measured on the exact same 258,326 locked Holdout requests (40,692 attacks + 217,634 benign). `CRS-App` loads only CRS application-attack rules (`901`, `905`, `930–944`, `949` + XML/JSON body processors, excluding `911/913/920/921/922` protocol/method/scanner rules); `CRS-Full` loads all `REQUEST-*.conf`.
@@ -337,7 +357,8 @@ Key takeaways:
 ### Reproducible A/B evaluation & FTW regression export
 
 The canonical blocking SecLang ruleset (`scripts/bench/eval/semantic-rules.conf`,
-IDs `210001–210015`) is wired into WaFi's evaluation suite for both local
+IDs `210001–210003`, using `@detectSemantic medium decode` with `TX.0..=TX.5`
+captures) is wired into WaFi's evaluation suite for both local
 in-process and 3-VM Azure rig A/B runs (`crs` vs `semantic` vs `crs+semantic`):
 
 ```bash

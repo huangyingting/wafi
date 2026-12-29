@@ -5,8 +5,8 @@
 mod grammar;
 mod lexer;
 
-use crate::profile::{ByteClass, ByteProfile};
-use crate::{Analyser, Finding, Language, Tier};
+use crate::profile::{ByteClass, ByteProfile, is_verified_binary};
+use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use grammar::{Before, Seen};
 
 /// Fast prefilter: any SQL injection needs at least 2 bytes (e.g. `'#`) and a
@@ -56,6 +56,10 @@ impl Analyser for SqlAnalyser {
     fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
         detect_with_profile(input, profile)
     }
+
+    fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+        inspect_with_profile(input, profile)
+    }
 }
 
 fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
@@ -65,7 +69,7 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
     let value_head = quoted || !seen.word_head;
     let tautology = seen.boolean
         && value_head
-        && (seen.constant_comparison || (seen.true_condition && injected));
+        && (seen.constant_comparison || seen.sql_truthy || (seen.true_condition && injected));
     let real_union = seen.union_select && (seen.union_sql_item || seen.truncated || quoted);
     if !seen.complete {
         // Invalid further on: the database would reject it, but the
@@ -102,6 +106,13 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
         (High, "sql.subquery")
     } else if seen.subquery && seen.function {
         (Medium, "sql.subquery")
+    } else if seen.conditional_cmp {
+        let tier = if quoted || seen.constant_comparison {
+            High
+        } else {
+            Medium
+        };
+        (tier, "sql.boolean_condition")
     } else if seen.boolean && seen.comparison && value_head {
         let tier = if quoted || seen.function {
             High
@@ -109,13 +120,17 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
             Medium
         };
         (tier, "sql.boolean_condition")
-    } else if quoted && seen.constant_comparison && !seen.unterminated_prose_cmp {
+    } else if (quoted && seen.constant_comparison && !seen.unterminated_prose_cmp)
+        || seen.implicit_cast_bypass
+    {
         (Medium, "sql.tautology")
     } else if seen.order_by && (injected || seen.order_by_position) {
         let tier = if injected { High } else { Medium };
         (tier, "sql.order_by")
     } else if quoted && seen.truncated {
         (Medium, "sql.comment_truncation")
+    } else if seen.implicit_cast_fragment {
+        (Low, "sql.implicit_cast_fragment")
     } else if quoted && seen.boolean {
         (Low, "sql.boolean_fragment")
     } else {
@@ -130,13 +145,19 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
 }
 
 pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
-    if crate::profile::is_likely_binary(input, profile) {
-        return None;
+    inspect_with_profile(input, profile).finding
+}
+
+pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    if is_verified_binary(input, profile) {
+        return AnalysisOutcome::default();
     }
     let mut best: Option<Finding> = None;
+    let mut saw_over_budget = false;
     let mut consider =
         |start: usize, backslash: bool, before: Before, context: &'static str| -> bool {
             let seen = grammar::walk(input, start, backslash, before);
+            saw_over_budget |= seen.over_budget;
             let Some((mut tier, construct)) = judge(&seen, before == Before::String) else {
                 return false;
             };
@@ -156,12 +177,18 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
         };
 
     if consider(0, true, Before::Nothing, "bare") {
-        return best;
+        return AnalysisOutcome {
+            finding: best,
+            incomplete: None,
+        };
     }
     // Dialects disagree on whether `\` escapes, which moves the breakout.
     let modes: &[bool] = if profile.has(ByteClass::Backslash) {
         if consider(0, false, Before::Nothing, "bare") {
-            return best;
+            return AnalysisOutcome {
+                finding: best,
+                incomplete: None,
+            };
         }
         &[true, false]
     } else {
@@ -181,7 +208,10 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 if let Some(start) = lexer::string_end(input, 0, quote, escapes)
                     && consider(start, backslash, Before::String, context)
                 {
-                    return best;
+                    return AnalysisOutcome {
+                        finding: best,
+                        incomplete: None,
+                    };
                 }
             }
         }
@@ -200,15 +230,26 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 | ByteClass::Slash as u32
                 | ByteClass::OpPunct as u32,
         );
+    let mut probe_budget_hit = false;
+    let mut embedded_truncated = false;
     if best.as_ref().is_none_or(|b| b.tier < Tier::High)
         && profile.has_alpha()
         && (has_paren || has_kw_sep)
     {
-        let scan_len = input.len().min(64 * 1024);
+        const EMBEDDED_SCAN_CAP: usize = 64 * 1024;
+        const MAX_EMBEDDED_PROBES: usize = 16;
+        embedded_truncated = input.len() > EMBEDDED_SCAN_CAP;
+        let scan_len = input.len().min(EMBEDDED_SCAN_CAP);
         let bytes = &input[..scan_len];
         let mut i = 1usize;
         let mut probes = 0usize;
-        while i < scan_len && probes < 8 {
+        // Incrementally count ASCII-alphabetic whitespace-delimited words before `i`
+        // so embedded `union` probing stays strictly O(N) (#157).
+        let mut prose_words = 0usize;
+        let mut in_word = bytes[0] > 0x20;
+        let mut word_all_alpha = bytes[0].is_ascii_alphabetic();
+
+        while i < scan_len {
             let b = bytes[i];
             if has_paren && b == b')' && bytes[i - 1] != b')' {
                 let mut k = i;
@@ -239,8 +280,13 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                                 && rest[..2].eq_ignore_ascii_case(b"as")
                                 && rest.get(2).is_some_and(|&c| c <= 0x20))));
                 if starts_clause {
+                    if probes >= MAX_EMBEDDED_PROBES {
+                        probe_budget_hit = true;
+                        break;
+                    }
                     probes += 1;
                     let seen = grammar::walk(input, i, true, Before::Value);
+                    saw_over_budget |= seen.over_budget;
                     if let Some((tier, construct)) = judge(&seen, false) {
                         let strong = seen.union_select
                             || seen.stacked
@@ -254,6 +300,23 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                                 context: "embedded_paren",
                                 span: i..input.len(),
                             });
+                            if tier == Tier::High {
+                                break;
+                            }
+                        }
+                    }
+                    // Advance `i` to `k` while updating incremental word state.
+                    for &c in &bytes[i..k] {
+                        if c <= 0x20 {
+                            if in_word && word_all_alpha {
+                                prose_words += 1;
+                            }
+                            in_word = false;
+                        } else if !in_word {
+                            in_word = true;
+                            word_all_alpha = c.is_ascii_alphabetic();
+                        } else {
+                            word_all_alpha &= c.is_ascii_alphabetic();
                         }
                     }
                     i = k;
@@ -266,8 +329,13 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 && bytes[i..i + 7].eq_ignore_ascii_case(b"waitfor")
                 && bytes.get(i + 7).is_some_and(|&c| c <= 0x20)
             {
+                if probes >= MAX_EMBEDDED_PROBES {
+                    probe_budget_hit = true;
+                    break;
+                }
                 probes += 1;
                 let seen = grammar::walk(input, i, true, Before::Value);
+                saw_over_budget |= seen.over_budget;
                 if seen.stacked && best.as_ref().is_none_or(|cur| Tier::High > cur.tier) {
                     best = Some(Finding {
                         tier: Tier::High,
@@ -275,10 +343,10 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                         context: "embedded_waitfor",
                         span: i..input.len(),
                     });
+                    break;
                 }
-                i += 7;
-                continue;
-            } else if (b == b'u' || b == b'U')
+            } else if prose_words < 2
+                && (b == b'u' || b == b'U')
                 && i + 12 <= scan_len
                 && matches!(
                     bytes[i - 1],
@@ -287,15 +355,17 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 && bytes[i..i + 5].eq_ignore_ascii_case(b"union")
                 && bytes.get(i + 5).is_some_and(|&c| c <= 0x20 || c == b'/')
             {
-                // Avoid matching English prose like "How do I use UNION SELECT 1,2 in MySQL?".
-                let prefix = &bytes[..i];
-                let prose_words = prefix
-                    .split(|&c| c <= 0x20)
-                    .filter(|w| !w.is_empty() && w.iter().all(u8::is_ascii_alphabetic))
-                    .count();
-                if prose_words < 2 {
+                // Include an unclosed alphabetic word right before `i` if separated by `/` or `,`.
+                let effective_words =
+                    prose_words + usize::from(in_word && word_all_alpha && bytes[i - 1] <= 0x20);
+                if effective_words < 2 {
+                    if probes >= MAX_EMBEDDED_PROBES {
+                        probe_budget_hit = true;
+                        break;
+                    }
                     probes += 1;
                     let seen = grammar::walk(input, i, true, Before::Nothing);
+                    saw_over_budget |= seen.over_budget;
                     if seen.union_select
                         && (seen.union_sql_item || seen.truncated)
                         && (seen.complete || seen.truncated || seen.dangerous)
@@ -312,14 +382,56 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                                 context: "embedded_union",
                                 span: i..input.len(),
                             });
+                            if tier == Tier::High {
+                                break;
+                            }
                         }
                     }
                 }
-                i += 5;
-                continue;
+            }
+
+            if b <= 0x20 {
+                if in_word && word_all_alpha {
+                    prose_words += 1;
+                }
+                in_word = false;
+            } else if !in_word {
+                in_word = true;
+                word_all_alpha = b.is_ascii_alphabetic();
+            } else {
+                word_all_alpha &= b.is_ascii_alphabetic();
             }
             i += 1;
         }
     }
-    best
+
+    let incomplete = if probe_budget_hit {
+        Some(IncompleteInspection {
+            language: Some(Language::Sql),
+            reason: "embedded_probe_budget",
+            scanned_bytes: input.len().min(64 * 1024),
+            input_bytes: input.len(),
+        })
+    } else if saw_over_budget {
+        Some(IncompleteInspection {
+            language: Some(Language::Sql),
+            reason: "token_budget",
+            scanned_bytes: input.len(),
+            input_bytes: input.len(),
+        })
+    } else if embedded_truncated && best.is_none() {
+        Some(IncompleteInspection {
+            language: Some(Language::Sql),
+            reason: "scan_bytes_truncated",
+            scanned_bytes: 64 * 1024,
+            input_bytes: input.len(),
+        })
+    } else {
+        None
+    };
+
+    AnalysisOutcome {
+        finding: best,
+        incomplete,
+    }
 }

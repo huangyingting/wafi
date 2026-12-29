@@ -2,34 +2,11 @@
 //! attribute tokenizer paired with a bounded JavaScript analyser across HTML
 //! text, attribute-breakout, URL-attribute, and script-body contexts.
 
-use crate::profile::{ByteClass, ByteProfile};
-use crate::{Analyser, Finding, Language, Tier};
+use crate::profile::{ByteClass, ByteProfile, head_tail_slices, is_verified_binary};
+use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_TOKENS: usize = 16_384;
-
-/// Heuristic check for raw binary payloads (PNG/JPEG/GZIP/PDF/ZIP or dense
-/// control bytes) that should not trigger `over_budget` or waste CPU in JS parsing.
-fn is_likely_binary(input: &[u8]) -> bool {
-    if input.len() >= 4
-        && (input.starts_with(b"\x89PNG")
-            || input.starts_with(b"\xff\xd8\xff")
-            || input.starts_with(b"\x1f\x8b\x08")
-            || input.starts_with(b"PK\x03\x04")
-            || input.starts_with(b"%PDF-"))
-    {
-        return true;
-    }
-    let sample = &input[..input.len().min(512)];
-    if sample.len() < 32 {
-        return false;
-    }
-    let ctl = sample
-        .iter()
-        .filter(|&&b| (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f)
-        .count();
-    ctl * 10 >= sample.len()
-}
 
 /// Fast prefilter: XSS requires `<`, or `=` (attribute breakout), or `:`
 /// (URL schemes), or a quote paired with `(` / `` ` `` / `;`, or `.`/`[` + `(`.
@@ -86,6 +63,10 @@ impl Analyser for XssAnalyser {
 
     fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
         detect_with_profile(input, profile)
+    }
+
+    fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+        inspect_with_profile(input, profile)
     }
 }
 
@@ -611,15 +592,35 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
     }
 }
 
-/// Scan `input` in HTML text context using an iterative HTML5 tag/attribute tokenizer.
-fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut Option<Finding>) {
+/// Scan `input` in HTML text context using a strictly O(N) iterative HTML5
+/// tag/attribute tokenizer with monotonic closing-delimiter caches (#157).
+fn scan_html(
+    input: &[u8],
+    profile: &ByteProfile,
+    context: &'static str,
+    allow_srcdoc: bool,
+    best: &mut Option<Finding>,
+    over_budget: &mut bool,
+) {
     let mut i = 0usize;
     let mut tokens = 0usize;
     let mut foreign_depth = 0u32;
+    // Monotonic caches so unclosed `<!--`, `<style>`, and `<noscript>` tags
+    // never cause O(N^2) rescanning (#157).
+    let mut next_comment_close: Option<usize> = None;
+    let mut comment_close_eof = false;
+    let mut next_rawtext_close: Option<usize> = None;
+    let mut rawtext_close_eof = false;
+    let mut next_style_close: Option<usize> = None;
+    let mut style_close_eof = false;
+    let mut checked_css_until: usize = 0;
+    let mut next_noscript_close: Option<usize> = None;
+    let mut noscript_close_eof = false;
 
     while i < input.len() {
         if tokens >= MAX_TOKENS {
-            if !is_likely_binary(input) {
+            *over_budget = true;
+            if !is_verified_binary(input, profile) {
                 update_best(
                     best,
                     Finding {
@@ -646,7 +647,8 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
         // `<style><!--</style><img src=x onerror=alert(1)//>`: only skip to
         // `-->` if a closing `-->` actually exists before a closing rawtext tag.
         if input[i..].starts_with(b"!--") {
-            let body = &input[i + 3..];
+            let body_start = i + 3;
+            let body = &input[body_start..];
             // HTML5 §13.2.5.42 abrupt-closing empty comments: `<!-->` and `<!--->`.
             if body.starts_with(b">") {
                 i += 4;
@@ -658,16 +660,52 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                 tokens += 1;
                 continue;
             }
-            let close_rel = body.windows(3).position(|w| w == b"-->");
-            let rawtext_close = body.windows(8).position(|w| {
-                w.eq_ignore_ascii_case(b"</style>") || w.eq_ignore_ascii_case(b"</title>")
-            });
-            if let Some(rel) = close_rel
-                && rawtext_close.is_none_or(|rt| rel < rt)
+            let close_pos = if comment_close_eof {
+                None
+            } else if let Some(pos) = next_comment_close
+                && pos >= body_start
             {
-                i = (i + 3 + rel + 3).min(input.len());
+                Some(pos)
             } else {
-                i += 3;
+                match body.windows(3).position(|w| w == b"-->") {
+                    Some(rel) => {
+                        let pos = body_start + rel;
+                        next_comment_close = Some(pos);
+                        Some(pos)
+                    }
+                    None => {
+                        comment_close_eof = true;
+                        None
+                    }
+                }
+            };
+            let rawtext_pos = if rawtext_close_eof {
+                None
+            } else if let Some(pos) = next_rawtext_close
+                && pos >= body_start
+            {
+                Some(pos)
+            } else {
+                match body.windows(8).position(|w| {
+                    w.eq_ignore_ascii_case(b"</style>") || w.eq_ignore_ascii_case(b"</title>")
+                }) {
+                    Some(rel) => {
+                        let pos = body_start + rel;
+                        next_rawtext_close = Some(pos);
+                        Some(pos)
+                    }
+                    None => {
+                        rawtext_close_eof = true;
+                        None
+                    }
+                }
+            };
+            if let Some(pos) = close_pos
+                && rawtext_pos.is_none_or(|rt| pos < rt)
+            {
+                i = (pos + 3).min(input.len());
+            } else {
+                i = body_start;
             }
             tokens += 1;
             continue;
@@ -923,6 +961,7 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                     )
                 {
                     let parsed = crate::js::analyze_script(val);
+                    *over_budget |= parsed.over_budget;
                     if parsed.has_sink_assign || parsed.has_high_call {
                         update_best(
                             best,
@@ -934,6 +973,50 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                             },
                         );
                     }
+                }
+                // Frontend framework execution directives: Alpine (`x-init`, `x-on:*`),
+                // htmx (`hx-on:*`, `hx-on-*`), Vue (`v-html` carrying HTML/script) (#163).
+                if attr_name.eq_ignore_ascii_case(b"x-init")
+                    || (attr_name.len() > 5 && attr_name[..5].eq_ignore_ascii_case(b"x-on:"))
+                    || (attr_name.len() > 6
+                        && (attr_name[..6].eq_ignore_ascii_case(b"hx-on:")
+                            || attr_name[..6].eq_ignore_ascii_case(b"hx-on-")))
+                {
+                    let parsed = crate::js::analyze_script(val);
+                    *over_budget |= parsed.over_budget;
+                    if parsed.is_xss_executable() {
+                        update_best(
+                            best,
+                            Finding {
+                                tier: Tier::High,
+                                construct: "xss.event_handler",
+                                context,
+                                span: tag_start..i.min(input.len()),
+                            },
+                        );
+                    }
+                } else if allow_srcdoc
+                    && attr_name.eq_ignore_ascii_case(b"v-html")
+                    && val.contains(&b'<')
+                {
+                    let vp = ByteProfile::of(val);
+                    scan_html(val, &vp, "vue_vhtml", false, best, over_budget);
+                }
+                // `<form action=//evil.com>` external scheme-relative hijack paired with `<input` (#163).
+                if tag_name.eq_ignore_ascii_case(b"form")
+                    && attr_name.eq_ignore_ascii_case(b"action")
+                    && val.trim_ascii_start().starts_with(b"//")
+                    && contains_ci(&input[i..input.len().min(i + 512)], b"<input")
+                {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: Tier::Medium,
+                            construct: "xss.form_hijack",
+                            context,
+                            span: tag_start..i.min(input.len()),
+                        },
+                    );
                 }
                 // Event handler attribute: `onerror=...`, `onload=...`, etc.
                 if is_known_event_handler(attr_name) {
@@ -948,7 +1031,9 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                     } else {
                         val
                     };
-                    let tier = if js_is_executable(ev_val) {
+                    let js_res = crate::js::analyze_script(ev_val);
+                    *over_budget |= js_res.over_budget;
+                    let tier = if js_res.is_xss_executable() {
                         Tier::High
                     } else if !val.is_empty() {
                         Tier::Medium
@@ -969,17 +1054,20 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                 } else if attr_name.len() >= 4
                     && attr_name[..2].eq_ignore_ascii_case(b"on")
                     && attr_name[2..].iter().all(|b| b.is_ascii_alphabetic())
-                    && js_is_executable(val)
                 {
-                    update_best(
-                        best,
-                        Finding {
-                            tier: Tier::High,
-                            construct: "xss.event_handler",
-                            context,
-                            span: tag_start..i.min(input.len()),
-                        },
-                    );
+                    let js_res = crate::js::analyze_script(val);
+                    *over_budget |= js_res.over_budget;
+                    if js_res.is_xss_executable() {
+                        update_best(
+                            best,
+                            Finding {
+                                tier: Tier::High,
+                                construct: "xss.event_handler",
+                                context,
+                                span: tag_start..i.min(input.len()),
+                            },
+                        );
+                    }
                 }
 
                 // URL attribute: `href="javascript:..."`, `src="data:text/html,..."`,
@@ -1022,7 +1110,8 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                         val
                     };
                     if srcdoc_val.contains(&b'<') {
-                        scan_html(srcdoc_val, "srcdoc", false, best);
+                        let sp = ByteProfile::of(srcdoc_val);
+                        scan_html(srcdoc_val, &sp, "srcdoc", false, best, over_budget);
                     }
                 }
 
@@ -1177,31 +1266,68 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
             }
         } else if tag_name.eq_ignore_ascii_case(b"style") && closed {
             let body_start = i;
-            let body_end = input[i..]
-                .windows(8)
-                .position(|w| w.eq_ignore_ascii_case(b"</style>"))
-                .map(|rel| i + rel)
-                .unwrap_or(input.len());
-            let style_body = &input[body_start..body_end];
-            if check_css_exec(style_body) {
-                update_best(
-                    best,
-                    Finding {
-                        tier: Tier::High,
-                        construct: "xss.css_expression",
-                        context,
-                        span: tag_start..body_end,
-                    },
-                );
+            let body_end = if style_close_eof {
+                input.len()
+            } else if let Some(pos) = next_style_close
+                && pos >= body_start
+            {
+                pos
+            } else {
+                match input[body_start..]
+                    .windows(8)
+                    .position(|w| w.eq_ignore_ascii_case(b"</style>"))
+                {
+                    Some(rel) => {
+                        let pos = body_start + rel;
+                        next_style_close = Some(pos);
+                        pos
+                    }
+                    None => {
+                        style_close_eof = true;
+                        input.len()
+                    }
+                }
+            };
+            // Strictly O(N): never run `check_css_exec` twice over the same byte range (#157).
+            if body_end > checked_css_until {
+                let scan_from = body_start.max(checked_css_until.saturating_sub(32));
+                let style_body = &input[scan_from..body_end];
+                checked_css_until = body_end;
+                if check_css_exec(style_body) {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: Tier::High,
+                            construct: "xss.css_expression",
+                            context,
+                            span: tag_start..body_end,
+                        },
+                    );
+                } else if contains_ci(style_body, b"url(//")
+                    || contains_ci(style_body, b"url(\"//")
+                    || contains_ci(style_body, b"url('//")
+                {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: Tier::Medium,
+                            construct: "xss.css_expression",
+                            context,
+                            span: tag_start..body_end,
+                        },
+                    );
+                }
             }
             // HTML5 foreign-content mXSS: inside `<svg>`/`<math>`, `<style>` is NOT
             // RAWTEXT — browsers decode HTML entities and CDATA inside it into live DOM tags.
             if allow_srcdoc && foreign_depth > 0 {
+                let style_body = &input[body_start..body_end];
                 if style_body.contains(&b'&')
                     && let Some(decoded) = crate::decode::decode_html_entities(style_body)
                     && decoded.contains(&b'<')
                 {
-                    scan_html(&decoded, "foreign_mxss", false, best);
+                    let dp = ByteProfile::of(&decoded);
+                    scan_html(&decoded, &dp, "foreign_mxss", false, best, over_budget);
                 } else if let Some(cdata) = style_body
                     .windows(9)
                     .position(|w| w.eq_ignore_ascii_case(b"<![cdata["))
@@ -1212,8 +1338,42 @@ fn scan_html(input: &[u8], context: &'static str, allow_srcdoc: bool, best: &mut
                         .position(|w| w == b"]]>")
                         .unwrap_or(inner.len());
                     if inner[..end].contains(&b'<') {
-                        scan_html(&inner[..end], "foreign_mxss", false, best);
+                        let ip = ByteProfile::of(&inner[..end]);
+                        scan_html(&inner[..end], &ip, "foreign_mxss", false, best, over_budget);
                     }
+                }
+            }
+        } else if allow_srcdoc && tag_name.eq_ignore_ascii_case(b"noscript") && closed {
+            // HTML5 scripting-enabled mXSS: `<noscript>` is RAWTEXT when JS is enabled,
+            // so `</noscript>` inside an attribute (`<noscript><p title="</noscript><img ...>">`)
+            // terminates `<noscript>` and exposes the trailing HTML as live DOM (#163).
+            let close_pos = if noscript_close_eof {
+                None
+            } else if let Some(pos) = next_noscript_close
+                && pos >= i
+            {
+                Some(pos)
+            } else {
+                match input[i..]
+                    .windows(11)
+                    .position(|w| w.eq_ignore_ascii_case(b"</noscript>"))
+                {
+                    Some(rel) => {
+                        let pos = i + rel;
+                        next_noscript_close = Some(pos);
+                        Some(pos)
+                    }
+                    None => {
+                        noscript_close_eof = true;
+                        None
+                    }
+                }
+            };
+            if let Some(pos) = close_pos {
+                let after = &input[pos + 11..];
+                if after.contains(&b'<') {
+                    let ap = ByteProfile::of(after);
+                    scan_html(after, &ap, "noscript_mxss", false, best, over_budget);
                 }
             }
         } else if is_dangerous_embed_tag(tag_name) && closed && (!is_plain_close || has_src) {
@@ -1332,10 +1492,13 @@ fn scan_attr_breakout(input: &[u8], best: &mut Option<Finding>) {
 /// (`window['alert'](...)`, `parent['eval'](...)`, `window['al'+'ert'](1)`).
 /// Uses the real ECMAScript parser in `crate::js` in strict breakout mode so
 /// random punctuation noise is rejected by grammar rather than heuristics.
-fn scan_js_breakout(input: &[u8], profile: &ByteProfile, best: &mut Option<Finding>) {
-    if (profile.has(ByteClass::Control) || profile.has(ByteClass::Nul) || input.len() >= 4)
-        && is_likely_binary(input)
-    {
+fn scan_js_breakout(
+    input: &[u8],
+    profile: &ByteProfile,
+    best: &mut Option<Finding>,
+    over_budget: &mut bool,
+) {
+    if is_verified_binary(input, profile) {
         return;
     }
     for (quote, cls, ctx) in [
@@ -1379,8 +1542,7 @@ fn scan_js_breakout(input: &[u8], profile: &ByteProfile, best: &mut Option<Findi
                     let stmt_end = stmt_full
                         .iter()
                         .position(|&b| b == b'\n' || b == b'\r')
-                        .unwrap_or(stmt_full.len())
-                        .min(512);
+                        .unwrap_or(stmt_full.len());
                     let stmt = stmt_full[..stmt_end].trim_ascii_start();
                     // Skip JSON object field separator `","key":`.
                     let looks_like_json_field = first == b','
@@ -1391,19 +1553,31 @@ fn scan_js_breakout(input: &[u8], profile: &ByteProfile, best: &mut Option<Findi
                             .is_some_and(|qend| {
                                 stmt[1 + qend + 1..].trim_ascii_start().starts_with(b":")
                             });
-                    if !looks_like_json_field
-                        && crate::js::analyze_breakout(stmt, Some(quote)).is_breakout_executable()
-                    {
-                        update_best(
-                            best,
-                            Finding {
-                                tier: Tier::High,
-                                construct: "xss.js_breakout",
-                                context: ctx,
-                                span: i..(i + 1 + stmt_end).min(input.len()),
-                            },
-                        );
-                        break;
+                    if !looks_like_json_field {
+                        let parsed = crate::js::analyze_breakout(stmt, Some(quote));
+                        *over_budget |= parsed.over_budget;
+                        if parsed.is_breakout_executable() {
+                            update_best(
+                                best,
+                                Finding {
+                                    tier: Tier::High,
+                                    construct: "xss.js_breakout",
+                                    context: ctx,
+                                    span: i..(i + 1 + stmt_end).min(input.len()),
+                                },
+                            );
+                            break;
+                        } else if parsed.over_budget && parsed.valid_syntax {
+                            update_best(
+                                best,
+                                Finding {
+                                    tier: Tier::Medium,
+                                    construct: "xss.over_budget",
+                                    context: ctx,
+                                    span: i..(i + 1 + stmt_end).min(input.len()),
+                                },
+                            );
+                        }
                     }
                 }
                 // If the input began with an opening quote (`'te' * alert('*') * 'xt'`),
@@ -1657,12 +1831,16 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
 }
 
 pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    inspect_with_profile(input, profile).finding
+}
+
+fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
     if !maybe_matches(profile) {
-        return None;
+        return (None, false);
     }
-    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
 
     let mut best: Option<Finding> = None;
+    let mut over_budget = false;
 
     // 1. Direct or quote-prefixed URL context (`javascript:alert(1)`, `"data:text/html,..."`).
     if profile.has(ByteClass::Colon) {
@@ -1682,7 +1860,7 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
 
     // 2. HTML text context (plus CDATA-unwrapped mXSS re-scan when `<![CDATA[` is present).
     if profile.has(ByteClass::Lt) {
-        scan_html(slice, "html", true, &mut best);
+        scan_html(slice, profile, "html", true, &mut best, &mut over_budget);
         if best.as_ref().is_none_or(|f| f.tier < Tier::High)
             && profile.has(ByteClass::Bang)
             && profile.has(ByteClass::Bracket)
@@ -1700,7 +1878,15 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                     k += 1;
                 }
             }
-            scan_html(&unwrapped, "html_cdata", false, &mut best);
+            let up = ByteProfile::of(&unwrapped);
+            scan_html(
+                &unwrapped,
+                &up,
+                "html_cdata",
+                false,
+                &mut best,
+                &mut over_budget,
+            );
         }
     }
 
@@ -1731,8 +1917,6 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
             let q = slice[pos - 1];
             tail.iter().position(|&b| b == q).unwrap_or(tail.len())
         } else if pos >= 1 && slice[pos - 1] == b'=' {
-            // Query/cookie `key=javascript:...` pair: stop at single `&`
-            // parameter separator (preserving JS `&&`) or HTML/line delimiters.
             let mut k = 0usize;
             while k < tail.len() {
                 let b = tail[k];
@@ -1779,8 +1963,52 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
             || (profile.has(ByteClass::Dot) && profile.has(ByteClass::Paren))
             || (profile.has(ByteClass::Bracket) && profile.has_alpha()))
     {
-        scan_js_breakout(slice, profile, &mut best);
+        scan_js_breakout(slice, profile, &mut best, &mut over_budget);
     }
 
-    best
+    (best, over_budget)
+}
+
+pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    if !maybe_matches(profile) {
+        return AnalysisOutcome::default();
+    }
+    let (head, tail) = head_tail_slices(input, MAX_SCAN_BYTES);
+    let (mut best, mut over_budget) = if tail.is_none() {
+        detect_window(head, profile)
+    } else {
+        let hp = ByteProfile::of(head);
+        detect_window(head, &hp)
+    };
+    let mut incomplete = None;
+    if let Some((tail_offset, tail_slice)) = tail {
+        if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+            let tp = ByteProfile::of(tail_slice);
+            let (tf, tob) = detect_window(tail_slice, &tp);
+            over_budget |= tob;
+            if let Some(mut tf) = tf {
+                tf.span = (tf.span.start + tail_offset).min(input.len())
+                    ..(tf.span.end + tail_offset).min(input.len());
+                update_best(&mut best, tf);
+            }
+        }
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Xss),
+            reason: "scan_bytes_truncated",
+            scanned_bytes: head.len() + tail_slice.len(),
+            input_bytes: input.len(),
+        });
+    }
+    if over_budget && incomplete.is_none() {
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Xss),
+            reason: "xss_or_js_budget",
+            scanned_bytes: input.len().min(MAX_SCAN_BYTES),
+            input_bytes: input.len(),
+        });
+    }
+    AnalysisOutcome {
+        finding: best,
+        incomplete,
+    }
 }

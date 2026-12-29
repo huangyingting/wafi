@@ -192,9 +192,15 @@ fn semantic_phase_operators_detect_and_capture_constructs() {
         SecRule ARGS:q "@detectNoSQL" "id:106,phase:2,pass,log,capture,setvar:tx.c=%{tx.0}"
         SecRule ARGS:q "@detectSSRF" "id:107,phase:2,pass,log,capture,setvar:tx.c=%{tx.0}"
         SecRule ARGS:q "@detectXXE" "id:108,phase:2,pass,log,capture,setvar:tx.c=%{tx.0}"
+        SecRule ARGS:q "@detectDeser" "id:112,phase:2,pass,log,capture,setvar:tx.c=%{tx.0}"
+        SecRule ARGS:q "@detectLDAP" "id:113,phase:2,pass,log,capture,setvar:tx.c=%{tx.0}"
+        SecRule ARGS:q "@detectXPath" "id:114,phase:2,pass,log,capture,setvar:tx.c=%{tx.0}"
+        SecRule ARGS:q "@detectCode" "id:115,phase:2,pass,log,capture,setvar:tx.c=%{tx.0}"
         SecRule ARGS:q "@detectSemantic" "id:109,phase:2,pass,log"
-        SecRule ARGS:q "@detectSemantic high decode" "id:110,phase:2,pass,log"
+        SecRule ARGS:q "@detectSemantic high decode" "id:110,phase:2,pass,log,capture,setvar:tx.lang=%{tx.1},setvar:tx.tier=%{tx.2},setvar:tx.dec=%{tx.3}"
         SecRule ARGS:q "@detectSemantic langs=sql,xss high" "id:111,phase:2,pass,log"
+        SecRule ARGS:q "@detectSemantic langs=nosql,!deser" "id:116,phase:2,pass,log"
+        SecRule ARGS:q "@detectSemantic langs=nosql" "id:117,phase:2,pass,log"
     "#;
     let matched = |q: &str| run(rules, Some("application/x-www-form-urlencoded"), q);
 
@@ -217,6 +223,28 @@ fn semantic_phase_operators_detect_and_capture_constructs() {
         ),
         "108"
     ));
+    // Phase 4 dedicated operators (#164): Deser, LDAP, XPath, Code.
+    assert!(has(
+        &matched("q=O%3A8%3A%22stdClass%22%3A1%3A%7Bs%3A1%3A%22a%22%3Bs%3A1%3A%22b%22%3B%7D"),
+        "112"
+    ));
+    assert!(has(
+        &matched("q=*%29%28uid%3D*%29%29%28%7C%28uid%3D*"),
+        "113"
+    ));
+    assert!(has(
+        &matched("q=x%27%5D+%7C+//password+%7C+//a%5B%27"),
+        "114"
+    ));
+    assert!(has(
+        &matched("q=%3C%3Fphp+system%28%27id%27%29%3B+%3F%3E"),
+        "115"
+    ));
+
+    // Transitional compat (#164): `langs=nosql` includes `deser`, while `langs=nosql,!deser` excludes it.
+    let php_deser =
+        matched("q=O%3A8%3A%22stdClass%22%3A1%3A%7Bs%3A1%3A%22a%22%3Bs%3A1%3A%22b%22%3B%7D");
+    assert!(has(&php_deser, "117") && !has(&php_deser, "116"));
 
     // Double-URL-encoded XSS: raw @detectSemantic misses it, `decode` catches it.
     let double_xss = matched("q=%25253Cscript%25253Ealert(1)%25253C%25252Fscript%25253E");
@@ -225,6 +253,32 @@ fn semantic_phase_operators_detect_and_capture_constructs() {
     // Language filter on @detectSemantic: SSRF does not trigger langs=sql,xss.
     let ssrf = matched("q=http%3A//169.254.169.254/latest/meta-data/");
     assert!(has(&ssrf, "109") && !has(&ssrf, "111"));
+
+    // Rich capture groups TX.0..=TX.4 (#167).
+    let cap_rules = r#"
+        SecRule ARGS:q "@detectSemantic medium decode" "id:201,phase:2,pass,capture"
+        SecRule TX:1 "@streq xss" "id:202,phase:2,pass"
+        SecRule TX:2 "@streq high" "id:203,phase:2,pass"
+        SecRule TX:3 "@streq url" "id:204,phase:2,pass"
+        SecRule TX:4 "@contains script" "id:205,phase:2,pass"
+    "#;
+    let caps = run(
+        cap_rules,
+        Some("application/x-www-form-urlencoded"),
+        "q=%253Cscript%253Ealert(1)%253C%252Fscript%253E",
+    );
+    assert!(
+        has(&caps, "201")
+            && has(&caps, "202")
+            && has(&caps, "203")
+            && has(&caps, "204")
+            && has(&caps, "205"),
+        "expected TX.1..=TX.4 capture matches, got {caps:?}"
+    );
+
+    // Canonical shipped ruleset must compile cleanly (#160).
+    let canonical = include_str!("../../../scripts/bench/eval/semantic-rules.conf");
+    assert!(ModSecurity::from_string(canonical).is_ok());
 
     // Benign query triggers nothing.
     assert!(matched("q=hello+world+2026").is_empty());

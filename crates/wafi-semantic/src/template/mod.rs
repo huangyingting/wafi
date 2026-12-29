@@ -12,8 +12,8 @@
 mod lexer;
 mod parser;
 
-use crate::profile::{ByteClass, ByteProfile};
-use crate::{Analyser, Finding, Language, Tier};
+use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use lexer::{BlockKind, MAX_SCAN_BYTES};
 
 /// Fast check for core (non-Jelly) template delimiters.
@@ -51,171 +51,11 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
     if has_core_template_chars(profile) {
         return true;
     }
-    // ServiceNow Apache Commons Jelly XML directives (`<g:evaluate>`, `<g2:evaluate>`)
-    // and inline PHP execution tags (`<?php ... ?>`, `<?= ... ?>`).
+    // ServiceNow Apache Commons Jelly XML directives (`<g:evaluate>`, `<g2:evaluate>`).
     profile.has(ByteClass::Lt)
         && profile.has_alpha()
-        && ((profile.len >= 12 && profile.has(ByteClass::Colon))
-            || (profile.len >= 8 && profile.has(ByteClass::Question)))
-}
-
-/// Detect Server-Side Include directives (`<!--#set var=...-->`, `<!--#include virtual=...-->`,
-/// `<!--#echo var=...-->`, `<!--#printenv-->`, `<!--#exec cmd=...-->`).
-fn find_ssi_directive(slice: &[u8]) -> Option<Finding> {
-    let mut i = 0usize;
-    while i + 8 < slice.len() {
-        if slice[i..].starts_with(b"<!--#") {
-            let rest = &slice[i + 5..];
-            let end = rest
-                .windows(3)
-                .position(|w| w == b"-->")
-                .map(|r| i + 5 + r + 3);
-            let is_ssi_cmd = (rest.len() >= 4
-                && rest[..4].eq_ignore_ascii_case(b"exec")
-                && rest.get(4).is_some_and(u8::is_ascii_whitespace))
-                || (rest.len() >= 3
-                    && rest[..3].eq_ignore_ascii_case(b"set")
-                    && rest.get(3).is_some_and(u8::is_ascii_whitespace)
-                    && rest.windows(4).any(|w| w.eq_ignore_ascii_case(b"var=")))
-                || (rest.len() >= 7
-                    && rest[..7].eq_ignore_ascii_case(b"include")
-                    && rest.get(7).is_some_and(u8::is_ascii_whitespace)
-                    && (rest.windows(8).any(|w| w.eq_ignore_ascii_case(b"virtual="))
-                        || rest.windows(5).any(|w| w.eq_ignore_ascii_case(b"file="))))
-                || (rest.len() >= 4
-                    && rest[..4].eq_ignore_ascii_case(b"echo")
-                    && rest.get(4).is_some_and(u8::is_ascii_whitespace)
-                    && rest.windows(4).any(|w| w.eq_ignore_ascii_case(b"var=")))
-                || (rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"printenv"));
-            if is_ssi_cmd && let Some(end_pos) = end {
-                return Some(Finding {
-                    tier: Tier::High,
-                    construct: "template.ssi_directive",
-                    context: "ssi",
-                    span: i..end_pos,
-                });
-            }
-            i += 5;
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-/// Detect inline PHP code execution tags (`<?php system(...); ?>`, `<?= md5(...); ?>`).
-fn find_php_tag(slice: &[u8]) -> Option<Finding> {
-    const PHP_SINKS: &[&[u8]] = &[
-        b"system(",
-        b"exec(",
-        b"shell_exec(",
-        b"passthru(",
-        b"proc_open(",
-        b"popen(",
-        b"eval(",
-        b"assert(",
-        b"phpinfo(",
-        b"md5(",
-        b"base64_decode(",
-        b"gethostbyname(",
-        b"file_get_contents(",
-        b"file_put_contents(",
-        b"readfile(",
-        b"echo ",
-        b"print(",
-        b"print ",
-        b"print_r(",
-        b"var_dump(",
-        b"die(",
-        b"exit(",
-        b"$_get[",
-        b"$_post[",
-        b"$_request[",
-    ];
-    let mut i = 0usize;
-    while i + 5 < slice.len() {
-        if slice[i] == b'<' && slice[i + 1] == b'?' {
-            let after = &slice[i + 2..];
-            let body_start = if after.len() >= 3
-                && after[..3].eq_ignore_ascii_case(b"php")
-                && after.get(3).is_some_and(|&b| b.is_ascii_whitespace())
-            {
-                Some(i + 5)
-            } else if after.first() == Some(&b'=') {
-                Some(i + 3)
-            } else {
-                None
-            };
-            if let Some(bs) = body_start {
-                let body_end = slice[bs..]
-                    .windows(2)
-                    .position(|w| w == b"?>")
-                    .map(|r| bs + r)
-                    .unwrap_or(slice.len());
-                let body = &slice[bs..body_end];
-                if PHP_SINKS
-                    .iter()
-                    .any(|s| body.windows(s.len()).any(|w| w.eq_ignore_ascii_case(s)))
-                {
-                    return Some(Finding {
-                        tier: Tier::High,
-                        construct: "template.php_tag",
-                        context: "php",
-                        span: i..(body_end + 2).min(slice.len()),
-                    });
-                }
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-/// Detect JSP / ASP.NET server-side directives (`<%@ page import="..." %>`,
-/// `<%@ Register ... %>`, `<%@ Assembly ... %>`, `<%@ Import ... %>`).
-fn find_jsp_aspnet_directive(slice: &[u8]) -> Option<Finding> {
-    let mut i = 0usize;
-    while i + 8 < slice.len() {
-        if slice[i] == b'<' && slice[i + 1] == b'%' && slice[i + 2] == b'@' {
-            let mut j = i + 3;
-            while j < slice.len() && slice[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let kw_start = j;
-            while j < slice.len() && slice[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            let kw = &slice[kw_start..j];
-            let is_directive = kw.eq_ignore_ascii_case(b"page")
-                || kw.eq_ignore_ascii_case(b"import")
-                || kw.eq_ignore_ascii_case(b"include")
-                || kw.eq_ignore_ascii_case(b"taglib")
-                || kw.eq_ignore_ascii_case(b"register")
-                || kw.eq_ignore_ascii_case(b"assembly")
-                || kw.eq_ignore_ascii_case(b"control");
-            if is_directive
-                && slice.get(j).is_some_and(u8::is_ascii_whitespace)
-                && let Some(rel_end) = slice[j..].windows(2).position(|w| w == b"%>")
-            {
-                let body = &slice[j..j + rel_end];
-                let has_attr = body.contains(&b'=');
-                if has_attr {
-                    return Some(Finding {
-                        tier: Tier::High,
-                        construct: "template.jsp_aspnet_directive",
-                        context: "jsp_aspnet",
-                        span: i..(j + rel_end + 2),
-                    });
-                }
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    None
+        && profile.len >= 12
+        && profile.has(ByteClass::Colon)
 }
 
 /// Detect ServiceNow / Apache Commons Jelly `<g:evaluate ...>` or `<g2:evaluate ...>`
@@ -275,6 +115,10 @@ impl Analyser for TemplateAnalyser {
     fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
         detect_with_profile(input, profile)
     }
+
+    fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+        inspect_with_profile(input, profile)
+    }
 }
 
 fn update_best(best: &mut Option<Finding>, candidate: Finding) {
@@ -291,32 +135,21 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
 }
 
 pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
-    if !maybe_matches(profile) {
-        return None;
-    }
-    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
-    let mut best: Option<Finding> = None;
+    inspect_with_profile(input, profile).finding
+}
 
-    if profile.has(ByteClass::Lt)
-        && profile.has(ByteClass::Percent)
-        && slice.contains(&b'@')
-        && let Some(dir) = find_jsp_aspnet_directive(slice)
-    {
-        return Some(dir);
+fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
+    if !maybe_matches(profile) {
+        return (None, false);
     }
+    let mut best: Option<Finding> = None;
+    let mut over_budget = false;
 
     if profile.has(ByteClass::Lt)
         && profile.has(ByteClass::Colon)
         && let Some(jelly) = find_jelly_evaluate(slice)
     {
-        return Some(jelly);
-    }
-
-    if profile.has(ByteClass::Lt)
-        && profile.has(ByteClass::Hash)
-        && let Some(ssi) = find_ssi_directive(slice)
-    {
-        return Some(ssi);
+        return (Some(jelly), false);
     }
 
     // Classic SSTI polyglot probe (`${{<%[%'"}}%\.`) and XWiki `{{groovy}}...{{/groovy}}` macros.
@@ -326,12 +159,15 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
             && profile.has(ByteClass::Percent)
             && slice.windows(7).any(|w| w == b"${{<%[%")
         {
-            return Some(Finding {
-                tier: Tier::High,
-                construct: "template.probe",
-                context: "polyglot",
-                span: 0..slice.len(),
-            });
+            return (
+                Some(Finding {
+                    tier: Tier::High,
+                    construct: "template.probe",
+                    context: "polyglot",
+                    span: 0..slice.len(),
+                }),
+                false,
+            );
         }
         if slice
             .windows(11)
@@ -344,12 +180,15 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 .windows(11)
                 .any(|w| w.eq_ignore_ascii_case(b"{{/python}}"))
         {
-            return Some(Finding {
-                tier: Tier::High,
-                construct: "template.directive_exec",
-                context: "xwiki",
-                span: 0..slice.len(),
-            });
+            return (
+                Some(Finding {
+                    tier: Tier::High,
+                    construct: "template.directive_exec",
+                    context: "xwiki",
+                    span: 0..slice.len(),
+                }),
+                false,
+            );
         }
     }
 
@@ -357,6 +196,7 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
         let scan = lexer::extract_blocks(slice);
 
         if scan.over_budget {
+            over_budget = true;
             update_best(
                 &mut best,
                 Finding {
@@ -376,6 +216,9 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 }
                 BlockKind::Directive => parser::analyze_directive(body, block.engine),
             };
+            if verdict.over_budget {
+                over_budget = true;
+            }
             if let Some(tier) = verdict.best_tier {
                 update_best(
                     &mut best,
@@ -406,6 +249,9 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 .any(|w| w.eq_ignore_ascii_case(b"child_process")))
     {
         let verdict = parser::analyze_expr(slice, false, "pug");
+        if verdict.over_budget {
+            over_budget = true;
+        }
         if let Some(tier) = verdict.best_tier {
             update_best(
                 &mut best,
@@ -419,15 +265,49 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
         }
     }
 
-    // Inline PHP execution tags (`<?php system(...); ?>`, `<?= md5(...); ?>`) as fallback
-    // so Smarty/Twig blocks embedding PHP keep their primary `template.gadget_chain` attribution.
-    if best.as_ref().is_none_or(|b| b.tier < Tier::High)
-        && profile.has(ByteClass::Lt)
-        && profile.has(ByteClass::Question)
-        && let Some(php) = find_php_tag(slice)
-    {
-        update_best(&mut best, php);
-    }
+    (best, over_budget)
+}
 
-    best
+pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    if !maybe_matches(profile) {
+        return AnalysisOutcome::default();
+    }
+    let (head, tail) = head_tail_slices(input, MAX_SCAN_BYTES);
+    let (mut best, mut over_budget) = if tail.is_none() {
+        detect_window(head, profile)
+    } else {
+        let hp = ByteProfile::of(head);
+        detect_window(head, &hp)
+    };
+    let mut incomplete = None;
+    if let Some((tail_offset, tail_slice)) = tail {
+        if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+            let tp = ByteProfile::of(tail_slice);
+            let (tf, tob) = detect_window(tail_slice, &tp);
+            over_budget |= tob;
+            if let Some(mut tf) = tf {
+                tf.span = (tf.span.start + tail_offset).min(input.len())
+                    ..(tf.span.end + tail_offset).min(input.len());
+                update_best(&mut best, tf);
+            }
+        }
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Template),
+            reason: "scan_bytes_truncated",
+            scanned_bytes: head.len() + tail_slice.len(),
+            input_bytes: input.len(),
+        });
+    }
+    if over_budget && incomplete.is_none() {
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Template),
+            reason: "template_budget",
+            scanned_bytes: input.len().min(MAX_SCAN_BYTES),
+            input_bytes: input.len(),
+        });
+    }
+    AnalysisOutcome {
+        finding: best,
+        incomplete,
+    }
 }

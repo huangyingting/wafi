@@ -4,8 +4,8 @@
 //! JVM/OGNL code-execution gadgets.
 
 use crate::decode::decode_base64_slice;
-use crate::profile::{ByteClass, ByteProfile};
-use crate::{Analyser, Finding, Language, Tier};
+use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_EVAL_PASSES: usize = 16;
@@ -18,9 +18,6 @@ const MAX_RESOLVED_BYTES: usize = 16 * 1024;
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
     if profile.len < 4 {
         return false;
-    }
-    if crate::ldap::maybe_matches(profile) {
-        return true;
     }
     if profile.has(ByteClass::Brace)
         && profile
@@ -53,6 +50,10 @@ impl Analyser for LookupAnalyser {
 
     fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
         detect_with_profile(input, profile)
+    }
+
+    fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+        inspect_with_profile(input, profile)
     }
 }
 
@@ -420,30 +421,39 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
 }
 
 pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    inspect_with_profile(input, profile).finding
+}
+
+fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
     if !maybe_matches(profile) {
-        return None;
+        return (None, false);
     }
-    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
     let has_brace = profile.has(ByteClass::Brace);
     let has_dollar_brace = has_brace && profile.has(ByteClass::Dollar);
 
     // Check raw input first for direct JNDI, Text4Shell, or EL/SpEL/OGNL gadgets.
     if has_dollar_brace {
         if let Some((tier, construct, start, end)) = check_jndi(slice) {
-            return Some(Finding {
-                tier,
-                construct,
-                context: "log4j",
-                span: start..end,
-            });
+            return (
+                Some(Finding {
+                    tier,
+                    construct,
+                    context: "log4j",
+                    span: start..end,
+                }),
+                false,
+            );
         }
         if let Some((tier, construct, start, end)) = check_text4shell(slice) {
-            return Some(Finding {
-                tier,
-                construct,
-                context: "commons_text",
-                span: start..end,
-            });
+            return (
+                Some(Finding {
+                    tier,
+                    construct,
+                    context: "commons_text",
+                    span: start..end,
+                }),
+                false,
+            );
         }
     }
     if has_brace
@@ -451,78 +461,148 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
             .has_any(ByteClass::Dollar as u32 | ByteClass::Hash as u32 | ByteClass::Percent as u32)
         && let Some((tier, construct, start, end)) = check_el_gadgets(slice)
     {
-        return Some(Finding {
-            tier,
-            construct,
-            context: "el",
-            span: start..end,
-        });
+        return (
+            Some(Finding {
+                tier,
+                construct,
+                context: "el",
+                span: start..end,
+            }),
+            false,
+        );
     }
     if let Some((tier, construct, start, end)) = check_bare_jvm_gadgets(slice, profile) {
-        return Some(Finding {
-            tier,
-            construct,
-            context: "spel",
-            span: start..end,
-        });
-    }
-
-    if let Some(ldap_finding) = crate::ldap::detect(slice, profile) {
-        return Some(ldap_finding);
+        return (
+            Some(Finding {
+                tier,
+                construct,
+                context: "spel",
+                span: start..end,
+            }),
+            false,
+        );
     }
 
     // Run bounded static evaluation for nested Log4j obfuscations only if `${` appears.
     if !has_dollar_brace {
-        return None;
+        return (None, false);
     }
-    let eval = static_eval_log4j(slice);
+    // If the buffer exceeds MAX_RESOLVED_BYTES before reaching `${`, evaluate starting
+    // from the first `${` so prepending 16 KiB of padding cannot starve static eval (#158).
+    let eval_slice = if slice.len() > MAX_RESOLVED_BYTES
+        && let Some(first_expr) = slice.windows(2).position(|w| w == b"${")
+    {
+        &slice[first_expr..]
+    } else {
+        slice
+    };
+    let eval = static_eval_log4j(eval_slice);
     if eval.expansions > 0 {
         if let Some((tier, construct, _, _)) = check_jndi(&eval.resolved) {
-            return Some(Finding {
-                tier,
-                construct,
-                context: "log4j_resolved",
-                span: 0..slice.len(),
-            });
+            return (
+                Some(Finding {
+                    tier,
+                    construct,
+                    context: "log4j_resolved",
+                    span: 0..slice.len(),
+                }),
+                eval.over_budget,
+            );
         }
         if let Some((tier, construct, _, _)) = check_text4shell(&eval.resolved) {
-            return Some(Finding {
-                tier,
-                construct,
-                context: "log4j_resolved",
-                span: 0..slice.len(),
-            });
+            return (
+                Some(Finding {
+                    tier,
+                    construct,
+                    context: "log4j_resolved",
+                    span: 0..slice.len(),
+                }),
+                eval.over_budget,
+            );
         }
         if let Some((tier, construct, _, _)) = check_el_gadgets(&eval.resolved) {
-            return Some(Finding {
-                tier,
-                construct,
-                context: "el_resolved",
-                span: 0..slice.len(),
-            });
+            return (
+                Some(Finding {
+                    tier,
+                    construct,
+                    context: "el_resolved",
+                    span: 0..slice.len(),
+                }),
+                eval.over_budget,
+            );
         }
-        // Multiple nested Log4j obfuscation ops (e.g. `${${lower:j}...`) even if
-        // truncated or using an unusual scheme.
         if eval.obfuscated_ops >= 2
             || (eval.obfuscated_ops >= 1 && find_ci(&eval.resolved, b"jndi").is_some())
         {
-            return Some(Finding {
-                tier: Tier::Medium,
-                construct: "lookup.obfuscated",
-                context: "log4j_resolved",
-                span: 0..slice.len(),
-            });
+            return (
+                Some(Finding {
+                    tier: Tier::Medium,
+                    construct: "lookup.obfuscated",
+                    context: "log4j_resolved",
+                    span: 0..slice.len(),
+                }),
+                eval.over_budget,
+            );
         }
     }
 
-    if eval.over_budget && eval.expansions > 0 {
-        return Some(Finding {
-            tier: Tier::Medium,
-            construct: "lookup.over_budget",
-            context: "log4j_resolved",
-            span: 0..slice.len(),
-        });
+    if eval.over_budget {
+        return (
+            (eval.expansions > 0).then_some(Finding {
+                tier: Tier::Medium,
+                construct: "lookup.over_budget",
+                context: "log4j_resolved",
+                span: 0..slice.len(),
+            }),
+            true,
+        );
     }
 
-    None
+    (None, false)
+}
+
+pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    if !maybe_matches(profile) {
+        return AnalysisOutcome::default();
+    }
+    let (head, tail) = head_tail_slices(input, MAX_SCAN_BYTES);
+    let (mut best, mut over_budget) = if tail.is_none() {
+        detect_window(head, profile)
+    } else {
+        let hp = ByteProfile::of(head);
+        detect_window(head, &hp)
+    };
+    let mut incomplete = None;
+    if let Some((tail_offset, tail_slice)) = tail {
+        if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+            let tp = ByteProfile::of(tail_slice);
+            let (tf, tob) = detect_window(tail_slice, &tp);
+            over_budget |= tob;
+            if let Some(mut tf) = tf {
+                tf.span = (tf.span.start + tail_offset).min(input.len())
+                    ..(tf.span.end + tail_offset).min(input.len());
+                if best.as_ref().is_none_or(|cur| tf.tier > cur.tier) {
+                    best = Some(tf);
+                }
+            }
+        }
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Lookup),
+            reason: "scan_bytes_truncated",
+            scanned_bytes: head.len() + tail_slice.len(),
+            input_bytes: input.len(),
+        });
+    }
+    if over_budget && incomplete.is_none() {
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Lookup),
+            reason: "eval_budget",
+            scanned_bytes: input.len().min(MAX_SCAN_BYTES),
+            input_bytes: input.len(),
+        });
+    }
+    AnalysisOutcome {
+        finding: best,
+        incomplete,
+    }
 }

@@ -4,10 +4,11 @@
 //! flags dangerous schemes, loopback, private networks, and cloud metadata
 //! endpoints.
 
-use crate::profile::{ByteClass, ByteProfile};
-use crate::{Analyser, Finding, Language, Tier};
+use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
+const MAX_URL_PROBES: usize = 64;
 
 /// Standard public out-of-band application security testing (OAST) callback domains
 /// used by Burp Collaborator, ProjectDiscovery Interactsh, DNSLog, Ceye, and Canarytokens.
@@ -28,18 +29,20 @@ const DEFAULT_OAST_DOMAINS: &[&[u8]] = &[
     b"oast.example.invalid",
 ];
 
-/// Fast prefilter: URLs need `:` + `/` (`http://`, `file:/`) or `//`,
-/// OR a bare hostname (`Dot` + alpha, len >= 7) that may be an OAST callback domain.
+/// Fast prefilter: URLs need `:` + `/` or `\` (`http://`, `http:\`, `file:/`),
+/// `//`, or a bare hostname/IP (`Dot` + alpha/digit, len >= 7).
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
     if profile.len < 6 {
         return false;
     }
-    if profile.has(ByteClass::Slash)
+    if (profile.has(ByteClass::Slash) || profile.has(ByteClass::Backslash))
         && (profile.has(ByteClass::Colon) || profile.has(ByteClass::Dot) || profile.has_alpha())
     {
         return true;
     }
-    profile.len >= 7 && profile.has(ByteClass::Dot) && profile.has_alpha()
+    profile.len >= 7
+        && profile.has(ByteClass::Dot)
+        && (profile.has_alpha() || profile.has(ByteClass::Digit))
 }
 
 pub struct SsrfAnalyser;
@@ -59,6 +62,10 @@ impl Analyser for SsrfAnalyser {
 
     fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
         detect_with_profile(input, profile)
+    }
+
+    fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+        inspect_with_profile(input, profile)
     }
 }
 
@@ -513,6 +520,12 @@ fn classify_hostname_with_oast(
     if trimmed.is_empty() {
         return None;
     }
+    if trimmed.eq_ignore_ascii_case(b"kubernetes.default.svc")
+        || matches_domain_suffix(trimmed, b"svc.cluster.local")
+        || matches_domain_suffix(trimmed, b"default.svc")
+    {
+        return Some((Tier::High, "ssrf.internal_service"));
+    }
     if DEFAULT_OAST_DOMAINS
         .iter()
         .any(|d| matches_domain_suffix(trimmed, d))
@@ -691,56 +704,129 @@ fn find_bare_oast_domain(slice: &[u8], oast_domains: &[String]) -> Option<Findin
     None
 }
 
-/// Detect W3C Content-Security-Policy header/report strings (e.g.
-/// `default-src 'self' ...; connect-src http://localhost:3000`) which list
-/// allowed origins and are not fetchable SSRF URL targets.
-fn is_csp_policy(slice: &[u8]) -> bool {
-    let trimmed = slice.trim_ascii_start();
-    const CSP_DIRECTIVES: &[&[u8]] = &[
-        b"default-src ",
-        b"script-src ",
-        b"style-src ",
-        b"img-src ",
-        b"connect-src ",
-        b"font-src ",
-        b"frame-src ",
-        b"frame-ancestors ",
-        b"object-src ",
-        b"media-src ",
-        b"child-src ",
-        b"worker-src ",
-        b"base-uri ",
-        b"form-action ",
+/// Strict W3C Content-Security-Policy header check (#159):
+/// Every non-empty `;`-separated segment MUST begin with a valid W3C CSP
+/// directive name, so an attacker cannot prepend `img-src 'self'; ` before an
+/// arbitrary SSRF URL (`img-src 'self'; http://169.254.169.254/`).
+/// Even when valid, callers MUST NOT exempt `cloud_metadata`, `dangerous_scheme`,
+/// or `oast_domain` findings.
+fn is_strict_csp_policy(slice: &[u8]) -> bool {
+    const CSP_DIRECTIVE_NAMES: &[&[u8]] = &[
+        b"default-src",
+        b"script-src",
+        b"script-src-elem",
+        b"script-src-attr",
+        b"style-src",
+        b"style-src-elem",
+        b"style-src-attr",
+        b"img-src",
+        b"connect-src",
+        b"font-src",
+        b"frame-src",
+        b"frame-ancestors",
+        b"object-src",
+        b"media-src",
+        b"child-src",
+        b"worker-src",
+        b"base-uri",
+        b"form-action",
+        b"manifest-src",
+        b"prefetch-src",
+        b"navigate-to",
+        b"report-uri",
+        b"report-to",
+        b"sandbox",
         b"upgrade-insecure-requests",
+        b"block-all-mixed-content",
+        b"require-trusted-types-for",
+        b"trusted-types",
+        b"plugin-types",
     ];
-    if !CSP_DIRECTIVES
-        .iter()
-        .any(|d| trimmed.len() >= d.len() && trimmed[..d.len()].eq_ignore_ascii_case(d))
-    {
+    let trimmed = slice.trim_ascii();
+    if !trimmed.contains(&b';') {
         return false;
     }
-    let Some(semi) = trimmed.iter().position(|&b| b == b';') else {
-        return false;
-    };
-    let after_semi = &trimmed[semi + 1..];
-    after_semi
-        .windows(5)
-        .any(|w| w.eq_ignore_ascii_case(b"-src "))
-        || after_semi
-            .windows(15)
-            .any(|w| w.eq_ignore_ascii_case(b"frame-ancestors"))
-        || after_semi
-            .windows(10)
-            .any(|w| w.eq_ignore_ascii_case(b"report-uri"))
-        || after_semi
-            .windows(9)
-            .any(|w| w.eq_ignore_ascii_case(b"report-to"))
-        || trimmed
-            .windows(6)
-            .any(|w| w.eq_ignore_ascii_case(b"'self'") || w.eq_ignore_ascii_case(b"'none'"))
-        || trimmed
-            .windows(8)
-            .any(|w| w.eq_ignore_ascii_case(b"'unsafe-"))
+    let mut directives = 0usize;
+    let mut has_src_or_token = false;
+    for seg in trimmed.split(|&b| b == b';') {
+        let seg = seg.trim_ascii();
+        if seg.is_empty() {
+            continue;
+        }
+        let name_end = seg
+            .iter()
+            .position(|&b| b.is_ascii_whitespace())
+            .unwrap_or(seg.len());
+        let name = &seg[..name_end];
+        if !CSP_DIRECTIVE_NAMES
+            .iter()
+            .any(|d| name.eq_ignore_ascii_case(d))
+        {
+            return false;
+        }
+        if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(b"-src") {
+            has_src_or_token = true;
+        }
+        directives += 1;
+    }
+    directives >= 2
+        && (has_src_or_token
+            || trimmed
+                .windows(6)
+                .any(|w| w.eq_ignore_ascii_case(b"'self'") || w.eq_ignore_ascii_case(b"'none'")))
+}
+
+/// Detect bare cloud metadata IPv4 (`169.254.169.254`) in compact values.
+fn find_bare_metadata_ip(slice: &[u8]) -> Option<Finding> {
+    const META: &[u8] = b"169.254.169.254";
+    if slice.len() < META.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + META.len() <= slice.len() {
+        if &slice[i..i + META.len()] == META {
+            let left_ok = i == 0 || !slice[i - 1].is_ascii_digit();
+            let end = i + META.len();
+            let right_ok = end == slice.len() || !slice[end].is_ascii_digit();
+            if left_ok && right_ok {
+                return Some(Finding {
+                    tier: Tier::High,
+                    construct: "ssrf.cloud_metadata",
+                    context: "bare_ip",
+                    span: i..end,
+                });
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Stricter URL-parameter SSRF check (used when `FieldContext.content_kind == ContentKind::Url`):
+/// also detects schemeless `localhost:<port>`, `127.0.0.1:<port>`, `[::1]:<port>` (#163).
+pub(crate) fn detect_schemeless_url_host(input: &[u8]) -> Option<Finding> {
+    let trimmed = input.trim_ascii();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    let host_end = trimmed
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(trimmed.len());
+    let authority = &trimmed[..host_end];
+    if !authority.contains(&b':') {
+        return None;
+    }
+    let host = extract_host(authority);
+    if let Some((tier, construct)) = classify_hostname(host) {
+        return Some(Finding {
+            tier,
+            construct,
+            context: "url_host",
+            span: 0..host_end,
+        });
+    }
+    None
 }
 
 /// Inspect one URL starting at `start` inside `input`.
@@ -861,28 +947,16 @@ fn inspect_url_at(input: &[u8], start: usize, oast_domains: &[String], best: &mu
     if !is_http_like_scheme(scheme) {
         return;
     }
-    let auth_slice = if let Some(rest) = after_colon.strip_prefix(b"//") {
-        rest
-    } else if !after_colon.starts_with(b"/") && !after_colon.is_empty() {
-        // WHATWG / Go / curl normalize `http:127.0.0.1/` (without `//`) to `http://127.0.0.1/`.
-        // Restrict slashless authority checks to high-confidence loopback/metadata hosts.
-        let auth_end = after_colon
-            .iter()
-            .position(|&b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n'))
-            .unwrap_or(after_colon.len());
-        let host = extract_host(&after_colon[..auth_end]);
-        if let Some((Tier::High, construct)) = classify_hostname_with_oast(host, oast_domains) {
-            update_best(
-                best,
-                Finding {
-                    tier: Tier::High,
-                    construct,
-                    context: "url",
-                    span: start..start + colon + 1 + auth_end,
-                },
-            );
-        }
-        return;
+    // WHATWG URL §4.3 normalizes any combination of `/` and `\` after special
+    // schemes (`http://`, `http:\\`, `http:/`, `http:\`, `http:127.0.0.1/`).
+    let slash_count = after_colon
+        .iter()
+        .take_while(|&&b| b == b'/' || b == b'\\')
+        .count();
+    let (auth_slice, high_only) = if slash_count >= 2 {
+        (&after_colon[slash_count..], false)
+    } else if slash_count == 1 || (!after_colon.is_empty() && after_colon[0] != b'/') {
+        (&after_colon[slash_count..], true)
     } else {
         return;
     };
@@ -906,6 +980,7 @@ fn inspect_url_at(input: &[u8], start: usize, oast_domains: &[String], best: &mu
         })
         .unwrap_or(auth_slice.len());
     let authority = &auth_slice[..auth_end];
+    let span_end = (start + colon + 1 + slash_count + auth_end).min(input.len());
 
     // Check both the post-`@` host and (in case of `@` parser differential) pre-`@` host.
     let host = extract_host(authority);
@@ -921,31 +996,54 @@ fn inspect_url_at(input: &[u8], start: usize, oast_domains: &[String], best: &mu
                 tier: Tier::High,
                 construct: "ssrf.cloud_metadata",
                 context: "url",
-                span: start..start + colon + 3 + auth_end,
+                span: start..span_end,
             },
         );
     }
-    if let Some((tier, construct)) = classify_hostname_with_oast(host, oast_domains) {
+    if let Some((tier, construct)) = classify_hostname_with_oast(host, oast_domains)
+        && (!high_only || tier == Tier::High)
+    {
         update_best(
             best,
             Finding {
                 tier,
                 construct,
                 context: "url",
-                span: start..start + colon + 3 + auth_end,
+                span: start..span_end,
             },
         );
     }
     if let Some(at) = authority.iter().position(|&b| b == b'@') {
         let pre_host = extract_host(&authority[..at]);
-        if let Some((tier, construct)) = classify_hostname_with_oast(pre_host, oast_domains) {
+        if let Some((tier, construct)) = classify_hostname_with_oast(pre_host, oast_domains)
+            && (!high_only || tier == Tier::High)
+        {
             update_best(
                 best,
                 Finding {
                     tier,
                     construct,
                     context: "url_userinfo",
-                    span: start..start + colon + 3 + auth_end,
+                    span: start..span_end,
+                },
+            );
+        }
+    }
+    // Fragment `@` parser differential (`http://evil.com#@127.0.0.1/`).
+    if let Some(after_frag_at) = url_tail.strip_prefix(b"#@") {
+        let fh_end = after_frag_at
+            .iter()
+            .position(|&b| matches!(b, b'/' | b'?' | b' ' | b'\t' | b'\r' | b'\n'))
+            .unwrap_or(after_frag_at.len());
+        let fh = extract_host(&after_frag_at[..fh_end]);
+        if let Some((Tier::High, construct)) = classify_hostname_with_oast(fh, oast_domains) {
+            update_best(
+                best,
+                Finding {
+                    tier: Tier::Medium,
+                    construct,
+                    context: "url_fragment_diff",
+                    span: start..(span_end + 2 + fh_end).min(input.len()),
                 },
             );
         }
@@ -962,6 +1060,10 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     detect_with_profile_and_oast(input, profile, &[])
 }
 
+pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    inspect_with_profile_and_oast(input, profile, &[])
+}
+
 /// Detect SSRF URLs, additionally flagging URLs whose host equals or is a
 /// subdomain of any configured out-of-band (OAST) callback domain.
 pub fn detect_with_profile_and_oast(
@@ -969,41 +1071,56 @@ pub fn detect_with_profile_and_oast(
     profile: &ByteProfile,
     oast_domains: &[String],
 ) -> Option<Finding> {
+    inspect_with_profile_and_oast(input, profile, oast_domains).finding
+}
+
+fn detect_window(
+    slice: &[u8],
+    profile: &ByteProfile,
+    oast_domains: &[String],
+) -> (Option<Finding>, Option<&'static str>) {
     if !maybe_matches(profile) {
-        return None;
+        return (None, None);
     }
-    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
 
-    // Fast path when no `/` is present: only a bare OAST callback hostname can match.
-    // Runs before `is_csp_policy` so non-URL fields skip CSP checks completely, and skips
-    // oversized non-URL blobs (bare headers/params are compact).
-    if !profile.has(ByteClass::Slash) {
-        if slice.len() > 1024 {
-            return None;
+    // Fast path when no `/` or `\` is present: check bare metadata IP or bare OAST hostname.
+    // Scans both head and tail windows on oversized inputs so padding cannot hide an OAST host (#158).
+    if !profile.has(ByteClass::Slash) && !profile.has(ByteClass::Backslash) {
+        if profile.has(ByteClass::Digit)
+            && let Some(meta) = find_bare_metadata_ip(slice)
+        {
+            return (Some(meta), None);
         }
-        return find_bare_oast_domain(slice, oast_domains);
+        const BARE_OAST_WINDOW: usize = 4096;
+        if slice.len() <= BARE_OAST_WINDOW {
+            return (find_bare_oast_domain(slice, oast_domains), None);
+        }
+        let head = &slice[..BARE_OAST_WINDOW / 2];
+        if let Some(f) = find_bare_oast_domain(head, oast_domains) {
+            return (Some(f), Some("bare_oast_window"));
+        }
+        let tail_off = slice.len() - BARE_OAST_WINDOW / 2;
+        if let Some(mut f) = find_bare_oast_domain(&slice[tail_off..], oast_domains) {
+            f.span = (f.span.start + tail_off)..(f.span.end + tail_off);
+            return (Some(f), Some("bare_oast_window"));
+        }
+        return (None, Some("bare_oast_window"));
     }
 
-    if is_csp_policy(slice) {
-        return None;
-    }
-
+    let strict_csp = is_strict_csp_policy(slice);
     let mut best: Option<Finding> = None;
+    let mut budget_reason: Option<&'static str> = None;
 
     // Trim leading whitespace and check if the value starts with a URL.
     if let Some(start) = slice.iter().position(|&b| !b.is_ascii_whitespace()) {
         inspect_url_at(slice, start, oast_domains, &mut best);
-        if best.as_ref().is_some_and(|b| b.tier == Tier::High) {
-            return best;
-        }
     }
 
-    // Also scan for embedded `scheme://` or `file:/` URLs inside a parameter value.
+    // Scan for embedded `scheme://`, `scheme:\\`, `scheme:/`, `scheme:\` URLs.
     let mut i = 0usize;
     let mut scanned = 0usize;
-    while i + 3 < slice.len() && scanned < 64 {
-        if slice[i] == b':' && slice[i + 1] == b'/' {
-            // Walk back up to 12 scheme characters.
+    while i + 2 < slice.len() {
+        if slice[i] == b':' && matches!(slice[i + 1], b'/' | b'\\') {
             let mut s = i;
             while s > 0
                 && i - s < 12
@@ -1013,9 +1130,13 @@ pub fn detect_with_profile_and_oast(
                 s -= 1;
             }
             if s < i && slice[s].is_ascii_alphabetic() {
+                if scanned >= MAX_URL_PROBES {
+                    budget_reason = Some("url_probe_budget");
+                    break;
+                }
                 inspect_url_at(slice, s, oast_domains, &mut best);
-                if best.as_ref().is_some_and(|b| b.tier == Tier::High) {
-                    return best;
+                if best.as_ref().is_some_and(|b| b.tier == Tier::High) && !strict_csp {
+                    return (best, None);
                 }
                 scanned += 1;
             }
@@ -1025,14 +1146,94 @@ pub fn detect_with_profile_and_oast(
         }
     }
 
-    // Check bare / schemeless OAST domains embedded in paths, headers, or JSON (`/\oast.example.invalid/`).
-    if profile.has(ByteClass::Dot)
-        && slice.len() <= 8192
-        && best.as_ref().is_none_or(|b| b.tier < Tier::High)
-        && let Some(oast) = find_bare_oast_domain(slice, oast_domains)
+    // In a genuine W3C CSP policy header, suppress only loopback/private_network origins
+    // (such as dev `connect-src http://localhost:3000`); never exempt cloud metadata,
+    // dangerous schemes, or OAST domains (#159).
+    if strict_csp
+        && best
+            .as_ref()
+            .is_some_and(|b| matches!(b.construct, "ssrf.loopback" | "ssrf.private_network"))
     {
-        update_best(&mut best, oast);
+        best = None;
     }
 
-    best
+    if best.as_ref().is_none_or(|b| b.tier < Tier::High)
+        && profile.has(ByteClass::Digit)
+        && let Some(meta) = find_bare_metadata_ip(slice)
+    {
+        update_best(&mut best, meta);
+    }
+
+    // Check bare / schemeless OAST domains embedded in paths, headers, or JSON.
+    if profile.has(ByteClass::Dot) && best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+        const EMBED_OAST_WINDOW: usize = 8192;
+        if slice.len() <= EMBED_OAST_WINDOW {
+            if let Some(oast) = find_bare_oast_domain(slice, oast_domains) {
+                update_best(&mut best, oast);
+            }
+        } else {
+            if let Some(oast) = find_bare_oast_domain(&slice[..EMBED_OAST_WINDOW / 2], oast_domains)
+            {
+                update_best(&mut best, oast);
+            } else {
+                let tail_off = slice.len() - EMBED_OAST_WINDOW / 2;
+                if let Some(mut oast) = find_bare_oast_domain(&slice[tail_off..], oast_domains) {
+                    oast.span = (oast.span.start + tail_off)..(oast.span.end + tail_off);
+                    update_best(&mut best, oast);
+                }
+            }
+        }
+    }
+
+    (best, budget_reason)
+}
+
+pub fn inspect_with_profile_and_oast(
+    input: &[u8],
+    profile: &ByteProfile,
+    oast_domains: &[String],
+) -> AnalysisOutcome {
+    if !maybe_matches(profile) {
+        return AnalysisOutcome::default();
+    }
+    let (head, tail) = head_tail_slices(input, MAX_SCAN_BYTES);
+    let (mut best, mut reason) = if tail.is_none() {
+        detect_window(head, profile, oast_domains)
+    } else {
+        let hp = ByteProfile::of(head);
+        detect_window(head, &hp, oast_domains)
+    };
+    let mut incomplete = None;
+    if let Some((tail_offset, tail_slice)) = tail {
+        if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+            let tp = ByteProfile::of(tail_slice);
+            let (tf, tr) = detect_window(tail_slice, &tp, oast_domains);
+            reason = reason.or(tr);
+            if let Some(mut tf) = tf {
+                tf.span = (tf.span.start + tail_offset).min(input.len())
+                    ..(tf.span.end + tail_offset).min(input.len());
+                update_best(&mut best, tf);
+            }
+        }
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Ssrf),
+            reason: "scan_bytes_truncated",
+            scanned_bytes: head.len() + tail_slice.len(),
+            input_bytes: input.len(),
+        });
+    }
+    if let Some(r) = reason
+        && incomplete.is_none()
+    {
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Ssrf),
+            reason: r,
+            scanned_bytes: input.len().min(MAX_SCAN_BYTES),
+            input_bytes: input.len(),
+        });
+    }
+    AnalysisOutcome {
+        finding: best,
+        incomplete,
+    }
 }

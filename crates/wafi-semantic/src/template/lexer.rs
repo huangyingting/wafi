@@ -627,15 +627,23 @@ fn decode_template_string(inner: &[u8]) -> Vec<u8> {
 
 /// Stage 2: Lex an extracted template expression into bounded tokens, with
 /// automatic constant string-concatenation folding (`'__cla' + 'ss__'`, `'a' ~ 'b'`).
-pub(crate) fn lex_expr(expr: &[u8]) -> Vec<ExprTok> {
+/// Returns `(tokens, over_budget, noise_ratio_high)` so callers never silently
+/// drop tail tokens (#158) while rejecting random encrypted ciphertext blobs.
+pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
     let mut raw_tokens = Vec::with_capacity(32);
     let mut i = 0usize;
+    let mut over_budget = false;
+    let mut other_tokens = 0usize;
 
-    while i < expr.len() && raw_tokens.len() < MAX_EXPR_TOKENS {
+    while i < expr.len() {
         let b = expr[i];
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
+        }
+        if raw_tokens.len() >= MAX_EXPR_TOKENS {
+            over_budget = true;
+            break;
         }
         // JSON-escaped quoted string literal (`\"...\"`) inside JSON-embedded templates.
         if b == b'\\' && i + 1 < expr.len() && expr[i + 1] == b'"' {
@@ -731,11 +739,16 @@ pub(crate) fn lex_expr(expr: &[u8]) -> Vec<ExprTok> {
             b',' => ExprTokKind::Comma,
             b':' => ExprTokKind::Colon,
             b';' => ExprTokKind::Semicolon,
-            _ => ExprTokKind::Other,
+            _ => {
+                other_tokens += 1;
+                ExprTokKind::Other
+            }
         };
         i += 1;
         raw_tokens.push(ExprTok { kind });
     }
+
+    let noise_high = raw_tokens.len() >= 16 && other_tokens * 16 >= raw_tokens.len();
 
     // Constant-fold adjacent string concatenations (`'a' + 'b'` or `'a' ~ 'b'`).
     let mut folded: Vec<ExprTok> = Vec::with_capacity(raw_tokens.len());
@@ -763,5 +776,5 @@ pub(crate) fn lex_expr(expr: &[u8]) -> Vec<ExprTok> {
         idx += 1;
     }
 
-    folded
+    (folded, over_budget, noise_high)
 }

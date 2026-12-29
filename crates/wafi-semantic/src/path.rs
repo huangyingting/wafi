@@ -3,8 +3,8 @@
 //! separators, and NUL truncation, then checks root escapes and sensitive
 //! target paths.
 
-use crate::profile::{ByteClass, ByteProfile};
-use crate::{Analyser, Finding, Language, Tier};
+use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_SEGMENTS: usize = 4096;
@@ -68,6 +68,10 @@ impl Analyser for PathAnalyser {
 
     fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
         detect_with_profile(input, profile)
+    }
+
+    fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+        inspect_with_profile(input, profile)
     }
 }
 
@@ -410,6 +414,10 @@ const SENSITIVE_TAIL_FILES: &[&[u8]] = &[
     b"win.ini",
     b".git/config",
     b".ssh/id_rsa",
+    b".aws/credentials",
+    b".aws/config",
+    b".docker/config.json",
+    b".kube/config",
     b"web-inf/web.xml",
     b"wp-config.php",
     b"composer.json",
@@ -507,6 +515,7 @@ fn contains_sensitive_path_lower(abs_canon: &[u8]) -> bool {
                             b"/etc/apache",
                             b"/etc/mysql/",
                             b"/etc/php",
+                            b"/etc/kubernetes/",
                         ]
                         .iter()
                         .any(|p| rest.starts_with(p))
@@ -514,6 +523,7 @@ fn contains_sensitive_path_lower(abs_canon: &[u8]) -> bool {
                 b'v' => {
                     rest.starts_with(b"/var/log/")
                         || rest.starts_with(b"/var/cron/")
+                        || rest.starts_with(b"/var/run/secrets/kubernetes.io/")
                         || rest.starts_with(b"/vpns/cfg/smb.conf")
                 }
                 b'u' => {
@@ -522,11 +532,46 @@ fn contains_sensitive_path_lower(abs_canon: &[u8]) -> bool {
                         || rest.starts_with(b"/usr/local/php")
                 }
                 b'p' => {
-                    rest.starts_with(b"/proc/self/environ")
-                        || rest.starts_with(b"/proc/self/cmdline")
-                        || rest.starts_with(b"/proc/self/maps")
-                        || rest.starts_with(b"/proc/self/fd/")
-                        || rest.starts_with(b"/proc/version")
+                    if let Some(after_proc) = rest.strip_prefix(b"/proc/") {
+                        let proc_tail = if let Some(t) = after_proc.strip_prefix(b"self/") {
+                            Some(t)
+                        } else {
+                            let digits = after_proc
+                                .iter()
+                                .take_while(|&&c| c.is_ascii_digit())
+                                .count();
+                            if digits > 0 && after_proc.get(digits) == Some(&b'/') {
+                                Some(&after_proc[digits + 1..])
+                            } else {
+                                None
+                            }
+                        };
+                        after_proc.starts_with(b"version")
+                            || proc_tail.is_some_and(|t| {
+                                t.starts_with(b"environ")
+                                    || t.starts_with(b"cmdline")
+                                    || t.starts_with(b"maps")
+                                    || t.starts_with(b"fd/")
+                                    || t.starts_with(b"status")
+                            })
+                    } else {
+                        false
+                    }
+                }
+                b'a' => {
+                    rest.starts_with(b"/actuator/")
+                        && [
+                            b"/actuator/heapdump".as_slice(),
+                            b"/actuator/env",
+                            b"/actuator/mappings",
+                            b"/actuator/beans",
+                            b"/actuator/jolokia",
+                            b"/actuator/gateway/routes",
+                            b"/actuator/configprops",
+                            b"/actuator/threaddump",
+                        ]
+                        .iter()
+                        .any(|p| rest.starts_with(p))
                 }
                 b'd' => rest.starts_with(b"/dev/cmdb/sslvpn_websession"),
                 b'w' => {
@@ -544,6 +589,10 @@ fn contains_sensitive_path_lower(abs_canon: &[u8]) -> bool {
                         || rest.starts_with(b"/.svn/")
                         || rest.starts_with(b"/.ssh/id_rsa")
                         || rest.starts_with(b"/.ssh/authorized_keys")
+                        || rest.starts_with(b"/.aws/credentials")
+                        || rest.starts_with(b"/.aws/config")
+                        || rest.starts_with(b"/.docker/config.json")
+                        || rest.starts_with(b"/.kube/config")
                 }
                 b'm' => rest.starts_with(b"/meta-inf/"),
                 _ => false,
@@ -561,6 +610,14 @@ fn contains_sensitive_path_lower(abs_canon: &[u8]) -> bool {
 /// of any sensitive path / dotenv variant?
 #[inline]
 fn seg_could_trigger_sensitive_or_traversal(raw_seg: &[u8], has_slash: bool) -> bool {
+    // Nginx off-by-slash alias traversal: `/static../secret` (segment ending with `..`).
+    if has_slash
+        && raw_seg.len() > 2
+        && raw_seg.ends_with(b"..")
+        && raw_seg[0].is_ascii_alphanumeric()
+    {
+        return true;
+    }
     let first = raw_seg[0].to_ascii_lowercase();
     match first {
         b'.' => {
@@ -577,6 +634,9 @@ fn seg_could_trigger_sensitive_or_traversal(raw_seg: &[u8], has_slash: bool) -> 
             raw_seg.eq_ignore_ascii_case(b".git")
                 || raw_seg.eq_ignore_ascii_case(b".svn")
                 || raw_seg.eq_ignore_ascii_case(b".ssh")
+                || raw_seg.eq_ignore_ascii_case(b".aws")
+                || raw_seg.eq_ignore_ascii_case(b".docker")
+                || raw_seg.eq_ignore_ascii_case(b".kube")
                 || raw_seg.eq_ignore_ascii_case(b".env")
                 || raw_seg.eq_ignore_ascii_case(b".env~")
                 || (raw_seg.len() > 5 && raw_seg[..5].eq_ignore_ascii_case(b".env."))
@@ -584,6 +644,7 @@ fn seg_could_trigger_sensitive_or_traversal(raw_seg: &[u8], has_slash: bool) -> 
                 || raw_seg.eq_ignore_ascii_case(b".htpasswd")
                 || raw_seg.eq_ignore_ascii_case(b".forward")
         }
+        b'a' => raw_seg.eq_ignore_ascii_case(b"actuator"),
         b'e' => raw_seg.eq_ignore_ascii_case(b"etc"),
         b'v' => raw_seg.eq_ignore_ascii_case(b"var") || raw_seg.eq_ignore_ascii_case(b"vpns"),
         b'u' => raw_seg.eq_ignore_ascii_case(b"usr"),
@@ -613,6 +674,26 @@ fn seg_could_trigger_sensitive_or_traversal(raw_seg: &[u8], has_slash: bool) -> 
     }
 }
 
+/// Detect Windows UNC network share paths (`\\host\share\file`) used for SMB NTLM relay / RFI.
+fn is_windows_unc_share(raw: &[u8]) -> bool {
+    let trimmed = raw.trim_ascii_start();
+    let Some(rest) = trimmed.strip_prefix(b"\\\\") else {
+        return false;
+    };
+    let Some(sep) = rest.iter().position(|&b| b == b'\\') else {
+        return false;
+    };
+    let host = &rest[..sep];
+    let after = &rest[sep + 1..];
+    !host.is_empty()
+        && host.len() <= 128
+        && host
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && !after.is_empty()
+        && after[0].is_ascii_alphanumeric()
+}
+
 /// Detect path traversal or sensitive file access in `input`.
 pub fn detect(input: &[u8]) -> Option<Finding> {
     let profile = ByteProfile::of(input);
@@ -620,10 +701,24 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
 }
 
 pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    inspect_with_profile(input, profile).finding
+}
+
+fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
     if !maybe_matches(profile) {
-        return None;
+        return (None, false);
     }
-    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
+    if profile.has(ByteClass::Backslash) && is_windows_unc_share(slice) {
+        return (
+            Some(Finding {
+                tier: Tier::Medium,
+                construct: "path.unc_share",
+                context: "path",
+                span: 0..slice.len(),
+            }),
+            false,
+        );
+    }
     let needs_norm = profile.has_any(
         ByteClass::Percent as u32
             | ByteClass::Backslash as u32
@@ -634,25 +729,30 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     if !needs_norm {
         if profile.has(ByteClass::Colon) {
             if profile.has(ByteClass::Slash) && has_lfi_wrapper(slice) {
-                return Some(Finding {
-                    tier: Tier::High,
-                    construct: "path.lfi_wrapper",
-                    context: "path",
-                    span: 0..slice.len(),
-                });
+                return (
+                    Some(Finding {
+                        tier: Tier::High,
+                        construct: "path.lfi_wrapper",
+                        context: "path",
+                        span: 0..slice.len(),
+                    }),
+                    false,
+                );
             }
             if profile.has(ByteClass::Dollar) && has_ntfs_ads(slice) {
-                return Some(Finding {
-                    tier: Tier::High,
-                    construct: "path.ntfs_ads",
-                    context: "path",
-                    span: 0..slice.len(),
-                });
+                return (
+                    Some(Finding {
+                        tier: Tier::High,
+                        construct: "path.ntfs_ads",
+                        context: "path",
+                        span: 0..slice.len(),
+                    }),
+                    false,
+                );
             }
         }
-        // Zero-allocation fast pass: if no segment is a traversal or sensitive candidate,
-        // no path finding is possible.
         let has_slash = profile.has(ByteClass::Slash);
+        let mut seg_over_budget = false;
         let maybe_interesting = if !has_slash {
             !slice.is_empty()
                 && slice != b"."
@@ -666,6 +766,7 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 }
                 non_empty += 1;
                 if non_empty > MAX_SEGMENTS {
+                    seg_over_budget = true;
                     break;
                 }
                 if seg_could_trigger_sensitive_or_traversal(raw_seg, true) {
@@ -676,7 +777,7 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
             hit
         };
         if !maybe_interesting {
-            return None;
+            return (None, seg_over_budget);
         }
         return detect_normalized(slice, slice, false, false, false, false);
     }
@@ -689,6 +790,7 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     {
         let has_slash = norm.bytes.contains(&b'/');
         let mut maybe_interesting = false;
+        let mut seg_over_budget = false;
         let mut non_empty = 0usize;
         for raw_seg in norm.bytes.split(|&b| b == b'/') {
             if raw_seg.is_empty() || raw_seg == b"." {
@@ -696,6 +798,7 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
             }
             non_empty += 1;
             if non_empty > MAX_SEGMENTS {
+                seg_over_budget = true;
                 break;
             }
             if seg_could_trigger_sensitive_or_traversal(raw_seg, has_slash) {
@@ -704,7 +807,7 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
             }
         }
         if !maybe_interesting {
-            return None;
+            return (None, seg_over_budget);
         }
     }
     detect_normalized(
@@ -717,6 +820,52 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     )
 }
 
+pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    if !maybe_matches(profile) {
+        return AnalysisOutcome::default();
+    }
+    let (head, tail) = head_tail_slices(input, MAX_SCAN_BYTES);
+    let (mut best, mut seg_over) = if tail.is_none() {
+        detect_window(head, profile)
+    } else {
+        let hp = ByteProfile::of(head);
+        detect_window(head, &hp)
+    };
+    let mut incomplete = None;
+    if let Some((tail_offset, tail_slice)) = tail {
+        if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+            let tp = ByteProfile::of(tail_slice);
+            let (tf, tseg) = detect_window(tail_slice, &tp);
+            seg_over |= tseg;
+            if let Some(mut tf) = tf {
+                tf.span = (tf.span.start + tail_offset).min(input.len())
+                    ..(tf.span.end + tail_offset).min(input.len());
+                if best.as_ref().is_none_or(|cur| tf.tier > cur.tier) {
+                    best = Some(tf);
+                }
+            }
+        }
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Path),
+            reason: "scan_bytes_truncated",
+            scanned_bytes: head.len() + tail_slice.len(),
+            input_bytes: input.len(),
+        });
+    }
+    if seg_over && incomplete.is_none() {
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Path),
+            reason: "segment_budget",
+            scanned_bytes: input.len().min(MAX_SCAN_BYTES),
+            input_bytes: input.len(),
+        });
+    }
+    AnalysisOutcome {
+        finding: best,
+        incomplete,
+    }
+}
+
 fn detect_normalized(
     slice: &[u8],
     path: &[u8],
@@ -724,22 +873,28 @@ fn detect_normalized(
     had_overlong_utf8: bool,
     had_backslash: bool,
     had_nul: bool,
-) -> Option<Finding> {
+) -> (Option<Finding>, bool) {
     if has_lfi_wrapper(path) {
-        return Some(Finding {
-            tier: Tier::High,
-            construct: "path.lfi_wrapper",
-            context: "path",
-            span: 0..slice.len(),
-        });
+        return (
+            Some(Finding {
+                tier: Tier::High,
+                construct: "path.lfi_wrapper",
+                context: "path",
+                span: 0..slice.len(),
+            }),
+            false,
+        );
     }
     if has_ntfs_ads(path) {
-        return Some(Finding {
-            tier: Tier::High,
-            construct: "path.ntfs_ads",
-            context: "path",
-            span: 0..slice.len(),
-        });
+        return (
+            Some(Finding {
+                tier: Tier::High,
+                construct: "path.ntfs_ads",
+                context: "path",
+                span: 0..slice.len(),
+            }),
+            false,
+        );
     }
 
     let mut stack: Vec<&[u8]> = Vec::new();
@@ -747,7 +902,10 @@ fn detect_normalized(
     let mut parent_segments = 0usize;
     let mut had_path_param_traversal = false;
     let mut had_stripped_traversal = false;
+    let mut had_alias_traversal = false;
+    let mut seg_after_alias = false;
     let mut non_empty_segs = 0usize;
+    let mut seg_over_budget = false;
 
     let has_slash = path.contains(&b'/');
     for raw_seg in path.split(|&b| b == b'/') {
@@ -756,15 +914,22 @@ fn detect_normalized(
         }
         non_empty_segs += 1;
         if non_empty_segs > MAX_SEGMENTS {
+            seg_over_budget = true;
             if parent_segments > 0 {
-                return Some(Finding {
-                    tier: Tier::Medium,
-                    construct: "path.over_budget",
-                    context: "path",
-                    span: 0..slice.len(),
-                });
+                return (
+                    Some(Finding {
+                        tier: Tier::Medium,
+                        construct: "path.over_budget",
+                        context: "path",
+                        span: 0..slice.len(),
+                    }),
+                    true,
+                );
             }
             break;
+        }
+        if had_alias_traversal {
+            seg_after_alias = true;
         }
         // Tomcat / servlet matrix parameter on `..`: `..;/` or `..;a=b/`.
         let (seg, had_semi) = match raw_seg.iter().position(|&b| b == b';') {
@@ -787,6 +952,17 @@ fn detect_normalized(
                 escape_depth += 1;
             }
         } else {
+            // Nginx off-by-slash alias traversal (`/static../secret`): alphanumeric
+            // segment ending directly with `..` followed by `/<target>` (#163).
+            if has_slash
+                && seg.len() > 2
+                && seg.ends_with(b"..")
+                && seg[..seg.len() - 2]
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                had_alias_traversal = true;
+            }
             stack.push(raw_seg);
         }
     }
@@ -851,37 +1027,48 @@ fn detect_normalized(
             .any(|ext| canon.ends_with(ext));
 
     if had_overlong_utf8 && (parent_segments > 0 || hits_sensitive) {
-        return Some(Finding {
-            tier: Tier::High,
-            construct: "path.overlong_encoding",
-            context: "path",
-            span: 0..slice.len(),
-        });
+        return (
+            Some(Finding {
+                tier: Tier::High,
+                construct: "path.overlong_encoding",
+                context: "path",
+                span: 0..slice.len(),
+            }),
+            seg_over_budget,
+        );
     }
 
     if (escape_depth > 0 || parent_segments > 0) && (hits_sensitive || hits_sensitive_ext) {
-        return Some(Finding {
-            tier: Tier::High,
-            construct: "path.traversal_sensitive",
-            context: "path",
-            span: 0..slice.len(),
-        });
+        return (
+            Some(Finding {
+                tier: Tier::High,
+                construct: "path.traversal_sensitive",
+                context: "path",
+                span: 0..slice.len(),
+            }),
+            seg_over_budget,
+        );
     }
 
-    // Tomcat matrix-parameter traversal `..;/` or doubled `....//` is an explicit evasion.
-    if had_path_param_traversal || had_stripped_traversal {
-        return Some(Finding {
-            tier: Tier::High,
-            construct: "path.traversal",
-            context: "path",
-            span: 0..slice.len(),
-        });
+    // Tomcat matrix-parameter traversal `..;/`, doubled `....//`, or nginx alias `/static../secret`.
+    if had_path_param_traversal
+        || had_stripped_traversal
+        || (had_alias_traversal && seg_after_alias && path.starts_with(b"/"))
+    {
+        return (
+            Some(Finding {
+                tier: Tier::High,
+                construct: "path.traversal",
+                context: "path",
+                span: 0..slice.len(),
+            }),
+            seg_over_budget,
+        );
     }
 
-    // Direct absolute/drive/UNC sensitive system file path (e.g. `/etc/passwd`, `C:\Windows\win.ini`).
-    // Also detect embedded high-signal Unix targets (`/etc/passwd`, `/etc/shadow`, `/proc/self/`)
-    // inside structured wrappers like `arn:aws-debug:file:::/etc/passwd` or `#+INCLUDE: "/etc/passwd"`.
-    let is_abs_or_drive = path.starts_with(b"/") || is_windows_drive(path);
+    // Direct absolute/drive/home/UNC sensitive system file path (e.g. `/etc/passwd`, `~/.aws/credentials`, `C:\Windows\win.ini`).
+    let is_abs_or_drive =
+        path.starts_with(b"/") || path.starts_with(b"~/") || is_windows_drive(path);
     let embedded_unix_target = contains_ci(&abs_canon, b"/etc/passwd")
         || contains_ci(&abs_canon, b"/etc/shadow")
         || contains_ci(&abs_canon, b"/proc/self/environ")
@@ -894,12 +1081,15 @@ fn detect_normalized(
             || embedded_unix_target
             || contains_ci(canon, b"web-inf/web.xml"))
     {
-        return Some(Finding {
-            tier: Tier::High,
-            construct: "path.sensitive_file",
-            context: "path",
-            span: 0..slice.len(),
-        });
+        return (
+            Some(Finding {
+                tier: Tier::High,
+                construct: "path.sensitive_file",
+                context: "path",
+                span: 0..slice.len(),
+            }),
+            seg_over_budget,
+        );
     }
 
     // Root-escaping traversal without a known sensitive filename.
@@ -907,33 +1097,42 @@ fn detect_normalized(
         || (escape_depth >= 1 && (had_encoded_path_char || had_backslash || had_nul))
         || (parent_segments >= 1 && had_encoded_path_char)
     {
-        return Some(Finding {
-            tier: Tier::Medium,
-            construct: "path.traversal",
-            context: "path",
-            span: 0..slice.len(),
-        });
+        return (
+            Some(Finding {
+                tier: Tier::Medium,
+                construct: "path.traversal",
+                context: "path",
+                span: 0..slice.len(),
+            }),
+            seg_over_budget,
+        );
     }
 
     // Deep relative `../..` even inside a path (e.g. `a/b/../../../c` -> escape_depth 1, parent_segments >= 3).
     if parent_segments >= 3 && escape_depth >= 1 {
-        return Some(Finding {
-            tier: Tier::Medium,
-            construct: "path.traversal",
-            context: "path",
-            span: 0..slice.len(),
-        });
+        return (
+            Some(Finding {
+                tier: Tier::Medium,
+                construct: "path.traversal",
+                context: "path",
+                span: 0..slice.len(),
+            }),
+            seg_over_budget,
+        );
     }
 
     // Single unencoded `../foo` — low confidence (could be a benign relative URL).
     if escape_depth == 1 {
-        return Some(Finding {
-            tier: Tier::Low,
-            construct: "path.relative_parent",
-            context: "path",
-            span: 0..slice.len(),
-        });
+        return (
+            Some(Finding {
+                tier: Tier::Low,
+                construct: "path.relative_parent",
+                context: "path",
+                span: 0..slice.len(),
+            }),
+            seg_over_budget,
+        );
     }
 
-    None
+    (None, seg_over_budget)
 }

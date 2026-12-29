@@ -457,6 +457,10 @@ fn cacheable_verdict(rule: &CompiledRule) -> bool {
                 | DetectNosql
                 | DetectSsrf
                 | DetectXxe
+                | DetectDeser
+                | DetectLdap
+                | DetectXpath
+                | DetectCode
                 | DetectSemantic
                 | ValidateUrlEncoding
                 | ValidateUtf8Encoding

@@ -172,29 +172,206 @@ impl ByteProfile {
     }
 }
 
-/// Fast check for raw binary payloads (PNG/JPEG/GZIP/PDF/ZIP or dense non-NUL
-/// control bytes such as compressed streams and raw protobuf). Excludes NUL
-/// from the density count so UTF-16 NUL-interleaved ASCII attacks are never skipped.
-pub(crate) fn is_likely_binary(input: &[u8], profile: &ByteProfile) -> bool {
-    if input.len() >= 4
-        && (input.starts_with(b"\x89PNG")
-            || input.starts_with(b"\xff\xd8\xff")
-            || input.starts_with(b"\x1f\x8b\x08")
-            || input.starts_with(b"PK\x03\x04")
-            || input.starts_with(b"%PDF-"))
+/// Verified check for genuine binary uploads (PNG, JPEG, GZIP, ZIP, PDF, or
+/// sustained binary control-byte streams across both head and tail).
+///
+/// Unlike a naive 4-byte magic prefix check (which an attacker could trivially
+/// forge by prepending `%PDF-` or `PK\x03\x04` before a SQL/Shell payload),
+/// every format check requires structural header/trailer invariants and minimum
+/// payload length, and the control-byte fallback checks both head and tail so
+/// prepending 50 bytes of `\x01` cannot exempt a trailing text payload.
+/// Excludes NUL from the density count so UTF-16 NUL-interleaved ASCII attacks
+/// are never classified as binary.
+pub(crate) fn is_verified_binary(input: &[u8], profile: &ByteProfile) -> bool {
+    if input.len() >= 33
+        && input.starts_with(b"\x89PNG\r\n\x1a\n")
+        && input[8..12] == [0, 0, 0, 13]
+        && &input[12..16] == b"IHDR"
     {
         return true;
     }
-    if !profile.has(ByteClass::Control) {
+    if input.len() >= 64
+        && input.starts_with(b"\xff\xd8\xff")
+        && matches!(input[3], 0xe0..=0xef | 0xdb | 0xc0 | 0xc2 | 0xfe)
+        && has_binary_byte_density(&input[4..input.len().min(512)], 15)
+    {
+        return true;
+    }
+    if input.len() >= 32
+        && input.starts_with(b"\x1f\x8b\x08")
+        && (input[3] & 0xe0) == 0
+        && has_binary_byte_density(&input[10..input.len().min(512)], 15)
+    {
+        return true;
+    }
+    if input.len() >= 64
+        && input.starts_with(b"PK\x03\x04")
+        && matches!(u16::from_le_bytes([input[8], input[9]]), 0 | 8)
+    {
+        let fname_len = u16::from_le_bytes([input[26], input[27]]) as usize;
+        if (1..=256).contains(&fname_len)
+            && 30 + fname_len <= input.len()
+            && (input
+                .windows(4)
+                .any(|w| w == b"PK\x01\x02" || w == b"PK\x05\x06")
+                || has_binary_byte_density(&input[30..input.len().min(512)], 20))
+        {
+            return true;
+        }
+    }
+    if input.len() >= 64
+        && (input.starts_with(b"%PDF-1.") || input.starts_with(b"%PDF-2."))
+        && input[7].is_ascii_digit()
+        && matches!(input[8], b'\r' | b'\n')
+        && (input.windows(5).any(|w| w == b"%%EOF")
+            || (input.windows(4).any(|w| w == b" obj") && input.windows(6).any(|w| w == b"endobj")))
+    {
+        return true;
+    }
+    if !profile.has(ByteClass::Control) || input.len() < 256 {
         return false;
     }
-    let sample = &input[..input.len().min(512)];
-    if sample.len() < 32 {
+    let head = &input[..input.len().min(512)];
+    let tail = &input[input.len().saturating_sub(512)..];
+    has_non_nul_control_density(head, 20) && has_non_nul_control_density(tail, 20)
+}
+
+#[inline]
+fn has_non_nul_control_density(sample: &[u8], pct: usize) -> bool {
+    if sample.is_empty() {
         return false;
     }
     let ctl = sample
         .iter()
         .filter(|&&b| (b > 0 && b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f)
         .count();
-    ctl * 10 >= sample.len()
+    ctl * 100 >= sample.len() * pct
+}
+
+#[inline]
+fn has_binary_byte_density(sample: &[u8], pct: usize) -> bool {
+    if sample.is_empty() {
+        return false;
+    }
+    let bin = sample
+        .iter()
+        .filter(|&&b| (b > 0 && b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b >= 0x7f)
+        .count();
+    bin * 100 >= sample.len() * pct
+}
+
+/// Measure whether `sample` exhibits dense high-entropy non-language symbol
+/// soup (such as encrypted bot-telemetry / Akamai `sensor_data`).
+fn is_symbol_soup(sample: &[u8]) -> bool {
+    if sample.len() < 48 {
+        return false;
+    }
+    let mut mask = 0u32;
+    let mut spaces = 0usize;
+    let mut syms = 0usize;
+    for &b in sample {
+        if b == b' ' {
+            spaces += 1;
+            continue;
+        }
+        if !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-' | b'.' | b'/') {
+            syms += 1;
+        }
+        let bit = match b {
+            b'!' => 0,
+            b'@' => 1,
+            b'#' => 2,
+            b'%' => 3,
+            b'^' => 4,
+            b'*' => 5,
+            b'~' => 6,
+            b'[' => 7,
+            b']' => 8,
+            b'{' => 9,
+            b'}' => 10,
+            b'?' => 11,
+            b':' => 12,
+            b'\\' => 13,
+            b'"' => 14,
+            b'\'' => 15,
+            b'`' => 16,
+            b'$' => 17,
+            b'<' => 18,
+            b'>' => 19,
+            _ => continue,
+        };
+        mask |= 1u32 << bit;
+    }
+    mask.count_ones() >= 9 && syms * 100 >= sample.len() * 16 && spaces * 6 <= sample.len()
+}
+
+/// Localized check for dense encrypted telemetry noise around a candidate match
+/// `span`.
+///
+/// Unlike a global prefix check (which an attacker can forge by prepending or
+/// appending 56 bytes of punctuation soup to a real payload), this requires
+/// either the matched span itself to be symbol soup OR dense symbol soup on
+/// BOTH sides immediately framing the candidate span.
+pub(crate) fn has_local_telemetry_noise(slice: &[u8], span: std::ops::Range<usize>) -> bool {
+    let start = span.start.min(slice.len());
+    let end = span.end.min(slice.len()).max(start);
+    if is_symbol_soup(&slice[start..end]) {
+        return true;
+    }
+    let left_start = start.saturating_sub(96);
+    let right_end = (end + 96).min(slice.len());
+    is_symbol_soup(&slice[left_start..start]) && is_symbol_soup(&slice[end..right_end])
+}
+
+/// Split an oversized input (`input.len() > max_bytes`) into a head window and
+/// a tail window `(tail_offset, tail_slice)` so prepending large harmless
+/// padding can never push an attack past the scan limit.
+#[inline]
+pub(crate) fn head_tail_slices(input: &[u8], max_bytes: usize) -> (&[u8], Option<(usize, &[u8])>) {
+    if input.len() <= max_bytes {
+        return (input, None);
+    }
+    let head_len = (max_bytes * 3) / 4;
+    let tail_len = max_bytes - head_len;
+    let tail_offset = input.len() - tail_len;
+    (
+        &input[..head_len],
+        Some((tail_offset, &input[tail_offset..])),
+    )
+}
+
+/// Run an analyser closure over `input` bounded by `max_bytes`, automatically
+/// scanning both head and tail windows when `input.len() > max_bytes` and
+/// returning `(best_finding, truncated_scanned_bytes)`.
+pub(crate) fn scan_with_head_tail<F>(
+    input: &[u8],
+    profile: &ByteProfile,
+    max_bytes: usize,
+    mut f: F,
+) -> (Option<crate::Finding>, Option<usize>)
+where
+    F: FnMut(&[u8], &ByteProfile) -> Option<crate::Finding>,
+{
+    let (head, tail) = head_tail_slices(input, max_bytes);
+    let mut best = if tail.is_none() {
+        f(head, profile)
+    } else {
+        let hp = ByteProfile::of(head);
+        f(head, &hp)
+    };
+    let Some((tail_offset, tail_slice)) = tail else {
+        return (best, None);
+    };
+    let scanned = head.len() + tail_slice.len();
+    if best.as_ref().is_none_or(|b| b.tier < crate::Tier::High) {
+        let tp = ByteProfile::of(tail_slice);
+        if let Some(mut tf) = f(tail_slice, &tp) {
+            tf.span = (tf.span.start + tail_offset).min(input.len())
+                ..(tf.span.end + tail_offset).min(input.len());
+            if best.as_ref().is_none_or(|cur| tf.tier > cur.tier) {
+                best = Some(tf);
+            }
+        }
+    }
+    (best, Some(scanned))
 }

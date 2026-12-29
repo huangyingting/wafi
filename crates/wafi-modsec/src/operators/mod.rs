@@ -115,6 +115,26 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
             "detectXXE",
             argument,
         )?)),
+        OperatorName::DetectDeser => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Deser,
+            "detectDeser",
+            argument,
+        )?)),
+        OperatorName::DetectLdap => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Ldap,
+            "detectLDAP",
+            argument,
+        )?)),
+        OperatorName::DetectXpath => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::XPath,
+            "detectXPath",
+            argument,
+        )?)),
+        OperatorName::DetectCode => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Code,
+            "detectCode",
+            argument,
+        )?)),
         OperatorName::DetectSemantic => Ok(Arc::new(DetectSemanticOperator::new(argument)?)),
         OperatorName::ValidateUrlEncoding => Ok(Arc::new(ValidateUrlEncodingOperator)),
         OperatorName::ValidateUtf8Encoding => Ok(Arc::new(ValidateUtf8EncodingOperator)),

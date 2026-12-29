@@ -37,12 +37,57 @@ impl DetectSqli2Operator {
     }
 }
 
+fn snippet_from(bytes: &[u8], span: std::ops::Range<usize>) -> String {
+    const MAX_SNIPPET: usize = 128;
+    let start = span.start.min(bytes.len());
+    let end = span.end.min(bytes.len()).max(start);
+    let sub = &bytes[start..end.min(start + MAX_SNIPPET)];
+    let mut s = String::from_utf8_lossy(sub).into_owned();
+    if s.len() > MAX_SNIPPET {
+        let mut cut = MAX_SNIPPET;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+    s
+}
+
+fn format_decode_path(path: &[wafi_semantic::decode::DecodeStep]) -> String {
+    let mut out = String::new();
+    for (idx, step) in path.iter().enumerate() {
+        if idx > 0 {
+            out.push('>');
+        }
+        out.push_str(step.as_str());
+    }
+    out
+}
+
+fn format_lang_set(set: LanguageSet) -> String {
+    let mut out = String::new();
+    for (idx, lang) in set.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(lang.as_str());
+    }
+    out
+}
+
 impl Operator for DetectSqli2Operator {
     fn execute(&self, value: &str) -> OperatorResult {
-        match wafi_semantic::sql::detect(&crate::bytes::request_bytes(value)) {
-            Some(finding) if finding.tier >= self.tier => {
-                OperatorResult::matched(finding.construct.to_string())
-            }
+        let bytes = crate::bytes::request_bytes(value);
+        match wafi_semantic::sql::detect(&bytes) {
+            Some(finding) if finding.tier >= self.tier => OperatorResult::matched_with_captures(
+                finding.construct.to_string(),
+                vec![
+                    Language::Sql.as_str().to_string(),
+                    finding.tier.as_str().to_string(),
+                    String::new(),
+                    snippet_from(&bytes, finding.span),
+                ],
+            ),
             _ => OperatorResult::no_match(),
         }
     }
@@ -50,11 +95,16 @@ impl Operator for DetectSqli2Operator {
     fn name(&self) -> &'static str {
         "detectSQLi2"
     }
+
+    fn supports_capture(&self) -> bool {
+        true
+    }
 }
 
 /// Generic single-language WaFi semantic detection operator (`@detectXSS2`,
 /// `@detectLookup`, `@detectPath`, `@detectRCE`, `@detectSSTI`, `@detectNoSQL`,
-/// `@detectSSRF`, `@detectXXE`).
+/// `@detectSSRF`, `@detectXXE`, `@detectDeser`, `@detectLDAP`, `@detectXPath`,
+/// `@detectCode`).
 pub struct SemanticLanguageOperator {
     language: Language,
     op_name: &'static str,
@@ -76,15 +126,25 @@ impl Operator for SemanticLanguageOperator {
     fn execute(&self, value: &str) -> OperatorResult {
         let bytes = crate::bytes::request_bytes(value);
         match wafi_semantic::analyser(self.language).detect(&bytes) {
-            Some(finding) if finding.tier >= self.tier => {
-                OperatorResult::matched(finding.construct.to_string())
-            }
+            Some(finding) if finding.tier >= self.tier => OperatorResult::matched_with_captures(
+                finding.construct.to_string(),
+                vec![
+                    self.language.as_str().to_string(),
+                    finding.tier.as_str().to_string(),
+                    String::new(),
+                    snippet_from(&bytes, finding.span),
+                ],
+            ),
             _ => OperatorResult::no_match(),
         }
     }
 
     fn name(&self) -> &'static str {
         self.op_name
+    }
+
+    fn supports_capture(&self) -> bool {
+        true
     }
 }
 
@@ -93,17 +153,31 @@ impl Operator for SemanticLanguageOperator {
 /// Optional whitespace-separated argument tokens:
 /// - `low` | `medium` | `high` (or `tier=…`): minimum tier (default: `medium`)
 /// - `decode` | `nodecode`: enable/disable bounded multi-layer decoding (default: off)
-/// - `langs=sql,xss,…` (or bare language names): restrict inspected languages (default: all)
+/// - `fail_open_budget`: ignore `*.over_budget` findings (default: fail-closed)
+/// - `oast=d1,d2,…`: additional SSRF OAST callback domains
+/// - `langs=sql,xss,!deser,…` (or bare language names): restrict inspected languages
+///   (default: all 13). Legacy umbrella names (`nosql`, `lookup`, `xml`, `template`)
+///   transitionally expand to include their split-out sibling (`deser`, `ldap`, `xpath`,
+///   `code`) unless excluded with `!<lang>` (#164).
+///
+/// When `capture` is enabled on the rule, populates:
+/// - `TX.0`: construct name (e.g. `sql.union_select`)
+/// - `TX.1`: primary language (`sql`, `deser`, `ldap`, `xpath`, `code`, …)
+/// - `TX.2`: risk tier (`low`, `medium`, `high`)
+/// - `TX.3`: decode path (`url>base64`, or empty if raw)
+/// - `TX.4`: bounded matched snippet (`<= 128` bytes)
+/// - `TX.5`: secondary languages matching at the same tier (comma-separated, if any)
 pub struct DetectSemanticOperator {
     engine: Engine,
 }
 
 impl DetectSemanticOperator {
     /// Parse an optional `@detectSemantic` argument (`[low|medium|high]`,
-    /// `[decode|nodecode]`, `[langs=...]`).
+    /// `[decode|nodecode]`, `[fail_open_budget]`, `[oast=...]`, `[langs=...]`).
     pub fn new(argument: &str) -> Result<Self> {
         let mut config = Config::default();
         let mut explicit_langs: Option<LanguageSet> = None;
+        let mut excluded_langs = LanguageSet::EMPTY;
 
         for token in argument.split_whitespace() {
             if let Some(tier) = Tier::parse(token) {
@@ -118,20 +192,42 @@ impl DetectSemanticOperator {
                 config = config.with_decode();
             } else if token.eq_ignore_ascii_case("nodecode") {
                 config.decode = None;
+            } else if token.eq_ignore_ascii_case("fail_open_budget") {
+                config.fail_closed_over_budget = false;
+            } else if let Some(domains) = token.strip_prefix("oast=") {
+                config = config.with_ssrf_oast_domains(domains.split(','));
             } else if let Some(list) = token.strip_prefix("langs=") {
-                let set = explicit_langs.get_or_insert(LanguageSet::EMPTY);
+                let mut had_any = false;
                 for item in list.split(',') {
                     if item.is_empty() {
                         continue;
                     }
-                    let lang = Language::parse(item).ok_or_else(|| Error::Config {
-                        message: format!("invalid @detectSemantic language '{item}'"),
-                    })?;
-                    *set = set.with(lang);
+                    had_any = true;
+                    if let Some(neg) = item.strip_prefix('!') {
+                        let lang = Language::parse(neg).ok_or_else(|| Error::Config {
+                            message: format!("invalid @detectSemantic language '{item}'"),
+                        })?;
+                        excluded_langs = excluded_langs.with(lang);
+                    } else if item.eq_ignore_ascii_case("all") {
+                        *explicit_langs.get_or_insert(LanguageSet::EMPTY) = LanguageSet::ALL;
+                    } else {
+                        let (langs, _legacy) =
+                            Language::parse_compat(item).ok_or_else(|| Error::Config {
+                                message: format!("invalid @detectSemantic language '{item}'"),
+                            })?;
+                        let set = explicit_langs.get_or_insert(LanguageSet::EMPTY);
+                        *set = set.union(langs);
+                    }
                 }
-            } else if let Some(lang) = Language::parse(token) {
+                if !had_any {
+                    return Err(Error::Config {
+                        message: "@detectSemantic langs= must name at least one language"
+                            .to_string(),
+                    });
+                }
+            } else if let Some((langs, _legacy)) = Language::parse_compat(token) {
                 let set = explicit_langs.get_or_insert(LanguageSet::EMPTY);
-                *set = set.with(lang);
+                *set = set.union(langs);
             } else {
                 return Err(Error::Config {
                     message: format!(
@@ -141,14 +237,16 @@ impl DetectSemanticOperator {
             }
         }
 
-        if let Some(langs) = explicit_langs {
-            if langs.is_empty() {
-                return Err(Error::Config {
-                    message: "@detectSemantic langs= must name at least one language".to_string(),
-                });
-            }
-            config.languages = langs;
+        let mut final_langs = explicit_langs.unwrap_or(LanguageSet::ALL);
+        for lang in excluded_langs.iter() {
+            final_langs = final_langs.without(lang);
         }
+        if final_langs.is_empty() {
+            return Err(Error::Config {
+                message: "@detectSemantic langs= must name at least one language".to_string(),
+            });
+        }
+        config.languages = final_langs;
 
         Ok(Self {
             engine: Engine::new(config),
@@ -159,14 +257,39 @@ impl DetectSemanticOperator {
 impl Operator for DetectSemanticOperator {
     fn execute(&self, value: &str) -> OperatorResult {
         let bytes = crate::bytes::request_bytes(value);
-        match self.engine.detect(&bytes) {
-            Some(detailed) => OperatorResult::matched(detailed.finding.construct.to_string()),
+        let report = self.engine.inspect(&bytes);
+        match report.best {
+            Some(detailed) => OperatorResult::matched_with_captures(
+                detailed.finding.construct.to_string(),
+                vec![
+                    detailed.language.as_str().to_string(),
+                    detailed.finding.tier.as_str().to_string(),
+                    format_decode_path(&detailed.decode_path),
+                    detailed.matched_snippet,
+                    format_lang_set(detailed.also_matched),
+                ],
+            ),
             None => OperatorResult::no_match(),
         }
     }
 
+    fn execute_for_rule(&self, value: &str, negated: bool) -> OperatorResult {
+        if negated {
+            let bytes = crate::bytes::request_bytes(value);
+            return match self.engine.detect(&bytes) {
+                Some(detailed) => OperatorResult::matched(detailed.finding.construct.to_string()),
+                None => OperatorResult::no_match(),
+            };
+        }
+        self.execute(value)
+    }
+
     fn name(&self) -> &'static str {
         "detectSemantic"
+    }
+
+    fn supports_capture(&self) -> bool {
+        true
     }
 }
 

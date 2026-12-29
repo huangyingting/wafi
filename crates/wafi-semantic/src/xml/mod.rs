@@ -15,36 +15,19 @@ mod lexer;
 
 use std::collections::HashMap;
 
-use crate::profile::{ByteClass, ByteProfile};
-use crate::{Analyser, Finding, Language, Tier};
+use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use lexer::{ExternalId, XmlEvent};
 
 const MAX_SCAN_BYTES: usize = 256 * 1024;
 const MAX_ENTITY_NODES: usize = 64;
 
-/// Fast prefilter: XML XXE/XInclude/XSLT requires `<` plus `!`, `:`, or `?`;
-/// XPath injection requires XPath structural punctuation (`//`, `::`, `[...]`, `|`, `(`).
+/// Fast prefilter: XML XXE/XInclude/XSLT requires `<` plus `!`, `:`, or `?`.
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
-    if profile.len < 8 {
-        return false;
-    }
-    if profile.len >= 10
+    profile.len >= 10
         && profile.has(ByteClass::Lt)
         && profile
-            .has_any(ByteClass::Bang as u32 | ByteClass::Colon as u32 | ByteClass::OpPunct as u32)
-    {
-        return true;
-    }
-    // XPath injection fast gate: must have XPath axis/path/predicate syntax.
-    ((profile.has(ByteClass::Slash)
-        || profile.has(ByteClass::Colon)
-        || profile.has(ByteClass::Bracket))
-        && (profile.has(ByteClass::Pipe)
-            || profile.has(ByteClass::Paren)
-            || (profile.has_quote() && profile.has(ByteClass::Bracket))))
-        || (profile.has(ByteClass::Colon)
-            && profile.has(ByteClass::OpPunct)
-            && profile.has(ByteClass::Slash))
+            .has_any(ByteClass::Bang as u32 | ByteClass::Colon as u32 | ByteClass::Question as u32)
 }
 
 pub struct XmlAnalyser;
@@ -64,6 +47,10 @@ impl Analyser for XmlAnalyser {
 
     fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
         detect_with_profile(input, profile)
+    }
+
+    fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+        inspect_with_profile(input, profile)
     }
 }
 
@@ -238,273 +225,20 @@ fn normalize_utf16_xml(slice: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Bounded check for dense encrypted bot-telemetry noise (e.g. Akamai `sensor_data`).
-fn has_dense_telemetry_noise(slice: &[u8]) -> bool {
-    if slice.len() < 48 {
-        return false;
-    }
-    let sample = &slice[..slice.len().min(1024)];
-    let mut mask = 0u32;
-    let mut spaces = 0usize;
-    let mut syms = 0usize;
-    for &b in sample {
-        if b == b' ' {
-            spaces += 1;
-            continue;
-        }
-        if !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-' | b'.' | b'/') {
-            syms += 1;
-        }
-        let bit = match b {
-            b'!' => 0,
-            b'@' => 1,
-            b'#' => 2,
-            b'%' => 3,
-            b'^' => 4,
-            b'*' => 5,
-            b'~' => 6,
-            b'[' => 7,
-            b']' => 8,
-            b'{' => 9,
-            b'}' => 10,
-            b'?' => 11,
-            b':' => 12,
-            b'\\' => 13,
-            b'"' => 14,
-            b'\'' => 15,
-            b'`' => 16,
-            b'$' => 17,
-            b'<' => 18,
-            b'>' => 19,
-            _ => continue,
-        };
-        mask |= 1u32 << bit;
-    }
-    mask.count_ones() >= 9 && syms * 100 >= sample.len() * 16 && spaces * 6 <= sample.len()
-}
-
-/// Detect structural XPath 1.0/2.0 injection payloads (predicate breakout, union `| //`,
-/// axis traversal `ancestor::`/`descendant::`, and boolean/blind XPath extraction functions).
-fn detect_xpath_injection(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
-    if slice.len() > 2048 || has_dense_telemetry_noise(slice) {
-        return None;
-    }
-    const XPATH_AXES: &[&[u8]] = &[
-        b"ancestor::",
-        b"ancestor-or-self::",
-        b"descendant::",
-        b"descendant-or-self::",
-        b"following::",
-        b"following-sibling::",
-        b"preceding::",
-        b"preceding-sibling::",
-        b"parent::",
-        b"child::",
-        b"attribute::",
-    ];
-    // Helper: check if `//` at `idx` starts an XPath descendant path (`//*` or `//node`),
-    // excluding URL schemes (`://`), protocol-relative hosts (`//cdn.example.com`), and JS comments (`// `).
-    let is_xpath_descendant_at = |idx: usize| -> bool {
-        if idx + 2 >= slice.len() || slice[idx] != b'/' || slice[idx + 1] != b'/' {
-            return false;
-        }
-        if idx > 0 && slice[idx - 1] == b':' {
-            return false;
-        }
-        let first = slice[idx + 2];
-        if first == b'*' {
-            return true;
-        }
-        if !first.is_ascii_alphabetic() {
-            return false;
-        }
-        // Scan identifier; if followed by `.` + alpha (e.g. `//www.example.com`), it's a host.
-        let mut j = idx + 3;
-        while j < slice.len()
-            && (slice[j].is_ascii_alphanumeric() || matches!(slice[j], b'_' | b'-'))
-        {
-            j += 1;
-        }
-        if j + 1 < slice.len() && slice[j] == b'.' && slice[j + 1].is_ascii_alphabetic() {
-            return false;
-        }
-        true
-    };
-
-    // 1. Explicit XPath axes (`ancestor::*`, `descendant::user`, `child::node()`).
-    if profile.has(ByteClass::Colon) && slice.windows(2).any(|w| w == b"::") {
-        for axis in XPATH_AXES {
-            if let Some(pos) = slice
-                .windows(axis.len())
-                .position(|w| w.eq_ignore_ascii_case(axis))
-            {
-                let after = slice.get(pos + axis.len()).copied();
-                if after.is_some_and(|b| b == b'*' || b.is_ascii_alphabetic()) {
-                    // Reject URLs/C++ scope resolution by requiring XPath context:
-                    // quote breakout, predicate `]`/`[`, slash `/`, pipe `|`, or `node()`/`*`.
-                    if profile.has_quote()
-                        || profile.has(ByteClass::Bracket)
-                        || profile.has(ByteClass::Slash)
-                        || profile.has(ByteClass::Pipe)
-                        || after == Some(b'*')
-                    {
-                        return Some(Finding {
-                            tier: Tier::High,
-                            construct: "xml.xpath_injection",
-                            context: "xpath",
-                            span: pos..(pos + axis.len() + 1).min(slice.len()),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. XPath union with root/descendant path (`'] | //user/* | '`, `1] | //password | //a[1`).
-    // Exclude URLs (`http://`, `//cdn.example.com`).
-    if profile.has(ByteClass::Pipe) && profile.has(ByteClass::Slash) {
-        for i in 0..slice.len().saturating_sub(2) {
-            if slice[i] == b'|' {
-                let mut j = i + 1;
-                while j < slice.len() && slice[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j + 1 < slice.len() && slice[j] == b'/' {
-                    let is_xpath_path = is_xpath_descendant_at(j) || slice[j + 1] == b'*';
-                    if is_xpath_path {
-                        return Some(Finding {
-                            tier: Tier::High,
-                            construct: "xml.xpath_injection",
-                            context: "xpath",
-                            span: i..(j + 2).min(slice.len()),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. XPath function calls combined with XPath path (`//...`, `/*`, `node()`,
-    //    or quote/predicate breakout `'] and string-length(...)`).
-    // Single-pass scan anchored on `(` instead of 15 separate full-slice searches.
-    if profile.has(ByteClass::Paren) {
-        let mut distinctive_hits = 0usize;
-        let mut generic_hits = 0usize;
-        let mut first_pos = 0usize;
-        for (p, &b) in slice.iter().enumerate() {
-            if b != b'(' || p < 4 {
-                continue;
-            }
-            let mut s = p;
-            while s > 0 && p - s < 16 {
-                let c = slice[s - 1];
-                if c.is_ascii_lowercase() || c == b'-' {
-                    s -= 1;
-                } else {
-                    break;
-                }
-            }
-            if s == p {
-                continue;
-            }
-            if s > 0
-                && (slice[s - 1].is_ascii_alphanumeric()
-                    || slice[s - 1] == b'_'
-                    || slice[s - 1] == b'.')
-            {
-                continue;
-            }
-            let ident = &slice[s..p];
-            let next_close = slice.get(p + 1) == Some(&b')');
-            let is_distinctive = matches!(
-                ident,
-                b"string-length"
-                    | b"normalize-space"
-                    | b"local-name"
-                    | b"namespace-uri"
-                    | b"starts-with"
-            ) || (next_close
-                && matches!(ident, b"position" | b"last" | b"node" | b"text"));
-            let is_generic = !is_distinctive
-                && (matches!(ident, b"substring" | b"count" | b"contains" | b"name")
-                    || (next_close && matches!(ident, b"true" | b"false")));
-            if is_distinctive || is_generic {
-                if distinctive_hits == 0 && generic_hits == 0 {
-                    first_pos = s;
-                }
-                if is_distinctive {
-                    distinctive_hits += 1;
-                } else {
-                    generic_hits += 1;
-                }
-            }
-        }
-        let func_hits = distinctive_hits + generic_hits;
-        if func_hits > 0 {
-            let has_xpath_descendant =
-                (0..slice.len().saturating_sub(2)).any(&is_xpath_descendant_at);
-            let has_xpath_wildcard =
-                slice.windows(2).any(|w| w == b"/*") && !slice.windows(2).any(|w| w == b"*/");
-            // Only bracket predicate breakouts (`']` / `"]`), NOT `')` which closes normal calls.
-            let has_pred_breakout = slice.windows(2).any(|w| w == b"']" || w == b"\"]");
-            let has_xpath_bool_tautology = (contains_ci(slice, b"or true()")
-                || contains_ci(slice, b"or count(")
-                || contains_ci(slice, b"and count(")
-                || contains_ci(slice, b"and string-length(")
-                || contains_ci(slice, b"and substring(")
-                || contains_ci(slice, b"and starts-with(")
-                || contains_ci(slice, b"and contains(")
-                || contains_ci(slice, b"and local-name("))
-                && (profile.has_quote() || profile.has(ByteClass::Bracket));
-
-            if has_xpath_descendant
-                || has_xpath_wildcard
-                || has_xpath_bool_tautology
-                || (has_pred_breakout && func_hits >= 1)
-                || (distinctive_hits >= 1
-                    && func_hits >= 2
-                    && (profile.has_quote() || profile.has(ByteClass::Bracket)))
-            {
-                return Some(Finding {
-                    tier: Tier::High,
-                    construct: "xml.xpath_injection",
-                    context: "xpath",
-                    span: first_pos..slice.len(),
-                });
-            }
-        }
-    }
-
-    // 4. Predicate quote-breakout into XPath path (`']//*`, `']/*`).
-    // Do not match bare `"][` or `'][`, which occur routinely in CSS attribute selectors
-    // (`div[class="a"][id="b"]`) and JS nested bracket indexing (`obj["a"]["b"]`).
-    if profile.has_quote() && profile.has(ByteClass::Bracket) && profile.has(ByteClass::Slash) {
-        for &pat in &[b"']//" as &[u8], b"\"]//", b"']/*", b"\"]/*"] {
-            if let Some(pos) = slice.windows(pat.len()).position(|w| w == pat) {
-                return Some(Finding {
-                    tier: Tier::High,
-                    construct: "xml.xpath_injection",
-                    context: "xpath",
-                    span: pos..(pos + pat.len()),
-                });
-            }
-        }
-    }
-
-    None
-}
-
-/// Detect XXE, external DTD, XInclude, XSLT injection, entity-expansion bombs, or XPath injection in `input`.
+/// Detect XXE, external DTD, XInclude, XSLT injection, or entity-expansion bombs in `input`.
 pub fn detect(input: &[u8]) -> Option<Finding> {
     let profile = ByteProfile::of(input);
     detect_with_profile(input, &profile)
 }
 
 pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    inspect_with_profile(input, profile).finding
+}
+
+fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
     if !maybe_matches(profile) {
-        return None;
+        return (None, false);
     }
-    let raw_slice = &input[..input.len().min(MAX_SCAN_BYTES)];
     let utf16_owned;
     let slice: &[u8] = if profile.has(ByteClass::Nul)
         && let Some(decoded) = normalize_utf16_xml(raw_slice)
@@ -517,11 +251,8 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
 
     let mut best: Option<Finding> = None;
 
-    if !profile.has(ByteClass::Lt) {
-        return detect_xpath_injection(slice, profile);
-    }
-
     let lexed = lexer::lex(slice);
+    let over_budget = lexed.over_budget;
     if lexed.over_budget {
         update_best(
             &mut best,
@@ -529,7 +260,7 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 tier: Tier::Medium,
                 construct: "xml.over_budget",
                 context: "xml",
-                span: 0..slice.len(),
+                span: 0..slice.len().min(raw_slice.len()),
             },
         );
     }
@@ -641,10 +372,13 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                             );
                         }
                         ExternalId::Public { pubid, sysid } => {
-                            let is_w3c_html = contains_ci(pubid, b"-//w3c//dtd html")
-                                || contains_ci(pubid, b"-//w3c//dtd xhtml");
+                            let is_benign_public_dtd = contains_ci(pubid, b"-//w3c//dtd html")
+                                || contains_ci(pubid, b"-//w3c//dtd xhtml")
+                                || contains_ci(pubid, b"-//w3c//dtd svg")
+                                || contains_ci(pubid, b"-//apple//dtd plist")
+                                || contains_ci(pubid, b"-//apple computer//dtd plist");
                             let has_ext = sysid.is_some_and(has_external_uri_scheme);
-                            if !is_w3c_html && has_ext {
+                            if !is_benign_public_dtd && has_ext {
                                 update_best(
                                     &mut best,
                                     Finding {
@@ -789,7 +523,7 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 tier: Tier::High,
                 construct: "xml.entity_expansion",
                 context: "dtd",
-                span: 0..slice.len(),
+                span: 0..slice.len().min(raw_slice.len()),
             },
         );
     } else if saw_doctype_subset && best.is_none() {
@@ -799,16 +533,59 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
                 tier: Tier::Medium,
                 construct: "xml.doctype_internal_subset",
                 context: "doctype",
-                span: 0..slice.len(),
+                span: 0..slice.len().min(raw_slice.len()),
             },
         );
     }
 
-    if best.as_ref().is_none_or(|b| b.tier < Tier::High)
-        && let Some(xpath) = detect_xpath_injection(slice, profile)
-    {
-        update_best(&mut best, xpath);
+    if let Some(ref mut f) = best {
+        f.span.start = f.span.start.min(raw_slice.len());
+        f.span.end = f.span.end.min(raw_slice.len()).max(f.span.start);
     }
 
-    best
+    (best, over_budget)
+}
+
+pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    if !maybe_matches(profile) {
+        return AnalysisOutcome::default();
+    }
+    let (head, tail) = head_tail_slices(input, MAX_SCAN_BYTES);
+    let (mut best, mut over_budget) = if tail.is_none() {
+        detect_window(head, profile)
+    } else {
+        let hp = ByteProfile::of(head);
+        detect_window(head, &hp)
+    };
+    let mut incomplete = None;
+    if let Some((tail_offset, tail_slice)) = tail {
+        if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+            let tp = ByteProfile::of(tail_slice);
+            let (tf, tob) = detect_window(tail_slice, &tp);
+            over_budget |= tob;
+            if let Some(mut tf) = tf {
+                tf.span = (tf.span.start + tail_offset).min(input.len())
+                    ..(tf.span.end + tail_offset).min(input.len());
+                update_best(&mut best, tf);
+            }
+        }
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Xml),
+            reason: "scan_bytes_truncated",
+            scanned_bytes: head.len() + tail_slice.len(),
+            input_bytes: input.len(),
+        });
+    }
+    if over_budget && incomplete.is_none() {
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Xml),
+            reason: "token_budget",
+            scanned_bytes: input.len().min(MAX_SCAN_BYTES),
+            input_bytes: input.len(),
+        });
+    }
+    AnalysisOutcome {
+        finding: best,
+        incomplete,
+    }
 }

@@ -6,8 +6,8 @@
 mod json_query;
 mod redis;
 
-use crate::profile::{ByteClass, ByteProfile};
-use crate::{Analyser, Finding, Language, Tier};
+use crate::profile::{ByteClass, ByteProfile, scan_with_head_tail};
+use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
 
@@ -15,13 +15,7 @@ const MAX_SCAN_BYTES: usize = 128 * 1024;
 /// (JS `$where` return-breakout), `.` + `(` (`db.<coll>.find(...)`, `redis.call(...)`),
 /// quote + `&&`/`||` (`' && this.password`), or uppercase Redis commands / RESP `*`.
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
-    if profile.len < 3 {
-        return false;
-    }
-    if crate::deser::maybe_matches(profile) {
-        return true;
-    }
-    if !profile.has_alpha() {
+    if profile.len < 3 || !profile.has_alpha() {
         return false;
     }
     if profile.has(ByteClass::Dollar)
@@ -65,6 +59,10 @@ impl Analyser for NoSqlAnalyser {
 
     fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
         detect_with_profile(input, profile)
+    }
+
+    fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+        inspect_with_profile(input, profile)
     }
 }
 
@@ -158,6 +156,7 @@ fn check_mongodb_and_lua_js(input: &[u8], profile: &ByteProfile, best: &mut Opti
                         || (parsed.valid_syntax
                             && (parsed.has_return_truthy
                                 || parsed.has_this_access
+                                || parsed.has_mongo_sleep
                                 || (parsed.has_logical_tautology && !after.starts_with(b";"))))
                     {
                         update_best(
@@ -204,10 +203,13 @@ pub fn detect(input: &[u8]) -> Option<Finding> {
 }
 
 pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    inspect_with_profile(input, profile).finding
+}
+
+fn detect_window(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
     if !maybe_matches(profile) {
         return None;
     }
-    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
     let mut best: Option<Finding> = None;
 
     // 1. Structural JSON/JS-object/bracketed MongoDB operators (also checks `\u0024` escapes).
@@ -233,13 +235,22 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
         redis::detect_redis(slice, &mut best);
     }
 
-    // 4. Deserialization (Java / PHP / .NET `$type`), YAML unsafe tags / alias bombs,
-    //    and JavaScript Prototype Pollution.
-    if best.as_ref().is_none_or(|b| b.tier < Tier::High)
-        && let Some(deser_finding) = crate::deser::detect(slice, profile)
-    {
-        update_best(&mut best, deser_finding);
-    }
-
     best
+}
+
+pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    if !maybe_matches(profile) {
+        return AnalysisOutcome::default();
+    }
+    let (finding, truncated) = scan_with_head_tail(input, profile, MAX_SCAN_BYTES, detect_window);
+    let incomplete = truncated.map(|scanned_bytes| IncompleteInspection {
+        language: Some(Language::NoSql),
+        reason: "scan_bytes_truncated",
+        scanned_bytes,
+        input_bytes: input.len(),
+    });
+    AnalysisOutcome {
+        finding,
+        incomplete,
+    }
 }

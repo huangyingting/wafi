@@ -2,16 +2,17 @@
 //!
 //! Pure, I/O-free types that let callers (such as `wafi-modsec` or gateway
 //! middlewares) pass HTTP surface metadata (URI path, query key/value, header,
-//! cookie, JSON/form field, XML/raw body) into [`crate::Engine::detect_field`]
-//! and [`crate::Engine::detect_request`] without breaking the stateless
-//! byte-slice [`crate::Engine::detect`] API.
+//! cookie, JSON/form field, XML/raw body, and optional [`ContentKind`]) into
+//! [`crate::Engine::detect_field`] and [`crate::Engine::detect_request`]
+//! without breaking the stateless byte-slice [`crate::Engine::detect`] API.
 
-use std::collections::HashMap;
-
-use crate::{DetailedFinding, Engine, Language, LanguageSet, Tier};
+use crate::{
+    DetailedFinding, Engine, IncompleteInspection, InspectionReport, Language, LanguageSet, Tier,
+};
 
 const MAX_HPP_FIELDS_PER_NAME: usize = 8;
 const MAX_HPP_JOINED_BYTES: usize = 4096;
+const MAX_HPP_KEYS: usize = 128;
 
 /// HTTP surface where a value was extracted from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,6 +29,24 @@ pub enum Surface {
     Unknown,
 }
 
+/// Optional business content policy for a field (#166), letting sites tune
+/// precision without weakening syntax analysers globally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ContentKind {
+    /// Ordinary application parameter (default).
+    #[default]
+    Plain,
+    /// URL or host:port parameter (enables bare `127.0.0.1:6379` / `localhost:8080` SSRF checks).
+    Url,
+    /// Rich HTML / CMS editor content (demotes benign embed tags like `<iframe>`).
+    RichText,
+    /// Technical documentation / code-snippet / ticket field (caps findings at `Tier::Low`).
+    Code,
+    /// Structured query API field (demotes standalone MongoDB `$gt`/`$regex`, standalone LDAP/XPath queries,
+    /// while still blocking `$where`/code-exec/prototype pollution/SQL/Shell/SSTI/XXE).
+    QueryDsl,
+}
+
 /// Metadata describing a single inspected request field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldContext<'a> {
@@ -36,6 +55,8 @@ pub struct FieldContext<'a> {
     pub name: Option<&'a str>,
     /// Optional Content-Type of the enclosing body or part.
     pub content_type: Option<&'a str>,
+    /// Optional business content policy for this field.
+    pub content_kind: ContentKind,
 }
 
 impl<'a> FieldContext<'a> {
@@ -44,6 +65,7 @@ impl<'a> FieldContext<'a> {
             surface,
             name: None,
             content_type: None,
+            content_kind: ContentKind::Plain,
         }
     }
 
@@ -54,6 +76,11 @@ impl<'a> FieldContext<'a> {
 
     pub const fn with_content_type(mut self, content_type: &'a str) -> Self {
         self.content_type = Some(content_type);
+        self
+    }
+
+    pub const fn with_content_kind(mut self, content_kind: ContentKind) -> Self {
+        self.content_kind = content_kind;
         self
     }
 }
@@ -72,9 +99,15 @@ impl<'a> Field<'a> {
                 surface,
                 name,
                 content_type: None,
+                content_kind: ContentKind::Plain,
             },
             value,
         }
+    }
+
+    pub const fn with_content_kind(mut self, content_kind: ContentKind) -> Self {
+        self.context.content_kind = content_kind;
+        self
     }
 }
 
@@ -93,75 +126,197 @@ pub struct FieldFinding {
 /// Aggregated semantic verdict across all fields of an HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestVerdict {
-    /// Highest effective tier across the request (may be promoted from `Medium` to `High`
-    /// when multiple distinct fields independently trigger semantic findings).
+    /// Highest effective tier across the request.
     pub effective_tier: Option<Tier>,
     /// True when cross-field correlation or HPP split-payload assembly contributed.
     pub correlated: bool,
-    /// Individual field findings (plus any HPP-assembled findings).
+    /// Individual field findings (plus any HPP-assembled findings), in deterministic order.
     pub findings: Vec<FieldFinding>,
+    /// Any incomplete-inspection notices encountered across fields or HPP assembly (#158).
+    pub incomplete: Vec<IncompleteInspection>,
 }
 
-/// Standard HTTP transport headers whose routine syntax (MIME lists, quality weights,
-/// language tags) should not trigger Path/SQL false positives while still being inspected
-/// for Log4j/Lookup, Shell, Template, and XSS injection.
-fn is_low_risk_transport_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "accept"
-            | "accept-encoding"
-            | "accept-language"
-            | "connection"
-            | "cache-control"
-            | "pragma"
-            | "sec-fetch-mode"
-            | "sec-fetch-site"
-            | "sec-fetch-dest"
-            | "sec-fetch-user"
-            | "upgrade-insecure-requests"
-            | "dnt"
-            | "te"
-    )
-}
-
-/// Compute the effective language bitset for a given [`FieldContext`].
-pub(crate) fn effective_languages(base: LanguageSet, ctx: &FieldContext<'_>) -> LanguageSet {
-    match ctx.surface {
-        Surface::Header => {
-            if let Some(name) = ctx.name {
-                if is_low_risk_transport_header(name) {
-                    // Still inspect for Log4j/JNDI, Shell, Template, XSS, and SSRF.
-                    return base
-                        .without(Language::Path)
-                        .without(Language::Sql)
-                        .without(Language::Xml);
-                }
-                if name.eq_ignore_ascii_case("content-type") {
-                    return base.without(Language::Path).without(Language::Xml);
-                }
-            }
-            base
-        }
-        Surface::XmlBody => base,
-        _ => base,
+/// Verify whether a transport header value strictly conforms to its RFC token
+/// grammar (#159, #112). Only values that conform to their own header syntax
+/// skip noisy languages; any malformed or injected header (e.g.
+/// `Accept-Language: ' UNION SELECT ...`) is inspected with ALL enabled languages.
+fn transport_header_conforms_to_rfc(name: &str, value: &[u8]) -> bool {
+    if value.is_empty() {
+        return true;
     }
+    if name.eq_ignore_ascii_case("accept")
+        || name.eq_ignore_ascii_case("accept-encoding")
+        || name.eq_ignore_ascii_case("accept-language")
+        || name.eq_ignore_ascii_case("te")
+    {
+        return value.len() <= 512
+            && value.iter().all(|&b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b' ' | b'\t' | b',' | b';' | b'=' | b'/' | b'.' | b'*' | b'+' | b'-'
+                    )
+            });
+    }
+    if name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("cache-control")
+        || name.eq_ignore_ascii_case("pragma")
+        || name.eq_ignore_ascii_case("sec-fetch-mode")
+        || name.eq_ignore_ascii_case("sec-fetch-site")
+        || name.eq_ignore_ascii_case("sec-fetch-dest")
+        || name.eq_ignore_ascii_case("sec-fetch-user")
+        || name.eq_ignore_ascii_case("upgrade-insecure-requests")
+        || name.eq_ignore_ascii_case("dnt")
+    {
+        return value.len() <= 256
+            && value.iter().all(|&b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b' ' | b'\t' | b',' | b';' | b'=' | b'-' | b'?')
+            });
+    }
+    if name.eq_ignore_ascii_case("content-type") {
+        return value.len() <= 256
+            && value.iter().all(|&b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b' ' | b'\t' | b'/' | b';' | b'=' | b'.' | b'+' | b'-' | b'_' | b'"'
+                    )
+            });
+    }
+    false
 }
 
-/// Run context-aware semantic detection on a single field (`ctx` + `value`).
-pub(crate) fn detect_field(
+/// Compute the effective language bitset for a given [`FieldContext`] and raw `value`.
+pub(crate) fn effective_languages(
+    base: LanguageSet,
+    ctx: &FieldContext<'_>,
+    value: &[u8],
+) -> LanguageSet {
+    if ctx.surface == Surface::Header
+        && let Some(name) = ctx.name
+        && transport_header_conforms_to_rfc(name, value)
+    {
+        return base
+            .without(Language::Path)
+            .without(Language::Sql)
+            .without(Language::Xml)
+            .without(Language::XPath);
+    }
+    base
+}
+
+/// Apply optional [`ContentKind`] field policy to a finding (#166).
+fn apply_content_kind_policy(
+    mut detail: DetailedFinding,
+    kind: ContentKind,
+    min_tier: Tier,
+) -> Option<DetailedFinding> {
+    match kind {
+        ContentKind::Plain | ContentKind::Url => {}
+        ContentKind::Code => {
+            detail.finding.tier = Tier::Low;
+        }
+        ContentKind::RichText => {
+            if detail.finding.construct == "xss.dangerous_tag" {
+                detail.finding.tier = Tier::Low;
+            }
+        }
+        ContentKind::QueryDsl => {
+            if matches!(
+                detail.finding.construct,
+                "nosql.operator_injection" | "ldap.filter_standalone" | "xpath.query_standalone"
+            ) {
+                detail.finding.tier = Tier::Low;
+            }
+        }
+    }
+    (detail.finding.tier >= min_tier).then_some(detail)
+}
+
+/// Fast check: does a parameter key contain genuinely structural attack syntax?
+/// Avoids false triggers on ordinary `_` / `.` business names like `user_id` or `page.size` (#165).
+fn key_has_structural_syntax(nb: &[u8]) -> bool {
+    if nb.iter().any(|&b| {
+        matches!(
+            b,
+            b'[' | b']' | b'$' | b'{' | b'<' | b'\'' | b'"' | b'(' | b';'
+        )
+    }) {
+        return true;
+    }
+    if nb.windows(2).any(|w| w == b"__" || w == b"..") {
+        return true;
+    }
+    nb.contains(&b'.')
+        && (nb.windows(9).any(|w| w.eq_ignore_ascii_case(b"prototype"))
+            || nb
+                .windows(11)
+                .any(|w| w.eq_ignore_ascii_case(b"constructor"))
+            || nb.windows(6).any(|w| w.eq_ignore_ascii_case(b"class.")))
+}
+
+/// Run context-aware semantic inspection on a single field (`ctx` + `value`).
+pub(crate) fn inspect_field(
     engine: &Engine,
     ctx: &FieldContext<'_>,
     value: &[u8],
-) -> Option<DetailedFinding> {
-    let langs = effective_languages(engine.config().languages, ctx);
-    let mut best = engine.detect_with_languages(value, langs);
-    if best.as_ref().is_some_and(|b| b.finding.tier == Tier::High) {
-        return best;
+) -> InspectionReport {
+    let langs = effective_languages(engine.config().languages, ctx, value);
+    let mut report = engine.inspect_with_languages(value, langs);
+    let min_tier = engine.config().min_tier;
+
+    // For URL-typed fields, also detect schemeless `localhost:<port>` / `127.0.0.1:<port>` SSRF (#163).
+    if ctx.content_kind == ContentKind::Url
+        && langs.contains(Language::Ssrf)
+        && report
+            .best
+            .as_ref()
+            .is_none_or(|b| b.finding.tier < Tier::High)
+        && let Some(f) = crate::ssrf::detect_schemeless_url_host(value)
+        && f.tier >= min_tier
+    {
+        let snippet = crate::make_snippet(value, f.span.clone());
+        let detailed = DetailedFinding {
+            language: Language::Ssrf,
+            finding: f,
+            decode_path: Vec::new(),
+            matched_snippet: snippet,
+            span_is_raw: true,
+            also_matched: LanguageSet::EMPTY,
+        };
+        if report
+            .best
+            .as_ref()
+            .is_none_or(|cur| detailed.finding.tier > cur.finding.tier)
+        {
+            report.best = Some(detailed.clone());
+        }
+        report.findings.push(detailed);
+    }
+
+    if ctx.content_kind != ContentKind::Plain && ctx.content_kind != ContentKind::Url {
+        report.findings = report
+            .findings
+            .into_iter()
+            .filter_map(|d| apply_content_kind_policy(d, ctx.content_kind, min_tier))
+            .collect();
+        report.best = report
+            .best
+            .and_then(|d| apply_content_kind_policy(d, ctx.content_kind, min_tier));
+    }
+
+    if report
+        .best
+        .as_ref()
+        .is_some_and(|b| b.finding.tier == Tier::High)
+    {
+        return report;
     }
 
     // For keyed fields (query/form/JSON/cookie), attacks like `?user[$ne]=1`,
-    // `{"__proto__":{"admin":true}}`, or key-injected SSTI/EL carry structural syntax in
-    // the key name or across the `key=value` boundary.
+    // `{"__proto__":{"admin":true}}`, or key-injected SSTI/EL carry structural syntax
+    // in the key name or across the `key=value` boundary.
     if matches!(
         ctx.surface,
         Surface::QueryValue
@@ -172,73 +327,175 @@ pub(crate) fn detect_field(
     ) && let Some(name) = ctx.name
         && !name.is_empty()
         && name.len() <= 512
+        && key_has_structural_syntax(name.as_bytes())
     {
         let nb = name.as_bytes();
-        // Fast check: only inspect key or `key=value` when the key contains structural
-        // attack characters (`[`, `$`, `{`, `_`, `<`, `'`, `"`, `(`, `.`).
-        let key_interesting = nb.iter().any(|&b| {
-            matches!(
-                b,
-                b'[' | b']' | b'$' | b'{' | b'_' | b'<' | b'\'' | b'"' | b'(' | b'.' | b';'
-            )
-        });
-        if key_interesting {
-            if let Some(kf) = engine.detect_with_languages(nb, langs)
-                && best
-                    .as_ref()
-                    .is_none_or(|cur| kf.finding.tier > cur.finding.tier)
+        if let Some(kf) = engine
+            .detect_with_languages(nb, langs)
+            .and_then(|d| apply_content_kind_policy(d, ctx.content_kind, min_tier))
+            && report
+                .best
+                .as_ref()
+                .is_none_or(|cur| kf.finding.tier > cur.finding.tier)
+        {
+            report.best = Some(kf.clone());
+            report.findings.push(kf);
+            if report
+                .best
+                .as_ref()
+                .is_some_and(|b| b.finding.tier == Tier::High)
             {
-                best = Some(kf);
-                if best.as_ref().is_some_and(|b| b.finding.tier == Tier::High) {
-                    return best;
-                }
+                return report;
             }
-            if !value.is_empty() && nb.len() + 1 + value.len() <= 2048 {
-                let mut pair = Vec::with_capacity(nb.len() + 1 + value.len());
-                pair.extend_from_slice(nb);
-                pair.push(b'=');
-                pair.extend_from_slice(value);
-                if let Some(pf) = engine.detect_with_languages(&pair, langs)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| pf.finding.tier > cur.finding.tier)
-                {
-                    best = Some(pf);
-                }
+        }
+        if !value.is_empty() && nb.len() + 1 + value.len() <= 2048 {
+            let mut pair = Vec::with_capacity(nb.len() + 1 + value.len());
+            pair.extend_from_slice(nb);
+            pair.push(b'=');
+            pair.extend_from_slice(value);
+            if let Some(pf) = engine
+                .detect_with_languages(&pair, langs)
+                .and_then(|d| apply_content_kind_policy(d, ctx.content_kind, min_tier))
+                && report
+                    .best
+                    .as_ref()
+                    .is_none_or(|cur| pf.finding.tier > cur.finding.tier)
+            {
+                report.best = Some(pf.clone());
+                report.findings.push(pf);
             }
         }
     }
 
-    best
+    report
 }
 
-/// Run context-aware semantic detection across all fields of a request, including:
-/// 1. Per-field context-tuned detection via [`detect_field`].
-/// 2. HTTP Parameter Pollution (HPP) split-payload assembly across duplicate query/form names
-///    (joining values with `,` and empty concatenation).
-/// 3. Cross-field correlation promoting multiple independent `Medium` findings to `High`.
+/// Run context-aware semantic detection on a single field (`ctx` + `value`).
+pub(crate) fn detect_field(
+    engine: &Engine,
+    ctx: &FieldContext<'_>,
+    value: &[u8],
+) -> Option<DetailedFinding> {
+    inspect_field(engine, ctx, value).best
+}
+
+struct DupGroup<'a> {
+    name: &'a str,
+    first_surface: Surface,
+    values: Vec<&'a [u8]>,
+    total_count: usize,
+    max_single_tier: Option<Tier>,
+}
+
+fn assemble_hpp_window(engine: &Engine, values: &[&[u8]]) -> (Option<DetailedFinding>, bool) {
+    let total_len: usize = values.iter().map(|v| v.len()).sum();
+    if total_len == 0 {
+        return (None, false);
+    }
+    let mut over_bytes = false;
+    let slice_vals: &[&[u8]] = if total_len > MAX_HPP_JOINED_BYTES {
+        over_bytes = true;
+        // Take the trailing values that fit within MAX_HPP_JOINED_BYTES so front-padding
+        // cannot hide trailing split-payload fragments (#158).
+        let mut acc = 0usize;
+        let mut start = values.len();
+        while start > 0 && acc + values[start - 1].len() <= MAX_HPP_JOINED_BYTES {
+            start -= 1;
+            acc += values[start].len();
+        }
+        &values[start..]
+    } else {
+        values
+    };
+    if slice_vals.len() < 2 {
+        return (None, over_bytes);
+    }
+    let len_sum: usize = slice_vals.iter().map(|v| v.len()).sum();
+    let mut comma_buf = Vec::with_capacity(len_sum + slice_vals.len());
+    let mut space_buf = Vec::with_capacity(len_sum + slice_vals.len());
+    let mut concat_buf = Vec::with_capacity(len_sum);
+    for (i, v) in slice_vals.iter().enumerate() {
+        if i > 0 {
+            comma_buf.push(b',');
+            space_buf.push(b' ');
+        }
+        comma_buf.extend_from_slice(v);
+        space_buf.extend_from_slice(v);
+        concat_buf.extend_from_slice(v);
+    }
+
+    let mut hpp_best: Option<DetailedFinding> = None;
+    for joined in [&comma_buf, &space_buf, &concat_buf] {
+        if let Some(d) = engine.detect(joined)
+            && hpp_best
+                .as_ref()
+                .is_none_or(|cur| d.finding.tier > cur.finding.tier)
+        {
+            hpp_best = Some(d);
+            if hpp_best
+                .as_ref()
+                .is_some_and(|b| b.finding.tier == Tier::High)
+            {
+                break;
+            }
+        }
+    }
+    (hpp_best, over_bytes)
+}
+
+/// Run context-aware semantic detection across all fields of a request (#165):
+/// 1. Per-field context-tuned detection via [`inspect_field`].
+/// 2. Deterministic cross-surface HTTP Parameter Pollution (HPP) split-payload
+///    assembly across duplicate query + form parameter names, emitting a finding
+///    ONLY when assembly produces a strictly higher tier than every individual value
+///    (eliminating self-double-counting).
+/// 3. Conservative cross-field promotion: promotes `Medium` to `High` ONLY when
+///    2+ distinct fields with distinct raw values independently produce the same
+///    repeated attack probe construct (e.g. `template.probe` across multiple fields),
+///    never double-counting a single field or mirrored query/cookie values.
 pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVerdict {
     let mut findings: Vec<FieldFinding> = Vec::new();
+    let mut incomplete: Vec<IncompleteInspection> = Vec::new();
     let mut effective_tier: Option<Tier> = None;
     let mut correlated = false;
 
-    // Group duplicate QueryValue / FormField keys for HPP split-payload assembly.
-    let mut dup_groups: HashMap<(Surface, &str), Vec<&[u8]>> = HashMap::new();
+    // Insertion-ordered duplicate-key groups across QueryValue + FormField (100% deterministic, #165).
+    let mut dup_groups: Vec<DupGroup<'_>> = Vec::new();
+    let mut hpp_key_overflow = false;
 
     for (idx, field) in fields.iter().enumerate() {
+        let rep = inspect_field(engine, &field.context, field.value);
+        incomplete.extend(rep.incomplete);
+        let field_tier = rep.best.as_ref().map(|d| d.finding.tier);
+
         if matches!(
             field.context.surface,
             Surface::QueryValue | Surface::FormField
         ) && let Some(name) = field.context.name
             && !name.is_empty()
         {
-            let entry = dup_groups.entry((field.context.surface, name)).or_default();
-            if entry.len() < MAX_HPP_FIELDS_PER_NAME {
-                entry.push(field.value);
+            if let Some(group) = dup_groups.iter_mut().find(|g| g.name == name) {
+                group.total_count += 1;
+                if let Some(t) = field_tier
+                    && group.max_single_tier.is_none_or(|cur| t > cur)
+                {
+                    group.max_single_tier = Some(t);
+                }
+                group.values.push(field.value);
+            } else if dup_groups.len() < MAX_HPP_KEYS {
+                dup_groups.push(DupGroup {
+                    name,
+                    first_surface: field.context.surface,
+                    values: vec![field.value],
+                    total_count: 1,
+                    max_single_tier: field_tier,
+                });
+            } else {
+                hpp_key_overflow = true;
             }
         }
 
-        if let Some(detail) = detect_field(engine, &field.context, field.value) {
+        if let Some(detail) = rep.best {
             let t = detail.finding.tier;
             if effective_tier.is_none_or(|cur| t > cur) {
                 effective_tier = Some(t);
@@ -253,56 +510,63 @@ pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVe
         }
     }
 
-    // 2. HPP split-payload assembly: only run when a key appears >= 2 times and the request
-    //    doesn't already have a High finding on that exact key.
-    for ((surface, name), values) in dup_groups {
-        if values.len() < 2 {
-            continue;
-        }
-        let total_len: usize = values.iter().map(|v| v.len()).sum();
-        if total_len == 0 || total_len > MAX_HPP_JOINED_BYTES {
-            continue;
-        }
-        let already_high_for_key = findings.iter().any(|f| {
-            f.surface == surface
-                && f.field_name.as_deref() == Some(name)
-                && f.detail.finding.tier == Tier::High
+    if hpp_key_overflow {
+        incomplete.push(IncompleteInspection {
+            language: None,
+            reason: "hpp_key_budget",
+            scanned_bytes: 0,
+            input_bytes: fields.len(),
         });
-        if already_high_for_key {
+    }
+
+    // 2. HPP split-payload assembly (cross-surface QueryValue + FormField, deterministic order).
+    for group in dup_groups {
+        if group.values.len() < 2 || group.max_single_tier == Some(Tier::High) {
             continue;
         }
-
-        // Try both IIS/ASP.NET comma-join (`a,b`) and direct concatenation (`ab`) + space-join (`a b`).
-        let mut comma_buf = Vec::with_capacity(total_len + values.len());
-        let mut space_buf = Vec::with_capacity(total_len + values.len());
-        let mut concat_buf = Vec::with_capacity(total_len);
-        for (i, v) in values.iter().enumerate() {
-            if i > 0 {
-                comma_buf.push(b',');
-                space_buf.push(b' ');
-            }
-            comma_buf.extend_from_slice(v);
-            space_buf.extend_from_slice(v);
-            concat_buf.extend_from_slice(v);
-        }
-
-        let mut hpp_best: Option<DetailedFinding> = None;
-        for joined in [&comma_buf, &space_buf, &concat_buf] {
-            if let Some(d) = engine.detect(joined)
-                && hpp_best
-                    .as_ref()
-                    .is_none_or(|cur| d.finding.tier > cur.finding.tier)
-            {
-                hpp_best = Some(d);
-                if hpp_best
-                    .as_ref()
-                    .is_some_and(|b| b.finding.tier == Tier::High)
+        let mut hpp_over = false;
+        let mut hpp_best = if group.values.len() <= MAX_HPP_FIELDS_PER_NAME {
+            let (d, ob) = assemble_hpp_window(engine, &group.values);
+            hpp_over |= ob;
+            d
+        } else {
+            // Inspect BOTH head and tail windows so prepending 8 benign values never
+            // hides a split payload at values 9..11 (#158, #165).
+            hpp_over = true;
+            let (mut d1, ob1) =
+                assemble_hpp_window(engine, &group.values[..MAX_HPP_FIELDS_PER_NAME]);
+            hpp_over |= ob1;
+            if d1.as_ref().is_none_or(|b| b.finding.tier < Tier::High) {
+                let tail_start = group.values.len() - MAX_HPP_FIELDS_PER_NAME;
+                let (d2, ob2) = assemble_hpp_window(engine, &group.values[tail_start..]);
+                hpp_over |= ob2;
+                if let Some(d2) = d2
+                    && d1
+                        .as_ref()
+                        .is_none_or(|cur| d2.finding.tier > cur.finding.tier)
                 {
-                    break;
+                    d1 = Some(d2);
                 }
             }
+            d1
+        };
+        let hpp_best = hpp_best.take();
+
+        if hpp_over {
+            incomplete.push(IncompleteInspection {
+                language: None,
+                reason: "hpp_budget",
+                scanned_bytes: MAX_HPP_JOINED_BYTES,
+                input_bytes: group.values.iter().map(|v| v.len()).sum(),
+            });
         }
-        if let Some(detail) = hpp_best {
+
+        // Only emit HPP finding when assembly strictly improves over single-value verdicts (#165).
+        if let Some(detail) = hpp_best
+            && group
+                .max_single_tier
+                .is_none_or(|single| detail.finding.tier > single)
+        {
             let t = detail.finding.tier;
             if effective_tier.is_none_or(|cur| t > cur) {
                 effective_tier = Some(t);
@@ -310,22 +574,48 @@ pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVe
             correlated = true;
             findings.push(FieldFinding {
                 field_index: None,
-                surface,
-                field_name: Some(name.to_string()),
+                surface: group.first_surface,
+                field_name: Some(group.name.to_string()),
                 detail,
                 from_hpp_assembly: true,
             });
         }
     }
 
-    // 3. Cross-field promotion: 2+ distinct fields independently producing Medium findings
-    //    elevate the request verdict to High.
+    // 3. Conservative cross-field promotion (#165): only promote Medium -> High when
+    //    >= 2 distinct non-HPP fields with distinct field names AND distinct raw values
+    //    independently hit the same active injection probe construct (such as multi-field
+    //    SSTI probes `a={{7*7}}&b={{9*9}}`), never double-counting HPP or mirrored values.
     if effective_tier == Some(Tier::Medium) {
-        let distinct_medium_fields = findings
-            .iter()
-            .filter(|f| f.detail.finding.tier >= Tier::Medium)
-            .count();
-        if distinct_medium_fields >= 2 {
+        let mut seen_probes: Vec<(&'static str, Option<&str>, &[u8])> = Vec::new();
+        let mut promoted = false;
+        for f in &findings {
+            if f.from_hpp_assembly || f.detail.finding.tier != Tier::Medium {
+                continue;
+            }
+            let Some(idx) = f.field_index else {
+                continue;
+            };
+            let construct = f.detail.finding.construct;
+            // Only promote active probing constructs, not ambiguous standalone syntax/fragments.
+            if !matches!(
+                construct,
+                "template.probe" | "sql.tautology" | "sql.union_select" | "path.traversal"
+            ) {
+                continue;
+            }
+            let raw_val = fields[idx].value;
+            let name = f.field_name.as_deref();
+            let distinct_match = seen_probes.iter().any(|&(c, prev_name, prev_val)| {
+                c == construct && prev_name != name && prev_val != raw_val
+            });
+            if distinct_match {
+                promoted = true;
+                break;
+            }
+            seen_probes.push((construct, name, raw_val));
+        }
+        if promoted {
             effective_tier = Some(Tier::High);
             correlated = true;
         }
@@ -335,5 +625,6 @@ pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVe
         effective_tier,
         correlated,
         findings,
+        incomplete,
     }
 }

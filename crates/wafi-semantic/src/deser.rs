@@ -1,29 +1,33 @@
 //! Structural deserialization, YAML unsafe tag / alias-bomb, and Prototype
-//! Pollution semantic analyser (dispatched under `Language::NoSql`).
+//! Pollution semantic analyser (`Language::Deser`).
 //!
 //! Detects:
 //! - Java ObjectInputStream serialization (`\xac\xed\x00\x05` + valid `TC_*` tag,
-//!   Base64 `rO0ABX`/`rO0ABQ`, or hex `aced00057x`)
+//!   Base64 `rO0ABX`, or hex `aced00057x`): `High` with known gadget, `Low` without (#164)
+//! - Fastjson / Jackson `@type` polymorphic Java class injection and Jackson array form
+//! - XStream XML gadgets and `java.beans.XMLDecoder`
 //! - PHP `serialize()` object injection (`O:<len>:"<Class>":<n>:{` and
 //!   `C:<len>:"<Class>":<n>:{`) with exact byte-length verification `<len> == Class.len()`
-//! - YAML dangerous constructor tags (`!!python/object`, `!!javax.script`,
-//!   `!!java.net.URL`, `!!ruby/object`, etc.) and YAML anchor/alias Billion Laughs
-//!   expansion bombs (`&a` / `*a` fanout graph)
-//! - .NET Json.NET `$type` gadget chains (`System.Windows.Data.ObjectDataProvider`,
-//!   `System.Diagnostics.Process`, etc.)
+//! - Python `pickle` (Base64 protocol 2/3/4/5 and text protocol 0)
+//! - .NET Json.NET `$type` gadget chains and `BinaryFormatter` / ViewState (`AAEAAAD/////`)
+//! - Ruby `Marshal` (`BAhv...`) and Ruby YAML (`!ruby/object:...`)
+//! - Node.js `node-serialize` (`_$$ND_FUNC$$_function`)
+//! - YAML dangerous constructor tags (`!!python/object`, `!!javax.script`, etc.)
+//!   and YAML anchor/alias Billion Laughs expansion bombs (`&a` / `*a` fanout graph)
 //! - JavaScript Prototype Pollution (`"__proto__":{`, `"constructor":{"prototype":`,
 //!   `__proto__.` / `__proto__[` / `constructor.prototype`)
 
 use std::collections::HashMap;
 
-use crate::profile::{ByteClass, ByteProfile};
-use crate::{Finding, Tier};
+use crate::profile::{ByteClass, ByteProfile, head_tail_slices};
+use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_YAML_ANCHORS: usize = 64;
+const MAX_SER_PROBES: usize = 8;
 
 /// Fast prefilter for deserialization / YAML / Prototype Pollution.
-pub(crate) fn maybe_matches(profile: &ByteProfile) -> bool {
+pub fn maybe_matches(profile: &ByteProfile) -> bool {
     if profile.len < 8 {
         return false;
     }
@@ -31,31 +35,30 @@ pub(crate) fn maybe_matches(profile: &ByteProfile) -> bool {
     if profile.has(ByteClass::High) && profile.has(ByteClass::Nul) {
         return true;
     }
-    // Java Base64 (`rO0AB...`, >=32 chars with gadget) or hex (`aced0005...`, >=32 chars, no space)
-    if profile.has(ByteClass::Digit) && profile.has_alpha() {
-        if profile.len >= 32
-            && profile.has(ByteClass::Upper)
-            && profile.has(ByteClass::Lower)
-            && !profile.has(ByteClass::Space)
-        {
-            return true;
-        }
-        if profile.len >= 32
-            && !profile.has(ByteClass::Space)
-            && !profile.has(ByteClass::Slash)
-            && !profile.has(ByteClass::Dot)
-        {
-            return true;
-        }
-        if profile.len >= 10
-            && profile.has(ByteClass::Colon)
-            && profile.has(ByteClass::Brace)
-            && profile.has(ByteClass::DoubleQuote)
-        {
-            return true;
-        }
+    // Base64 / Hex serialization streams (Java, Python pickle, .NET BinaryFormatter, Ruby Marshal)
+    if profile.len >= 24
+        && profile.has(ByteClass::Upper)
+        && (profile.has(ByteClass::Lower) || profile.has(ByteClass::Slash))
+    {
+        return true;
     }
-    // YAML tags (`!!...` / `!<tag:...`)
+    if profile.len >= 32
+        && profile.has(ByteClass::Digit)
+        && profile.has_alpha()
+        && !profile.has(ByteClass::Space)
+    {
+        return true;
+    }
+    // PHP `serialize()`
+    if profile.len >= 10
+        && profile.has(ByteClass::Digit)
+        && profile.has(ByteClass::Colon)
+        && profile.has(ByteClass::Brace)
+        && profile.has(ByteClass::DoubleQuote)
+    {
+        return true;
+    }
+    // YAML tags (`!!...`, `!<tag:...`, `!ruby/...`)
     if profile.has(ByteClass::Bang) && profile.has_alpha() {
         return true;
     }
@@ -67,8 +70,37 @@ pub(crate) fn maybe_matches(profile: &ByteProfile) -> bool {
     {
         return true;
     }
-    // .NET `$type`
-    if profile.has(ByteClass::Dollar) && profile.has(ByteClass::Colon) {
+    // .NET `$type` or `node-serialize` `_$$ND_FUNC$$_`
+    if profile.has(ByteClass::Dollar)
+        && (profile.has(ByteClass::Colon)
+            || profile.has(ByteClass::Paren)
+            || profile.has(ByteClass::Upper))
+    {
+        return true;
+    }
+    // Fastjson / Jackson `@type`
+    if profile.has(ByteClass::OpPunct)
+        && profile.has(ByteClass::Colon)
+        && profile.has(ByteClass::DoubleQuote)
+    {
+        return true;
+    }
+    // Jackson polymorphic array (`["org.springframework...", ...]`)
+    if profile.has(ByteClass::Bracket)
+        && profile.has(ByteClass::DoubleQuote)
+        && profile.has(ByteClass::Dot)
+    {
+        return true;
+    }
+    // XStream / XMLDecoder XML deserialization
+    if profile.has(ByteClass::Lt) && profile.has(ByteClass::Dot) && profile.has_alpha() {
+        return true;
+    }
+    // Python text pickle protocol 0 (`cos\nsystem\n...`)
+    if profile.has(ByteClass::Paren)
+        && profile.has_alpha()
+        && (profile.has(ByteClass::Newline) || profile.has(ByteClass::Backslash))
+    {
         return true;
     }
     // Prototype Pollution (`__proto__` / `constructor.prototype`)
@@ -77,6 +109,30 @@ pub(crate) fn maybe_matches(profile: &ByteProfile) -> bool {
         && (profile.has(ByteClass::Bracket)
             || profile.has(ByteClass::Brace)
             || (profile.has(ByteClass::Dot) && profile.has(ByteClass::Equals)))
+}
+
+pub struct DeserAnalyser;
+
+impl Analyser for DeserAnalyser {
+    fn language(&self) -> Language {
+        Language::Deser
+    }
+
+    fn maybe_matches(&self, profile: &ByteProfile) -> bool {
+        maybe_matches(profile)
+    }
+
+    fn detect(&self, input: &[u8]) -> Option<Finding> {
+        detect(input)
+    }
+
+    fn detect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+        detect_with_profile(input, profile)
+    }
+
+    fn inspect_with_profile(&self, input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+        inspect_with_profile(input, profile)
+    }
 }
 
 fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
@@ -92,53 +148,75 @@ fn is_valid_java_tc_tag(b: u8) -> bool {
     (0x70..=0x7e).contains(&b)
 }
 
-/// Known Java deserialization exploit gadget classes and packages (ysoserial,
-/// CommonsCollections, BeanUtils, Spring, Xalan/TemplatesImpl, Groovy, JNDI/RMI,
-/// Hibernate, Jackson, BeanShell, C3P0, Rhino, JBoss, URLDNS, etc.).
-///
-/// Legitimate production Java sites (e.g. eDreams/Opodo `FeatureContext`, JSF ViewState)
-/// frequently serialize benign application DTOs in cookies; verifying the decoded stream
-/// carries a dangerous gadget class eliminates those FPs while keeping full exploit recall.
-const JAVA_GADGET_MARKERS: &[&[u8]] = &[
-    b"org.apache.commons.collections",
-    b"org/apache/commons/collections",
-    b"org.apache.commons.beanutils",
-    b"org.springframework.beans",
-    b"org.springframework.aop",
-    b"org.springframework.jndi",
-    b"com.sun.org.apache.xalan",
-    b"com/sun/org/apache/xalan",
-    b"TemplatesImpl",
-    b"InvokerTransformer",
-    b"ChainedTransformer",
-    b"ConstantTransformer",
-    b"AnnotationInvocationHandler",
-    b"BadAttributeValueExpException",
-    b"JdbcRowSetImpl",
-    b"ScriptEngineManager",
-    b"java.lang.Runtime",
-    b"java.lang.ProcessBuilder",
-    b"javax.management.",
-    b"javax.naming.",
-    b"javax.script.",
-    b"java.beans.EventHandler",
-    b"java.rmi.server.",
-    b"java.security.SignedObject",
-    b"java.net.URL",
-    b"org.codehaus.groovy.",
-    b"org.hibernate.",
-    b"org.mozilla.javascript.",
-    b"com.mchange.v2.",
-    b"bsh.XThis",
-    b"bsh.Interpreter",
-    b"com.fasterxml.jackson.databind",
-    b"org.jboss.interceptor",
-    b"clojure.inspector",
-    b"com.vaadin.data",
-];
-
+/// Single-pass anchored check for known Java deserialization exploit gadget
+/// classes and packages inside a decoded binary stream (replacing 35 separate
+/// full-buffer scans to eliminate CPU amplification, #157).
 fn stream_has_java_gadget(decoded: &[u8]) -> bool {
-    JAVA_GADGET_MARKERS.iter().any(|m| contains_ci(decoded, m))
+    let mut i = 0usize;
+    while i + 9 <= decoded.len() {
+        let b = decoded[i].to_ascii_lowercase();
+        let rest = &decoded[i..];
+        let matched = match b {
+            b'o' => {
+                starts_ci(rest, b"org.apache.commons.collections")
+                    || starts_ci(rest, b"org/apache/commons/collections")
+                    || starts_ci(rest, b"org.apache.commons.beanutils")
+                    || starts_ci(rest, b"org.springframework.beans")
+                    || starts_ci(rest, b"org.springframework.aop")
+                    || starts_ci(rest, b"org.springframework.jndi")
+                    || starts_ci(rest, b"org.springframework.context")
+                    || starts_ci(rest, b"org.codehaus.groovy.")
+                    || starts_ci(rest, b"org.hibernate.")
+                    || starts_ci(rest, b"org.mozilla.javascript.")
+                    || starts_ci(rest, b"org.jboss.interceptor")
+            }
+            b'c' => {
+                starts_ci(rest, b"com.sun.org.apache.xalan")
+                    || starts_ci(rest, b"com/sun/org/apache/xalan")
+                    || starts_ci(rest, b"com.sun.rowset.")
+                    || starts_ci(rest, b"com.mchange.v2.")
+                    || starts_ci(rest, b"com.fasterxml.jackson.databind")
+                    || starts_ci(rest, b"com.vaadin.data")
+                    || starts_ci(rest, b"chainedtransformer")
+                    || starts_ci(rest, b"constanttransformer")
+                    || starts_ci(rest, b"clojure.inspector")
+                    || starts_ci(rest, b"classpathxmlapplicationcontext")
+            }
+            b'j' => {
+                starts_ci(rest, b"java.lang.runtime")
+                    || starts_ci(rest, b"java.lang.processbuilder")
+                    || starts_ci(rest, b"javax.management.")
+                    || starts_ci(rest, b"javax.naming.")
+                    || starts_ci(rest, b"javax.script.")
+                    || starts_ci(rest, b"java.beans.eventhandler")
+                    || starts_ci(rest, b"java.beans.xmldecoder")
+                    || starts_ci(rest, b"java.rmi.server.")
+                    || starts_ci(rest, b"java.security.signedobject")
+                    || starts_ci(rest, b"java.net.url")
+                    || starts_ci(rest, b"jdbcrowsetimpl")
+            }
+            b't' => starts_ci(rest, b"templatesimpl"),
+            b'i' => starts_ci(rest, b"invokertransformer"),
+            b'a' => starts_ci(rest, b"annotationinvocationhandler"),
+            b'b' => {
+                starts_ci(rest, b"badattributevalueexpexception")
+                    || starts_ci(rest, b"bsh.xthis")
+                    || starts_ci(rest, b"bsh.interpreter")
+            }
+            b's' => starts_ci(rest, b"scriptenginemanager"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn starts_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
 fn decode_b64_prefix(src: &[u8], max_out: usize) -> Vec<u8> {
@@ -198,18 +276,33 @@ fn decode_hex_prefix(src: &[u8], max_out: usize) -> Vec<u8> {
     out
 }
 
-/// Java serialization stream detection (raw binary, Base64, hex) verified
-/// to reference a known dangerous gadget class or package.
-fn check_java_serialized(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
+/// Java serialization stream detection (raw binary, Base64 `rO0ABX`, hex `aced00057x`).
+/// Emits `Tier::High` (`deser.java_serialized`) when a known gadget class/package is
+/// present, or `Tier::Low` (`deser.java_serialized_unknown`) for unknown Java streams (#164).
+/// Strictly bounded to `MAX_SER_PROBES` decoded prefixes to prevent CPU amplification (#157).
+fn check_java_serialized(
+    slice: &[u8],
+    profile: &ByteProfile,
+    over_budget: &mut bool,
+) -> Option<Finding> {
+    let mut fallback_low: Option<Finding> = None;
+    let mut probes = 0usize;
+
     // Raw binary magic: `\xac\xed\x00\x05` followed by valid `TC_*` (`0x70..=0x7E`).
     if profile.has(ByteClass::High) && profile.has(ByteClass::Nul) {
-        for i in 0..slice.len().saturating_sub(4) {
+        let mut i = 0usize;
+        while i + 4 < slice.len() {
             if slice[i] == 0xac
                 && slice[i + 1] == 0xed
                 && slice[i + 2] == 0x00
                 && slice[i + 3] == 0x05
                 && is_valid_java_tc_tag(slice[i + 4])
             {
+                if probes >= MAX_SER_PROBES {
+                    *over_budget = true;
+                    break;
+                }
+                probes += 1;
                 let tail = &slice[i..slice.len().min(i + 4096)];
                 if stream_has_java_gadget(tail) {
                     return Some(Finding {
@@ -219,12 +312,22 @@ fn check_java_serialized(slice: &[u8], profile: &ByteProfile) -> Option<Finding>
                         span: i..(i + 5).min(slice.len()),
                     });
                 }
+                fallback_low.get_or_insert(Finding {
+                    tier: Tier::Low,
+                    construct: "deser.java_serialized_unknown",
+                    context: "java_raw",
+                    span: i..(i + 5).min(slice.len()),
+                });
+                i += 5;
+                continue;
             }
+            i += 1;
         }
     }
 
-    // Single pass anchored on `b'0'` covers both Base64 (`rO0AB[XQ36]`) and hex (`aced00057[0-9a-f]`).
-    if slice.len() >= 32 && profile.has(ByteClass::Digit) && profile.has_alpha() {
+    // Single pass anchored on `b'0'` covers Base64 (`rO0ABX`, exact encoding of
+    // `\xac\xed\x00\x05` + `0x70..=0x7f`) and hex (`aced00057[0-9a-f]`).
+    if slice.len() >= 24 && profile.has(ByteClass::Digit) && profile.has_alpha() {
         let can_b64 = profile.has(ByteClass::Upper) && profile.has(ByteClass::Lower);
         let mut i = 2usize;
         while i + 3 < slice.len() {
@@ -234,17 +337,36 @@ fn check_java_serialized(slice: &[u8], profile: &ByteProfile) -> Option<Finding>
                     && slice[i - 1] == b'O'
                     && slice[i + 1] == b'A'
                     && slice[i + 2] == b'B'
-                    && matches!(slice[i + 3], b'X' | b'Q' | b'3' | b'6')
+                    && slice[i + 3] == b'X'
                 {
+                    if probes >= MAX_SER_PROBES {
+                        *over_budget = true;
+                        break;
+                    }
                     let start = i - 2;
-                    let decoded = decode_b64_prefix(&slice[start..], 4096);
-                    if decoded.len() >= 6 && stream_has_java_gadget(&decoded) {
-                        return Some(Finding {
-                            tier: Tier::High,
-                            construct: "deser.java_serialized",
+                    let head = decode_b64_prefix(&slice[start..slice.len().min(start + 12)], 6);
+                    if head.len() >= 5
+                        && head[..4] == [0xac, 0xed, 0x00, 0x05]
+                        && is_valid_java_tc_tag(head[4])
+                    {
+                        probes += 1;
+                        let decoded = decode_b64_prefix(&slice[start..], 4096);
+                        if decoded.len() >= 6 && stream_has_java_gadget(&decoded) {
+                            return Some(Finding {
+                                tier: Tier::High,
+                                construct: "deser.java_serialized",
+                                context: "java_b64",
+                                span: start..(start + 24).min(slice.len()),
+                            });
+                        }
+                        fallback_low.get_or_insert(Finding {
+                            tier: Tier::Low,
+                            construct: "deser.java_serialized_unknown",
                             context: "java_b64",
                             span: start..(start + 24).min(slice.len()),
                         });
+                        i = (start + 6).max(i + 1);
+                        continue;
                     }
                 }
                 if i >= 4
@@ -256,22 +378,38 @@ fn check_java_serialized(slice: &[u8], profile: &ByteProfile) -> Option<Finding>
                     && slice[i + 5].is_ascii_hexdigit()
                     && slice[i - 4..i].eq_ignore_ascii_case(b"aced")
                 {
+                    if probes >= MAX_SER_PROBES {
+                        *over_budget = true;
+                        break;
+                    }
                     let start = i - 4;
-                    let decoded = decode_hex_prefix(&slice[start..], 4096);
-                    if decoded.len() >= 6 && stream_has_java_gadget(&decoded) {
-                        return Some(Finding {
-                            tier: Tier::High,
-                            construct: "deser.java_serialized",
+                    let head = decode_hex_prefix(&slice[start..slice.len().min(start + 12)], 6);
+                    if head.len() >= 5 && is_valid_java_tc_tag(head[4]) {
+                        probes += 1;
+                        let decoded = decode_hex_prefix(&slice[start..], 4096);
+                        if decoded.len() >= 6 && stream_has_java_gadget(&decoded) {
+                            return Some(Finding {
+                                tier: Tier::High,
+                                construct: "deser.java_serialized",
+                                context: "java_hex",
+                                span: start..(start + 20).min(slice.len()),
+                            });
+                        }
+                        fallback_low.get_or_insert(Finding {
+                            tier: Tier::Low,
+                            construct: "deser.java_serialized_unknown",
                             context: "java_hex",
                             span: start..(start + 20).min(slice.len()),
                         });
+                        i = (start + 10).max(i + 1);
+                        continue;
                     }
                 }
             }
             i += 1;
         }
     }
-    None
+    fallback_low
 }
 
 /// 2. PHP `serialize()` object injection (`O:<len>:"<Class>":<count>:{` or `C:<len>:"<Class>":<len>:{`).
@@ -336,9 +474,9 @@ fn check_php_serialized(slice: &[u8]) -> Option<Finding> {
     None
 }
 
-/// 3. YAML dangerous constructor tags (`!!python/object`, `!!javax.script`, etc.).
+/// 3. YAML dangerous constructor tags (`!!python/object`, `!!javax.script`, `!ruby/object:`, etc.).
 fn check_yaml_tags(slice: &[u8]) -> Option<Finding> {
-    if !slice.windows(2).any(|w| w == b"!!" || w == b"!<") {
+    if !slice.contains(&b'!') {
         return None;
     }
     const DANGEROUS_TAGS: &[&[u8]] = &[
@@ -353,9 +491,14 @@ fn check_yaml_tags(slice: &[u8]) -> Option<Finding> {
         b"!!org.springframework.",
         b"!!ruby/object:",
         b"!!ruby/hash:",
+        b"!ruby/object:",
+        b"!ruby/hash:",
+        b"!ruby/struct:",
+        b"!ruby/marshalable:",
         b"!<tag:yaml.org,2002:python/",
         b"!<tag:yaml.org,2002:javax.",
         b"!<tag:yaml.org,2002:java.",
+        b"!<tag:ruby.yaml.org,2002:object:",
     ];
     for tag in DANGEROUS_TAGS {
         if let Some(pos) = slice
@@ -588,18 +731,314 @@ fn check_prototype_pollution(slice: &[u8]) -> Option<Finding> {
     None
 }
 
-/// Detect deserialization, YAML unsafe tag/alias-bomb, or Prototype Pollution.
-pub(crate) fn detect(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
-    if !maybe_matches(profile) {
+/// 7. Fastjson / Jackson polymorphic JSON (`{"@type":"com.sun.rowset.JdbcRowSetImpl",...}`
+///    and Jackson array form `["org.springframework.context.support.ClassPathXmlApplicationContext", ...]`).
+///    Excludes benign JSON-LD (`{"@context":"https://schema.org","@type":"Person"}`).
+fn check_fastjson_jackson(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    // A. `"@type" : "<java.package.ClassName>"`
+    if profile.has(ByteClass::OpPunct)
+        && profile.has(ByteClass::Colon)
+        && profile.has(ByteClass::DoubleQuote)
+        && let Some(pos) = slice.windows(7).position(|w| w == b"\"@type\"")
+    {
+        let rest = slice[pos + 7..].trim_ascii_start();
+        if let Some(after_colon) = rest.strip_prefix(b":") {
+            let val = after_colon.trim_ascii_start();
+            if let Some(inner) = val.strip_prefix(b"\"")
+                && let Some(qend) = inner.iter().position(|&b| b == b'"')
+            {
+                let cls = &inner[..qend];
+                let is_java_class = cls.contains(&b'.')
+                    && !contains_ci(cls, b"schema.org")
+                    && !starts_ci(cls, b"http://")
+                    && !starts_ci(cls, b"https://")
+                    && (starts_ci(cls, b"java.")
+                        || starts_ci(cls, b"javax.")
+                        || starts_ci(cls, b"com.sun.")
+                        || starts_ci(cls, b"org.springframework.")
+                        || starts_ci(cls, b"org.apache.")
+                        || starts_ci(cls, b"org.codehaus.")
+                        || starts_ci(cls, b"org.hibernate.")
+                        || starts_ci(cls, b"com.mchange.")
+                        || starts_ci(cls, b"com.fasterxml.")
+                        || starts_ci(cls, b"ch.qos.")
+                        || starts_ci(cls, b"net.sf.")
+                        || starts_ci(cls, b"bsh.")
+                        || starts_ci(cls, b"ognl.")
+                        || starts_ci(cls, b"[l")
+                        || stream_has_java_gadget(cls));
+                if is_java_class {
+                    return Some(Finding {
+                        tier: Tier::High,
+                        construct: "deser.fastjson_jackson",
+                        context: "json_type",
+                        span: pos..(pos + 7 + qend + 4).min(slice.len()),
+                    });
+                }
+            }
+        }
+    }
+
+    // B. Jackson polymorphic array `["<java.gadget.Class>", ...]`
+    if profile.has(ByteClass::Bracket)
+        && profile.has(ByteClass::DoubleQuote)
+        && profile.has(ByteClass::Dot)
+    {
+        for (i, &b) in slice.iter().enumerate() {
+            if b != b'[' {
+                continue;
+            }
+            let after = slice[i + 1..].trim_ascii_start();
+            if let Some(inner) = after.strip_prefix(b"\"")
+                && let Some(qend) = inner.iter().position(|&c| c == b'"')
+            {
+                let cls = &inner[..qend];
+                if cls.len() >= 12 && cls.contains(&b'.') && stream_has_java_gadget(cls) {
+                    return Some(Finding {
+                        tier: Tier::High,
+                        construct: "deser.fastjson_jackson",
+                        context: "jackson_array",
+                        span: i..(i + qend + 3).min(slice.len()),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 8. XStream XML deserialization and `java.beans.XMLDecoder`.
+fn check_xml_deser(slice: &[u8]) -> Option<Finding> {
+    if let Some(pos) = slice
+        .windows(21)
+        .position(|w| w.eq_ignore_ascii_case(b"java.beans.xmldecoder"))
+    {
+        return Some(Finding {
+            tier: Tier::High,
+            construct: "deser.java_xmldecoder",
+            context: "xmldecoder",
+            span: pos..(pos + 21).min(slice.len()),
+        });
+    }
+    let has_xstream_marker = contains_ci(slice, b"serialization='custom'")
+        || contains_ci(slice, b"serialization=\"custom\"")
+        || contains_ci(slice, b"<unserializable-parents")
+        || (contains_ci(slice, b"<dynamic-proxy>")
+            && (contains_ci(slice, b"eventhandler")
+                || contains_ci(slice, b"processbuilder")
+                || contains_ci(slice, b"<handler")));
+    if has_xstream_marker {
+        return Some(Finding {
+            tier: Tier::High,
+            construct: "deser.xstream",
+            context: "xstream",
+            span: 0..slice.len().min(128),
+        });
+    }
+    None
+}
+
+/// 9. Python `pickle` (Base64 protocol 2/3/4/5 and text protocol 0).
+fn check_python_pickle(
+    slice: &[u8],
+    profile: &ByteProfile,
+    over_budget: &mut bool,
+) -> Option<Finding> {
+    fn has_pickle_gadget(bytes: &[u8]) -> bool {
+        (contains_ci(bytes, b"posix")
+            || contains_ci(bytes, b"subprocess")
+            || contains_ci(bytes, b"builtins")
+            || contains_ci(bytes, b"__builtin__")
+            || bytes.windows(4).any(|w| w == b"os\ns" || w == b"nt\ns"))
+            && (contains_ci(bytes, b"system")
+                || contains_ci(bytes, b"popen")
+                || contains_ci(bytes, b"eval")
+                || contains_ci(bytes, b"exec")
+                || contains_ci(bytes, b"getattr")
+                || contains_ci(bytes, b"check_output"))
+    }
+
+    // A. Base64 pickle headers: `gASV` (proto 4 `\x80\x04\x95`), `gANj` (proto 3 `\x80\x03c`),
+    //    `gAJj` (proto 2 `\x80\x02c`).
+    if slice.len() >= 24 && profile.has(ByteClass::Upper) && profile.has(ByteClass::Lower) {
+        let mut probes = 0usize;
+        let mut i = 0usize;
+        while i + 4 <= slice.len() {
+            if slice[i] == b'g'
+                && slice[i + 1] == b'A'
+                && ((slice[i + 2] == b'S' && slice[i + 3] == b'V')
+                    || (slice[i + 2] == b'N' && slice[i + 3] == b'j')
+                    || (slice[i + 2] == b'J' && slice[i + 3] == b'j'))
+            {
+                if probes >= MAX_SER_PROBES {
+                    *over_budget = true;
+                    break;
+                }
+                probes += 1;
+                let decoded = decode_b64_prefix(&slice[i..], 4096);
+                if decoded.len() >= 8 && decoded[0] == 0x80 && has_pickle_gadget(&decoded) {
+                    return Some(Finding {
+                        tier: Tier::High,
+                        construct: "deser.python_pickle",
+                        context: "pickle_b64",
+                        span: i..(i + 24).min(slice.len()),
+                    });
+                }
+                i += 4;
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    // B. Text protocol 0 (`cos\nsystem\n(S'id'\ntR.`, supporting real or escaped `\n`).
+    if profile.has(ByteClass::Paren)
+        && (profile.has(ByteClass::Newline) || profile.has(ByteClass::Backslash))
+    {
+        for pat in [
+            b"cos\nsystem".as_slice(),
+            b"cos\\nsystem",
+            b"cposix\nsystem",
+            b"cposix\\nsystem",
+            b"csubprocess\npopen",
+            b"csubprocess\\npopen",
+            b"cbuiltins\neval",
+            b"cbuiltins\\neval",
+            b"c__builtin__\neval",
+            b"c__builtin__\\neval",
+        ] {
+            if let Some(pos) = slice
+                .windows(pat.len())
+                .position(|w| w.eq_ignore_ascii_case(pat))
+                && (slice[pos..].contains(&b'(')
+                    && (contains_ci(&slice[pos..], b"tr") || slice[pos..].contains(&b'R')))
+            {
+                return Some(Finding {
+                    tier: Tier::High,
+                    construct: "deser.python_pickle",
+                    context: "pickle_proto0",
+                    span: pos..(pos + pat.len()).min(slice.len()),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// 10. .NET `BinaryFormatter` / ViewState (`AAEAAAD/////`) and Ruby `Marshal` (`BAhv`).
+fn check_dotnet_and_ruby_b64(
+    slice: &[u8],
+    profile: &ByteProfile,
+    over_budget: &mut bool,
+) -> Option<Finding> {
+    if slice.len() < 24 || !profile.has(ByteClass::Upper) {
         return None;
     }
-    let slice = &input[..input.len().min(MAX_SCAN_BYTES)];
+    let mut probes = 0usize;
+
+    // .NET BinaryFormatter SerializedStreamHeader: Base64 `AAEAAAD/////` (`\x00\x01\x00\x00\x00\xff\xff\xff\xff`).
+    if profile.has(ByteClass::Slash)
+        && let Some(i) = slice.windows(12).position(|w| w == b"AAEAAAD/////")
+    {
+        let decoded = decode_b64_prefix(&slice[i..], 4096);
+        let has_gadget = contains_ci(&decoded, b"objectdataprovider")
+            || contains_ci(&decoded, b"diagnostics.process")
+            || contains_ci(&decoded, b"typeconfusedelegate")
+            || contains_ci(&decoded, b"activitysurrogateselector")
+            || contains_ci(&decoded, b"windowsidentity")
+            || contains_ci(&decoded, b"losformatter")
+            || contains_ci(&decoded, b"dataset")
+            || contains_ci(&decoded, b"sessionsecuritytoken")
+            || contains_ci(&decoded, b"textformattingrunproperties");
+        let tier = if has_gadget
+            || contains_ci(&decoded, b"system,")
+            || contains_ci(&decoded, b"mscorlib")
+        {
+            Tier::High
+        } else {
+            Tier::Medium
+        };
+        return Some(Finding {
+            tier,
+            construct: "deser.dotnet_binaryformatter",
+            context: "dotnet_b64",
+            span: i..(i + 24).min(slice.len()),
+        });
+    }
+
+    // Ruby Marshal 4.8 Object (`\x04\x08o:` -> Base64 `BAhv`).
+    if profile.has(ByteClass::Lower) {
+        let mut i = 0usize;
+        while i + 4 <= slice.len() {
+            if &slice[i..i + 4] == b"BAhv" {
+                if probes >= MAX_SER_PROBES {
+                    *over_budget = true;
+                    break;
+                }
+                probes += 1;
+                let decoded = decode_b64_prefix(&slice[i..], 4096);
+                if decoded.len() >= 8
+                    && &decoded[..4] == b"\x04\x08o:"
+                    && (contains_ci(&decoded, b"gem::")
+                        || contains_ci(&decoded, b"activesupport::")
+                        || contains_ci(&decoded, b"deprecation")
+                        || contains_ci(&decoded, b"erb")
+                        || contains_ci(&decoded, b"writeadapter")
+                        || contains_ci(&decoded, b"rack::")
+                        || contains_ci(&decoded, b"openstruct")
+                        || contains_ci(&decoded, b"drb::"))
+                {
+                    return Some(Finding {
+                        tier: Tier::High,
+                        construct: "deser.ruby_marshal",
+                        context: "ruby_b64",
+                        span: i..(i + 24).min(slice.len()),
+                    });
+                }
+                i += 4;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// 11. Node.js `node-serialize` (`_$$ND_FUNC$$_function`).
+fn check_node_serialize(slice: &[u8]) -> Option<Finding> {
+    if let Some(pos) = slice.windows(13).position(|w| w == b"_$$ND_FUNC$$_") {
+        return Some(Finding {
+            tier: Tier::High,
+            construct: "deser.node_serialize",
+            context: "node_serialize",
+            span: pos..(pos + 13).min(slice.len()),
+        });
+    }
+    None
+}
+
+fn update_best(best: &mut Option<Finding>, candidate: Finding) {
+    if best.as_ref().is_none_or(|b| candidate.tier > b.tier) {
+        *best = Some(candidate);
+    }
+}
+
+fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
+    if !maybe_matches(profile) {
+        return (None, false);
+    }
+    let mut best: Option<Finding> = None;
+    let mut over_budget = false;
 
     if ((profile.has(ByteClass::High) && profile.has(ByteClass::Nul))
-        || (profile.len >= 32 && profile.has(ByteClass::Digit) && profile.has_alpha()))
-        && let Some(f) = check_java_serialized(slice, profile)
+        || (profile.len >= 24 && profile.has(ByteClass::Digit) && profile.has_alpha()))
+        && let Some(f) = check_java_serialized(slice, profile, &mut over_budget)
     {
-        return Some(f);
+        let is_high = f.tier == Tier::High;
+        update_best(&mut best, f);
+        if is_high {
+            return (best, over_budget);
+        }
     }
     if profile.has(ByteClass::Colon)
         && profile.has(ByteClass::Brace)
@@ -607,32 +1046,114 @@ pub(crate) fn detect(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
         && profile.has(ByteClass::Digit)
         && let Some(f) = check_php_serialized(slice)
     {
-        return Some(f);
+        return (Some(f), over_budget);
     }
     if profile.has(ByteClass::Bang)
         && let Some(f) = check_yaml_tags(slice)
     {
-        return Some(f);
+        return (Some(f), over_budget);
     }
     if profile.has(ByteClass::Amp)
         && profile.has(ByteClass::OpPunct)
         && profile.has(ByteClass::Newline)
         && let Some(f) = check_yaml_alias_bomb(slice)
     {
-        return Some(f);
+        return (Some(f), over_budget);
     }
-    if profile.has(ByteClass::Dollar)
-        && profile.has(ByteClass::Colon)
-        && let Some(f) = check_dotnet_type_gadget(slice)
+    if profile.has(ByteClass::Dollar) {
+        if profile.has(ByteClass::Colon)
+            && let Some(f) = check_dotnet_type_gadget(slice)
+        {
+            return (Some(f), over_budget);
+        }
+        if profile.has(ByteClass::Upper)
+            && let Some(f) = check_node_serialize(slice)
+        {
+            return (Some(f), over_budget);
+        }
+    }
+    if (profile.has(ByteClass::OpPunct) || profile.has(ByteClass::Bracket))
+        && profile.has(ByteClass::DoubleQuote)
+        && let Some(f) = check_fastjson_jackson(slice, profile)
     {
-        return Some(f);
+        return (Some(f), over_budget);
+    }
+    if profile.has(ByteClass::Lt)
+        && profile.has(ByteClass::Dot)
+        && let Some(f) = check_xml_deser(slice)
+    {
+        return (Some(f), over_budget);
+    }
+    if let Some(f) = check_python_pickle(slice, profile, &mut over_budget) {
+        return (Some(f), over_budget);
+    }
+    if let Some(f) = check_dotnet_and_ruby_b64(slice, profile, &mut over_budget) {
+        let is_high = f.tier == Tier::High;
+        update_best(&mut best, f);
+        if is_high {
+            return (best, over_budget);
+        }
     }
     if profile.has(ByteClass::Lower)
         && slice.len() >= 10
         && (slice.contains(&b'_') || (slice.len() >= 21 && slice.contains(&b'p')))
         && let Some(f) = check_prototype_pollution(slice)
     {
-        return Some(f);
+        return (Some(f), over_budget);
     }
-    None
+    (best, over_budget)
+}
+
+/// Detect deserialization, YAML unsafe tag/alias-bomb, or Prototype Pollution.
+pub fn detect(input: &[u8]) -> Option<Finding> {
+    let profile = ByteProfile::of(input);
+    detect_with_profile(input, &profile)
+}
+
+pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Finding> {
+    inspect_with_profile(input, profile).finding
+}
+
+pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    if !maybe_matches(profile) {
+        return AnalysisOutcome::default();
+    }
+    let (head, tail) = head_tail_slices(input, MAX_SCAN_BYTES);
+    let (mut best, mut over_budget) = if tail.is_none() {
+        detect_window(head, profile)
+    } else {
+        let hp = ByteProfile::of(head);
+        detect_window(head, &hp)
+    };
+    let mut incomplete = None;
+    if let Some((tail_offset, tail_slice)) = tail {
+        if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+            let tp = ByteProfile::of(tail_slice);
+            let (tf, tob) = detect_window(tail_slice, &tp);
+            over_budget |= tob;
+            if let Some(mut tf) = tf {
+                tf.span = (tf.span.start + tail_offset).min(input.len())
+                    ..(tf.span.end + tail_offset).min(input.len());
+                update_best(&mut best, tf);
+            }
+        }
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Deser),
+            reason: "scan_bytes_truncated",
+            scanned_bytes: head.len() + tail_slice.len(),
+            input_bytes: input.len(),
+        });
+    }
+    if over_budget && incomplete.is_none() {
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Deser),
+            reason: "probe_budget",
+            scanned_bytes: input.len().min(MAX_SCAN_BYTES),
+            input_bytes: input.len(),
+        });
+    }
+    AnalysisOutcome {
+        finding: best,
+        incomplete,
+    }
 }

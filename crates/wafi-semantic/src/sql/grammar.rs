@@ -19,6 +19,15 @@ pub(super) struct Seen {
     pub unterminated_prose_cmp: bool,
     /// `OR 1`, `OR true`: a condition that is true by itself.
     pub true_condition: bool,
+    /// Explicit SQL-only truthy expression after `OR`/`AND` (`NOT 0`, `~0`, `!0`,
+    /// `0x1`, `rand()`, `pi()`, `user()`) that cannot be ordinary English prose.
+    pub sql_truthy: bool,
+    /// `CASE WHEN <cmp> THEN ... END` or `IF(<cmp>, ..., ...)` conditional expression.
+    pub conditional_cmp: bool,
+    /// MySQL implicit-cast quoted bypass (`'^0^'`, `'|0|'`).
+    pub implicit_cast_bypass: bool,
+    /// Minimal 3-byte quoted operator fragment (`'-'`, `'*'`, `'&'`).
+    pub implicit_cast_fragment: bool,
     pub union_select: bool,
     /// True when `UNION SELECT` included genuine SQL projection/clause structure
     /// (literal, `*`, variable, function/parens, comma list, operator, or `FROM`),
@@ -69,6 +78,7 @@ enum Keyword {
     Trailer,
     Procedure,
     Waitfor,
+    PostfixCompare,
     Statement(Statement),
 }
 
@@ -90,6 +100,19 @@ enum Statement {
     Call,
     Begin,
     Copy,
+    Attach,
+    Handler,
+    Prepare,
+    Do,
+    Pragma,
+    Vacuum,
+    Merge,
+    Load,
+    Explain,
+    Kill,
+    With,
+    Table,
+    Values,
 }
 
 fn keyword(word: &[u8]) -> Option<Keyword> {
@@ -120,7 +143,8 @@ fn keyword(word: &[u8]) -> Option<Keyword> {
         b"into" => K::Into,
         b"outfile" | b"dumpfile" => K::Outfile,
         b"like" | b"rlike" | b"regexp" | b"ilike" | b"glob" | b"in" | b"between" | b"is"
-        | b"sounds" => K::Compare,
+        | b"sounds" | b"similar" | b"member" => K::Compare,
+        b"isnull" | b"notnull" => K::PostfixCompare,
         b"div" | b"mod" => K::Arithmetic,
         b"where" | b"having" | b"on" | b"when" | b"then" | b"else" | b"limit" | b"offset"
         | b"as" | b"collate" | b"escape" => K::Clause,
@@ -145,6 +169,19 @@ fn keyword(word: &[u8]) -> Option<Keyword> {
         b"call" => K::Statement(S::Call),
         b"begin" => K::Statement(S::Begin),
         b"copy" => K::Statement(S::Copy),
+        b"attach" => K::Statement(S::Attach),
+        b"handler" => K::Statement(S::Handler),
+        b"prepare" => K::Statement(S::Prepare),
+        b"do" => K::Statement(S::Do),
+        b"pragma" => K::Statement(S::Pragma),
+        b"vacuum" => K::Statement(S::Vacuum),
+        b"merge" => K::Statement(S::Merge),
+        b"load" => K::Statement(S::Load),
+        b"explain" => K::Statement(S::Explain),
+        b"kill" => K::Statement(S::Kill),
+        b"with" => K::Statement(S::With),
+        b"table" => K::Statement(S::Table),
+        b"values" => K::Statement(S::Values),
         _ => return None,
     })
 }
@@ -158,15 +195,28 @@ const DANGEROUS_FUNCTIONS: &[&str] = &[
     "sleep",
     "benchmark",
     "pg_sleep",
+    "pg_sleep_for",
+    "pg_sleep_until",
     "load_file",
     "extractvalue",
     "updatexml",
     "randomblob",
     "load_extension",
     "pg_read_file",
+    "pg_read_binary_file",
     "pg_ls_dir",
+    "pg_stat_file",
     "lo_import",
     "lo_export",
+    "dblink",
+    "dblink_connect",
+    "dblink_exec",
+    "dblink_send_query",
+    "query_to_xml",
+    "query_to_xml_and_xmlschema",
+    "gtid_subset",
+    "gtid_subtract",
+    "httpuritype",
     "openrowset",
     "opendatasource",
     "sys_exec",
@@ -180,11 +230,38 @@ const DANGEROUS_NAMES: &[&str] = &[
     "sp_oacreate",
     "utl_inaddr",
     "utl_http",
+    "utl_file",
+    "utl_tcp",
     "dbms_pipe",
     "dbms_lock",
     "user_lock",
     "dbms_xmlgen",
+    "dbms_xmlquery",
+    "dbms_session",
+    "dbms_utility",
+    "dbms_ldap",
+    "dbms_scheduler",
+    "dbms_java",
     "ctxsys",
+];
+
+/// Zero-arg SQL-specific functions that evaluate truthy after `OR`/`AND`
+/// and do not occur in natural-language prose (`1 OR rand()`, `1 OR pi()`, `1 OR user()`).
+const SQL_TRUTHY_FUNCTIONS: &[&str] = &[
+    "rand",
+    "random",
+    "pi",
+    "user",
+    "current_user",
+    "session_user",
+    "system_user",
+    "database",
+    "version",
+    "schema",
+    "connection_id",
+    "found_rows",
+    "last_insert_id",
+    "row_count",
 ];
 
 #[derive(Clone, Copy)]
@@ -223,8 +300,14 @@ struct Walk<'a> {
     lhs: Option<Operand<'a>>,
     /// The previous token was a word that `(` would call.
     callee: Option<&'a [u8]>,
+    callee_after_boolean: bool,
     after_open: bool,
+    after_cast: bool,
     true_pending: bool,
+    negated_boolean: bool,
+    saw_case: bool,
+    saw_if_fn: bool,
+    saw_only_const_ops: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -340,9 +423,27 @@ impl<'a> Walk<'a> {
     fn want_operand(&mut self, token: Token) -> Result<(), Stop> {
         let text = self.lexer.text(token);
         let after_boolean = std::mem::take(&mut self.after_boolean);
+        let negated_boolean = std::mem::take(&mut self.negated_boolean);
+        self.after_cast = false;
         match token.kind {
             Kind::Number => {
-                self.true_pending = after_boolean && text.iter().any(|b| (b'1'..=b'9').contains(b));
+                let is_hex_or_bin =
+                    text.len() >= 3 && text[0] == b'0' && matches!(text[1] | 0x20, b'x' | b'b');
+                let non_zero = if is_hex_or_bin {
+                    text[2..].iter().any(|&b| b != b'0')
+                } else {
+                    text.iter().any(|b| (b'1'..=b'9').contains(b))
+                };
+                if after_boolean {
+                    if negated_boolean && !non_zero {
+                        self.seen.sql_truthy = true;
+                    } else if non_zero {
+                        self.true_pending = true;
+                        if is_hex_or_bin {
+                            self.seen.sql_truthy = true;
+                        }
+                    }
+                }
                 self.seen.order_by_position |= self.seen.order_by;
                 self.operand(Operand::Value);
             }
@@ -359,6 +460,7 @@ impl<'a> Walk<'a> {
                 self.operand_with_meta(Operand::Text, unterminated_prose);
             }
             Kind::Variable | Kind::Name => {
+                self.saw_only_const_ops = false;
                 if self.in_union {
                     self.seen.union_sql_item = true;
                 }
@@ -373,6 +475,7 @@ impl<'a> Walk<'a> {
                 self.set_in_from(false);
                 self.after_open = true;
                 self.after_boolean = after_boolean;
+                self.negated_boolean = negated_boolean;
             }
             Kind::Close if self.after_open && self.depth > 0 => {
                 self.depth -= 1;
@@ -380,6 +483,7 @@ impl<'a> Walk<'a> {
             }
             Kind::Arithmetic if matches!(text, b"-" | b"+" | b"~" | b"!") => {
                 self.after_boolean = after_boolean;
+                self.negated_boolean = negated_boolean || matches!(text, b"~" | b"!");
             }
             Kind::Arithmetic if text == b"*" && (self.in_select() || self.after_open) => {
                 self.operand(Operand::Value);
@@ -387,8 +491,16 @@ impl<'a> Walk<'a> {
             // MSSQL's `database..table`.
             Kind::Dot if token.start > 0 && self.lexer.byte(token.start - 1) == b'.' => {}
             Kind::Word => match keyword(text) {
-                Some(Keyword::Not | Keyword::Unary | Keyword::All) => {
+                Some(Keyword::Not) => {
                     self.after_boolean = after_boolean;
+                    self.negated_boolean = !negated_boolean;
+                }
+                Some(Keyword::Unary | Keyword::All) => {
+                    if text.eq_ignore_ascii_case(b"case") {
+                        self.saw_case = true;
+                    }
+                    self.after_boolean = after_boolean;
+                    self.negated_boolean = negated_boolean;
                 }
                 Some(Keyword::Select) => {
                     self.set_in_select(true);
@@ -396,15 +508,23 @@ impl<'a> Walk<'a> {
                     self.seen.subquery |= self.depth > 0;
                 }
                 Some(Keyword::True) => {
-                    self.true_pending = after_boolean;
+                    self.true_pending = after_boolean && !negated_boolean;
                     self.operand(Operand::Value);
                 }
-                Some(Keyword::False | Keyword::Null) => self.operand(Operand::Value),
+                Some(Keyword::False) => {
+                    if after_boolean && negated_boolean {
+                        self.seen.sql_truthy = true;
+                    }
+                    self.operand(Operand::Value);
+                }
+                Some(Keyword::Null) => self.operand(Operand::Value),
                 // `CASE WHEN`.
                 Some(Keyword::Clause) if text.eq_ignore_ascii_case(b"when") => {}
                 // SQLite's `like(pattern, text)` and `glob(..)`.
                 Some(Keyword::Compare) if self.peek_kind() == Some(Kind::Open) => {
+                    self.saw_only_const_ops = false;
                     self.callee = Some(text);
+                    self.callee_after_boolean = after_boolean;
                     self.operand(Operand::Column(text));
                 }
                 Some(
@@ -418,11 +538,14 @@ impl<'a> Walk<'a> {
                     | Keyword::By
                     | Keyword::Into
                     | Keyword::Compare
+                    | Keyword::PostfixCompare
                     | Keyword::Clause,
                 ) => return Err(Stop::Invalid),
                 _ => {
+                    self.saw_only_const_ops = false;
                     self.seen.dangerous |= is_one_of(text, DANGEROUS_NAMES);
                     self.callee = Some(text);
+                    self.callee_after_boolean = after_boolean;
                     self.operand(Operand::Column(text));
                 }
             },
@@ -432,8 +555,11 @@ impl<'a> Walk<'a> {
     }
 
     fn want_operator(&mut self, token: Token, callee: Option<&'a [u8]>) -> Result<(), Stop> {
+        let was_after_cast = std::mem::take(&mut self.after_cast);
         match token.kind {
             Kind::Compare => self.compare(),
+            Kind::JsonQuestion if was_after_cast || self.seen.boolean => self.compare(),
+            Kind::Arithmetic if self.lexer.text(token) == b"~" => self.compare(),
             Kind::Arithmetic => self.operator(),
             Kind::Logical => self.boolean(),
             Kind::Open => {
@@ -445,6 +571,12 @@ impl<'a> Walk<'a> {
                     self.seen.union_sql_item = true;
                 }
                 self.seen.dangerous |= is_one_of(name, DANGEROUS_FUNCTIONS);
+                if name.eq_ignore_ascii_case(b"if") {
+                    self.saw_if_fn = true;
+                }
+                if self.callee_after_boolean && is_one_of(name, SQL_TRUTHY_FUNCTIONS) {
+                    self.seen.sql_truthy = true;
+                }
                 self.true_pending = false;
                 self.depth += 1;
                 self.set_in_select(false);
@@ -475,12 +607,16 @@ impl<'a> Walk<'a> {
             }
             // Value list preceding a closing paren: `1,2) AND ...`, `0,1) AS T UNION SELECT ...`.
             Kind::Comma if self.depth == 0 && self.steps == 0 => {
+                if self.opens_subquery() {
+                    self.seen.operator = true;
+                }
                 self.in_list = true;
                 self.operand_due = true;
                 self.aliased = false;
             }
             // A column list the application left open: `1,(select ..)`.
             Kind::Comma if self.opens_subquery() => {
+                self.seen.operator = true;
                 self.in_list = true;
                 self.operand_due = true;
                 self.aliased = false;
@@ -491,7 +627,9 @@ impl<'a> Walk<'a> {
                 self.aliased = false;
             }
             Kind::Cast => match self.next()? {
-                Some(t) if t.kind == Kind::Word => {}
+                Some(t) if t.kind == Kind::Word => {
+                    self.after_cast = true;
+                }
                 _ => return Err(Stop::Invalid),
             },
             // MySQL concatenates adjacent strings.
@@ -525,6 +663,35 @@ impl<'a> Walk<'a> {
                     let _ = self.next()?;
                 }
                 self.compare();
+            }
+            Some(Keyword::Compare) if text.eq_ignore_ascii_case(b"similar") => {
+                let mut peek = self.lexer.clone();
+                if peek.next_token().is_some_and(|t| {
+                    t.kind == Kind::Word && peek.text(t).eq_ignore_ascii_case(b"to")
+                }) {
+                    let _ = self.next()?;
+                    self.compare();
+                } else {
+                    return Err(Stop::Invalid);
+                }
+            }
+            Some(Keyword::Compare) if text.eq_ignore_ascii_case(b"member") => {
+                let mut peek = self.lexer.clone();
+                if peek.next_token().is_some_and(|t| {
+                    t.kind == Kind::Word && peek.text(t).eq_ignore_ascii_case(b"of")
+                }) {
+                    let _ = self.next()?;
+                    self.compare();
+                } else {
+                    return Err(Stop::Invalid);
+                }
+            }
+            Some(Keyword::PostfixCompare) => {
+                self.seen.comparison = true;
+                if matches!(self.lhs, Some(Operand::Value | Operand::Text)) {
+                    self.seen.constant_comparison = true;
+                }
+                self.steps += 1;
             }
             Some(Keyword::Compare) => self.compare(),
             Some(Keyword::Arithmetic) => self.operator(),
@@ -639,6 +806,7 @@ impl<'a> Walk<'a> {
     }
 
     fn union(&mut self) -> Result<(), Stop> {
+        let mut is_table_or_values = false;
         loop {
             let Some(token) = self.next()? else {
                 return Err(Stop::Invalid);
@@ -647,6 +815,11 @@ impl<'a> Walk<'a> {
                 Some(Keyword::All) => {}
                 Some(Keyword::Unary) => {}
                 Some(Keyword::Select) => break,
+                // MySQL 8 / PostgreSQL `UNION TABLE <tbl>` and `UNION VALUES ROW(...)`.
+                Some(Keyword::Statement(Statement::Table | Statement::Values)) => {
+                    is_table_or_values = true;
+                    break;
+                }
                 _ if token.kind == Kind::Open => self.depth += 1,
                 _ => return Err(Stop::Invalid),
             }
@@ -654,6 +827,9 @@ impl<'a> Walk<'a> {
         self.commit_true();
         self.union_pending = true;
         self.in_union = true;
+        if is_table_or_values {
+            self.seen.union_sql_item = true;
+        }
         self.set_in_select(true);
         self.set_in_from(false);
         self.aliased = false;
@@ -772,6 +948,70 @@ impl<'a> Walk<'a> {
                     (is_word || matches!(kind, Some(Kind::Name | Kind::Open)))
                         && self.reaches_copy_dir()?
                 }
+                // SQLite `ATTACH [DATABASE] '<file>' AS <name>`.
+                Statement::Attach => {
+                    is_one_of(text, &["database"]) || matches!(kind, Some(Kind::Str { .. }))
+                }
+                // MySQL `HANDLER <table> OPEN|READ|CLOSE`.
+                Statement::Handler => {
+                    (is_word || kind == Some(Kind::Name))
+                        && self.next()?.is_some_and(|t| {
+                            t.kind == Kind::Word
+                                && is_one_of(self.lexer.text(t), &["open", "read", "close"])
+                        })
+                }
+                // MySQL / PostgreSQL `PREPARE <name> FROM <expr>` or `PREPARE <name> AS ...`.
+                Statement::Prepare => {
+                    (is_word || kind == Some(Kind::Name))
+                        && self.next()?.is_some_and(|t| {
+                            t.kind == Kind::Word && is_one_of(self.lexer.text(t), &["from", "as"])
+                        })
+                }
+                // MySQL `DO SLEEP(5)` / PostgreSQL `DO $$...$$`.
+                Statement::Do => {
+                    matches!(kind, Some(Kind::Str { .. }))
+                        || (is_word && {
+                            self.seen.dangerous |= is_one_of(text, DANGEROUS_FUNCTIONS);
+                            self.next()?.is_some_and(|t| t.kind == Kind::Open)
+                        })
+                }
+                // SQLite `PRAGMA <name>(...)` or `PRAGMA <name>=...`.
+                Statement::Pragma => {
+                    is_word
+                        && self
+                            .next()?
+                            .is_some_and(|t| matches!(t.kind, Kind::Open | Kind::Compare))
+                }
+                // SQLite `VACUUM INTO '<file>'`.
+                Statement::Vacuum => is_one_of(text, &["into"]),
+                // SQL `MERGE INTO <table> USING ...`.
+                Statement::Merge => is_one_of(text, &["into"]),
+                // MySQL `LOAD DATA [LOCAL] INFILE ...` / `LOAD XML ...`.
+                Statement::Load => is_one_of(text, &["data", "xml"]),
+                // `EXPLAIN [ANALYZE|EXTENDED] SELECT|INSERT|UPDATE|DELETE`.
+                Statement::Explain => is_one_of(
+                    text,
+                    &[
+                        "select", "insert", "update", "delete", "analyze", "extended",
+                    ],
+                ),
+                // MySQL `KILL [CONNECTION|QUERY] <num>`.
+                Statement::Kill => {
+                    matches!(kind, Some(Kind::Number)) || is_one_of(text, &["connection", "query"])
+                }
+                // CTE `WITH [RECURSIVE] <name> AS (...) SELECT ...`.
+                Statement::With => {
+                    (is_word || kind == Some(Kind::Name)) && self.reaches_keyword("as", 6)?
+                }
+                // MySQL 8 / PostgreSQL `TABLE <tbl>` / `VALUES (...)`.
+                Statement::Table => {
+                    (is_word || kind == Some(Kind::Name))
+                        && self.next()?.is_none_or(|t| {
+                            matches!(t.kind, Kind::Terminator | Kind::Semicolon)
+                                || is_one_of(self.lexer.text(t), &["order", "limit"])
+                        })
+                }
+                Statement::Values => matches!(kind, Some(Kind::Open)) || is_one_of(text, &["row"]),
             },
             _ => false,
         };
@@ -831,6 +1071,21 @@ impl<'a> Walk<'a> {
                 }
                 Some(t) if matches!(t.kind, Kind::Dot | Kind::Word | Kind::Name) => {}
                 _ => break,
+            }
+        }
+        Ok(false)
+    }
+
+    /// Walk up to `max_steps` tokens looking for keyword `kw`.
+    fn reaches_keyword(&mut self, kw: &str, max_steps: usize) -> Result<bool, Stop> {
+        for _ in 0..max_steps {
+            match self.next()? {
+                Some(t) if t.kind == Kind::Word && is_one_of(self.lexer.text(t), &[kw]) => {
+                    return Ok(true);
+                }
+                Some(t) if matches!(t.kind, Kind::Terminator | Kind::Semicolon) => break,
+                Some(_) => {}
+                None => break,
             }
         }
         Ok(false)
@@ -902,6 +1157,21 @@ impl<'a> Walk<'a> {
             Stop::Invalid
         } else {
             self.commit_true();
+            if (self.saw_case || self.saw_if_fn) && self.seen.comparison {
+                self.seen.conditional_cmp = true;
+            }
+            if self.quoted
+                && self.saw_only_const_ops
+                && !self.seen.boolean
+                && !self.seen.comparison
+                && matches!(self.lhs, Some(Operand::Text))
+            {
+                if self.steps >= 2 {
+                    self.seen.implicit_cast_bypass = true;
+                } else if self.steps == 1 {
+                    self.seen.implicit_cast_fragment = true;
+                }
+            }
             Stop::Complete
         }
     }
@@ -943,8 +1213,14 @@ pub(super) fn walk(input: &[u8], start: usize, backslash: bool, before: Before) 
             Before::Value => Some(Operand::Value),
         },
         callee: None,
+        callee_after_boolean: false,
         after_open: false,
+        after_cast: false,
         true_pending: false,
+        negated_boolean: false,
+        saw_case: false,
+        saw_if_fn: false,
+        saw_only_const_ops: true,
     };
     if before == Before::Nothing {
         let mut peek = walk.lexer.clone();

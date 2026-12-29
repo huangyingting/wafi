@@ -15,6 +15,8 @@ pub(super) enum Kind {
     /// `@x`, `@@x`, `$1`.
     Variable,
     Compare,
+    /// PostgreSQL JSONB `?` key-existence operator (only valid after a cast or boolean clause).
+    JsonQuestion,
     /// Arithmetic, bit and concatenation operators.
     Arithmetic,
     /// `&&` and `||`.
@@ -131,7 +133,7 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             let (b, next) = (self.at(self.pos), self.at(self.pos + 1));
-            if b == b'#' || (b == b'-' && next == b'-') {
+            if (b == b'#' && next != b'>') || (b == b'-' && next == b'-') {
                 let start = self.pos;
                 self.pos = self.line_end(start);
                 if self.pos >= self.input.len() {
@@ -268,6 +270,7 @@ impl<'a> Lexer<'a> {
             b'0'..=b'9' => (Kind::Number, self.number_end(start)),
             b'.' if next.is_ascii_digit() => (Kind::Number, self.number_end(start)),
             b'.' => (Kind::Dot, start + 1),
+            b'@' if next == b'>' => (Kind::Compare, start + 2),
             b'@' => {
                 let from = start + 1 + usize::from(next == b'@');
                 (Kind::Variable, self.word_end(from))
@@ -278,8 +281,19 @@ impl<'a> Lexer<'a> {
             b',' => (Kind::Comma, start + 1),
             b';' => (Kind::Semicolon, start + 1),
             b'<' if next == b'=' && self.at(start + 2) == b'>' => (Kind::Compare, start + 3),
-            b'<' if matches!(next, b'=' | b'>') => (Kind::Compare, start + 2),
+            b'<' if matches!(next, b'=' | b'>' | b'@') => (Kind::Compare, start + 2),
             b'>' | b'!' | b'=' | b':' if next == b'=' => (Kind::Compare, start + 2),
+            b'!' if next == b'~' => {
+                let len = if self.at(start + 2) == b'*' { 3 } else { 2 };
+                (Kind::Compare, start + len)
+            }
+            b'~' if next == b'*' => (Kind::Compare, start + 2),
+            b'?' if matches!(next, b'|' | b'&') => (Kind::Compare, start + 2),
+            b'?' => (Kind::JsonQuestion, start + 1),
+            b'-' | b'#' if next == b'>' => {
+                let len = if self.at(start + 2) == b'>' { 3 } else { 2 };
+                (Kind::Arithmetic, start + len)
+            }
             b':' if next == b':' => (Kind::Cast, start + 2),
             b'<' if next == b'<' => (Kind::Arithmetic, start + 2),
             b'>' if next == b'>' => (Kind::Arithmetic, start + 2),

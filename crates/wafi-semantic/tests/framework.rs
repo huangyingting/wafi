@@ -1202,9 +1202,16 @@ fn v2_3_precision_and_recall_regressions() {
             r#"Unexpected token '<', "<!doctype "... is not valid JSON"#,
         ],
     );
-    // Raw gzip / binary bodies must not trigger SQLi.
-    let gzip_payload = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03' or 1=1--";
-    assert!(wafi_semantic::sql::detect(gzip_payload).is_none());
+    // Genuine binary gzip streams must not trigger SQLi, whereas forged short
+    // magic prefixes (`%PDF-...`, fake 10-byte gzip header + plaintext SQLi) MUST (#159).
+    let real_gzip_binary =
+        b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xed\x9d\x0b\x70\x14\xd5\x99\xc7\x7f\x92\x1b\x8c\xde\xf1\x03\x99\xaa\xbb\xcc\xdd\xee\xff' or 1=1--";
+    assert!(wafi_semantic::sql::detect(real_gzip_binary).is_none());
+    let forged_magic_sqli = b"%PDF-' UNION SELECT username,password FROM users-- ";
+    assert_eq!(
+        wafi_semantic::sql::detect(forged_magic_sqli).map(|f| (f.tier, f.construct)),
+        Some((Tier::High, "sql.union_select"))
+    );
     // Real UNION SELECT SQLi must still fire at High.
     assert_detects(
         Language::Sql,
@@ -1380,18 +1387,23 @@ fn v2_3_precision_and_recall_regressions() {
                 Tier::High,
                 "template.directive_exec",
             ),
+            ("${{<%[%'\"}}\\.", Tier::High, "template.probe"),
+        ],
+    );
+    assert_detects(
+        Language::Code,
+        &[
             (
                 "<!--#include virtual=\"/etc/passwd\"-->",
                 Tier::High,
-                "template.ssi_directive",
+                "code.ssi_directive",
             ),
             (
                 "<!--#set var=\"x\" value=\"1\"-->",
                 Tier::High,
-                "template.ssi_directive",
+                "code.ssi_directive",
             ),
-            ("${{<%[%'\"}}\\.", Tier::High, "template.probe"),
-            ("<?php system('id'); ?>", Tier::High, "template.php_tag"),
+            ("<?php system('id'); ?>", Tier::High, "code.php_tag"),
         ],
     );
 
@@ -1510,15 +1522,20 @@ fn v2_4_semantic_deepening_and_context_regressions() {
                 Tier::High,
                 "shell.powershell",
             ),
+        ],
+    );
+    assert_detects(
+        Language::Code,
+        &[
             (
                 "eval(compile('import os;os.system(\"id\")','<string>','exec'))",
                 Tier::High,
-                "shell.code_exec",
+                "code.python_exec",
             ),
             (
                 "__import__('os').popen('id').read()",
                 Tier::High,
-                "shell.code_exec",
+                "code.python_exec",
             ),
         ],
     );
@@ -1578,25 +1595,29 @@ fn v2_4_semantic_deepening_and_context_regressions() {
         ],
     );
 
-    // Wave 3a: LDAP RFC 4515 filter injection.
+    // Wave 3a: LDAP RFC 4515 / RFC 4526 filter injection (`Language::Ldap`, #164).
     assert_detects(
-        Language::Lookup,
+        Language::Ldap,
         &[
-            ("*)(uid=*))(|(uid=*", Tier::High, "lookup.ldap_filter"),
-            ("admin)(&(password=*))", Tier::High, "lookup.ldap_filter"),
-            ("*)(objectClass=*", Tier::High, "lookup.ldap_filter"),
-            (")(|(cn=*))", Tier::High, "lookup.ldap_filter"),
-            ("(|(uid=admin)(uid=root))", Tier::High, "lookup.ldap_filter"),
+            ("*)(uid=*))(|(uid=*", Tier::High, "ldap.filter_injection"),
+            ("admin)(&(password=*))", Tier::High, "ldap.filter_injection"),
+            ("*)(objectClass=*", Tier::High, "ldap.filter_injection"),
+            (")(|(cn=*))", Tier::High, "ldap.filter_injection"),
+            (
+                "(|(uid=admin)(uid=root))",
+                Tier::High,
+                "ldap.filter_injection",
+            ),
         ],
     );
     assert_benign(
-        Language::Lookup,
+        Language::Ldap,
         &["(foo) (bar)", "func(a=1)", "(2024)", "hello (world)"],
     );
 
-    // Wave 3b: Deserialization (Java, PHP, .NET), YAML unsafe tags & alias bombs, Prototype Pollution.
+    // Wave 3b: Deserialization (Java, PHP, .NET), YAML unsafe tags & alias bombs, Prototype Pollution (`Language::Deser`, #164).
     assert_detects(
-        Language::NoSql,
+        Language::Deser,
         &[
             (
                 // Base64(`\xac\xed\x00\x05sr\x00\x0cjava.net.URL\x00\x00`)
@@ -1653,13 +1674,14 @@ fn v2_4_semantic_deepening_and_context_regressions() {
         ],
     );
     assert_benign(
-        Language::NoSql,
+        Language::Deser,
         &[
             "__proto__ documentation article",
             "name: demo\nversion: 1.0\n",
             "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
             r#"{"user":"alice","role":"viewer"}"#,
-            // Benign serialized Java app DTO cookie (e.g. eDreams/Opodo FeatureContext).
+            // Benign serialized Java app DTO cookie (e.g. eDreams/Opodo FeatureContext):
+            // emits Tier::Low clue (`deser.java_serialized_unknown`) without Medium/High FP.
             "rO0ABXNyAFNjb20uZWRyZWFtc29kaWdlby5leHBlcmltZW50cy5mZWF0dXJlLmFwaS5jb250ZXh0LkZlYXR1cmVDb250ZXh0JFNlcmlhbGl6YXRpb25Qcm94eQAAAAAAAAABAgADTAACaWR0AERMY29tL2VkcmVh",
         ],
     );
@@ -1709,28 +1731,24 @@ fn v2_4_semantic_deepening_and_context_regressions() {
     assert_eq!(utf16_hit.construct, "xml.xxe_external_entity");
 
     assert_detects(
-        Language::Xml,
+        Language::XPath,
         &[
             (
                 "' or count(//user)>0 or 'a'='b",
                 Tier::High,
-                "xml.xpath_injection",
+                "xpath.injection",
             ),
-            (
-                "'] | //user/password | a['",
-                Tier::High,
-                "xml.xpath_injection",
-            ),
+            ("'] | //user/password | a['", Tier::High, "xpath.injection"),
             (
                 "admin' and string-length(//password)>5 and '1'='1",
                 Tier::High,
-                "xml.xpath_injection",
+                "xpath.injection",
             ),
-            ("ancestor::*/password", Tier::High, "xml.xpath_injection"),
+            ("ancestor::*/password", Tier::High, "xpath.injection"),
         ],
     );
     assert_benign(
-        Language::Xml,
+        Language::XPath,
         &[
             "https://example.com/a/b",
             "foo | bar",
@@ -1741,17 +1759,17 @@ fn v2_4_semantic_deepening_and_context_regressions() {
     );
 
     assert_detects(
-        Language::Template,
+        Language::Code,
         &[
             (
                 r#"<%@ page import="java.lang.Runtime" %>"#,
                 Tier::High,
-                "template.jsp_aspnet_directive",
+                "code.jsp_aspnet_directive",
             ),
             (
                 r#"<%@ Register TagPrefix="x" Assembly="System.Web" %>"#,
                 Tier::High,
-                "template.jsp_aspnet_directive",
+                "code.jsp_aspnet_directive",
             ),
         ],
     );

@@ -18,6 +18,7 @@ const MAX_DEPTH: usize = 24;
 pub(crate) struct ExprVerdict {
     pub best_tier: Option<Tier>,
     pub construct: &'static str,
+    pub over_budget: bool,
 }
 
 impl ExprVerdict {
@@ -183,8 +184,31 @@ pub(crate) fn analyze_expr(
     strong_delim: bool,
     engine: &'static str,
 ) -> ExprVerdict {
-    let tokens = lexer::lex_expr(expr_bytes);
-    let mut verdict = ExprVerdict::default();
+    let (tokens, expr_over_budget, noise_high) = lexer::lex_expr(expr_bytes);
+    let mut verdict = ExprVerdict {
+        over_budget: expr_over_budget && !noise_high,
+        ..ExprVerdict::default()
+    };
+    if expr_over_budget && strong_delim && !noise_high {
+        verdict.record(Tier::Medium, "template.over_budget");
+        // Also inspect the trailing window of the expression so padding like
+        // `{{1+1+...600x...config.__class__...}}` still detects the High gadget (#158).
+        if expr_bytes.len() > 256 {
+            let tail = &expr_bytes[expr_bytes.len().saturating_sub(512)..];
+            let (tail_tokens, _, tail_noise) = lexer::lex_expr(tail);
+            if !tail_noise && !tail_tokens.is_empty() {
+                let mut tparser = ExprParser {
+                    tokens: &tail_tokens,
+                    pos: 0,
+                    depth: 0,
+                    strong_delim,
+                    engine,
+                    verdict: &mut verdict,
+                };
+                tparser.parse_all();
+            }
+        }
+    }
     if tokens.is_empty() {
         return verdict;
     }
@@ -242,7 +266,11 @@ pub(crate) fn analyze_directive(body: &[u8], engine: &'static str) -> ExprVerdic
         return verdict;
     }
 
-    let tokens = lexer::lex_expr(body);
+    let (tokens, dir_over_budget, noise_high) = lexer::lex_expr(body);
+    if dir_over_budget && !noise_high {
+        verdict.over_budget = true;
+        verdict.record(Tier::Medium, "template.over_budget");
+    }
     let Some(first) = tokens.first() else {
         return verdict;
     };

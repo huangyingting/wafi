@@ -84,8 +84,12 @@ pub(crate) struct JsAnalysis {
     pub has_mongo_db_call: bool,
     /// Logical operator (`&&`/`||`) followed by a constant/self comparison (`1==1`, `'a'=='a'`, `true`).
     pub has_logical_tautology: bool,
+    /// Bare `sleep(...)` call (MongoDB `$where` timing injection; excludes method calls like `dbms_session.sleep`).
+    pub has_mongo_sleep: bool,
     /// `redis.call(...)` / `redis.pcall(...)` Lua/JS-syntax invocation.
     pub has_redis_call: bool,
+    /// True if byte, token, statement, or nesting budget was exhausted (#158).
+    pub over_budget: bool,
 }
 
 impl JsAnalysis {
@@ -269,23 +273,29 @@ fn regex_allowed_after(prev: Option<TokKind>, prev_text: &[u8]) -> bool {
     }
 }
 
-/// Tokenize JS source bytes into a bounded token stream.
+/// Tokenize JS source bytes into a bounded token stream plus an `over_budget`
+/// flag whenever byte or token limits truncated remaining syntax (#158).
 /// If `stop_at_quote` is `Some(q)`, stops cleanly right before an unescaped
 /// quote `q` at top-level depth (useful for JS string-breakout tails like
 /// `';alert(1);//` or `'+alert(1)+'`).
-pub(crate) fn lex(src: &[u8], stop_at_quote: Option<u8>) -> Vec<Token> {
+pub(crate) fn lex(src: &[u8], stop_at_quote: Option<u8>) -> (Vec<Token>, bool) {
+    let mut over_budget = src.len() > MAX_JS_BYTES;
     let src = &src[..src.len().min(MAX_JS_BYTES)];
     let mut tokens = Vec::with_capacity(64);
     let mut i = 0usize;
     let mut tpl_brace_stack: Vec<usize> = Vec::new();
     let mut brace_depth = 0usize;
 
-    while i < src.len() && tokens.len() < MAX_JS_TOKENS {
+    while i < src.len() {
         let b = src[i];
         // Whitespace (and NUL padding).
         if b.is_ascii_whitespace() || b == 0 {
             i += 1;
             continue;
+        }
+        if tokens.len() >= MAX_JS_TOKENS {
+            over_budget = true;
+            break;
         }
         // Line comment `//...`
         if b == b'/' && i + 1 < src.len() && src[i + 1] == b'/' {
@@ -738,7 +748,7 @@ pub(crate) fn lex(src: &[u8], stop_at_quote: Option<u8>) -> Vec<Token> {
         });
     }
 
-    tokens
+    (tokens, over_budget)
 }
 
 fn is_js_exec_sink_ident(ident: &[u8]) -> bool {
@@ -769,7 +779,6 @@ fn is_js_exec_sink_ident(ident: &[u8]) -> bool {
         b"call",
         b"constructor",
         b"exec",
-        b"sleep",
         b"sendBeacon",
         b"postMessage",
         b"XMLHttpRequest",
@@ -949,6 +958,9 @@ impl<'a> JsParser<'a> {
             if self.strict_breakout && self.saw_syntax_error {
                 break;
             }
+        }
+        if self.pos < self.tokens.len() && !(self.strict_breakout && self.saw_syntax_error) {
+            self.out.over_budget = true;
         }
 
         if self.saw_throw && self.out.has_sink_assign {
@@ -1295,6 +1307,9 @@ impl<'a> JsParser<'a> {
                         }
                         if info.is_mongo_db_method_call() {
                             self.out.has_mongo_db_call = true;
+                        }
+                        if info.is_bare_sleep_call() {
+                            self.out.has_mongo_sleep = true;
                         }
                         if info.is_redis_call() {
                             self.out.has_redis_call = true;
@@ -1706,6 +1721,14 @@ impl ExprInfo {
         self.is_const_truthy = false;
     }
 
+    fn is_bare_sleep_call(&self) -> bool {
+        self.member_depth == 0
+            && self
+                .last_ident
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(b"sleep"))
+    }
+
     fn is_high_callee(&self, is_new: bool) -> bool {
         if let Some(ref name) = self.last_ident
             && is_js_exec_sink_ident(name)
@@ -1826,14 +1849,77 @@ fn decode_ascii_base64(input: &[u8], max_out: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Extract a clean statement tail slice when JS lexing/parsing ran out of budget:
+/// prefers the slice after the last `*/` in the trailing 4 KiB (handles `/*17K*/alert(1)`),
+/// otherwise walks backwards from EOF across up to 16 `;`/`\n` statements (max 1 KiB,
+/// handles `1;1;...520x...alert(1)`).
+fn js_tail_window(src: &[u8]) -> &[u8] {
+    let tail4k = &src[src.len().saturating_sub(4096)..];
+    if let Some(end_cmt) = tail4k.windows(2).rposition(|w| w == b"*/") {
+        let after = &tail4k[end_cmt + 2..];
+        if !after.trim_ascii().is_empty() {
+            return after;
+        }
+    }
+    let min_start = src.len().saturating_sub(1024);
+    let mut seps = 0usize;
+    let mut pos = src.len();
+    while pos > min_start {
+        pos -= 1;
+        if matches!(src[pos], b';' | b'\n') {
+            seps += 1;
+            if seps >= 16 {
+                return &src[pos + 1..];
+            }
+        }
+    }
+    &src[min_start..]
+}
+
 /// Analyse a JavaScript body (`<script>`, `on*=` handler, or `javascript:` URI).
+/// When the head hits byte/token/statement budgets, also inspects the tail window
+/// so comment/statement padding (`/*17K*/alert(1)`, `1;1;...alert(1)`) never hides
+/// an executable sink, while keeping `over_budget = true` (#158).
 pub(crate) fn analyze_script(src: &[u8]) -> JsAnalysis {
-    let tokens = lex(src, None);
-    JsParser::new(src, &tokens, false).run()
+    let (tokens, lex_over) = lex(src, None);
+    let mut out = JsParser::new(src, &tokens, false).run();
+    out.over_budget |= lex_over;
+    if out.over_budget && !out.is_xss_executable() {
+        let tail = js_tail_window(src);
+        let (tt, _) = lex(tail, None);
+        let tout = JsParser::new(tail, &tt, false).run();
+        out.has_call |= tout.has_call;
+        out.has_high_call |= tout.has_high_call;
+        out.has_sink_assign |= tout.has_sink_assign;
+        out.has_throw_handler |= tout.has_throw_handler;
+        out.has_mongo_db_call |= tout.has_mongo_db_call;
+        out.has_redis_call |= tout.has_redis_call;
+    }
+    out
 }
 
 /// Analyse a candidate JavaScript string/template breakout tail (strict syntax).
 pub(crate) fn analyze_breakout(src: &[u8], host_quote: Option<u8>) -> JsAnalysis {
-    let tokens = lex(src, host_quote);
-    JsParser::new(src, &tokens, true).run()
+    let (tokens, lex_over) = lex(src, host_quote);
+    let mut out = JsParser::new(src, &tokens, true).run();
+    out.over_budget |= lex_over;
+    if out.over_budget && !out.is_breakout_executable() {
+        let tail = js_tail_window(src);
+        let (tt, _) = lex(tail, host_quote);
+        let tout = JsParser::new(tail, &tt, true).run();
+        if tout.is_breakout_executable() {
+            out.valid_syntax = true;
+            out.has_call |= tout.has_call;
+            out.has_high_call |= tout.has_high_call;
+            out.has_sink_assign |= tout.has_sink_assign;
+            out.has_throw_handler |= tout.has_throw_handler;
+        }
+        out.has_return_truthy |= tout.has_return_truthy;
+        out.has_this_access |= tout.has_this_access;
+        out.has_mongo_db_call |= tout.has_mongo_db_call;
+        out.has_mongo_sleep |= tout.has_mongo_sleep;
+        out.has_logical_tautology |= tout.has_logical_tautology;
+        out.has_redis_call |= tout.has_redis_call;
+    }
+    out
 }
