@@ -100,16 +100,13 @@ pub fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<(
     Ok(())
 }
 
-/// Initialise `tracing` with JSON output when `WAFI_LOG_FORMAT=json`.
+/// Install the log output (`logging`): `RUST_LOG` directives (default
+/// `info`), JSON lines when `WAFI_LOG_FORMAT=json`.
 pub fn init_logging() {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    if std::env::var("WAFI_LOG_FORMAT").as_deref() == Ok("json") {
-        builder.json().flatten_event(true).init();
-    } else {
-        builder.init();
-    }
+    crate::logging::builder()
+        .filter(crate::logging::Filter::from_env())
+        .json(std::env::var("WAFI_LOG_FORMAT").as_deref() == Ok("json"))
+        .init();
 }
 
 #[cfg(test)]

@@ -13,7 +13,10 @@ getrandom.workspace = true
 # JSON Schema `pattern`s (linear time); in-house replacement planned.
 regex = "1"
 serde.workspace = true
-tracing-subscriber.workspace = true
+# Log output (`logging`): the events of `tracing`, and the `log` records of
+# dependencies (rustls, aya, wasmtime). Replaced tracing-subscriber (#137).
+tracing.workspace = true
+log = { version = "0.4", features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

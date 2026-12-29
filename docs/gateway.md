@@ -2088,7 +2088,7 @@ accept_incoming = true                      # continue the client's traceparent
 | Validate a change | `wafi-gateway check --config /etc/wafi/gateway.toml` |
 | Apply a configuration change or a new binary | `systemctl reload wafi-gateway`: checks the configuration, then a new process takes over the listening sockets; the old one finishes its requests (up to 60 s). No connection is refused, and a configuration that fails to start leaves the old process serving. HTTP/3 clients reconnect. |
 | Restart | `systemctl restart wafi-gateway` (in-flight requests get 60 s to finish, but new connections are refused while it restarts) |
-| Logs | `journalctl -u wafi-gateway`; requests in `/var/log/wafi/requests.jsonl`; security decisions in `/var/log/wafi/security.jsonl` |
+| Logs | `journalctl -u wafi-gateway` (text, or one JSON object a line with `WAFI_LOG_FORMAT=json`; `RUST_LOG` takes `level`, `target` and `target=level` directives, e.g. `info,rustls=warn`); requests in `/var/log/wafi/requests.jsonl`; security decisions in `/var/log/wafi/security.jsonl` |
 | Reload policy and WAF only | automatic on file change; `kill -HUP $(systemctl show -p MainPID --value wafi-gateway)` |
 | Update the CRS | `sudo wafi-gateway waf update-crs` (verify, test, switch, reload); `waf rollback`; weekly: `systemctl enable --now wafi-crs-update.timer` |
 | Metrics | `curl -H "Authorization: Bearer $(cat /etc/wafi/secrets/gateway-admin.token)" 127.0.0.1:9101/metrics` |

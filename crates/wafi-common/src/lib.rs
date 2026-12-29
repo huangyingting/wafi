@@ -19,6 +19,7 @@ pub mod gateway;
 pub mod idna;
 pub mod json;
 pub mod json_schema;
+pub mod logging;
 pub mod metrics;
 pub mod mmdb;
 pub mod multi_literal;

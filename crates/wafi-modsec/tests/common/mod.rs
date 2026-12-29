@@ -32,9 +32,9 @@ impl io::Write for ThreadLog {
 pub fn capture_log<T>(load: impl FnOnce() -> T) -> (T, String) {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(|| ThreadLog)
+        let subscriber = wafi_common::logging::builder()
+            .ansi(false)
+            .writer(|| ThreadLog)
             .finish();
         tracing::subscriber::set_global_default(subscriber)
             .expect("no other subscriber is installed in a test binary");

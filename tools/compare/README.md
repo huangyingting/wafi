@@ -39,6 +39,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::current` (values replaced as a whole: policy, keys, TLS clients) | arc-swap 1.9.5 | (behaviour: unit tests) | `sync` |
 | `wafi_common::sharded` (concurrent maps: per-client counters, bans, caches) | dashmap 6.2.1 | (behaviour: unit tests, against a `BTreeMap` model) | `sync` |
 | `wafi_common::future` (`join_all`, stream helpers, `AtomicWaker`) | futures-util 0.3.34 | (behaviour: unit tests) | (none: glue) |
+| `wafi_common::logging` (log lines, text and JSON; `RUST_LOG` directives; the `log` bridge) | tracing-subscriber 0.3.24 (with tracing-log, tracing-serde, serde_json, sharded-slab and 6 more) | (behaviour: unit tests; wafi-modsec's log-capturing tests) | (none: off the request path) |
 | `wafi_common::find` (the WAF's byte and byte-string searches; AVX2/SSE2/NEON kernels) | memchr 2.8.4 | `find.rs` | `find` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 | `wafi_http_types` (Request, Response, Uri, headers, Method, StatusCode; `body`, `body::util`) | http 1.6.0, http-body 1.0, http-body-util 0.1 | `crates/wafi-http-types/tests/*_differential.rs`, `header_diff.rs` | `http_uri`, `http_header`, `http_misc` |

@@ -46,7 +46,6 @@ serde = "1.0"
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # TIME variables: the local time, read as libmodsecurity reads it.
 [target.'cfg(unix)'.dependencies]
