@@ -1194,7 +1194,7 @@ mod tests {
     /// make, on random ASCII text and after what a buffer holds.
     #[test]
     fn ascii_paths_make_what_the_character_paths_make() {
-        let mut seed = 0x5eed_0f_a5c1_1u64;
+        let mut seed = 0x05ee_d0fa_5c11_u64;
         let mut next = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
