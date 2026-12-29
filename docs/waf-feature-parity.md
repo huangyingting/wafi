@@ -70,9 +70,20 @@ Ordered by what to do first. "Both" means v3 and Coraza implement it.
 ### 1. Coraza's extensions (#101)
 
 Done but for `ctl:debugLogLevel`, which comes with the debug log (#105).
-Coraza's own engine tests (`testing/engine`, 165 profiles) run locally
-against this engine; their differences are the deviations below and the
-other gaps of this list.
+Coraza's own engine tests (`testing/engine`, 165 profiles, 462 stages) run
+against this engine in the gates' suites step (`fetch.sh coraza`); 122
+stages fail, each profile listed in
+`crates/wafi-modsec/tests/data/ext_coraza_engine.known`: 76 are the
+deviations below (22 of them `block` without SecDefaultAction), 46 are gaps
+for #107: SecRuleUpdateActionById (an update of only non-disruptive actions
+drops the rule's deny; several ids), SecRuleUpdateTargetById with ids after
+a range, a chain started by SecAction, a trailing or leading blank of an
+operator's argument, `msg:'x' deny` without a comma, skipAfter to a quoted
+marker, `@pm` capture and TX.1-9, RULE:severity in chains, setenv and
+setvar corners, FULL_REQUEST header lines, XML:/* trimmed, multipart
+`filename*` charset, @restpath on a CONNECT target, regex keys with `\x{..}`,
+non-UTF-8 exclusion names, and @validateSchema with SecArgumentsLimit
+(#104).
 
 ### 2. GEO and `@geoLookup`, `@rbl` (#102)
 

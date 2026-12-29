@@ -64,8 +64,11 @@ for step in "$@"; do
     test) run test cargo test --workspace --release --no-fail-fast ;;
     suites)
       [ -d "$TESTDATA" ] || WAFI_TEST_DATA=$TESTDATA scripts/testdata/fetch.sh > "$HERE/logs/fetch.log" 2>&1
-      WAFI_TEST_DATA=$TESTDATA run suites cargo test --release -p wafi-modsec --test 'ext_modsec*' -- --nocapture
-      grep -E "passed|failed|FEWER" "$HERE/logs/suites.log" | tail -12 >> "$HERE/report.txt" ;;
+      # Coraza's engine profiles too, once dumped (fetch.sh coraza needs Go).
+      cz=; [ -f "$TESTDATA/coraza/profiles.json" ] && cz=$TESTDATA/coraza
+      WAFI_TEST_DATA=$TESTDATA WAFI_TEST_CORAZA=$cz run suites cargo test --release -p wafi-modsec \
+        --test 'ext_modsec*' --test ext_coraza_engine -- --nocapture
+      grep -E "passed|failed|FEWER" "$HERE/logs/suites.log" | tail -14 >> "$HERE/report.txt" ;;
     crs) run crs scripts/crs-conformance.sh; tail -5 "$HERE/logs/crs.log" >> "$HERE/report.txt" ;;
     clippy) run clippy cargo clippy --workspace --all-targets -- -D warnings ;;
     fmt) run fmt cargo fmt --all --check ;;

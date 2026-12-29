@@ -45,6 +45,7 @@ directory.
 | nst/JSONTestSuite | JSON reader | `wafi-core/tests/ext_jsontestsuite.rs` |
 | ModSecurity v3.0.19 unit tests, secrules-language-tests | WAF transformations and operators | `wafi-modsec/tests/ext_modsec_unit.rs` |
 | ModSecurity v3.0.19 and v3.0.14 regression tests | the WAF engine | `wafi-modsec/tests/ext_modsec_regression.rs` |
+| Coraza v3.9.0's engine test profiles (165 profiles, 462 stages), dumped with Go from the pinned source and checked by the dump's SHA-256 (`fetch.sh coraza`, skipped without Go); run when `WAFI_TEST_CORAZA` names `$WAFI_TEST_DATA/coraza` | the WAF engine against Coraza's semantics | `wafi-modsec/tests/ext_coraza_engine.rs` |
 | libinjection test data | the libinjection port | `wafi-modsec/tests/ext_libinjection.rs` |
 | NIST and RFC 1321 vectors | MD5, SHA-1 | `wafi-modsec/tests/ext_digests.rs` |
 | tc39/test262 RegExp syntax | ECMA-262 regex checker | `wafi-common/tests/ext_test262_regexp.rs` |
@@ -59,7 +60,11 @@ directory.
 ```bash
 scripts/testdata/fetch.sh                      # every suite into ~/wafi-work/testdata
 WAFI_TEST_DATA=~/wafi-work/testdata cargo test -p wafi-modsec --test 'ext_*' -- --nocapture
+WAFI_TEST_CORAZA=~/wafi-work/testdata/coraza cargo test --release -p wafi-modsec --test ext_coraza_engine -- --nocapture
 ```
+
+The gates' `suites` step (scripts/ci/gates.sh) runs the ModSecurity
+regression and unit suites and, when the dump is there, Coraza's profiles.
 
 Each runner skips cleanly when its variable is unset, so a plain
 `cargo test` is unaffected. The glob, HTTP-date and safetensors runners carry
@@ -111,8 +116,11 @@ asserts it.
 ### Known bugs and deliberate deviations
 
 Some runners carry a list of cases they expect to fail. For the ModSecurity
-regression runner it is `crates/wafi-modsec/tests/data/ext_modsec_regression.known`.
-Each entry has a reason:
+regression runner it is `crates/wafi-modsec/tests/data/ext_modsec_regression.known`;
+for Coraza's profiles, `crates/wafi-modsec/tests/data/ext_coraza_engine.known`
+(per profile; triaged 2026-12-29: 76 of 122 failing stages are deviations,
+22 of them `block` without SecDefaultAction denying, and 46 are gaps,
+follow-ups in #107 and #104). Each entry has a reason:
 - a reported bug, with its severity;
 - or a deliberate deviation, with why.
 
