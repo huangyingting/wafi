@@ -4,7 +4,9 @@
 //! A/B comparison) so that a change of machine load hits them alike.
 //!
 //! Environment: `CRS_TX_ROUNDS` (default 15), `CRS_TX_ROUND_MS` (time per
-//! scenario, engine and round; default 100).
+//! scenario, engine and round; default 100), `CRS_TX_ITERS` (run each
+//! scenario exactly this many times, untimed, and print its allocations:
+//! for instruction counts under callgrind, as runs of `n` and `2n` differ).
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -48,7 +50,7 @@ pub fn allocations(f: impl FnOnce()) -> (u64, u64) {
 
 /// One engine's scenarios.
 pub trait Engine {
-    fn names(&self) -> Vec<&'static str>;
+    fn names(&self) -> Vec<&str>;
     /// Run scenario `i` `n` times; the nanoseconds per run.
     fn run(&self, i: usize, n: u64) -> f64;
     /// The allocations of one run of scenario `i`.
@@ -71,6 +73,19 @@ fn median(v: &mut [f64]) -> f64 {
 /// transaction of each, its allocations, and against the first engine the
 /// median of the per-round ratios.
 pub fn drive(engines: &[(&str, &dyn Engine)]) {
+    if let Some(n) = std::env::var("CRS_TX_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        for (label, engine) in engines {
+            for (i, name) in engine.names().iter().enumerate() {
+                engine.run(i, n);
+                let (count, bytes) = engine.allocations(i);
+                println!("{label:<4} {name:<14} {count:>6} allocs/tx  {bytes:>8} bytes/tx");
+            }
+        }
+        return;
+    }
     let rounds = env("CRS_TX_ROUNDS", 15) as usize;
     let round_ns = env("CRS_TX_ROUND_MS", 100) as f64 * 1e6;
     let names = engines[0].1.names();
@@ -98,7 +113,7 @@ pub fn drive(engines: &[(&str, &dyn Engine)]) {
             let (count, bytes) = engine.allocations(i);
             let mut t = times[e][i].clone();
             let mut line = format!(
-                "{label:<4} {name:<10} {:>10.0} ns/tx  {count:>6} allocs/tx  {bytes:>8} bytes/tx",
+                "{label:<4} {name:<14} {:>10.0} ns/tx  {count:>6} allocs/tx  {bytes:>8} bytes/tx",
                 median(&mut t)
             );
             if e > 0 {
