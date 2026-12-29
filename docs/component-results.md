@@ -300,7 +300,7 @@ instructions per iteration on the build VM, portable path
 | 8 lookups / iterate / 7 response inserts / clone | 1,241 / 300 / 2,207 / 2,080 | 1,711 / 298 / 3,680 / 2,238 |
 | `HeaderName::from_bytes`, 14 names (10 standard) / 14 never-repeated | 2,001 / 3,240 | 3,019 / 5,265 |
 | A response's 7 parsed fields into a map (`HeaderMapBuilder`, one value check) | 2,315 | 4,558 |
-| `Method::from_bytes` | 283 | 315 |
+| `Method::from_bytes` | 256 | 315 |
 | `StatusCode::from_u16` + a digit of `as_str`, 500 codes | 7,507 | 7,507 |
 | `Request` / `Response` builder, 10 headers | 9,703 / 8,382 | 10,545 / 9,891 |
 
@@ -338,6 +338,16 @@ counting a reference (time 400 → 361 ns). The build-request-map case moves by 
 (code placement: `http`'s own time went 774 → 679 ns between two builds
 with no change to it), so its portable run (698 / 679 ns) against the
 best (669 / 696 ns) of the same binary is that noise, not a loss.
+
+`Method::from_bytes` (2026-12-29): the standard methods are now compared
+as one integer of their bytes (two overlapping loads, after the length),
+where matching the byte strings compared them one by one, and an
+extension method is checked as it is copied, out of line. 283 → 256
+instructions against `http`'s 315; time on the quiet machine 22.2–22.4 →
+21.8–22.0 ns, still behind `http`'s 20.9–21.3 ns in the same binaries
+(about 0.2 ns a call, once a request). Not closed: what is left is not in
+the instructions, and `http`'s own time moves by 1.7 ns between builds
+with no change to it. `StatusCode::from_u16` is level (536–538 ns both).
 
 
 - **Header names:** the folded copy went to a zeroed 64-byte stack buffer
