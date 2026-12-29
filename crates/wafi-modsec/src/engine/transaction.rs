@@ -1451,8 +1451,9 @@ impl Transaction {
                     if !on_match.collection_ops.is_empty() {
                         self.name_collections(&on_match.collection_ops);
                     }
-                    for op in &on_match.setvar_ops {
-                        self.apply_setvar(op, link_rule_id);
+                    let setvars = plan.map_or(&[][..], |plan| &plan.setvars);
+                    for (n, op) in on_match.setvar_ops.iter().enumerate() {
+                        self.apply_setvar(op, setvars.get(n), link_rule_id);
                     }
                     captures = m.captures;
                 }
@@ -1519,8 +1520,11 @@ impl Transaction {
                 // An update's setvar runs once the rule has matched, before
                 // its message is expanded (`executeActionsAfterFullMatch`,
                 // `src/rule_with_actions.cc`).
-                for op in &acting_rule.full_match_setvars {
-                    self.apply_setvar(op, acting_rule.id.as_deref());
+                let setvars = plans
+                    .get(acting_index)
+                    .map_or(&[][..], |plan| &plan.full_match_setvars);
+                for (n, op) in acting_rule.full_match_setvars.iter().enumerate() {
+                    self.apply_setvar(op, setvars.get(n), acting_rule.id.as_deref());
                 }
 
                 // The acting rule's metadata, prepared at load, with its
@@ -2651,7 +2655,13 @@ impl Transaction {
     }
 
     /// Apply a setvar operation.
-    fn apply_setvar(&mut self, op: &RuleSetVar, rule_id: Option<&str>) {
+    /// `plan` is what the ruleset worked out of it, if it did.
+    fn apply_setvar(
+        &mut self,
+        op: &RuleSetVar,
+        plan: Option<&super::plan::SetVarPlan>,
+        rule_id: Option<&str>,
+    ) {
         // The variable name may carry a macro too (CRS 920450:
         // `tx.header_name_920450_%{tx.0}`, one variable per request header);
         // without expanding it every header would overwrite one variable.
@@ -2666,7 +2676,16 @@ impl Transaction {
         let change = match &op.operation {
             SetVarOperation::Macro(raw) => {
                 let (kind, operand) = split_setvar_rhs(raw);
-                let operand = self.expand_operator_macros(operand);
+                // One `%{tx.<key>}` is read where the variable is.
+                let operand = match plan.and_then(|plan| plan.operand.as_ref()) {
+                    Some(tx) => Cow::Borrowed(
+                        self.tx
+                            .values_at(&tx.lowered, tx.position(self.state))
+                            .first()
+                            .map_or("", String::as_str),
+                    ),
+                    None => self.expand_operator_macros(operand),
+                };
                 match kind {
                     SetVarKind::Set => SetVarChange::Set(operand.into_owned()),
                     SetVarKind::Add => SetVarChange::Increment(leading_int(&operand)),
@@ -2692,6 +2711,17 @@ impl Transaction {
         if op.collection != "tx" {
             if let Some(collection) = super::persistent::Persistent::named(&op.collection) {
                 self.apply_persistent_setvar(collection, &name, change);
+            }
+            return;
+        }
+        // A name without a macro was looked up when the ruleset loaded.
+        if let Some(key) = plan.and_then(|plan| plan.name.as_ref()) {
+            let position = key.position(self.state);
+            match change {
+                SetVarChange::Set(value) => self.tx.set_at(&key.lowered, position, value),
+                SetVarChange::Increment(n) => self.tx.add_at(&key.lowered, position, n, false),
+                SetVarChange::Decrement(n) => self.tx.add_at(&key.lowered, position, n, true),
+                SetVarChange::Delete => self.tx.delete(&key.lowered),
             }
             return;
         }

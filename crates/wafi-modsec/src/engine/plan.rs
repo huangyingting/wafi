@@ -205,8 +205,15 @@ impl OperandTx {
         if !matches!(rule.operator_spec.name, Within | Eq | Gt | Lt | Ge | Le) {
             return None;
         }
-        let lowered =
-            super::operand_macro::tx_key(&rule.operator_spec.argument)?.to_ascii_lowercase();
+        Some(Self::key(
+            super::operand_macro::tx_key(&rule.operator_spec.argument)?,
+            shared_txs,
+        ))
+    }
+
+    /// The `TX` variable `key`, as a rule writes it.
+    fn key(key: &str, shared_txs: &[Option<&HashMapCollection>]) -> Self {
+        let lowered = key.to_ascii_lowercase();
         let positions = shared_txs
             .iter()
             .map(|shared| {
@@ -215,16 +222,53 @@ impl OperandTx {
                     .map(|(position, _)| position)
             })
             .collect();
-        Some(Self {
+        Self {
             lowered: lowered.into_boxed_str(),
             positions,
-        })
+        }
     }
 
     /// Where the variables initial state `state` shares hold the key.
     #[inline]
     pub(super) fn position(&self, state: usize) -> Option<usize> {
         self.positions.get(state).copied().flatten()
+    }
+}
+
+/// What can be worked out of one `setvar` on `TX` when the ruleset loads:
+/// the variable it writes, unless a macro makes its name, and the variable
+/// its value reads, if that is one `%{tx.<key>}` (after the sign of an
+/// increment or a decrement).
+#[derive(Default)]
+pub(super) struct SetVarPlan {
+    pub(super) name: Option<OperandTx>,
+    pub(super) operand: Option<OperandTx>,
+}
+
+impl SetVarPlan {
+    fn of(op: &crate::actions::SetVarOp, shared_txs: &[Option<&HashMapCollection>]) -> Self {
+        use crate::actions::SetVarOperation;
+        if op.collection != "tx" {
+            return Self::default();
+        }
+        Self {
+            name: (!super::operand_macro::has_open(&op.name))
+                .then(|| OperandTx::key(&op.name, shared_txs)),
+            operand: match &op.operation {
+                SetVarOperation::Macro(raw) => {
+                    super::operand_macro::tx_key(raw.strip_prefix(['+', '-']).unwrap_or(raw))
+                        .map(|key| OperandTx::key(key, shared_txs))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    fn of_all(
+        ops: &[crate::actions::SetVarOp],
+        shared_txs: &[Option<&HashMapCollection>],
+    ) -> Box<[Self]> {
+        ops.iter().map(|op| Self::of(op, shared_txs)).collect()
     }
 }
 
@@ -254,6 +298,11 @@ pub(super) struct RulePlan {
     /// The rule's slot in the cache of verdicts across requests
     /// (super::cross), if its verdict depends on nothing but the value.
     pub(super) cross_slot: Option<u32>,
+    /// The plans of the rule's `setvar`s on a match, in order
+    /// (`on_match.setvar_ops`), and of those on a full match
+    /// (`full_match_setvars`).
+    pub(super) setvars: Box<[SetVarPlan]>,
+    pub(super) full_match_setvars: Box<[SetVarPlan]>,
 }
 
 /// What a rule's operator needs of a value made only of token bytes (letters,
@@ -420,6 +469,8 @@ impl RulePlan {
             too_short: TooShort::of(rule),
             literal_slot: None,
             cross_slot: None,
+            setvars: SetVarPlan::of_all(&rule.on_match.setvar_ops, shared_txs),
+            full_match_setvars: SetVarPlan::of_all(&rule.full_match_setvars, shared_txs),
             targets: rule
                 .variables
                 .iter()

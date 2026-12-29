@@ -272,8 +272,15 @@ impl TxCollection {
 
     /// Set the lowercased `key`.
     fn set_lowered(&mut self, key: Cow<'_, str>, value: String) {
+        let position = self.shared_position(&key);
+        self.set_lowered_at(key, position, value);
+    }
+
+    /// [`set_lowered`](Self::set_lowered) of a key whose shared position is
+    /// known.
+    fn set_lowered_at(&mut self, key: Cow<'_, str>, position: Option<usize>, value: String) {
         self.capture_slots |= capture_slot(&key);
-        if let Some(position) = self.shared_position(&key) {
+        if let Some(position) = position {
             if !matches!(self.changed(position), Some(Change::Deleted)) {
                 self.change(position, Change::Set([value]));
                 return;
@@ -289,8 +296,15 @@ impl TxCollection {
     /// of the value it replaces where there is one, as for a score raised
     /// rule after rule.
     fn set_number(&mut self, key: Cow<'_, str>, n: i64) {
+        let position = self.shared_position(&key);
+        self.set_number_at(key, position, n);
+    }
+
+    /// [`set_number`](Self::set_number) of a key whose shared position is
+    /// known.
+    fn set_number_at(&mut self, key: Cow<'_, str>, position: Option<usize>, n: i64) {
         use std::fmt::Write;
-        let held = match self.shared_position(&key) {
+        let held = match position {
             Some(position) => match self
                 .changes
                 .iter_mut()
@@ -309,8 +323,50 @@ impl TxCollection {
                 value.clear();
                 let _ = write!(value, "{n}");
             }
-            None => self.set_lowered(key, n.to_string()),
+            None => self.set_lowered_at(key, position, n.to_string()),
         }
+    }
+
+    /// Where the shared variables hold the lowercased `key`, given as
+    /// `position` by a caller that looked it up when the ruleset loaded (as
+    /// for [`values_at`](Self::values_at)); `None` for a collection that
+    /// shares none.
+    #[inline]
+    fn known_position(&self, key: &str, position: Option<usize>) -> Option<usize> {
+        let shared = self.shared.as_ref()?;
+        debug_assert_eq!(shared.find(key).map(|(found, _)| found), position);
+        position
+    }
+
+    /// [`MutableCollection::set`] of the lowercased `key`, which the shared
+    /// variables hold at `position` (as for [`values_at`](Self::values_at)).
+    pub(crate) fn set_at(&mut self, key: &str, position: Option<usize>, value: String) {
+        let position = self.known_position(key, position);
+        self.set_lowered_at(Cow::Borrowed(key), position, value);
+    }
+
+    /// [`MutableCollection::increment`] (or, with `subtract`,
+    /// [`decrement`](MutableCollection::decrement)) of the lowercased `key`,
+    /// which the shared variables hold at `position`.
+    pub(crate) fn add_at(
+        &mut self,
+        key: &str,
+        position: Option<usize>,
+        amount: i64,
+        subtract: bool,
+    ) {
+        let position = self.known_position(key, position);
+        let held = self
+            .values_at(key, position)
+            .first()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let n = if subtract {
+            held.saturating_sub(amount)
+        } else {
+            held.saturating_add(amount)
+        };
+        self.set_number_at(Cow::Borrowed(key), position, n);
     }
 
     /// [`MutableCollection::set`] with the key borrowed: copied only when the
@@ -560,6 +616,75 @@ mod tests {
         shared.delete("a");
         shared.set("a".to_string(), "again".to_string());
         assert_eq!(shared.all(), [("b", "2"), ("c", "x"), ("a", "again")]);
+    }
+
+    #[test]
+    fn writes_by_known_position_read_like_writes_by_key() {
+        // Each step by key, and by the lowercased key and its position.
+        type Step = (
+            fn(&mut TxCollection),
+            &'static str,
+            fn(&mut TxCollection, Option<usize>),
+        );
+        let steps: [Step; 9] = [
+            (
+                |tx| tx.increment("A", 5),
+                "a",
+                |tx, at| tx.add_at("a", at, 5, false),
+            ),
+            (
+                |tx| tx.decrement("a", 9),
+                "a",
+                |tx, at| tx.add_at("a", at, 9, true),
+            ),
+            (
+                |tx| tx.increment("c", i64::MAX),
+                "c",
+                |tx, at| tx.add_at("c", at, i64::MAX, false),
+            ),
+            (
+                |tx| tx.decrement("c", i64::MAX),
+                "c",
+                |tx, at| tx.add_at("c", at, i64::MAX, true),
+            ),
+            (
+                |tx| tx.set("B".into(), "7".into()),
+                "b",
+                |tx, at| tx.set_at("b", at, "7".into()),
+            ),
+            (
+                |tx| tx.increment("b", 1),
+                "b",
+                |tx, at| tx.add_at("b", at, 1, false),
+            ),
+            (|tx| tx.delete("b"), "b", |tx, _| tx.delete("b")),
+            (
+                |tx| tx.increment("b", 2),
+                "b",
+                |tx, at| tx.add_at("b", at, 2, false),
+            ),
+            (
+                |tx| tx.increment("new", 3),
+                "new",
+                |tx, at| tx.add_at("new", at, 3, false),
+            ),
+        ];
+        let (mut by_key, mut own) = shared_and_own();
+        let (mut by_position, mut own_by_position) = shared_and_own();
+        let defaults = Arc::clone(by_position.shared.as_ref().unwrap());
+        for (number, (by_name, key, at)) in steps.iter().enumerate() {
+            let position = defaults.find(key).map(|(position, _)| position);
+            by_name(&mut by_key);
+            by_name(&mut own);
+            at(&mut by_position, position);
+            // A collection that shares nothing takes no position.
+            at(&mut own_by_position, position);
+            let expected = format!("{:?}", reads(&own));
+            for tx in [&by_key, &by_position, &own_by_position] {
+                assert_eq!(format!("{:?}", reads(tx)), expected, "after step {number}");
+                assert_eq!(tx.all(), own.all(), "after step {number}");
+            }
+        }
     }
 
     #[test]
