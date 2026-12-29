@@ -181,7 +181,9 @@ fn clock() -> Clock {
     let secs = since_epoch().as_secs() as i64;
     #[cfg(unix)]
     {
-        let t = secs as libc::time_t;
+        // The parameter type of localtime_r (libc::time_t, deprecated by name
+        // on musl since its 64-bit time change), inferred from the call.
+        let t = secs as _;
         // SAFETY: `tm` is plain data that localtime_r fills in; both
         // pointers are valid for the duration of the call.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
