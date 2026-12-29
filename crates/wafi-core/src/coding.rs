@@ -226,22 +226,21 @@ fn decode_prefix(
         }
         "br" => decode_brotli_prefix(data, limit, complete, budget),
         "zstd" => {
+            let mut decoder =
+                zstd::stream::read::Decoder::with_buffer(data).map_err(|_| CodingError::Corrupt)?;
             // For prefix inspection of potentially large upstream responses,
             // allow standard zstd HTTP compression windows (up to 8 MiB,
-            // wlog 23) while still refusing larger ones (128 MiB bombs).
+            // wlog 23) while still blocking libzstd's 128 MiB bomb default.
             let max_wlog = limit
                 .max(1 << 22)
                 .next_power_of_two()
                 .trailing_zeros()
                 .clamp(22, 23);
-            let mut decoder = wafi_common::zstd::Decoder::new(
-                data,
-                wafi_common::zstd::Limits {
-                    max_window: 1 << max_wlog,
-                },
-            );
+            decoder
+                .window_log_max(max_wlog)
+                .map_err(|_| CodingError::Corrupt)?;
             let (out, permit, truncated) = read_prefix(&mut decoder, limit, complete, budget)?;
-            if !truncated && complete && !decoder.remaining().is_empty() {
+            if !truncated && complete && !decoder.finish().is_empty() {
                 return Err(CodingError::Corrupt);
             }
             Ok((out, permit, truncated))
@@ -458,22 +457,21 @@ fn decode(
         }
         "br" => decode_brotli(data, limit, budget),
         "zstd" => {
-            // Cap the zstd window relative to `limit` (1 KiB..=4 MiB), so a
-            // 20-byte frame cannot make every concurrent request hold a
-            // large window.
+            let mut decoder =
+                zstd::stream::read::Decoder::with_buffer(data).map_err(|_| CodingError::Corrupt)?;
+            // Cap the zstd decompression window relative to `limit` (1 KiB..=4 MiB)
+            // so a 20-byte frame cannot force libzstd's default 128 MiB window
+            // allocation per concurrent request.
             let max_wlog = limit
                 .max(1024)
                 .next_power_of_two()
                 .trailing_zeros()
                 .clamp(10, 22);
-            let mut decoder = wafi_common::zstd::Decoder::new(
-                data,
-                wafi_common::zstd::Limits {
-                    max_window: 1 << max_wlog,
-                },
-            );
+            decoder
+                .window_log_max(max_wlog)
+                .map_err(|_| CodingError::Corrupt)?;
             let res = read_all(&mut decoder, limit, budget)?;
-            if !decoder.remaining().is_empty() {
+            if !decoder.finish().is_empty() {
                 return Err(CodingError::Corrupt);
             }
             Ok(res)

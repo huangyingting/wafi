@@ -194,8 +194,11 @@ on `byte_iter` counting spaces (pre-existing).
 
 ## zstd decoding (`wafi_common::zstd`, #137)
 
-Replaces libzstd 1.5.7 (the `zstd` crate 0.14.4, C through `zstd-sys`) for
-`Content-Encoding: zstd` request bodies; the crate still encodes responses.
+**Not used by the gateway** (owner, 2026-12-29, docs/decisions.md): it was
+slower than libzstd 1.5.7 (the `zstd` crate 0.14.4, C through `zstd-sys`),
+which decodes `Content-Encoding: zstd` request bodies again and encodes
+responses. The decoder stays in the repository with its tests, and would
+replace libzstd only once faster in every measured case.
 Conformance: tools/compare/tests/zstd.rs (equal output or the same refusal
 on generated, edited, cut and random frames, the zstd project's golden
 files and 300 decodecorpus frames) and the `zstd` fuzz target; the
@@ -232,10 +235,10 @@ Measured after the first round (a container-based bit reader, the
 four-stream interleaved Huffman loop, code values baked into the sequence
 tables, unchecked reads far from the stream start, chunked copies): from
 up to 5× slower (Huffman literals) and 2.3× (sequences) to 1.1–2.1×.
-Request bodies are small (the 1 KiB case is within 20%, and faster for
-Huffman literals), and inspection is bounded by the body limit, so the
-replacement is kept on safety grounds (no C on the untrusted path,
-AGENTS.md §2) while the rest of the gap is worked on.
+It was first kept on safety grounds (no C on the untrusted path) while
+the gap was worked on; the owner withdrew that exception on 2026-12-29:
+libzstd is mature and continuously fuzzed, and a slower replacement is not
+kept.
 
 ## JSON Schema (`json_schema`)
 

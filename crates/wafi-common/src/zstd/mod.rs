@@ -1,6 +1,8 @@
-//! A zstd decoder (RFC 8878), written here rather than taken from the C
-//! library: `Content-Encoding: zstd` request bodies come from clients, and
-//! the WAF decodes them to inspect them (crates/wafi-core/src/coding.rs).
+//! A zstd decoder (RFC 8878) in safe Rust. The gateway does not use it:
+//! libzstd, which is faster, decodes `Content-Encoding: zstd` request
+//! bodies (crates/wafi-core/src/coding.rs; docs/decisions.md, 2026-12-29).
+//! It stays, with its differential tests and fuzz target, for the day it is
+//! faster in every measured case.
 //!
 //! It decodes frames one block at a time (at most 128 KiB each) behind a
 //! [`std::io::Read`], keeping only the window of history matches may refer
@@ -9,7 +11,7 @@
 //! a 20-byte frame announcing an 8 MiB window costs nothing until it
 //! delivers 8 MiB. Decoding is linear in input and output.
 //!
-//! What is accepted follows libzstd 1.5.7 (the `zstd` crate it replaced),
+//! What is accepted follows libzstd 1.5.7 (the `zstd` crate),
 //! checked by differential tests (tools/compare), with four deliberate
 //! differences, each refusing what libzstd lets through:
 //! - legacy (pre-1.0, v0.1–0.7) frames are refused: HTTP's `zstd` is RFC 8878;

@@ -44,7 +44,7 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 | `wafi_http_types` (Request, Response, Uri, headers, Method, StatusCode; `body`, `body::util`) | http 1.6.0, http-body 1.0, http-body-util 0.1 | `crates/wafi-http-types/tests/*_differential.rs`, `header_diff.rs` | `http_uri`, `http_header`, `http_misc` |
 | `wafi_http` servers and clients (HTTP/1.1, HTTP/2, HTTP/3) | hyper, h2, h3, h3-quinn | `crates/wafi-http/tests` (`cross_version.rs`, the security suites); h2spec, h3spec and the rig (docs/evaluation.md) | the rig (docs/proxy-comparison.md) |
-| `wafi_common::zstd` (`Content-Encoding: zstd` request bodies; the crate still encodes responses) | zstd 0.14.4 (libzstd 1.5.7) | `zstd.rs` (generated, edited, cut and random frames; the zstd project's corpus) | `zstd` |
+| `wafi_common::zstd` (not used by the gateway: libzstd decodes and encodes; docs/component-results.md) | zstd 0.14.4 (libzstd 1.5.7) | `zstd.rs` (generated, edited, cut and random frames; the zstd project's corpus) | `zstd` |
 
 ## Running the differential tests
 
