@@ -45,7 +45,7 @@ What runs there:
 
 | Script | Use |
 | --- | --- |
-| `scripts/ci/vm.sh <label> <worktree> <step>...` | the gates of a worktree: steps `test`, `suites`, `crs`, `clippy`, `fmt`, `compare:<t1,t2>`, `bench:<name>:<filter>` (`scripts/ci/gates.sh`); report in `~/wafi-work/verify/build-sea/<label>/report.txt`, logs beside it |
+| `scripts/ci/vm.sh <label> <worktree> <step>...` | the gates of a worktree: steps `test`, `suites`, `crs`, `clippy`, `fmt`, `compare:<t1,t2>`, `bench:<name>:<filter>` (`scripts/ci/gates.sh`); report in `~/wafi-work/verify/build-sea/<label>/report.txt`, logs beside it; at most `VM_SLOTS` (2) run at once, the rest wait (five at once took the VM to load 230 and each gate three times as long) |
 | `scripts/ci/vm-cargo.sh <worktree> [--fetch <path>]... -- <cargo args>` | any cargo command; `--fetch release/wafi-gateway` copies artifacts back to `~/wafi-work/verify/build-sea/bin/<name>/` |
 | `scripts/ci/build-bin.sh <label> <worktree> <out>` | a release `wafi-gateway` of a worktree |
 | `scripts/ci/cg.sh <label> <worktree> <bench> "<group/fn>\|<iters>"...` | callgrind instructions per iteration of `tools/compare` benchmarks, portable path (as `scripts/bench/callgrind-check.sh`) |

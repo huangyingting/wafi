@@ -45,7 +45,8 @@ Do:
 2. <the steps, the method, the sources to read (e.g. the replaced crate's
    source under ~/.cargo/registry/src/), the generality rule (AGENTS.md §2)>
 3. Build and gate on the build VM: scripts/ci/vm.sh <label> ~/wafi-work/wt-<name> test clippy fmt
-   [suites crs for wafi-modsec]. Measure with scripts/ci/cg.sh (instructions)
+   [suites crs for wafi-modsec]. At most two gates run at once (vm.sh waits
+   for a slot), so gate the finished step, not every edit. Measure with scripts/ci/cg.sh (instructions)
    or a quiet VM (scripts/bench/verify-vm.sh, delete it after) or a leased
    rig (scripts/ci/rig-lease.sh acquire <owner>; release when done).
 4. Commit (subject: crate + change; body: what changed, what verified it,

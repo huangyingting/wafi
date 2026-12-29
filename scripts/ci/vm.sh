@@ -16,6 +16,20 @@ VM=${BUILD_VM:-azureuser@10.0.0.5}
 LABEL=$1 TREE=$(cd "$2" && pwd); shift 2
 NAME=$(basename "$TREE"); NAME=${NAME#wt-}; [ "$TREE" = "$HOME/Fleet" ] && NAME=main
 mkdir -p "$STATE/active"; touch "$STATE/active/$LABEL.$$"; trap 'rm -f "$STATE/active/$LABEL.$$"; date +%s > "$STATE/last-active"' EXIT
+# At most VM_SLOTS (2) gates run at once; the rest wait their turn here. Five
+# at once took the VM to load 230 and each gate three times as long. A slot
+# is a lock file held (flock) until this script exits.
+SLOTS=${VM_SLOTS:-2} waited=0
+while :; do
+  for i in $(seq 1 "$SLOTS"); do
+    exec {slot}>"$STATE/vm-slot.$i"
+    flock -n "$slot" && break 2
+    exec {slot}>&-
+  done
+  [ $waited = 0 ] && echo "vm.sh $LABEL: $SLOTS gates running, waiting for a slot ($(date +%T))"
+  waited=1; sleep 20
+done
+[ $waited = 1 ] && echo "vm.sh $LABEL: slot $i ($(date +%T))"
 "$CI/vm-ensure.sh" || exit 1
 rsync -a --delete --exclude /target --exclude /tools/compare/target --exclude /fuzz/target \
   "$TREE"/ "$VM:/mnt/build/src-$NAME/"
