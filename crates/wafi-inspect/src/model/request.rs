@@ -277,8 +277,8 @@ impl RequestData {
 
         if let Some((path, query)) = uri.split_once('?') {
             self.path = uri_decode(path);
+            self.parse_query_string(query);
             self.query_string = query.to_string();
-            self.parse_query_string(&self.query_string.clone());
         } else {
             self.path = uri_decode(uri);
             self.query_string.clear();
