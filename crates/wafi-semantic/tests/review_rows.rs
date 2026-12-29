@@ -485,3 +485,25 @@ fn business_context_rows_expected_tiers() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// An injected LDAP assertion widens an AND filter only with a presence
+/// test or an open end (`*)(uid=*`, `)(cn=adm*)`); with stars only inside
+/// (`)(Qx=nB*sSzj+NV)`, telemetry) it can only narrow it.
+#[test]
+fn ldap_wildcards_that_widen() {
+    assert_engine_detects(&[
+        (b"*)(uid=*))(|(uid=*", Language::Ldap, Tier::High),
+        (b"admin*)((|userpassword=*)", Language::Ldap, Tier::High),
+        (b"x)(cn=adm*)", Language::Ldap, Tier::High),
+        (b"x)(Qx=*Rz)", Language::Ldap, Tier::High),
+    ]);
+    let engine = engine();
+    for benign in [&b"q4)(Qx=nB*sSzj+NVX3bmj)"[..], b"7)(ybEv=&mA*/UI?r8zc]Vg)"] {
+        let got = engine.detect(benign);
+        assert!(
+            got.as_ref().is_none_or(|d| d.finding.tier < Tier::High),
+            "{:?}: {got:?}",
+            String::from_utf8_lossy(benign)
+        );
+    }
+}

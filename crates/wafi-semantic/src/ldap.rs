@@ -341,7 +341,11 @@ fn parse_attr_assertion(src: &[u8], pos: &mut usize, stats: &mut ParseStats) -> 
     }
 
     stats.items += 1;
-    if has_wildcard {
+    // A wildcard widens the match only as a presence test (`=*`) or an open
+    // end (`adm*`, `*min`): with stars only inside (`nB*sSzj`) the
+    // assertion still pins both ends, and an injected one can only narrow
+    // an AND filter.
+    if has_wildcard && (val.first() == Some(&b'*') || val.last() == Some(&b'*')) {
         stats.wildcard_items += 1;
     }
     if has_hex {

@@ -571,6 +571,14 @@ Dev (`semantic_eval` with decode, Medium+ per request, against the
 Tests: `tests/review_rows.rs` `shell_commands_must_be_runnable` (one
 synthetic blob per rule, and the attacks each rule must keep).
 
+The other analysers' Akamai `sensor_data` hits since v2.4 include four
+LDAP breakouts (`)(M=nB*sSzj+NVX3bmj)`): a single injected assertion
+narrows an AND filter unless its wildcard widens it, as a presence test
+(`=*`) or an open end (`adm*`, `*min`); with stars only inside it is not
+the wildcard evidence of an injection (`ldap.rs`). Dev: `benign_hard` 4
+and `benign_full` 4 requests gone, no attack lost (High unchanged).
+Test: `review_rows.rs` `ldap_wildcards_that_widen`.
+
 ### #163 rows still missed after v2.5
 
 - **Framework directives.** Alpine `x-init`/`x-effect`/`x-on:*`, htmx
