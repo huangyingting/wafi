@@ -4,6 +4,7 @@
 //! - every prefilter accepts any input for which its analyser produces a finding,
 //! - `detect`, `detect_with_profile`, and `inspect_with_profile` agree,
 //! - `decode_variants` and `decode_variants_with_profile` produce identical variants,
+//!   and each variant's returned profile is its `ByteProfile`,
 //! - `Engine::detect` and `Engine::inspect` agree on presence and max tier,
 //! - every `DetailedFinding.matched_snippet` is bounded to `<= 128` bytes,
 //! - `detect_request` is deterministic across repeated calls,
@@ -50,6 +51,11 @@ fuzz_target!(|data: &[u8]| {
     let d2 = decode_variants_with_profile(data, &profile, &dcfg);
     assert_eq!(d1.variants, d2.variants);
     assert_eq!(d1.over_budget, d2.over_budget);
+    // The decoder's profiles are the ones the engine uses (#167).
+    assert_eq!(d1.profiles.len(), d1.variants.len());
+    for (v, p) in d1.variants.iter().zip(&d1.profiles) {
+        assert_eq!(*p, ByteProfile::of(&v.bytes));
+    }
 
     let engine = Engine::new(
         Config::default()

@@ -553,7 +553,7 @@ impl Engine {
         }
         if let Some(ref dcfg) = self.config.decode {
             let decoded = decode::decode_variants_with_profile(input, &raw_profile, dcfg);
-            for variant in decoded.variants {
+            for (variant, vprofile) in decoded.variants.iter().zip(&decoded.profiles) {
                 if work_left == 0 {
                     if best.is_none()
                         && self.config.fail_closed_over_budget
@@ -569,10 +569,9 @@ impl Engine {
                     }
                     break;
                 }
-                let vprofile = ByteProfile::of(&variant.bytes);
                 self.inspect_slice_with_profile_langs(
                     &variant.bytes,
-                    &vprofile,
+                    vprofile,
                     &variant.path,
                     languages,
                     &mut work_left,
@@ -653,25 +652,29 @@ impl Engine {
         );
 
         let owned_variants;
-        let variants: &[Variant] = if let Some(ext) = external_variants {
-            ext
-        } else if let Some(ref dcfg) = self.config.decode {
-            let decoded = decode::decode_variants_with_profile(input, &raw_profile, dcfg);
-            if decoded.over_budget {
-                incomplete.push(IncompleteInspection {
-                    language: None,
-                    reason: "decode_budget",
-                    scanned_bytes: input.len(),
-                    input_bytes: input.len(),
-                });
-            }
-            owned_variants = decoded.variants;
-            &owned_variants
-        } else {
-            &[]
-        };
+        let owned_profiles: Vec<ByteProfile>;
+        let (variants, profiles): (&[Variant], &[ByteProfile]) =
+            if let Some(ext) = external_variants {
+                owned_profiles = ext.iter().map(|v| ByteProfile::of(&v.bytes)).collect();
+                (ext, &owned_profiles)
+            } else if let Some(ref dcfg) = self.config.decode {
+                let decoded = decode::decode_variants_with_profile(input, &raw_profile, dcfg);
+                if decoded.over_budget {
+                    incomplete.push(IncompleteInspection {
+                        language: None,
+                        reason: "decode_budget",
+                        scanned_bytes: input.len(),
+                        input_bytes: input.len(),
+                    });
+                }
+                owned_variants = decoded.variants;
+                owned_profiles = decoded.profiles;
+                (&owned_variants, &owned_profiles)
+            } else {
+                (&[], &[])
+            };
 
-        for variant in variants {
+        for (variant, vprofile) in variants.iter().zip(profiles) {
             if work_left == 0 {
                 incomplete.push(IncompleteInspection {
                     language: None,
@@ -694,10 +697,9 @@ impl Engine {
                 }
                 break;
             }
-            let vprofile = ByteProfile::of(&variant.bytes);
             self.inspect_slice_with_profile_langs(
                 &variant.bytes,
-                &vprofile,
+                vprofile,
                 &variant.path,
                 variant_languages,
                 &mut work_left,

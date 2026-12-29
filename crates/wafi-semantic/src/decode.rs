@@ -74,6 +74,9 @@ impl Default for DecodeConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeResult {
     pub variants: Vec<Variant>,
+    /// `ByteProfile` of each variant (same index), computed once by the
+    /// decoder for its own step checks and reused by the engine (#167).
+    pub profiles: Vec<ByteProfile>,
     pub over_budget: bool,
 }
 
@@ -82,6 +85,7 @@ pub fn decode_variants(input: &[u8], config: &DecodeConfig) -> DecodeResult {
     if input.is_empty() || config.max_depth == 0 || config.max_variants == 0 {
         return DecodeResult {
             variants: Vec::new(),
+            profiles: Vec::new(),
             over_budget: false,
         };
     }
@@ -118,6 +122,7 @@ pub fn decode_variants_with_profile(
     if input.is_empty() || config.max_depth == 0 || config.max_variants == 0 {
         return DecodeResult {
             variants: Vec::new(),
+            profiles: Vec::new(),
             over_budget: false,
         };
     }
@@ -129,6 +134,7 @@ pub fn decode_variants_with_profile(
         .max_work
         .saturating_add(input.len().saturating_mul(16));
     let mut out: Vec<Variant> = Vec::new();
+    let mut profiles: Vec<ByteProfile> = Vec::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut over_budget = false;
 
@@ -176,6 +182,7 @@ pub fn decode_variants_with_profile(
         }
         bytes_left -= decoded.len();
         let cur_idx = out.len();
+        profiles.push(ByteProfile::of(&decoded));
         out.push(Variant {
             bytes: decoded,
             path: vec![step],
@@ -200,7 +207,7 @@ pub fn decode_variants_with_profile(
                 over_budget = true;
                 break;
             }
-            let pprof = ByteProfile::of(&out[cur_idx].bytes);
+            let pprof = profiles[cur_idx];
             if !step_maybe_applicable(step, &pprof, config.min_encoded_run) {
                 break;
             }
@@ -224,6 +231,7 @@ pub fn decode_variants_with_profile(
             path.push(step);
             bytes_left -= next_dec.len();
             cur_idx = out.len();
+            profiles.push(ByteProfile::of(&next_dec));
             out.push(Variant {
                 bytes: next_dec,
                 path,
@@ -238,6 +246,7 @@ pub fn decode_variants_with_profile(
             && !over_budget
             && leaf_has_further_decode(
                 &out[cur_idx].bytes,
+                &profiles[cur_idx],
                 &STEPS,
                 config.min_encoded_run,
                 &mut work_left,
@@ -254,7 +263,7 @@ pub fn decode_variants_with_profile(
             continue;
         }
         let parent_len = out[idx].bytes.len();
-        let parent_profile = ByteProfile::of(&out[idx].bytes);
+        let parent_profile = profiles[idx];
         let last_step = out[idx].path.last().copied();
         for step in STEPS {
             if Some(step) == last_step && out[idx].path.iter().all(|&s| s == step) {
@@ -297,6 +306,7 @@ pub fn decode_variants_with_profile(
             path.push(step);
             bytes_left -= decoded.len();
             let next_idx = out.len();
+            profiles.push(ByteProfile::of(&decoded));
             out.push(Variant {
                 bytes: decoded,
                 path,
@@ -306,6 +316,7 @@ pub fn decode_variants_with_profile(
             } else if !over_budget
                 && leaf_has_further_decode(
                     &out[next_idx].bytes,
+                    &profiles[next_idx],
                     &STEPS,
                     config.min_encoded_run,
                     &mut work_left,
@@ -321,6 +332,7 @@ pub fn decode_variants_with_profile(
 
     DecodeResult {
         variants: out,
+        profiles,
         over_budget,
     }
 }
@@ -329,13 +341,13 @@ pub fn decode_variants_with_profile(
 /// (or hits `work_left` budget while probing), preventing cross-step silent-clean bypasses.
 fn leaf_has_further_decode(
     leaf: &[u8],
+    lprof: &ByteProfile,
     steps: &[DecodeStep],
     min_encoded_run: usize,
     work_left: &mut usize,
 ) -> bool {
-    let lprof = ByteProfile::of(leaf);
     for &probe_step in steps {
-        if !step_maybe_applicable(probe_step, &lprof, min_encoded_run) {
+        if !step_maybe_applicable(probe_step, lprof, min_encoded_run) {
             continue;
         }
         if leaf.len() > *work_left {
@@ -343,7 +355,7 @@ fn leaf_has_further_decode(
             return true;
         }
         *work_left -= leaf.len();
-        if let Some(more) = apply_step_with_profile(probe_step, leaf, &lprof, min_encoded_run)
+        if let Some(more) = apply_step_with_profile(probe_step, leaf, lprof, min_encoded_run)
             && !more.is_empty()
             && more != leaf
         {

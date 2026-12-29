@@ -304,7 +304,13 @@ fn decoder_gaps_and_external_variants_api() {
 
     // Pre-decoded external variants API (`inspect_with_variants`, #161 / #167):
     let raw_engine = Engine::new(Config::default()); // decoding disabled
-    let variants = decode_variants(b64_xss.as_bytes(), &DecodeConfig::default()).variants;
+    let decoded = decode_variants(b64_xss.as_bytes(), &DecodeConfig::default());
+    // One profile per variant, computed once by the decoder (#167).
+    assert_eq!(decoded.profiles.len(), decoded.variants.len());
+    for (v, p) in decoded.variants.iter().zip(&decoded.profiles) {
+        assert_eq!(*p, wafi_semantic::profile::ByteProfile::of(&v.bytes));
+    }
+    let variants = decoded.variants;
     assert!(!variants.is_empty());
     let rep = raw_engine.inspect_with_variants(b64_xss.as_bytes(), &variants);
     let best = rep.best.expect("external variants must be inspected");
