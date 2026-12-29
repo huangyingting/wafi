@@ -735,7 +735,7 @@ impl Zip64ExtraCache {
             if id == 0x0001 {
                 break cur;
             }
-            if steps == 0 || steps % Self::CHECKPOINT_STRIDE == 0 {
+            if steps == 0 || steps.is_multiple_of(Self::CHECKPOINT_STRIDE) {
                 trail.push(cur);
             }
             cur = end;
@@ -807,7 +807,7 @@ impl Zip64ExtraCache {
                     break cur;
                 }
             }
-            if steps == 0 || steps % Self::CHECKPOINT_STRIDE == 0 {
+            if steps == 0 || steps.is_multiple_of(Self::CHECKPOINT_STRIDE) {
                 trail.push(cur);
             }
             cur = end;
