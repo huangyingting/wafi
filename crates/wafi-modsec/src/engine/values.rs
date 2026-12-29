@@ -527,7 +527,8 @@ impl ValueCache {
     /// value's entry, its profile worked out once, so that a long value (a
     /// request body) is not read again for each of the dozens of chains that
     /// leave it alone, nor searched for strings again. `None` when the cache
-    /// is full.
+    /// is full. ([`transform`](Self::transform) keeps it so itself.)
+    #[cfg(test)]
     fn keep_value(&mut self, held: Held, value: &str, chain: u32) -> Option<usize> {
         if chain as usize >= self.column_of.len() {
             return None;
@@ -568,9 +569,24 @@ impl ValueCache {
         pipeline: &TransformationPipeline,
     ) -> Result<usize, Cow<'v, str>> {
         let chain = pipeline.id();
-        let Some(profile) = self.untransformed(held, value).copied() else {
+        let Some(index) = self.untransformed_entry(held, value) else {
             return Err(pipeline.apply(value));
         };
+        let profile = self.entries[index].profile;
+        // The value as it is, which most chains leave most values: the
+        // chain shares its entry, its profile worked out once, so that a long
+        // value (a request body) is not read again for each of the dozens of
+        // chains that leave it alone, nor searched for strings again.
+        let unchanged = |cache: &mut Self| {
+            if chain as usize >= cache.column_of.len() {
+                return Err(Cow::Borrowed(value));
+            }
+            cache.set(held, chain, index);
+            Ok(index)
+        };
+        if pipeline.leaves_profile(&profile) {
+            return unchanged(self);
+        }
         let (mut out, mut scratch) = (
             std::mem::take(&mut self.out),
             std::mem::take(&mut self.scratch_text),
@@ -578,8 +594,7 @@ impl ValueCache {
         let kept = if !pipeline.apply_profiled_into(value, &profile, &mut out, &mut scratch)
             || out == value
         {
-            self.keep_value(held, value, chain)
-                .ok_or(Cow::Borrowed(value))
+            unchanged(self)
         } else {
             self.keep_text(held, chain, &out)
                 .ok_or_else(|| Cow::Owned(out.clone()))

@@ -164,6 +164,13 @@ impl TransformationPipeline {
         current
     }
 
+    /// Whether the chain leaves a value whose bytes have `profile` as it is,
+    /// known from its trigger bytes alone (none of them in the value).
+    #[inline]
+    pub(crate) fn leaves_profile(&self, profile: &crate::bytes::Profile) -> bool {
+        self.triggers.is_some_and(|set| !profile.holds_any(&set))
+    }
+
     /// [`apply`](Self::apply) to a value whose bytes have `profile`, its
     /// text written into `out`: whether the chain changed the value, which
     /// `out` then holds. While the value is unchanged, a transformation none
@@ -180,7 +187,7 @@ impl TransformationPipeline {
         scratch: &mut String,
     ) -> bool {
         out.clear();
-        if self.triggers.is_some_and(|set| !profile.holds_any(&set)) {
+        if self.leaves_profile(profile) {
             return false;
         }
         // Whether `out` holds the text so far, else it is `input`.

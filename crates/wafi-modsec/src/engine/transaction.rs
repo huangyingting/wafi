@@ -1049,8 +1049,18 @@ impl Transaction {
     /// A rule (or a chain, links and all) is over: as ModSecurity v3 clears
     /// MATCHED_VAR, MATCHED_VARS and their names after each rule
     /// (`RulesSet::cleanMatchedVars`), the rule's record takes its first
-    /// match's variable and value from them, and they are emptied.
+    /// match's variable and value from them, and they are emptied. Most
+    /// rules matched nothing, which leaves nothing to do.
+    #[inline]
     fn close_rule(&mut self, open_record: &mut Option<OpenRecord>) {
+        if open_record.is_some() || !self.matched_vars.is_empty() {
+            self.close_matched_rule(open_record);
+        }
+    }
+
+    /// [`close_rule`](Self::close_rule) of a rule that matched.
+    #[inline(never)]
+    fn close_matched_rule(&mut self, open_record: &mut Option<OpenRecord>) {
         if let Some(OpenRecord::Recorded(at)) = *open_record {
             if let (Some((variable, value)), Some((name, matched))) =
                 (self.matched_data.get_mut(at), self.matched_vars.first_mut())

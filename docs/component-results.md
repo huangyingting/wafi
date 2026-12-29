@@ -423,3 +423,63 @@ headers and arguments. A 2 KB JSON body adds
 about 200 in the JSON reader (`wafi_inspect::model::json`), and a few in
 the transformations that do not write into the cache's buffers yet
 (`t:urlDecodeUni` and the other decoders, `t:lowercase`).
+
+Second round (#134's follow-ups): what a rule pays for each target and
+value it passes over.
+- Before transforming a target's values a rule asked the cache across
+  requests (`engine/cross.rs`) whether every value was known not to match
+  it: a walk over all the target's values, through the resolver, for every
+  (rule, target) with a cross slot, a couple of hundred times on a JSON
+  body. The first rule to ask about a variable in a phase now works out the
+  AND of its values' bits (a bit per rule slot) and the rules after ask in
+  one bit test (`ValueCache::every_value_missed`). A miss noted later in
+  the phase is not among the bits, which costs at most the look at each
+  value the rule makes anyway, never a verdict.
+- A chain none of whose trigger bytes a value holds shares the value's
+  entry at once (`TransformationPipeline::leaves_profile`), without
+  running through the buffers and looking the entry up twice: on the
+  1.8 KB JSON POST 1,263 of a transaction's 1,455 (value, chain) pairs.
+  `close_rule` runs its body only for a rule that matched.
+- The decoders (`t:urlDecode`, `t:urlDecodeUni`, `t:htmlEntityDecode`,
+  `t:jsDecode`, `t:cssDecode`) and `t:lowercase` write into the cache's
+  buffers (`transformations::bytes_into`: the bytes go into the room of the
+  String they are given, kept as it is when they are UTF-8).
+
+Instructions per transaction (as above: callgrind, `crs_transaction`,
+`CRS_TX_ITERS=20`, preset, portable):
+
+| Request | before | cross ANDed | + decoders | + shared entries | |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GET with a query (profile) | 541,724 | 474,277 | 474,576 | 460,445 | −15.0% |
+| 1.8 KB JSON POST (profile) | 1,971,417 | 1,418,391 | 1,418,703 | 1,347,297 | −31.7% |
+| form POST (profile) | 472,055 | 410,633 | 411,018 | 399,200 | −15.4% |
+| blocked SQL injection (profile) | 447,149 | 419,269 | 419,824 | 412,340 | −7.8% |
+| `wc_get` | 471,853 | 449,879 | 450,463 | 439,223 | −6.9% |
+| `wc_form` | 564,649 | 492,582 | 493,056 | 479,324 | −15.1% |
+| `wc_json` | 418,336 | 398,843 | 398,365 | 387,972 | −7.3% |
+| `wc_json_2k` | 1,408,886 | 1,030,737 | 1,030,130 | 980,572 | −30.4% |
+| `wc_multipart` | 575,159 | 524,160 | 523,776 | 513,602 | −10.7% |
+| `wc_sqli` | 495,947 | 465,490 | 465,419 | 457,488 | −7.8% |
+| `wc_xss` | 533,686 | 487,943 | 487,464 | 476,731 | −10.7% |
+
+Through the gateway (`crates/wafi-gateway/examples/alloc_per_request.rs`,
+mimalloc, CRS 4.32 PL1, callgrind over 300 requests): `waf-get` 497,569 →
+463,209 instructions per request (−6.9%), 190 → 187 allocations;
+`waf-json` 572,427 → 474,741 (−17.1%), 235 allocations either way.
+
+Allocations per transaction (same bench): get_query 157 → 152, attack
+171 → 169, wc_get 170 → 167, wc_json_2k 402 → 391, post_form and wc_form
+−6 each (the cross step); the others unchanged. Measured and dropped:
+- the names and values of matched variables written into the texts of
+  rules that were over (a pool a transaction keeps, fed by `close_rule`):
+  +1.0% to +3.5% on every fixture and no fewer allocations, as the texts
+  taken back were too small for the next (reallocations) and handing the
+  pool to `evaluate_rule` for each rule cost more than it saved;
+- an entry's marks kept in word order, so that a chain's run of them is
+  found by a search (`partition_point`, `binary_search`) rather than a
+  look at each: +0.6% to +2.1%, the runs being a few words long;
+- one summary (`ValueCache::summary`) for every chain none of whose
+  trigger bytes a variable's values hold together, shared by the chains
+  with the same strings and made of the values' own entries: the 1.8 KB
+  JSON POST −1.9%, every other fixture +0.2% to +1.3% (the added look at
+  each variable's values, and code moved out of `evaluate_rule`).
