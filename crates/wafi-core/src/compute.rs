@@ -50,7 +50,8 @@ impl Compute {
         GLOBAL.get_or_init(|| Compute::new(edge))
     }
 
-    fn new(edge: &crate::config::Edge) -> Self {
+    /// A pool of its own, from `edge`; the gateway uses [`Compute::global`].
+    pub(crate) fn new(edge: &crate::config::Edge) -> Self {
         let floor = if edge.compute_key_floor_bytes == 0 {
             1 << 20
         } else {
