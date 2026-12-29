@@ -36,13 +36,14 @@ Lessons from the 2026-12-29 run:
   timeout: the scenario took about 2 hours instead of 75 minutes. Those
   cases now run only in wafi-wsid (detect mode); websocket.sh excludes
   them for wafi-wsi and wafi-wsil.
-- **parallel.sh does not rebalance.** Rigs that finished early stood idle
-  while one rig still had five scenarios queued. The run was taken over by
-  hand: stop parallel.sh (its clean-up ends the groups), hold the rigs,
-  clear the partial output of unfinished scenarios, run the rest spread
-  over the rigs, then merge and score as parallel.sh does. Rigs must be
-  held right after parallel.sh releases them: rig-idle.sh deallocates a
-  released rig after 5 minutes.
+- **parallel.sh did not rebalance.** It dealt the scenarios out once, as
+  fixed groups: rigs that finished early stood idle while one rig still had
+  five scenarios queued behind the 2-hour WebSocket run. The run was taken
+  over by hand (stop parallel.sh, hold the rigs, clear the unfinished
+  scenarios' partial output, run the rest spread over the rigs, merge and
+  score). parallel.sh now keeps one queue that every rig takes from
+  (below); `DRY=1` replays this run's minutes on four rigs: 143 minutes
+  with the fixed groups, 112 with the queue, the WebSocket run's own length.
 
 ## Principles
 
@@ -196,9 +197,11 @@ scripts/bench/eval/all.sh soak                    # the one-hour soak, wafi and 
 scripts/bench/eval/all.sh gotestwaf evasion       # some scenarios
 PLAIN="wafi nginx" WAF="wafi-waf nginx-waf" scripts/bench/eval/all.sh slo
 python3 scripts/bench/eval/report.py "$OUT"       # the scorecard again
-scripts/bench/eval/parallel.sh target/release/wafi-gateway   # everything but the soak on six leased rigs at once (about 1 hour)
+scripts/bench/eval/parallel.sh target/release/wafi-gateway   # everything but the soak on six leased rigs at once (about 2 hours: the WebSocket run)
 NRIGS=2 scripts/bench/eval/parallel.sh <bin> h2spec tls      # some scenarios on two rigs
 RIGS="4 5" scripts/bench/eval/parallel.sh <bin> h2spec tls   # on rigs already held
+DRY=1 NRIGS=4 scripts/bench/eval/parallel.sh -               # the schedule only, no rig touched
+DRY=1 NRIGS=4 DRY_ACTUAL=<run> scripts/bench/eval/parallel.sh -   # ... with a run's real minutes
 ```
 
 The rigs are a shared pool: `parallel.sh` leases `NRIGS` (6) with
@@ -206,15 +209,33 @@ The rigs are a shared pool: `parallel.sh` leases `NRIGS` (6) with
 them when it ends, however it ends (`RIGS` instead names rigs the caller
 already holds). It makes every rig ready (starts it, installs the
 binary and the scripts, checks the slow upstream, a free :443 and the
-binary's hash; a rig that fails is left out), runs one calibration on each
-(nginx, HTTP/1.1, GET /1k, 256 connections; `calib.jsonl`), deals the
-scenarios out longest first to the least-loaded rig, runs each group with
-`all.sh` into `$OUT/rig<n>`, merges them into `$OUT` and writes one
-scorecard. A scenario runs all its engines on one rig, so each table
-compares like with like; the scorecard's "Rigs" section lists each rig's
-CPU, calibration and scenarios (`groups.json`), so numbers from different
-tables can be weighed against the rigs' spread. `STOP=1` deallocates the
-rigs at the end.
+binary's hash; a rig that fails is left out) and runs one calibration on
+each (nginx, HTTP/1.1, GET /1k, 256 connections; `calib.jsonl`).
+
+The scenarios then go on one queue, longest first: each rig takes the next
+one whenever it finishes one (`all.sh <scenario>` into `$OUT/rig<n>`), so
+a scenario that runs long holds up only its own rig. A scenario runs all
+its engines on one rig, so each table compares like with like. A rig found
+unreachable before a scenario puts it back and takes no more; a rig with
+two failed scenarios in a row takes no more. Interrupting `parallel.sh`
+ends every running scenario's process group; `$OUT/.queue` then holds the
+scenarios no rig took.
+
+At the end it merges the rigs' files into `$OUT` and writes one scorecard.
+`groups.json` names the rig each scenario ran on, and the scorecard's
+"Rigs" section lists each rig's CPU, calibration and scenarios, so numbers
+from different tables can be weighed against the rigs' spread.
+`durations.jsonl` records each scenario's rig, start, end and minutes.
+The built-in `DURATIONS` only order the queue; `DURATIONS_FROM=<run>`
+orders it by an earlier run's minutes instead, and the run prints its own
+in the table's syntax. `STOP=1` deallocates the rigs at the end.
+
+`DRY=1` touches no rig: it prints the queue's schedule on `NRIGS` (or
+`RIGS`) rigs and, for comparison, the fixed groups parallel.sh used before
+2026-12-29, each against the lower bound (the longest scenario, or the
+rig-minutes shared evenly). `DRY_ACTUAL=<run or durations.jsonl>` gives
+the scenarios other minutes than the ones the schedule was made from, as a
+run that does not go to plan.
 
 | Scenario | Script | Status |
 | --- | --- | --- |

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # The evaluation on several rigs at once (docs/evaluation.md): the scenarios
-# in groups, one group a rig, every group at the same time, then one
-# scorecard over all of them.
+# on one shared queue that every rig takes from, then one scorecard over all
+# of them.
 #
-#   [NRIGS=6 | RIGS="n ..."] [OUT=dir] parallel.sh <wafi-gateway binary> [scenario...]
+#   [NRIGS=6 | RIGS="n ..."] [OUT=dir] [DURATIONS_FROM=run] parallel.sh <wafi-gateway binary> [scenario...]
+#   DRY=1 [NRIGS=6 | RIGS="n ..."] [DRY_ACTUAL=run] parallel.sh - [scenario...]
 #
 # Fairness: a scenario runs every engine on ONE rig (rigs on the same VM
 # size differ by up to about 20%), so its rows compare like with like; only
@@ -21,32 +22,105 @@
 #      installs the binary and the current scripts (proxy, backend, client),
 #      then the backend's slow upstream, a free :443 and the binary's hash
 #      are checked. A rig that cannot be made ready is left out.
-#   2. The scenarios (all of all.sh's but the soak, by default) are dealt
-#      out longest first, each to the rig with the least work so far, from
-#      the durations seen in earlier runs (DURATIONS below, minutes).
-#   3. Each rig runs its group with all.sh into $OUT/rig<n>; then every
-#      group's files are merged into $OUT (each scenario's from its own rig),
-#      with groups.json (scenario -> rig), calib.jsonl and status.jsonl, and
-#      report.py writes $OUT/scorecard.md.
+#   2. The scenarios (all of all.sh's but the soak, by default) go on one
+#      queue, longest first by DURATIONS (minutes, below). Each rig takes the
+#      next scenario whenever it finishes one (all.sh <scenario> into
+#      $OUT/rig<n>), so a scenario that runs long holds up only its own rig
+#      (2026-12-29: scenarios dealt out once as fixed groups left two rigs
+#      idle for half an hour while a third had five queued behind a 2-hour
+#      WebSocket run). A rig that is unreachable before a scenario puts it
+#      back and takes no more; one with two failed scenarios in a row takes
+#      no more.
+#   3. Every rig's files are merged into $OUT (each scenario's from the rig
+#      it ran on), with groups.json (scenario -> rig it ran on),
+#      durations.jsonl (each scenario's rig, start, end and minutes),
+#      calib.jsonl and status.jsonl, and report.py writes $OUT/scorecard.md.
+# DURATIONS_FROM=<run dir or durations.jsonl> takes the queue's order from
+# the minutes an earlier run recorded. DRY=1 touches no rig: it prints the
+# queue's schedule on NRIGS (or RIGS) rigs against the old fixed groups,
+# with the scenarios taking DRY_ACTUAL's minutes (a run dir or
+# durations.jsonl; DURATIONS by default), and the lower bound.
 # STOP=1 deallocates every rig at the end (leased rigs are otherwise left to
 # the pool, which deallocates idle ones). PLAIN and WAF are passed to all.sh.
 set -uo pipefail
 EVAL=$(cd "$(dirname "$0")" && pwd)
 PROXIES_DIR=$(cd "$EVAL/../proxies" && pwd)
 BIN=${1:?usage: parallel.sh <wafi-gateway binary> [scenario...]}; shift
-[ -x "$BIN" ] || { echo "not an executable: $BIN" >&2; exit 2; }
+[ -n "${DRY:-}" ] || [ -x "$BIN" ] || { echo "not an executable: $BIN" >&2; exit 2; }
 SCENARIOS=("$@")
 [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo h2mix scale hol conns resume verdicts blazehttp gotestwaf tuned
   paranoia evasion datasets waffled wafbypass mutation h2spec tls smuggle exhaust backend ops ruleupdate llm websocket h3spec smuggler slowhttp)
+for s in "${SCENARIOS[@]}"; do [[ "$s" =~ ^[a-z0-9]+$ ]] || { echo "invalid scenario: $s" >&2; exit 2; }; done
+
+# Minutes each scenario took on one rig, every engine (the run of
+# 2026-12-29; garden and guardsets 2026-12-28). Only their order matters to
+# the queue: an estimate that is off delays nothing but the rig that runs it.
+declare -A DURATIONS=([slo]=31 [h2mix]=28 [scale]=10 [hol]=6 [conns]=10 [resume]=7 [verdicts]=1
+  [blazehttp]=37 [gotestwaf]=1 [paranoia]=4 [evasion]=5 [h2spec]=3 [tls]=4 [smuggle]=4
+  [exhaust]=27 [backend]=12 [ops]=10 [ruleupdate]=1 [llm]=3 [tuned]=7 [datasets]=50 [waffled]=2 [wafbypass]=9 [mutation]=17
+  [websocket]=112 [h3spec]=3 [smuggler]=3 [slowhttp]=19 [garden]=45 [guardsets]=40)
+# Minutes recorded by an earlier run (durations.jsonl), by scenario.
+minutes_from() { # run dir or file -> "scenario minutes" lines
+  local f=$1
+  [ -d "$f" ] && f=$f/durations.jsonl
+  [ -f "$f" ] || { echo "no durations at $1" >&2; exit 2; }
+  jq -r 'select(.minutes != null and (.scenario | test("^[a-z0-9]+$"))) | "\(.scenario) \(.minutes | ceil)"' "$f"
+}
+if [ -n "${DURATIONS_FROM:-}" ]; then
+  while read -r s m; do DURATIONS[$s]=$m; done < <(minutes_from "$DURATIONS_FROM")
+fi
+# The queue: longest first.
+mapfile -t QUEUED < <(for s in "${SCENARIOS[@]}"; do echo "${DURATIONS[$s]:-10} $s"; done | sort -k1,1rn -s | cut -d' ' -f2)
+
+if [ -n "${DRY:-}" ]; then
+  if [ -n "${RIGS:-}" ]; then read -r -a RIGS <<< "$RIGS"; else mapfile -t RIGS < <(seq "${NRIGS:-6}"); fi
+  declare -A ACTUAL
+  for s in "${SCENARIOS[@]}"; do ACTUAL[$s]=${DURATIONS[$s]:-10}; done
+  if [ -n "${DRY_ACTUAL:-}" ]; then
+    while read -r s m; do [ -n "${ACTUAL[$s]:-}" ] && ACTUAL[$s]=$m; done < <(minutes_from "$DRY_ACTUAL")
+  fi
+  total=0 longest=0
+  for s in "${SCENARIOS[@]}"; do total=$((total + ACTUAL[$s])); [ "${ACTUAL[$s]}" -gt "$longest" ] && longest=${ACTUAL[$s]}; done
+  bound=$(( (total + ${#RIGS[@]} - 1) / ${#RIGS[@]} )); [ "$longest" -gt "$bound" ] && bound=$longest
+  echo "${#SCENARIOS[@]} scenarios, $total rig-minutes on ${#RIGS[@]} rigs; lower bound $bound min (the longest $longest, the even share $(( (total + ${#RIGS[@]} - 1) / ${#RIGS[@]} )))"
+  # The queue: the rig free first takes the next scenario.
+  declare -A FREE PLAN LOAD GROUP
+  for r in "${RIGS[@]}"; do FREE[$r]=0 PLAN[$r]='' LOAD[$r]=0 GROUP[$r]=''; done
+  for s in "${QUEUED[@]}"; do
+    best=
+    for r in "${RIGS[@]}"; do if [ -z "$best" ] || [ "${FREE[$r]}" -lt "${FREE[$best]}" ]; then best=$r; fi; done
+    PLAN[$best]="${PLAN[$best]} $s(${FREE[$best]}-$((FREE[$best] + ACTUAL[$s])))"
+    FREE[$best]=$((FREE[$best] + ACTUAL[$s]))
+  done
+  end=0
+  for r in "${RIGS[@]}"; do [ "${FREE[$r]}" -gt "$end" ] && end=${FREE[$r]}; done
+  echo "queue: done after $end min ($(( (100 * end + bound / 2) / bound - 100 ))% over the bound)"
+  for r in "${RIGS[@]}"; do echo "  rig $r ends at ${FREE[$r]}:${PLAN[$r]}"; done
+  # The fixed groups parallel.sh used before: dealt once by DURATIONS.
+  for s in "${QUEUED[@]}"; do
+    best=
+    for r in "${RIGS[@]}"; do if [ -z "$best" ] || [ "${LOAD[$r]}" -lt "${LOAD[$best]}" ]; then best=$r; fi; done
+    LOAD[$best]=$((LOAD[$best] + ${DURATIONS[$s]:-10})) GROUP[$best]="${GROUP[$best]} $s" FREE[$best]=0
+  done
+  for r in "${RIGS[@]}"; do FREE[$r]=0; for s in ${GROUP[$r]}; do FREE[$r]=$((FREE[$r] + ACTUAL[$s])); done; done
+  end=0
+  for r in "${RIGS[@]}"; do [ "${FREE[$r]}" -gt "$end" ] && end=${FREE[$r]}; done
+  echo "fixed groups (before): done after $end min ($(( (100 * end + bound / 2) / bound - 100 ))% over the bound)"
+  for r in "${RIGS[@]}"; do echo "  rig $r ends at ${FREE[$r]}:${GROUP[$r]}"; done
+  exit 0
+fi
+
 OUT=${OUT:-$HOME/wafi-work/reports/eval/parallel-$(date -u +%Y%m%d-%H%M)}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 LEASE=${LEASE:-$(cd "$EVAL/../../ci" && pwd)/rig-lease.sh} LEASE_OWNER=${LEASE_OWNER:-eval-parallel-$$}
-LEASED=() JOBS=()
+LEASED=() JOBS=() WORKERS=()
 # Waits for this step's jobs only (a bare wait would wait for the renewer).
 wait_jobs() { [ ${#JOBS[@]} -eq 0 ] || wait "${JOBS[@]}"; JOBS=(); }
 release_all() {
-  # The rig groups' process groups (step 3), if any still run.
+  # The rigs' queue runners first (so none takes another scenario), then the
+  # process group of the scenario each one runs (step 2), if any still run.
+  [ ${#WORKERS[@]} -eq 0 ] || kill "${WORKERS[@]}" 2> /dev/null
   for f in "$OUT"/.pgid-*; do [ -f "$f" ] && kill -- "-$(cat "$f")" 2> /dev/null; rm -f "$f"; done
   [ -n "${RENEWER:-}" ] && kill "$RENEWER" 2> /dev/null
   for r in "${LEASED[@]}"; do "$LEASE" release "$r" "$LEASE_OWNER"; done
@@ -66,12 +140,6 @@ else
   RENEWER=$!
 fi
 for r in "${RIGS[@]}"; do [[ "$r" =~ ^[0-9]+$ ]] || { echo "invalid rig: $r" >&2; exit 2; }; done
-
-# Minutes each scenario took on one rig, every engine (runs of 2026-12-27/28).
-declare -A DURATIONS=([slo]=32 [h2mix]=40 [scale]=10 [hol]=6 [conns]=22 [resume]=8 [verdicts]=6
-  [blazehttp]=45 [gotestwaf]=15 [paranoia]=12 [evasion]=12 [h2spec]=3 [tls]=5 [smuggle]=3
-  [exhaust]=27 [backend]=13 [ops]=10 [ruleupdate]=3 [llm]=4 [tuned]=30 [datasets]=25 [waffled]=10 [wafbypass]=15 [mutation]=25
-  [websocket]=80 [h3spec]=6 [smuggler]=25 [slowhttp]=25 [garden]=45 [guardsets]=40)
 
 # 1. Rigs ready.
 SHA=$(sha256sum "$BIN" | cut -c1-64)
@@ -124,32 +192,60 @@ wait_jobs
 cat "$OUT"/.calib-* > "$OUT/calib.jsonl"; rm -f "$OUT"/.calib-*
 cat "$OUT/calib.jsonl"
 
-# 2. Groups: longest scenario first, to the least loaded rig.
-declare -A LOAD GROUP
-for r in "${UP[@]}"; do LOAD[$r]=0 GROUP[$r]=; done
-while read -r _ s; do
-  best=
-  for r in "${UP[@]}"; do
-    if [ -z "$best" ] || [ "${LOAD[$r]}" -lt "${LOAD[$best]}" ]; then best=$r; fi
+# 2. The queue: each rig takes the next scenario when it finishes one.
+QUEUE=$OUT/.queue
+printf '%s\n' "${QUEUED[@]}" > "$QUEUE"
+echo "queue (longest first): ${QUEUED[*]}"
+# One line off the queue's head (none when it is empty), or one put back.
+next_scenario() {
+  local s
+  { flock -x 9; s=$(head -n 1 "$QUEUE"); [ -z "$s" ] || sed -i 1d "$QUEUE"; } 9> "$QUEUE.lock"
+  [ -n "$s" ] && echo "$s"
+}
+put_back() {
+  { flock -x 9; { echo "$1"; cat "$QUEUE"; } > "$QUEUE.new" && mv "$QUEUE.new" "$QUEUE"; } 9> "$QUEUE.lock"
+}
+run_rig() { # rig: scenarios off the queue until it is empty
+  local r=$1 s t0 t1 code st fails=0
+  while s=$(next_scenario); do
+    if ! ssh -n -o ConnectTimeout=5 -o BatchMode=yes "azureuser@10.0.0.${r}0" true 2> /dev/null; then
+      put_back "$s"
+      echo "rig $r unreachable: $s put back, the rig takes no more $(date -u +%T)"
+      return 1
+    fi
+    echo "rig $r: $s $(date -u +%T)"
+    t0=$(date +%s)
+    # Each scenario in a process group of its own (setsid), recorded, so
+    # that however this run ends the scenario ends with it: killing all.sh
+    # alone left its scenario scripts running.
+    # shellcheck disable=SC2097,SC2098 # RIG and OUT are for all.sh; the pgid file is this run's
+    RIG=$r OUT="$OUT/rig$r" bash -c 'echo $$ > "$1"; shift; exec setsid "$@"' _ "$OUT/.pgid-$r" "$EVAL/all.sh" "$s" \
+      >> "$OUT/rig$r.log" 2>&1
+    code=$?
+    rm -f "$OUT/.pgid-$r"
+    t1=$(date +%s)
+    st=$(jq -r --arg s "$s" 'select(.scenario == $s) | .status' "$OUT/rig$r/status.jsonl" 2> /dev/null | tail -1)
+    jq -cn --arg s "$s" --argjson rig "$r" --argjson t0 "$t0" --argjson t1 "$t1" --argjson code "$code" --arg st "${st:-failed}" \
+      '{scenario: $s, rig: $rig, start: ($t0 | todate), end: ($t1 | todate), minutes: ((($t1 - $t0) / 6 | round) / 10),
+        exit: $code, status: $st}' >> "$OUT/durations.jsonl"
+    echo "rig $r: $s ${st:-failed} after $(( (t1 - t0 + 30) / 60 )) min"
+    if [ "${st:-failed}" = failed ]; then
+      fails=$((fails + 1))
+      [ "$fails" -lt 2 ] || { echo "rig $r: two scenarios failed in a row, it takes no more"; return 1; }
+    else
+      fails=0
+    fi
   done
-  LOAD[$best]=$(( ${LOAD[$best]} + ${DURATIONS[$s]:-10} ))
-  GROUP[$best]="${GROUP[$best]} $s"
-done < <(for s in "${SCENARIOS[@]}"; do echo "${DURATIONS[$s]:-10} $s"; done | sort -rn)
-for r in "${UP[@]}"; do echo "rig $r (about ${LOAD[$r]} min):${GROUP[$r]}"; done
+}
 
-# 3. Every group at once, then the merge and one scorecard.
 echo "== running $(date -u +%T)"
 for r in "${UP[@]}"; do
-  [ -n "${GROUP[$r]}" ] || continue
-  # shellcheck disable=SC2086
-  # Each group in a process group of its own (setsid), recorded, so that
-  # however this run ends its scenarios end with it: killing all.sh alone
-  # left its scenario scripts running.
-  ( RIG=$r OUT="$OUT/rig$r" bash -c 'echo $$ > "$1"; shift; exec setsid "$@"' _ "$OUT/.pgid-$r" "$EVAL/all.sh" ${GROUP[$r]} \
-      > "$OUT/rig$r.log" 2>&1; echo "rig $r done (exit $?) $(date -u +%T)" ) &
-  JOBS+=($!)
+  run_rig "$r" &
+  WORKERS+=($!)
 done
-wait_jobs
+wait "${WORKERS[@]}"
+WORKERS=()
+echo "== queue done $(date -u +%T)"
 for r in "${UP[@]}"; do
   d=$OUT/rig$r
   [ -d "$d" ] || continue
@@ -165,9 +261,16 @@ for r in "${UP[@]}"; do
     esac
   done
 done
-named=()
-for r in "${UP[@]}"; do for s in ${GROUP[$r]}; do named+=(--argjson "$s" "$r"); done; done
-jq -n '$ARGS.named' "${named[@]}" > "$OUT/groups.json"
+# Scenarios no rig took (every rig stopped taking): failed, not run.
+while read -r s; do
+  [ -n "$s" ] && jq -cn --arg s "$s" '{scenario: $s, exit: null, results_added: 0, status: "failed", log: "not run: no rig took it"}' \
+    | tee -a "$OUT/status.jsonl"
+done < "$QUEUE"
+rm -f "$QUEUE" "$QUEUE.lock"
+# The rig each scenario ran on (its last attempt).
+jq -s 'map({(.scenario): .rig}) | add // {}' "$OUT/durations.jsonl" > "$OUT/groups.json" 2> /dev/null || echo '{}' > "$OUT/groups.json"
+echo "minutes this run (DURATIONS_FROM=$OUT for the next run's order):"
+jq -rs 'map("[\(.scenario)]=\(.minutes | ceil)") | join(" ")' "$OUT/durations.jsonl" 2> /dev/null
 python3 -I "$EVAL/report.py" "$OUT" > "$OUT/scorecard.md"
 echo "scorecard: $OUT/scorecard.md"
 if [ "${STOP:-}" = 1 ]; then
