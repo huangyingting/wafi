@@ -168,6 +168,47 @@ impl HeaderValue {
     }
 }
 
+/// Bytes every one of which may stand in a header value, checked once in
+/// one pass: values cut from it need no check of their own. A parser's
+/// fields, their values packed together, become values for the price of
+/// one scan rather than one call each.
+#[derive(Clone)]
+pub struct HeaderValueBlock {
+    bytes: Bytes,
+}
+
+impl HeaderValueBlock {
+    /// The block, if every byte is text or opaque (as `from_bytes`).
+    pub fn new(bytes: Bytes) -> Result<HeaderValueBlock, InvalidHeaderValue> {
+        if !all(&bytes, is_value_byte) {
+            return Err(InvalidHeaderValue::new());
+        }
+        Ok(HeaderValueBlock { bytes })
+    }
+
+    /// The value at `range` of the block, shared, not copied.
+    ///
+    /// # Panics
+    ///
+    /// If `range` is not within the block.
+    #[inline]
+    pub fn value(&self, range: std::ops::Range<usize>) -> HeaderValue {
+        HeaderValue::unchecked(self.bytes.slice(range))
+    }
+
+    /// The block's length.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether the block is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
 impl InvalidHeaderValue {
     const fn new() -> InvalidHeaderValue {
         InvalidHeaderValue { _priv: () }

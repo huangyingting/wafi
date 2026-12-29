@@ -878,3 +878,64 @@ pay, because the premise was wrong:
   and table and is untested.
 - With steering, NET_RX softirq runs rose about 20% (smaller NAPI
   batches), offsetting any locality gain.
+
+## 25. Proxied header maps from parsed fields (2026-12-29)
+
+Every proxied request turned its parsed header block into a `HeaderMap`
+twice: the request's (`ParsedHeaders::to_header_map`, 3,777 instructions
+for 5 fields) and the upstream response's (`to_header_map_stripped`,
+4,038 for nginx's 8 fields, 7 kept): about 7.8k of 56.7k instructions
+for a plain proxied request (`alloc_per_request`, `UPSTREAM=nginx`). Per
+response field the cost was an `append` (~152: a scan of the names so far
+and a push out of line), `HeaderName::from_bytes` for the names
+`KnownHeader` does not tag (~120: `server`, `last-modified`, `etag`,
+`accept-ranges`), and a value check per field although the parser had
+checked every byte already.
+
+What changed (`wafi-http-types` `header/`, `wafi-http` `headers.rs`):
+- **`HeaderMapBuilder`:** builds a map field by field as `append` does,
+  but whether a standard name is present is a bit of a `u128`, a custom
+  name is looked up only once one is present, and below the size that
+  keeps an index a new name is pushed in place. 106 instructions an
+  append at first (the push out of line was 60 of them), then less.
+- **`HeaderValueBlock`:** the kept values are packed into one buffer,
+  checked in one pass, and cut into values with no check of their own.
+  Safe by construction: only a block whose every byte passed can be cut.
+- **Standard names in any case without a folded copy:** see
+  component-results.md (`HeaderName::from_bytes` 14 names: 3,012 →
+  2,489; never-repeated custom names 5,194 → 4,962; `http` 3,019 and
+  5,265). Lookups by text use it too (8 lookups 1,263 → 1,032).
+
+Instructions per request (callgrind, build VM, median of three, against
+`4bac125`; allocations unchanged: 17 plain, 15 tls, 56 h2):
+
+| Mode | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| plain | 56,705 | 54,446 | −2,259 (−4.0%) |
+| tls | 63,878 | 63,513 | noisy (±1k between runs) |
+| h2 | 90,872 | 88,530 | noisy (±1k between runs) |
+
+tls and h2 runs vary by about 1k between identical binaries, so their
+deterministic part is read per function: `to_header_map_stripped` 4,038 →
+2,816 instructions a call in every mode, `to_header_map` 3,777 → 2,751
+(plain) and 3,729 → 2,566 (tls). The `tools/compare` case "a response's
+7 parsed fields into a map" takes 2,315 instructions against `http`'s
+4,558 (append + `from_maybe_shared` per value).
+
+What is left in the 2.8k of a response map: the three passes over the
+kept fields (count, pack, build: ~150), `Bytes` (the promotion that
+allocates the shared header on the first slice, and a reference count
+per value: ~300), three allocations (the packed values, that shared
+header, the entries), and `KnownHeader::to_header_name` (~23 a field,
+out of line).
+
+Not done: keeping the upstream block and applying the gateway's edits
+(HSTS, nosniff, site header rules, compression) as an overlay,
+materialising a map only when something reads it. Every response is
+edited (security headers are inserted on every one) and read by the WAF's
+response phases where enabled, and the response type's `headers` is a
+`HeaderMap` through `wafi-core` and the three server writers, so the
+overlay would be a second header representation behind the whole
+`HeaderMap` API (or a lazy mode inside it, materialising on every
+method) plus raw-block writers in `server/h1.rs`, `h2.rs` and `h3.rs`.
+The ceiling is the 2.8k left above, about 5% of a plain request.

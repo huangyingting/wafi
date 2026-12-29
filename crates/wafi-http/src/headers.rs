@@ -354,39 +354,45 @@ impl ParsedHeaders {
             .filter(move |h| h.known == known)
     }
 
-    /// The bytes every header value lies in, copied once: each value is
-    /// then a shared slice of them rather than an allocation of its own
-    /// (`HeaderValue::from_bytes` copies; `from_maybe_shared` with `Bytes`
-    /// does not, and validates the same).
-    fn values_block(&self, buf: &[u8]) -> (bytes::Bytes, usize) {
-        let start = self
-            .headers
-            .iter()
-            .map(|h| h.val_off as usize)
-            .min()
-            .unwrap_or(0);
-        let end = self
-            .headers
-            .iter()
-            .map(|h| h.val_off as usize + h.val_len as usize)
-            .max()
-            .unwrap_or(0);
-        (
-            bytes::Bytes::copy_from_slice(&buf[start..end.max(start)]),
-            start,
-        )
-    }
-
-    fn shared_value(
-        block: &bytes::Bytes,
-        base: usize,
-        h: &RawHeader,
-    ) -> Result<wafi_http_types::header::HeaderValue, wafi_http_types::header::InvalidHeaderValue>
+    /// A map of `kept` (a subset of these headers, in order), with room
+    /// for `headroom` more names. The kept values are packed into one
+    /// buffer, so each value is a shared slice of it rather than an
+    /// allocation of its own, and only kept bytes are retained (a stripped
+    /// header's padding is not); the buffer is checked once, the values
+    /// not again one by one. Standard names come from the parse-time tag
+    /// or the standard-name table, and a name is found present by a bit
+    /// (`HeaderMapBuilder`), not a scan of the map.
+    fn map_of<'a, I>(
+        buf: &[u8],
+        kept: I,
+        headroom: usize,
+    ) -> Result<wafi_http_types::HeaderMap, wafi_http_types::Error>
+    where
+        I: Iterator<Item = &'a RawHeader> + Clone,
     {
-        let start = h.val_off as usize - base;
-        wafi_http_types::header::HeaderValue::from_maybe_shared(
-            block.slice(start..start + h.val_len as usize),
-        )
+        use wafi_http_types::header::{HeaderMapBuilder, HeaderName, HeaderValueBlock};
+        let (mut count, mut bytes) = (0usize, 0usize);
+        for h in kept.clone() {
+            count += 1;
+            bytes += h.val_len as usize;
+        }
+        let mut packed = Vec::with_capacity(bytes);
+        for h in kept.clone() {
+            packed.extend_from_slice(h.value(buf));
+        }
+        let block = HeaderValueBlock::new(bytes::Bytes::from(packed))?;
+        let mut map = HeaderMapBuilder::with_capacity(count.saturating_add(headroom).max(12));
+        let mut off = 0usize;
+        for h in kept {
+            let name = match h.known.to_header_name() {
+                Some(n) => n,
+                None => HeaderName::from_bytes(h.name(buf))?,
+            };
+            let end = off + h.val_len as usize;
+            map.append(name, block.value(off..end))?;
+            off = end;
+        }
+        Ok(map.finish())
     }
 
     /// Convert parsed wire headers into an `wafi_http_types::HeaderMap` (used at the
@@ -397,17 +403,7 @@ impl ParsedHeaders {
     ) -> Result<wafi_http_types::HeaderMap, wafi_http_types::Error> {
         // Pre-size past the 16-slot threshold so downstream `X-Forwarded-*`
         // insertions never trigger the `HeaderMap` 4->8->16->32 resize cascade.
-        let mut map =
-            wafi_http_types::HeaderMap::with_capacity(self.headers.len().saturating_add(6).max(12));
-        let (block, base) = self.values_block(buf);
-        for h in &self.headers {
-            let name = match h.known.to_header_name() {
-                Some(n) => n,
-                None => wafi_http_types::header::HeaderName::from_bytes(h.name(buf))?,
-            };
-            map.append(name, Self::shared_value(&block, base, h)?);
-        }
-        Ok(map)
+        Self::map_of(buf, self.headers.iter(), 6)
     }
 
     /// Convert parsed wire headers into an `wafi_http_types::HeaderMap`, omitting RFC 9110
@@ -451,36 +447,8 @@ impl ParsedHeaders {
                 (!h.known.is_hop_by_hop() && nominated.as_ref().is_none_or(|n| !n[i])).then_some(h)
             })
         };
-        let (mut kept, mut kept_bytes) = (0usize, 0usize);
-        for h in kept_headers() {
-            kept += 1;
-            kept_bytes += h.val_len as usize;
-        }
-
-        // Pack only the kept values contiguously into one `Bytes` buffer so
-        // stripped hop-by-hop and `Connection`-nominated headers (which may
-        // carry tens of KiB of padding) are never retained by surviving slices.
-        let mut packed = Vec::with_capacity(kept_bytes);
-        for h in kept_headers() {
-            packed.extend_from_slice(h.value(buf));
-        }
-        let block = bytes::Bytes::from(packed);
-
         // Leave headroom for gateway response security headers without resizing.
-        let mut map = wafi_http_types::HeaderMap::with_capacity(kept.saturating_add(4).max(12));
-        let mut off = 0usize;
-        for h in kept_headers() {
-            let name = match h.known.to_header_name() {
-                Some(n) => n,
-                None => wafi_http_types::header::HeaderName::from_bytes(h.name(buf))?,
-            };
-            let end = off + h.val_len as usize;
-            let val =
-                wafi_http_types::header::HeaderValue::from_maybe_shared(block.slice(off..end))?;
-            off = end;
-            map.append(name, val);
-        }
-        Ok(map)
+        Self::map_of(buf, kept_headers(), 4)
     }
 }
 

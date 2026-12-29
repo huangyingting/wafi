@@ -74,6 +74,26 @@ fuzz_target!(|data: &[u8]| {
                     "kept field lost its value"
                 );
             }
+            // The same map as plain `append`s of each kept field make (the
+            // builder's bit-set lookup and the one-pass value check change
+            // nothing), every name spelled as on the wire, lowercased.
+            let mut reference = wafi_http_types::HeaderMap::new();
+            for h in &kept {
+                reference.append(
+                    wafi_http_types::header::HeaderName::from_bytes(h.name(data)).unwrap(),
+                    wafi_http_types::header::HeaderValue::from_bytes(h.value(data)).unwrap(),
+                );
+            }
+            assert!(stripped.iter().eq(reference.iter()), "builder differs from append");
+            for (name, _) in stripped.iter().chain(full.iter()) {
+                assert!(
+                    headers
+                        .as_slice()
+                        .iter()
+                        .any(|h| h.name(data).to_ascii_lowercase() == name.as_str().as_bytes()),
+                    "name not spelled as on the wire"
+                );
+            }
 
             let mut prefix_headers = ParsedHeaders::with_capacity(32);
             for &cut in &[

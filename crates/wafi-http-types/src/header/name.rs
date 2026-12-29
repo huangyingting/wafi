@@ -98,6 +98,15 @@ impl HeaderName {
         }
     }
 
+    /// The standard name of this index.
+    #[inline]
+    fn from_index(index: u8) -> HeaderName {
+        HeaderName {
+            text: Text::Static(standard::name_at(index)),
+            tag: index,
+        }
+    }
+
     /// The standard name's index, or `CUSTOM`.
     #[inline]
     pub(super) fn tag(&self) -> u8 {
@@ -115,6 +124,16 @@ impl HeaderName {
     }
 
     fn parse<const FOLD: bool>(src: &[u8]) -> Result<HeaderName, InvalidHeaderName> {
+        // A standard name is found in any case without a folded copy (its
+        // bytes are all allowed: no further check); `from_lowercase`
+        // refuses one with an uppercase letter.
+        if let Some(index) = standard::find_any_case(src) {
+            let name = HeaderName::from_index(index);
+            if !FOLD && name.as_str().as_bytes() != src {
+                return Err(InvalidHeaderName::new());
+            }
+            return Ok(name);
+        }
         // The folded copy goes to a stack buffer sized to the name: zeroing
         // it is the one cost `http`'s uninitialised scratch buffer avoids,
         // and most names fit in 16 bytes (every standard name in 40).
@@ -134,24 +153,19 @@ impl HeaderName {
     ) -> Result<HeaderName, InvalidHeaderName> {
         let mut buf = [0u8; N];
         let lower = &mut buf[..src.len()];
-        // Fold through the table (internal iteration, no checks), then
-        // test the result in bulk: a 0 is a byte not allowed.
-        lower
-            .iter_mut()
-            .zip(src)
-            .for_each(|(out, &b)| *out = TOKEN_LOWER[b as usize]);
+        // Fold through the table (internal iteration, no checks), noting
+        // in the same pass any 0: a byte not allowed.
+        let mut bad = false;
+        lower.iter_mut().zip(src).for_each(|(out, &b)| {
+            *out = TOKEN_LOWER[b as usize];
+            bad |= *out == 0;
+        });
         // Without folding, any change was an uppercase letter.
-        if !FOLD && *lower != *src {
+        if bad || (!FOLD && *lower != *src) {
             return Err(InvalidHeaderName::new());
         }
+        // Not a standard name (`parse` looked): a custom one.
         let lower = &*lower;
-        // A standard name holds only allowed bytes: no further check.
-        if let Some(std) = StandardHeader::from_lowercase(lower) {
-            return Ok(HeaderName::from_standard(std));
-        }
-        if lower.contains(&0) {
-            return Err(InvalidHeaderName::new());
-        }
         Ok(Self::custom_from_lower(lower))
     }
 
@@ -271,15 +285,9 @@ fn ascii(bytes: &[u8]) -> &str {
 
 /// The index of the standard header `text` (any case) names, if any:
 /// `None` for anything else, valid or not.
+#[inline]
 pub(super) fn standard_any_case(text: &[u8]) -> Option<u8> {
-    if text.is_empty() || text.len() > STACK {
-        return None;
-    }
-    let mut buf = [0u8; STACK];
-    for (out, &b) in buf.iter_mut().zip(text) {
-        *out = b.to_ascii_lowercase();
-    }
-    standard::find(&buf[..text.len()])
+    standard::find_any_case(text)
 }
 
 impl PartialEq for HeaderName {

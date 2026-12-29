@@ -269,12 +269,27 @@ instructions per iteration on the build VM, portable path
 | `Uri` absolute-form `https://host:port/path?q` | 902 / 551 | 913 / 562 |
 | `Uri` authority-form `host:port` | 423 / 259 | 535 / 371 |
 | `Uri` path + query + authority read | 29 | 29 |
-| `HeaderMap` build (14 request headers) | 7,169 | 8,355 |
-| 8 lookups / iterate / 7 response inserts / clone | 1,263 / 249 / 2,049 / 2,014 | 1,711 / 298 / 3,680 / 2,531 |
-| `HeaderName::from_bytes`, 14 names (10 standard) / 14 never-repeated | 3,012 / 5,194 | 3,019 / 5,265 |
+| `HeaderMap` build (14 request headers) | 7,104 | 8,350 |
+| 8 lookups / iterate / 7 response inserts / clone | 1,032 / 249 / 2,049 / 2,014 | 1,711 / 298 / 3,680 / 2,531 |
+| `HeaderName::from_bytes`, 14 names (10 standard) / 14 never-repeated | 2,489 / 4,962 | 3,019 / 5,265 |
+| A response's 7 parsed fields into a map (`HeaderMapBuilder`, one value check) | 2,315 | 4,558 |
 | `Method::from_bytes` | 283 | 315 |
 | `StatusCode::from_u16` + a digit of `as_str`, 500 codes | 7,507 | 7,507 |
 | `Request` / `Response` builder, 10 headers | 9,703 / 8,382 | 10,545 / 9,891 |
+
+Standard names, any case, without a folded copy (2026-12-29): an
+open-addressed table of the 81 names in 512 slots, keyed by length and
+first and last byte, and the one candidate compared a word at a time
+under a mask with 0x20 at its letters (`x | mask == name` admits a letter
+in either case and every other byte exactly). It serves `from_bytes`,
+`from_lowercase` and lookups by text; a custom name then is folded and
+checked in one pass with no second match. In 256 slots, clusters made
+`x-forwarded-for` probe 7 slots and never-repeated custom names lost to
+`http` by 14 instructions; 512 slots fixed both. Proxied header maps
+(`wafi-http` `to_header_map[_stripped]`) are built by `HeaderMapBuilder`
+(a name present is a bit of a `u128` for standard names, not a scan)
+from values packed into one `HeaderValueBlock`, checked once: see
+performance-tuning.md §25.
 
 Where the last losses came from, and what closed them (2026-12-28):
 - **Header names:** the folded copy went to a zeroed 64-byte stack buffer
