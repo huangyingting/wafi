@@ -803,3 +803,78 @@ smaller), rustls's connection state (`UnbufferedServerConnection`, 1,088 B
 inside the stream, its handshake joiner 640 B, the two AEAD contexts
 1,184 B, the traffic state 224 B) and the parsed-header scratch. rustls's
 own allocations need rustls changes.
+
+## 24. Measured, not adopted: conntrack NOTRACK and steering connections by CPU (2026-12-29)
+
+Plain proxying is 55–64% kernel time on the D4s_v5 rig (flame graphs of
+`be04323`, docs/flamegraphs). Two leads from those profiles were measured
+on rig 3 (`scripts/bench/proxies/run.sh plain wafi`, SECS=20), one binary,
+variants alternated, four rounds each (pin alone: two). Req/s, median of
+the rounds (range), and CPU a request, mean:
+
+| variant | HTTP/1.1 1 KiB | HTTP/1.1 16 KiB | new TLS conn. | HTTP/2 1 KiB |
+| --- | --- | --- | --- | --- |
+| base | 100.0k (92.1–101.3k), 40.7 µs | 60.8k (56.0–62.7k), 66.6 µs | 10,796 (10,256–10,831), 333 µs | 111.8k (96.8–116.9k), 36.7 µs |
+| NOTRACK listener (443) | 101.0k (100.1–101.1k), 39.6 µs | 61.8k (58.9–64.0k), 64.9 µs | 11,100 (10,328–11,305), 323 µs | 108.7k (103.0–116.0k), 36.7 µs |
+| NOTRACK listener + upstream | 102.1k (99.7–103.7k), 39.2 µs | 60.4k (58.7–63.8k), 65.8 µs | 10,809 (10,756–10,987), 329 µs | 112.9k (110.8–116.7k), 35.2 µs |
+| edge threads pinned | 98.3k, 40.6 µs | 57.7k, 69.4 µs | 10,586, 340 µs | 109.8k, 36.4 µs |
+| pinned + steered by CPU | 102.0k (94.5–103.7k), 39.8 µs | 59.9k (54.3–63.2k), 67.6 µs | 10,814 (10,461–11,175), 335 µs | 110.7k (105.7–113.7k), 36.3 µs |
+
+Every difference is inside the spread of the base runs (±4%, up to 15% on
+one HTTP/2 round), and the kernel share of the busy CPU stayed where it
+was (64%, 69%, 43%, 55%) in every variant.
+
+**conntrack.** On every Azure Ubuntu VM `nf_conntrack` is loaded and
+tracks every flow even without a firewall of ours: the Azure agent's
+`table ip security` OUTPUT rule (`ct state invalid,new drop` for
+168.63.129.16) uses it. The gateway VM's own nftables (infra/gateway)
+also admit replies by `ct state established`. `__nf_conntrack_find_get`
+and its kin are about 4% of the gateway's samples; all netfilter symbols
+about 6% (`profile.sh`, HTTP/1.1 1 KiB). A raw-table `notrack` for the
+listener's port cuts the conntrack symbols to 2.9% (the lookup itself
+halves: the upstream leg is still tracked), but the chain that says so
+costs as much: `nft_do_chain` rises from 0.6% to 1.7–1.8% (plus
+`nft_do_chain_inet` or `_ipv4` and `nft_meta_get_eval`), and the
+netfilter total went 5.98% → 6.48% (`inet` table) and 6.51% (`ip` table).
+nftables runs its rules as an interpreter of indirect calls, which the
+Ice Lake mitigations (`its_return_thunk`) make dear; the defrag hook
+(`ipv4_conntrack_defrag`, 0.45%) stays as long as conntrack is loaded.
+
+What NOTRACK would change for security, had it paid: the input chain
+admits 443/tcp and 51820/udp by port alone, so their admission would not
+change; it would drop the `ct state invalid` check for them (the TCP
+stack checks sequence numbers itself, RFC 5961), turn ICMP errors about
+them from `related` into plain ICMP (the 10/s limit), and keep a SYN flood
+from filling the conntrack table (though `early_drop` already evicts
+unassured entries). The upstream side cannot be untracked without
+admitting its replies by a stateless rule, which would let any packet
+with the upstream's source port reach local ports: not acceptable. XDP
+(`crates/wafi-core/src/xdp.rs`) runs before netfilter and is unaffected
+either way. Not shipped: no measurable gain. Removing conntrack would
+need it gone entirely (a stateless host firewall and the agent's rule
+off), which is a security trade, not a tuning.
+
+**Core affinity.** The D4s_v5's NIC (the mlx5 VF of accelerated
+networking; `hv_netvsc` `eth0` mirrors it) has 4 RX queues, the RSS
+indirection table spreads over all four, and completion IRQ *n* is on
+CPU *n*. The experiment pinned edge thread *i* to CPU *i* and attached a
+two-instruction classic BPF program to the `SO_REUSEPORT` group
+(`SO_ATTACH_REUSEPORT_CBPF`: `ld #cpu; ret a`, members in bind order), so
+that a connection is accepted by the thread of the CPU whose queue took
+its SYN; a unit test over loopback confirmed the steering. It did not
+pay, because the premise was wrong:
+- The edge threads barely move or sleep under load (15 CPU migrations in 8 s
+  and ~3,000 context switches a second at 100k req/s), and the machine took
+  about 170 function-call IPIs and 1.4 rescheduling IPIs a second
+  (`/proc/interrupts`, system-wide). `__wake_up_sync_key` under
+  `sock_def_readable` is epoll's wakeup on data arrival
+  (`ep_poll_callback`), paid on whatever CPU; its time shows under
+  `_raw_spin_unlock_irqrestore` because interrupts are re-enabled there.
+- Steering fixes only the client side. The upstream connection's packets
+  land on the RSS queue of its own 4-tuple, a random CPU, so half of a
+  proxied request's packets are still processed away from the thread.
+  Choosing the upstream source port so that the Toeplitz hash lands on
+  the thread's queue would close that half; it needs the NIC's RSS key
+  and table and is untested.
+- With steering, NET_RX softirq runs rose about 20% (smaller NAPI
+  batches), offsetting any locality gain.
