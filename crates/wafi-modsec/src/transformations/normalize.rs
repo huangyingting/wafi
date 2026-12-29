@@ -162,6 +162,25 @@ impl Transformation for RemoveWhitespace {
         Some(input_len)
     }
 
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        // ASCII stays ASCII with bytes taken out: written as it is.
+        if !input.is_ascii() {
+            return match self.transform(input) {
+                Cow::Owned(text) => {
+                    out.push_str(&text);
+                    true
+                }
+                Cow::Borrowed(_) => false,
+            };
+        }
+        out.extend(
+            input
+                .chars()
+                .filter(|&c| !is_ascii_whitespace_char(c as u8)),
+        );
+        out.len() != input.len()
+    }
+
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         if self.leaves_unchanged(input) {
             return Cow::Borrowed(input);
@@ -880,6 +899,14 @@ impl Transformation for CmdLine {
     /// `in (set)` has become `in(set)`.
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let mut result = String::with_capacity(input.len());
+        match self.transform_into(input, &mut result) {
+            true => Cow::Owned(result),
+            false => Cow::Borrowed(input),
+        }
+    }
+
+    fn transform_into(&self, input: &str, result: &mut String) -> bool {
+        result.reserve(input.len());
         // Whether the last character written was a space we introduced, and so
         // may still be removed by a following `/` or `(`.
         let mut pending_space = false;
@@ -919,11 +946,7 @@ impl Transformation for CmdLine {
             }
         }
 
-        if result == input {
-            Cow::Borrowed(input)
-        } else {
-            Cow::Owned(result)
-        }
+        result != input
     }
 
     // The four steps of `transform`, as a test for ASCII text that none of

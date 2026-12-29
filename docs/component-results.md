@@ -343,7 +343,7 @@ hashed (address, length, chain), three or four times per rule and value
   profile holds none of them is left as it is by the whole chain, known
   without running it, and while a value is unchanged its profile goes on
   ruling out the transformations after the first that ran
-  (`TransformationPipeline::apply_profiled`).
+  (`TransformationPipeline::apply_profiled_into`).
 
 Instructions per transaction (callgrind, `crs_transaction` bench with
 `CRS_TX_ITERS`, CRS 4.32 as the gateway loads it with a site's preset,
@@ -388,7 +388,15 @@ made 297, of which the records of the rules a site's preset prepared made
   comparison, `@rx ^.*$`) keeps one text for both (`record::Portion`); a
   `setvar` name a macro made (`tx.header_name_920450_%{tx.0}`, a header at
   a time) goes to TX as it is instead of being copied; the shared records'
-  list is sized once.
+  list is sized once;
+- then a chain writes what it makes of a value into two buffers the value
+  cache keeps from value to value
+  (`TransformationPipeline::apply_profiled_into`,
+  `Transformation::transform_into`, written in place by `t:cmdLine` and
+  `t:removeWhitespace`, the CRS's most frequent changers of JSON values),
+  and the cache copies the text from there: the 1.8 KB JSON POST 704 → 530
+  allocations, 2,034,135 → 1,971,802 instructions (−3.1%); the 2 KB one
+  471 → 402 (−2.1%).
 
 | Request | allocations | instructions |
 | --- | ---: | ---: |
@@ -401,16 +409,17 @@ made 297, of which the records of the rules a site's preset prepared made
 | `wc_multipart` | 409 → 290 → 270 | 621,740 → 578,991 (−6.9%) |
 | `wc_xss` | 372 → 258 → 238 | 572,021 → 534,302 (−6.6%) |
 
-Through the gateway, the four changes of #134 together
+Through the gateway, the changes of #134 together
 (`crates/wafi-gateway/examples/alloc_per_request.rs`, mimalloc, CRS 4.32
-PL1): `waf-get` 329 → 210 allocations and 536,118 → 502,991 instructions
-per request (−6.2%, callgrind), `waf-json` 382 → 262 and 622,020 →
-566,878 (−8.9%).
+PL1): `waf-get` 329 → 190 allocations and 536,118 → 498,520 instructions
+per request (−7.0%, callgrind), `waf-json` 382 → 235 and 622,020 →
+562,925 (−9.5%).
 
 What is left of a GET's 160 (DHAT): the texts `setvar` macros make (CRS
 920450's `tx.header_name_920450_%{tx.0}=/%{tx.0}/`, two per header) and TX
 keys, about 30; the variable name and value of each match and the text a
 regex matched (about 35); TX:0 and its key per capture; the request's
 headers and arguments. A 2 KB JSON body adds
-about 200 in the JSON reader (`wafi_inspect::model::json`) and 80 in
-transformations whose text the value cache then copies.
+about 200 in the JSON reader (`wafi_inspect::model::json`), and a few in
+the transformations that do not write into the cache's buffers yet
+(`t:urlDecodeUni` and the other decoders, `t:lowercase`).

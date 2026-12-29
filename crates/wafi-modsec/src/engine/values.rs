@@ -160,6 +160,10 @@ pub(crate) struct ValueCache {
     found: Vec<(u32, u64)>,
     /// Zeros, where a search adds up its marks (`PhaseLiterals::mark`).
     scratch: Vec<u64>,
+    /// Where a chain writes what it makes of a value ([`transform`]
+    /// (Self::transform)), kept from value to value.
+    out: String,
+    scratch_text: String,
     /// The marks of summaries.
     marks: Vec<u64>,
     /// What the values of a variable transformed by a chain hold together
@@ -430,6 +434,7 @@ impl ValueCache {
 
     /// Keep `transformed`, what chain `chain` made of `value` (`held`).
     /// Gives it back when the cache is full.
+    #[cfg(test)]
     pub(crate) fn insert<'v>(
         &mut self,
         held: Held,
@@ -437,33 +442,78 @@ impl ValueCache {
         chain: u32,
         transformed: Cow<'v, str>,
     ) -> Result<usize, Cow<'v, str>> {
+        let kept = if matches!(transformed, Cow::Borrowed(_)) || *transformed == *value {
+            self.keep_value(held, value, chain)
+        } else {
+            self.keep_text(held, chain, &transformed)
+        };
+        kept.ok_or(transformed)
+    }
+
+    /// Keep that chain `chain` left `value` (`held`) as it is: it shares the
+    /// value's entry, its profile worked out once, so that a long value (a
+    /// request body) is not read again for each of the dozens of chains that
+    /// leave it alone, nor searched for strings again. `None` when the cache
+    /// is full.
+    fn keep_value(&mut self, held: Held, value: &str, chain: u32) -> Option<usize> {
         if chain as usize >= self.column_of.len() {
-            return Err(transformed);
+            return None;
         }
-        // A chain that left the value as it is shares the value's entry, its
-        // profile worked out once: a long value (a request body) is not read
-        // again for each of the dozens of chains that leave it alone, nor
-        // searched for strings again.
-        if matches!(transformed, Cow::Borrowed(_)) || *transformed == *value {
-            let Some(index) = self.untransformed_entry(held, value) else {
-                return Err(transformed);
-            };
-            self.set(held, chain, index);
-            return Ok(index);
-        }
-        if self.entries.len() >= MAX_ENTRIES || self.text.len() + transformed.len() > MAX_TEXT {
-            return Err(transformed);
+        let index = self.untransformed_entry(held, value)?;
+        self.set(held, chain, index);
+        Some(index)
+    }
+
+    /// Keep `text`, what chain `chain` made of value `held`. `None` when the
+    /// cache is full.
+    fn keep_text(&mut self, held: Held, chain: u32, text: &str) -> Option<usize> {
+        if chain as usize >= self.column_of.len()
+            || self.entries.len() >= MAX_ENTRIES
+            || self.text.len() + text.len() > MAX_TEXT
+        {
+            return None;
         }
         let start = self.text.len();
-        self.text.push_str(&transformed);
+        self.text.push_str(text);
         let index = self.entries.len();
         self.entries.push(Entry {
-            text: Some((start as u32, transformed.len() as u32)),
-            profile: Profile::of(&transformed),
+            text: Some((start as u32, text.len() as u32)),
+            profile: Profile::of(text),
             marks: None,
         });
         self.set(held, chain, index);
-        Ok(index)
+        Some(index)
+    }
+
+    /// The entry of `value` (`held`) transformed by `pipeline`, made now:
+    /// the text written into buffers the cache keeps, and copied into the
+    /// cache. Gives the text back when the cache is full.
+    pub(crate) fn transform<'v>(
+        &mut self,
+        held: Held,
+        value: &'v str,
+        pipeline: &TransformationPipeline,
+    ) -> Result<usize, Cow<'v, str>> {
+        let chain = pipeline.id();
+        let Some(profile) = self.untransformed(held, value).copied() else {
+            return Err(pipeline.apply(value));
+        };
+        let (mut out, mut scratch) = (
+            std::mem::take(&mut self.out),
+            std::mem::take(&mut self.scratch_text),
+        );
+        let kept = if !pipeline.apply_profiled_into(value, &profile, &mut out, &mut scratch)
+            || out == value
+        {
+            self.keep_value(held, value, chain)
+                .ok_or(Cow::Borrowed(value))
+        } else {
+            self.keep_text(held, chain, &out)
+                .ok_or_else(|| Cow::Owned(out.clone()))
+        };
+        self.out = out;
+        self.scratch_text = scratch;
+        kept
     }
 
     /// The entry of `value` (`held`) transformed by chain `chain`, which is
@@ -513,27 +563,20 @@ impl ValueCache {
         if self.entries.len() >= MAX_ENTRIES {
             return None;
         }
-        // As `TransformationPipeline::find_stage` tells a stage that changed.
-        let next = match transformation.transform(current) {
-            Cow::Owned(next) if next != current => next,
-            _ => {
+        // As `TransformationPipeline::find_stage` tells a stage that changed;
+        // written where the cache keeps the text a chain makes.
+        let mut next = std::mem::take(&mut self.out);
+        next.clear();
+        let changed = transformation.transform_into(current, &mut next) && next != current;
+        let index = match changed {
+            true => self.keep_text(held, chain, &next),
+            false => {
                 self.set(held, chain, from);
-                return Some((from, false));
+                Some(from)
             }
         };
-        if self.text.len() + next.len() > MAX_TEXT {
-            return None;
-        }
-        let start = self.text.len();
-        self.text.push_str(&next);
-        let index = self.entries.len();
-        self.entries.push(Entry {
-            text: Some((start as u32, next.len() as u32)),
-            profile: Profile::of(&next),
-            marks: None,
-        });
-        self.set(held, chain, index);
-        Some((index, true))
+        self.out = next;
+        Some((index?, changed))
     }
 
     /// The entry of `value` (`held`) as it is ([`UNTRANSFORMED`]). `None`
@@ -692,16 +735,9 @@ impl ValueCache {
     /// `pipeline`, made now if there is none. `None` when the cache is full.
     fn entry_of(&mut self, value: &str, pipeline: &TransformationPipeline) -> Option<usize> {
         let held = self.held(value)?;
-        let chain = pipeline.id();
-        match self.find(held, chain) {
+        match self.find(held, pipeline.id()) {
             Some(index) => Some(index),
-            None => {
-                let transformed = match self.untransformed(held, value).copied() {
-                    Some(profile) => pipeline.apply_profiled(value, &profile),
-                    None => pipeline.apply(value),
-                };
-                self.insert(held, value, chain, transformed).ok()
-            }
+            None => self.transform(held, value, pipeline).ok(),
         }
     }
 

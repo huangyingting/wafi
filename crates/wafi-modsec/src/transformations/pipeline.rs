@@ -164,43 +164,45 @@ impl TransformationPipeline {
         current
     }
 
-    /// [`apply`](Self::apply) to a value whose bytes have `profile`: while
-    /// the value is unchanged, a transformation none of whose trigger bytes
-    /// (`Transformation::reacts_to`) the profile holds is passed over
-    /// without a scan.
-    pub(crate) fn apply_profiled<'a>(
+    /// [`apply`](Self::apply) to a value whose bytes have `profile`, its
+    /// text written into `out`: whether the chain changed the value, which
+    /// `out` then holds. While the value is unchanged, a transformation none
+    /// of whose trigger bytes (`Transformation::reacts_to`) the profile holds
+    /// is passed over without a scan, and the chain at once when that is so
+    /// of all of them. `scratch` is room for the text of one transformation
+    /// while the one before it is read; both keep their capacity for the
+    /// next value.
+    pub(crate) fn apply_profiled_into(
         &self,
-        input: &'a str,
+        input: &str,
         profile: &crate::bytes::Profile,
-    ) -> Cow<'a, str> {
-        // The usual value: none of the chain's transformations reacts to it.
+        out: &mut String,
+        scratch: &mut String,
+    ) -> bool {
+        out.clear();
         if self.triggers.is_some_and(|set| !profile.holds_any(&set)) {
-            return Cow::Borrowed(input);
+            return false;
         }
-        let mut current: Cow<str> = Cow::Borrowed(input);
+        // Whether `out` holds the text so far, else it is `input`.
+        let mut changed = false;
         for t in &self.transformations {
-            if matches!(current, Cow::Borrowed(_))
-                && t.reacts_to().is_some_and(|set| !profile.holds_any(set))
-            {
+            let current = if changed { out.as_str() } else { input };
+            if !changed && t.reacts_to().is_some_and(|set| !profile.holds_any(set)) {
                 continue;
             }
-            if t.leaves_unchanged(&current) {
+            if t.leaves_unchanged(current) {
                 continue;
             }
-            current = match current {
-                // A text made again as it was is the value still, whose
-                // profile the transformations after go on reading.
-                Cow::Borrowed(s) => match t.transform(s) {
-                    Cow::Owned(new) if new == s => Cow::Borrowed(s),
-                    transformed => transformed,
-                },
-                Cow::Owned(s) => match t.transform(&s) {
-                    Cow::Borrowed(_) => Cow::Owned(s),
-                    Cow::Owned(new) => Cow::Owned(new),
-                },
-            };
+            scratch.clear();
+            // A text made again as it was is the value still, whose profile
+            // the transformations after go on reading.
+            if !t.transform_into(current, scratch) || !changed && scratch == input {
+                continue;
+            }
+            std::mem::swap(out, scratch);
+            changed = true;
         }
-        current
+        changed
     }
 
     /// The value at each stage `multiMatch` runs the operator on, as

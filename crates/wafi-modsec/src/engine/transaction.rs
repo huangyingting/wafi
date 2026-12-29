@@ -1999,11 +1999,7 @@ impl Transaction {
                                 return;
                             }
                         }
-                        let transformed = match values.untransformed(held, value).copied() {
-                            Some(profile) => rule.transformations.apply_profiled(value, &profile),
-                            None => rule.transformations.apply(value),
-                        };
-                        match values.insert(held, value, chain, transformed) {
+                        match values.transform(held, value, &rule.transformations) {
                             Ok(entry) => entry,
                             Err(transformed) => {
                                 let result =

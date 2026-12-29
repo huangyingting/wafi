@@ -23,6 +23,22 @@ pub trait Transformation: Send + Sync {
     /// Apply the transformation.
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str>;
 
+    /// [`transform`](Self::transform), its text written into `out` (empty)
+    /// rather than a `String` of its own: whether `transform` would make a
+    /// text (`Cow::Owned`), which `out` then holds (else what `out` holds
+    /// means nothing). The value cache (`engine::values`) reuses `out` from
+    /// value to value; a transformation that does not write into it itself
+    /// still allocates.
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        match self.transform(input) {
+            Cow::Owned(text) => {
+                out.push_str(&text);
+                true
+            }
+            Cow::Borrowed(_) => false,
+        }
+    }
+
     /// Whether [`transform`](Self::transform) is known, without running it,
     /// to return `input` as it is.
     ///
@@ -226,7 +242,8 @@ impl Transformation for Length {
 mod tests {
     use super::*;
 
-    /// [`TransformationPipeline::apply_profiled`] gives what `apply` gives.
+    /// [`TransformationPipeline::apply_profiled_into`] gives what `apply`
+    /// gives, through buffers kept from value to value.
     #[test]
     fn profiled_pipelines_transform_as_plain_ones() {
         let names = [
@@ -280,6 +297,7 @@ mod tests {
             "é".as_bytes(),
             b"\xff",
         ];
+        let (mut out, mut scratch) = (String::new(), String::new());
         for _ in 0..3_000 {
             let chain: Vec<String> = (0..1 + next() % 5)
                 .map(|_| names[(next() % names.len() as u64) as usize].to_string())
@@ -292,16 +310,18 @@ mod tests {
             }
             let value = crate::bytes::text(&bytes);
             let profile = crate::bytes::Profile::of(&value);
-            assert_eq!(
-                pipeline.apply_profiled(&value, &profile),
-                pipeline.apply(&value),
-                "{chain:?} on {value:?}"
-            );
+            let profiled = if pipeline.apply_profiled_into(&value, &profile, &mut out, &mut scratch)
+            {
+                out.clone()
+            } else {
+                value.clone()
+            };
+            assert_eq!(profiled, pipeline.apply(&value), "{chain:?} on {value:?}");
         }
     }
 
     /// `reacts_to` is a promise the value cache skips transformations on
-    /// (`ValueCache::derive`, `TransformationPipeline::apply_profiled`): a
+    /// (`ValueCache::derive`, `TransformationPipeline::apply_profiled_into`): a
     /// value with none of the bytes is returned as it is.
     #[test]
     fn a_value_without_a_trigger_byte_is_left_as_it_is() {
