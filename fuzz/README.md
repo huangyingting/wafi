@@ -67,6 +67,7 @@ nothing hangs or exhausts memory). Each also checks:
 | `diff_httpdate` | against httpdate | |
 | `diff_tokenizer` | against tokenizers, on `data/tokenizer-mini.json` | |
 | `diff_find` | against memchr | |
+| `diff_mem` | `wafi_mem` (the static release's `memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`) against byte loops | no access outside the regions (AddressSanitizer) |
 | `diff_ipnet` | against ipnet | |
 | `diff_json_value` | `wafi_common::json` (the LLM API's values) against serde_json | |
 | `diff_sha256` | against sha2, whole and in pieces | |

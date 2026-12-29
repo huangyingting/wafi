@@ -6,6 +6,12 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// And musl's memcpy, memmove, memset, memcmp and bcmp are slow on the
+// small sizes the gateway copies and compares: static builds use wafi-mem's
+// (docs/performance-tuning.md §28). Naming the crate links it; it defines
+// the symbols only for musl targets.
+use wafi_mem as _;
+
 unsafe extern "C" {
     /// mimalloc's `mi_collect`, in the library the `mimalloc` crate builds
     /// and links (its Rust binding needs a feature that adds a dependency).

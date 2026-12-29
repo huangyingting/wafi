@@ -21,6 +21,7 @@ Spot GPU LLM service for Asia (README.md).
 | `wafi-semantic` | semantic attack analysis across 13 languages (SQL, Lookup/Log4j/EL, Path, XSS, Shell, Template/SSTI, NoSQL, SSRF, XML/XXE, Deser, LDAP, XPath, Code) with bounded decoding, byte-profile prefiltering, and incomplete-inspection reporting, behind `@detectSQLi2`..`@detectSemantic`; pure, no I/O (docs/waf-semantic-engine.md) |
 | `wafi-inspect` | the request analysis IR, stages and cascade, and the request/body parsers wafi-modsec uses |
 | `wafi-runtime` | the compute pool (priorities, per-key fairness, deadlines, admission, reserved lanes, batching), the stage result cache (and re-exports the arenas) |
+| `wafi-mem` | `memcpy`, `memmove`, `memset`, `memcmp`, `bcmp` for the static (musl) release (x86-64 SSE2), in place of musl's; linked by the gateway binaries, exported only on musl |
 | `wafi-guard` | DeBERTa prompt-injection classifier and tokenizer, with per-CPU kernels |
 | `wafi-auth`, `wafi-llm`, `wafi-wasm` | gateway auth (API keys, OAuth/OIDC, Entra, admin sessions), OpenAI-compatible LLM proxy + guardrails, Proxy-Wasm plugins |
 | `wafi-gateway`, `wafi-edge` | the two gateway binaries (with and without the LLM API) |

@@ -1186,10 +1186,9 @@ request, base → PGO: plain 7.31 → 6.38 (−13%), tls 9.04 → 7.42 (−18%),
 9.39 → 8.63 (−8%), WAF GET 70.9 → 58.4 (−18%), form 76.0 → 56.4 (−26%), JSON
 168.5 → 123.8 (−27%). The musl binaries spend 13–27% more user CPU than the
 glibc ones at every point (plain build: plain 7.31 against 5.62, WAF JSON
-168.5 against 132.9), most on the copy-heavy WAF JSON path. A likely cause, not yet
-profiled: musl's string functions (`memcpy`, `memmove`, `memchr`) have no
-per-CPU vector variants as glibc's have, and §26 counts 3–14k instructions
-of `memcpy` per request. Worth its own look: the release ships musl.
+168.5 against 132.9), most on the copy-heavy WAF JSON path. The cause was
+musl's `memcpy`, `memset`, `memcmp` and `bcmp`; the release now links
+wafi-mem's instead (§28).
 
 **Cost:** on the build VM the instrumented build took 3–7 minutes (by
 load), the training 1.5–2.5 minutes, the optimised build 3 minutes; BOLT
@@ -1206,3 +1205,97 @@ container); an aarch64 release package (train on an Arm machine).
 every family and mode above, verdicts are identical, and PGO changes no
 instruction set: the binary runs on every CPU the plain one did. BOLT stays
 opt-in until the release build has an `llvm-bolt`.
+
+## 28. String functions for the static release: wafi-mem (2026-12-29, #168)
+
+The static (musl) release spent 9–43% more user CPU a request than the
+glibc build of the same commit on Intel (§27). Callgrind per function
+(#168) put all of it in five functions: `memcpy` (332 calls a WAF GET,
+11.8k instructions against glibc's 8.4k), `memcmp`/`bcmp` (109 calls,
+9.3k against 1.9k) and `memset` (108 calls, 3.4k against 1.8k). musl's
+x86-64 `memcpy` and `memset` are `rep movsq`/`rep stosq` with byte
+`movsb`/`stosb` heads and tails, tens of cycles to start for copies that
+are mostly tens to hundreds of bytes, and its `memcmp` is a byte loop in C
+(Rust's slice `==` calls `bcmp`). The CPU gap is larger than the
+instruction gap because callgrind counts each microcoded `rep` as one.
+
+**The crate** (`crates/wafi-mem`, `#![no_std]`, `#![no_builtins]` so LLVM
+cannot turn its loops back into calls to itself): SSE2 only, the x86-64
+baseline, so no CPU check:
+- up to 128 bytes, the first and last 8/16/32/64 bytes by overlapping
+  loads and stores, every load before any store: one path for any overlap;
+- above, 64-byte blocks, with the block an overlapping move would clobber
+  loaded first (forward or backward by `dst - src`);
+- from 2 KiB, `rep movsb`/`rep stosb` when the regions are disjoint;
+- `memcmp` 16 bytes a step (`pcmpeqb`/`pmovmskb`, the first difference
+  from the mask), below 16 big-endian 8- and 4-byte words; `bcmp` the same
+  without locating the difference.
+
+`memcpy` is `memmove` (as glibc's x86-64 one is), so a caller passing
+overlapping regions gets a move, not corruption. The C symbols are defined
+only for `target_env = "musl"` on x86-64; glibc builds keep glibc's.
+`wafi-gateway` and `wafi-edge` link it (`use wafi_mem as _;`); with the
+crate's object in the static link, a second definition from `libc.a` would
+fail the link, so ours is the only one. The release binaries are stripped,
+so `scripts/package-gateway.sh` checks for `wafi_mem::export::MARK`; an
+unstripped build shows `T memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`
+from the crate, with no call and no `rep movsq`/`stosq` inside them. The
+PGO build (`scripts/build/pgo.sh`) builds the same binary and so uses them
+too.
+
+**Correctness** (every copy in the process goes through these):
+- `tests/reference.rs`, against byte loops: every size 0–1,024 and
+  sampled sizes to 64 KiB around each power of two and the `rep`
+  threshold, every source and destination alignment mod 64, moves
+  overlapping both ways at every distance to 128 and sampled beyond (with
+  fresh bytes per case: repeated moves within one region made it
+  repetitive, and a mutation that dropped a store went unseen until then),
+  the first difference of a comparison at every position with either sign
+  and a later difference of the other sign, every fill byte value, no
+  access outside the regions (guard pages on both sides), and on musl that
+  the C symbols are these functions. Mutations of the code (a dropped
+  store, a wrong overlap test, a short loop bound, a reversed sign) each
+  fail it. Host and `x86_64-unknown-linux-musl`; Miri (sizes to 140: no
+  undefined behaviour).
+- `fuzz/fuzz_targets/diff_mem.rs`, differential against byte loops on
+  exactly sized heap buffers under AddressSanitizer: 600 s, 47M runs,
+  clean.
+- The tests of wafi-common, wafi-http-types, wafi-http, wafi-inspect,
+  wafi-modsec, wafi-core and wafi-runtime built for musl with these
+  functions linked first (a linker wrapper puts the crate's object ahead of
+  `libc.a`; all 161 test binaries carry the marker): 2,144 passed, 0
+  failed; the CRS corpus on the same build 5463/5463.
+
+**Native CPU** (`scripts/profile/gw-cpu.sh`, the real binary pinned to one
+CPU, user µs per request, median of three alternating rounds of 10 s;
+plain release builds of one commit, no PGO):
+
+| Mode | Intel 8370C glibc / musl / musl + wafi-mem | AMD EPYC 9V74 (Zen 4) glibc / musl / musl + wafi-mem |
+| --- | --- | --- |
+| plain | 5.87 / 7.22 / 5.83 (−19% vs musl) | 6.25 / 6.56 / 6.35 (−3%) |
+| tls | 7.42 / 8.75 / 7.22 (−17%) | 7.58 / 7.67 / 7.37 (−4%) |
+| tls-new | 134 / 147 / 135 (−8%) | 137 / 146 / 140 (−4%) |
+| h2 | 8.76 / 9.49 / 8.62 (−9%) | 8.89 / 9.61 / 9.14 (−5%) |
+| WAF GET | 61.1 / 69.1 / 60.3 (−13%) | 69.2 / 68.6 / 66.3 (−3%) |
+| WAF form | 67.7 / 74.4 / 66.9 (−10%) | 74.8 / 75.3 / 73.0 (−3%) |
+| WAF JSON | 104 / 149 / 102 (−31%) | 110 / 120 / 109 (−9%) |
+
+On Intel the static binary is now at glibc's level or below it in every
+mode (−2.7% to +0.5%); musl's ranges do not overlap ours in any mode. On
+Zen 4, whose fast-string microcode starts `rep movsq` quickly, musl's gap
+was smaller (0–10%) and ours is 3–9% below musl in every mode, within
+±3% of glibc.
+
+**Arm, measured and not adopted.** On aarch64 musl's `memcpy` and
+`memset` are optimised assembly already; only `memcmp` is the byte loop.
+A `memcmp`/`bcmp` in 8-byte big-endian words (no NEON needed) was built
+natively on Cobalt 100 (Neoverse N2, D4ps_v6) and measured the same way:
+glibc / musl / musl + words, plain 11.3 / 9.61 / 9.89, tls 13.9 / 12.0 /
+12.3, tls-new 146 / 140 / 141, h2 14.0 / 12.0 / 12.1, WAF GET 115 / 112 /
+111, form 116 / 116 / 114, JSON 149 / 149 / 147. Within the ranges in every
+mode (+3% to −2%), so not a confirmed gain, and not kept; on Arm the musl
+binary is already 0–15% below the glibc one.
+
+**Not done:** AVX2 variants (SSE2 already reaches glibc's AVX2 functions
+here; a measurement would have to show they pay); `memchr`/`strlen` (each
+within ±1% of glibc's count per request).

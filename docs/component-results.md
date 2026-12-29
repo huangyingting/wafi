@@ -1072,3 +1072,17 @@ What is left of a WAF GET's 117 allocations through the gateway: the
 the HTTP side's 17. All but the last are the request's stored data in
 `HashMapCollection` and `TX`: the next step is their values in a
 transaction's arena, with the API change and fixed addresses above.
+
+## String functions for the static release (`wafi-mem`, replacing musl's)
+
+`memcpy`, `memmove`, `memset`, `memcmp` and `bcmp` in Rust with SSE2 for
+the x86-64 musl release (docs/performance-tuning.md §28, #168). musl's
+`rep movsq`/`rep stosq` with byte heads and tails, and its byte-loop
+`memcmp`, cost the static gateway 8–43% more user CPU a request than glibc
+on Intel 8370C; with wafi-mem it is at glibc's level (−2.7% to +0.5%,
+8–31% below musl) and on AMD Zen 4 3–9% below musl in every mode. glibc's
+own functions (AVX2, `rep movsb` from 2 KiB) were the reference read:
+overlapping first/last loads for small sizes and `rep movsb` only above a
+threshold come from there; ours stays SSE2 because that already matched
+them. Not adopted on aarch64: a word `memcmp` measured within the noise on
+Cobalt 100, where musl's copies are optimised assembly already.

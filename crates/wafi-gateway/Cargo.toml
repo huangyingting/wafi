@@ -20,6 +20,8 @@ wafi-core = { path = "../wafi-core" }
 wafi-auth = { path = "../wafi-auth" }
 wafi-llm = { path = "../wafi-llm" }
 wafi-wasm = { path = "../wafi-wasm" }
+# memcpy, memmove, memset, memcmp, bcmp for static (musl) builds.
+wafi-mem = { path = "../wafi-mem" }
 anyhow.workspace = true
 tokio.workspace = true
 mimalloc = { version = "0.1", default-features = false }

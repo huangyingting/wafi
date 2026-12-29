@@ -36,6 +36,11 @@ docker run --rm \
 
 for bin in wafi-gateway wafi-edge; do
   file "$TARGET/release/$bin" | grep -q "static" || { echo "$bin is not static" >&2; exit 1; }
+  # memcpy, memmove, memset, memcmp and bcmp from wafi-mem, not musl's
+  # (docs/performance-tuning.md §28); the binaries are stripped, so by
+  # wafi_mem::export::MARK rather than by symbol.
+  grep -qa 'wafi-mem: memcpy memmove memset memcmp bcmp (musl)' "$TARGET/release/$bin" ||
+    { echo "$bin does not carry wafi-mem's string functions" >&2; exit 1; }
 done
 
 rm -rf "$STAGE"

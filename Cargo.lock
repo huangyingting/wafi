@@ -2888,6 +2888,7 @@ dependencies = [
  "wafi-core",
  "wafi-http",
  "wafi-http-types",
+ "wafi-mem",
  "wafi-wasm",
 ]
 
@@ -2924,6 +2925,7 @@ dependencies = [
  "wafi-http",
  "wafi-http-types",
  "wafi-llm",
+ "wafi-mem",
  "wafi-mock-llm",
  "wafi-wasm",
 ]
@@ -3001,6 +3003,13 @@ dependencies = [
  "wafi-http",
  "wafi-http-types",
  "wafi-runtime",
+]
+
+[[package]]
+name = "wafi-mem"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

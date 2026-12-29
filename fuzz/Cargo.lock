@@ -3155,6 +3155,7 @@ dependencies = [
  "wafi-http",
  "wafi-http-types",
  "wafi-inspect",
+ "wafi-mem",
  "wafi-modsec",
  "wafi-semantic",
 ]
@@ -3207,6 +3208,10 @@ dependencies = [
  "serde",
  "wafi-common",
 ]
+
+[[package]]
+name = "wafi-mem"
+version = "0.1.0"
 
 [[package]]
 name = "wafi-modsec"
