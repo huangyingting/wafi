@@ -13,10 +13,20 @@
 # with the WAF in detect mode: every message still inflated and judged, the
 # verdicts only logged, so that what is left is the protocol's; the
 # compression cases, 12.* and 13.*, run there (in block mode CRS refuses
-# their random payloads, and each case waits out Autobahn's timeout).
+# the JSON and HTML files they send as text, and each case waits out
+# Autobahn's timeout).
+# wafi-wsib is wafi-wsil with `binary = "limits"`: binary messages that are
+# not UTF-8 keep the limits but skip the WAF rules (docs/gateway.md); it
+# runs the binary compression cases (12.2, 12.3, 12.5) in block mode.
+# Binary messages are judged by default (binary = "waf"): in block mode
+# (wafi-wsi, wafi-wsil, were 12.* run there) CRS may refuse some of those
+# binary cases, reading a bitmap or a PDF as text (NUL bytes, 920270), and
+# wafi-wsid logs them. That is expected, not a protocol failure; wafi-wsib
+# runs them under "limits" (12.3, German text, valid UTF-8, is judged under
+# either setting).
 #
 #   [RIG=7] [OUT=dir] websocket.sh [engine...]
-#     (default: wafi-ws wafi-wsi wafi-wsil wafi-wsid nginx-ws haproxy-ws envoy-ws caddy-ws)
+#     (default: wafi-ws wafi-wsi wafi-wsil wafi-wsid wafi-wsib nginx-ws haproxy-ws envoy-ws caddy-ws)
 #
 # The cases: all but the long 9.3-9.8 performance cases (fragmented and
 # chunked 1-16 MiB messages; 9.1 and 9.2, single messages up to 16 MiB,
@@ -27,7 +37,7 @@
 set -uo pipefail
 source "$(dirname "$0")/env.sh"
 ENGINES=("$@")
-[ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi-ws wafi-wsi wafi-wsil wafi-wsid nginx-ws haproxy-ws envoy-ws caddy-ws)
+[ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi-ws wafi-wsi wafi-wsil wafi-wsid wafi-wsib nginx-ws haproxy-ws envoy-ws caddy-ws)
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 IMAGE=${AUTOBAHN_IMAGE:-crossbario/autobahn-testsuite:25.10.1}
 [[ "$IMAGE" =~ ^[a-z0-9./_-]+:[A-Za-z0-9._-]+$ ]] || { echo "invalid image: $IMAGE" >&2; exit 2; }
@@ -58,6 +68,7 @@ trap 'ssh -n "$BACKEND" "sudo systemctl stop bench-wsecho" 2> /dev/null; ssh -n 
 # as its upstream and what it needs to pass an upgrade on.
 POLICY='[sites."bench.test"]
 websocket = { max_message_bytes = 16777216, max_messages_per_minute = 100000000, allow_binary = true }'
+POLICY_BIN=${POLICY/allow_binary = true/allow_binary = true, binary = \"limits\"}
 ssh "$PROXY" "sudo bash -s" <<EOF
 set -e
 cd /etc/bench
@@ -75,6 +86,11 @@ wafi-gateway check --config wafi-wsil.toml > /dev/null
 sed 's|^mode = "block"$|mode = "detect"|' wafi-wsil.toml > wafi-wsid.toml
 grep -q '^mode = "detect"$' wafi-wsid.toml
 wafi-gateway check --config wafi-wsid.toml > /dev/null
+printf '%s\n' '$POLICY_BIN' > ws-policy-bin.toml
+grep -q 'binary = "limits"' ws-policy-bin.toml
+sed 's|/etc/bench/ws-policy.toml|/etc/bench/ws-policy-bin.toml|' wafi-wsil.toml > wafi-wsib.toml
+grep -q ws-policy-bin wafi-wsib.toml
+wafi-gateway check --config wafi-wsib.toml > /dev/null
 sed -e 's|:8080;|:9001;|' \
     -e 's|proxy_set_header Connection "";|proxy_set_header Upgrade \$http_upgrade; proxy_set_header Connection "upgrade"; proxy_read_timeout 600s; proxy_send_timeout 600s;|' \
     nginx.conf > nginx-ws.conf
@@ -99,12 +115,17 @@ for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"
   sleep 2
   # With the WAF blocking (wafi-wsi, wafi-wsil), the compression cases'
-  # random payloads are judged attacks (CRS 932370) and each such case
+  # text payloads (a JSON and an HTML file) are judged attacks (CRS 932370
+  # and XSS rules: false positives) and each such case
   # waits out Autobahn's timeout (60-480 s, about 2 h a variant): they are
   # left to wafi-wsid, which runs them with every message still inflated
   # and judged, in detect mode.
   extra='[]'
-  case $engine in wafi-wsi | wafi-wsil) extra='["12.*", "13.*"]' ;; esac
+  case $engine in
+    wafi-wsi | wafi-wsil) extra='["12.*", "13.*"]' ;;
+    # The binary cases only: 12.1, 12.4 and 13.* send text (JSON, HTML).
+    wafi-wsib) extra='["12.1.*", "12.4.*", "13.*"]' ;;
+  esac
   spec=$(jq -n --arg url "wss://bench.test:443/f" --arg agent "$engine" --argjson extra "$extra" \
     '{outdir: "/ab/reports", servers: [{agent: $agent, url: $url}], cases: ["*"],
       "exclude-cases": (["9.3.*", "9.4.*", "9.5.*", "9.6.*", "9.7.*", "9.8.*"] + $extra), "exclude-agent-cases": {}}')

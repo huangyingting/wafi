@@ -3402,39 +3402,51 @@ struct MessageInspection {
 }
 
 /// A client message the site's rules refuse: close code and reason, and the
-/// WAF's verdict when the WAF refused it. A text message of
+/// WAF's verdict when the WAF refused it. A message of
 /// `edge.waf_offload_bytes` or more is judged on the compute pool
 /// ([`crate::compute`]), as request bodies are: inline, a long message (its
 /// JSON parse and the CRS rules) held up every connection of the core.
 /// `Err(Busy)`: the threads' queue was full and the message was not judged.
+///
+/// The opcode is the client's claim: a binary message that is valid UTF-8 is
+/// judged as text, and with `binary = "waf"` any other is too, each invalid
+/// sequence read as U+FFFD (every ASCII byte stays as the upstream may read
+/// it). With `binary = "limits"` those others are not judged.
 async fn message_violation(
     inspect: &MessageInspection,
     head: &RequestHead<'_>,
     message: &wafi_http::ws::Message,
     offload: &crate::compute::Offload,
 ) -> Result<Option<(u16, String, Option<crate::waf::Verdict>)>, crate::compute::Busy> {
+    use crate::security::policy::BinaryMessages;
+    use std::borrow::Cow;
     use wafi_http::ws::Message;
-    let text = match message {
-        Message::Text(text) => text,
-        Message::Binary(_) if !inspect.rules.allow_binary => {
-            return Ok(Some((
-                1003,
-                "binary messages are not accepted".into(),
-                None,
-            )));
-        }
-        _ => return Ok(None),
-    };
+    if matches!(message, Message::Binary(_)) && !inspect.rules.allow_binary {
+        return Ok(Some((
+            1003,
+            "binary messages are not accepted".into(),
+            None,
+        )));
+    }
     let Some(waf) = inspect.waf.as_ref() else {
         return Ok(None);
     };
+    let text = match message {
+        Message::Text(text) => Cow::Borrowed(text.as_str()),
+        Message::Binary(data) => match std::str::from_utf8(data) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) if inspect.rules.binary == BinaryMessages::Limits => return Ok(None),
+            Err(_) => String::from_utf8_lossy(data),
+        },
+        _ => return Ok(None),
+    };
     let verdict = if offload.runs_inline(text.len()) {
-        message_verdict(waf, head, text)
+        message_verdict(waf, head, &text)
     } else {
         let (waf, head, text) = (
             Arc::clone(waf),
             crate::waf::OwnedHead::of(head),
-            text.clone(),
+            text.into_owned(),
         );
         offload
             .run(text.len(), move || {
@@ -4065,6 +4077,7 @@ mod tests {
                 max_message_bytes: 16 << 20,
                 max_messages_per_minute: 0,
                 allow_binary: true,
+                binary: crate::security::policy::BinaryMessages::Waf,
                 compression: true,
             },
             waf: Some(Arc::new(waf)),
@@ -4163,6 +4176,87 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// Bytes from xorshift64, as random binary payloads.
+    pub(super) fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// `binary = "waf"` (the default) judges every binary message, invalid
+    /// UTF-8 read as U+FFFD; `"limits"` judges only the binary messages that
+    /// are valid UTF-8, so flipping the opcode does not get text past the
+    /// rules. Random bytes that CRS refuses pass under "limits".
+    #[tokio::test(flavor = "current_thread")]
+    async fn binary_messages_are_judged_as_the_site_chooses() {
+        use crate::security::policy::BinaryMessages;
+        use wafi_http::ws::Message;
+        let headers = message_headers();
+        let head = message_head(&headers);
+        let binary = |data: &[u8]| Message::Binary(Bytes::copy_from_slice(data));
+        let attack = b"plain <script>alert(1)</script>".to_vec();
+        let mut hidden = b"\xff\xfe".to_vec();
+        hidden.extend_from_slice(&attack);
+        // Random bytes: CRS refuses them as SQL injection (942100) and as a
+        // NUL byte (920270).
+        let random = [random_bytes(22, 64), random_bytes(2, 64)];
+        assert!(
+            random
+                .iter()
+                .chain([&hidden])
+                .all(|data| std::str::from_utf8(data).is_err())
+        );
+        for (binary_mode, refused) in [
+            (BinaryMessages::Waf, [true, true, true, true, false]),
+            (BinaryMessages::Limits, [false, false, true, false, false]),
+        ] {
+            let mut inspect = message_inspection();
+            inspect.rules.binary = binary_mode;
+            let messages = [
+                binary(&random[0]),
+                binary(&random[1]),
+                // Text sent as binary.
+                binary(&attack),
+                // Not UTF-8: judged only under "waf".
+                binary(&hidden),
+                binary(b"hello"),
+            ];
+            for (message, refused) in messages.iter().zip(refused) {
+                for offload in [crate::compute::Offload::inline(), test_offload(1)] {
+                    let verdict = message_violation(&inspect, &head, message, &offload)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        verdict.is_some(),
+                        refused,
+                        "{binary_mode:?} {message:?}: {verdict:?}"
+                    );
+                    if let Some((code, _, waf)) = verdict {
+                        assert_eq!(code, 1008);
+                        assert!(waf.is_some());
+                    }
+                }
+            }
+            // Refusing binary messages still comes first.
+            inspect.rules.allow_binary = false;
+            let refused = message_violation(
+                &inspect,
+                &head,
+                &binary(b"hello"),
+                &crate::compute::Offload::inline(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(refused.map(|(code, _, _)| code), Some(1003));
+        }
     }
 
     /// While a long message is judged, the core goes on serving its other
@@ -4537,6 +4631,7 @@ mod ws_relay_tests {
                 max_message_bytes: 16 << 20,
                 max_messages_per_minute: 0,
                 allow_binary: true,
+                binary: crate::security::policy::BinaryMessages::Waf,
                 compression,
             },
             waf: None,
@@ -4581,7 +4676,11 @@ mod ws_relay_tests {
         let task = tokio::spawn(async move {
             let ctx = RequestContext::default();
             let uri: wafi_http_types::Uri = "/ws".parse().unwrap();
-            let headers = HeaderMap::new();
+            // A browser's upgrade: the WAF judges messages with its headers.
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, "ws.example".parse().unwrap());
+            headers.insert(header::USER_AGENT, "Mozilla/5.0".parse().unwrap());
+            headers.insert(header::ACCEPT, "*/*".parse().unwrap());
             relay_messages(
                 &app,
                 &ctx,
@@ -4758,7 +4857,11 @@ mod ws_relay_tests {
         let mut z = flate2::Compress::new(flate2::Compression::default(), false);
         let mut bytes = Vec::new();
         for i in 0..count {
-            let payload: Vec<u8> = (0..64u32).map(|j| (i * 7 + j * 13) as u8).collect();
+            // Letters, sent as binary: judged as text under either
+            // `binary` (random bytes would be refused under "waf").
+            let payload: Vec<u8> = (0..64u32)
+                .map(|j| b'a' + ((i * 7 + j * 13) % 26) as u8)
+                .collect();
             bytes.extend(client_frame(2, true, &deflate_message(&mut z, &payload)));
         }
         let (mut read, mut write) = tokio::io::split(client_end);
@@ -4848,6 +4951,183 @@ mod ws_relay_tests {
             Message::Close(Some((1009, "message too big".into())))
         );
         assert_eq!(task.await.unwrap(), "closed:message_too_big");
+    }
+
+    /// The CRS in block mode, loaded once for these tests.
+    fn crs() -> Arc<crate::waf::Waf> {
+        static CRS: std::sync::OnceLock<Arc<crate::waf::Waf>> = std::sync::OnceLock::new();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        Arc::clone(CRS.get_or_init(|| {
+            let waf = crate::waf::Waf::load(&crate::waf::WafConfig {
+                mode: WafMode::Block,
+                rules: vec![
+                    root.join("deploy/gateway/waf/wafi-engine.conf"),
+                    root.join("third_party/coreruleset/crs-setup.conf.example"),
+                    root.join("third_party/coreruleset/rules/*.conf"),
+                ],
+            })
+            .unwrap()
+            .unwrap();
+            Arc::new(waf)
+        }))
+    }
+
+    /// The CRS judging messages, binary ones as `binary` says.
+    fn crs_inspection(binary: crate::security::policy::BinaryMessages) -> MessageInspection {
+        let mut inspect = inspection(true);
+        inspect.rules.waf = true;
+        inspect.rules.binary = binary;
+        inspect.waf = Some(crs());
+        inspect
+    }
+
+    /// One message as two frames, the second a continuation.
+    fn fragmented(opcode: u8, payload: &[u8], at: usize) -> Vec<u8> {
+        let mut out = client_frame(opcode, false, &payload[..at]);
+        out[0] &= 0x7f;
+        out.extend(client_frame(0, false, &payload[at..]));
+        out
+    }
+
+    /// Client frames sent through a relay inspecting as `inspect`, then a
+    /// close: what the upstream received, and the relay's outcome.
+    async fn send_through(
+        inspect: MessageInspection,
+        deflate: Option<Deflate>,
+        bytes: &[u8],
+    ) -> (Vec<Message>, &'static str) {
+        let mut config = crate::config::Config::default();
+        config.edge.waf_offload_bytes = 0;
+        let (mut client_end, upstream_end, task) = relay_with(config, inspect, deflate);
+        let upstream = tokio::spawn(async move {
+            let mut ws = WebSocket::new(upstream_end, Role::Server, Limits::default());
+            let mut seen = Vec::new();
+            while let Some(Ok(m)) = ws.recv().await {
+                if matches!(m, Message::Close(_)) {
+                    let _ = ws.close(None).await;
+                    break;
+                }
+                seen.push(m);
+            }
+            seen
+        });
+        // A refused connection may stop reading before the end.
+        let _ = client_end.write_all(bytes).await;
+        let _ = client_end
+            .write_all(&client_frame(8, false, &1000u16.to_be_bytes()))
+            .await;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the relay ended")
+            .unwrap();
+        (upstream.await.unwrap(), outcome)
+    }
+
+    /// Random bytes that CRS refuses (rule 942100); not UTF-8.
+    fn random_binary() -> Vec<u8> {
+        super::tests::random_bytes(22, 64)
+    }
+
+    /// `binary = "waf"`, the default: random binary is judged, and CRS
+    /// refuses it.
+    #[tokio::test]
+    async fn binary_messages_are_judged_by_default() {
+        use crate::security::policy::{BinaryMessages, WebSocketInspection};
+        let defaults: WebSocketInspection = toml::from_str("").unwrap();
+        assert_eq!(defaults.binary, BinaryMessages::Waf);
+        let random = random_binary();
+        let (seen, outcome) = send_through(
+            crs_inspection(BinaryMessages::Waf),
+            None,
+            &client_frame(2, false, &random),
+        )
+        .await;
+        assert_eq!((seen, outcome), (vec![], "closed:policy_violation"));
+    }
+
+    /// Finding E9 (docs/security-findings.md): binary messages skipped the
+    /// WAF, so attack text sent with the binary opcode reached the upstream.
+    /// Under the default it is refused, in one frame or fragmented.
+    #[tokio::test]
+    async fn attack_text_sent_as_binary_is_refused_by_default() {
+        let attack = b"1' UNION SELECT password FROM users--";
+        for bytes in [client_frame(2, false, attack), fragmented(2, attack, 12)] {
+            // The policy's defaults (`websocket = {}`).
+            let mut inspect = crs_inspection(Default::default());
+            inspect.rules = toml::from_str("").unwrap();
+            let (seen, outcome) = send_through(inspect, None, &bytes).await;
+            assert_eq!((seen, outcome), (vec![], "closed:policy_violation"));
+        }
+    }
+
+    /// `binary = "limits"`: random binary is not run through the WAF rules,
+    /// whole, fragmented or compressed; a binary message that is valid UTF-8
+    /// is judged as text (the type comes from the first frame, the verdict
+    /// from the whole inflated message); every limit stays.
+    #[tokio::test]
+    async fn binary_limits_judge_utf8_and_keep_every_limit() {
+        use crate::security::policy::BinaryMessages::Limits;
+        let random = random_binary();
+        let attack = b"plain <script>alert(1)</script>";
+        let binary = |data: &[u8]| Message::Binary(Bytes::copy_from_slice(data));
+        let deflate = Some(Deflate {
+            client_no_context_takeover: false,
+        });
+
+        // Whole, fragmented and harmless UTF-8 binary messages pass.
+        let mut bytes = client_frame(2, false, &random);
+        bytes.extend(fragmented(2, &random, 20));
+        bytes.extend(client_frame(2, false, b"hello"));
+        let (seen, outcome) = send_through(crs_inspection(Limits), None, &bytes).await;
+        assert_eq!(
+            (seen, outcome),
+            (
+                vec![binary(&random), binary(&random), binary(b"hello")],
+                "completed"
+            )
+        );
+
+        // Text sent as binary is judged, in one frame or across two.
+        for bytes in [client_frame(2, false, attack), fragmented(2, attack, 10)] {
+            let (seen, outcome) = send_through(crs_inspection(Limits), None, &bytes).await;
+            assert_eq!((seen, outcome), (vec![], "closed:policy_violation"));
+        }
+
+        // Compressed: random binary passes inflated, compressed text sent as
+        // binary is judged.
+        let mut z = flate2::Compress::new(flate2::Compression::default(), false);
+        let mut bytes = client_frame(2, true, &deflate_message(&mut z, &random));
+        bytes.extend(client_frame(2, true, &deflate_message(&mut z, attack)));
+        let (seen, outcome) = send_through(crs_inspection(Limits), deflate, &bytes).await;
+        assert_eq!(
+            (seen, outcome),
+            (vec![binary(&random)], "closed:policy_violation")
+        );
+
+        // A compressed bomb is refused while inflating.
+        let mut z = flate2::Compress::new(flate2::Compression::default(), false);
+        let bomb = client_frame(2, true, &deflate_message(&mut z, &vec![0u8; 32 << 20]));
+        let (seen, outcome) = send_through(crs_inspection(Limits), deflate, &bomb).await;
+        assert_eq!((seen, outcome), (vec![], "closed:message_too_big"));
+
+        // The size limit.
+        let mut inspect = crs_inspection(Limits);
+        inspect.rules.max_message_bytes = 32;
+        let (seen, outcome) = send_through(inspect, None, &client_frame(2, false, &random)).await;
+        assert_eq!((seen, outcome), (vec![], "closed:message_too_big"));
+
+        // The rate limit.
+        let mut inspect = crs_inspection(Limits);
+        inspect.rules.max_messages_per_minute = 2;
+        let one = client_frame(2, false, &random);
+        let (seen, outcome) = send_through(inspect, None, &one.repeat(3)).await;
+        assert_eq!(
+            (seen, outcome),
+            (
+                vec![binary(&random), binary(&random)],
+                "closed:message_rate"
+            )
+        );
     }
 
     #[test]
@@ -4949,6 +5229,7 @@ mod ws_relay_tests {
                 max_message_bytes: 256,
                 max_messages_per_minute: 100,
                 allow_binary: true,
+                binary: crate::security::policy::BinaryMessages::Waf,
                 compression: false,
             },
             mode: WafMode::Block,

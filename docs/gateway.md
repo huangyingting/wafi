@@ -1188,6 +1188,8 @@ inspect_responses = true      # CRS data-leakage, error-page and web-shell rules
 scan_uploads = true           # multipart files and binary bodies to ClamAV
 schemas = [{ path = "/api/orders", methods = ["POST"], schema_file = "/etc/wafi/schemas/order.json" }]
 websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
+# a site whose clients send protobuf, MessagePack or images:
+# websocket = { max_message_bytes = 1048576, binary = "limits" }
 
 [antivirus]
 clamd = "unix:/run/clamav/clamd.ctl"   # the wafi user must be allowed to use the socket
@@ -1201,6 +1203,66 @@ or is not UTF-8 text) or 1013 (the compute threads are full); a protocol
 error closes it with 1002 after the upstream's reply in flight has been
 delivered. Each refusal is logged (`WebSocket connection closed by
 policy`, with the reason and close code) and audited.
+
+WebSocket messages are judged as JSON request bodies to the upgrade URL: a
+JSON object or array as it is, other text as `{"message": ...}`. Binary
+messages (`allow_binary = true`, the default) are judged as the site's
+`binary` says:
+
+| `binary` | A binary message that is valid UTF-8 | Any other binary message |
+| --- | --- | --- |
+| `"waf"` (default) | judged as text | judged as text, each invalid UTF-8 sequence read as U+FFFD |
+| `"limits"` | judged as text | not judged by the WAF rules |
+
+Under both, every binary message keeps `max_message_bytes`,
+`max_messages_per_minute`, and (compressed) `edge.max_decompression_ratio`
+and the memory budget; `binary` only decides whether CRS reads it.
+`"limits"` needs `waf = true` and `allow_binary = true` (anything else is
+refused at load).
+
+- **Why "limits".** CRS is written for text, and random bytes read as text
+  trip it. In a test with the full CRS, about a quarter of 64-byte random
+  messages were refused: most for a NUL byte (920270, "invalid character
+  in request", which any message of 1 KiB or more almost always holds),
+  some as SQL injection (942100, libinjection). Protobuf, MessagePack,
+  CBOR, images and audio are refused the same way under `"waf"`, and a
+  binary message over `SecRequestBodyLimit` (1 MiB in the shipped engine
+  configuration) is refused as a too-large body, as text is.
+- **Why valid UTF-8 is always judged.** The opcode is the client's claim.
+  Before this option binary messages were never judged, so a client could
+  send its attack text with the binary opcode and pass. A message that
+  decodes as text is judged as text under either setting. Compressed,
+  encrypted or media bytes are practically never valid UTF-8 (a random
+  16-byte message is with odds of 1 in 10,000, a 64-byte one 1 in 10^16).
+  Small messages of protocols with ASCII-only content can be (a short
+  protobuf with small numbers and ASCII strings); they are judged as text,
+  and a NUL byte in one trips 920270 (other control bytes trip 920271 from
+  paranoia level 2). If that happens, exclude those rules for the site's
+  WebSocket path in its CRS tuning.
+- **What "limits" lets through.** Attack text with one invalid byte
+  added (`\xff<script>...`) is not UTF-8, so `"limits"` does not judge it.
+  A backend that decodes binary messages leniently reads the attack
+  anyway: Node's `Buffer.toString()` and `TextDecoder` (and so
+  `JSON.parse` of the data), browsers, Java's `new String(bytes, UTF_8)`
+  and Go's `encoding/json` (inside strings) replace the invalid byte with
+  U+FFFD and keep the rest. A strict decoder (Python's `bytes.decode()`,
+  Rust's `str::from_utf8`, serde_json) refuses the message. `"waf"` judges
+  what the lenient decoders read (every ASCII byte stays in place).
+  **`"limits"` is safe only for a backend that treats binary messages as
+  opaque bytes**: it parses them as protobuf, MessagePack, CBOR or media
+  (images, audio), or stores them, and never decodes them as text. Where
+  in doubt, keep `"waf"`.
+- **Fragments and compression.** A message's type is its first frame's;
+  continuation frames join it, and the message is judged whole, inflated
+  (permessage-deflate) first.
+
+The Autobahn failures in block mode in the 2026-12-29 evaluation
+(docs/proxy-comparison.md, C5) are text messages (cases 12.1, 12.4, 13.*
+and 9.1 send JSON and HTML files and long text with the text opcode) and are
+not changed by `binary`. The binary cases (12.2 a bitmap, 12.3 German text,
+12.5 a PDF) passed then, when binary messages were not judged; they are
+judged now (12.3, valid UTF-8, under either setting). The evaluation's
+`wafi-wsib` variant runs `binary = "limits"`.
 
 Response inspection goes on with the request's own WAF transaction, kept
 from the request phases: phases 3 and 4 run after them without evaluating
@@ -1545,7 +1607,7 @@ tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the cli
     class: jobs, refusals by reason (`overloaded`, `throttled`, `expired`,
     `panicked`), queue and run time, waiting and running.
   * The same holds for the other checks that read a whole body or message:
-    - a WebSocket text message of `waf_offload_bytes` or more is judged on
+    - a WebSocket message of `waf_offload_bytes` or more is judged on
       these threads, its JSON parse included; a full queue closes the
       connection with 1013 (try again later) in block mode, and lets the
       message pass in detect mode;

@@ -105,7 +105,8 @@ pub struct SchemaRoute {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WebSocketInspection {
-    /// Run the WAF over client messages (text as JSON; other text wrapped).
+    /// Run the WAF over client messages (text as JSON; other text wrapped;
+    /// binary as `binary` says).
     #[serde(default = "default_true")]
     pub waf: bool,
     #[serde(default = "default_ws_message")]
@@ -115,6 +116,9 @@ pub struct WebSocketInspection {
     pub max_messages_per_minute: u32,
     #[serde(default = "default_true")]
     pub allow_binary: bool,
+    /// How binary messages are judged when the WAF runs (`waf = true`).
+    #[serde(default)]
+    pub binary: BinaryMessages,
     /// Accept permessage-deflate (RFC 7692) from clients: their compressed
     /// messages are inflated (within `max_message_bytes` and
     /// `edge.max_decompression_ratio`) and inspected; the gateway never
@@ -122,6 +126,22 @@ pub struct WebSocketInspection {
     /// send uncompressed.
     #[serde(default = "default_true")]
     pub compression: bool,
+}
+
+/// How a site's binary WebSocket messages are judged. The opcode is the
+/// client's claim, so a binary message that is valid UTF-8 is judged as
+/// text either way.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BinaryMessages {
+    /// Every binary message is judged as text, each invalid UTF-8 sequence
+    /// read as U+FFFD (as browsers, Node, Java and Go decode them).
+    #[default]
+    Waf,
+    /// A binary message that is not valid UTF-8 keeps the size, rate and
+    /// decompression limits but is not run through the WAF rules (CRS is
+    /// written for text and refuses random bytes).
+    Limits,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -1346,6 +1366,12 @@ impl Policy {
                 inspection.response_limit_bytes >= 1024,
                 "response_limit_bytes is too small"
             );
+            if let Some(ws) = &inspection.websocket {
+                ensure!(
+                    ws.binary == BinaryMessages::Waf || (ws.waf && ws.allow_binary),
+                    "sites.\"{key}\".websocket.binary = \"limits\" needs waf = true and allow_binary = true"
+                );
+            }
             let mut schemas = Vec::new();
             for route in &inspection.schemas {
                 ensure!(
@@ -1833,6 +1859,36 @@ mod tests {
                 parsed.validate_remote_submission(&trusted).is_err(),
                 "cross-role file reuse must be rejected: {bad_toml}"
             );
+        }
+    }
+
+    /// `websocket.binary`: "waf" by default, "limits" only where binary
+    /// messages are accepted and the WAF runs, anything else refused at load.
+    #[test]
+    fn websocket_binary_is_validated_at_load() {
+        let config = crate::config::Config::parse(
+            "admin_token_file = \"/unused\"\n[[sites]]\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u\"]\n",
+        )
+        .unwrap();
+        let load = |ws: &str| {
+            Policy::compile(
+                Policy::parse(&format!("[sites.\"a.test\"]\nwebsocket = {{ {ws} }}\n"))?,
+                &Feeds::new(None),
+                &config,
+            )
+        };
+        let binary = |ws: &str| load(ws).unwrap().sites["a.test"].websocket.unwrap().binary;
+        assert_eq!(binary(""), BinaryMessages::Waf);
+        assert_eq!(binary("binary = \"waf\""), BinaryMessages::Waf);
+        assert_eq!(binary("binary = \"limits\""), BinaryMessages::Limits);
+        for bad in [
+            "binary = \"none\"",
+            "binary = \"Limits\"",
+            "binary = true",
+            "binary = \"limits\", allow_binary = false",
+            "binary = \"limits\", waf = false",
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
         }
     }
 }
