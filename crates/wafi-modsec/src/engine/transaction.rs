@@ -1105,6 +1105,7 @@ impl Transaction {
             .initial_state(self.state)
             .filter(|_| phase == Phase::RequestHeaders && untouched && !self.record_setvar_effects);
         let mut values = ValueCache::take();
+        values.start(ruleset.chains());
         if let Some((generation, slots)) = ruleset.cross_cache() {
             values.start_cross(generation, slots);
         }
@@ -1908,37 +1909,40 @@ impl Transaction {
             // A value the request holds that this rule found no match in
             // before (the same string, as a repeated argument name is) is
             // not tested again: its result is the same.
-            let held = match &value {
+            let place = match &value {
                 Cow::Borrowed(value) if cacheable => Some((value.as_ptr() as usize, value.len())),
                 _ => None,
             };
-            if held.is_some() && held == last_miss {
+            if place.is_some() && place == last_miss {
                 return;
             }
-            // A value an earlier request held, which this rule did not match
-            // then: the same bytes, the same verdict (super::cross).
-            let cross = match (&value, cross_slot) {
-                (Cow::Borrowed(value), Some(slot)) if cacheable => Some((*value, slot)),
+            // The value's number in the cache, looked up once for what the
+            // rule asks of it below; none when the cache is full.
+            let held = match &value {
+                Cow::Borrowed(value) if cacheable => values.held(value).map(|held| (held, *value)),
                 _ => None,
             };
-            if let Some((value, slot)) = cross {
-                if values.known_miss(value, slot) {
-                    last_miss = held;
+            // A value an earlier request held, which this rule did not match
+            // then: the same bytes, the same verdict (super::cross).
+            let cross = held.zip(cross_slot);
+            if let Some(((held, value), slot)) = cross {
+                if values.known_miss(held, value, slot) {
+                    last_miss = place;
                     return;
                 }
             }
 
             // multiMatch: see `match_stages`.
-            if let (Cow::Borrowed(value), true) = (&value, cacheable && rule.multi_match) {
-                match match_stages(values, value, rule, operator, too_short) {
+            if let (Some((held, value)), true) = (held, rule.multi_match) {
+                match match_stages(values, held, value, rule, operator, too_short) {
                     Ok(Some((stage, result))) => {
                         record(values.get(stage, value).0, result);
                         return;
                     }
                     Ok(None) => {
-                        last_miss = held;
-                        if let Some((value, slot)) = cross {
-                            values.note_miss(value, slot);
+                        last_miss = place;
+                        if let Some(((held, value), slot)) = cross {
+                            values.note_miss(held, value, slot);
                         }
                         return;
                     }
@@ -1947,38 +1951,38 @@ impl Transaction {
                 }
             }
 
-            if let (Cow::Borrowed(value), true) = (&value, cacheable && !rule.multi_match) {
-                let entry = match values.find(value, chain) {
+            if let (Some((held, value)), false) = (held, rule.multi_match) {
+                let entry = match values.find(held, chain) {
                     Some(entry) => entry,
                     None => {
                         // A value the rule's regex cannot match whatever the
                         // transformations make of it is not transformed.
                         if let Some(bounds) = too_short {
-                            let ruled_out = match values.untransformed(value) {
+                            let ruled_out = match values.untransformed(held, value) {
                                 Some(profile) => bounds.rules_out_profile(profile),
                                 None => bounds.rules_out(value.as_bytes()),
                             };
                             if ruled_out {
-                                last_miss = held;
-                                if let Some((value, slot)) = cross {
-                                    values.note_miss(value, slot);
+                                last_miss = place;
+                                if let Some(((held, value), slot)) = cross {
+                                    values.note_miss(held, value, slot);
                                 }
                                 return;
                             }
                         }
-                        let transformed = match values.untransformed(value).copied() {
+                        let transformed = match values.untransformed(held, value).copied() {
                             Some(profile) => rule.transformations.apply_profiled(value, &profile),
                             None => rule.transformations.apply(value),
                         };
-                        match values.insert(value, chain, transformed) {
+                        match values.insert(held, value, chain, transformed) {
                             Ok(entry) => entry,
                             Err(transformed) => {
                                 let result =
                                     operator.execute_for_rule(&transformed, rule.operator_negated);
                                 if !record(&transformed, result) {
-                                    last_miss = held;
-                                    if let Some((value, slot)) = cross {
-                                        values.note_miss(value, slot);
+                                    last_miss = place;
+                                    if let Some(((held, value), slot)) = cross {
+                                        values.note_miss(held, value, slot);
                                     }
                                 }
                                 return;
@@ -2004,9 +2008,9 @@ impl Transaction {
                     },
                 );
                 if !hit {
-                    last_miss = held;
-                    if let Some((value, slot)) = cross {
-                        values.note_miss(value, slot);
+                    last_miss = place;
+                    if let Some(((held, value), slot)) = cross {
+                        values.note_miss(held, value, slot);
                     }
                 }
                 return;
@@ -2084,7 +2088,8 @@ impl Transaction {
                 let mut all_known = true;
                 resolver.visit_all(spec.name, |_, value| {
                     all_known = all_known
-                        && matches!(&value, Cow::Borrowed(value) if values.known_miss(value, slot));
+                        && matches!(&value, Cow::Borrowed(value)
+                            if values.held(value).is_some_and(|held| values.known_miss(held, value, slot)));
                 });
                 if all_known {
                     continue;
@@ -2626,6 +2631,7 @@ fn decimal(mut n: usize, digits: &mut [u8; 20]) -> &str {
 #[inline(never)]
 fn match_stages(
     values: &mut ValueCache,
+    held: super::values::Held,
     value: &str,
     rule: &CompiledRule,
     operator: &dyn Operator,
@@ -2633,12 +2639,12 @@ fn match_stages(
 ) -> std::result::Result<Option<(usize, crate::operators::OperatorResult)>, ()> {
     if too_short.is_some_and(|bounds| {
         values
-            .untransformed(value)
+            .untransformed(held, value)
             .is_some_and(|profile| bounds.rules_out_profile(profile))
     }) {
         return Ok(None);
     }
-    let mut stage = values.untransformed_entry(value).ok_or(())?;
+    let mut stage = values.untransformed_entry(held, value).ok_or(())?;
     let mut changed = true;
     let mut stages = rule
         .stage_pipelines
@@ -2687,7 +2693,7 @@ fn match_stages(
         };
         consumed += 1;
         let (next, stage_changed) = values
-            .derive(value, stage, chain, transformation)
+            .derive(held, value, stage, chain, transformation)
             .ok_or(())?;
         changed = stage_changed;
         stage = next;

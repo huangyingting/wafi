@@ -322,3 +322,48 @@ ranking literal sets before reduction. Costs: ruleset load 0.15 → 0.45 s,
 about 25 MB of literal DFAs per ruleset. Later rounds (prepared TX-only
 initialisation, per-site presets) and the comparison with libmodsecurity
 and Coraza: docs/waf-comparison.md.
+
+The value cache (#134; `engine/values.rs`, `engine/literals.rs`). On a
+2 KB JSON body a phase made 903 cache entries for 75 values and 17 chains,
+826 of them the value unchanged, and searched 896 texts for the rules'
+strings, only 99 of them different: each chain had its own literal
+automaton, so the same value was searched once per chain, and every lookup
+hashed (address, length, chain), three or four times per rule and value
+(entry, verdicts across requests, the value's own profile). Now:
+- one automaton per phase holds every rule's strings; a text is searched
+  once and its marks (sparse: the words with a bit set) serve every chain,
+  a group of rules reading its run of words;
+- a chain that leaves a value as it is shares the value's entry, so a
+  value has as many entries as different texts;
+- a value is looked up once per rule (`ValueCache::held`): by a guess
+  first (rules visit a target's values in the same order, so the value
+  after the last one asked), else by hash; its entry for a chain is then a
+  cell of the chain's column, and its verdict-cache entry is kept with it.
+
+Instructions per transaction (callgrind, `crs_transaction` bench with
+`CRS_TX_ITERS`, CRS 4.32 as the gateway loads it with a site's preset,
+portable path; `wc_*` are the fixtures of scripts/bench/waf-compare):
+
+| Request | before | after | |
+| --- | ---: | ---: | ---: |
+| GET with a query (profile) | 617,632 | 595,766 | −3.5% |
+| 1.8 KB JSON POST (profile) | 2,415,949 | 2,166,876 | −10.3% |
+| form POST (profile) | 548,686 | 524,056 | −4.5% |
+| blocked SQL injection (profile) | 482,857 | 485,634 | +0.6% |
+| 4,000 token ids (JSON) | 24,145,884 | 22,449,230 | −7.0% |
+| `wc_get` | 533,454 | 517,679 | −3.0% |
+| `wc_form` | 636,988 | 616,086 | −3.3% |
+| `wc_json` | 481,507 | 465,123 | −3.4% |
+| `wc_json_2k` | 1,727,148 | 1,547,296 | −10.4% |
+| `wc_multipart` | 640,894 | 625,066 | −2.5% |
+| `wc_sqli` | 535,813 | 535,883 | +0.0% |
+| `wc_xss` | 594,899 | 577,001 | −3.0% |
+
+Costs: the literal automata of the CRS are 14.1 MB (four phases, all
+DFAs; 25 groups and 5,835 strings in phase 2's), against 11.5 MB as one
+automaton per group. A text with SQL keywords hits more outputs of the
+larger automaton: the blocked injection, whose values change under most
+chains and so share little, costs 0.6% more. Measured and dropped: a row of
+cells per value for every chain of the ruleset (47 for the CRS; the 4,000
+token ids went +15% from filling them), dense marks per text (25 words
+each; the token ids +11%).

@@ -124,10 +124,11 @@ Against the first Ice Lake run (before the matcher), the 2 KB JSON request went 
   - a rule whose targets a request lacks is skipped (target presence and width plans);
   - transformation chains are cached per value within a transaction;
   - literal prefilters run before regexes: the strings each rule's regex
-    needs, for all the rules with one transformation chain, are found in
-    one pass over a value by an in-house multi-literal DFA
-    (`wafi_common::multi_literal`, about 2× aho-corasick on the CRS's
-    groups), and a rule none of whose strings occur is passed over;
+    needs, for all the rules of a phase, are found in one pass over a text
+    by an in-house multi-literal DFA (`wafi_common::multi_literal`, about
+    2× aho-corasick on the CRS's groups), shared by every transformation
+    chain that leaves the value as it is, and a rule none of whose strings
+    occur is passed over;
   - each value's byte profile (its length and which byte values occur) is
     worked out once and shared by every rule and every transformation chain
     that leaves the value unchanged; a regex's requirements (a byte every

@@ -9,7 +9,10 @@
 //! A value is known by where it is stored: only values the request (or the
 //! response) holds are kept, which no rule changes while a phase runs, and
 //! the cache is emptied before every phase. A chain is known by the number
-//! the ruleset gave it ([`TransformationPipeline::id`]).
+//! the ruleset gave it ([`TransformationPipeline::id`]). A value is looked
+//! up once per rule ([`ValueCache::held`]); its entry for a chain is then a
+//! cell of its row, one per chain, and every chain that leaves the value as
+//! it is shares the value's own entry.
 //!
 //! [`TransformationPipeline::id`]: crate::transformations::TransformationPipeline::id
 
@@ -19,7 +22,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::cross::CrossCache;
-use super::literals::ChainLiterals;
+use super::literals::{ChainLiterals, PhaseLiterals};
 use crate::bytes::Profile;
 use crate::parser::VariableName;
 use crate::transformations::{Transformation, TransformationPipeline};
@@ -29,6 +32,11 @@ pub(crate) const UNTRANSFORMED: u32 = 1;
 
 /// The most entries a phase keeps; later values are transformed by each rule.
 const MAX_ENTRIES: usize = 1 << 14;
+/// The most values a phase keeps, and cells of their entries by chain (a
+/// value has a cell for each chain up to the last that transformed it):
+/// past them values are transformed by each rule.
+const MAX_VALUES: usize = 1 << 14;
+const MAX_CELLS: usize = 1 << 20;
 /// The most transformed text a phase keeps, in bytes. Room for the stages
 /// of a long value (a body of a few MiB), which the multiMatch rules
 /// otherwise each make again; a thread evaluates one phase at a time, and
@@ -37,7 +45,9 @@ const MAX_TEXT: usize = 16 << 20;
 /// What a cache may keep allocated between phases, so that one large request
 /// does not hold its memory for good.
 const RETAIN_ENTRIES: usize = 1 << 12;
+const RETAIN_CELLS: usize = 1 << 16;
 const RETAIN_TEXT: usize = 1 << 16;
+const RETAIN_MARKS: usize = 1 << 15;
 
 /// Whether the values of `variable` are stored in the request or the
 /// response, unchanged while a phase runs.
@@ -70,43 +80,87 @@ pub(crate) fn holds_request_data(variable: VariableName) -> bool {
     )
 }
 
-/// A value, by where it is and its length, with a chain number.
+/// A value, by where it is and its length.
 #[derive(PartialEq, Eq)]
 struct Key {
     at: usize,
     len: usize,
-    chain: u32,
 }
 
 impl std::hash::Hash for Key {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // One word: a value is longer than 2^32 bytes, or a ruleset has 2^32
-        // chains, only where a collision costs a comparison.
-        state.write_u64(
-            self.at as u64 ^ ((self.len as u64) << 32 | u64::from(self.chain)).rotate_left(17),
-        );
+        // One word: a value is longer than 2^32 bytes only where a collision
+        // costs a comparison.
+        state.write_u64(self.at as u64 ^ (self.len as u64).rotate_left(32));
     }
 }
 
-/// A value's transformed text and the profile of its bytes.
+/// A value the cache keeps, by its number: what [`ValueCache::held`] gives,
+/// looked up once for all that a rule asks of the value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Held(u32);
+
+/// What the cache knows of a value.
+struct Value {
+    /// Where the value is.
+    at: usize,
+    len: usize,
+    /// Its entry in the cache across requests: [`NO_CROSS`] for none,
+    /// [`UNASKED`] before the first rule asks.
+    cross: u32,
+    /// The value looked up after it the last time ([`NONE`]: none yet).
+    /// Rules visit a target's values in the same order, so the value after
+    /// this one is most often this one's `next`, found without hashing.
+    next: u32,
+}
+
+/// A text a value was transformed into, the profile of its bytes and the
+/// marks of the phase's strings it holds. Every chain that makes the same
+/// text of a value shares its entry: the value as it is, for most.
 struct Entry {
     /// Where the text is in [`ValueCache::text`]; `None` when it is the
     /// value itself.
     text: Option<(u32, u32)>,
     profile: Profile,
-    /// `(literal_group, offset_in_marks)` for the rules whose strings the text
-    /// holds, once a rule asked (super::literals). Tagged with `literal_group`
-    /// so entries can never return another group's bitset.
-    marks: Option<(u32, u32)>,
+    /// The marks of every rule of the phase whose strings the text holds,
+    /// once a rule asked (super::literals): the words of them not empty, at
+    /// [`ValueCache::found`]`[start..end]`, as `(phase strings, start,
+    /// end)`. Tagged with the phase's strings, so an entry never gives marks
+    /// laid out for others.
+    marks: Option<(u32, u32, u32)>,
 }
+
+/// No entry: a chain the value was not transformed by yet.
+const NONE: u32 = u32::MAX;
 
 /// Values a phase transformed, by value and chain.
 #[derive(Default)]
 pub(crate) struct ValueCache {
+    /// Each value's number, by where it is.
     index: HashMap<Key, u32, BuildHasherDefault<KeyHasher>>,
+    values: Vec<Value>,
+    /// The value [`held`](Self::held) gave last ([`NONE`]: none).
+    last: u32,
+    /// The column of each chain in `columns`, by chain number ([`NONE`]:
+    /// no value was transformed by the chain yet); as many as the ruleset
+    /// has chains ([`start`](Self::start)): none is kept for a chain
+    /// numbered past them.
+    column_of: Vec<u32>,
+    /// For each chain the phase uses, the entry of each value transformed by
+    /// it, by value number ([`NONE`]: not yet; a column ends at its last
+    /// value). The first `used` are this phase's; the others kept for reuse.
+    columns: Vec<Vec<u32>>,
+    used: usize,
+    /// The cells of the columns, together.
+    cells: usize,
     entries: Vec<Entry>,
     text: String,
+    /// The words of entries' marks that are not empty, as (word, bits).
+    found: Vec<(u32, u64)>,
+    /// Zeros, where a search adds up its marks (`PhaseLiterals::mark`).
+    scratch: Vec<u64>,
+    /// The marks of summaries.
     marks: Vec<u64>,
     /// What the values of a variable transformed by a chain hold together
     /// ([`summary`](Self::summary)).
@@ -116,9 +170,6 @@ pub(crate) struct ValueCache {
     /// What rules concluded of values in earlier requests (super::cross),
     /// while a phase runs.
     cross: Option<CrossCache>,
-    /// Each value's entry in `cross` ([`NO_CROSS`]: none), by where the value
-    /// is.
-    cross_entries: HashMap<Key, u32, BuildHasherDefault<KeyHasher>>,
     /// The verdict cache filled up during this phase: a request of more
     /// values than it keeps (a form of thousands of arguments) gains nothing
     /// more from it, so the rest of the phase does not look values up.
@@ -127,6 +178,8 @@ pub(crate) struct ValueCache {
 
 /// A value with no entry in the cache across requests.
 const NO_CROSS: u32 = u32::MAX;
+/// A value not looked up in the cache across requests yet.
+const UNASKED: u32 = u32::MAX - 1;
 
 /// The summary of the values of a variable transformed by a chain.
 struct Union {
@@ -174,16 +227,29 @@ impl ValueCache {
             .unwrap_or_default()
     }
 
+    /// Keep values transformed by the chains of a ruleset of `chains`
+    /// chains (numbered below it), from now on.
+    pub(crate) fn start(&mut self, chains: u32) {
+        self.column_of.clear();
+        self.column_of.resize(chains as usize, NONE);
+        self.clear();
+    }
+
     /// Forget every value, as when the request's data changed under it
     /// (`@restpath` adding `ARGS_PATH`).
     pub(crate) fn clear(&mut self) {
         self.index.clear();
+        self.values.clear();
+        self.last = NONE;
+        self.column_of.fill(NONE);
+        self.used = 0;
+        self.cells = 0;
         self.entries.clear();
         self.text.clear();
+        self.found.clear();
         self.marks.clear();
         self.unions.clear();
         self.union_index.clear();
-        self.cross_entries.clear();
         self.cross_full = false;
     }
 
@@ -194,37 +260,137 @@ impl ValueCache {
         self.cross_full = false;
     }
 
-    /// The entry of `value` in the cache across requests, if it has one.
-    fn cross_entry(&mut self, value: &str) -> Option<u32> {
+    /// The number of `value`, a value the request holds, made if it has
+    /// none. `None` when the cache is full.
+    #[inline]
+    pub(crate) fn held(&mut self, value: &str) -> Option<Held> {
+        let (at, len) = (value.as_ptr() as usize, value.len());
+        let is = |v: &Value| v.at == at && v.len == len;
+        // The value asked last, or the one after it the last time.
+        if let Some(last) = self.values.get(self.last as usize) {
+            if is(last) {
+                return Some(Held(self.last));
+            }
+            if self.values.get(last.next as usize).is_some_and(is) {
+                self.last = last.next;
+                return Some(Held(self.last));
+            }
+        }
+        self.held_by_index(at, len)
+    }
+
+    /// [`held`](Self::held), by the index.
+    #[inline(never)]
+    fn held_by_index(&mut self, at: usize, len: usize) -> Option<Held> {
+        let number = match self.index.get(&Key { at, len }) {
+            Some(&number) => number,
+            None => {
+                let number = self.values.len();
+                if number >= MAX_VALUES {
+                    return None;
+                }
+                self.values.push(Value {
+                    at,
+                    len,
+                    cross: UNASKED,
+                    next: NONE,
+                });
+                self.index.insert(Key { at, len }, number as u32);
+                number as u32
+            }
+        };
+        if let Some(last) = self.values.get_mut(self.last as usize) {
+            last.next = number;
+        }
+        self.last = number;
+        Some(Held(number))
+    }
+
+    /// Keep `entry` as that of value `held` transformed by chain `chain`,
+    /// unless the chain is past the ruleset's or the cache is full.
+    #[inline]
+    fn set(&mut self, held: Held, chain: u32, entry: usize) {
+        let Some(&column) = self.column_of.get(chain as usize) else {
+            return;
+        };
+        match self.columns.get_mut(column as usize) {
+            Some(cells) if (held.0 as usize) < cells.len() => cells[held.0 as usize] = entry as u32,
+            _ => self.set_growing(held, chain, entry),
+        }
+    }
+
+    /// [`set`](Self::set), in a column not yet long enough or not yet made.
+    #[inline(never)]
+    fn set_growing(&mut self, held: Held, chain: u32, entry: usize) {
+        let column = self.column_of[chain as usize];
+        let column = if column != NONE {
+            column as usize
+        } else {
+            let column = self.used;
+            if column == self.columns.len() {
+                self.columns.push(Vec::new());
+            }
+            self.columns[column].clear();
+            self.used += 1;
+            self.column_of[chain as usize] = column as u32;
+            column
+        };
+        let cells = &mut self.columns[column];
+        let at = held.0 as usize;
+        if at >= cells.len() {
+            // Room for every value so far: the values after this one are
+            // most often transformed by the chain next.
+            let len = self.values.len().max(at + 1);
+            if self.cells + len - cells.len() > MAX_CELLS {
+                return;
+            }
+            self.cells += len - cells.len();
+            cells.resize(len, NONE);
+        }
+        cells[at] = entry as u32;
+    }
+
+    /// The entry of `value`, held as `held`, in the cache across requests,
+    /// if it has one.
+    fn cross_entry(&mut self, held: Held, value: &str) -> Option<u32> {
+        match self.values[held.0 as usize].cross {
+            UNASKED => self.ask_cross(held, value),
+            NO_CROSS => None,
+            entry => Some(entry),
+        }
+    }
+
+    /// [`cross_entry`](Self::cross_entry), the first time a rule asks.
+    #[inline(never)]
+    fn ask_cross(&mut self, held: Held, value: &str) -> Option<u32> {
         if self.cross_full {
             return None;
         }
         let cross = self.cross.as_mut()?;
-        let full = &mut self.cross_full;
-        let entry = *self.cross_entries.entry(key(value, 0)).or_insert_with(|| {
-            cross.entry(value).unwrap_or_else(|| {
-                // Refused although short enough to keep: the cache is full.
-                *full |= value.len() <= super::cross::MAX_VALUE;
-                NO_CROSS
-            })
+        let entry = cross.entry(value).unwrap_or_else(|| {
+            // Refused although short enough to keep: the cache is full.
+            self.cross_full |= value.len() <= super::cross::MAX_VALUE;
+            NO_CROSS
         });
+        self.values[held.0 as usize].cross = entry;
         (entry != NO_CROSS).then_some(entry)
     }
 
     /// Whether the rule in cross-request slot `slot` is known, from an
-    /// earlier request, not to match `value`, a value the request holds.
+    /// earlier request, not to match `value`, a value the request holds
+    /// (`held`).
     #[inline]
-    pub(crate) fn known_miss(&mut self, value: &str, slot: u32) -> bool {
-        match self.cross_entry(value) {
+    pub(crate) fn known_miss(&mut self, held: Held, value: &str, slot: u32) -> bool {
+        match self.cross_entry(held, value) {
             Some(entry) => self.cross.as_ref().is_some_and(|c| c.misses(entry, slot)),
             None => false,
         }
     }
 
-    /// Note that the rule in slot `slot` did not match `value`.
+    /// Note that the rule in slot `slot` did not match `value` (`held`).
     #[inline]
-    pub(crate) fn note_miss(&mut self, value: &str, slot: u32) {
-        if let Some(entry) = self.cross_entry(value) {
+    pub(crate) fn note_miss(&mut self, held: Held, value: &str, slot: u32) {
+        if let Some(entry) = self.cross_entry(held, value) {
             if let Some(cross) = self.cross.as_mut() {
                 cross.note_miss(entry, slot);
             }
@@ -238,8 +404,11 @@ impl ValueCache {
             cross.give_back();
         }
         if self.entries.capacity() > RETAIN_ENTRIES
+            || self.values.capacity() > RETAIN_ENTRIES
+            || self.columns.iter().map(Vec::capacity).sum::<usize>() > RETAIN_CELLS
             || self.text.capacity() > RETAIN_TEXT
-            || self.marks.capacity() > RETAIN_ENTRIES
+            || self.found.capacity() > RETAIN_MARKS
+            || self.marks.capacity() > RETAIN_MARKS
         {
             return;
         }
@@ -247,78 +416,75 @@ impl ValueCache {
         let _ = SPARE.try_with(|spare| *spare.borrow_mut() = Some(self));
     }
 
-    /// The entry of `value` transformed by chain `chain`, if there is one.
+    /// The entry of value `held` transformed by chain `chain`, if there is
+    /// one.
     #[inline]
-    pub(crate) fn find(&self, value: &str, chain: u32) -> Option<usize> {
-        if self.entries.is_empty() {
+    pub(crate) fn find(&self, held: Held, chain: u32) -> Option<usize> {
+        let column = *self.column_of.get(chain as usize)?;
+        if column == NONE {
             return None;
         }
-        self.index.get(&key(value, chain)).map(|&i| i as usize)
+        let entry = *self.columns[column as usize].get(held.0 as usize)?;
+        (entry != NONE).then_some(entry as usize)
     }
 
-    /// Keep `transformed`, what chain `chain` made of `value`. Gives it back
-    /// when the cache is full.
+    /// Keep `transformed`, what chain `chain` made of `value` (`held`).
+    /// Gives it back when the cache is full.
     pub(crate) fn insert<'v>(
         &mut self,
+        held: Held,
         value: &str,
         chain: u32,
         transformed: Cow<'v, str>,
     ) -> Result<usize, Cow<'v, str>> {
-        let changed = matches!(transformed, Cow::Owned(_)) && *transformed != *value;
-        if self.entries.len() >= MAX_ENTRIES
-            || changed && self.text.len() + transformed.len() > MAX_TEXT
-        {
+        if chain as usize >= self.column_of.len() {
             return Err(transformed);
         }
-        let text = changed.then(|| {
-            let start = self.text.len();
-            self.text.push_str(&transformed);
-            (start as u32, transformed.len() as u32)
-        });
-        // A chain that left the value as it is shares the value's profile,
-        // worked out once: a long value (a request body) is not read again
-        // for each of the dozens of chains that leave it alone.
-        let profile = if changed || chain == UNTRANSFORMED {
-            Profile::of(&transformed)
-        } else if let Some(index) = self.find(value, UNTRANSFORMED) {
-            self.entries[index].profile
-        } else {
-            let profile = Profile::of(value);
-            if self.entries.len() + 1 < MAX_ENTRIES {
-                self.index
-                    .insert(key(value, UNTRANSFORMED), self.entries.len() as u32);
-                self.entries.push(Entry {
-                    text: None,
-                    profile,
-                    marks: None,
-                });
-            }
-            profile
-        };
+        // A chain that left the value as it is shares the value's entry, its
+        // profile worked out once: a long value (a request body) is not read
+        // again for each of the dozens of chains that leave it alone, nor
+        // searched for strings again.
+        if matches!(transformed, Cow::Borrowed(_)) || *transformed == *value {
+            let Some(index) = self.untransformed_entry(held, value) else {
+                return Err(transformed);
+            };
+            self.set(held, chain, index);
+            return Ok(index);
+        }
+        if self.entries.len() >= MAX_ENTRIES || self.text.len() + transformed.len() > MAX_TEXT {
+            return Err(transformed);
+        }
+        let start = self.text.len();
+        self.text.push_str(&transformed);
         let index = self.entries.len();
         self.entries.push(Entry {
-            text,
-            profile,
+            text: Some((start as u32, transformed.len() as u32)),
+            profile: Profile::of(&transformed),
             marks: None,
         });
-        self.index.insert(key(value, chain), index as u32);
+        self.set(held, chain, index);
         Ok(index)
     }
 
-    /// The entry of `value` transformed by chain `chain`, which is the chain
-    /// of entry `from` followed by `transformation`, made from `from`'s text,
-    /// along with whether `transformation` actually changed the text.
-    /// Returns `None` when the cache is full.
+    /// The entry of `value` (`held`) transformed by chain `chain`, which is
+    /// the chain of entry `from` followed by `transformation`, made from
+    /// `from`'s text, along with whether `transformation` actually changed
+    /// the text. Returns `None` when the cache is full.
     ///
-    /// Never aliases two distinct chain IDs to the same `Entry` in `self.index`,
-    /// because each chain has its own `ChainLiterals` group and bitset layout.
+    /// A transformation that leaves the text as it is gives `from` itself:
+    /// an entry's marks are those of every chain's strings (super::literals),
+    /// so chains can share it.
     pub(crate) fn derive(
         &mut self,
+        held: Held,
         value: &str,
         from: usize,
         chain: u32,
         transformation: &dyn Transformation,
     ) -> Option<(usize, bool)> {
+        if chain as usize >= self.column_of.len() {
+            return None;
+        }
         let current = match self.entries[from].text {
             Some((start, len)) => &self.text[start as usize..(start + len) as usize],
             None => value,
@@ -329,9 +495,10 @@ impl ValueCache {
             .reacts_to()
             .is_some_and(|set| !self.entries[from].profile.holds_any(set));
         if untouched || transformation.leaves_unchanged(current) {
+            self.set(held, chain, from);
             return Some((from, false));
         }
-        if let Some(index) = self.find(value, chain) {
+        if let Some(index) = self.find(held, chain) {
             let changed = if self.entries[index].text == self.entries[from].text {
                 false
             } else {
@@ -350,19 +517,8 @@ impl ValueCache {
         let next = match transformation.transform(current) {
             Cow::Owned(next) if next != current => next,
             _ => {
-                // Allocate a distinct Entry for `chain` sharing `from`'s text
-                // slice and profile, with fresh `marks: None`, so `chain`'s
-                // literal group never collides with `from`'s literal group.
-                let index = self.entries.len();
-                let source_text = self.entries[from].text;
-                let source_profile = self.entries[from].profile;
-                self.entries.push(Entry {
-                    text: source_text,
-                    profile: source_profile,
-                    marks: None,
-                });
-                self.index.insert(key(value, chain), index as u32);
-                return Some((index, false));
+                self.set(held, chain, from);
+                return Some((from, false));
             }
         };
         if self.text.len() + next.len() > MAX_TEXT {
@@ -376,23 +532,39 @@ impl ValueCache {
             profile: Profile::of(&next),
             marks: None,
         });
-        self.index.insert(key(value, chain), index as u32);
+        self.set(held, chain, index);
         Some((index, true))
     }
 
-    /// The entry of `value` as it is ([`UNTRANSFORMED`]). `None` when the
-    /// cache is full.
-    pub(crate) fn untransformed_entry(&mut self, value: &str) -> Option<usize> {
-        match self.find(value, UNTRANSFORMED) {
+    /// The entry of `value` (`held`) as it is ([`UNTRANSFORMED`]). `None`
+    /// when the cache is full.
+    pub(crate) fn untransformed_entry(&mut self, held: Held, value: &str) -> Option<usize> {
+        match self.find(held, UNTRANSFORMED) {
             Some(index) => Some(index),
-            None => self.insert(value, UNTRANSFORMED, Cow::Borrowed(value)).ok(),
+            None => self.new_untransformed(held, value),
         }
     }
 
-    /// The profile of `value` as it is, kept as the entry of
+    /// [`untransformed_entry`](Self::untransformed_entry), made.
+    #[inline(never)]
+    fn new_untransformed(&mut self, held: Held, value: &str) -> Option<usize> {
+        if UNTRANSFORMED as usize >= self.column_of.len() || self.entries.len() >= MAX_ENTRIES {
+            return None;
+        }
+        let index = self.entries.len();
+        self.entries.push(Entry {
+            text: None,
+            profile: Profile::of(value),
+            marks: None,
+        });
+        self.set(held, UNTRANSFORMED, index);
+        Some(index)
+    }
+
+    /// The profile of `value` (`held`) as it is, kept as the entry of
     /// [`UNTRANSFORMED`]. `None` when the cache is full.
-    pub(crate) fn untransformed(&mut self, value: &str) -> Option<&Profile> {
-        let index = self.untransformed_entry(value)?;
+    pub(crate) fn untransformed(&mut self, held: Held, value: &str) -> Option<&Profile> {
+        let index = self.untransformed_entry(held, value)?;
         Some(&self.entries[index].profile)
     }
 
@@ -406,30 +578,47 @@ impl ValueCache {
         literals: &ChainLiterals,
         slot: u32,
     ) -> bool {
-        let at = self.marks_at(index, value, literals);
-        self.marks[at + slot as usize / 64] & (1 << (slot % 64)) != 0
+        let word = (literals.offset() + slot as usize / 64) as u32;
+        let marks = self.marks_at(index, value, literals);
+        self.found[marks]
+            .iter()
+            .any(|&(w, bits)| w == word && bits & (1 << (slot % 64)) != 0)
     }
 
-    /// Where in [`marks`](Self::marks) the marks of entry `index`, made of
-    /// `value`, are: worked out by `literals`, the strings of the entry's
-    /// chain, the first time a rule asks.
-    fn marks_at(&mut self, index: usize, value: &str, literals: &ChainLiterals) -> usize {
-        let group = literals.group();
+    /// Where in [`found`](Self::found) the marks of entry `index`, made of
+    /// `value`, are: worked out by the strings of `literals`'s phase, the
+    /// first time a rule of any chain asks.
+    fn marks_at(
+        &mut self,
+        index: usize,
+        value: &str,
+        literals: &ChainLiterals,
+    ) -> std::ops::Range<usize> {
+        let phase = literals.phase();
         let entry = &self.entries[index];
-        if let Some((cached_group, at)) = entry.marks {
-            if cached_group == group {
-                return at as usize;
-            }
+        match entry.marks {
+            Some((strings, start, end)) if strings == phase.id() => start as usize..end as usize,
+            _ => self.mark(index, value, phase),
         }
-        let at = self.marks.len();
-        self.marks.resize(at + literals.words(), 0);
+    }
+
+    /// [`marks_at`](Self::marks_at), worked out.
+    #[inline(never)]
+    fn mark(&mut self, index: usize, value: &str, phase: &PhaseLiterals) -> std::ops::Range<usize> {
+        let entry = &self.entries[index];
+        let start = self.found.len();
         let text = match entry.text {
             Some((start, len)) => &self.text[start as usize..(start + len) as usize],
             None => value,
         };
-        literals.mark(&entry.profile.bytes(text), &mut self.marks[at..]);
-        self.entries[index].marks = Some((group, at as u32));
-        at
+        phase.mark(
+            &entry.profile.bytes(text),
+            &mut self.scratch,
+            &mut self.found,
+        );
+        let end = self.found.len();
+        self.entries[index].marks = Some((phase.id(), start as u32, end as u32));
+        start..end
     }
 
     /// What every value of `variable`, transformed by `pipeline`, holds
@@ -458,7 +647,7 @@ impl ValueCache {
             // target the rule's own checks pass over cheaply.
             None => {
                 let literals = literals?;
-                let words = literals.words();
+                let (offset, words) = (literals.offset(), literals.words());
                 let at = self.marks.len();
                 self.marks.resize(at + words, 0);
                 let mut profile = Some(Profile::default());
@@ -474,9 +663,13 @@ impl ValueCache {
                     if let Some(union) = &mut profile {
                         union.add(&self.entries[entry].profile);
                     }
-                    let marks = self.marks_at(entry, value, literals);
-                    for word in 0..words {
-                        self.marks[at + word] |= self.marks[marks + word];
+                    for i in self.marks_at(entry, value, literals) {
+                        let (word, bits) = self.found[i];
+                        if let Some(word) =
+                            (word as usize).checked_sub(offset).filter(|&w| w < words)
+                        {
+                            self.marks[at + word] |= bits;
+                        }
                     }
                 });
                 self.unions.push(Union {
@@ -498,15 +691,16 @@ impl ValueCache {
     /// The entry of `value`, a value the request holds, transformed by
     /// `pipeline`, made now if there is none. `None` when the cache is full.
     fn entry_of(&mut self, value: &str, pipeline: &TransformationPipeline) -> Option<usize> {
+        let held = self.held(value)?;
         let chain = pipeline.id();
-        match self.find(value, chain) {
+        match self.find(held, chain) {
             Some(index) => Some(index),
             None => {
-                let transformed = match self.untransformed(value).copied() {
+                let transformed = match self.untransformed(held, value).copied() {
                     Some(profile) => pipeline.apply_profiled(value, &profile),
                     None => pipeline.apply(value),
                 };
-                self.insert(value, chain, transformed).ok()
+                self.insert(held, value, chain, transformed).ok()
             }
         }
     }
@@ -520,15 +714,6 @@ impl ValueCache {
             None => value,
         };
         (text, &entry.profile)
-    }
-}
-
-#[inline]
-fn key(value: &str, chain: u32) -> Key {
-    Key {
-        at: value.as_ptr() as usize,
-        len: value.len(),
-        chain,
     }
 }
 
@@ -575,32 +760,89 @@ mod tests {
     #[test]
     fn values_are_known_by_where_they_are() {
         let mut cache = ValueCache::default();
+        cache.start(8);
         let a = String::from("Hello");
         let b = String::from("Hello");
-        assert_eq!(cache.find(&a, 2), None);
-        let i = cache.insert(&a, 2, Cow::Owned("hello".into())).unwrap();
-        assert_eq!(cache.find(&a, 2), Some(i));
-        assert_eq!(cache.find(&b, 2), None);
-        assert_eq!(cache.find(&a, 3), None);
-        assert_eq!(cache.find(&a[..4], 2), None);
+        let ha = cache.held(&a).unwrap();
+        let hb = cache.held(&b).unwrap();
+        assert_ne!(ha, hb);
+        assert_eq!(cache.held(&a), Some(ha));
+        assert_ne!(cache.held(&a[..4]), Some(ha));
+        assert_eq!(cache.find(ha, 2), None);
+        let i = cache.insert(ha, &a, 2, Cow::Owned("hello".into())).unwrap();
+        assert_eq!(cache.find(ha, 2), Some(i));
+        assert_eq!(cache.find(hb, 2), None);
+        assert_eq!(cache.find(ha, 3), None);
         assert_eq!(cache.get(i, &a).0, "hello");
-        let j = cache.insert(&a, 3, Cow::Borrowed(&a)).unwrap();
+        // A chain that leaves the value as it is shares the value's entry.
+        let j = cache.insert(ha, &a, 3, Cow::Borrowed(&a)).unwrap();
         let (text, profile) = cache.get(j, &a);
         assert_eq!(text.as_ptr(), a.as_ptr());
         assert!(profile.has(b'H'));
-        assert_eq!(cache.untransformed(&b).map(Profile::len), Some(5));
+        assert_eq!(cache.untransformed_entry(ha, &a), Some(j));
+        let k = cache.insert(ha, &a, 4, Cow::Owned(a.clone())).unwrap();
+        assert_eq!(k, j);
+        assert_eq!(cache.untransformed(hb, &b).map(Profile::len), Some(5));
+        // A chain past the ruleset's is not kept.
+        assert!(cache.insert(ha, &a, 8, Cow::Owned("x".into())).is_err());
+        assert_eq!(cache.find(ha, 8), None);
     }
 
     #[test]
     fn a_full_cache_hands_the_text_back() {
         let mut cache = ValueCache::default();
+        cache.start(8);
         let big = "x".repeat(MAX_TEXT);
         let value = String::from("y");
+        let held = cache.held(&value).unwrap();
         assert!(cache
-            .insert(&value, 2, Cow::Owned(big.clone() + "z"))
+            .insert(held, &value, 2, Cow::Owned(big.clone() + "z"))
             .is_err());
-        assert!(cache.insert(&value, 2, Cow::Owned(big)).is_ok());
-        assert!(cache.insert(&value, 3, Cow::Owned("zz".into())).is_err());
-        assert!(cache.insert(&value, 4, Cow::Borrowed(&value)).is_ok());
+        assert!(cache.insert(held, &value, 2, Cow::Owned(big)).is_ok());
+        assert!(cache
+            .insert(held, &value, 3, Cow::Owned("zz".into()))
+            .is_err());
+        assert!(cache.insert(held, &value, 4, Cow::Borrowed(&value)).is_ok());
+    }
+
+    #[test]
+    fn values_are_found_in_the_order_they_were_asked_and_in_any_other() {
+        let mut cache = ValueCache::default();
+        cache.start(4);
+        let values: Vec<String> = (0..50).map(|i| (i % 7).to_string()).collect();
+        let held: Vec<Held> = values.iter().map(|v| cache.held(v).unwrap()).collect();
+        for round in 0..3 {
+            for (i, v) in values.iter().enumerate() {
+                let i = if round == 1 { values.len() - 1 - i } else { i };
+                let v = if round == 1 { &values[i] } else { v };
+                assert_eq!(cache.held(v), Some(held[i]));
+            }
+        }
+        let distinct: std::collections::HashSet<u32> = held.iter().map(|h| h.0).collect();
+        assert_eq!(distinct.len(), values.len());
+    }
+
+    #[test]
+    fn the_cells_are_bounded() {
+        let mut cache = ValueCache::default();
+        let chains = MAX_CELLS / MAX_VALUES + 3;
+        cache.start(chains as u32);
+        let values: Vec<String> = (0..=MAX_VALUES).map(|i| i.to_string()).collect();
+        let held: Vec<Option<Held>> = values.iter().map(|v| cache.held(v)).collect();
+        assert!(held[..MAX_VALUES].iter().all(Option::is_some));
+        assert_eq!(held[MAX_VALUES], None);
+        // The last value's cell in each chain's column costs a column: past
+        // the cells, a text is still given, but not kept.
+        let (last, value) = (held[MAX_VALUES - 1].unwrap(), &values[MAX_VALUES - 1]);
+        for chain in 2..chains as u32 {
+            let text = format!("t{chain}");
+            let entry = cache.insert(last, value, chain, Cow::Owned(text.clone()));
+            assert_eq!(cache.get(entry.unwrap(), value).0, text);
+            let kept = (chain as usize - 1) * MAX_VALUES <= MAX_CELLS;
+            assert_eq!(cache.find(last, chain).is_some(), kept, "chain {chain}");
+        }
+        assert!(cache
+            .insert(last, value, chains as u32, Cow::Owned("x".into()))
+            .is_err());
     }
 }

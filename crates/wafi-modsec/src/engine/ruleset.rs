@@ -326,7 +326,9 @@ impl Rules {
         Ok(names.into_boxed_slice())
     }
 
-    fn number_chains(&mut self) {
+    /// Number the rules' transformation chains; how many numbers there are
+    /// (every chain's is below it).
+    fn number_chains(&mut self) -> u32 {
         let mut numbers = HashMap::new();
         let mut number = |identity| {
             let next = UNTRANSFORMED + 1 + numbers.len() as u32;
@@ -356,6 +358,7 @@ impl Rules {
                 rule.transformations.set_id(id);
             }
         }
+        UNTRANSFORMED + 1 + numbers.len() as u32
     }
 }
 
@@ -383,6 +386,9 @@ pub struct CompiledRuleset {
     /// The strings the operators of each group of rules need, a group being
     /// the rules of a phase with one transformation chain (super::literals).
     chain_literals: Vec<Option<ChainLiterals>>,
+    /// How many transformation chains the rules have (their numbers are
+    /// below this).
+    chains: u32,
     /// The `SecComponentSignature` names, in the order written.
     components: Vec<String>,
     /// `SecWebAppId` (empty unless set, as in v3).
@@ -473,6 +479,7 @@ impl CompiledRuleset {
             presets: Box::default(),
             plans: HashMap::new(),
             chain_literals: Vec::new(),
+            chains: 0,
             components: Vec::new(),
             web_app_id: Arc::from(""),
             geo_db: None,
@@ -936,7 +943,7 @@ impl CompiledRuleset {
         });
         ruleset.audit_log =
             super::audit::AuditLog::open(&audit_config, ctl_audit_engine)?.map(Arc::new);
-        ruleset.rules.number_chains();
+        ruleset.chains = ruleset.rules.number_chains();
         report_unresolvable_operands(&unresolvable_operands);
 
         // The rules are final now. An engine that is off runs none of them.
@@ -1011,6 +1018,15 @@ impl CompiledRuleset {
     #[inline]
     pub(super) fn cross_cache(&self) -> Option<(u64, u32)> {
         (self.cross_slots > 0).then_some((self.cross_generation, self.cross_slots))
+    }
+
+    /// How many transformation chains the rules have: their numbers
+    /// ([`TransformationPipeline::id`]) are below this.
+    ///
+    /// [`TransformationPipeline::id`]: crate::transformations::TransformationPipeline::id
+    #[inline]
+    pub(super) fn chains(&self) -> u32 {
+        self.chains
     }
 
     /// The strings the operators of the rules of group `group` need.
