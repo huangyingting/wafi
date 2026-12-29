@@ -493,12 +493,16 @@ impl Sched {
             return Err((Rejected::Throttled, job));
         }
         // Past the global bounds, evaluate key totals across all priority
-        // classes so lower-priority saturation cannot lock out `Interactive`
-        // work, a single key cannot evade bounds by switching classes, and a
-        // first job cannot swallow the entire cost overflow reserve.
-        let (held_jobs, held_cost) = shared.counts.held();
-        let over_jobs = held_jobs > limits.max_jobs;
-        let over_cost = held_cost > limits.max_cost;
+        // classes against the admitted scheduler snapshot (matching
+        // `self.key_totals`), so unadmitted inbox bursts cannot create a
+        // mismatch that rejects honest keys with `pool_active <= 1`.
+        let admitted_jobs: usize = self.classes.iter().map(|c| c.held_jobs).sum();
+        let admitted_cost: u64 = self
+            .classes
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(c.held_cost));
+        let over_jobs = admitted_jobs.saturating_add(1) > limits.max_jobs;
+        let over_cost = admitted_cost.saturating_add(cost) > limits.max_cost;
         if over_jobs || over_cost {
             let (mine_pool_jobs, mine_pool_cost, pool_known) = self
                 .key_totals
@@ -538,30 +542,37 @@ impl Sched {
         Ok(())
     }
 
-    /// Admit what waits in the inbox; refusals go to `refused`.
-    fn drain(&mut self, shared: &Shared, refused: &mut Vec<Refused>) {
+    /// Admit what waits in the inbox; refusals go to `refused`. Returns how
+    /// many inbox jobs were admitted.
+    fn drain(&mut self, shared: &Shared, refused: &mut Vec<Refused>) -> usize {
+        let mut admitted = 0usize;
         while let Ok(job) = self.inbox.try_recv() {
+            let cost = job.queued.cost;
+            shared.inbox_leave(cost);
             if let Err((reason, job)) = self.admit(shared, job) {
                 shared.counts.taken(1);
-                shared.counts.out(job.queued.cost);
+                shared.counts.out(cost);
                 refused.push(Refused {
                     task: job.queued.task,
                     module: job.queued.module,
                     class: job.class,
                     reason,
                 });
+            } else {
+                admitted += 1;
             }
         }
+        admitted
     }
 
     fn finish(&mut self, shared: &Shared, done: Finished) {
         shared.counts.out(done.cost);
         let class = &mut self.classes[done.class];
-        class.held_cost -= done.cost;
-        class.held_jobs -= 1;
+        class.held_cost = class.held_cost.saturating_sub(done.cost);
+        class.held_jobs = class.held_jobs.saturating_sub(1);
         if let Some(queue) = class.keys.get_mut(&done.key) {
-            queue.held_jobs -= 1;
-            queue.held_cost -= done.cost;
+            queue.held_jobs = queue.held_jobs.saturating_sub(1);
+            queue.held_cost = queue.held_cost.saturating_sub(done.cost);
             if queue.held_jobs == 0 {
                 class.keys.remove(&done.key);
             }
@@ -597,20 +608,44 @@ impl Sched {
         None
     }
 
-    /// Every waiting job, out of the queues and the inbox.
-    fn take_all(&mut self) -> Vec<Queued> {
+    /// Every waiting job, out of the queues and the inbox, preserving running
+    /// jobs in `held_jobs`, `held_cost`, `keys`, and `key_totals` so workers
+    /// finishing during shutdown never underflow accounting.
+    fn take_all(&mut self, shared: &Shared) -> Vec<Queued> {
         let mut out = Vec::new();
         for class in &mut self.classes {
-            for (_, queue) in class.keys.drain() {
-                out.extend(queue.waiting);
-            }
+            let mut removed_jobs = 0usize;
+            let mut removed_cost = 0u64;
+            class.keys.retain(|key, queue| {
+                let n = queue.waiting.len();
+                if n > 0 {
+                    let mut key_cost = 0u64;
+                    for job in queue.waiting.drain(..) {
+                        key_cost = key_cost.saturating_add(job.cost);
+                        out.push(job);
+                    }
+                    queue.in_ring = false;
+                    queue.held_jobs = queue.held_jobs.saturating_sub(n);
+                    queue.held_cost = queue.held_cost.saturating_sub(key_cost);
+                    removed_jobs += n;
+                    removed_cost = removed_cost.saturating_add(key_cost);
+                    if let Some((tot_jobs, tot_cost)) = self.key_totals.get_mut(key) {
+                        *tot_jobs = tot_jobs.saturating_sub(n);
+                        *tot_cost = tot_cost.saturating_sub(key_cost);
+                        if *tot_jobs == 0 {
+                            self.key_totals.remove(key);
+                        }
+                    }
+                }
+                queue.held_jobs > 0
+            });
             class.ring.clear();
             class.waiting = 0;
-            class.held_jobs = 0;
-            class.held_cost = 0;
+            class.held_jobs = class.held_jobs.saturating_sub(removed_jobs);
+            class.held_cost = class.held_cost.saturating_sub(removed_cost);
         }
-        self.key_totals.clear();
         while let Ok(job) = self.inbox.try_recv() {
+            shared.inbox_leave(job.queued.cost);
             out.push(job.queued);
         }
         out
@@ -885,6 +920,8 @@ impl Collector for Refreshed {
 struct Shared {
     sched: Mutex<Sched>,
     inbox: mpsc::Sender<Incoming>,
+    inbox_jobs: Line<AtomicUsize>,
+    inbox_cost: Line<AtomicU64>,
     counts: Counts,
     /// Sleeping workers: each lists itself and parks; a waker takes one off
     /// the list and unparks it. No lock is held while a thread sleeps or
@@ -910,10 +947,30 @@ impl Shared {
         self.sched.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn inbox_try_enter(&self, cost: u64) -> bool {
+        let max_jobs = (self.limits.max_jobs / 2).clamp(1, 256);
+        let max_cost = (self.limits.max_cost / 2).max(1);
+        let jobs = self.inbox_jobs.0.fetch_add(1, Ordering::SeqCst) + 1;
+        let prev_cost = self.inbox_cost.0.fetch_add(cost, Ordering::SeqCst);
+        let total_cost = prev_cost.saturating_add(cost);
+        if jobs <= max_jobs && (total_cost <= max_cost || jobs == 1) {
+            true
+        } else {
+            self.inbox_leave(cost);
+            false
+        }
+    }
+
+    fn inbox_leave(&self, cost: u64) {
+        self.inbox_jobs.0.fetch_sub(1, Ordering::SeqCst);
+        self.inbox_cost.0.fetch_sub(cost, Ordering::SeqCst);
+    }
+
     /// Queue a job, or say why not. The global bounds are checked here on
     /// atomics. The per-key rules are checked under the scheduler's lock:
-    /// right away when the lock is free, else by the next worker to take
-    /// it. A submitter (an I/O core) never waits for the workers' lock.
+    /// right away when the lock is free, else via the bounded inbox (falling
+    /// back to draining under the lock if the inbox or overflow reserve is
+    /// saturated by unadmitted bursts).
     fn submit(&self, job: Incoming) -> Result<(), (Rejected, Box<dyn Task>)> {
         let limits = &self.limits;
         if self.shutdown.load(Ordering::Acquire) {
@@ -924,21 +981,62 @@ impl Shared {
         // counts a job out when it takes it, maybe before this thread goes
         // on.
         let (jobs, held_cost) = self.counts.enter(cost, limits.max_jobs, limits.max_cost);
-        if jobs > limits.max_jobs.saturating_mul(2) || held_cost > limits.max_cost.saturating_mul(2)
+        let mut refused = Vec::new();
+        let mut drained_admitted = false;
+        let admitted = if jobs > limits.max_jobs.saturating_mul(2)
+            || held_cost > limits.max_cost.saturating_mul(2)
         {
-            self.counts.leave(cost);
-            return Err((Rejected::Overloaded, job.queued.task));
-        }
-        let admitted = match self.sched.try_lock() {
-            Ok(mut s) => s.admit(self, job),
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().admit(self, job),
-            Err(std::sync::TryLockError::WouldBlock) => self
-                .inbox
-                .send(job)
-                .map_err(|mpsc::SendError(job)| (Rejected::Shutdown, job)),
+            if self.inbox_jobs.0.load(Ordering::Acquire) > 0 {
+                let mut s = self.lock();
+                drained_admitted = s.drain(self, &mut refused) > 0;
+                let (after_jobs, after_cost) = self.counts.held();
+                if after_jobs > limits.max_jobs.saturating_mul(2)
+                    || after_cost > limits.max_cost.saturating_mul(2)
+                {
+                    Err((Rejected::Overloaded, job))
+                } else {
+                    s.admit(self, job)
+                }
+            } else {
+                Err((Rejected::Overloaded, job))
+            }
+        } else {
+            match self.sched.try_lock() {
+                Ok(mut s) => {
+                    drained_admitted = s.drain(self, &mut refused) > 0;
+                    s.admit(self, job)
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    let mut s = e.into_inner();
+                    drained_admitted = s.drain(self, &mut refused) > 0;
+                    s.admit(self, job)
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if self.inbox_try_enter(cost) {
+                        self.inbox.send(job).map_err(|mpsc::SendError(job)| {
+                            self.inbox_leave(cost);
+                            (Rejected::Shutdown, job)
+                        })
+                    } else {
+                        let mut s = self.lock();
+                        drained_admitted = s.drain(self, &mut refused) > 0;
+                        s.admit(self, job)
+                    }
+                }
+            }
         };
+        for r in refused {
+            r.module.rejected(Class::ALL[r.class], r.reason);
+            r.task.reject(r.reason);
+        }
         if let Err((reason, job)) = admitted {
             self.counts.leave(cost);
+            if drained_admitted {
+                if self.shutdown.load(Ordering::SeqCst) {
+                    self.reject_all();
+                }
+                self.wake_one_if_needed();
+            }
             return Err((reason, job.queued.task));
         }
         // A pool shutting down meanwhile may have drained the inbox before
@@ -979,7 +1077,7 @@ impl Shared {
 
     /// Answer every waiting job with `Shutdown`.
     fn reject_all(&self) {
-        let waiting = self.lock().take_all();
+        let waiting = self.lock().take_all(self);
         for job in waiting {
             job.task.reject(Rejected::Shutdown);
         }
@@ -998,7 +1096,7 @@ fn worker(shared: &Shared) {
             if let Some(done) = finished.take() {
                 s.finish(shared, done);
             }
-            s.drain(shared, &mut refused);
+            let _ = s.drain(shared, &mut refused);
             s.pick(shared.limits.bulk_every)
         };
         for r in refused.drain(..) {
@@ -1100,6 +1198,8 @@ impl ComputePool {
                 since_bulk: 0,
             }),
             inbox,
+            inbox_jobs: Line::default(),
+            inbox_cost: Line::default(),
             counts: Counts::default(),
             idle: AtomicUsize::new(0),
             searching: AtomicUsize::new(0),
@@ -1866,6 +1966,48 @@ mod tests {
         assert_eq!(interactive.await.unwrap(), Ok(42));
         for h in bgs {
             assert_eq!(h.await.unwrap(), Ok(()));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inbox_burst_cannot_reject_honest_key_or_exhaust_overflow_reserve() {
+        let pool = ComputePool::new(PoolConfig {
+            threads: 1,
+            max_jobs: 4,
+            max_jobs_per_key: 4,
+            key_floor_cost: 2,
+            ..PoolConfig::default()
+        });
+        let m = module(&pool);
+        // Hold the scheduler lock while queueing an honest job followed by an
+        // attacker burst into the inbox so `counts.held()` exceeds `max_jobs`
+        // while `key_totals` is still empty.
+        let (h_task, flood) = {
+            let _guard = pool.shared.lock();
+            let h_task = {
+                let m = m.clone();
+                tokio::spawn(async move { m.run(Job::new(|| 99).key(1)).await })
+            };
+            // Give `h_task` a moment to hit `WouldBlock` and land in the inbox first.
+            std::thread::sleep(Duration::from_millis(10));
+            let mut flood = Vec::new();
+            for _ in 0..8 {
+                let m = m.clone();
+                flood.push(tokio::spawn(
+                    async move { m.run(Job::new(|| 0).key(2)).await },
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            (h_task, flood)
+        };
+
+        assert_eq!(
+            h_task.await.unwrap(),
+            Ok(99),
+            "honest key must not be falsely rejected when inbox burst exceeds max_jobs"
+        );
+        for f in flood {
+            let _ = f.await.unwrap();
         }
     }
 }

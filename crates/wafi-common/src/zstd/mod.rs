@@ -118,7 +118,6 @@ struct Frame {
     checksum: bool,
     hasher: xxh64::Xxh64,
     produced: u64,
-    state: block::FrameState,
     /// The last block is done; the checksum (if any) comes next.
     ended: bool,
 }
@@ -129,8 +128,8 @@ struct Frame {
 /// reference decoder returns it. A truncated input ends with
 /// [`io::ErrorKind::UnexpectedEof`], anything else invalid with
 /// [`io::ErrorKind::InvalidData`] (the [`Error`] inside).
-/// Maximum consecutive zero-output blocks, empty frames, or skippable frames
-/// allowed before refusing a stream as a zero-output CPU/table-churn bomb.
+/// Maximum empty-step leaky-bucket credit (zero-output blocks, empty frames,
+/// or skippable frames) allowed before refusing a stream as a CPU/table-churn bomb.
 const MAX_EMPTY_STEPS: usize = 64;
 
 pub struct Decoder<'a> {
@@ -138,6 +137,8 @@ pub struct Decoder<'a> {
     pos: usize,
     limits: Limits,
     frame: Option<Frame>,
+    /// Reusable Huffman/FSE/literals/sequences buffers persisted across frames.
+    state: block::FrameState,
     /// The current frame's output, its last `window` bytes at least.
     hist: Vec<u8>,
     /// Bytes at the end of `hist` not yet read.
@@ -147,11 +148,13 @@ pub struct Decoder<'a> {
     /// A whole frame (or skippable frame) has been read: input without one
     /// is truncated, as for libzstd.
     whole: bool,
-    /// Consecutive blocks/frames producing zero output bytes.
+    /// Leaky-bucket count of zero-output blocks/frames (decays only with
+    /// substantive output, not 1-byte raw blocks).
     empty_steps: usize,
-    /// Total output bytes produced across all frames.
-    total_produced: u64,
-    /// Cumulative Huffman table cells written across all frames.
+    /// Total output bytes produced by compressed blocks (excludes RLE/raw so
+    /// 4-byte RLE blocks cannot mint table-churn budget).
+    compressed_produced: u64,
+    /// Cumulative Huffman + FSE table cells written across all frames.
     table_work: u64,
 }
 
@@ -162,12 +165,13 @@ impl<'a> Decoder<'a> {
             pos: 0,
             limits,
             frame: None,
+            state: block::FrameState::new(),
             hist: Vec::new(),
             pending: 0,
             error: None,
             whole: false,
             empty_steps: 0,
-            total_produced: 0,
+            compressed_produced: 0,
             table_work: 0,
         }
     }
@@ -233,6 +237,7 @@ impl<'a> Decoder<'a> {
         }
         self.pos += header;
         self.hist.clear();
+        self.state.reset_for_frame();
         self.frame = Some(Frame {
             window,
             block_max,
@@ -240,7 +245,6 @@ impl<'a> Decoder<'a> {
             checksum: fhd & 0x04 != 0,
             hasher: xxh64::Xxh64::new(),
             produced: 0,
-            state: block::FrameState::new(),
             ended: false,
         });
         Ok(())
@@ -338,7 +342,7 @@ impl<'a> Decoder<'a> {
                         };
                         block::decode(
                             src,
-                            &mut frame.state,
+                            &mut self.state,
                             &mut self.hist,
                             reach,
                             frame.block_max,
@@ -362,9 +366,11 @@ impl<'a> Decoder<'a> {
             frame.hasher.update(new);
             frame.produced = produced;
             let added = new.len();
-            let block_table_work = frame.state.take_table_work();
+            let block_table_work = self.state.take_table_work();
             self.pending += added;
-            self.total_produced = self.total_produced.saturating_add(added as u64);
+            if kind == 2 {
+                self.compressed_produced = self.compressed_produced.saturating_add(added as u64);
+            }
             self.table_work = self.table_work.saturating_add(block_table_work);
             if added == 0 {
                 self.empty_steps += 1;
@@ -372,14 +378,16 @@ impl<'a> Decoder<'a> {
                     return Err(Error::Corrupt("too many empty blocks"));
                 }
             } else {
-                self.empty_steps = 0;
+                // Leaky bucket: require substantive output (>= 16 B) to pay
+                // down empty steps so 1-byte raw blocks cannot reset churn.
+                self.empty_steps = self.empty_steps.saturating_sub(added / 16);
             }
             let table_budget = self
-                .total_produced
-                .saturating_add(65_536)
-                .saturating_mul(64);
+                .compressed_produced
+                .saturating_mul(16)
+                .saturating_add(65_536);
             if self.table_work > table_budget {
-                return Err(Error::Corrupt("excessive Huffman table churn"));
+                return Err(Error::Corrupt("excessive table churn"));
             }
             if truncated {
                 self.error = Some(Error::Truncated);

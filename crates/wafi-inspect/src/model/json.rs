@@ -92,6 +92,7 @@ pub(crate) fn flatten_json_body_with_budget(
     // builds huge names from few values. Going over is a body processor
     // error rather than a silent cut, since a partially inspected body is
     // not a safe body.
+    let budget_before_doc = budget.used();
     let mut flattener = Flattener {
         root_prefix,
         path: String::from(root_prefix),
@@ -133,7 +134,12 @@ pub(crate) fn flatten_json_body_with_budget(
             // comments, single quotes, unquoted keys, lone surrogates, invalid
             // UTF-8, trailing commas, concatenated roots) while still
             // returning the strict parse error so `REQBODY_ERROR` stays 1.
-            salvage_json_body(body, &mut flattener, salvage_pass2_budget);
+            salvage_json_body(
+                body,
+                &mut flattener,
+                salvage_pass2_budget,
+                budget_before_doc,
+            );
             Err(format!("JSON parsing error: {e}"))
         }
     };
@@ -451,26 +457,28 @@ fn salvage_json_body<'a>(
     body: &[u8],
     flattener: &mut Flattener<'a>,
     mut salvage_pass2_budget: &'a mut ArgumentBudget,
+    budget_before_doc: usize,
 ) {
-    // Record the strict-parsed prefix count before Pass 1: strict `serde_json`
-    // rejects every raw `\x00` byte, so both passes emit the exact same prefix
-    // scalars before the failure point. Passing `strict_emitted` to both passes
-    // prevents strict-normalized floats (`0.0` -> `"0"`) from missing Pass 2's
-    // raw-slice `existing` set and starving Pass 2's `room` or `ArgumentBudget`.
+    // Record the strict-parsed prefix count before Pass 1 so Pass 1 skips
+    // already-emitted scalars (including strict-normalized floats like `0.0`
+    // -> `"0"`). Pass 1 returns the scalar index before the first `\x00:` key.
     let strict_emitted = flattener.emitted;
     let initial_room = flattener.room;
-    let saw_nul_colon = salvage_json_body_pass(
+    let first_nul_colon_seen = salvage_json_body_pass(
         body,
         flattener,
         NulColonMode::DetectOnly,
         strict_emitted,
         None,
+        None,
     );
-    if saw_nul_colon {
+    if let Some(skip_before_nul) = first_nul_colon_seen {
         // Also run a C-string `\x00:`-truncating pass with its own room and
-        // dedicated Pass-2 ArgumentBudget (body-wide for NDJSON) so neither
-        // pass can starve the other when keys contain `\x00:` while total
-        // allocation stays bounded across the entire body.
+        // dedicated Pass-2 ArgumentBudget (body-wide for NDJSON). Every scalar
+        // strictly before the first `\x00:` key is skipped in O(1) without
+        // charging Pass-2 budget; duplicates after the first `\x00:` key are
+        // bounded by `dedup_rem` (this document's Pass-1 emitted bytes) rather
+        // than draining `pass2_budget`.
         let mut existing: std::collections::HashMap<String, std::collections::HashSet<String>> =
             std::collections::HashMap::new();
         for (k, v) in flattener.args.iter() {
@@ -479,6 +487,7 @@ fn salvage_json_body<'a>(
                 .or_default()
                 .insert(v.to_string());
         }
+        let mut dedup_rem = flattener.budget.used().saturating_sub(budget_before_doc);
         let pass1_over_room = flattener.over_room;
         flattener.room = initial_room;
         std::mem::swap(&mut flattener.budget, &mut salvage_pass2_budget);
@@ -486,8 +495,9 @@ fn salvage_json_body<'a>(
             body,
             flattener,
             NulColonMode::Truncate,
-            strict_emitted,
+            skip_before_nul,
             Some(&existing),
+            Some(&mut dedup_rem),
         );
         std::mem::swap(&mut flattener.budget, &mut salvage_pass2_budget);
         flattener.over_room |= pass1_over_room;
@@ -500,7 +510,8 @@ fn salvage_json_body_pass(
     nul_colon_mode: NulColonMode,
     skip_existing: usize,
     existing: Option<&std::collections::HashMap<String, std::collections::HashSet<String>>>,
-) -> bool {
+    mut dedup_rem: Option<&mut usize>,
+) -> Option<usize> {
     enum ObjState {
         KeyOrEnd,
         Colon,
@@ -522,6 +533,7 @@ fn salvage_json_body_pass(
 
     let mut seen = 0usize;
     let mut saw_nul_colon = false;
+    let mut first_nul_colon_seen: Option<usize> = None;
 
     // Reset path/v2 state left dirty by the failed strict parse (or Pass 1).
     flattener.path.clear();
@@ -537,35 +549,57 @@ fn salvage_json_body_pass(
     };
     let mut stack: Vec<Frame> = Vec::new();
 
-    let emit_scalar = |flattener: &mut Flattener<'_>, seen: &mut usize, value: String| -> bool {
-        if *seen < skip_existing {
+    let mut emit_scalar =
+        |flattener: &mut Flattener<'_>, seen: &mut usize, value: String| -> bool {
+            if *seen < skip_existing {
+                *seen += 1;
+                return true;
+            }
+            if flattener.room == 0 {
+                flattener.over_room = true;
+                return false;
+            }
+            let name_len = flattener.current_name_len();
+            if let Some(map) = existing {
+                // Skip Pass-1 duplicates using `dedup_rem` (capped by Pass-1's
+                // emitted bytes for this document) so they neither allocate
+                // unboundedly nor starve `pass2_budget` before later `\x00:`
+                // truncated keys.
+                let cost = name_len.saturating_add(value.len());
+                let prebuilt_name = if let Some(rem) = dedup_rem.as_deref_mut()
+                    && cost <= *rem
+                {
+                    let name = flattener.current_name();
+                    if map
+                        .get(name.as_str())
+                        .is_some_and(|vals| vals.contains(value.as_str()))
+                    {
+                        *rem -= cost;
+                        *seen += 1;
+                        return true;
+                    }
+                    Some(name)
+                } else {
+                    None
+                };
+                if !flattener.budget.charge(name_len, value.len()) {
+                    return false;
+                }
+                let name = prebuilt_name.unwrap_or_else(|| flattener.current_name());
+                flattener.room -= 1;
+                flattener.args.add(name, value);
+                *seen += 1;
+                return true;
+            }
+            if !flattener.budget.charge(name_len, value.len()) {
+                return false;
+            }
+            let name = flattener.current_name();
+            flattener.room -= 1;
+            flattener.args.add(name, value);
             *seen += 1;
-            return true;
-        }
-        if flattener.room == 0 {
-            flattener.over_room = true;
-            return false;
-        }
-        let name_len = flattener.current_name_len();
-        // Enforce budget BEFORE allocating `current_name()` or hashing in
-        // Pass-2 dedup so huge v2 paths and repeated keys stay bounded.
-        if !flattener.budget.charge(name_len, value.len()) {
-            return false;
-        }
-        let name = flattener.current_name();
-        if let Some(map) = existing
-            && map
-                .get(name.as_str())
-                .is_some_and(|vals| vals.contains(value.as_str()))
-        {
-            *seen += 1;
-            return true;
-        }
-        flattener.room -= 1;
-        flattener.args.add(name, value);
-        *seen += 1;
-        true
-    };
+            true
+        };
 
     let finish_value = |stack: &mut [Frame], flattener: &mut Flattener<'_>| match stack.last_mut() {
         Some(Frame::Obj {
@@ -639,7 +673,12 @@ fn salvage_json_body_pass(
                             nul_colon_mode,
                             &mut saw_nul_colon,
                         ) {
-                            Some(k) => k,
+                            Some(k) => {
+                                if saw_nul_colon && first_nul_colon_seen.is_none() {
+                                    first_nul_colon_seen = Some(seen);
+                                }
+                                k
+                            }
                             None => break,
                         }
                     } else if b == b']' || b == b':' {
@@ -860,7 +899,7 @@ fn salvage_json_body_pass(
             }
         }
     }
-    saw_nul_colon
+    first_nul_colon_seen
 }
 
 /// Skip whitespace, raw control bytes (`0x00..=0x20`), UTF-8 BOMs, and `//` /
@@ -1181,5 +1220,40 @@ mod tests {
                 .ends_with("Parsing depth limit exceeded")
         );
         assert_eq!(args, pairs(&[("json.0", "x")]));
+    }
+
+    #[test]
+    fn pass38_salvage_pass2_prefix_duplicates_do_not_starve_trailing_nul_colon_key() {
+        // Alert #12: A large prefix (~95% of Pass-2 ArgumentBudget) followed by
+        // a raw `\0:`-truncated payload must NOT exhaust Pass-2's budget on
+        // already-emitted duplicates — both when the prefix precedes the first
+        // `\0:` key (O(1) skip via `first_nul_colon_seen`) and when an early
+        // dummy `\0:` key forces Pass 2 to traverse the prefix (`dedup_rem`).
+        let long_key = "k".repeat(1020);
+        let prefix = vec![r#""a":"v""#; 63].join(",");
+        let payload = format!("UNION SELECT 1 {}", "x".repeat(900));
+
+        let case_a = format!("{{\"{long_key}\":{{{prefix}}},\"evil\0:\"{payload}\"}}");
+        let (args_a, res_a) = flatten(&case_a);
+        assert!(res_a.is_err());
+        assert!(
+            args_a
+                .iter()
+                .any(|(k, v)| k == "json.evil" && v == &payload),
+            "Pass-2 strict-prefix skip failed to reach trailing \\0: key; got {} args",
+            args_a.len()
+        );
+
+        let case_b =
+            format!("{{\"d\0:\":\"x\",\"{long_key}\":{{{prefix}}},\"evil\0:\"{payload}\"}}");
+        let (args_b, res_b) = flatten(&case_b);
+        assert!(res_b.is_err());
+        assert!(
+            args_b
+                .iter()
+                .any(|(k, v)| k == "json.evil" && v == &payload),
+            "Pass-2 dedup_rem failed to skip prefix duplicates before trailing \\0: key; got {} args",
+            args_b.len()
+        );
     }
 }

@@ -14,32 +14,17 @@ pub(super) struct Cell {
     pub(super) base: u16,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct Table {
-    pub(super) log: u32,
-    pub(super) cells: Vec<Cell>,
-}
+pub(super) struct Table;
 
 impl Table {
-    /// A table of one symbol (the RLE mode): every state emits it, reading
-    /// no bits.
-    pub(super) fn rle(symbol: u8) -> Self {
-        Self {
-            log: 0,
-            cells: vec![Cell {
-                symbol,
-                bits: 0,
-                base: 0,
-            }],
-        }
-    }
-
     /// The decoding table of normalized counts `norm` (sum `1 << log`, -1 for
-    /// "less than one"), spread as the format defines.
-    pub(super) fn build(norm: &[i16], log: u32) -> Result<Self, Error> {
+    /// "less than one"), spread as the format defines into a reusable `cells`
+    /// buffer (zero heap allocation after warm-up).
+    pub(super) fn build_into(norm: &[i16], log: u32, cells: &mut Vec<Cell>) -> Result<(), Error> {
         let size = 1usize << log;
-        let mut cells = vec![Cell::default(); size];
-        let mut next = vec![0u32; norm.len()];
+        cells.clear();
+        cells.resize(size, Cell::default());
+        let mut next = [0u32; 256];
         let mut high = size - 1;
         for (s, &n) in norm.iter().enumerate() {
             if n == -1 {
@@ -65,7 +50,7 @@ impl Table {
         if pos != 0 {
             return Err(Error::Corrupt("FSE counts do not fill the table"));
         }
-        for cell in &mut cells {
+        for cell in cells.iter_mut() {
             let s = cell.symbol as usize;
             let state = next[s];
             next[s] += 1;
@@ -73,18 +58,19 @@ impl Table {
             cell.bits = bits as u8;
             cell.base = ((state << bits) as usize - size) as u16;
         }
-        Ok(Self { log, cells })
+        Ok(())
     }
 }
 
-/// Reads a table description at the start of `src`: the normalized counts
-/// of symbols `0..=max_symbol`, the accuracy log, and the bytes it took.
+/// Reads a table description at the start of `src` into stack-allocated `norm`:
+/// returns `(symbol_count, accuracy_log, bytes_used)`.
 /// As libzstd's `FSE_readNCount`, which defines what is accepted.
-pub(super) fn read_ncount(
+pub(super) fn read_ncount_into(
     src: &[u8],
     max_symbol: usize,
     max_log: u32,
-) -> Result<(Vec<i16>, u32, usize), Error> {
+    norm: &mut [i16; 256],
+) -> Result<(usize, u32, usize), Error> {
     let mut r = Forward::new(src);
     let log = r.peek(4) + 5;
     r.skip(4);
@@ -92,7 +78,7 @@ pub(super) fn read_ncount(
         return Err(Error::Corrupt("FSE accuracy log too large"));
     }
     let max_sv1 = max_symbol + 1;
-    let mut norm = vec![0i16; max_sv1];
+    norm[..max_sv1].fill(0);
     let mut remaining: i32 = (1 << log) + 1;
     let mut threshold: i32 = 1 << log;
     let mut nb_bits: u32 = log + 1;
@@ -165,8 +151,7 @@ pub(super) fn read_ncount(
     if used > src.len() {
         return Err(Error::Corrupt("FSE table description past its section"));
     }
-    norm.truncate(charnum);
-    Ok((norm, log, used))
+    Ok((charnum, log, used))
 }
 
 /// Literal length codes: the predefined distribution (accuracy log 6).
@@ -190,6 +175,7 @@ mod tests {
 
     #[test]
     fn predefined_tables_fill() {
+        let mut cells = Vec::new();
         for (norm, log) in [
             (&LL_DEFAULT[..], 6),
             (&ML_DEFAULT[..], 6),
@@ -197,17 +183,18 @@ mod tests {
         ] {
             let sum: i32 = norm.iter().map(|&n| (n as i32).abs()).sum();
             assert_eq!(sum, 1 << log);
-            let t = Table::build(norm, log).unwrap();
-            assert_eq!(t.cells.len(), 1 << log);
+            Table::build_into(norm, log, &mut cells).unwrap();
+            assert_eq!(cells.len(), 1 << log);
         }
     }
 
     #[test]
     fn descriptions_must_add_up() {
+        let mut norm = [0i16; 256];
         // Accuracy log 5, then counts that never reach the sum: zeros past
         // the input end the alphabet with the sum unmet.
-        assert!(read_ncount(&[0x00], 35, 9).is_err());
+        assert!(read_ncount_into(&[0x00], 35, 9, &mut norm).is_err());
         // An accuracy log above the table's maximum.
-        assert!(read_ncount(&[0x0F, 0xFF, 0xFF, 0xFF], 35, 9).is_err());
+        assert!(read_ncount_into(&[0x0F, 0xFF, 0xFF, 0xFF], 35, 9, &mut norm).is_err());
     }
 }

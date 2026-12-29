@@ -52,6 +52,11 @@ impl ArgumentBudget {
         true
     }
 
+    /// Bytes charged so far.
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
     /// Whether a charge did not fit.
     pub fn exceeded(&self) -> bool {
         self.exceeded

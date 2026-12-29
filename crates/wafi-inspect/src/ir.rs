@@ -398,28 +398,14 @@ impl<'r> Ir<'r> {
     fn spans(&self) -> &[Option<Range<usize>>] {
         self.spans.get_or_init(|| {
             let model = self.model();
-            if self.processor != Processor::Multipart || model.multipart_value_spans.is_empty() {
+            if self.processor != Processor::Multipart || model.multipart_args_post_spans.is_empty()
+            {
                 return Vec::new();
             }
-            let mut by_name: std::collections::HashMap<
-                &str,
-                std::collections::VecDeque<Range<usize>>,
-            > = std::collections::HashMap::with_capacity(model.multipart_value_spans.len());
-            for (name, range) in &model.multipart_value_spans {
-                by_name
-                    .entry(name.as_str())
-                    .or_default()
-                    .push_back(range.clone());
-            }
-            let mut out = Vec::with_capacity(model.args_get.count() + model.args_post.count());
+            let mut out =
+                Vec::with_capacity(model.args_get.count() + model.multipart_args_post_spans.len());
             out.resize(model.args_get.count(), None);
-            for (name, _) in model.args_post.iter() {
-                out.push(
-                    by_name
-                        .get_mut(name)
-                        .and_then(std::collections::VecDeque::pop_front),
-                );
-            }
+            out.extend(model.multipart_args_post_spans.iter().cloned());
             out
         })
     }

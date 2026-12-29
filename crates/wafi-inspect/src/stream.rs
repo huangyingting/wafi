@@ -148,6 +148,10 @@ impl Splitter {
         }
         let mut slice = bytes;
         if let Some(mut state) = self.mp_delim_lwsp.take() {
+            if slice.is_empty() {
+                self.mp_delim_lwsp = Some(state);
+                return Vec::new();
+            }
             let mut i = 0;
             if !state.saw_cr {
                 while i < slice.len() && matches!(slice[i], b' ' | b'\t') {
@@ -188,9 +192,9 @@ impl Splitter {
                     if state.saw_cr {
                         self.pending.extend_from_slice(b"\r");
                     }
-                    self.scanned = self.pending.len();
-                    self.mp_at_line_start = false;
                 }
+                self.scanned = self.pending.len();
+                self.mp_at_line_start = false;
                 slice = &slice[i..];
             }
         }
@@ -1360,5 +1364,45 @@ mod tests {
             assert!(nd.push(&chunk).is_empty());
             assert_eq!(nd.scanned, nd.pending.len());
         }
+    }
+
+    #[test]
+    fn pass38_mp_delim_lwsp_empty_push_and_preamble_non_delim_line_start() {
+        // Alert #1a: Empty chunk after `--b \r` (`saw_cr == true`) must never
+        // panic with an out-of-bounds index on `slice[0]`.
+        let mut s = Splitter::new(Framing::Multipart("b".into()), 16);
+        let mut got = Vec::new();
+        got.extend(s.push(b"--b                     \r"));
+        got.extend(s.push(b""));
+        got.extend(s.push(b"\nContent-Disposition: form-data; name=\"x\"\r\n\r\nOK\r\n--b--\r\n"));
+        got.extend(s.finish());
+        let joined: String = got
+            .iter()
+            .map(|c| match c {
+                Chunk::Part { content, .. } => String::from_utf8_lossy(content).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(joined, "OK");
+
+        // Alert #1b: Invalid LWSP-delim in preamble (`!in_part`) ending with
+        // non-LF byte must clear `mp_at_line_start`, so a subsequent mid-line
+        // `--b--\r\n` does NOT prematurely close the stream before the real part.
+        let mut s = Splitter::new(Framing::Multipart("b".into()), 16);
+        let mut got = Vec::new();
+        got.extend(s.push(b"--b                     "));
+        got.extend(s.push(b"--b--\r\n--b\r\nContent-Disposition: form-data; name=\"p\"\r\n\r\nATTACK\r\n--b--\r\n"));
+        got.extend(s.finish());
+        let joined: String = got
+            .iter()
+            .map(|c| match c {
+                Chunk::Part { content, .. } => String::from_utf8_lossy(content).into_owned(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            joined, "ATTACK",
+            "preamble non-LWSP must clear mp_at_line_start so mid-line --b-- cannot terminate stream"
+        );
     }
 }

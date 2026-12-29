@@ -1,9 +1,13 @@
 //! Compressed blocks (RFC 8878 §3.1.1.3): the literals section, the
 //! sequences section, and executing the sequences into the frame's history.
 
+use std::sync::OnceLock;
+
 use super::Error;
 use super::bits::Backward;
-use super::fse::{LL_DEFAULT, ML_DEFAULT, OF_DEFAULT, Table as FseTable, read_ncount};
+use super::fse::{
+    Cell as FseCell, LL_DEFAULT, ML_DEFAULT, OF_DEFAULT, Table as FseTable, read_ncount_into,
+};
 use super::huffman::{Table as HufTable, read_table_into};
 
 const LL_BASE: [u32; 36] = [
@@ -27,17 +31,22 @@ const MAX_LL: usize = 35;
 const MAX_ML: usize = 52;
 const MAX_OF: usize = 31;
 
-/// What a frame carries from block to block: the last Huffman table and
-/// sequence tables (for the repeat modes), and the repeat offsets.
+/// Reusable decoder state hoisted onto [`super::Decoder`]: keeps backing
+/// buffers allocated across blocks and concatenated frames while resetting
+/// logical validity (`huffman_valid`, `tables_valid`, `reps`) at every frame
+/// boundary so state never leaks across frames.
 pub(super) struct FrameState {
     huffman: Option<HufTable>,
-    tables: Option<[SeqTable; 3]>,
+    huffman_valid: bool,
+    tables: [SeqTable; 3],
+    tables_valid: bool,
+    fse_scratch: Vec<FseCell>,
     pub(super) reps: [usize; 3],
     literals: Vec<u8>,
     /// The block's sequences, decoded before they are executed: (literal
     /// length, match length, offset).
     seqs: Vec<(u32, u32, usize)>,
-    /// Cumulative Huffman table cells written since last read by `Decoder`.
+    /// Cumulative Huffman + FSE table cells written since last read by `Decoder`.
     table_work: u64,
 }
 
@@ -45,12 +54,25 @@ impl FrameState {
     pub(super) fn new() -> Self {
         Self {
             huffman: None,
-            tables: None,
+            huffman_valid: false,
+            tables: [SeqTable::empty(), SeqTable::empty(), SeqTable::empty()],
+            tables_valid: false,
+            fse_scratch: Vec::new(),
             reps: [1, 4, 8],
             literals: Vec::new(),
             seqs: Vec::new(),
             table_work: 0,
         }
+    }
+
+    /// Reset per-frame logical state while retaining allocated scratch buffers.
+    pub(super) fn reset_for_frame(&mut self) {
+        self.huffman_valid = false;
+        self.tables_valid = false;
+        self.reps = [1, 4, 8];
+        self.literals.clear();
+        self.seqs.clear();
+        self.table_work = 0;
     }
 
     pub(super) fn take_table_work(&mut self) -> u64 {
@@ -162,11 +184,13 @@ fn literals(src: &[u8], state: &mut FrameState, block_max: usize) -> Result<usiz
                 .get(header..header + csize)
                 .ok_or(Error::Corrupt("compressed literals past the block"))?;
             let streams = if kind == 2 {
-                let (used, log) = read_table_into(body, &mut state.huffman)?;
-                state.table_work = state.table_work.saturating_add(1u64 << log);
+                let (used, work) =
+                    read_table_into(body, &mut state.huffman, &mut state.fse_scratch)?;
+                state.huffman_valid = true;
+                state.table_work = state.table_work.saturating_add(work);
                 &body[used..]
             } else {
-                if state.huffman.is_none() {
+                if !state.huffman_valid {
                     return Err(Error::Corrupt("treeless literals without a previous tree"));
                 }
                 body
@@ -206,42 +230,96 @@ enum Code {
     MatchLen,
 }
 
-impl SeqTable {
-    fn new(t: &FseTable, code: Code) -> Self {
-        let cells = t
-            .cells
-            .iter()
-            .map(|c| {
-                let s = c.symbol as usize;
-                let (base, extra) = match code {
-                    Code::LitLen => (LL_BASE[s], LL_BITS[s]),
-                    Code::MatchLen => (ML_BASE[s], ML_BITS[s]),
-                    Code::Offset => (1u32 << s, s as u8),
-                };
-                SeqCell {
-                    base,
-                    extra,
-                    bits: c.bits,
-                    next: c.base,
-                }
-            })
-            .collect();
-        Self { log: t.log, cells }
+#[inline]
+fn code_base_extra(code: Code, symbol: u8) -> (u32, u8) {
+    let s = symbol as usize;
+    match code {
+        Code::LitLen => (LL_BASE[s], LL_BITS[s]),
+        Code::MatchLen => (ML_BASE[s], ML_BITS[s]),
+        Code::Offset => (1u32 << s, s as u8),
     }
 }
 
-/// Builds or keeps one sequence table by its mode; the bytes it took.
-fn table_for(
+impl SeqTable {
+    fn empty() -> Self {
+        Self {
+            log: 0,
+            cells: Vec::new(),
+        }
+    }
+
+    fn fill_rle(&mut self, symbol: u8, code: Code) {
+        let (base, extra) = code_base_extra(code, symbol);
+        self.log = 0;
+        self.cells.clear();
+        self.cells.push(SeqCell {
+            base,
+            extra,
+            bits: 0,
+            next: 0,
+        });
+    }
+
+    fn fill_from_fse(&mut self, fse_cells: &[FseCell], log: u32, code: Code) {
+        self.log = log;
+        self.cells.clear();
+        self.cells.extend(fse_cells.iter().map(|c| {
+            let (base, extra) = code_base_extra(code, c.symbol);
+            SeqCell {
+                base,
+                extra,
+                bits: c.bits,
+                next: c.base,
+            }
+        }));
+    }
+}
+
+fn default_seq_table(code: Code) -> &'static SeqTable {
+    fn build(norm: &[i16], log: u32, code: Code) -> SeqTable {
+        let mut fse_cells = Vec::with_capacity(1usize << log);
+        FseTable::build_into(norm, log, &mut fse_cells).expect("predefined FSE table is valid");
+        let mut t = SeqTable::empty();
+        t.fill_from_fse(&fse_cells, log, code);
+        t
+    }
+    match code {
+        Code::LitLen => {
+            static LL: OnceLock<SeqTable> = OnceLock::new();
+            LL.get_or_init(|| build(&LL_DEFAULT, 6, Code::LitLen))
+        }
+        Code::Offset => {
+            static OF: OnceLock<SeqTable> = OnceLock::new();
+            OF.get_or_init(|| build(&OF_DEFAULT, 5, Code::Offset))
+        }
+        Code::MatchLen => {
+            static ML: OnceLock<SeqTable> = OnceLock::new();
+            ML.get_or_init(|| build(&ML_DEFAULT, 6, Code::MatchLen))
+        }
+    }
+}
+
+/// Builds or keeps one sequence table in place by its mode; returns
+/// `(bytes_consumed, table_cells_written)`.
+#[allow(clippy::too_many_arguments)]
+fn table_for_into(
     mode: u8,
     src: &[u8],
-    (default, code): ((&[i16], u32), Code),
+    code: Code,
     max_symbol: usize,
     max_log: u32,
-    previous: Option<&SeqTable>,
-) -> Result<(SeqTable, usize), Error> {
-    let seq = |t: FseTable| SeqTable::new(&t, code);
+    dst: &mut SeqTable,
+    prev_valid: bool,
+    fse_scratch: &mut Vec<FseCell>,
+) -> Result<(usize, u64), Error> {
     match mode {
-        0 => Ok((seq(FseTable::build(default.0, default.1)?), 0)),
+        0 => {
+            let def = default_seq_table(code);
+            dst.log = def.log;
+            dst.cells.clear();
+            dst.cells.extend_from_slice(&def.cells);
+            Ok((0, def.cells.len() as u64))
+        }
         1 => {
             let &s = src
                 .first()
@@ -249,18 +327,24 @@ fn table_for(
             if s as usize > max_symbol {
                 return Err(Error::Corrupt("RLE sequence code out of range"));
             }
-            Ok((seq(FseTable::rle(s)), 1))
+            dst.fill_rle(s, code);
+            Ok((1, 1))
         }
         2 => {
-            let (norm, log, used) = read_ncount(src, max_symbol, max_log)?;
-            Ok((seq(FseTable::build(&norm, log)?), used))
+            let mut norm = [0i16; 256];
+            let (n_sym, log, used) = read_ncount_into(src, max_symbol, max_log, &mut norm)?;
+            FseTable::build_into(&norm[..n_sym], log, fse_scratch)?;
+            dst.fill_from_fse(fse_scratch, log, code);
+            Ok((used, 1u64 << log))
         }
-        _ => match previous {
-            Some(t) => Ok((t.clone(), 0)),
-            None => Err(Error::Corrupt(
-                "repeat sequence table without a previous one",
-            )),
-        },
+        _ => {
+            if !prev_valid {
+                return Err(Error::Corrupt(
+                    "repeat sequence table without a previous one",
+                ));
+            }
+            Ok((0, 0))
+        }
     }
 }
 
@@ -311,36 +395,48 @@ fn sequences(
     if modes & 3 != 0 {
         return Err(Error::Corrupt("reserved sequence mode bits set"));
     }
-    let prev = state.tables.as_ref();
-    let (ll, n) = table_for(
+    let prev_valid = state.tables_valid;
+    let [ll_slot, of_slot, ml_slot] = &mut state.tables;
+    let (n, w_ll) = table_for_into(
         modes >> 6,
         &src[at..],
-        ((&LL_DEFAULT, 6), Code::LitLen),
+        Code::LitLen,
         MAX_LL,
         9,
-        prev.map(|t| &t[0]),
+        ll_slot,
+        prev_valid,
+        &mut state.fse_scratch,
     )?;
     at += n;
-    let (of, n) = table_for(
+    let (n, w_of) = table_for_into(
         (modes >> 4) & 3,
         &src[at..],
-        ((&OF_DEFAULT, 5), Code::Offset),
+        Code::Offset,
         MAX_OF,
         8,
-        prev.map(|t| &t[1]),
+        of_slot,
+        prev_valid,
+        &mut state.fse_scratch,
     )?;
     at += n;
-    let (ml, n) = table_for(
+    let (n, w_ml) = table_for_into(
         (modes >> 2) & 3,
         &src[at..],
-        ((&ML_DEFAULT, 6), Code::MatchLen),
+        Code::MatchLen,
         MAX_ML,
         9,
-        prev.map(|t| &t[2]),
+        ml_slot,
+        prev_valid,
+        &mut state.fse_scratch,
     )?;
     at += n;
-    let tables = state.tables.insert([ll, of, ml]);
-    let [ll, of, ml] = &*tables;
+    state.tables_valid = true;
+    state.table_work = state
+        .table_work
+        .saturating_add(w_ll)
+        .saturating_add(w_of)
+        .saturating_add(w_ml);
+    let [ll, of, ml] = &state.tables;
 
     // Decode every sequence first, checking each against the literals,
     // the block maximum and the window; then execute them.

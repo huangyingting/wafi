@@ -310,4 +310,48 @@ fn zero_output_huffman_block_bomb_is_rejected() {
     // A normal empty zstd frame still decodes cleanly to empty bytes.
     let empty = zstd::encode_all(&[][..], 3).unwrap();
     assert_eq!(decode_all(&empty, Limits::default(), 1024), Ok(Vec::new()));
+
+    // Pass-38 Alert #7: 3-byte-output FSE sequence table churn bomb (16 B/block,
+    // rebuilding LL/OF/ML FSE tables every block) must be rejected by table_work.
+    let fse_churn_block: [u8; 16] = [
+        0x6c, 0x00, 0x00, 0x00, 0x01, 0xa8, 0xf4, 0x3f, 0xf3, 0x1f, 0xf4, 0x3f, 0x00, 0x00, 0x00,
+        0x04,
+    ];
+    let mut fse_bomb = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00];
+    // 8-byte raw seed block (last=0, type=0, size=8).
+    fse_bomb.extend_from_slice(&[0x40, 0x00, 0x00]);
+    fse_bomb.extend_from_slice(b"12345678");
+    for _ in 0..200 {
+        fse_bomb.extend_from_slice(&fse_churn_block);
+    }
+    fse_bomb.extend_from_slice(&[0x01, 0x00, 0x00]);
+    assert!(matches!(
+        decode_all(&fse_bomb, Limits::default(), 1 << 20),
+        Err(Error::Corrupt(_))
+    ));
+
+    // Pass-38 Alert #11: RLE prefix + concatenated single-block zero-output
+    // Huffman frames interleaved with 1-byte raw blocks must still be rejected.
+    let mut rle_huf = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00];
+    // 128 KiB RLE block (last=1, type=1, size=131072 -> header = (131072<<3)|3).
+    let rle_hdr = (131_072u32 << 3) | (1 << 1) | 1;
+    rle_huf.extend_from_slice(&rle_hdr.to_le_bytes()[..3]);
+    rle_huf.push(b'A');
+    // 1-block zero-output log=12 Huffman frame (last=1: 0x65 instead of 0x64).
+    let mut zero_frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00];
+    let mut last_zero = zero_block_log12;
+    last_zero[0] |= 1;
+    zero_frame.extend_from_slice(&last_zero);
+    // 1-byte raw frame (cannot pay down leaky-bucket empty_steps or mint table budget).
+    let one_byte_frame = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x09, 0x00, 0x00, b'x'];
+    for i in 0..80 {
+        rle_huf.extend_from_slice(&zero_frame);
+        if i % 32 == 31 {
+            rle_huf.extend_from_slice(&one_byte_frame);
+        }
+    }
+    assert!(matches!(
+        decode_all(&rle_huf, Limits::default(), 1 << 20),
+        Err(Error::Corrupt(_))
+    ));
 }

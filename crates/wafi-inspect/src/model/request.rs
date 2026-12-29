@@ -81,6 +81,11 @@ pub struct RequestData {
     /// `variables/multipart.rs` so audit-log redaction masks the exact parsed
     /// part values with zero parser differential.
     pub multipart_value_spans: Vec<(String, std::ops::Range<usize>)>,
+    /// Per-`args_post` entry body value spans for multipart form fields,
+    /// aligned 1-to-1 with `args_post` insertion order (`None` for empty
+    /// fields) so `Ir::spans()` never shifts on empty fields, file uploads, or
+    /// transfer-decoded views.
+    pub multipart_args_post_spans: Vec<Option<std::ops::Range<usize>>>,
     /// Identifier unique to this transaction. Backs `UNIQUE_ID`.
     pub unique_id: String,
     /// When the transaction was created. `DURATION` counts from here, on
@@ -558,6 +563,7 @@ impl RequestData {
             self.limits.no_files,
         );
         self.multipart_value_spans = mp.value_spans;
+        self.multipart_args_post_spans.clear();
         for (name, line) in mp.part_headers {
             self.multipart_part_headers.add(name, line);
         }
@@ -616,6 +622,7 @@ impl RequestData {
                 room -= 1;
                 self.args_post
                     .add(part.name, crate::bytes::text_from_vec(part.value));
+                self.multipart_args_post_spans.push(part.raw_value_span);
             }
         }
         self.body_processor = "MULTIPART".to_string();

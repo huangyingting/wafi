@@ -390,6 +390,32 @@ fn json_salvage_pass2_budget_and_multipart_spans_stay_linear() {
         "multipart span lookup took {:?}",
         t.elapsed()
     );
+
+    // Pass-38 Alert #14: Empty fields, same-name file uploads, and
+    // transfer-decoded multipart fields must stay 1-to-1 aligned with spans.
+    let tricky_mp = concat!(
+        "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"x\"; filename=\"f.bin\"\r\n\r\nFILE_BYTES\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"x\"\r\nContent-Transfer-Encoding: base64\r\n\r\nU0VDUkVU\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nREAL_FIELD\r\n",
+        "--b--\r\n"
+    )
+    .as_bytes();
+    let tricky_ir = ir(
+        "/mp",
+        &[("Content-Type", "multipart/form-data; boundary=b")],
+        tricky_mp,
+    );
+    let vals: Vec<_> = tricky_ir.values_from(Source::Multipart).collect();
+    assert_eq!(vals.len(), 4);
+    assert_eq!(vals[0].text, "");
+    assert_eq!(vals[0].span(), None, "empty field must have None span");
+    assert_eq!(vals[1].text, "U0VDUkVU");
+    assert_eq!(&tricky_mp[vals[1].span().unwrap()], b"U0VDUkVU");
+    assert_eq!(vals[2].text, "SECRET");
+    assert_eq!(&tricky_mp[vals[2].span().unwrap()], b"U0VDUkVU");
+    assert_eq!(vals[3].text, "REAL_FIELD");
+    assert_eq!(&tricky_mp[vals[3].span().unwrap()], b"REAL_FIELD");
 }
 
 #[test]

@@ -527,10 +527,15 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
                 // Update `self.weight` before releasing the shard lock so a
                 // concurrent removal cannot subtract `weight` before it is added.
                 let value = slab.replace(i, value, weight, expires);
-                self.add_weight(weight, old);
+                let after = self.add_weight(weight, old);
                 drop(slab);
                 // The old value (and the key, not needed) freed unlocked.
                 drop((key, value));
+                if after > self.capacity {
+                    // Concurrent growing in-place replaces across shards can
+                    // overshoot `capacity` past stale `seen`; trim globally.
+                    self.evict_elsewhere(shard, &mut dropped);
+                }
                 return;
             }
             let old = slab.take(i);
@@ -1109,5 +1114,38 @@ mod tests {
         cache.clear();
         assert_eq!(cache.weight(), 0);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn concurrent_growing_inplace_replaces_stay_within_capacity() {
+        use std::sync::Arc;
+        let capacity = 1_000u64;
+        let cache = Arc::new(Cache::<u32, u32>::new(capacity));
+        let keys: Vec<u32> = (0..8).collect();
+        for &k in &keys {
+            cache.insert(k, 1, 1, None);
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(keys.len()));
+        std::thread::scope(|s| {
+            for &k in &keys {
+                let c = Arc::clone(&cache);
+                let b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    for round in 0..200u32 {
+                        b.wait();
+                        // All 8 threads simultaneously grow distinct existing keys
+                        // to 600 bytes (> capacity / 2) in place.
+                        let w = if round % 2 == 0 { 600 } else { 1 };
+                        c.insert(k, round, w, None);
+                    }
+                });
+            }
+        });
+        assert!(
+            cache.weight() <= capacity,
+            "concurrent growing in-place replaces exceeded capacity: {} > {}",
+            cache.weight(),
+            capacity
+        );
     }
 }

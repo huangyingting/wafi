@@ -118,6 +118,10 @@ pub struct Part {
     pub filenames: Vec<String>,
     /// The part's content, its framing removed.
     pub value: Vec<u8>,
+    /// Raw byte span of this part's value in the original request body, if
+    /// non-empty, carried 1-to-1 onto every emitted `Part` (including
+    /// transfer-decoded views) so `Ir::spans()` needs no name-based matching.
+    pub raw_value_span: Option<std::ops::Range<usize>>,
 }
 
 impl Part {
@@ -789,12 +793,12 @@ impl<'a> Parser<'a> {
             self.mp.flags.invalid_part = true;
             return;
         }
-        if let Some(start) = c.raw_value_start {
-            if c.raw_value_end > start {
-                self.mp
-                    .value_spans
-                    .push((c.name.clone(), start..c.raw_value_end));
-            }
+        let raw_value_span = c
+            .raw_value_start
+            .filter(|&start| c.raw_value_end > start)
+            .map(|start| start..c.raw_value_end);
+        if let Some(span) = &raw_value_span {
+            self.mp.value_spans.push((c.name.clone(), span.clone()));
         }
         // Only a non-empty `filename` makes a part a file (v3.0.19's
         // `process_part_header`); `FILES` then holds `filename*` and
@@ -821,12 +825,14 @@ impl<'a> Parser<'a> {
                 name: c.name.clone(),
                 filenames: Vec::new(),
                 value: c.value,
+                raw_value_span: raw_value_span.clone(),
             });
             for decoded in decoded_views {
                 self.mp.parts.push(Part {
                     name: c.name.clone(),
                     filenames: Vec::new(),
                     value: decoded,
+                    raw_value_span: raw_value_span.clone(),
                 });
             }
             return;
@@ -835,6 +841,7 @@ impl<'a> Parser<'a> {
             name: c.name,
             filenames,
             value: c.value,
+            raw_value_span,
         });
     }
 
@@ -886,6 +893,7 @@ impl<'a> Parser<'a> {
                 name,
                 filenames,
                 value: Vec::new(),
+                raw_value_span: None,
             });
         }
     }
@@ -2709,16 +2717,17 @@ impl SalvagePart {
 
         let primary_name = names.first().cloned().unwrap_or_default();
 
+        let raw_value_span = self
+            .raw_value_start
+            .filter(|&start| self.raw_value_end > start)
+            .map(|start| start..self.raw_value_end);
         // Record raw value spans for audit redaction under EVERY distinct
         // non-empty `name` extracted from the part (not only `primary_name`)
         // so duplicate `name=` parameters cannot bypass `sanitiseArg`.
-        if let Some(start) = self.raw_value_start {
-            if self.raw_value_end > start {
-                for name in &names {
-                    if !name.is_empty() {
-                        mp.value_spans
-                            .push((name.clone(), start..self.raw_value_end));
-                    }
+        if let Some(span) = &raw_value_span {
+            for name in &names {
+                if !name.is_empty() {
+                    mp.value_spans.push((name.clone(), span.clone()));
                 }
             }
         }
@@ -2730,6 +2739,7 @@ impl SalvagePart {
                 name: primary_name,
                 filenames: all_filenames,
                 value: self.value,
+                raw_value_span,
             });
             return;
         }
@@ -2741,6 +2751,7 @@ impl SalvagePart {
                 name: primary_name.clone(),
                 filenames: star_filenames,
                 value: Vec::new(),
+                raw_value_span: None,
             });
         }
 
@@ -2762,6 +2773,7 @@ impl SalvagePart {
                     name: name.clone(),
                     filenames: Vec::new(),
                     value: self.value.clone(),
+                    raw_value_span: raw_value_span.clone(),
                 });
                 for decoded in &decoded_views {
                     if budget.take_bytes(decoded.len()) == decoded.len() {
@@ -2769,6 +2781,7 @@ impl SalvagePart {
                             name: name.clone(),
                             filenames: Vec::new(),
                             value: decoded.clone(),
+                            raw_value_span: raw_value_span.clone(),
                         });
                     }
                 }
@@ -2777,6 +2790,7 @@ impl SalvagePart {
                     name,
                     filenames: Vec::new(),
                     value: self.value.clone(),
+                    raw_value_span: raw_value_span.clone(),
                 });
             }
         }

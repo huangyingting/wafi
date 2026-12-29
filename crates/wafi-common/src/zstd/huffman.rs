@@ -3,7 +3,7 @@
 
 use super::Error;
 use super::bits::{Backward, load};
-use super::fse::{Table as FseTable, read_ncount};
+use super::fse::{Cell as FseCell, Table as FseTable, read_ncount_into};
 
 /// The longest code libzstd decodes (its table capacity); the format's
 /// encoders stay at 11.
@@ -21,12 +21,16 @@ pub(super) struct Table {
 }
 
 /// Reads a Huffman tree description at the start of `src` into `slot`
-/// (reusing its heap table buffer across blocks), returning the bytes read
-/// and the table's `log`. As libzstd's `HUF_readStats`.
-pub(super) fn read_table_into(src: &[u8], slot: &mut Option<Table>) -> Result<(usize, u32), Error> {
+/// (reusing its heap table buffer across blocks and concatenated frames),
+/// returning `(bytes_read, table_cells_written)`. As libzstd's `HUF_readStats`.
+pub(super) fn read_table_into(
+    src: &[u8],
+    slot: &mut Option<Table>,
+    fse_scratch: &mut Vec<FseCell>,
+) -> Result<(usize, u64), Error> {
     let &header = src.first().ok_or(Error::Corrupt("missing Huffman tree"))?;
     let mut weights = [0u8; 256];
-    let (count, used) = if header >= 128 {
+    let (count, used, fse_work) = if header >= 128 {
         let count = header as usize - 127;
         let bytes = count.div_ceil(2);
         if bytes + 1 > src.len() {
@@ -36,14 +40,14 @@ pub(super) fn read_table_into(src: &[u8], slot: &mut Option<Table>) -> Result<(u
             let b = src[1 + i / 2];
             weights[i] = if i % 2 == 0 { b >> 4 } else { b & 15 };
         }
-        (count, bytes + 1)
+        (count, bytes + 1, 0u64)
     } else {
         let size = header as usize;
         if size + 1 > src.len() {
             return Err(Error::Corrupt("Huffman weights past the section"));
         }
-        let count = fse_weights(&src[1..1 + size], &mut weights)?;
-        (count, size + 1)
+        let (count, work) = fse_weights(&src[1..1 + size], &mut weights, fse_scratch)?;
+        (count, size + 1, work)
     };
     // The last weight is implied: what makes the total a power of two.
     let mut rank = [0u32; MAX_LOG as usize + 1];
@@ -101,7 +105,7 @@ pub(super) fn read_table_into(src: &[u8], slot: &mut Option<Table>) -> Result<(u
         }
         start[w as usize] += len;
     }
-    Ok((used, log))
+    Ok((used, (1u64 << log).saturating_add(fse_work)))
 }
 
 /// Errors of one of four Huffman streams: the start marker is named, as it
@@ -163,9 +167,14 @@ impl Fast {
 
 /// FSE-compressed weights: two interleaved states over one backward
 /// stream, as libzstd's `FSE_decompress_usingDTable` (at most 255 out).
-fn fse_weights(src: &[u8], out: &mut [u8; 256]) -> Result<usize, Error> {
-    let (norm, log, used) = read_ncount(src, 255, 6)?;
-    let table = FseTable::build(&norm, log)?;
+fn fse_weights(
+    src: &[u8],
+    out: &mut [u8; 256],
+    scratch: &mut Vec<FseCell>,
+) -> Result<(usize, u64), Error> {
+    let mut norm = [0i16; 256];
+    let (n_sym, log, used) = read_ncount_into(src, 255, 6, &mut norm)?;
+    FseTable::build_into(&norm[..n_sym], log, scratch)?;
     let mut bits = Backward::new(&src[used..])?;
     let mut s1 = bits.read(log) as usize;
     let mut s2 = bits.read(log) as usize;
@@ -178,29 +187,29 @@ fn fse_weights(src: &[u8], out: &mut [u8; 256]) -> Result<usize, Error> {
         if n > CAP - 2 {
             return Err(Error::Corrupt("too many Huffman weights"));
         }
-        let c = table.cells[s1];
+        let c = scratch[s1];
         out[n] = c.symbol;
         n += 1;
         s1 = c.base as usize + bits.read(c.bits as u32) as usize;
         if bits.overflowed() {
-            out[n] = table.cells[s2].symbol;
+            out[n] = scratch[s2].symbol;
             n += 1;
             break;
         }
         if n > CAP - 2 {
             return Err(Error::Corrupt("too many Huffman weights"));
         }
-        let c = table.cells[s2];
+        let c = scratch[s2];
         out[n] = c.symbol;
         n += 1;
         s2 = c.base as usize + bits.read(c.bits as u32) as usize;
         if bits.overflowed() {
-            out[n] = table.cells[s1].symbol;
+            out[n] = scratch[s1].symbol;
             n += 1;
             break;
         }
     }
-    Ok(n)
+    Ok((n, 1u64 << log))
 }
 
 impl Table {
