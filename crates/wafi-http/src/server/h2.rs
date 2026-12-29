@@ -380,14 +380,20 @@ impl HttpBody for H2RecvBody {
 
 /// Serve HTTP/2 requests over `io`, starting from any already-sniffed `prefix`
 /// bytes (e.g. from cleartext h2c protocol detection).
-pub async fn serve<IO, S, F, Fut, B>(
-    mut io: IO,
+// Not an `async fn`: one would copy its arguments (the stream, the handler)
+// from the future's captures into locals of its own, and then into the
+// connection, keeping each copy for the connection's lifetime
+// (rust-lang/rust#62958). The connection is made here and the future holds
+// only it; `prefix` is copied here too, so the future does not borrow it.
+#[allow(clippy::manual_async_fn)]
+pub fn serve<IO, S, F, Fut, B>(
+    io: IO,
     prefix: &[u8],
     config: H2ServerConfig,
     drain: watch::Receiver<bool>,
     hooks: S,
     handler: F,
-) -> io::Result<()>
+) -> impl Future<Output = io::Result<()>> + use<IO, S, F, Fut, B>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: H2ServerHooks,
@@ -400,44 +406,50 @@ where
     if !prefix.is_empty() {
         read_buf.extend_from_slice(prefix);
     }
-
-    // 1. Validate exact 24-byte client connection preface within header_read_timeout.
     let preface_deadline = tokio::time::Instant::now() + config.header_read_timeout;
-    loop {
-        let filled = read_buf.filled();
-        let check_len = filled.len().min(CONNECTION_PREFACE.len());
-        if filled[..check_len] != CONNECTION_PREFACE[..check_len] {
-            let _ = io.shutdown().await;
-            return Ok(());
-        }
-        if filled.len() >= CONNECTION_PREFACE.len() {
-            read_buf.consume(CONNECTION_PREFACE.len());
-            break;
-        }
-        let need = CONNECTION_PREFACE.len() - filled.len();
-        match tokio::time::timeout_at(preface_deadline, read_buf.read_more(&mut io, need)).await {
-            Ok(Ok(0)) => {
-                let _ = io.shutdown().await;
-                return Ok(());
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                let _ = io.shutdown().await;
-                return Ok(());
-            }
-        }
-    }
-
-    // 2. Construct connection state and enqueue Server Connection Preface.
     let mut conn = Connection::new(io, read_buf, config, drain, hooks, handler);
-    conn.enqueue_server_preface();
+    async move {
+        // 1. Validate exact 24-byte client connection preface within header_read_timeout.
+        loop {
+            let filled = conn.read_buf.filled();
+            let check_len = filled.len().min(CONNECTION_PREFACE.len());
+            if filled[..check_len] != CONNECTION_PREFACE[..check_len] {
+                let _ = conn.io.shutdown().await;
+                return Ok(());
+            }
+            if filled.len() >= CONNECTION_PREFACE.len() {
+                conn.read_buf.consume(CONNECTION_PREFACE.len());
+                break;
+            }
+            let need = CONNECTION_PREFACE.len() - filled.len();
+            let read = conn.read_buf.read_more(&mut conn.io, need);
+            match tokio::time::timeout_at(preface_deadline, read).await {
+                Ok(Ok(0)) => {
+                    let _ = conn.io.shutdown().await;
+                    return Ok(());
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    let _ = conn.io.shutdown().await;
+                    return Ok(());
+                }
+            }
+        }
 
-    // 3. Drive the connection event loop until clean shutdown or terminal error.
-    let run_res = conn.run().await;
+        // 2. Enqueue the Server Connection Preface; the clocks start now, as
+        //    when the connection state was made after the client's preface.
+        let now = Instant::now();
+        conn.initial_settings_deadline = now + conn.config.header_read_timeout;
+        conn.last_read_at = now;
+        conn.enqueue_server_preface();
 
-    // 4. Flush any terminal GOAWAY frame and close the socket cleanly.
-    conn.finish_shutdown(run_res).await
+        // 3. Drive the connection event loop until clean shutdown or terminal error.
+        let run_res = conn.run().await;
+
+        // 4. Flush any terminal GOAWAY frame and close the socket cleanly.
+        conn.finish_shutdown(run_res).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -883,7 +895,9 @@ where
         let mut conn = Self {
             io,
             read_buf,
-            write_buf: PooledBuf::new_large(),
+            // Taken with the server's preface: nothing is held for a
+            // client that sends no preface.
+            write_buf: PooledBuf::unallocated(),
             write_pos: 0,
             needs_flush: false,
             socket_write_waiting: Vec::new(),
@@ -948,6 +962,7 @@ where
     }
 
     fn enqueue_server_preface(&mut self) {
+        self.write_buf.ensure_large();
         let header_table_size = self.config.header_table_size.min(u32::MAX as usize) as u32;
         let max_header_list_size = self.config.max_header_list_size.min(u32::MAX as usize) as u32;
         let settings = [
