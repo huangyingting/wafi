@@ -9591,7 +9591,10 @@ impl Transaction {
         for op in ops {
             match op {
                 SanitiseOp::Matched => {
-                    for (var_name, value) in &self.matched_vars {
+                    for (var_name, value) in
+                        crate::engine::text::MatchedVars::new(&self.matched_vars, &self.texts)
+                            .iter()
+                    {
                         let post = bytes(value).into_owned();
                         if !post.is_empty() {
                             raw_matched.push((post, 0, 0));
@@ -9602,7 +9605,10 @@ impl Transaction {
                     }
                 }
                 SanitiseOp::MatchedBytes(first, last) => {
-                    for (var_name, value) in &self.matched_vars {
+                    for (var_name, value) in
+                        crate::engine::text::MatchedVars::new(&self.matched_vars, &self.texts)
+                            .iter()
+                    {
                         let post = bytes(value).into_owned();
                         if !post.is_empty() {
                             raw_matched.push((post, *first, *last));
@@ -9628,7 +9634,10 @@ impl Transaction {
                     sanitise.args.insert(fold_key(name));
                 }
                 SanitiseOp::Matched => {
-                    for (var_name, _) in &self.matched_vars {
+                    for (var_name, _) in
+                        crate::engine::text::MatchedVars::new(&self.matched_vars, &self.texts)
+                            .iter()
+                    {
                         if let Some(hdr) = var_name.strip_prefix("REQUEST_HEADERS:") {
                             sanitise.request_headers.insert(hdr.to_ascii_lowercase());
                         } else if let Some(hdr) = var_name.strip_prefix("RESPONSE_HEADERS:") {

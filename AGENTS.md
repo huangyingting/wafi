@@ -13,13 +13,13 @@ Spot GPU LLM service for Asia (README.md).
 
 | Crate | What it holds |
 | --- | --- |
-| `wafi-common` | in-house replacements: codecs, a bounded cache (S3-FIFO), metrics, YAML, Unicode (NFC/NFD/NFKC/UTS #39 skeletons/IDNA), ECMA-262 regex checker, SIMD level selection (`simd`), httpdate/glob/rand/ct_eq |
+| `wafi-common` | in-house replacements: codecs, a bounded cache (S3-FIFO), per-request arenas (`arena`), metrics, YAML, Unicode (NFC/NFD/NFKC/UTS #39 skeletons/IDNA), ECMA-262 regex checker, SIMD level selection (`simd`), httpdate/glob/rand/ct_eq |
 | `wafi-core` | gateway core: proxy, static files, WAF glue, TLS/ACME, edge security, JSON + JSON Schema, Redis/DNS clients, MaxMind reader, L4 protocol inspectors (PostgreSQL, MySQL, Redis, SSH) |
 | `wafi-http-types` | the HTTP message model (Request, Response, Uri, headers, Method, StatusCode, Version, Extensions) and the body traits |
 | `wafi-http` | HTTP/1.1, HTTP/2 and HTTP/3 codecs and server/client drivers on shared semantics and limits, router, WHATWG URL parser, SSE, WebSocket (docs/http-architecture.md) |
 | `wafi-modsec` | the WAF engine: SecLang parser, ModSecurity v3.0.19 semantics, operators, transformations, libinjection port |
 | `wafi-inspect` | the request analysis IR, stages and cascade, and the request/body parsers wafi-modsec uses |
-| `wafi-runtime` | the compute pool (priorities, per-key fairness, deadlines, admission, reserved lanes, batching), per-request arenas, the stage result cache |
+| `wafi-runtime` | the compute pool (priorities, per-key fairness, deadlines, admission, reserved lanes, batching), the stage result cache (and re-exports the arenas) |
 | `wafi-guard` | DeBERTa prompt-injection classifier and tokenizer, with per-CPU kernels |
 | `wafi-auth`, `wafi-llm`, `wafi-wasm` | gateway auth (API keys, OAuth/OIDC, Entra, admin sessions), OpenAI-compatible LLM proxy + guardrails, Proxy-Wasm plugins |
 | `wafi-gateway`, `wafi-edge` | the two gateway binaries (with and without the LLM API) |

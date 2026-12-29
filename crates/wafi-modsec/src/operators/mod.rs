@@ -284,11 +284,7 @@ impl Operator for ValidateByteRangeOperator {
 /// `Within::evaluate` (`src/operators/within.cc`) finds it with
 /// `std::string::find`. An empty value always matches.
 fn within(list: &str, value: &str) -> OperatorResult {
-    if list.contains(value) {
-        OperatorResult::matched(value.to_owned())
-    } else {
-        OperatorResult::no_match()
-    }
+    OperatorResult::matched_if(list.contains(value), value)
 }
 
 /// A dynamic `@within` whose list is already held by the transaction.
@@ -305,6 +301,10 @@ impl<'a> WithinList<'a> {
 impl Operator for WithinList<'_> {
     fn execute(&self, value: &str) -> OperatorResult {
         within(self.list, value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(self.list.contains(value), value)
     }
 
     fn name(&self) -> &'static str {
@@ -331,6 +331,10 @@ impl Operator for WithinOperator {
         within(&self.list, value)
     }
 
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(self.list.contains(value), value)
+    }
+
     fn name(&self) -> &'static str {
         "within"
     }
@@ -350,18 +354,23 @@ impl NeOperator {
     }
 }
 
+impl NeOperator {
+    fn hit(&self, value: &str) -> bool {
+        // Try numeric comparison first, else compare the strings
+        match (value.parse::<i64>(), self.expected.parse::<i64>()) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => value != self.expected,
+        }
+    }
+}
+
 impl Operator for NeOperator {
     fn execute(&self, value: &str) -> OperatorResult {
-        // Try numeric comparison first
-        if let (Ok(a), Ok(b)) = (value.parse::<i64>(), self.expected.parse::<i64>()) {
-            if a != b {
-                return OperatorResult::matched(value.to_string());
-            }
-        } else if value != self.expected {
-            // String comparison
-            return OperatorResult::matched(value.to_string());
-        }
-        OperatorResult::no_match()
+        OperatorResult::matched_if(self.hit(value), value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(self.hit(value), value)
     }
 
     fn name(&self) -> &'static str {

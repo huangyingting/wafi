@@ -2,6 +2,7 @@
 
 use super::collection::HashMapCollection;
 use super::{RequestData, ResponseData, TxCollection};
+use crate::engine::text::{MatchedVars, Text};
 use crate::parser::{Selection, VariableName, VariableSpec, XmlTarget};
 use std::borrow::Cow;
 use std::fmt;
@@ -94,6 +95,15 @@ impl<'a> ResolvedName<'a> {
         name.push(':');
         name.push_str(member);
         name
+    }
+
+    /// [`rendered`](Self::rendered), kept in a transaction's arena of
+    /// texts: a scalar's name is not copied at all.
+    pub(crate) fn text(&self, texts: &mut wafi_common::arena::TextArena) -> Text {
+        match &self.member {
+            None => Text::Static(self.collection),
+            Some(member) => Text::concat(texts, &[self.collection, ":", member]),
+        }
     }
 
     fn scalar(name: &'static str) -> Self {
@@ -244,8 +254,8 @@ pub struct VariableResolver<'a> {
     request: &'a RequestData,
     response: &'a ResponseData,
     tx: &'a TxCollection,
-    matched_var: Option<&'a str>,
-    matched_vars: &'a [(String, String)],
+    /// `MATCHED_VARS`; the last value is `MATCHED_VAR`.
+    matched_vars: MatchedVars<'a>,
     /// Carried alongside the other resolver inputs for symmetry; no variable
     /// reads it yet (`TX:0`..`TX:9` are served from the TX collection).
     #[allow(dead_code)]
@@ -254,12 +264,11 @@ pub struct VariableResolver<'a> {
 
 impl<'a> VariableResolver<'a> {
     /// Create a new resolver.
-    pub fn new(
+    pub(crate) fn new(
         request: &'a RequestData,
         response: &'a ResponseData,
         tx: &'a TxCollection,
-        matched_var: Option<&'a str>,
-        matched_vars: &'a [(String, String)],
+        matched_vars: MatchedVars<'a>,
         captures: &'a [String],
     ) -> Self {
         Self {
@@ -267,7 +276,6 @@ impl<'a> VariableResolver<'a> {
             request,
             response,
             tx,
-            matched_var,
             matched_vars,
             captures,
         }
@@ -1007,17 +1015,12 @@ impl<'a> VariableResolver<'a> {
 
             // Matched variables
             VariableName::MatchedVar => {
-                if let Some(v) = self.matched_var {
+                if let Some(v) = self.matched_vars.last_value() {
                     scalar(visit, "MATCHED_VAR", v)
                 }
             }
             VariableName::MatchedVars => {
-                let matched_vars: &'a [(String, String)] = self.matched_vars;
-                members(
-                    visit,
-                    "MATCHED_VARS",
-                    matched_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                );
+                members(visit, "MATCHED_VARS", self.matched_vars.iter());
             }
             VariableName::MatchedVarName => {
                 if let Some((name, _)) = self.matched_vars.last() {
@@ -1025,11 +1028,10 @@ impl<'a> VariableResolver<'a> {
                 }
             }
             VariableName::MatchedVarsNames => {
-                let matched_vars: &'a [(String, String)] = self.matched_vars;
                 members(
                     visit,
                     "MATCHED_VARS_NAMES",
-                    matched_vars.iter().map(|(k, _)| (k.as_str(), k.as_str())),
+                    self.matched_vars.iter().map(|(k, _)| (k, k)),
                 );
             }
 

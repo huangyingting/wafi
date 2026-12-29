@@ -19,6 +19,7 @@ use super::phase::Phase;
 use super::plan::{PhaseHeads, Planned, RulePlan, TargetPlan, Widths};
 use super::ruleset::{CompiledRule, CompiledRuleset, RuleEngineMode};
 use super::scoring::ANOMALY_SCORE;
+use super::text::{MatchedVars, Text};
 use super::values::ValueCache;
 use crate::actions::{
     named_status, DisruptiveOutcome, FlowOutcome, SetVarOp as RuleSetVar, SetVarOperation,
@@ -60,8 +61,11 @@ pub struct Transaction {
     /// What an `allow` that matched leaves unevaluated, until a phase it
     /// does not cover begins.
     allow: Option<AllowType>,
-    /// Matched variables for current rule evaluation.
-    matched_vars: Vec<(String, String)>,
+    /// Matched variables for current rule evaluation, their names and
+    /// values in `texts`.
+    matched_vars: Vec<(Text, Text)>,
+    /// The texts of the transaction's matches (`super::text`).
+    texts: wafi_common::arena::PooledText,
     /// The messages of the rules that matched (`RuleMessage`).
     messages: Records<MessageRecord>,
     /// Regex captures from last match.
@@ -114,9 +118,31 @@ pub struct Transaction {
 /// The variable a rule matched on.
 #[derive(Debug, Clone)]
 struct MatchedVariable {
-    name: String,
-    value: String,
+    name: Text,
+    value: Text,
     portion: Portion,
+}
+
+impl MatchedVariable {
+    /// Its texts in the rule's arena, moved to the transaction's.
+    #[inline]
+    fn moved(&mut self, moved: wafi_common::arena::Moved) {
+        self.name.moved(moved);
+        self.value.moved(moved);
+        if let Portion::Part(part) = &mut self.portion {
+            part.moved(moved);
+        }
+    }
+
+    /// Its texts in the rule's arena, `fresh`, made its own.
+    #[cold]
+    fn detach(&mut self, fresh: &wafi_common::arena::TextArena) {
+        self.name.detach(fresh);
+        self.value.detach(fresh);
+        if let Portion::Part(part) = &mut self.portion {
+            part.detach(fresh);
+        }
+    }
 }
 
 /// What an operator that stores into the transaction found, kept until
@@ -137,10 +163,11 @@ enum TargetName<'a> {
 }
 
 impl TargetName<'_> {
-    fn rendered(&self) -> String {
+    /// The name rendered, in `texts` where it can be.
+    fn text(&self, texts: &mut wafi_common::arena::TextArena) -> Text {
         match self {
-            Self::Value(name) => name.rendered(),
-            Self::Count(spec) => spec.counted_name(),
+            Self::Value(name) => name.text(texts),
+            Self::Count(spec) => Text::Own(spec.counted_name()),
         }
     }
 }
@@ -317,6 +344,7 @@ impl Transaction {
             matched_rules: Records::default(),
             allow: None,
             matched_vars: Vec::new(),
+            texts: super::text::arena(),
             messages: Records::default(),
             captures: Vec::new(),
             pending_effects: Default::default(),
@@ -392,7 +420,7 @@ impl Transaction {
     /// Pairs with [`matched_rules`](Self::matched_rules): that says which
     /// rules fired, this says what they saw.
     pub fn matched_data(&self) -> &[MatchedData] {
-        self.matched_data.as_slice(&self.ruleset)
+        self.matched_data.as_slice(&self.ruleset, &self.texts)
     }
 
     /// Record what every `setvar` does, for [`setvar_effects`](Self::setvar_effects).
@@ -1062,11 +1090,9 @@ impl Transaction {
     #[inline(never)]
     fn close_matched_rule(&mut self, open_record: &mut Option<OpenRecord>) {
         if let Some(OpenRecord::Recorded(at)) = *open_record {
-            if let (Some((variable, value)), Some((name, matched))) =
-                (self.matched_data.get_mut(at), self.matched_vars.first_mut())
-            {
-                *variable = std::mem::take(name);
-                *value = std::mem::take(matched);
+            if let Some((name, matched)) = self.matched_vars.first_mut() {
+                let (name, matched) = (std::mem::take(name), std::mem::take(matched));
+                self.matched_data.fill(at, name, matched, &self.texts);
             }
             *open_record = None;
         }
@@ -1175,6 +1201,9 @@ impl Transaction {
         // Every match is consumed before advancing the rule cursor. Reuse
         // the allocation for later rules that match several values.
         let mut matches = Vec::new();
+        // The texts of a rule's matches while it runs, which reads the
+        // transaction's (`MATCHED_VARS`); moved there after.
+        let mut fresh = super::text::arena();
         let mut idx = start;
         while idx < rules.len() {
             // Each rule starts with no MATCHED_VARS but its own; a chain's
@@ -1341,7 +1370,16 @@ impl Transaction {
                     Some(start) if chain_state.in_chain => &rules[start],
                     _ => rule,
                 };
-                self.evaluate_rule(rule, owner, planned.as_ref(), first, &mut matches, values)?;
+                // Empty: a rule's texts are moved out once it matched.
+                debug_assert!(fresh.is_empty());
+                self.evaluate_rule(
+                    rule,
+                    owner,
+                    planned.as_ref(),
+                    first,
+                    (&mut matches, &mut fresh),
+                    values,
+                )?;
                 if head.operator_effects() {
                     self.store_effects(values);
                 }
@@ -1370,13 +1408,18 @@ impl Transaction {
                 // links before it in a chain (`close_rule` empties them when
                 // a rule is over).
                 if let Some(record) = prepared {
-                    self.matched_data
-                        .push_prepared(RuleAt { phase, index: idx }, &self.ruleset);
+                    self.matched_data.push_prepared(
+                        RuleAt { phase, index: idx },
+                        &self.ruleset,
+                        &self.texts,
+                    );
                     // Read by none but the rule's own actions: the rule is no
                     // chain, and they are emptied once it is over.
                     if comparison.is_some_and(|comparison| comparison.reads_matched) {
-                        self.matched_vars
-                            .push((record.variable.clone(), record.value.clone()));
+                        self.matched_vars.push((
+                            Text::copy(&mut self.texts, &record.variable),
+                            Text::copy(&mut self.texts, &record.value),
+                        ));
                     }
                 }
 
@@ -1414,11 +1457,30 @@ impl Transaction {
                 // `setvar:tx.x=%{MATCHED_VAR}` is read by the links after it).
                 // Every other action waits for the whole chain. A continuation
                 // link has no id; its effects belong to the chain's starter.
+                // The rule's texts, into the transaction's: one copy for all
+                // of them, or past the budget a String each.
+                let moved = if fresh.is_empty() {
+                    None
+                } else {
+                    let moved = self.texts.take_from(&mut fresh);
+                    if moved.is_err() {
+                        for m in &mut matches {
+                            if let Some(var) = &mut m.matched_variable {
+                                var.detach(&fresh);
+                            }
+                        }
+                        fresh.reset();
+                    }
+                    moved.ok()
+                };
                 for (n, m) in matches.drain(..).enumerate() {
                     // What the match hit, for TX:0: its text, or (`Some(None)`)
                     // the value the match leaves last in `matched_vars`.
                     let mut whole = None;
-                    if let Some(var) = m.matched_variable {
+                    if let Some(mut var) = m.matched_variable {
+                        if let Some(moved) = moved {
+                            var.moved(moved);
+                        }
                         // The record keeps the first match's portion; TX:0
                         // takes the text, a copy only of one the record keeps.
                         let (portion, hit) = match (var.portion, capture) {
@@ -1444,12 +1506,12 @@ impl Transaction {
                                 variable: if link {
                                     var.name.clone()
                                 } else {
-                                    String::new()
+                                    Text::default()
                                 },
                                 value: if link {
                                     var.value.clone()
                                 } else {
-                                    String::new()
+                                    Text::default()
                                 },
                                 // Records read already publish this one
                                 // now, before its value is filled in.
@@ -1467,7 +1529,7 @@ impl Transaction {
                                 *open_record = Some(OpenRecord::Held(pending_chain_data.len() - 1));
                             } else {
                                 let at = self.matched_data.len();
-                                self.matched_data.push(entry, &self.ruleset);
+                                self.matched_data.push(entry, &self.ruleset, &self.texts);
                                 *open_record = Some(OpenRecord::Recorded(at));
                             }
                         }
@@ -1477,8 +1539,11 @@ impl Transaction {
                     // reads `%{tx.N}` (`TxCollection::store_captures`).
                     if capture {
                         let whole = match &whole {
-                            Some(Some(part)) => Some(part.as_str()),
-                            Some(None) => self.matched_vars.last().map(|(_, value)| value.as_str()),
+                            Some(Some(part)) => Some(part.get(&self.texts)),
+                            Some(None) => self
+                                .matched_vars
+                                .last()
+                                .map(|(_, value)| value.get(&self.texts)),
                             None => None,
                         };
                         self.tx.store_captures(whole, &m.captures);
@@ -1539,7 +1604,7 @@ impl Transaction {
                     chain_state.reset();
                     let base = self.matched_data.len();
                     self.matched_data
-                        .append(&mut pending_chain_data, &self.ruleset);
+                        .append(&mut pending_chain_data, &self.ruleset, &self.texts);
                     if let Some(OpenRecord::Held(at)) = *open_record {
                         *open_record = Some(OpenRecord::Recorded(base + at));
                     }
@@ -1762,7 +1827,7 @@ impl Transaction {
         owner: &CompiledRule,
         planned: Option<&Planned<'_>>,
         first: Option<usize>,
-        matches: &mut Vec<RuleMatch>,
+        (matches, fresh): (&mut Vec<RuleMatch>, &mut wafi_common::arena::TextArena),
         values: &mut ValueCache,
     ) -> Result<()> {
         // A rule with no variable specs at all (i.e. SecAction) runs its
@@ -1810,11 +1875,7 @@ impl Transaction {
             &self.request,
             &self.response,
             &self.tx,
-            // MATCHED_VAR is the value the previous rule matched on. This was
-            // a literal `None`, so a rule reading MATCHED_VAR could never
-            // fire, however many rules had matched before it.
-            self.matched_vars.last().map(|(_, value)| value.as_str()),
-            &self.matched_vars,
+            self.matched(),
             &self.captures,
         )
         .with_context(&context);
@@ -1945,13 +2006,29 @@ impl Transaction {
                     // the value to judge the match, the portion to see
                     // what triggered it. A portion that is the whole value
                     // (a comparison, `@rx ^.*$`) is that text, made once.
-                    let (value, portion) = match result.matched_value {
-                        Some(portion) if portion == transformed => (portion, Portion::Value),
-                        Some(portion) => (transformed.to_owned(), Portion::Part(portion)),
-                        None => (transformed.to_owned(), Portion::None),
+                    let (value, portion) = match (result.matched_value, result.matched_range) {
+                        (Some(portion), _) if portion == transformed => {
+                            (Text::Own(portion), Portion::Value)
+                        }
+                        (Some(portion), _) => (
+                            Text::copy(fresh, transformed),
+                            Portion::Part(Text::Own(portion)),
+                        ),
+                        // Where it is in the value, which the operator did
+                        // not copy.
+                        (None, Some((0, end))) if end == transformed.len() => {
+                            (Text::copy(fresh, transformed), Portion::Value)
+                        }
+                        (None, Some((start, end))) => {
+                            let part = transformed.get(start..end);
+                            debug_assert!(part.is_some(), "a range of the value");
+                            let part = Text::copy(fresh, part.unwrap_or_default());
+                            (Text::copy(fresh, transformed), Portion::Part(part))
+                        }
+                        (None, None) => (Text::copy(fresh, transformed), Portion::None),
                     };
                     let matched = MatchedVariable {
-                        name: name.rendered(),
+                        name: name.text(fresh),
                         value,
                         portion,
                     };
@@ -1982,7 +2059,7 @@ impl Transaction {
                         self.pending_effects
                             .borrow_mut()
                             .extend(args.into_iter().map(|(k, v)| Effect::PathArgument(k, v)));
-                        crate::operators::OperatorResult::matched(transformed.to_string())
+                        crate::operators::OperatorResult::whole(true, &transformed)
                     }
                     None => crate::operators::OperatorResult::no_match(),
                 };
@@ -2002,7 +2079,7 @@ impl Transaction {
                     .zip(self.ruleset.dns())
                     .is_some_and(|(name, dns)| dns.resolve_ipv4(&name).is_some());
                 let result = if listed {
-                    crate::operators::OperatorResult::matched(transformed.to_string())
+                    crate::operators::OperatorResult::whole(true, &transformed)
                 } else {
                     crate::operators::OperatorResult::no_match()
                 };
@@ -2024,7 +2101,7 @@ impl Transaction {
                         self.pending_effects
                             .borrow_mut()
                             .extend(fields.into_iter().map(|(k, v)| Effect::Geo(k, v)));
-                        crate::operators::OperatorResult::matched(transformed.to_string())
+                        crate::operators::OperatorResult::whole(true, &transformed)
                     }
                     None => crate::operators::OperatorResult::no_match(),
                 };
@@ -2329,8 +2406,7 @@ impl Transaction {
                 &self.request,
                 &self.response,
                 &self.tx,
-                self.matched_vars.last().map(|(_, value)| value.as_str()),
-                &self.matched_vars,
+                self.matched(),
                 &self.captures,
             )
             .with_context(&context)
@@ -2427,6 +2503,11 @@ impl Transaction {
         }
     }
 
+    /// `MATCHED_VARS` as the rule running now reads them.
+    fn matched(&self) -> MatchedVars<'_> {
+        MatchedVars::new(&self.matched_vars, &self.texts)
+    }
+
     /// Expand `%{...}` macros in an operator argument, or a rule's message,
     /// against the transaction as it is now.
     ///
@@ -2440,11 +2521,9 @@ impl Transaction {
         let tx =
             |name: &str| Cow::Borrowed(self.tx.values(name).first().map_or("", String::as_str));
         operand_macro::expand(arg, |operand| match operand {
-            OperandMacro::MatchedVar => {
-                Cow::Borrowed(self.matched_vars.last().map_or("", |(_, v)| v.as_str()))
-            }
+            OperandMacro::MatchedVar => Cow::Borrowed(self.matched().last().map_or("", |(_, v)| v)),
             OperandMacro::MatchedVarName => {
-                Cow::Borrowed(self.matched_vars.last().map_or("", |(n, _)| n.as_str()))
+                Cow::Borrowed(self.matched().last().map_or("", |(n, _)| n))
             }
             OperandMacro::Tx(name) => tx(name),
             OperandMacro::Bare(name) => self
@@ -2485,8 +2564,7 @@ impl Transaction {
             &self.request,
             &self.response,
             &self.tx,
-            self.matched_vars.last().map(|(_, value)| value.as_str()),
-            &self.matched_vars,
+            self.matched(),
             &self.captures,
         )
         .with_context(&context);
@@ -3017,6 +3095,105 @@ mod tests {
 
     fn make_ruleset(rules: &str) -> Arc<CompiledRuleset> {
         Arc::new(CompiledRuleset::from_string(rules).unwrap())
+    }
+
+    /// A request whose matches name more text than a transaction's arena
+    /// holds: the arena stops at its budget, and the texts past it are
+    /// Strings of their own, the same texts, for every reader.
+    #[test]
+    fn match_texts_stay_within_the_arena_budget() {
+        let ruleset = make_ruleset(
+            r#"
+            SecRule ARGS "@rx ^x$" "id:1,phase:1,pass,setvar:tx.last=%{MATCHED_VAR_NAME}"
+            SecRule ARGS "@rx ^x$" "id:2,phase:1,pass,chain"
+                SecRule MATCHED_VARS_NAMES "@rx _699$" "setvar:tx.chained=%{MATCHED_VAR}"
+        "#,
+        );
+        let name = |i: usize| format!("{}_{i}", "a".repeat(500));
+        let query: Vec<String> = (0..700).map(|i| format!("{}=x", name(i))).collect();
+        let uri = format!("/?{}", query.join("&"));
+        let mut tx = Transaction::new(ruleset, 403);
+        tx.process_uri(&uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+
+        assert!(
+            700 * name(699).len() > super::super::text::TEXT_BUDGET,
+            "the names alone are past the budget"
+        );
+        let held = tx.texts.len();
+        assert!(held <= super::super::text::TEXT_BUDGET, "{held} bytes");
+        assert!(held > super::super::text::TEXT_BUDGET / 2, "filled: {held}");
+        assert_eq!(tx.texts.budget().limit(), super::super::text::TEXT_BUDGET);
+        let last = format!("ARGS:{}", name(699));
+        let read = |key: &str| {
+            tx.tx()
+                .get(key)
+                .and_then(|v| v.first().map(|s| s.to_string()))
+        };
+        assert_eq!(read("last"), Some(last.clone()));
+        assert_eq!(read("chained"), Some(format!("ARGS:{}", name(699))));
+        let data = tx.matched_data();
+        assert_eq!(data[0].variable, format!("ARGS:{}", name(0)));
+        assert_eq!(data[0].value, "x");
+        assert!(data
+            .iter()
+            .any(|d| d.variable == last || d.variable.ends_with("_699")));
+    }
+
+    /// A match an operator reports by where it is in the value
+    /// (`OperatorResult::matched_range`) is recorded, and captured, as the
+    /// text its copy would have been; a value with bytes that are not
+    /// UTF-8 is copied as before.
+    #[test]
+    fn matches_left_in_the_value_read_as_their_copies() {
+        let ruleset = make_ruleset(
+            r#"
+            SecRule REQUEST_HEADERS:a "@rx b+c" "id:1,phase:1,pass,capture,setvar:tx.a=%{TX.0}"
+            SecRule REQUEST_HEADERS:b "@rx b+c" "id:2,phase:1,pass,capture,setvar:tx.b=%{TX.0}"
+            SecRule REQUEST_HEADERS:c "@rx b+c" "id:3,phase:1,pass,capture,setvar:tx.c=%{TX.0}"
+            SecRule REQUEST_HEADERS:n "@ge 5" "id:4,phase:1,pass,capture,setvar:tx.n=%{TX.0}"
+            SecRule REQUEST_HEADERS:a "@within xxabbcyy" "id:5,phase:1,pass"
+        "#,
+        );
+        let mut tx = Transaction::new(ruleset, 403);
+        tx.process_uri("/", "GET", "HTTP/1.1").unwrap();
+        tx.add_request_header("a", "xxabbcyy").unwrap();
+        tx.add_request_header("b", "\u{e9}abbc\u{e9}").unwrap();
+        tx.add_request_header_bytes(b"c", b"\xffbbc\xfe").unwrap();
+        tx.add_request_header("n", "7").unwrap();
+        tx.process_request_headers().unwrap();
+
+        let read = |key: &str| {
+            tx.tx()
+                .get(key)
+                .and_then(|v| v.first().map(|s| s.to_string()))
+        };
+        for key in ["a", "b", "c"] {
+            assert_eq!(read(key).as_deref(), Some("bbc"), "TX:0 of {key}");
+        }
+        assert_eq!(read("n").as_deref(), Some("7"));
+        let data = tx.matched_data();
+        let got: Vec<_> = data
+            .iter()
+            .map(|d| {
+                (
+                    d.variable.as_str(),
+                    d.value.as_str(),
+                    d.matched_portion.as_deref(),
+                )
+            })
+            .collect();
+        let c = crate::bytes::text(b"\xffbbc\xfe");
+        assert_eq!(
+            got,
+            [
+                ("REQUEST_HEADERS:a", "xxabbcyy", Some("bbc")),
+                ("REQUEST_HEADERS:b", "\u{e9}abbc\u{e9}", Some("bbc")),
+                ("REQUEST_HEADERS:c", c.as_str(), Some("bbc")),
+                ("REQUEST_HEADERS:n", "7", Some("7")),
+                ("REQUEST_HEADERS:a", "xxabbcyy", Some("xxabbcyy")),
+            ]
+        );
     }
 
     #[test]

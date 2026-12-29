@@ -27,6 +27,7 @@ pub mod phase;
 mod plan;
 pub mod ruleset;
 pub mod scoring;
+pub(crate) mod text;
 pub mod transaction;
 mod values;
 

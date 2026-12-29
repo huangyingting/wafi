@@ -279,11 +279,106 @@ impl<T> TypedArena<T> {
     }
 }
 
+/// A request's texts, in one `String`, freed together: an [`Arena`] whose
+/// spans read back as `&str` without a UTF-8 check.
+#[derive(Debug)]
+pub struct TextArena {
+    text: String,
+    budget: Budget,
+}
+
+impl TextArena {
+    /// An empty arena whose request may use `limit` bytes.
+    pub fn with_budget(limit: usize) -> Self {
+        Self {
+            text: String::new(),
+            budget: Budget::new(limit.min(u32::MAX as usize)),
+        }
+    }
+
+    /// Copy `text` in.
+    pub fn push(&mut self, text: &str) -> Result<Span, OverBudget> {
+        self.budget.charge(text.len())?;
+        let start = self.text.len() as u32;
+        self.text.push_str(text);
+        Ok(Span {
+            start,
+            len: text.len() as u32,
+        })
+    }
+
+    /// `parts` one after the other, as one span: all of them or, over the
+    /// budget, nothing.
+    pub fn concat(&mut self, parts: &[&str]) -> Result<Span, OverBudget> {
+        let len = parts
+            .iter()
+            .fold(0usize, |n, part| n.saturating_add(part.len()));
+        self.budget.charge(len)?;
+        let start = self.text.len() as u32;
+        self.text.reserve(len);
+        for part in parts {
+            self.text.push_str(part);
+        }
+        Ok(Span {
+            start,
+            len: len as u32,
+        })
+    }
+
+    /// Append `other`'s texts, as one copy, and empty it: a span of
+    /// `other` is [`Moved::span`] of it here. Over the budget nothing moves
+    /// and `other` is left as it was.
+    pub fn take_from(&mut self, other: &mut TextArena) -> Result<Moved, OverBudget> {
+        self.budget.charge(other.text.len())?;
+        let by = self.text.len() as u32;
+        self.text.push_str(&other.text);
+        other.reset();
+        Ok(Moved { by })
+    }
+
+    /// The text of `span`.
+    ///
+    /// # Panics
+    /// If `span` is not of this arena since its last reset.
+    pub fn get(&self, span: Span) -> &str {
+        let start = span.start as usize;
+        &self.text[start..start + span.len as usize]
+    }
+
+    /// The request's budget.
+    pub fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    /// Bytes held.
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    /// Whether it holds no text.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Capacity kept for reuse.
+    pub fn capacity(&self) -> usize {
+        self.text.capacity()
+    }
+
+    /// Drop every span (they must not be read again) and the budget's use;
+    /// keep the capacity.
+    pub fn reset(&mut self) {
+        self.text.clear();
+        self.budget.reset();
+    }
+}
+
 /// Arenas kept per thread for the next request.
 pub struct ArenaPool;
 
 thread_local! {
     static FREE: RefCell<Vec<Arena>> = const { RefCell::new(Vec::new()) };
+    static FREE_TEXT: RefCell<Vec<TextArena>> = const { RefCell::new(Vec::new()) };
 }
 
 impl ArenaPool {
@@ -305,6 +400,23 @@ impl ArenaPool {
     /// Arenas waiting on this thread.
     pub fn kept() -> usize {
         FREE.with(|free| free.borrow().len())
+    }
+
+    /// A [`TextArena`] for one request, with a budget of `limit` bytes;
+    /// back to this thread's pool when dropped.
+    pub fn take_text(limit: usize) -> PooledText {
+        let mut arena = FREE_TEXT
+            .try_with(|free| free.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| TextArena::with_budget(limit));
+        arena.budget = Budget::new(limit.min(u32::MAX as usize));
+        PooledText(Some(arena))
+    }
+
+    /// Text arenas waiting on this thread.
+    pub fn kept_text() -> usize {
+        FREE_TEXT.with(|free| free.borrow().len())
     }
 }
 
@@ -334,6 +446,58 @@ impl Drop for PooledArena {
         }
         arena.reset();
         FREE.with(|free| {
+            let mut free = free.borrow_mut();
+            if free.len() < ArenaPool::KEEP_COUNT {
+                free.push(arena);
+            }
+        });
+    }
+}
+
+/// Where [`TextArena::take_from`] put another arena's texts.
+#[derive(Clone, Copy, Debug)]
+pub struct Moved {
+    by: u32,
+}
+
+impl Moved {
+    /// A span of the arena taken from, where it is now.
+    pub fn span(self, span: Span) -> Span {
+        Span {
+            start: span.start + self.by,
+            len: span.len,
+        }
+    }
+}
+
+/// A [`TextArena`] from an [`ArenaPool`]; reset and returned when dropped.
+#[derive(Debug)]
+pub struct PooledText(Option<TextArena>);
+
+impl Deref for PooledText {
+    type Target = TextArena;
+    fn deref(&self) -> &TextArena {
+        self.0.as_ref().expect("present until dropped")
+    }
+}
+
+impl DerefMut for PooledText {
+    fn deref_mut(&mut self) -> &mut TextArena {
+        self.0.as_mut().expect("present until dropped")
+    }
+}
+
+impl Drop for PooledText {
+    fn drop(&mut self) {
+        let Some(mut arena) = self.0.take() else {
+            return;
+        };
+        if arena.capacity() > ArenaPool::KEEP_BYTES {
+            return;
+        }
+        arena.reset();
+        // A thread being torn down keeps nothing.
+        let _ = FREE_TEXT.try_with(|free| {
             let mut free = free.borrow_mut();
             if free.len() < ArenaPool::KEEP_COUNT {
                 free.push(arena);
@@ -417,6 +581,50 @@ mod tests {
         }
         // Grown past KEEP_BYTES: the one taken (if any was reused) is gone.
         assert!(ArenaPool::kept() <= kept);
+    }
+
+    #[test]
+    fn texts_concat_whole_or_not_at_all_and_are_pooled() {
+        let mut a = TextArena::with_budget(16);
+        let name = a.concat(&["ARGS", ":", "id"]).unwrap();
+        let value = a.push("1 or 1=1").unwrap();
+        assert_eq!((a.get(name), a.get(value)), ("ARGS:id", "1 or 1=1"));
+        // 15 used: one more byte is over, and nothing of it is kept.
+        assert_eq!(
+            a.concat(&["a", "b"]),
+            Err(OverBudget {
+                limit: 16,
+                wanted: 17
+            })
+        );
+        assert_eq!(a.len(), 15);
+        assert_eq!(a.budget().used(), 15);
+
+        let before = ArenaPool::kept_text();
+        {
+            let mut t = ArenaPool::take_text(1 << 10);
+            t.push("x").unwrap();
+        }
+        assert_eq!(ArenaPool::kept_text(), before + 1);
+        let t = ArenaPool::take_text(8);
+        assert!(t.is_empty(), "reset before reuse");
+        assert_eq!(t.budget().limit(), 8, "the new request's budget");
+    }
+
+    #[test]
+    fn texts_taken_from_another_arena_keep_their_spans() {
+        let mut a = TextArena::with_budget(12);
+        let mut b = TextArena::with_budget(100);
+        let first = a.push("ARGS:").unwrap();
+        let (x, y) = (b.push("id").unwrap(), b.push("=1").unwrap());
+        let moved = a.take_from(&mut b).unwrap();
+        assert!(b.is_empty());
+        assert_eq!(a.get(first), "ARGS:");
+        assert_eq!((a.get(moved.span(x)), a.get(moved.span(y))), ("id", "=1"));
+        // 9 of 12 used: four more bytes are over, and stay where they were.
+        let z = b.push("long").unwrap();
+        assert!(a.take_from(&mut b).is_err());
+        assert_eq!((a.len(), b.get(z)), (9, "long"));
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 pub mod actuator;
 pub mod agent;
+pub mod arena;
 pub mod cache;
 pub mod cidr;
 pub mod cli;

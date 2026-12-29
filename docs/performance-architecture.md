@@ -137,6 +137,10 @@ and the modules.
    pool, the classifier's queue and decompression onto it with no
    regression (instructions per request, the rig's WAF and LLM scenarios).
 2. `wafi-runtime`: the per-request arena and the shared result cache.
+   The arena is `wafi_common::arena` (re-exported by `wafi-runtime`),
+   so the WAF engine uses it without the pool: a transaction keeps its
+   matches' texts in a `TextArena` (docs/component-results.md, the WAF
+   engine's eighth round).
 3. `wafi-inspect`: the IR and the stage interface. The WAF engine
    (`wafi-modsec`) reads its values through the IR, behind its existing
    API, then its `ValueCache` folds into the IR. The rules' verdicts must

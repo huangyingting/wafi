@@ -2,6 +2,8 @@
 //!
 //! Optimized with lazy regex compilation for fast rule parsing.
 
+use std::borrow::Cow;
+
 use super::requirements::MatchRequirements;
 use super::traits::{Operator, OperatorResult};
 use crate::error::{Error, Result};
@@ -572,7 +574,7 @@ impl Operator for RxOperator {
         let Some(regex) = self.get_regex() else {
             return OperatorResult::no_match();
         };
-        Self::search(regex.for_haystack(haystack), haystack)
+        Self::search(regex.for_haystack(haystack), haystack, false)
     }
 
     /// A negated `@rx` (an allowlist: the value must match) reads `^` and
@@ -582,7 +584,16 @@ impl Operator for RxOperator {
     /// Stricter than v3, as Coraza is.
     fn execute_for_rule(&self, value: &str, negated: bool) -> OperatorResult {
         if !negated {
-            return self.execute(value);
+            // As `execute`, the match left where it is in the value
+            let haystack = crate::bytes::request_bytes(value);
+            let own = matches!(haystack, Cow::Borrowed(_));
+            if self.requirements.rule_out(&haystack) {
+                return OperatorResult::no_match();
+            }
+            let Some(regex) = self.get_regex() else {
+                return OperatorResult::no_match();
+            };
+            return Self::search(regex.for_haystack(&haystack), &haystack, own);
         }
         let haystack = crate::bytes::request_bytes(value);
         let haystack = &*haystack;
@@ -622,7 +633,8 @@ impl Operator for RxOperator {
             };
         }
         let program = regex.for_lines(profile.has(b'\n'));
-        Self::search(program, &haystack)
+        let own = matches!(haystack, Cow::Borrowed(_));
+        Self::search(program, &haystack, own)
     }
 
     fn rules_out_profile(&self, profile: &crate::bytes::Profile) -> bool {
@@ -654,15 +666,24 @@ impl Operator for RxOperator {
 
 impl RxOperator {
     /// The match of `regex`, the program for `haystack`, with its groups.
+    /// When the haystack is the value's own bytes (`own`), a match that is
+    /// text as it stands is reported by where it is
+    /// ([`OperatorResult::matched_at`]), not copied.
     #[inline]
-    fn search(regex: crate::line_regex::Program<'_>, haystack: &[u8]) -> OperatorResult {
+    fn search(regex: crate::line_regex::Program<'_>, haystack: &[u8], own: bool) -> OperatorResult {
         if regex.captures_len() == 1 {
             // The matched bytes back as text, as below
             return regex
                 .find(haystack)
-                .map_or_else(OperatorResult::no_match, |hit| {
-                    OperatorResult::matched(crate::bytes::text(hit.as_bytes()))
-                });
+                .map_or_else(
+                    OperatorResult::no_match,
+                    |hit| match crate::bytes::text_cow(hit.as_bytes()) {
+                        Cow::Borrowed(_) if own => {
+                            OperatorResult::matched_at(hit.start(), hit.end())
+                        }
+                        text => OperatorResult::matched(text.into_owned()),
+                    },
+                );
         }
 
         // Most values do not match. `is_match` answers that without building
@@ -688,6 +709,7 @@ impl RxOperator {
                 matched: true,
                 captures: capture_groups,
                 matched_value,
+                matched_range: None,
             }
         } else {
             OperatorResult::no_match()
@@ -753,6 +775,7 @@ impl RxGlobalOperator {
             matched: true,
             captures: flat.collect(),
             matched_value: whole,
+            matched_range: None,
         }
     }
 }

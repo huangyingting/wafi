@@ -965,3 +965,106 @@ Zen 3's L2 misses a request, its transitions by state), the evaluated
 rules' own fields (`evaluate_rule` reads `rule.variables`, the
 transformations and the plan's targets and slots), and `memcpy` of
 values on the JSON path.
+
+Eighth round (on the seventh's base, 8d2dd5d): a match's texts in a
+per-request arena. Where a request's allocations were (DHAT; the gateway
+through `alloc_per_request` built with `--cfg alloc_system`, 162 a WAF
+GET and 202 a WAF JSON POST; the bench's `wc_get` 143, the 1.8 KB JSON
+POST 266):
+- what a match keeps: the names of matched variables
+  (`ResolvedName::rendered`, 20 a request), the copies of the value a
+  comparison made (`@eq`, `@ge`, `@within`, `@ipMatch`, ...: 9–11), the
+  text a regex matched (7–11), the values copied for `MATCHED_VARS`;
+- the request's own stored data: header names and values (18 on the GET),
+  arguments (`form_decode`), the JSON reader's values (about 110 of the
+  JSON POST's 266), and what `setvar` writes into `TX` (23, CRS 920450's
+  `tx.header_name_920450_%{tx.0}` and its value, one each per header).
+
+The second group is the request's analysis data itself, `String`s in
+`HashMapCollection`; moving it into an arena means changing that API
+(`&[String]`, about 100 call sites) and keeping values at fixed
+addresses, as `ValueCache` knows a held value by its address and length:
+an arena that grows by moving would let a new value take an old one's
+address, and its cached verdicts. Not done this round. The first group
+is a match's, read rarely (the gateway publishes no matched data for a
+request that passes) and dropped with the transaction:
+- The arena moved from `wafi-runtime` to `wafi_common::arena` (still
+  re-exported there), so the engine uses it without the pool and tokio,
+  and gained a `TextArena`: one `String`, spans that read back as `&str`
+  (no UTF-8 check), the same `Budget`, pooled per thread
+  (`ArenaPool::take_text`).
+- A transaction takes one (`engine/text.rs`, `TEXT_BUDGET` 256 KiB) for
+  the texts of its matches: `MATCHED_VARS` and the records hold `Text`s,
+  a span in it, a scalar's name as the `&'static str` it is, or a `String`
+  of their own past the budget (and the ruleset's prepared records,
+  detached when a preset is prepared). Records are published as
+  `MatchedData` `String`s only when read. A rule's new matches go into a
+  second arena while it runs (its resolver reads the transaction's for
+  `MATCHED_VARS`) and are moved over in one copy when it is over
+  (`TextArena::take_from`).
+- A comparison within a rule reports a match of the whole value without
+  copying it (`OperatorResult::whole`, `matched_range`), and an `@rx`
+  match that is the value's own text (UTF-8, no stand-in bytes) by where
+  it is (`OperatorResult::matched_at`); `execute`, the public call, still
+  returns the copies.
+
+Over the budget a text is a `String` as before: the budget bounds what
+the arena grows to (and keeps for the thread), never what a rule sees
+(`match_texts_stay_within_the_arena_budget`: 700 arguments with 500-byte
+names, every one matching; `matches_left_in_the_value_read_as_their_copies`
+for the ranges, with a value that is not UTF-8).
+
+Allocations and instructions per transaction (`crs_transaction`,
+callgrind, `CRS_TX_ITERS=20`, preset, portable, median of three; base
+measured again, glibc's malloc):
+
+| Request | allocations | instructions | |
+| --- | ---: | ---: | ---: |
+| GET with a query (profile) | 134 → 93 | 366,059 → 362,573 | −1.0% |
+| 1.8 KB JSON POST (profile) | 266 → 220 | 740,506 → 733,916 | −0.9% |
+| form POST (profile) | 150 → 108 | 316,426 → 313,361 | −1.0% |
+| blocked SQL injection (profile) | 157 → 104 | 322,890 → 318,331 | −1.4% |
+| `wc_get` | 143 → 98 | 367,043 → 362,829 | −1.1% |
+| `wc_form` | 171 → 125 | 372,293 → 368,183 | −1.1% |
+| `wc_json` | 169 → 119 | 317,224 → 313,067 | −1.3% |
+| `wc_json_2k` | 246 → 196 | 616,841 → 611,559 | −0.9% |
+| `wc_multipart` | 241 → 183 | 421,237 → 413,795 | −1.8% |
+| `wc_sqli` | 172 → 115 | 366,734 → 361,371 | −1.5% |
+| `wc_xss` | 210 → 149 | 386,741 → 378,715 | −2.1% |
+
+Through the gateway (`alloc_per_request`, mimalloc, CRS 4.32 PL1): DHAT
+counts 162 → 117 allocations a WAF GET and 202 → 152 a WAF JSON POST
+(plain 17 either way). Instructions a request (callgrind, 1,000 and 2,000
+requests, nine runs a side, each process seeding its hash maps anew):
+`waf-get` median 398,200 → 401,422, mean −0.0% (394,461..404,003 →
+390,954..402,757), `waf-json` 387,796 → 385,307, mean −0.3%. With
+mimalloc a small allocation and its free are a few dozen instructions,
+about what the arena spends copying a text and keeping its spans, so
+the gateway's count does not move beyond its run-to-run range, where
+glibc's malloc (the bench) saves 1–2%.
+Simulated (callgrind `--cache-sim --branch-sim`, Ice Lake's caches,
+`scripts/profile/cg-sim.sh`'s settings, 300 and 900 requests, one run a
+side): `waf-get` 393,989 → 392,209 instructions, L1D misses 6,377 →
+6,270, L1I misses 7,761 → 7,566; `waf-json` 385,443 → 383,398, L1D 7,586
+→ 7,470, L1I 9,028 → 8,900. About 1% of a request either way: below what
+a native run on a rig resolves (about 3%), so none was made.
+
+What the steps were worth, and what was dropped: the names and value
+copies alone (the first version) took 20–30 allocations off and cost
++0.4% to +1.6% instructions, as a match's text copied into the rule's
+arena and then text by text into the transaction's cost about what
+malloc and free had; moving the rule's texts in one copy and building
+`MATCHED_VAR` only when a rule reads it brought it to −0.4% to +0.5%,
+and the comparisons' and regexes' uncopied matches to −0.3% to −1.5% in
+the bench, but +0.8% (`waf-get`) and +0.5% (`waf-json`) by median
+through the gateway; the last step (no reset of the rule's arena for
+every rule, spans moved in place, the copies past the budget out of
+line) made the table above.
+
+What is left of a WAF GET's 117 allocations through the gateway: the
+`setvar` texts of CRS 920450 (23), the request's headers and arguments
+(about 20), the records' vectors growing (`matched_rules`, `messages`,
+`matched_data`, about 10), `CtlDirective::parse`, `TX:0`'s strings, and
+the HTTP side's 17. All but the last are the request's stored data in
+`HashMapCollection` and `TX`: the next step is their values in a
+transaction's arena, with the API change and fixed addresses above.
