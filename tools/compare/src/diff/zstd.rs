@@ -7,8 +7,11 @@
 //! Deliberate differences (crates/wafi-common/src/zstd/mod.rs), where only
 //! we refuse: legacy frames; a match reaching past the window; a content
 //! size exceeded or not met, checked block by block; one of four Huffman
-//! streams without its start marker or not used up exactly. Where only libzstd refuses: a window over the cap in a
-//! frame whose content size is within it.
+//! streams without its start marker or not used up exactly; too many
+//! steps that produce nothing (empty blocks, empty or skippable frames: a
+//! leaky bucket of 64), which cost CPU and yield no output.
+//! Where only libzstd refuses: a window over the cap in a frame whose
+//! content size is within it.
 
 use std::io::{self, Read};
 
@@ -109,6 +112,7 @@ pub fn compare(data: &[u8], wlog: u32) -> Result<(), String> {
             "frame content size mismatch",
             "Huffman stream not used up exactly",
             "Huffman stream without its start marker",
+            "too many empty blocks",
         ]
         .contains(why),
         _ => false,
