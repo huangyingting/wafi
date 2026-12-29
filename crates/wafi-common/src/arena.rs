@@ -386,6 +386,10 @@ impl ArenaPool {
     pub const KEEP_BYTES: usize = 1 << 20;
     /// Arenas kept per thread at most.
     pub const KEEP_COUNT: usize = 8;
+    /// A [`TextArena`] grown past this is not kept for reuse: a request's
+    /// match texts take a few KiB, and a thread's idle pool stays under
+    /// half a MiB.
+    pub const KEEP_TEXT_BYTES: usize = 64 << 10;
 
     /// An arena for one request, with a budget of `limit` bytes; back to
     /// this thread's pool when dropped.
@@ -492,7 +496,7 @@ impl Drop for PooledText {
         let Some(mut arena) = self.0.take() else {
             return;
         };
-        if arena.capacity() > ArenaPool::KEEP_BYTES {
+        if arena.capacity() > ArenaPool::KEEP_TEXT_BYTES {
             return;
         }
         arena.reset();
@@ -609,6 +613,15 @@ mod tests {
         let t = ArenaPool::take_text(8);
         assert!(t.is_empty(), "reset before reuse");
         assert_eq!(t.budget().limit(), 8, "the new request's budget");
+        drop(t);
+
+        // One grown past KEEP_TEXT_BYTES is freed, not kept.
+        let kept = ArenaPool::kept_text();
+        {
+            let mut t = ArenaPool::take_text(1 << 20);
+            t.push(&"x".repeat(ArenaPool::KEEP_TEXT_BYTES + 1)).unwrap();
+        }
+        assert!(ArenaPool::kept_text() < kept);
     }
 
     #[test]

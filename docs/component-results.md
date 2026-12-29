@@ -1009,7 +1009,11 @@ request that passes) and dropped with the transaction:
   returns the copies.
 
 Over the budget a text is a `String` as before: the budget bounds what
-the arena grows to (and keeps for the thread), never what a rule sees
+the arena grows to, never what a rule sees. Texts are kept until the
+transaction ends, not dropped with their rule as `matched_vars`' were, so
+a transaction holds at most 256 KiB more than before (the rule's arena
+is emptied as it is moved); a thread keeps at most eight text arenas for
+the next requests, none grown past 64 KiB (`ArenaPool::KEEP_TEXT_BYTES`)
 (`match_texts_stay_within_the_arena_budget`: 700 arguments with 500-byte
 names, every one matching; `matches_left_in_the_value_read_as_their_copies`
 for the ranges, with a value that is not UTF-8).
