@@ -1,10 +1,21 @@
 # tools/compare: WaFi's in-house code against the crates it replaced
 
-Differential tests and benchmarks. Each in-house replacement is compared with
-the third-party crate it replaced, at the version it replaced (the workspace's
-`Cargo.lock` at 6c09ae0). This directory is a Cargo workspace of its own, with
-its own `Cargo.lock`, so those crates never reach the main workspace's lock
-file (the root `Cargo.toml` excludes `tools/compare`).
+Differential tests and benchmarks. WaFi replaced many third-party crates
+on its request path with its own code; this directory checks each
+replacement against the crate it replaced, at the version it replaced (the
+versions in the main workspace's `Cargo.lock` as of 2026-12-25, commit
+`6c09ae0`):
+
+- a **differential test** feeds both the same generated inputs and requires
+  the same results and errors, apart from deliberate differences listed
+  below;
+- a **benchmark** compares their speed, portable path against portable path
+  and best path against best path ([testing.md](../../docs/testing.md#5-performance)).
+
+This directory is a Cargo workspace of its own, with its own `Cargo.lock`,
+so the replaced crates never reach the main workspace's lock file (the root
+`Cargo.toml` excludes `tools/compare`). Who reads this: anyone changing one
+of the replacements below, or adding one.
 
 | ours | replaced | test | bench |
 | --- | --- | --- | --- |
@@ -44,19 +55,28 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 | `wafi_http_types` (Request, Response, Uri, headers, Method, StatusCode; `body`, `body::util`) | http 1.6.0, http-body 1.0, http-body-util 0.1 | `crates/wafi-http-types/tests/*_differential.rs`, `header_diff.rs` | `http_uri`, `http_header`, `http_misc` |
 | `wafi_http` servers and clients (HTTP/1.1, HTTP/2, HTTP/3) | hyper, h2, h3, h3-quinn | `crates/wafi-http/tests` (`cross_version.rs`, the security suites); h2spec, h3spec and the rig (docs/evaluation.md) | the rig (docs/proxy-benchmark-results.md) |
-| `wafi_common::zstd` (not used by the gateway: libzstd decodes and encodes; docs/component-results.md) | zstd 0.14.4 (libzstd 1.5.7) | `zstd.rs` (generated, edited, cut and random frames; the zstd project's corpus) | `zstd` |
+| `wafi_common::zstd` (not used by the gateway: libzstd decodes and encodes; [component-results.md](../../docs/component-results.md)) | zstd 0.14.4 (libzstd 1.5.7) | `zstd.rs` (generated, edited, cut and random frames; the zstd project's corpus) | `zstd` |
+
+Three benchmarks compare WaFi's code with an earlier version of itself
+rather than with a third-party crate: `inspect` (the request analysis model
+against wafi-modsec's own request extraction), `runtime` (the compute pool
+against the pool it replaced and tokio's `spawn_blocking`; the per-request
+arena; the result cache) and `waf_response` (inspecting a response by
+continuing the request's WAF transaction against replaying the request
+phases).
 
 ## Running the differential tests
 
 ```sh
 cd tools/compare
-cargo test --profile compare                    # everything, a few seconds per test
+cargo test --profile compare                    # everything, a few seconds per test (what CI runs)
 COMPARE_SCALE=100 cargo test --profile compare  # 100 times the inputs (millions)
 COMPARE_SEED=42 cargo test --profile compare    # other inputs (the default seed is fixed)
 ```
 
 The `compare` profile is optimized but builds quickly, and it keeps overflow
-checks and debug assertions on. What each test does:
+checks and debug assertions on; `cargo test --release` runs the same tests
+without them. What each test does:
 - Inputs come from a seeded generator (`src/lib.rs`): random and generated
   inputs, valid ones with edits, and edge-case corpora.
 - A failure shows its first inputs (`COMPARE_SHOW`, 5 by default) and the seed.
@@ -91,8 +111,8 @@ WAFI_BENCH_QUICK=1 cargo bench               # every benchmark briefly (CI: do t
 `--features soft` builds sha1 with its portable rounds. The other replaced
 crates have no vector paths of their own. Results are kept in
 `$CARGO_TARGET_DIR/wafi-bench.tsv` for the next run to compare with. Times on
-the shared dev machine are noisy, so measure on a quiet VM
-(`scripts/bench/verify-vm.sh`).
+a shared development machine are noisy, so measure on a quiet VM
+([build-and-rigs.md](../../docs/build-and-rigs.md), `scripts/bench/verify-vm.sh`).
 
 Instruction counts, which don't depend on the machine's load:
 `scripts/bench/callgrind-check.sh` runs key benchmarks under
@@ -179,7 +199,7 @@ describes its own. All of them:
   (what ours accepts, it accepted, and idna's strict ToASCII accepts).
 - `hostname` with A-labels is checked against idna.
 - R-LDH labels (`ab--cd`) are accepted by ours, refused by jsonschema and UTS 46
-  CheckHyphens (for the owner to confirm).
+  CheckHyphens (not yet decided which is wanted).
 - Ours refuses Punycode past 1,000 characters to encode or 2,000 bytes to
   decode (quadratic time; a DNS label is 63 bytes at most). idna takes any
   length, so longer strings are left out.
@@ -300,9 +320,10 @@ Otherwise the same entries, paths, links, sizes and data, and errors at the
 same entry.
 
 **Bugs these tests found** (all reported, most fixed the same day): see
-~/wafi-work/reports/test-hardening.md. Fixed ones have regression tests in
-the crates' own `tests/` (crates/wafi-common/tests/yaml_conformance.rs,
-limits.rs; crates/wafi-core/tests/json_limits.rs).
+[testing.md](../../docs/testing.md#7-what-the-tests-found-2026-12-25-to-28).
+Fixed ones have regression tests in the crates' own `tests/`
+(`crates/wafi-common/tests/yaml_conformance.rs`, `limits.rs`;
+`crates/wafi-core/tests/json_limits.rs`).
 
 The comparisons the differential fuzz targets (fuzz/) share are in
 `src/diff/` (codecs, httpdate, JSON, YAML, Unicode), and the deliberate
