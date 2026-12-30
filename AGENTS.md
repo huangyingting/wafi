@@ -76,6 +76,24 @@ directory), `semantic` (on by default) and `rules` (extra files).
        module/batch. After round 2, fix only verified must-fix defects and
        file remaining edge cases as issues; let real attack/FP corpora and
        benchmarks drive further detector changes.
+   - **Strict + fail-closed; no open-ended salvage or duplicate parsers.**
+     Keep request-body parsers strict, standard, and bounded. Do not add new
+     malformed-input salvage paths or emulate backend parser quirks; emit
+     `REQBODY_ERROR` / `IncompleteInspection` and handle malformed bodies at
+     the policy layer (e.g., rule `210008`). For audit redaction, mask parsed
+     spans on valid bodies and redact/truncate the whole body when malformed
+     or ambiguous—never build a second parser in `audit.rs`.
+   - **Tier reviews by trust boundary.** Adversarial multi-round audits apply
+     only to live untrusted network/API paths and auth/tenant boundaries.
+     Trusted operator configs (e.g., SecLang rule files) fail fast on syntax
+     errors rather than adding error-recovery parsers; skip unwired/offline
+     code.
+   - **Complexity budget (hard stop before patching).** If a production file
+     already exceeds **2,000 lines**, or a single security fix adds more than
+     **+300 production lines** (excluding tests), stop and review the
+     architecture before adding code—prefer a small policy/fail-closed rule
+     or structural simplification over layering another state machine onto a
+     bloated file (`docs/security-practices.md` §1.6).
 2. **Own the code on the request path.** Third-party crates on the hot or
    untrusted-input path are replaced with in-house code, kept only if it is
    conformant (official suites, differential tests against the replaced

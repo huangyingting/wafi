@@ -61,9 +61,11 @@ Companion documents:
      (`engineering-lessons.md` §1.4).
 3. **Fail closed without discarding security context.**
    - A malformed `MULTIPART`, `JSON`, `XML`, or `URLENCODED` request body must
-     set `REQBODY_ERROR` / `URLENCODED_ERROR` **and** salvage fields,
-     filenames, and XML text nodes into `ARGS_POST` / `FILES` / `XML:/*` so
-     CRS rules still fire when rule `200002` is disabled (#126 WAFFLED).
+     set `REQBODY_ERROR` / `URLENCODED_ERROR`. Existing #126 WAFFLED salvage
+     stays as a frozen baseline; **do not** add new salvage state machines or
+     emulate backend parser quirks—handle malformed bodies at the policy layer
+     via rule `200002` (reject on `REQBODY_ERROR`) and rule `210008` (inspect
+     raw `REQUEST_BODY` across all semantic languages when `REQBODY_ERROR != 0`).
    - An overloaded prompt-injection classifier throttles rather than passing
      prompts unchecked (`E5`), and `forward_auth` errors return 503.
    - A fail-closed engine backstop runs **after** operator rules so rules like
@@ -83,6 +85,21 @@ Companion documents:
    a small, strict, bounded parser and fail closed (flag or block structurally
    ambiguous input at the policy layer) instead of chasing synthetic polyglot
    micro-edges.
+6. **Trust-boundary tiering and complexity budget (`AGENTS.md` §2).**
+   - *Trust boundaries:* adversarial audits target live untrusted network
+     inputs, auth/BOLA/tenant boundaries, and DoS surfaces. Trusted operator
+     config parsers (`wafi-modsec/src/parser/`) fail fast on malformed syntax
+     rather than adding error-recovery or "lexer smuggling" heuristics;
+     offline/unwired code is out of scope.
+   - *No second parsers in redactors:* audit redaction (`audit.rs`) must never
+     add independent protocol parsers. Mask parsed spans on clean bodies, and
+     fail closed (whole-body `[REDACTED]` or truncation) on malformed or
+     ambiguous bodies.
+   - *Complexity budget:* if a production source file exceeds **2,000 lines**,
+     or a single security fix adds **> +300 production lines** (excluding
+     tests), stop patching and perform an architecture review first—replace
+     emulation with a policy/fail-closed rule or simplify the module before
+     adding logic. Cap automated audit→fix loops at **2 rounds** per module.
 
 ## 2. HTTP and protocol boundaries (`wafi-http`, `wafi-http-types`, `wafi-core`)
 
@@ -150,7 +167,14 @@ Companion documents:
 
 ## 3. WAF body parsing, salvage, and parser differentials (`wafi-inspect`, `wafi-modsec`)
 
-1. **Salvage malformed bodies within a strict budget (#126 WAFFLED).**
+> **Policy update (2026-12-30):** The #126 WAFFLED salvage paths below are a
+> **frozen baseline**. Do **not** add new backend-quirk emulation or
+> malformed-syntax recovery parsers (such as template-in-JSON salvage); new
+> malformed-body gaps are handled fail-closed at the policy layer via
+> `REQBODY_ERROR` (`200002`) and full-language raw-body semantic inspection
+> (`210008`).
+
+1. **Keep existing salvage strictly bounded (#126 WAFFLED).**
    Real frameworks (PHP, Go `mime/multipart`, Python `email`/Werkzeug, Tomcat,
    libxml2, tolerant JSON decoders) parse inputs that strict RFC parsers
    reject. When WaFi's strict parser records `REQBODY_ERROR` /
@@ -198,9 +222,17 @@ Companion documents:
 
 ## 4. Audit-log redaction invariants (`sanitiseArg`, `sanitiseMatched`)
 
-Audit redaction (`crates/wafi-modsec/src/engine/transaction/audit.rs`) has a
-stricter requirement than request parsing: **if any backend could extract a
-secret under a given header/body ambiguity, the audit log must mask it.**
+Audit redaction (`crates/wafi-modsec/src/engine/transaction/audit.rs`) must
+**never leak a targeted secret into the audit log**.
+
+> **Policy update (2026-12-30):** Achieve this invariant **fail-closed**, not
+> by extending a second fault-tolerant parser inside `audit.rs`. On valid
+> parsed bodies, mask the spans already recorded by `wafi-inspect`; on
+> malformed or header/body-ambiguous requests (`REQBODY_ERROR != 0`, duplicate
+> or ambiguous `Content-Type`), redact or truncate the entire body when any
+> `sanitise*` action is active. Items 1–4 below describe the frozen legacy
+> invariants of the current `audit.rs` implementation until its planned
+> simplification—do **not** add new salvage parsers to `audit.rs`.
 
 1. **Non-destructive, length-preserving raw-aligned passes.**
    Every format redactor (`MULTIPART`, `XML`, `JSON`, `URLENCODED`) runs over
@@ -286,6 +318,13 @@ stack** (`engineering-lessons.md` §1.5–§1.6).
 Run through this checklist before merging any change to a parser, protocol
 driver, codec, redactor, or policy engine:
 
+- [ ] **Trust boundary & fail-closed:** Is this live untrusted input (not an
+      operator config or unwired code)? Can a strict rejection, policy rule
+      (`REQBODY_ERROR` / `210008`), or whole-body redaction solve it instead
+      of adding salvage or backend-parser emulation?
+- [ ] **Complexity budget:** Does the target production file stay ≤ 2,000
+      lines and this fix add ≤ +300 production lines (excluding tests)? If
+      not, stop for an architecture review before patching.
 - [ ] **Bug-class sweep:** checked every sibling protocol (H1/H2/H3),
       encoding (UTF-8 / UTF-16 / percent / RFC 2231 / entity), and path
       (strict / salvage / audit redaction / streaming)?
