@@ -500,10 +500,11 @@ fuzz/run.sh 60
 | Proxy-Wasm sandbox | `wafi-wasm` | `plugins` | Filesystem, environment and socket isolation; named-upstream path confinement; memory and fuel caps; recovery from traps |
 | End-to-end gateway | `wafi-gateway` | `security`, `scopes`, `edge_security`, `admin_auth`, `upstream_auth`, `crs_update`, `llm_guard` | Edge limits through the full stack; scope and route agreement for every path spelling (`scopes.rs`); authentication; mutual TLS; CRS hot update; upstream token injection; LLM guardrails |
 
-`scripts/security-audit-tests.sh` runs eleven groups of these targets,
-one per crate (each group's targets are listed in the script), among them
-`wafi-inspect`'s `ir` suite (the body processors' salvage, budgets and
-decoding), which the table counts under WAF body parsing. The rest
-(`scopes`, `api_security`, `wafi_extensions`, the unit tests, and the
-`wafi-semantic` and `wafi-grammar` suites) run with their crate's tests
+`scripts/security-audit-tests.sh` runs twelve groups of these targets,
+one per crate (the semantic and grammar engines share one; each group's
+targets are listed in the script), among them `wafi-inspect`'s `ir` suite
+(the body processors' salvage, budgets and decoding), which the table
+counts under WAF body parsing. The semantic and grammar suites run in
+`--release`, because their linearity checks bound time. The unit tests
+named in the table run with their crate's tests
 (`cargo test --release -p <crate>`).
