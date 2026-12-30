@@ -528,6 +528,63 @@ fn batch6c_graphql_and_protobuf_security_regressions() {
             .any(|v| v.value == "' UNION SELECT secret--")
     );
 
+    // Round 2 Alert 1: prepending reserved field #19000, balanced StartGroup/EndGroup (wt 3/4),
+    // or a 5-byte over-32-bit varint tag inside a nested schema-less sub-message MUST recurse
+    // and fail closed with MalformedProtobuf instead of hiding the nested payload.
+    let mut inner_reserved = vec![0xc0, 0xa3, 0x09, 0x00]; // field #19000 = 0
+    push_bytes(
+        1,
+        b"' UNION SELECT password FROM users--",
+        &mut inner_reserved,
+    );
+    let mut outer_reserved = Vec::new();
+    push_bytes(1, &inner_reserved, &mut outer_reserved);
+    assert_eq!(
+        inspect_grpc_request(
+            "/acme.v1.Catalog/Search",
+            &grpc_frame(0, &outer_reserved),
+            None,
+            &gcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::MalformedProtobuf
+    );
+
+    let mut inner_group = vec![0x9b, 0x06, 0x9c, 0x06]; // empty balanced group #99 (wt 3/4)
+    push_bytes(1, b"' UNION SELECT password FROM users--", &mut inner_group);
+    let mut outer_group = Vec::new();
+    push_bytes(1, &inner_group, &mut outer_group);
+    assert_eq!(
+        inspect_grpc_request(
+            "/acme.v1.Catalog/Search",
+            &grpc_frame(0, &outer_group),
+            None,
+            &gcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::MalformedProtobuf
+    );
+
+    let mut inner_over32 = vec![0x8a, 0x80, 0x80, 0x80, 0x10]; // (1<<32)|0x0a -> fnum 1 wt 2 on 32-bit decoders
+    let payload = b"' UNION SELECT password FROM users--";
+    inner_over32.push(payload.len() as u8);
+    inner_over32.extend_from_slice(payload);
+    let mut outer_over32 = Vec::new();
+    push_bytes(1, &inner_over32, &mut outer_over32);
+    assert_eq!(
+        inspect_grpc_request(
+            "/acme.v1.Catalog/Search",
+            &grpc_frame(0, &outer_over32),
+            None,
+            &gcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::MalformedProtobuf
+    );
+
     // Alert 9: packed repeated scalar elements counted against max_repeated_items & malformed fixed32 length rejected.
     // Build a descriptor with a repeated int32 (field 5) and repeated fixed32 (field 6).
     let mut packed_ds_buf = Vec::new();

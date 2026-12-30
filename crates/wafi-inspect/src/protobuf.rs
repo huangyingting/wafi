@@ -614,32 +614,66 @@ fn looks_like_utf8_text(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
+/// Permissive wire-level tag reader used ONLY by schema-less sub-message
+/// sniffing ([`is_valid_submessage`]). Accepts wire-legal constructs that
+/// standard proto2/proto3/Editions decoders skip as unknown fields — reserved
+/// schema field numbers (`19_000..=19_999`), `StartGroup`/`EndGroup` tags
+/// (`wt == 3 | 4`), and 64-bit tags truncated to 32 bits by C++/Java/C#/JS
+/// decoders — so an attacker cannot prepend them to conceal a nested message
+/// from recursion (once recursed, [`inspect_protobuf_message`] enforces strict
+/// [`read_tag`] / wire-type validation and fails closed with `MalformedProtobuf`).
+fn read_tag_wire(buf: &[u8], pos: &mut usize) -> Result<(u32, u8), String> {
+    let raw = read_varint(buf, pos)?;
+    let raw32 = raw as u32;
+    let wt = (raw32 & 0x07) as u8;
+    let fnum = raw32 >> 3;
+    if fnum == 0 || fnum > MAX_PROTO_FIELD_NUMBER {
+        return Err(format!("invalid Protobuf wire field number {fnum}"));
+    }
+    Ok((fnum, wt))
+}
+
 /// Quick validation check for schema-less mode: does `bytes` decode cleanly
 /// from byte 0 to EOF as a valid Protobuf message with at least 1 field
-/// across the full legal Protobuf field-number range (`1..=536_870_911`,
-/// excluding reserved `19_000..=19_999`)?
+/// (including reserved `19_000..=19_999`, balanced `StartGroup`/`EndGroup`
+/// wire types `3`/`4`, and 32-bit-truncated varint tags so unknown wire
+/// constructs trigger recursion and fail closed instead of being skipped)?
 fn is_valid_submessage(bytes: &[u8]) -> bool {
     if bytes.len() < 2 {
         return false;
     }
     let mut pos = 0usize;
     let mut fields = 0usize;
+    let mut group_stack: Vec<u32> = Vec::new();
     while pos < bytes.len() {
-        let Ok((_fnum, wt)) = read_tag(bytes, &mut pos) else {
+        let Ok((fnum, wt)) = read_tag_wire(bytes, &mut pos) else {
             return false;
         };
-        if !matches!(wt, 0 | 1 | 2 | 5) {
-            return false;
-        }
-        if skip_wire_field(bytes, &mut pos, wt).is_err() {
-            return false;
+        match wt {
+            0 | 1 | 2 | 5 => {
+                if skip_wire_field(bytes, &mut pos, wt).is_err() {
+                    return false;
+                }
+            }
+            3 => {
+                if group_stack.len() >= 64 {
+                    return true;
+                }
+                group_stack.push(fnum);
+            }
+            4 => {
+                if group_stack.pop() != Some(fnum) {
+                    return false;
+                }
+            }
+            _ => return false,
         }
         fields += 1;
         if fields > 512 {
             return true;
         }
     }
-    fields >= 1 && pos == bytes.len()
+    group_stack.is_empty() && fields >= 1 && pos == bytes.len()
 }
 
 // ---- Main Public Inspector ----

@@ -162,7 +162,9 @@ impl GraphQlGuard {
         self.config.paths.iter().any(|p| {
             let p_norm = p.trim_end_matches('/');
             if let Some(prefix) = p_norm.strip_suffix('*') {
-                norm.len() >= prefix.len() && norm[..prefix.len()].eq_ignore_ascii_case(prefix)
+                norm.as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
             } else {
                 norm.eq_ignore_ascii_case(p_norm)
             }
@@ -410,7 +412,13 @@ mod tests {
         ] {
             assert!(guard.matches_path(hit), "expected match for {hit:?}");
         }
-        for miss in ["/graphql2", "/api/v1/other", "/health"] {
+        for miss in [
+            "/graphql2",
+            "/api/v1/other",
+            "/health",
+            "/api/v1/gql%c3%a9",
+            "/api/v1/gql%ff",
+        ] {
             assert!(!guard.matches_path(miss), "unexpected match for {miss:?}");
         }
     }
