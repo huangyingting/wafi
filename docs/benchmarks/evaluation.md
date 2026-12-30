@@ -1199,10 +1199,25 @@ still caught):
 (Every source counted, as the regression check counts. Without
 `crs_regression`, as in the table above: 93.40 / 96.38 / 44.59% TPR,
 0.82 / 1.39% FPR.) The two attacks no longer refused were refused only
-because they carried `Content-Encoding`: an SQL injection in the URL path
-(`.../139.0.4'(select*from(select(sleep(20)))a)'/...`) that the semantic
-rules miss, and a record without a payload. `wafi_hard_benign` went from
+because they carried `Content-Encoding`: a scanner's time-based SQL probe
+in the URL path (`.../139.0.4'(select*from(select(sleep(20)))a)'/...`),
+and a record without a payload. The probe forms no SQL in any context the
+value can land in: after the quote that closes the application's string,
+a parenthesis cannot follow a string literal (in every dialect a syntax
+error), and in a numeric or bare context the quotes make the subquery a
+string. The semantic rules report the forms that do run, with an operator
+between the string and the subquery (`'+(select*from(select(sleep(20)))a)+'`,
+`'XOR(...)XOR'`, `'and(...)--`, all High, in a path segment too), and the
+CRS's 942160 still scores and logs it. `wafi_hard_benign` went from
 59.70% to 27.76% of its `benign_full` requests.
+
+A later change found by fuzzing the semantic engine (a forged file
+header in front of a value cleared a shell finding; the cause was a gap,
+not an exemption): after a quote breakout, a command substitution glued
+to a word or inside a double-quoted string (``'"a`id` ``, ``x"a`id` ``) was not
+read. Reading it catches 18 more `val` attacks (`openappsec_malicious`)
+and no benign request: TPR 92.868% / `strong_construct` 96.338%, every
+false-positive rate unchanged.
 
 What was left, and why:
 - **Literal attack strings in prose** (`' OR 1=1--`, `<script>alert(1)
