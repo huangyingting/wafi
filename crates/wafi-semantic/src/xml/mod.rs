@@ -20,7 +20,7 @@ use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, 
 use lexer::{ExternalId, XmlEvent};
 
 const MAX_SCAN_BYTES: usize = 256 * 1024;
-const MAX_ENTITY_NODES: usize = 64;
+const MAX_ENTITY_NODES: usize = 128;
 
 /// Fast prefilter: XML XXE/XInclude/XSLT requires `<` plus `!`, `:`, or `?`.
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
@@ -115,11 +115,46 @@ fn extract_entity_refs(val: &[u8]) -> Vec<Vec<u8>> {
     refs
 }
 
+fn starts_with_ci(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Allowlist for well-known W3C/Apple PUBLIC DTD declarations: both the PUBLIC
+/// identifier AND the SYSTEM URI host/path must match the official W3C/Apple DTD
+/// origin (preventing `PUBLIC "-//W3C//DTD HTML ..." "http://evil.com/x.dtd"`).
+fn is_trusted_public_dtd(pubid: &[u8], sysid: &[u8]) -> bool {
+    let u = sysid.trim_ascii();
+    if u.contains(&b'@')
+        || u.contains(&b'\\')
+        || u.contains(&b'?')
+        || u.windows(2).any(|w| w == b"..")
+    {
+        return false;
+    }
+    let after_scheme = if starts_with_ci(u, b"http://") {
+        &u[7..]
+    } else if starts_with_ci(u, b"https://") {
+        &u[8..]
+    } else {
+        return false;
+    };
+    let is_w3c_pubid = contains_ci(pubid, b"-//w3c//dtd html")
+        || contains_ci(pubid, b"-//w3c//dtd xhtml")
+        || contains_ci(pubid, b"-//w3c//dtd svg");
+    let is_apple_pubid = contains_ci(pubid, b"-//apple//dtd plist")
+        || contains_ci(pubid, b"-//apple computer//dtd plist");
+    (is_w3c_pubid && starts_with_ci(after_scheme, b"www.w3.org/"))
+        || (is_apple_pubid && starts_with_ci(after_scheme, b"www.apple.com/dtds/"))
+}
+
 /// Compute entity expansion amplification across the declared internal entity graph.
 /// Returns `true` if the graph exhibits cyclic, exponential (Billion Laughs), or
 /// high-fanout nested entity expansion.
-fn is_entity_expansion_bomb(entities: &HashMap<Vec<u8>, Vec<Vec<u8>>>) -> bool {
-    if entities.len() < 2 {
+fn is_entity_expansion_bomb(
+    entities: &HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    internal_entity_count: usize,
+) -> bool {
+    if internal_entity_count < 2 || entities.is_empty() {
         return false;
     }
     let total_refs: usize = entities.values().map(Vec::len).sum();
@@ -161,7 +196,7 @@ fn is_entity_expansion_bomb(entities: &HashMap<Vec<u8>, Vec<Vec<u8>>>) -> bool {
     }
 
     // Cycle detected (still changing at pass 16) or classic 2+ entity chain with >= 4 refs.
-    max_chain_depth >= 16 || (entities.len() >= 2 && total_refs >= 4)
+    max_chain_depth >= 16 || (internal_entity_count >= 2 && total_refs >= 4)
 }
 
 /// Normalize UTF-16LE / UTF-16BE (with or without BOM) ASCII XML streams into
@@ -175,8 +210,9 @@ fn normalize_utf16_xml(slice: &[u8]) -> Option<Vec<u8>> {
     } else if slice.starts_with(&[0xFE, 0xFF]) {
         (&slice[2..], true)
     } else {
-        // Heuristic without BOM: look for NUL-interleaved `<` (`\x00<` or `<\x00`) in first 64 bytes.
-        let head = &slice[..slice.len().min(64)];
+        // Heuristic without BOM: look for NUL-interleaved `<` (`\x00<` or `<\x00`)
+        // across up to 4 KiB so leading UTF-16 whitespace/padding cannot evade it.
+        let head = &slice[..slice.len().min(4096)];
         if head.windows(2).any(|w| w == b"\x00<") {
             (slice, true)
         } else if head.windows(2).any(|w| w == b"<\x00") {
@@ -243,7 +279,7 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
     let mut best: Option<Finding> = None;
 
     let lexed = lexer::lex(slice);
-    let over_budget = lexed.over_budget;
+    let mut over_budget = lexed.over_budget;
     if lexed.over_budget {
         update_best(
             &mut best,
@@ -257,12 +293,12 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
     }
 
     let mut entities: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    let mut internal_entity_count = 0usize;
     let mut saw_doctype_subset = false;
     let mut xinclude_prefixes: Vec<Vec<u8>> = vec![b"xi".to_vec()];
     let mut xslt_prefixes: Vec<Vec<u8>> = vec![b"xsl".to_vec()];
     let mut default_ns_xinclude = false;
     let mut default_ns_xslt = false;
-    let mut in_xslt_root = false;
 
     for ev in &lexed.events {
         match ev {
@@ -335,10 +371,16 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                             span: span.clone(),
                         },
                     );
-                } else if let Some(val) = value
-                    && entities.len() < MAX_ENTITY_NODES
-                {
-                    entities.insert(name.to_ascii_lowercase(), extract_entity_refs(val));
+                } else if let Some(val) = value {
+                    internal_entity_count += 1;
+                    let refs = extract_entity_refs(val);
+                    if !refs.is_empty() {
+                        if entities.len() < MAX_ENTITY_NODES {
+                            entities.insert(name.to_ascii_lowercase(), refs);
+                        } else {
+                            over_budget = true;
+                        }
+                    }
                 }
             }
             XmlEvent::Doctype {
@@ -363,13 +405,10 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                             );
                         }
                         ExternalId::Public { pubid, sysid } => {
-                            let is_benign_public_dtd = contains_ci(pubid, b"-//w3c//dtd html")
-                                || contains_ci(pubid, b"-//w3c//dtd xhtml")
-                                || contains_ci(pubid, b"-//w3c//dtd svg")
-                                || contains_ci(pubid, b"-//apple//dtd plist")
-                                || contains_ci(pubid, b"-//apple computer//dtd plist");
-                            let has_ext = sysid.is_some_and(has_external_uri_scheme);
-                            if !is_benign_public_dtd && has_ext {
+                            if let Some(u) = sysid
+                                && has_external_uri_scheme(u)
+                                && !is_trusted_public_dtd(pubid, u)
+                            {
                                 update_best(
                                     &mut best,
                                     Finding {
@@ -435,7 +474,9 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                     );
                 }
 
-                // Check XSLT `<xsl:stylesheet>` / `<xsl:transform>` + active sink elements.
+                // Check XSLT `<xsl:stylesheet>` / `<xsl:transform>` + active sink elements
+                // (also catch standalone `<xsl:import>` / `<xsl:include>` / `<xsl:* select="document(...)">`
+                // in fragments or tail windows where `<xsl:stylesheet>` is outside the window).
                 let is_xsl_ns = match prefix {
                     Some(p) => xslt_prefixes.iter().any(|xp| xp.eq_ignore_ascii_case(p)),
                     None => default_ns_xslt,
@@ -444,7 +485,6 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                     if local_name.eq_ignore_ascii_case(b"stylesheet")
                         || local_name.eq_ignore_ascii_case(b"transform")
                     {
-                        in_xslt_root = true;
                         // Extension namespace declared directly on stylesheet (`java:`, `php.net/xsl`, `exslt`).
                         let has_exec_ns = attrs.iter().any(|(k, v)| {
                             (k.len() > 6 && k[..6].eq_ignore_ascii_case(b"xmlns:"))
@@ -463,41 +503,39 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                                 },
                             );
                         }
-                    } else if in_xslt_root {
-                        if (local_name.eq_ignore_ascii_case(b"include")
-                            || local_name.eq_ignore_ascii_case(b"import"))
-                            && attrs.iter().any(|(k, v)| {
-                                k.eq_ignore_ascii_case(b"href") && has_external_uri_scheme(v)
-                            })
-                        {
-                            update_best(
-                                &mut best,
-                                Finding {
-                                    tier: Tier::High,
-                                    construct: "xml.xslt_stylesheet",
-                                    context: "xslt",
-                                    span: span.clone(),
-                                },
-                            );
-                        } else if let Some((_, sel)) = attrs
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(b"select"))
-                            && (contains_ci(sel, b"document(")
-                                || contains_ci(sel, b"system-property(")
-                                || contains_ci(sel, b"php:function")
-                                || contains_ci(sel, b":exec(")
-                                || contains_ci(sel, b"getruntime("))
-                        {
-                            update_best(
-                                &mut best,
-                                Finding {
-                                    tier: Tier::High,
-                                    construct: "xml.xslt_exec",
-                                    context: "xslt",
-                                    span: span.clone(),
-                                },
-                            );
-                        }
+                    } else if (local_name.eq_ignore_ascii_case(b"include")
+                        || local_name.eq_ignore_ascii_case(b"import"))
+                        && attrs.iter().any(|(k, v)| {
+                            k.eq_ignore_ascii_case(b"href") && has_external_uri_scheme(v)
+                        })
+                    {
+                        update_best(
+                            &mut best,
+                            Finding {
+                                tier: Tier::High,
+                                construct: "xml.xslt_stylesheet",
+                                context: "xslt",
+                                span: span.clone(),
+                            },
+                        );
+                    } else if let Some((_, sel)) = attrs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(b"select"))
+                        && (contains_ci(sel, b"document(")
+                            || contains_ci(sel, b"system-property(")
+                            || contains_ci(sel, b"php:function")
+                            || contains_ci(sel, b":exec(")
+                            || contains_ci(sel, b"getruntime("))
+                    {
+                        update_best(
+                            &mut best,
+                            Finding {
+                                tier: Tier::High,
+                                construct: "xml.xslt_exec",
+                                context: "xslt",
+                                span: span.clone(),
+                            },
+                        );
                     }
                 }
             }
@@ -505,7 +543,7 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
     }
 
     // Structural entity-expansion dependency graph check (Billion Laughs).
-    if is_entity_expansion_bomb(&entities) {
+    if is_entity_expansion_bomb(&entities, internal_entity_count) {
         update_best(
             &mut best,
             Finding {

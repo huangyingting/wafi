@@ -207,6 +207,11 @@ pub(crate) fn lex(input: &[u8]) -> LexResult<'_> {
     let mut events = Vec::new();
     let mut over_budget = false;
     let mut i = 0usize;
+    // Monotonic forward cursors so repeated unclosed `<![CDATA[` or `<?`
+    // openers never rescan the tail quadratically.
+    let mut next_cdata_end: Option<usize> = None;
+    let mut next_cdata_dtd: Option<usize> = None;
+    let mut next_pi_close: Option<usize> = None;
 
     while i < input.len() {
         if input[i] != b'<' {
@@ -231,17 +236,36 @@ pub(crate) fn lex(input: &[u8]) -> LexResult<'_> {
         // `<![CDATA[ ... ]]>`: skip ordinary CDATA, but descend into inner DTD
         // declarations if an attacker smuggled `<!DOCTYPE`/`<!ENTITY` inside CDATA (SOAP XXE).
         if input[i..].len() >= 9 && input[i..i + 9].eq_ignore_ascii_case(b"<![cdata[") {
-            let cdata_end = input[i + 9..]
-                .windows(3)
-                .position(|w| w == b"]]>")
-                .map(|r| i + 9 + r)
-                .unwrap_or(input.len());
-            let inner = &input[i + 9..cdata_end];
-            let has_dtd = inner.windows(8).any(|w| {
-                w.eq_ignore_ascii_case(b"<!entity") || w.eq_ignore_ascii_case(b"<!doctyp")
-            });
-            if has_dtd {
-                i += 9;
+            let body_start = i + 9;
+            let cdata_end = match next_cdata_end {
+                Some(pos) if pos >= body_start => pos,
+                _ => {
+                    let pos = input[body_start..]
+                        .windows(3)
+                        .position(|w| w == b"]]>")
+                        .map(|r| body_start + r)
+                        .unwrap_or(input.len());
+                    next_cdata_end = Some(pos);
+                    pos
+                }
+            };
+            let dtd_pos = match next_cdata_dtd {
+                Some(pos) if pos >= body_start => pos,
+                _ => {
+                    let pos = input[body_start..cdata_end]
+                        .windows(8)
+                        .position(|w| {
+                            w.eq_ignore_ascii_case(b"<!entity")
+                                || w.eq_ignore_ascii_case(b"<!doctyp")
+                        })
+                        .map(|r| body_start + r)
+                        .unwrap_or(cdata_end);
+                    next_cdata_dtd = Some(pos);
+                    pos
+                }
+            };
+            if dtd_pos < cdata_end {
+                i = body_start;
             } else {
                 i = (cdata_end + 3).min(input.len());
             }
@@ -250,17 +274,30 @@ pub(crate) fn lex(input: &[u8]) -> LexResult<'_> {
 
         // Processing instruction `<?target ... ?>`.
         if input[i..].starts_with(b"<?") {
-            let end = input[i + 2..]
-                .windows(2)
-                .position(|w| w == b"?>")
-                .map(|r| i + 2 + r + 2)
-                .unwrap_or_else(|| find_tag_end(input, i + 2));
-            let inner_end = if end >= i + 4 && &input[end - 2..end] == b"?>" {
-                end - 2
+            let body_start = i + 2;
+            let pi_close = match next_pi_close {
+                Some(pos) if pos >= body_start => pos,
+                _ => {
+                    let pos = input[body_start..]
+                        .windows(2)
+                        .position(|w| w == b"?>")
+                        .map(|r| body_start + r)
+                        .unwrap_or(input.len());
+                    next_pi_close = Some(pos);
+                    pos
+                }
+            };
+            let end = if pi_close < input.len() {
+                pi_close + 2
+            } else {
+                find_tag_end(input, body_start)
+            };
+            let inner_end = if pi_close < input.len() {
+                pi_close
             } else {
                 end.min(input.len())
             };
-            if let Some((target, after_target)) = read_name(input, i + 2) {
+            if let Some((target, after_target)) = read_name(input, body_start) {
                 let attrs = parse_attrs(&input[after_target..inner_end]);
                 events.push(XmlEvent::ProcessingInstruction {
                     target,

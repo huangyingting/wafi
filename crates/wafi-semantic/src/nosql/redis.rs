@@ -20,8 +20,8 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
 }
 
 /// Try parsing a RESP array frame starting at `slice[start..]` (`*<argc>\r\n$<len>\r\n<bytes>\r\n...`).
-/// Returns `(argv, end_offset)` on a structurally valid RESP frame.
-fn parse_resp_frame(slice: &[u8], start: usize) -> Option<(Vec<Vec<u8>>, usize)> {
+/// Returns zero-copy `(argv, end_offset)` on a structurally valid RESP frame.
+fn parse_resp_frame(slice: &[u8], start: usize) -> Option<(Vec<&[u8]>, usize)> {
     if slice.get(start) != Some(&b'*') {
         return None;
     }
@@ -55,7 +55,7 @@ fn parse_resp_frame(slice: &[u8], start: usize) -> Option<(Vec<Vec<u8>>, usize)>
         if i + bulk_len + 2 > slice.len() || &slice[i + bulk_len..i + bulk_len + 2] != b"\r\n" {
             return None;
         }
-        argv.push(slice[i..i + bulk_len].to_vec());
+        argv.push(&slice[i..i + bulk_len]);
         i += bulk_len + 2;
     }
 
@@ -110,15 +110,16 @@ fn lex_inline_line(line: &[u8]) -> Option<Vec<Vec<u8>>> {
 /// Judge a parsed Redis command `argv` by exact command grammar and arity.
 /// When `from_resp` is false (inline text), require canonical uppercase command
 /// verbs to avoid colliding with English prose.
-fn judge_redis_argv(
-    argv: &[Vec<u8>],
+fn judge_redis_argv<T: AsRef<[u8]>>(
+    argv: &[T],
     from_resp: bool,
     span: std::ops::Range<usize>,
     best: &mut Option<Finding>,
 ) {
-    let Some(cmd_raw) = argv.first() else {
+    let Some(cmd_raw) = argv.first().map(AsRef::as_ref) else {
         return;
     };
+    let arg = |idx: usize| argv[idx].as_ref();
     if !from_resp && !cmd_raw.iter().all(|&b| b.is_ascii_uppercase()) {
         return;
     }
@@ -128,8 +129,8 @@ fn judge_redis_argv(
         b"FLUSHALL" | b"FLUSHDB" => {
             let ok_arity = argv.len() == 1
                 || (argv.len() == 2
-                    && (argv[1].eq_ignore_ascii_case(b"ASYNC")
-                        || argv[1].eq_ignore_ascii_case(b"SYNC")));
+                    && (arg(1).eq_ignore_ascii_case(b"ASYNC")
+                        || arg(1).eq_ignore_ascii_case(b"SYNC")));
             if ok_arity {
                 update_best(
                     best,
@@ -144,7 +145,7 @@ fn judge_redis_argv(
         }
         b"EVAL" | b"EVALSHA" => {
             // `EVAL <script> <numkeys> [key ...]`
-            if argv.len() >= 3 && argv[2].iter().all(u8::is_ascii_digit) && !argv[2].is_empty() {
+            if argv.len() >= 3 && arg(2).iter().all(u8::is_ascii_digit) && !arg(2).is_empty() {
                 update_best(
                     best,
                     Finding {
@@ -158,9 +159,9 @@ fn judge_redis_argv(
         }
         b"CONFIG" => {
             // `CONFIG GET <pattern>` (3 args) or `CONFIG SET <param> <val>` (4+ args) or `CONFIG REWRITE` (2 args)
-            let valid = (argv.len() == 3 && argv[1].eq_ignore_ascii_case(b"GET"))
-                || (argv.len() >= 4 && argv[1].eq_ignore_ascii_case(b"SET"))
-                || (argv.len() == 2 && argv[1].eq_ignore_ascii_case(b"REWRITE"));
+            let valid = (argv.len() == 3 && arg(1).eq_ignore_ascii_case(b"GET"))
+                || (argv.len() >= 4 && arg(1).eq_ignore_ascii_case(b"SET"))
+                || (argv.len() == 2 && arg(1).eq_ignore_ascii_case(b"REWRITE"));
             if valid {
                 update_best(
                     best,
@@ -189,7 +190,7 @@ fn judge_redis_argv(
         }
         b"KEYS" => {
             // `KEYS <glob-pattern>`
-            if argv.len() == 2 && argv[1].iter().any(|&b| matches!(b, b'*' | b'?' | b'[')) {
+            if argv.len() == 2 && arg(1).iter().any(|&b| matches!(b, b'*' | b'?' | b'[')) {
                 update_best(
                     best,
                     Finding {
@@ -201,7 +202,7 @@ fn judge_redis_argv(
                 );
             }
         }
-        b"MODULE" if argv.len() >= 3 && argv[1].eq_ignore_ascii_case(b"LOAD") => {
+        b"MODULE" if argv.len() >= 3 && arg(1).eq_ignore_ascii_case(b"LOAD") => {
             update_best(
                 best,
                 Finding {
@@ -214,11 +215,11 @@ fn judge_redis_argv(
         }
         b"SCRIPT"
             if argv.len() == 3
-                && argv[1].eq_ignore_ascii_case(b"LOAD")
+                && arg(1).eq_ignore_ascii_case(b"LOAD")
                 && (from_resp
-                    || argv[1] == b"LOAD"
-                    || argv[2].contains(&b'(')
-                    || argv[2].contains(&b' ')) =>
+                    || arg(1) == b"LOAD"
+                    || arg(2).contains(&b'(')
+                    || arg(2).contains(&b' ')) =>
         {
             update_best(
                 best,
@@ -232,10 +233,10 @@ fn judge_redis_argv(
         }
         b"DEBUG"
             if argv.len() >= 2
-                && (argv[1].eq_ignore_ascii_case(b"SEGFAULT")
-                    || argv[1].eq_ignore_ascii_case(b"SLEEP")
-                    || argv[1].eq_ignore_ascii_case(b"CRASH")
-                    || argv[1].eq_ignore_ascii_case(b"RESTART")) =>
+                && (arg(1).eq_ignore_ascii_case(b"SEGFAULT")
+                    || arg(1).eq_ignore_ascii_case(b"SLEEP")
+                    || arg(1).eq_ignore_ascii_case(b"CRASH")
+                    || arg(1).eq_ignore_ascii_case(b"RESTART")) =>
         {
             update_best(
                 best,
@@ -250,8 +251,8 @@ fn judge_redis_argv(
         b"SET"
             if argv.len() >= 3
                 && (from_resp
-                    || ((argv[1].contains(&b':') || argv[1].starts_with(b"__"))
-                        && argv[2].starts_with(b"{"))) =>
+                    || ((arg(1).contains(&b':') || arg(1).starts_with(b"__"))
+                        && arg(2).starts_with(b"{"))) =>
         {
             update_best(
                 best,
@@ -265,10 +266,10 @@ fn judge_redis_argv(
         }
         b"SCAN"
             if argv.len() >= 4
-                && argv[1].iter().all(u8::is_ascii_digit)
-                && !argv[1].is_empty()
-                && (argv[2].eq_ignore_ascii_case(b"COUNT")
-                    || argv[2].eq_ignore_ascii_case(b"MATCH")) =>
+                && arg(1).iter().all(u8::is_ascii_digit)
+                && !arg(1).is_empty()
+                && (arg(2).eq_ignore_ascii_case(b"COUNT")
+                    || arg(2).eq_ignore_ascii_case(b"MATCH")) =>
         {
             update_best(
                 best,
@@ -283,9 +284,9 @@ fn judge_redis_argv(
         b"DUMP"
             if argv.len() == 2
                 && (from_resp
-                    || argv[1].contains(&b'_')
-                    || argv[1].contains(&b':')
-                    || argv[1].contains(&b'-')) =>
+                    || arg(1).contains(&b'_')
+                    || arg(1).contains(&b':')
+                    || arg(1).contains(&b'-')) =>
         {
             update_best(
                 best,

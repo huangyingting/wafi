@@ -248,6 +248,12 @@ fn find_jsp_aspnet_directive(slice: &[u8]) -> Option<Finding> {
 fn find_ssi_directive(slice: &[u8]) -> Option<Finding> {
     let mut i = 0usize;
     let mut next_close: Option<usize> = None;
+    // Monotonic watermarks: once a scan to `pos` finds no matching attribute,
+    // no later `<!--#` before `pos` can match either (suffix of the same span).
+    let mut no_exec_before = 0usize;
+    let mut no_set_before = 0usize;
+    let mut no_inc_before = 0usize;
+    let mut no_echo_before = 0usize;
     while i + 8 < slice.len() {
         match find_byte(&slice[i..slice.len() - 8], b'<') {
             Some(k) => i += k,
@@ -265,23 +271,57 @@ fn find_ssi_directive(slice: &[u8]) -> Option<Finding> {
                 }
             };
             let rest = &slice[body_start..pos];
-            let is_ssi_cmd = (rest.len() >= 4
+            let is_ssi_cmd = if rest.len() >= 4
                 && rest[..4].eq_ignore_ascii_case(b"exec")
                 && rest.get(4).is_some_and(u8::is_ascii_whitespace)
-                && (contains_ci(rest, b"cmd=") || contains_ci(rest, b"cgi=")))
-                || (rest.len() >= 3
-                    && rest[..3].eq_ignore_ascii_case(b"set")
-                    && rest.get(3).is_some_and(u8::is_ascii_whitespace)
-                    && contains_ci(rest, b"var="))
-                || (rest.len() >= 7
-                    && rest[..7].eq_ignore_ascii_case(b"include")
-                    && rest.get(7).is_some_and(u8::is_ascii_whitespace)
-                    && (contains_ci(rest, b"virtual=") || contains_ci(rest, b"file=")))
-                || (rest.len() >= 4
-                    && rest[..4].eq_ignore_ascii_case(b"echo")
-                    && rest.get(4).is_some_and(u8::is_ascii_whitespace)
-                    && contains_ci(rest, b"var="))
-                || (rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"printenv"));
+            {
+                if pos <= no_exec_before {
+                    false
+                } else if contains_ci(rest, b"cmd=") || contains_ci(rest, b"cgi=") {
+                    true
+                } else {
+                    no_exec_before = pos;
+                    false
+                }
+            } else if rest.len() >= 3
+                && rest[..3].eq_ignore_ascii_case(b"set")
+                && rest.get(3).is_some_and(u8::is_ascii_whitespace)
+            {
+                if pos <= no_set_before {
+                    false
+                } else if contains_ci(rest, b"var=") {
+                    true
+                } else {
+                    no_set_before = pos;
+                    false
+                }
+            } else if rest.len() >= 7
+                && rest[..7].eq_ignore_ascii_case(b"include")
+                && rest.get(7).is_some_and(u8::is_ascii_whitespace)
+            {
+                if pos <= no_inc_before {
+                    false
+                } else if contains_ci(rest, b"virtual=") || contains_ci(rest, b"file=") {
+                    true
+                } else {
+                    no_inc_before = pos;
+                    false
+                }
+            } else if rest.len() >= 4
+                && rest[..4].eq_ignore_ascii_case(b"echo")
+                && rest.get(4).is_some_and(u8::is_ascii_whitespace)
+            {
+                if pos <= no_echo_before {
+                    false
+                } else if contains_ci(rest, b"var=") {
+                    true
+                } else {
+                    no_echo_before = pos;
+                    false
+                }
+            } else {
+                rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"printenv")
+            };
             if is_ssi_cmd {
                 return Some(Finding {
                     tier: Tier::High,

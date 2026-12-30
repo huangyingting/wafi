@@ -38,25 +38,34 @@ pub(crate) struct PosixView {
     /// with the body they are in (its start offset), sorted.
     starts: Vec<(usize, usize)>,
     /// Commands starting in these ranges of a body have a syntax error later
-    /// on their line.
+    /// on their line. Sorted and merged per body so lookups are O(log N).
     dead: Vec<(Range<usize>, usize)>,
     /// The bodies read: the value and each substitution body.
     bodies: Vec<Range<usize>>,
+    /// Sorted disjoint `(offset, innermost_body_start)` segments derived from
+    /// `bodies` so `parses_at` runs in O(log N).
+    innermost: Vec<(usize, usize)>,
 }
 
 impl PosixView {
+    fn is_dead(&self, body: usize, pos: usize) -> bool {
+        // `dead` is sorted by `(body, start)` with non-overlapping ranges per body.
+        let idx = self
+            .dead
+            .partition_point(|(r, b)| (*b, r.start) <= (body, pos));
+        idx > 0 && {
+            let (ref r, b) = self.dead[idx - 1];
+            b == body && pos < r.end
+        }
+    }
+
     /// Whether a command starting at `pos` would be run by `sh`.
     pub(crate) fn runs_command_at(&self, pos: usize) -> bool {
         let first = self.starts.partition_point(|&(p, _)| p < pos);
         self.starts[first..]
             .iter()
             .take_while(|&&(p, _)| p == pos)
-            .any(|&(_, body)| {
-                !self
-                    .dead
-                    .iter()
-                    .any(|(r, b)| *b == body && r.contains(&pos))
-            })
+            .any(|&(_, body)| !self.is_dead(body, pos))
     }
 
     /// Whether the line holding `pos` parses, read in the innermost body
@@ -64,17 +73,13 @@ impl PosixView {
     /// redirection acts for whatever word starts its simple command
     /// (`NOISE{}?: >/etc/x` still writes the file).
     pub(crate) fn parses_at(&self, pos: usize) -> bool {
-        let body = self
-            .bodies
-            .iter()
-            .filter(|r| r.contains(&pos))
-            .map(|r| r.start)
-            .max()
-            .unwrap_or(0);
-        !self
-            .dead
-            .iter()
-            .any(|(r, b)| *b == body && r.contains(&pos))
+        let idx = self.innermost.partition_point(|&(off, _)| off <= pos);
+        let body = if idx > 0 {
+            self.innermost[idx - 1].1
+        } else {
+            0
+        };
+        !self.is_dead(body, pos)
     }
 }
 
@@ -122,6 +127,53 @@ pub(crate) fn view(src: &[u8], zsh: bool) -> PosixView {
     }
     out.starts.sort_unstable();
     out.starts.dedup();
+    // Sort and coalesce dead intervals per body for O(log N) queries.
+    out.dead.sort_unstable_by_key(|(r, b)| (*b, r.start, r.end));
+    let mut merged: Vec<(Range<usize>, usize)> = Vec::with_capacity(out.dead.len());
+    for (r, b) in out.dead.drain(..) {
+        if r.is_empty() {
+            continue;
+        }
+        if let Some((last_r, last_b)) = merged.last_mut()
+            && *last_b == b
+            && r.start <= last_r.end
+        {
+            if r.end > last_r.end {
+                last_r.end = r.end;
+            }
+        } else {
+            merged.push((r, b));
+        }
+    }
+    out.dead = merged;
+    // Build sorted disjoint `(offset, innermost_body_start)` map for O(log N) `parses_at`.
+    let mut events: Vec<(usize, bool, usize)> = Vec::with_capacity(out.bodies.len() * 2);
+    for r in &out.bodies {
+        if !r.is_empty() {
+            events.push((r.start, true, r.start));
+            events.push((r.end, false, r.start));
+        }
+    }
+    // End events (false) sort before start events (true) at the same offset.
+    events.sort_unstable_by_key(|&(pos, is_start, body)| (pos, is_start, body));
+    let mut active: Vec<usize> = Vec::new();
+    let mut idx = 0usize;
+    while idx < events.len() {
+        let pos = events[idx].0;
+        while idx < events.len() && events[idx].0 == pos {
+            let (_, is_start, body) = events[idx];
+            if is_start {
+                active.push(body);
+            } else if let Some(k) = active.iter().rposition(|&b| b == body) {
+                active.swap_remove(k);
+            }
+            idx += 1;
+        }
+        let inner = active.iter().copied().max().unwrap_or(0);
+        if out.innermost.last().is_none_or(|&(_, prev)| prev != inner) {
+            out.innermost.push((pos, inner));
+        }
+    }
     out
 }
 

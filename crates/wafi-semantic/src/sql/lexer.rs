@@ -49,6 +49,12 @@ pub(super) struct Lexer<'a> {
     backslash: bool,
     /// Inside `/*! ... */`, whose text MySQL runs.
     executable: bool,
+    /// Monotonic EOF flags preventing O(N²) rescans on unclosed delimiters.
+    no_close_backtick: bool,
+    no_close_rbracket: bool,
+    no_close_dollar_empty: bool,
+    no_close_dollar_any: bool,
+    unclosed_dollar_probes: usize,
 }
 
 fn is_word(b: u8) -> bool {
@@ -83,6 +89,11 @@ impl<'a> Lexer<'a> {
             pos,
             backslash,
             executable: false,
+            no_close_backtick: false,
+            no_close_rbracket: false,
+            no_close_dollar_empty: false,
+            no_close_dollar_any: false,
+            unclosed_dollar_probes: 0,
         }
     }
 
@@ -213,13 +224,23 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn dollar_quoted(&self, start: usize) -> Option<(Kind, usize)> {
+    fn dollar_quoted(&mut self, start: usize) -> Option<(Kind, usize)> {
+        const MAX_UNCLOSED_DOLLAR_PROBES: usize = 32;
+        if self.no_close_dollar_any {
+            return None;
+        }
         // PostgreSQL dollar-quoted string: `$$...$$` or `$tag$...$tag$` (tag <= 32 ident chars).
         let mut tag_end = start + 1;
         while tag_end < self.input.len() && tag_end - start <= 33 {
             let c = self.input[tag_end];
             if c == b'$' {
                 let delim = &self.input[start..=tag_end];
+                if delim == b"$$" && self.no_close_dollar_empty {
+                    return None;
+                }
+                if delim != b"$$" && self.unclosed_dollar_probes >= MAX_UNCLOSED_DOLLAR_PROBES {
+                    return None;
+                }
                 let body_start = tag_end + 1;
                 if let Some(rel) = self.input[body_start..]
                     .windows(delim.len())
@@ -229,6 +250,14 @@ impl<'a> Lexer<'a> {
                         Kind::Str { terminated: true },
                         body_start + rel + delim.len(),
                     ));
+                }
+                if delim == b"$$" {
+                    self.no_close_dollar_empty = true;
+                } else {
+                    self.unclosed_dollar_probes += 1;
+                }
+                if !self.input[body_start..].contains(&b'$') {
+                    self.no_close_dollar_any = true;
                 }
                 return None;
             }
@@ -261,10 +290,21 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'`' | b'[' => {
-                let close = if b == b'`' { b'`' } else { b']' };
-                match self.input[start + 1..].iter().position(|&c| c == close) {
-                    Some(n) => (Kind::Name, start + n + 2),
-                    None => (Kind::Other, start + 1),
+                let (close, no_close) = if b == b'`' {
+                    (b'`', &mut self.no_close_backtick)
+                } else {
+                    (b']', &mut self.no_close_rbracket)
+                };
+                if *no_close {
+                    (Kind::Other, start + 1)
+                } else {
+                    match self.input[start + 1..].iter().position(|&c| c == close) {
+                        Some(n) => (Kind::Name, start + n + 2),
+                        None => {
+                            *no_close = true;
+                            (Kind::Other, start + 1)
+                        }
+                    }
                 }
             }
             b'0'..=b'9' => (Kind::Number, self.number_end(start)),

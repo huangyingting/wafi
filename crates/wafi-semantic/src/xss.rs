@@ -1835,6 +1835,7 @@ struct BreakoutCommentCache {
     block_eof_from: usize,
     comment_steps: usize,
     comment_bytes_scanned: usize,
+    paren_skips: usize,
     budget_hit: bool,
 }
 
@@ -2243,8 +2244,13 @@ fn try_js_quote_breakout(
         );
     } else if first == b'(' && !parsed.valid_syntax && !parsed.over_budget {
         // Parenthetical prose after a quoted term (`"term" (multi word note)`)
-        // fails strict JS syntax immediately and must not burn breakout probe budget.
-        return None;
+        // fails strict JS syntax immediately and must not burn breakout probe budget,
+        // up to a fixed cap so `"(//` floods remain strictly O(N).
+        const MAX_PAREN_PROSE_SKIPS: usize = 64;
+        if cache.paren_skips < MAX_PAREN_PROSE_SKIPS {
+            cache.paren_skips += 1;
+            return None;
+        }
     }
     Some(false)
 }
