@@ -1,25 +1,32 @@
-# wafi-gateway performance report
+# wafi-gateway performance report of 2026-12-24 (historical)
+
+> **This is a historical snapshot.** It measured the release of
+> 2026-12-24, when the gateway still used the hyper HTTP library; every
+> number here has been superseded. Current results:
+> [docs/proxy-benchmark-results.md](../docs/proxy-benchmark-results.md)
+> and [docs/evaluation.md](../docs/evaluation.md). The XDP guard's
+> measurement ([xdp.md](xdp.md)) is the only one of its kind and has not
+> been repeated.
 
 Measured 2026-12-24 on Azure japaneast. Release: static musl build of
 commit c87a00b (merged to `main` as 9170159;
 `dist/wafi-gateway-0.1.0-linux-x86_64.tar.gz`, sha256 of the binary
 `2487e5c6…`).
 
-A snapshot of that build, when the gateway still used hyper; current
-results: docs/proxy-benchmark-results.md.
-
 * Raw data: `proxies.json` (every run, with its `round`) and `xdp.json`
   (floods).
-* Scripts: `scripts/bench/`, with `run.py proxies` and `xdp.py`.
-* How the numbers were reached: `docs/performance-tuning.md`.
+* Scripts: `scripts/bench/run.py proxies` (this comparison) and
+  `scripts/bench/xdp.py` (the XDP floods). These predate the rig kit in
+  `scripts/bench/proxies/`, which later runs use.
+* How the numbers were reached: [docs/performance-tuning.md](../docs/performance-tuning.md).
 
 ## Setup
 
-| Machine | Role | Size |
+| Role | What ran there | Size |
 | --- | --- | --- |
-| bench-gw | proxy under test: wafi-gateway, nginx 1.24.0, Caddy 2.11.9 | Standard_D4s_v5, 4 vCPU, 16 GB |
-| bench-client | load: wrk 4.1 (HTTP/1.1), h2load (HTTP/2) | Standard_D8s_v5, 8 vCPU |
-| bench-backend | upstream: nginx, fixed 1 KB and 16 KB bodies | Standard_D4s_v5 |
+| proxy under test | wafi-gateway, nginx 1.24.0, Caddy 2.11.9 | Standard_D4s_v5, 4 vCPU, 16 GB |
+| client (load) | wrk 4.1 (HTTP/1.1), h2load (HTTP/2) | Standard_D8s_v5, 8 vCPU |
+| backend (upstream) | nginx, fixed 1 KB and 16 KB bodies | Standard_D4s_v5 |
 
 * **Machines.** Ubuntu 24.04, kernel 7.0.0-1027-azure, Accelerated
   Networking (Mellanox VF, mlx5) on every VM, one subnet, Spot.
@@ -99,7 +106,7 @@ wafi-gateway. The medians are what the comparisons below use.
 | Cache hits, HTTP/1.1 / HTTP/2 | 121,488 / 140,097 | 142,782 / 165,022 | +18% / +18% |
 | WAF, HTTP/1.1 / HTTP/2 | 18,885 / 17,210 | 21,257 / 18,993 | +13% / +10% |
 
-What changed (`docs/performance-tuning.md`, lessons 11–14):
+What changed (docs/performance-tuning.md, lessons 11–14):
 
 * Smaller request futures: rare branches boxed, so the common path moves
   less memory.
@@ -128,9 +135,9 @@ static release.
 
 ## XDP guard with Accelerated Networking
 
-From `xdp.md` (separate gateway and attacker VMs, D4s_v5 and D8s_v5;
-measured with release 4fc00fa, not repeated here as the XDP path did not
-change):
+From [xdp.md](xdp.md) (separate gateway and attacker VMs, D4s_v5 and
+D8s_v5; measured with release 4fc00fa, not repeated with c87a00b as the
+XDP path did not change between the two):
 
 * **It runs in the VF's driver.** The guard attaches in native mode on
   `eth0` (netvsc), and netvsc hands it to the Mellanox VF. The VF driver's

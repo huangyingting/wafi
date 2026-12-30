@@ -1,19 +1,29 @@
 # XDP guard on Azure with Accelerated Networking
 
-Measured 2026-12-24, japaneast. Raw data: `xdp.json`. Runner:
-`scripts/bench/xdp.py`, setup `scripts/bench/xdp-gateway.sh` and `attack.sh`.
+The gateway's XDP guard (`[xdp]` in gateway.toml, docs/gateway.md) drops
+packets from banned sources, answers SYN floods with SYN cookies and drops
+SYNs to closed ports inside the network driver, before the kernel's
+network stack sees them. This page measures whether that works on Azure
+VMs with Accelerated Networking (where packets arrive through a Mellanox
+virtual function) and what it does for legitimate traffic during a flood.
+
+Measured 2026-12-24 in japaneast with release `4fc00fa`; not repeated
+since. Raw data: [`xdp.json`](xdp.json). Runner: `scripts/bench/xdp.py`;
+VM setup: `scripts/bench/xdp-gateway.sh` (the gateway) and
+`scripts/bench/attack.sh` (the attacker).
 
 ## Setup
 
-* **Gateway:** bench-xgw, Standard_D4s_v5 (4 vCPU), Spot, Accelerated
-  Networking. Ubuntu 24.04, kernel 7.0.0-1027-azure.
+* **Gateway VM** (`bench-xgw` in the scripts): Standard_D4s_v5 (4 vCPU),
+  Spot, Accelerated Networking. Ubuntu 24.04, kernel 7.0.0-1027-azure.
   * `eth0` is hv_netvsc; its VF `enP33893s1` is mlx5_core.
-  * wafi-gateway release (static musl) proxies plain HTTP to nginx on
-    bench-backend (`/1k`).
+  * wafi-gateway release (static musl) proxies plain HTTP to nginx on a
+    backend VM (`/1k`).
   * The `[xdp]` guard runs with `mode = "auto"` (attached native),
     `syn_cookies = true`, `drop_closed_ports = true` and
     `syn_per_second = 0`.
-* **Attacker:** bench-attack, Standard_D8s_v5, Accelerated Networking.
+* **Attacker VM** (`bench-attack`): Standard_D8s_v5, Accelerated
+  Networking.
   * Floods come from 10.80.1.51 with trafgen (4 cores), to the next-hop MAC
     12:34:56:78:9a:bc. Outgoing RSTs from .51 are dropped.
   * Legitimate load comes from 10.80.1.50 at the same time:
