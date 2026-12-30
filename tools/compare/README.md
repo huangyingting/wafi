@@ -201,7 +201,10 @@ describes its own. All of them:
 - Ours accepts control characters YAML does not allow in a stream (NUL among
   them).
 - A stream of only `...` is empty to ours (libyaml refuses it); a byte order
-  mark inside a document is refused by ours (libyaml takes it). Ours refuses
+  mark inside a document is refused by ours (libyaml takes it). libyaml
+  reads what follows a byte order mark starting the stream otherwise than
+  without it (`\u{feff}---` is the string `---`); ours reads the same with
+  and without the mark, and the rest is compared. Ours refuses
   empty explicit keys (`{? , a: 1}`) and tags it does not read (`!!binary`,
   `!!!`).
 - Reported 2026-12-25, excluded until fixed: ours takes tags libyaml cannot

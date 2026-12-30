@@ -390,6 +390,9 @@ fn found_differences_stay_deliberate() {
         "a: +0x1F\nb: 0b101\n",
         "in'fo: \r|-\n\n",
         "m'eta:\r|-\n\n",
+        // (diff_yaml, after: what follows a starting byte order mark.)
+        "\u{feff}078",
+        "\u{feff}---",
     ] {
         if let Err(e) = compare_doc(doc) {
             panic!("{doc:?}: {e}");

@@ -38,7 +38,11 @@
 //! mapping keys may run over lines (`{a\n b: c}`, yaml-test-suite NJ66),
 //! which libyaml refuses. A stream of only `...` is empty (null); a
 //! byte order mark inside a document is refused. libyaml refuses the
-//! first and takes the second. Ours refuses empty explicit keys
+//! first and takes the second. A byte order mark starting the stream is
+//! no content in YAML 1.2, but libyaml reads a `---` after one as text
+//! (`\u{feff}---` is the string `---` to it, null to ours), and its words
+//! as the first word's (`\u{feff}078`): ours must read such a stream as
+//! without the mark, and the rest is compared. Ours refuses empty explicit keys
 //! (`{? , a: 1}`) and tags it does not read (`!!binary`, `!!!`) by design.
 //! Reported 2026-12-25 and left out until fixed: ours takes, without
 //! reading them, tags on flow keys that libyaml cannot scan (`{!d": 1}`).
@@ -302,6 +306,19 @@ fn lone_dash_in_flow(text: &str) -> bool {
 /// One document: the same value, or both refusing, or a difference
 /// above.
 pub fn compare(doc: &str) -> Result<(), String> {
+    // A byte order mark starting the stream is no content (above): ours
+    // reads the stream as it reads it without one, and the rest is
+    // compared without it.
+    if let Some(rest) = doc.strip_prefix('\u{feff}')
+        && !rest.starts_with('\u{feff}')
+    {
+        same(
+            "value after a byte order mark",
+            ours(doc).ok(),
+            ours(rest).ok(),
+        )?;
+        return compare(rest);
+    }
     match (ours(doc), theirs(doc)) {
         _ if yaml_1_1(doc) || flow_1_2(doc) => Ok(()),
         // Tags on flow keys (above): reported.
