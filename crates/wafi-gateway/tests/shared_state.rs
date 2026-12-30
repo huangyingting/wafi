@@ -58,7 +58,6 @@ async fn instance_on(
             kind: SiteKind::proxy(),
             upstreams: vec![format!("http://{upstream}")],
             routes: vec![],
-            waf: None,
             max_body_bytes: None,
             ..Default::default()
         }],

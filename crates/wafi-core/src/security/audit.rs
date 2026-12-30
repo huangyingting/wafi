@@ -47,6 +47,12 @@ pub struct SecurityEvent {
     pub asn: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// The route of the site the request landed on (its `path`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// The profile protecting the request's site or route (#175).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub host: String,
     pub method: String,
     pub path: String,

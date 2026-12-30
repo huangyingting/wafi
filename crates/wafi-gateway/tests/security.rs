@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::json::Value;
-use wafi_core::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind};
-use wafi_core::waf::{Mode, WafConfig};
+use wafi_core::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind, SiteRoute};
+use wafi_core::waf::WafConfig;
 use wafi_core::{App, admin_router, public_router};
 use wafi_gateway::{Settings, build};
 use wafi_http_types::HeaderMap;
@@ -102,11 +102,17 @@ struct Gateway {
     http: reqwest::Client,
 }
 
+/// A policy with the WAF blocking everywhere (the WAF's mode is the
+/// policy's, #175).
+fn blocking(policy: &str) -> String {
+    format!("{policy}\n[defaults]\nwaf = {{ mode = \"block\" }}\n")
+}
+
 impl Gateway {
     async fn start(policy: &str, customize: impl FnOnce(&mut Config)) -> Self {
         let dir = wafi_common::scratch::Scratch::dir("wafi-security");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("policy.toml"), policy).unwrap();
+        std::fs::write(dir.join("policy.toml"), blocking(policy)).unwrap();
         let up = upstream().await;
         let mut config = Config {
             sites: vec![
@@ -116,7 +122,6 @@ impl Gateway {
                     kind: SiteKind::proxy(),
                     upstreams: vec![format!("http://{up}")],
                     routes: vec![],
-                    waf: None,
                     max_body_bytes: None,
                     ..Default::default()
                 },
@@ -126,13 +131,11 @@ impl Gateway {
                     kind: SiteKind::new("llm"),
                     upstreams: vec![],
                     routes: vec![],
-                    waf: None,
                     max_body_bytes: None,
                     ..Default::default()
                 },
             ],
             waf: Some(WafConfig {
-                mode: Mode::Block,
                 crs: Some(repo("third_party/coreruleset")),
                 semantic: false,
                 before_crs: Vec::new(),
@@ -452,7 +455,7 @@ async fn policy_reloads_while_running() {
     let policy = gw.dir.join("policy.toml");
     std::fs::write(
         &policy,
-        "[[rules]]\nname = \"beta\"\naction = \"block\"\nwhen = { path = [\"/beta\"] }\n",
+        blocking("[[rules]]\nname = \"beta\"\naction = \"block\"\nwhen = { path = [\"/beta\"] }\n"),
     )
     .unwrap();
     let mut blocked = false;
@@ -485,7 +488,7 @@ async fn policy_reloads_while_running() {
     // WAF tuning changes rebuild the rule set.
     std::fs::write(
         &policy,
-        "[waf.sites.\"app.test\"]\ndisable_rules = [\"942100-942999\"]\n",
+        blocking("[sites.app]\nwaf = { disable_rules = [\"942100-942999\"] }\n"),
     )
     .unwrap();
     let reload = reqwest::Client::new()
@@ -510,12 +513,20 @@ async fn policy_reloads_while_running() {
 
 #[tokio::test]
 async fn proxy_sites_accept_forms_and_tuning_is_per_site() {
+    // A path's exclusion is its route's (#175).
     let gw = Gateway::start(
         r#"
-        [waf.sites."app.test"]
-        exclusions = [{ tags = ["attack-xss"], target = "ARGS:html", path = "/cms" }]
+        [sites.app.routes."/cms/"]
+        waf = { exclusions = [{ tags = ["attack-xss"], target = "ARGS:html" }] }
         "#,
-        |_| {},
+        |config| {
+            let site = &mut config.sites[0];
+            site.routes.push(SiteRoute {
+                path: "/cms/".into(),
+                upstreams: site.upstreams.clone(),
+                ..Default::default()
+            });
+        },
     )
     .await;
     let post = |path: &'static str, body: &'static str| {
@@ -797,7 +808,6 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
             kind: SiteKind::proxy(),
             upstreams: vec![format!("http://{up}")],
             routes: vec![],
-            waf: None,
             max_body_bytes: None,
             ..Default::default()
         }],
@@ -863,7 +873,7 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
 async fn responses_are_inspected_on_opted_in_sites() {
     let gw = Gateway::start(
         r#"
-        [sites."app.test"]
+        [sites.app]
         inspect_responses = true
         "#,
         |_| {},
@@ -897,7 +907,7 @@ async fn responses_are_inspected_on_opted_in_sites() {
 }
 
 /// Request bodies held to the JSON Schemas of the site's API contract
-/// (`[sites."<host>".api]`, the only body-schema mechanism): a body that
+/// (`[sites.<name>] api`, the only body-schema mechanism): a body that
 /// does not match, is not JSON or is missing (an empty POST, no
 /// Content-Length, chunked framing) is refused, also on spellings of the
 /// path an application may route to the same handler.
@@ -934,11 +944,11 @@ components:
     // Block, but let routes outside the description through unvalidated.
     std::fs::write(
         gw.dir.join("policy.toml"),
-        format!(
-            "[sites.\"app.test\".api]\nmode = \"block\"\nopenapi = \"{}\"\n\
-             [sites.\"app.test\".api.policy]\nunknown_endpoint = \"off\"\n",
+        blocking(&format!(
+            "[sites.app.api]\nmode = \"block\"\nopenapi = \"{}\"\n\
+             [sites.app.api.policy]\nunknown_endpoint = \"off\"\n",
             gw.dir.join("orders.yaml").display()
-        ),
+        )),
     )
     .unwrap();
     gw.app.security.reload(false).await.unwrap();
@@ -1042,9 +1052,7 @@ async fn uploads_are_scanned_for_malware() {
     use wafi_core::security::antivirus::{EICAR, fake_clamd};
     let clamd = fake_clamd().await;
     let gw = Gateway::start(
-        &format!(
-            "[antivirus]\nclamd = \"tcp:{clamd}\"\n\n[sites.\"app.test\"]\nscan_uploads = true\n"
-        ),
+        &format!("[antivirus]\nclamd = \"tcp:{clamd}\"\n\n[sites.app]\nscan_uploads = true\n"),
         |_| {},
     )
     .await;
@@ -1074,7 +1082,7 @@ async fn uploads_are_scanned_for_malware() {
     // Without a scanner, uploads are refused (fail closed).
     std::fs::write(
         gw.dir.join("policy.toml"),
-        "[antivirus]\nclamd = \"tcp:127.0.0.1:1\"\ntimeout_ms = 500\n\n[sites.\"app.test\"]\nscan_uploads = true\n",
+        blocking("[antivirus]\nclamd = \"tcp:127.0.0.1:1\"\ntimeout_ms = 500\n\n[sites.app]\nscan_uploads = true\n"),
     )
     .unwrap();
     gw.app.security.reload(false).await.unwrap();
@@ -1100,7 +1108,7 @@ async fn websocket_messages_are_inspected() {
     use tokio_tungstenite::tungstenite::Message;
     let gw = Gateway::start(
         r#"
-        [sites."app.test"]
+        [sites.app]
         websocket = { max_message_bytes = 1024, max_messages_per_minute = 5, allow_binary = false }
         "#,
         |_| {},

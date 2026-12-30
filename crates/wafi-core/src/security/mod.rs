@@ -19,6 +19,7 @@ pub mod ipset;
 pub mod ja4;
 pub mod patches;
 pub mod policy;
+pub mod profiles;
 pub mod reputation;
 pub mod rule_stats;
 pub mod shared;
@@ -498,12 +499,12 @@ impl Security {
         };
         let policy =
             Policy::compile_with_trusted_feeds(file, feeds, config, trusted_feed_urls, in_force)?;
-        let tuning = waf_tuning::render(config, &policy, patches)?;
+        let tuning = waf_tuning::render(&policy, patches)?;
         let waf = match &config.waf {
-            Some(waf_config) if force_waf || previous != Some(tuning.as_str()) => Some(
+            Some(waf_config) if force_waf || previous != Some(tuning.as_str()) => Some(Some(
                 Waf::load(waf_config, config.largest_body_limit(), &tuning)
                     .context("loading WAF rules")?,
-            ),
+            )),
             _ => None,
         };
         paths.extend(policy.watched.iter().cloned());
@@ -727,7 +728,7 @@ impl Security {
             let policy = self.policy.load_full();
             let config = self.config.clone();
             tokio::task::spawn_blocking(move || {
-                let tuning = waf_tuning::render(&config, &policy, &set.seclang)?;
+                let tuning = waf_tuning::render(&policy, &set.seclang)?;
                 Waf::load(&waf, config.largest_body_limit(), &tuning)
                     .context("loading WAF rules with the patch")
             })
@@ -755,7 +756,7 @@ impl Security {
                 Some(&trusted.feed_urls),
                 None,
             )?;
-            let tuning = waf_tuning::render(&config, &policy, "")?;
+            let tuning = waf_tuning::render(&policy, "")?;
             if let Some(waf) = &config.waf {
                 Waf::load(waf, config.largest_body_limit(), &tuning)
                     .context("loading WAF rules")?;
@@ -1105,6 +1106,7 @@ impl Security {
                 &patch.id,
                 &rule_stats::Hit {
                     site: facts.host,
+                    route: None,
                     path: facts.path,
                     blocked: !rule.dry_run,
                     request_id: "",
@@ -1133,6 +1135,7 @@ impl Security {
                 &rule.name,
                 &rule_stats::Hit {
                     site: facts.host,
+                    route: None,
                     path: facts.path,
                     blocked: !rule.dry_run
                         && matches!(

@@ -465,7 +465,7 @@ pub fn default_pii() -> Vec<String> {
         .collect()
 }
 
-/// Build detectors from an API `[sites."<host>".api.sensitive_data] detectors = [...]` list.
+/// Build detectors from an API `[sites.<name>.api.sensitive_data] detectors = [...]` list.
 ///
 /// Accepts group aliases:
 /// - `"default"`: `default_pii()` plus all built-in secrets except `"jwt"` (login

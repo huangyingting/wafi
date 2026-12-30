@@ -13,7 +13,6 @@ use wafi_http_types::{Request, StatusCode, header};
 
 use crate::config::{Config, SiteKind};
 use crate::ext::Gateway;
-use crate::mode::Mode;
 use crate::scope::ScopeKey;
 
 /// Serializes rare circuit-breaker ejection checks (`max_ejection_percent`)
@@ -580,8 +579,6 @@ pub struct Site {
     /// Pre-resolved `site_requests` counters for common status codes.
     pub(crate) request_counters: Option<SiteRequestCounters>,
     pub kind: SiteKind,
-    /// None: the global WAF mode.
-    pub waf: Option<Mode>,
     pub max_body_bytes: usize,
     /// Longest prefix first.
     pub routes: Vec<ProxyRoute>,
@@ -616,10 +613,6 @@ impl Site {
         fallback
             .with_label_values(&[self.name.as_str(), code.as_str()])
             .inc();
-    }
-
-    pub fn waf_mode(&self, global: Option<Mode>) -> Mode {
-        self.waf.or(global).unwrap_or(Mode::Off)
     }
 
     /// The route of a request path: the longest prefix it is (normalized:
@@ -952,7 +945,6 @@ impl Sites {
                 host_header,
                 request_counters,
                 kind: site_kind,
-                waf: site.waf,
                 max_body_bytes: site.max_body_bytes.unwrap_or(config.max_body_bytes),
                 routes,
                 compress: site.compress,
@@ -1559,7 +1551,6 @@ mod tests {
                     kind: SiteKind::new("llm"),
                     upstreams: vec![],
                     routes: vec![],
-                    waf: None,
                     max_body_bytes: None,
                     ..Default::default()
                 },
@@ -1573,7 +1564,6 @@ mod tests {
                         upstreams: vec!["http://api1".into(), "http://api2".into()],
                         ..Default::default()
                     }],
-                    waf: Some(Mode::Detect),
                     max_body_bytes: Some(10),
                     ..Default::default()
                 },
@@ -1645,7 +1635,6 @@ mod tests {
         let app = sites.find(Some("app.example.com")).unwrap();
         assert_eq!(app.route("/api/users").unwrap().prefix, "/api/");
         assert_eq!(app.route("/index.html").unwrap().prefix, "/");
-        assert_eq!(app.waf_mode(Some(Mode::Block)), Mode::Detect);
         assert_eq!(
             sites.find(Some("llm.example.com")).unwrap().kind,
             SiteKind::new("llm")

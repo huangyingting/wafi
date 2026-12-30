@@ -20,6 +20,7 @@ use crate::ext::{
     SiteHandler, render_error,
 };
 use crate::reqlog::RequestRecord;
+use crate::scope::ScopeKey;
 use crate::security::audit::SecurityEvent;
 use crate::security::policy::{Facts, normalize_path};
 use crate::security::{Decision, Denial, Notes, RequestContext, challenge};
@@ -127,16 +128,23 @@ pub fn denial_response(denial: &Denial, handler: Option<&dyn SiteHandler>) -> Re
     render_error(handler, &denial_error(denial))
 }
 
-/// Count, log and audit a WAF verdict. Returns the request log tag and, in
-/// block mode, the denial (already audited and counted toward auto-ban).
+/// Count, log and audit a WAF verdict, under the mode and scope of the
+/// request (its site and route, #175). Returns the request log tag and, in
+/// block mode, the denial (already audited and counted toward auto-ban). A
+/// verdict of capabilities in `detect` only is recorded, never refused.
 pub async fn waf_verdict(
     app: &App,
     ctx: &RequestContext,
-    mode: Mode,
+    (mode, scope): (Mode, Option<&ScopeKey>),
     verdict: &Verdict,
     request: (&str, &Uri, &HeaderMap),
     source: &'static str,
 ) -> (String, Option<Denial>) {
+    let mode = if verdict.detect_only {
+        mode.min(Mode::Detect)
+    } else {
+        mode
+    };
     let (method, uri, headers) = request;
     let rules = verdict.rules.join(",");
     app.metrics.waf.with_label_values(&[mode.as_str()]).inc();
@@ -149,7 +157,10 @@ pub async fn waf_verdict(
     let ip = ctx.ip;
     tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %truncate(uri.path(), 200), request_id = %ctx.request_id, "WAF match");
     let block = mode == Mode::Block;
-    let site = ctx.site.as_deref().unwrap_or(ctx.host.as_str());
+    let site = scope
+        .map(|s| &*s.site)
+        .or(ctx.site.as_deref())
+        .unwrap_or(ctx.host.as_str());
     for rule in &verdict.rules {
         let variables: Vec<&str> = verdict
             .variables
@@ -162,6 +173,7 @@ pub async fn waf_verdict(
             rule,
             &crate::security::rule_stats::Hit {
                 site,
+                route: scope.and_then(|s| s.route.as_deref()),
                 path: uri.path(),
                 blocked: block,
                 request_id: &ctx.request_id,
@@ -179,6 +191,11 @@ pub async fn waf_verdict(
         if block { verdict.status } else { 0 },
     );
     event.waf_rules = verdict.rules.clone();
+    if let Some(scope) = scope {
+        event.route = scope.route.as_deref().map(str::to_string);
+        event.site = Some(scope.site.to_string());
+    }
+    event.profile = Some(app.security.policy.load().profile_of(scope).to_string());
     app.security.refused(event, ip, block).await;
     let denial = block.then_some(Denial {
         status: verdict.status,
@@ -570,7 +587,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
     // to the handler, through the full guard.
     let waf = app
         .waf()
-        .filter(|w| site.waf_mode(Some(w.mode)) != Mode::Off);
+        .filter(|_| policy.waf_mode(Some(site.scope_of(route))) != Mode::Off);
     if waf.is_some() && declares_body(req.headers(), req.body()) {
         return FastGuard::Slow(req);
     }
@@ -617,7 +634,10 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
         };
         // Kept for the response phases where they run, which then go on
         // with it.
-        let (verdict, kept) = if policy.inspects_responses(&site.name) {
+        let (verdict, kept) = if policy
+            .inspection(site.scope_of(route))
+            .is_some_and(|s| s.inspect_responses)
+        {
             let (verdict, kept) = waf.check_body_keeping(&head);
             (verdict, Some(kept))
         } else {
@@ -1313,7 +1333,7 @@ async fn guarded_inner(
     }
 
     // Unified Contract-Driven API evaluation (the policy's
-    // `[sites."<host>".api]`): PathTrie routing,
+    // `[sites.<name>.api]`): PathTrie routing,
     // Auth/BFLA/ClaimBinding, Parameter Location Conflict, typed params (#141),
     // Sequence prerequisites, and active BOLA block-window check.
     let api = site.as_ref().and_then(|s| policy.api(&s.name).cloned());
@@ -1582,9 +1602,12 @@ async fn guarded_inner(
     let mut waf_denial = None;
     // Taken whatever happens next, so it never travels on with the request.
     let fast_verdict = req.extensions_mut().remove::<WafVerdictFromFastPath>();
-    let mode = site.as_ref().map_or(Mode::Off, |s| {
-        s.waf_mode(app.waf().as_ref().map(|w| w.mode))
-    });
+    // The scope the router resolved: its profile's WAF mode and preset.
+    let scope = req.extensions().get::<ScopeKey>().cloned();
+    let mode = match &site {
+        Some(_) => policy.waf_mode(scope.as_ref()),
+        None => Mode::Off,
+    };
     if let (Decision::Pass { skip_waf: false }, Some(waf), true) =
         (&decision, app.waf(), mode != Mode::Off)
     {
@@ -1600,7 +1623,7 @@ async fn guarded_inner(
             headers: req.headers(),
             authority: req.uri().authority().map(|a| a.as_str()),
             peer: SocketAddr::new(ip, peer.port()),
-            scope: site.as_ref().map(|s| s.scope_of(route)),
+            scope: scope.as_ref(),
         };
         // Requests without a body are evaluated completely here (CRS checks
         // query arguments in phase 2); bodies are inspected after
@@ -1621,9 +1644,10 @@ async fn guarded_inner(
             let (verdict, head) = waf.check_head_keeping(&head);
             pending = Some(head);
             verdict
-        } else if site
+        } else if scope
             .as_ref()
-            .is_some_and(|s| policy.inspects_responses(&s.name))
+            .and_then(|s| policy.inspection(s))
+            .is_some_and(|s| s.inspect_responses)
         {
             // Kept for the response phases, which then go on with it.
             let (verdict, kept) = waf.check_body_keeping(&head);
@@ -1637,7 +1661,7 @@ async fn guarded_inner(
             let (tag, denial) = Box::pin(waf_verdict(
                 app,
                 &ctx,
-                mode,
+                (mode, scope.as_ref()),
                 &verdict,
                 (req.method().as_str(), req.uri(), req.headers()),
                 "waf",

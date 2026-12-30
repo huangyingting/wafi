@@ -606,13 +606,11 @@ async fn global_memory_budget_sheds_concurrent_buffered_bodies_and_recovers() {
 max_buffered_body_bytes = 1024
 
 [waf]
-mode = "detect"
 rules = [{:?}]
 
 [[sites]]
 name = "membuf"
 hosts = ["membuf.test"]
-waf = "detect"
 max_body_bytes = 1024
 upstreams = ["http://{up}"]
 "#,

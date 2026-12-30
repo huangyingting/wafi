@@ -14,7 +14,7 @@ use wafi_core::App;
 use wafi_core::config::{Circuit, Config, Edge, Timeouts, Tls};
 use wafi_core::ext::Gateway;
 use wafi_core::public_router;
-use wafi_core::waf::{Mode, WafConfig};
+use wafi_core::waf::WafConfig;
 use wafi_gateway::{Settings, build_parts};
 use wafi_mock_llm::{AppState as MockState, Args as MockArgs};
 
@@ -26,7 +26,6 @@ fn repo(path: &str) -> PathBuf {
 
 fn waf_config() -> WafConfig {
     WafConfig {
-        mode: Mode::Block,
         crs: Some(repo("third_party/coreruleset")),
         semantic: false,
         before_crs: Vec::new(),
@@ -34,8 +33,23 @@ fn waf_config() -> WafConfig {
     }
 }
 
+/// A security policy blocking what the WAF finds everywhere (the WAF's
+/// mode is the policy's, #175).
+fn blocking_policy() -> PathBuf {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-edge-policy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("policy.toml");
+    std::fs::write(&path, "[defaults]\nwaf = { mode = \"block\" }\n").unwrap();
+    path
+}
+
 fn config(edge: Edge, tls: Option<Tls>, waf: Option<WafConfig>) -> Config {
+    let mut security = wafi_core::config::SecurityConfig::default();
+    if waf.is_some() {
+        security.policy_file = Some(blocking_policy());
+    }
     Config {
+        security,
         listen: "127.0.0.1:0".parse().unwrap(),
         tls,
         admin_listen: "127.0.0.1:0".parse().unwrap(),
@@ -406,7 +420,6 @@ async fn start_slots() -> Running {
             kind: wafi_core::config::SiteKind::proxy(),
             upstreams: vec![format!("http://{upstream}")],
             routes: vec![],
-            waf: None,
             max_body_bytes: None,
             ..Default::default()
         }],

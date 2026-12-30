@@ -1,7 +1,8 @@
-//! Security policy file: IP sets, geography, request rules, automatic bans
-//! and CRS tuning. Compiled into matchers once per (re)load.
+//! Security policy file: IP sets, geography, request rules, automatic bans,
+//! and the profiles protecting each site and route (`profiles.rs`).
+//! Compiled into matchers once per (re)load.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +18,8 @@ use super::challenge::ChallengeConfig;
 use super::feeds::{Feed, Feeds};
 use super::geo::{Geo, GeoInfo};
 use super::ipset::IpSet;
+use crate::mode::Mode;
+use crate::scope::ScopeKey;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,18 +35,28 @@ pub struct PolicyFile {
     /// rate-limit, ban or challenge decision ends evaluation.
     #[serde(default)]
     pub rules: Vec<RuleConfig>,
-    #[serde(default)]
-    pub waf: WafTuning,
     /// Proof-of-work settings for challenge rules.
     pub challenge: Option<ChallengeConfig>,
     /// Crawlers verified by reverse DNS, in addition to the built-in ones
     /// (Googlebot, Bingbot, Applebot, Yandex, Baidu, Petal, Naver, Sogou).
     #[serde(default)]
     pub bots: Vec<BotConfig>,
-    /// Deep inspection for reverse-proxy sites, keyed by any hostname of
-    /// the site.
+    /// Named sets of capabilities (WAF, API and LLM protection, deep
+    /// inspection) that attachments apply ([`super::profiles`]).
     #[serde(default)]
-    pub sites: BTreeMap<String, SiteInspection>,
+    pub profiles: BTreeMap<String, super::profiles::Layer>,
+    /// The attachment of every request: a profile and overrides.
+    #[serde(default)]
+    pub defaults: super::profiles::Layer,
+    /// The attachments of sites (by their `name` in gateway.toml) and of
+    /// their routes (`routes."<path>"`).
+    #[serde(default)]
+    pub sites: BTreeMap<String, super::profiles::SiteAttachment>,
+    /// What every site and route keeps, whatever its attachments say.
+    #[serde(default)]
+    pub floor: super::profiles::Floor,
+    #[serde(default)]
+    pub limits: super::profiles::Limits,
     /// ClamAV daemon for `scan_uploads`.
     pub antivirus: Option<AntivirusConfig>,
     /// Client reputation: signals, the ladder of responses, escalation.
@@ -61,12 +74,19 @@ pub struct PolicyFile {
     pub client_checks: Option<ClientChecks>,
     /// Threat intelligence export on the public listener (`/.wafi/intel`).
     pub intel: Option<IntelConfig>,
-    /// Sections of extension modules (`[llm]`, ...), compiled by them.
+    /// Sections of extension modules, compiled by them (a module's
+    /// capability, `llm`, is a key of profiles and attachments instead).
     #[serde(skip)]
     pub ext: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+/// The capabilities of profiles and attachments: never sections of their
+/// own (the old global `[waf]` and `[llm]` are refused).
+const CAPABILITIES: &[&str] = &["waf", "api", "llm"];
+
+/// Deep inspection of a proxy or static site or route (its keys in a
+/// profile or attachment, merged).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SiteInspection {
     /// Run the CRS response rules (data leakage, SQL error pages, web
@@ -85,10 +105,13 @@ pub struct SiteInspection {
     pub scan_uploads: bool,
     /// Inspect WebSocket messages.
     pub websocket: Option<WebSocketInspection>,
-    /// API protection (`[sites."<host>".api]`): the contract (OpenAPI and
-    /// inline endpoints, request bodies against their JSON Schemas),
-    /// discovery, BOLA, sensitive data, GraphQL and gRPC.
-    pub api: Option<crate::api::ApiConfig>,
+}
+
+impl SiteInspection {
+    /// Whether it inspects anything.
+    pub fn is_on(&self) -> bool {
+        self.inspect_responses || self.scan_uploads || self.websocket.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -306,51 +329,6 @@ pub struct ClientChecks {
     /// every ten minutes.
     #[serde(default = "default_true")]
     pub signal: bool,
-}
-
-/// CRS settings for all sites and per site.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct WafTuning {
-    #[serde(flatten)]
-    pub global: CrsTuning,
-    /// Keyed by any hostname of a configured site.
-    #[serde(default)]
-    pub sites: BTreeMap<String, CrsTuning>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct CrsTuning {
-    /// CRS paranoia level 1-4.
-    pub paranoia: Option<u8>,
-    /// Inbound anomaly score that blocks (CRS default 5).
-    pub anomaly_threshold: Option<u32>,
-    /// Rule IDs or ranges ("942100" or "942100-942999") to turn off.
-    #[serde(default)]
-    pub disable_rules: Vec<String>,
-    /// Stop rules from inspecting specific variables.
-    #[serde(default)]
-    pub exclusions: Vec<Exclusion>,
-    /// Replaces the allowed methods (e.g. ["GET", "POST", "PUT"]).
-    pub allowed_methods: Option<Vec<String>>,
-    /// Replaces the allowed request content types.
-    pub allowed_content_types: Option<Vec<String>>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Exclusion {
-    /// Rule IDs (single IDs, not ranges).
-    #[serde(default)]
-    pub rules: Vec<String>,
-    /// CRS tags, e.g. `attack-xss`, `attack-sqli`.
-    #[serde(default)]
-    pub tags: Vec<String>,
-    /// A ModSecurity target such as `ARGS:password` or `REQUEST_COOKIES:session`.
-    pub target: String,
-    /// Only for paths starting with this prefix.
-    pub path: Option<String>,
 }
 
 fn default_refresh() -> u64 {
@@ -688,7 +666,16 @@ pub struct Policy {
     pub rules: Vec<Rule>,
     pub auto_ban: Option<AutoBan>,
     pub geo: Geo,
-    pub waf: WafTuning,
+    /// The WAF settings of each scope (`None`: requests no site takes),
+    /// which the tuning makes presets of.
+    pub waf: Vec<(Option<ScopeKey>, super::profiles::WafScope)>,
+    /// `waf.mode` by scope ([`Policy::waf_mode`]).
+    modes: HashMap<ScopeKey, Mode>,
+    default_mode: Mode,
+    /// The profile of each scope, for the audit log.
+    profile_names: HashMap<ScopeKey, Arc<str>>,
+    default_profile: Arc<str>,
+    pub floor: super::profiles::Floor,
     /// Files whose changes trigger a reload (policy, IP lists, databases).
     pub watched: Vec<PathBuf>,
     /// Feed URLs in use.
@@ -697,8 +684,11 @@ pub struct Policy {
     pub ip_sets: BTreeMap<String, IpMatcher>,
     pub bots: Vec<Bot>,
     pub challenge: ChallengeConfig,
-    /// Deep inspection by site name.
-    pub sites: std::collections::HashMap<String, Arc<SitePolicy>>,
+    /// Deep inspection and API protection by site name, for the sites
+    /// that have either.
+    pub sites: HashMap<String, Arc<SitePolicy>>,
+    /// Deep inspection of the routes inspected otherwise than their site.
+    pub routes: HashMap<ScopeKey, Arc<SitePolicy>>,
     pub antivirus: Option<AntivirusConfig>,
     pub reputation: Option<super::reputation::ReputationPolicy>,
     pub ja4_deny: HashSet<String>,
@@ -712,7 +702,16 @@ pub struct Policy {
     pub uses_h2: bool,
     pub intel: Option<IntelExport>,
     /// Compiled sections of extension modules, by section name.
-    pub parts: std::collections::HashMap<String, crate::ext::PolicyPart>,
+    pub parts: HashMap<String, crate::ext::PolicyPart>,
+    /// Compiled capabilities of modules (`llm`) by scope, for the scopes a
+    /// module serves; `None` for requests no site takes.
+    scoped_parts: HashMap<String, ScopedParts>,
+}
+
+#[derive(Default)]
+struct ScopedParts {
+    by_scope: HashMap<ScopeKey, crate::ext::PolicyPart>,
+    default: Option<crate::ext::PolicyPart>,
 }
 
 pub struct SitePolicy {
@@ -871,6 +870,56 @@ fn collect_ext_sensitive(
 }
 
 impl PolicyFile {
+    /// Every profile and attachment, with where it is written.
+    pub fn layers(&self) -> Vec<(String, super::profiles::Layer)> {
+        let mut out: Vec<(String, super::profiles::Layer)> = self
+            .profiles
+            .iter()
+            .map(|(name, layer)| (format!("profiles.{name}"), layer.clone()))
+            .collect();
+        out.push(("defaults".into(), self.defaults.clone()));
+        for (site, attachment) in &self.sites {
+            out.push((format!("sites.{site}"), attachment.layer()));
+            for (path, route) in &attachment.routes {
+                out.push((format!("sites.{site}.routes.{path:?}"), route.clone()));
+            }
+        }
+        out
+    }
+
+    /// The files of the API protections of every profile and attachment:
+    /// where, the OpenAPI description, the gRPC descriptor set.
+    fn api_files(&self) -> Vec<(String, Option<PathBuf>, Option<PathBuf>)> {
+        let path = |v: Option<&toml::Value>| v.and_then(toml::Value::as_str).map(PathBuf::from);
+        self.layers()
+            .into_iter()
+            .filter_map(|(at, layer)| {
+                let api = layer.api?;
+                Some((
+                    at,
+                    path(api.get("openapi")),
+                    path(api.get("grpc").and_then(|g| g.get("descriptor_set"))),
+                ))
+            })
+            .collect()
+    }
+
+    /// Extension sections and the module capabilities of every profile
+    /// and attachment (`llm`), by where they are written.
+    fn ext_values(&self) -> Vec<(String, toml::Value)> {
+        let mut out: Vec<(String, toml::Value)> = self
+            .ext
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (at, layer) in self.layers() {
+            if let Some(llm) = layer.llm {
+                out.push((format!("{at}.llm"), toml::Value::Table(llm)));
+            }
+        }
+        out
+    }
+
     /// Extract the set of host-trusted local file references, secret-bearing
     /// feeds, and sensitive endpoints from a policy loaded from local disk.
     pub fn extract_trusted_refs(&self) -> TrustedPolicyRefs {
@@ -888,17 +937,16 @@ impl PolicyFile {
         }
         refs.geo_country_db = self.geo.country_database.clone();
         refs.geo_asn_db = self.geo.asn_database.clone();
-        for api in self.sites.values().filter_map(|s| s.api.as_ref()) {
-            refs.api_openapi_files.extend(api.openapi.iter().cloned());
-            refs.api_descriptor_sets
-                .extend(api.grpc.as_ref().and_then(|g| g.descriptor_set.clone()));
+        for (_, openapi, descriptor_set) in self.api_files() {
+            refs.api_openapi_files.extend(openapi);
+            refs.api_descriptor_sets.extend(descriptor_set);
         }
         refs.intel_export_token_file = self.intel.as_ref().map(|i| i.export_token_file.clone());
         if let Some(av) = &self.antivirus {
             refs.antivirus_clamd = Some(av.clamd.clone());
         }
-        for (section, value) in &self.ext {
-            collect_ext_sensitive(section, value, &mut refs.ext_sensitive);
+        for (section, value) in self.ext_values() {
+            collect_ext_sensitive(&section, &value, &mut refs.ext_sensitive);
         }
         refs
     }
@@ -945,21 +993,17 @@ impl PolicyFile {
                 "geo.asn_database cannot introduce or change local filesystem paths via HTTP policy API"
             );
         }
-        for (host, api) in self
-            .sites
-            .iter()
-            .filter_map(|(host, s)| Some((host, s.api.as_ref()?)))
-        {
-            if let Some(path) = &api.openapi {
+        for (at, openapi, descriptor_set) in self.api_files() {
+            if let Some(path) = &openapi {
                 ensure!(
                     trusted.api_openapi_files.contains(path),
-                    "sites.\"{host}\".api.openapi cannot introduce or change local filesystem paths via HTTP policy API"
+                    "{at}.api.openapi cannot introduce or change local filesystem paths via HTTP policy API"
                 );
             }
-            if let Some(path) = api.grpc.as_ref().and_then(|g| g.descriptor_set.as_ref()) {
+            if let Some(path) = &descriptor_set {
                 ensure!(
                     trusted.api_descriptor_sets.contains(path),
-                    "sites.\"{host}\".api.grpc.descriptor_set cannot introduce or change local filesystem paths via HTTP policy API"
+                    "{at}.api.grpc.descriptor_set cannot introduce or change local filesystem paths via HTTP policy API"
                 );
             }
         }
@@ -976,8 +1020,8 @@ impl PolicyFile {
             );
         }
         let mut incoming_ext = BTreeMap::new();
-        for (section, value) in &self.ext {
-            collect_ext_sensitive(section, value, &mut incoming_ext);
+        for (section, value) in self.ext_values() {
+            collect_ext_sensitive(&section, &value, &mut incoming_ext);
         }
         for (key, value) in &incoming_ext {
             ensure!(
@@ -995,13 +1039,49 @@ impl Policy {
         self.sites.get(site).is_some_and(|s| s.inspect_responses)
     }
 
-    /// The site's API protection (`[sites."<host>".api]`), by site name.
+    /// Whether any site or route has deep inspection or API protection.
+    #[inline]
+    pub fn inspects_any(&self) -> bool {
+        !self.sites.is_empty() || !self.routes.is_empty()
+    }
+
+    /// The deep inspection (and API protection) of a scope: its route's
+    /// when it is inspected otherwise, else its site's.
+    #[inline]
+    pub fn inspection(&self, scope: &ScopeKey) -> Option<&Arc<SitePolicy>> {
+        if scope.route.is_some()
+            && !self.routes.is_empty()
+            && let Some(route) = self.routes.get(scope)
+        {
+            return Some(route);
+        }
+        self.sites.get(&*scope.site)
+    }
+
+    /// The site's API protection (`[sites.<name>] api`), by site name.
     #[inline]
     pub fn api(&self, site: &str) -> Option<&Arc<crate::api::SiteApi>> {
         if self.sites.is_empty() {
             return None;
         }
         self.sites.get(site)?.api.as_ref()
+    }
+
+    /// The WAF's mode for a scope (`waf.mode`; `None`: requests no site
+    /// takes). Each capability's own mode (`waf.crs.mode`,
+    /// `waf.semantic.mode`) is in its preset's rules.
+    #[inline]
+    pub fn waf_mode(&self, scope: Option<&ScopeKey>) -> Mode {
+        if self.modes.is_empty() {
+            return self.default_mode;
+        }
+        *super::profiles::lookup(&self.modes, &self.default_mode, scope)
+    }
+
+    /// The profile of a scope: the one its most specific attachment names,
+    /// else the built-in one of its kind.
+    pub fn profile_of(&self, scope: Option<&ScopeKey>) -> &Arc<str> {
+        super::profiles::lookup(&self.profile_names, &self.default_profile, scope)
     }
 
     /// Parse a policy file. Sections of installed modules are set aside
@@ -1016,6 +1096,9 @@ impl Policy {
         let mut ext = BTreeMap::new();
         for module in crate::ext::modules() {
             for name in module.policy_sections() {
+                if CAPABILITIES.contains(name) {
+                    continue;
+                }
                 if let Some(value) = root.get_mut().remove(*name) {
                     let value = toml::Value::deserialize(toml::de::ValueDeserializer::from(value))
                         .map_err(with_input)?;
@@ -1029,11 +1112,53 @@ impl Policy {
         Ok(file)
     }
 
-    /// A module's compiled section (`llm`, say).
+    /// A module's compiled section; for a module's capability (`llm`), the
+    /// one of requests no site takes, else of some scope ([`Self::part_for`]).
     pub fn part<T: std::any::Any + Send + Sync>(&self, name: &str) -> Option<Arc<T>> {
-        self.parts
-            .get(name)
-            .and_then(|p| p.clone().downcast::<T>().ok())
+        let part = self.parts.get(name).or_else(|| {
+            let scoped = self.scoped_parts.get(name)?;
+            scoped
+                .default
+                .as_ref()
+                .or_else(|| scoped.by_scope.values().next())
+        })?;
+        part.clone().downcast::<T>().ok()
+    }
+
+    /// A module's capability (`llm`) as a scope has it.
+    pub fn part_for<T: std::any::Any + Send + Sync>(
+        &self,
+        name: &str,
+        scope: Option<&ScopeKey>,
+    ) -> Option<Arc<T>> {
+        let scoped = self.scoped_parts.get(name)?;
+        let part = match scope {
+            Some(scope) => scoped
+                .by_scope
+                .get(scope)
+                .or_else(|| {
+                    scope
+                        .route
+                        .as_ref()
+                        .and_then(|_| scoped.by_scope.get(&ScopeKey::site(scope.site.clone())))
+                })
+                .or(scoped.default.as_ref()),
+            None => scoped.default.as_ref(),
+        }?;
+        part.clone().downcast::<T>().ok()
+    }
+
+    /// The distinct compiled capabilities of a module (`llm`).
+    pub fn parts_of(&self, name: &str) -> Vec<crate::ext::PolicyPart> {
+        let mut out: Vec<crate::ext::PolicyPart> = Vec::new();
+        if let Some(scoped) = self.scoped_parts.get(name) {
+            for part in scoped.default.iter().chain(scoped.by_scope.values()) {
+                if !out.iter().any(|p| Arc::ptr_eq(p, part)) {
+                    out.push(part.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Compile a policy. Reads IP list files and geo databases; feeds are
@@ -1311,15 +1436,6 @@ impl Policy {
             });
         }
 
-        let tunings = std::iter::once(&file.waf.global).chain(file.waf.sites.values());
-        for tuning in tunings {
-            if let Some(p) = tuning.paranoia {
-                ensure!((1..=4).contains(&p), "waf paranoia must be 1-4");
-            }
-            if let Some(t) = tuning.anomaly_threshold {
-                ensure!(t >= 1, "waf anomaly_threshold must be positive");
-            }
-        }
         if let Some(ban) = &file.auto_ban {
             ensure!(
                 ban.threshold >= 1 && ban.window_secs >= 1 && ban.ban_secs >= 1,
@@ -1327,69 +1443,184 @@ impl Policy {
             );
         }
 
-        let mut sites = std::collections::HashMap::new();
-        for (key, inspection) in &file.sites {
-            let Some(site) = config
-                .sites
-                .iter()
-                .find(|s| &s.name == key || s.hosts.iter().any(|h| h == key))
-            else {
-                bail!("sites.\"{key}\" names no configured site (by name or hostname)");
+        // Profiles and attachments: every scope of the configuration
+        // resolved, the floor checked (refused otherwise, the policy in
+        // force staying).
+        let resolved = super::profiles::resolve(
+            &super::profiles::Attachments {
+                profiles: &file.profiles,
+                defaults: &file.defaults,
+                sites: &file.sites,
+                floor: &file.floor,
+                limits: &file.limits,
+            },
+            config,
+        )?;
+        let mut sites = HashMap::new();
+        let mut routes = HashMap::new();
+        let mut modes = HashMap::new();
+        let mut profile_names = HashMap::new();
+        let mut default_mode = Mode::Detect;
+        let mut default_profile: Arc<str> = Arc::from("web");
+        let mut waf = Vec::with_capacity(resolved.len());
+        // Scopes with the same inspection share one.
+        let mut site_apis: HashMap<String, Option<Arc<crate::api::SiteApi>>> = HashMap::new();
+        for r in &resolved {
+            waf.push((r.scope.clone(), r.waf.clone()));
+            let Some(scope) = &r.scope else {
+                default_mode = r.waf.profile.mode;
+                default_profile = Arc::from(r.profile.as_str());
+                continue;
+            };
+            modes.insert(scope.clone(), r.waf.profile.mode);
+            profile_names.insert(scope.clone(), Arc::from(r.profile.as_str()));
+            let at = r.describe();
+            let site = config.sites.iter().find(|s| s.name == *scope.site);
+            if scope.route.is_none() {
+                let api = match &r.api {
+                    Some(api) => {
+                        ensure!(
+                            site.is_some_and(|s| s.grpc) || api.grpc.is_none(),
+                            "{at}: api.grpc needs the site's grpc = true (it forwards no gRPC calls)"
+                        );
+                        watched.extend(api.files().map(Path::to_path_buf));
+                        api.mode
+                            .is_on()
+                            .then(|| {
+                                crate::api::SiteApi::reuse_or_build(
+                                    api,
+                                    crate::api::persist_path(
+                                        config.security.state_dir.as_deref(),
+                                        &scope.site,
+                                    ),
+                                    previous.and_then(|p| p.api(&scope.site)),
+                                )
+                            })
+                            .transpose()
+                            .with_context(|| format!("{at}: api"))?
+                    }
+                    None => None,
+                };
+                site_apis.insert(scope.site.to_string(), api);
+            }
+            let Some(inspection) = &r.inspection else {
+                continue;
             };
             ensure!(
-                site.kind.is_web(),
-                "sites.\"{key}\": deep inspection applies to web (proxy or static) sites"
-            );
-            let name = site.name.clone();
-            ensure!(!sites.contains_key(&name), "sites names {name} twice");
-            ensure!(
                 !inspection.scan_uploads || file.antivirus.is_some(),
-                "sites.\"{key}\".scan_uploads needs [antivirus]"
+                "{at}: scan_uploads needs [antivirus]"
             );
             ensure!(
                 inspection.response_limit_bytes >= 1024,
-                "response_limit_bytes is too small"
+                "{at}: response_limit_bytes is too small"
             );
             if let Some(ws) = &inspection.websocket {
                 ensure!(
                     ws.binary == BinaryMessages::Waf || (ws.waf && ws.allow_binary),
-                    "sites.\"{key}\".websocket.binary = \"limits\" needs waf = true and allow_binary = true"
+                    "{at}: websocket.binary = \"limits\" needs waf = true and allow_binary = true"
                 );
             }
-            let api = match &inspection.api {
-                Some(api) => {
-                    ensure!(
-                        site.grpc || api.grpc.is_none(),
-                        "sites.\"{key}\".api.grpc needs the site's grpc = true (it forwards no gRPC calls)"
-                    );
-                    watched.extend(api.files().map(Path::to_path_buf));
-                    api.mode
-                        .is_on()
-                        .then(|| {
-                            crate::api::SiteApi::reuse_or_build(
-                                api,
-                                crate::api::persist_path(
-                                    config.security.state_dir.as_deref(),
-                                    &name,
-                                ),
-                                previous.and_then(|p| p.api(&name)),
-                            )
-                        })
-                        .transpose()
-                        .with_context(|| format!("sites.\"{key}\".api"))?
+        }
+        // A site's entry: its inspection and API protection, where either
+        // is on; a route's, where it is inspected otherwise than its site.
+        let entry = |r: &super::profiles::Resolved, api: Option<Arc<crate::api::SiteApi>>| {
+            let i = r.inspection.clone().unwrap_or_default();
+            SitePolicy {
+                inspect_responses: i.inspect_responses,
+                response_limit_bytes: i.response_limit_bytes,
+                response_types: i.response_types,
+                scan_uploads: i.scan_uploads,
+                websocket: i.websocket,
+                api,
+            }
+        };
+        for r in &resolved {
+            let Some(scope) = &r.scope else { continue };
+            let api = site_apis.get(&*scope.site).cloned().flatten();
+            let on = r.inspection.as_ref().is_some_and(SiteInspection::is_on);
+            if scope.route.is_none() {
+                if on || api.is_some() {
+                    sites.insert(scope.site.to_string(), Arc::new(entry(r, api)));
                 }
-                None => None,
-            };
-            sites.insert(
-                name,
-                Arc::new(SitePolicy {
-                    inspect_responses: inspection.inspect_responses,
-                    response_limit_bytes: inspection.response_limit_bytes,
-                    response_types: inspection.response_types.clone(),
-                    scan_uploads: inspection.scan_uploads,
-                    websocket: inspection.websocket,
-                    api,
-                }),
+                continue;
+            }
+            let site = resolved.iter().find(|s| {
+                s.scope
+                    .as_ref()
+                    .is_some_and(|s| s.site == scope.site && s.route.is_none())
+            });
+            let site_on = site
+                .and_then(|s| s.inspection.as_ref())
+                .is_some_and(SiteInspection::is_on);
+            if site.is_none_or(|s| s.inspection != r.inspection) && (on || site_on) {
+                routes.insert(scope.clone(), Arc::new(entry(r, api)));
+            }
+        }
+
+        // A module's capability (`llm`), compiled once per distinct
+        // setting, for the scopes the module serves.
+        let mut scoped_parts: HashMap<String, ScopedParts> = HashMap::new();
+        for module in crate::ext::modules() {
+            for name in module
+                .policy_sections()
+                .iter()
+                .filter(|n| CAPABILITIES.contains(n))
+            {
+                let mut compiled: Vec<(toml::Value, crate::ext::PolicyPart)> = Vec::new();
+                let mut parts = ScopedParts::default();
+                for r in &resolved {
+                    let served = match &r.scope {
+                        Some(_) => module.site_kinds().contains(&r.kind.as_str()),
+                        None => false,
+                    };
+                    if !served {
+                        continue;
+                    }
+                    let value = r
+                        .table
+                        .get(*name)
+                        .cloned()
+                        .unwrap_or_else(|| toml::Value::Table(toml::Table::new()));
+                    let part = match compiled.iter().find(|(v, _)| *v == value) {
+                        Some((_, part)) => part.clone(),
+                        None => {
+                            ensure!(
+                                compiled.len() < file.limits.llm_guards.max(1),
+                                "the policy makes more than [limits] llm_guards = {} distinct {name} settings",
+                                file.limits.llm_guards
+                            );
+                            let part = module
+                                .compile_policy(name, value.clone())
+                                .with_context(|| format!("{}: {name}", r.describe()))?;
+                            compiled.push((value, part.clone()));
+                            part
+                        }
+                    };
+                    if let Some(scope) = &r.scope {
+                        parts.by_scope.insert(scope.clone(), part);
+                    }
+                }
+                // Requests no site takes, where the product serves the
+                // module's kind alone (no sites).
+                if config.sites.is_empty()
+                    && let Some(part) = parts.by_scope.values().next()
+                {
+                    parts.default = Some(part.clone());
+                }
+                if !parts.by_scope.is_empty() {
+                    scoped_parts.insert(name.to_string(), parts);
+                }
+            }
+        }
+        let owned = |name: &str| {
+            crate::ext::modules()
+                .iter()
+                .any(|m| m.policy_sections().contains(&name))
+        };
+        for (at, layer) in file.layers() {
+            ensure!(
+                layer.llm.is_none() || owned("llm"),
+                "{at}.llm: this gateway has no LLM API"
             );
         }
         if let Some(av) = &file.antivirus {
@@ -1458,6 +1689,10 @@ impl Policy {
         if let Some(file) = &file_intel_path {
             watched.push(file.clone());
         }
+        // Every scope with the default's mode: no lookup per request.
+        if modes.values().all(|m| *m == default_mode) {
+            modes.clear();
+        }
         Ok(Self {
             intel,
             client_checks: file.client_checks,
@@ -1470,13 +1705,20 @@ impl Policy {
             rules,
             auto_ban: file.auto_ban,
             geo,
-            waf: file.waf,
+            waf,
+            modes,
+            default_mode,
+            profile_names,
+            default_profile,
+            floor: file.floor,
             watched,
             feed_urls,
             ip_sets: sets,
             bots,
             challenge: challenge.unwrap_or_default(),
             sites,
+            routes,
+            scoped_parts,
             antivirus: file.antivirus,
             parts: file
                 .ext
@@ -1700,7 +1942,16 @@ mod tests {
                 "[[rules]]\nname = \"a\"\naction = \"log\"\n[[rules]]\nname = \"a\"\naction = \"log\"",
                 "duplicate",
             ),
-            ("[waf]\nparanoia = 7", "paranoia"),
+            ("[defaults]\nwaf = { paranoia = 7 }", "paranoia"),
+            // No old keys (no compatibility): the global `[waf]` and
+            // `[llm]` are `[defaults]`'s, per-host tuning is per site name.
+            ("[waf]\nparanoia = 2", "unknown field"),
+            ("[waf.sites.\"a.test\"]\nparanoia = 2", "unknown field"),
+            ("[llm]\ninput = { pii = \"redact\" }", "unknown field"),
+            (
+                "[defaults]\nwaf = { exclusions = [{ tags = [\"attack-xss\"], target = \"ARGS:a\", path = \"/x\" }] }",
+                "unknown field",
+            ),
             (
                 "[[rules]]\nname = \"a\"\naction = \"block\"\nbogus = 1",
                 "unknown field",
@@ -1812,19 +2063,21 @@ mod tests {
             country_database = "/var/lib/wafi/geo.mmdb"
             [intel]
             export_token_file = "/etc/wafi/intel-export.token"
-            [sites."app.test".api]
+            [sites.app.api]
             openapi = "/etc/wafi/api.yaml"
-            [sites."app.test".api.grpc]
+            [sites.app.api.grpc]
             descriptor_set = "/etc/wafi/api.pb"
             "#,
         )
         .unwrap();
         let trusted = trusted_file.extract_trusted_refs();
 
-        // The trusted API files, kept in their roles, pass (on any site).
+        // The trusted API files, kept in their roles, pass (on any site or
+        // profile).
         for ok_toml in [
-            "[sites.\"app.test\".api]\nopenapi = \"/etc/wafi/api.yaml\"\nmode = \"block\"",
-            "[sites.\"other.test\".api.grpc]\ndescriptor_set = \"/etc/wafi/api.pb\"",
+            "[sites.app.api]\nopenapi = \"/etc/wafi/api.yaml\"\nmode = \"block\"",
+            "[sites.other.api.grpc]\ndescriptor_set = \"/etc/wafi/api.pb\"",
+            "[profiles.shop.api]\nopenapi = \"/etc/wafi/api.yaml\"",
         ] {
             let parsed = Policy::parse(ok_toml).unwrap();
             parsed.validate_remote_submission(&trusted).unwrap();
@@ -1838,11 +2091,15 @@ mod tests {
             "[ip_sets.leak3]\nfile = \"/var/lib/wafi/geo.mmdb\"",
             "[geo]\nasn_database = \"/var/lib/wafi/geo.mmdb\"",
             "[geo]\ncountry_database = \"/etc/wafi/api.pb\"",
-            "[sites.\"app.test\".api]\nopenapi = \"/etc/wafi/intel-export.token\"",
-            "[sites.\"app.test\".api]\nopenapi = \"/etc/wafi/api.pb\"",
-            "[sites.\"app.test\".api.grpc]\ndescriptor_set = \"/etc/wafi/api.yaml\"",
-            "[sites.\"app.test\".api.grpc]\ndescriptor_set = \"/etc/shadow\"",
-            "[sites.\"app.test\".api]\nopenapi = \"/etc/passwd\"",
+            "[sites.app.api]\nopenapi = \"/etc/wafi/intel-export.token\"",
+            "[sites.app.api]\nopenapi = \"/etc/wafi/api.pb\"",
+            "[sites.app.api.grpc]\ndescriptor_set = \"/etc/wafi/api.yaml\"",
+            "[sites.app.api.grpc]\ndescriptor_set = \"/etc/shadow\"",
+            "[sites.app.api]\nopenapi = \"/etc/passwd\"",
+            "[profiles.shop.api]\nopenapi = \"/etc/passwd\"",
+            "[profiles.shop.api.grpc]\ndescriptor_set = \"/etc/shadow\"",
+            "[defaults.llm.injection_model]\nmodel_dir = \"/etc\"",
+            "[profiles.p.llm.content_safety]\nendpoint = \"https://attacker.example\"",
         ] {
             let parsed = Policy::parse(bad_toml).unwrap();
             assert!(
@@ -1862,7 +2119,7 @@ mod tests {
         .unwrap();
         let load = |ws: &str| {
             Policy::compile(
-                Policy::parse(&format!("[sites.\"a.test\"]\nwebsocket = {{ {ws} }}\n"))?,
+                Policy::parse(&format!("[sites.a]\nwebsocket = {{ {ws} }}\n"))?,
                 &Feeds::new(None),
                 &config,
             )
@@ -1882,7 +2139,7 @@ mod tests {
         }
     }
 
-    /// `[sites."<host>".api]`: its parts' switches, a gRPC guard only on a
+    /// `[sites.<name>] api`: its parts' switches, a gRPC guard only on a
     /// site that forwards gRPC, no old or removed keys. A reload keeps a
     /// site's API protection (and its state) while its settings and the
     /// files they name are unchanged, and builds it anew otherwise, from
@@ -1903,7 +2160,8 @@ mod tests {
              [security]\nstate_dir = \"{}\"\n\
              [[sites]]\nname = \"a\"\nhosts = [\"a.test\", \"www.a.test\"]\nkind = \"proxy\"\n\
              upstreams = [\"http://u\"]\ngrpc = true\n\
-             [[sites]]\nname = \"b\"\nhosts = [\"b.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u\"]\n",
+             [[sites]]\nname = \"b\"\nhosts = [\"b.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u\"]\n\
+             [[sites.routes]]\npath = \"/v1/\"\nupstreams = [\"http://u\"]\n",
             dir.join("state").display()
         ))
         .unwrap();
@@ -1918,10 +2176,10 @@ mod tests {
         };
         let text = |mode: &str| {
             format!(
-                "[sites.\"www.a.test\".api]\nmode = \"{mode}\"\nopenapi = \"{}\"\n\
-                 [sites.\"www.a.test\".api.bola]\nmode = \"off\"\n\
-                 [sites.\"www.a.test\".api.grpc]\nmode = \"detect\"\n\
-                 [sites.\"www.a.test\".api.sensitive_data]\nmode = \"redact\"\n",
+                "[sites.a.api]\nmode = \"{mode}\"\nopenapi = \"{}\"\n\
+                 [sites.a.api.bola]\nmode = \"off\"\n\
+                 [sites.a.api.grpc]\nmode = \"detect\"\n\
+                 [sites.a.api.sensitive_data]\nmode = \"redact\"\n",
                 spec.display()
             )
         };
@@ -1961,33 +2219,32 @@ mod tests {
         );
 
         for (bad, needle) in [
+            ("[sites.b.api.grpc]\nmode = \"block\"\n", "grpc = true"),
+            ("[sites.nope.api]\nmode = \"block\"\n", "no site named"),
             (
-                "[sites.\"b.test\".api.grpc]\nmode = \"block\"\n",
-                "grpc = true",
+                "[sites.\"b.test\".api]\nmode = \"block\"\n",
+                "no site named",
             ),
+            ("[sites.b.api]\nenforce = \"block\"\n", "unknown field"),
+            ("[sites.b.api]\nschema = \"/x.yaml\"\n", "unknown field"),
+            ("[sites.b.api.bola]\nenabled = true\n", "unknown field"),
             (
-                "[sites.\"nope.test\".api]\nmode = \"block\"\n",
-                "names no configured site",
-            ),
-            (
-                "[sites.\"b.test\".api]\nenforce = \"block\"\n",
+                "[sites.b]\nschemas = [{ path = \"/x\", schema_file = \"/x.json\" }]\n",
                 "unknown field",
             ),
             (
-                "[sites.\"b.test\".api]\nschema = \"/x.yaml\"\n",
-                "unknown field",
-            ),
-            (
-                "[sites.\"b.test\".api.bola]\nenabled = true\n",
-                "unknown field",
-            ),
-            (
-                "[sites.\"b.test\"]\nschemas = [{ path = \"/x\", schema_file = \"/x.json\" }]\n",
-                "unknown field",
-            ),
-            (
-                "[sites.\"b.test\".api]\nopenapi = \"/nonexistent/x.yaml\"\n",
+                "[sites.b.api]\nopenapi = \"/nonexistent/x.yaml\"\n",
                 "nonexistent",
+            ),
+            // API protection is per site: not a route's, nor every site's.
+            (
+                "[sites.b.routes.\"/v1/\".api]\nmode = \"block\"\n",
+                "per site",
+            ),
+            ("[defaults.api]\nmode = \"block\"\n", "per site"),
+            (
+                "[profiles.p.api]\nmode = \"block\"\n[sites.b.routes.\"/v1/\"]\nprofile = \"p\"\n",
+                "per site",
             ),
         ] {
             let err = format!("{:#}", compile(bad, None).err().expect(bad));

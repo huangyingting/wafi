@@ -1286,7 +1286,7 @@ async fn start_api(mode: &str) -> Edge2 {
     std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
     let mut edge = Edge2::start(&format!(
         "[reputation.signals]\napi_violation = 3\n\n\
-         [sites.\"app.test\".api]\ndiscover = true\nopenapi = \"{}\"\n\
+         [sites.app.api]\ndiscover = true\nopenapi = \"{}\"\n\
          mode = \"{mode}\"\nmax_endpoints = 100\n",
         dir.join("shop.yaml").display()
     ))
@@ -1447,7 +1447,7 @@ async fn api_inventory(edge: &Edge2) -> Vec<String> {
         .collect()
 }
 
-/// API protection is the security policy's (`[sites."<host>".api]`) and
+/// API protection is the security policy's (`[sites.<name>] api`) and
 /// is hot-reloaded with it. A policy published over the admin API that
 /// keeps a site's `api` keeps its state (the inventory, runtime contract
 /// edits); one that changes it builds it anew, from the contract edits
@@ -1462,7 +1462,7 @@ async fn api_protection_is_hot_reloaded_with_the_policy() {
     std::fs::write(dir.join("other.yaml"), SHOP_API).unwrap();
     let api = |mode: &str, extra: &str| {
         format!(
-            "[sites.\"app.test\".api]\ndiscover = true\nopenapi = \"{}\"\nmode = \"{mode}\"\n{extra}",
+            "[sites.app.api]\ndiscover = true\nopenapi = \"{}\"\nmode = \"{mode}\"\n{extra}",
             dir.join("shop.yaml").display()
         )
     };
@@ -1517,11 +1517,11 @@ async fn api_protection_is_hot_reloaded_with_the_policy() {
     // New files are the host's to name, not the admin API's.
     for (text, key) in [
         (
-            format!("[sites.\"app.test\".api]\nopenapi = \"{other}\"\n"),
+            format!("[sites.app.api]\nopenapi = \"{other}\"\n"),
             "api.openapi",
         ),
         (
-            format!("[sites.\"app.test\".api.grpc]\ndescriptor_set = \"{descriptors}\"\n"),
+            format!("[sites.app.api.grpc]\ndescriptor_set = \"{descriptors}\"\n"),
             "api.grpc.descriptor_set",
         ),
     ] {
@@ -1551,9 +1551,9 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
 
     let mut edge = Edge2::start(&format!(
         "[reputation.signals]\napi_violation = 3\nbola_suspect = 8\n\n\
-         [sites.\"app.test\".api]\ndiscover = true\nopenapi = \"{}\"\n\
+         [sites.app.api]\ndiscover = true\nopenapi = \"{}\"\n\
          mode = \"detect\"\nmax_endpoints = 100\n\
-         [sites.\"app.test\".api.bola]\nmode = \"block\"\nwindow_secs = 300\n\
+         [sites.app.api.bola]\nmode = \"block\"\nwindow_secs = 300\n\
          distinct_ids = 20\nsequential_hits = 5\nadaptive_baseline = false\n",
         dir.join("shop.yaml").display()
     ))
@@ -1695,8 +1695,8 @@ paths:
     std::fs::write(dir.join("p0.yaml"), spec_yaml).unwrap();
 
     let mut edge = Edge2::start(&format!(
-        "[sites.\"app.test\".api]\ndiscover = true\nopenapi = \"{}\"\nmode = \"detect\"\n\
-         [sites.\"app.test\".api.policy]\nschema_drift = \"detect\"\n\
+        "[sites.app.api]\ndiscover = true\nopenapi = \"{}\"\nmode = \"detect\"\n\
+         [sites.app.api.policy]\nschema_drift = \"detect\"\n\
          read_only_mass_assignment = \"block\"\nparam_location_conflict = \"block\"\n",
         dir.join("p0.yaml").display()
     ))
@@ -1764,8 +1764,8 @@ async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
     // 1. Redact mode.
     let sensitive = |mode: &str| {
         format!(
-            "[sites.\"app.test\".api]\ndiscover = true\n\
-             [sites.\"app.test\".api.sensitive_data]\nsample = 1.0\nmax_bytes = 262144\n\
+            "[sites.app.api]\ndiscover = true\n\
+             [sites.app.api.sensitive_data]\nsample = 1.0\nmax_bytes = 262144\n\
              detectors = [\"default\"]\nmode = \"{mode}\"\n"
         )
     };
@@ -1820,22 +1820,24 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
     .unwrap();
     let probe_path = probe.path().to_path_buf();
     let policy = r#"
-[sites."app.test".api.graphql]
+[sites.app.api.graphql]
 paths = ["/graphql"]
 mode = "block"
 max_depth = 3
 max_aliases = 2
 block_introspection = true
 
-[sites."app.test".api.grpc]
+[sites.app.api.grpc]
 mode = "block"
 deny_methods = ["acme.v1.Admin/*"]
+
+[defaults]
+waf = { mode = "block" }
 "#;
     let edge = Edge2::start_with(policy, |config| {
         // The guards' values reach the WAF (GQL_ARGS, GQL_VARS,
         // GRPC_FIELDS), which the canonical semantic rules inspect.
         config.waf = Some(wafi_core::waf::WafConfig {
-            mode: wafi_core::waf::Mode::Block,
             crs: None,
             semantic: true,
             before_crs: Vec::new(),
@@ -2107,7 +2109,6 @@ fn repo(path: &str) -> PathBuf {
 async fn false_positives_become_exclusions() {
     let edge = Edge2::start_with("", |config| {
         config.waf = Some(wafi_core::waf::WafConfig {
-            mode: wafi_core::waf::Mode::Detect,
             crs: Some(repo("third_party/coreruleset")),
             semantic: false,
             before_crs: Vec::new(),
@@ -2156,10 +2157,7 @@ async fn false_positives_become_exclusions() {
         .expect("an exclusion for ARGS:q")
         .clone();
     let toml = suggestion["toml"].as_str().unwrap();
-    assert!(
-        toml.starts_with("[[waf.sites.\"app\".exclusions]]"),
-        "{toml}"
-    );
+    assert!(toml.starts_with("[[sites.app.waf.exclusions]]"), "{toml}");
 
     // Published, the hits stop.
     let (status, published) = publish(&edge, "?comment=false%20positive", toml).await;
@@ -2194,9 +2192,8 @@ async fn put_patch(edge: &Edge2, patch: Value) -> (u16, Value) {
 
 #[tokio::test]
 async fn virtual_patches_detect_then_block() {
-    let edge = Edge2::start_with("", |config| {
+    let edge = Edge2::start_with("[defaults]\nwaf = { mode = \"block\" }\n", |config| {
         config.waf = Some(wafi_core::waf::WafConfig {
-            mode: wafi_core::waf::Mode::Block,
             crs: Some(repo("third_party/coreruleset")),
             semantic: false,
             before_crs: Vec::new(),

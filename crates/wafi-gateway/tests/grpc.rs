@@ -228,7 +228,7 @@ async fn gateway(sites: &str, up: SocketAddr) -> Gw {
 }
 
 /// [`gateway`] with more WAF rule files (`, "<path>"...`) after CRS.
-/// `policy`: added to the security policy (its `[sites."<host>"]`).
+/// `policy`: added to the security policy (its `[sites.<name>]`).
 async fn gateway_with(sites: &str, policy: &str, up: SocketAddr, semantic: bool) -> Gw {
     wafi_gateway::install();
     let dir = wafi_common::scratch::Scratch::dir("wafi-grpc");
@@ -236,7 +236,7 @@ async fn gateway_with(sites: &str, policy: &str, up: SocketAddr, semantic: bool)
     std::fs::write(
         dir.join("policy.toml"),
         format!(
-            "[[rules]]\nname = \"no-admin\"\naction = \"block\"\nwhen = {{ path = [\"/test.Echo/Admin\"] }}\n{policy}"
+            "[[rules]]\nname = \"no-admin\"\naction = \"block\"\nwhen = {{ path = [\"/test.Echo/Admin\"] }}\n{policy}\n[defaults]\nwaf = {{ mode = \"block\" }}\n"
         ),
     )
     .unwrap();
@@ -248,7 +248,6 @@ keys_file = "/unused"
 max_body_bytes = 4096
 
 [waf]
-mode = "block"
 crs = "{crs}"
 semantic = {semantic}
 
@@ -757,7 +756,7 @@ upstreams = ["http://{up}"]
 grpc = true
 "#,
         r#"
-[sites."grpc.test".api.grpc]
+[sites.grpc.api.grpc]
 mode = "block"
 deny_methods = ["test.Echo/Fail"]
 "#,

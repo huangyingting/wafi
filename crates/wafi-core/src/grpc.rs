@@ -5,7 +5,7 @@
 //!
 //! The edge guard checks a gRPC request as any other: bans, policy rules,
 //! authentication, the WAF on its headers. Its messages are binary
-//! (protobuf): `[sites."<host>".api.grpc]`'s guard reads them and gives their text
+//! (protobuf): `[sites.<name>.api.grpc]`'s guard reads them and gives their text
 //! fields to the WAF (`api::protocols`); each is limited to the site's
 //! `max_body_bytes`.
 

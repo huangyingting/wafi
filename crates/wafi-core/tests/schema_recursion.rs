@@ -104,7 +104,7 @@ fn deep_schemas_compile_on_a_small_stack() {
     }
 }
 
-/// The same through an API contract (`[sites."<host>".api]`, the gateway's
+/// The same through an API contract (`[sites.<name>.api]`, the gateway's
 /// request-body schemas): recursive and cyclic component schemas of an
 /// OpenAPI description against bodies nested to the reader's limit and
 /// past it. Refused when compiled, or validated in bounded time and stack.

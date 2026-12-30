@@ -59,7 +59,10 @@ impl Gw {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("policy.toml"),
-            format!("[auto_ban]\nthreshold = {ban_after}\nwindow_secs = 60\nban_secs = 60\n"),
+            format!(
+                "[auto_ban]\nthreshold = {ban_after}\nwindow_secs = 60\nban_secs = 60\n\
+                 [defaults]\nwaf = {{ mode = \"block\" }}\n"
+            ),
         )
         .unwrap();
         let up = upstream().await;
@@ -71,7 +74,6 @@ trust_loopback_forwarded_for = true
 auth_lockout = {{ max_failures = {lockout_after}, window_secs = 60, block_secs = 60 }}
 
 [waf]
-mode = "block"
 crs = "{crs}"
 semantic = false
 

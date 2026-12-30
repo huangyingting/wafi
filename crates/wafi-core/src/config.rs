@@ -11,8 +11,6 @@ use serde::Deserialize;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
-use crate::mode::Mode;
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -150,8 +148,6 @@ pub struct Site {
     /// Proxy and static sites: path-prefix routes (longest prefix wins).
     #[serde(default)]
     pub routes: Vec<SiteRoute>,
-    /// Overrides the global WAF mode for this site.
-    pub waf: Option<Mode>,
     /// Overrides the global body limit for this site.
     pub max_body_bytes: Option<usize>,
     /// Static sites: the directory served (and for paths without a more
@@ -170,7 +166,7 @@ pub struct Site {
     pub health_check: Option<HealthCheck>,
     /// Proxy sites: forward gRPC (HTTP/2 to upstreams, streaming both
     /// ways, trailers). Messages are read only by the security policy's
-    /// `[sites."<host>".api.grpc]` guard, which gives their text fields to
+    /// `[sites.<name>.api.grpc]` guard, which gives their text fields to
     /// the WAF; each is limited to `max_body_bytes`.
     #[serde(default)]
     pub grpc: bool,
@@ -1874,16 +1870,6 @@ impl Config {
                 .with_context(|| format!("site {}", site.name))?;
         }
         ensure!(default_sites <= 1, "only one site may omit hosts");
-        // The rules are loaded only with [waf] mode on: a site cannot turn
-        // on what is not loaded.
-        if self.waf.as_ref().is_none_or(|w| w.mode == Mode::Off) {
-            ensure!(
-                self.sites
-                    .iter()
-                    .all(|s| matches!(s.waf, None | Some(Mode::Off))),
-                "a site enables the WAF but [waf] is absent or its mode is off"
-            );
-        }
 
         crate::security::ClientIp::from_config(self)?;
         if let Some(redis) = &self.security.redis {
@@ -2692,9 +2678,9 @@ fn with_input(mut e: toml::de::Error, text: &str) -> anyhow::Error {
 mod tests {
     use super::*;
 
-    /// The integrated settings parse as documented, and what cannot work is
-    /// refused at load: a site turning on a WAF that is off. API protection
-    /// is the security policy's (`[sites."<host>".api]`), not a site's here.
+    /// The integrated settings parse as documented. What protects a site
+    /// (the WAF's mode, API protection) is the security policy's
+    /// (`[sites.<name>]`, #175), not a site's here: the old keys are refused.
     #[test]
     fn waf_switches() {
         let parse = |text: &str| -> Result<Config, String> {
@@ -2704,26 +2690,19 @@ mod tests {
             Ok(config)
         };
         let config = parse(
-            "[waf]\nmode = \"block\"\nsemantic = false\n\
+            "[waf]\nsemantic = false\n\
              [[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n\
              grpc = true\nmax_body_bytes = 4194304\n",
         )
         .unwrap();
         let waf = config.waf.as_ref().unwrap();
-        assert_eq!(
-            (waf.mode, waf.semantic, waf.crs.is_none()),
-            (Mode::Block, false, true)
-        );
+        assert_eq!((waf.semantic, waf.crs.is_none()), (false, true));
         assert_eq!(config.largest_body_limit(), 4 << 20);
-        let err = parse(
-            "[waf]\nmode = \"off\"\n[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\n\
-             upstreams = [\"http://127.0.0.1:1\"]\nwaf = \"block\"\n",
-        )
-        .unwrap_err();
-        assert!(err.contains("mode is off"), "{err}");
         // No old names (no compatibility), and no `[sites.api]` here.
         for old in [
             "[waf]\nrules = []\nenforce = \"block\"\n",
+            "[waf]\nmode = \"block\"\n",
+            "[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\nwaf = \"block\"\n",
             "[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n[sites.api]\nmode = \"block\"\n",
             "[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\ngrpc = true\n[sites.api.grpc]\nmode = \"block\"\n",
         ] {

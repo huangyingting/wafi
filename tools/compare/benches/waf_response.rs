@@ -36,7 +36,6 @@ fn waf() -> Waf {
     .unwrap();
     let waf = Waf::load(
         &WafConfig {
-            mode: Mode::Block,
             crs: Some(crs.into()),
             semantic: false,
             before_crs: Vec::new(),
@@ -45,7 +44,6 @@ fn waf() -> Waf {
         1 << 20,
         "",
     )
-    .unwrap()
     .unwrap();
     waf
 }

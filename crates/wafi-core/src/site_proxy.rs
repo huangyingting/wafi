@@ -1797,7 +1797,7 @@ pub(crate) async fn handle_fast(
                 .inc();
             return shed_503(5, "gateway under memory pressure");
         }
-        let can_fast = policy.sites.is_empty()
+        let can_fast = !policy.inspects_any()
             && app.config.circuit.is_simple()
             && !site.forward_client_cert
             && site.origin_auth.is_none()
@@ -2087,10 +2087,13 @@ async fn handle_inner(
         return shed_503(5, "gateway under memory pressure");
     }
     let waf = app.waf();
+    let policy = policy.unwrap_or_else(|| app.security.policy.load_full());
+    // The scope the router resolved: its profile's WAF mode, inspection.
+    let scope = req.extensions().get::<ScopeKey>().cloned();
     let mode = if ctx.skip_waf {
         Mode::Off
     } else {
-        site.waf_mode(waf.as_ref().map(|w| w.mode))
+        policy.waf_mode(scope.as_ref())
     };
     if let Some(files) = &route.files {
         if req
@@ -2112,7 +2115,6 @@ async fn handle_inner(
         }
         return Box::pin(serve_files(&app, &site, files, &route.prefix, req, log)).await;
     }
-    let policy = policy.unwrap_or_else(|| app.security.policy.load_full());
     let api = policy.api(&site.name).cloned();
     if crate::grpc::is_grpc(req.headers()) {
         if !site.grpc {
@@ -2150,10 +2152,10 @@ async fn handle_inner(
         ))
         .await;
     }
-    let inspection = if policy.sites.is_empty() {
-        None
+    let inspection = if policy.inspects_any() {
+        scope.as_ref().and_then(|s| policy.inspection(s)).cloned()
     } else {
-        policy.sites.get(&site.name).cloned()
+        None
     };
     if is_websocket(&req) {
         crate::edge_guard::ensure_request_id(&mut ctx);
@@ -2186,10 +2188,10 @@ async fn handle_inner(
             req = Request::from_parts(parts, body);
         }
         let inspect = inspection.as_ref().and_then(|i| i.websocket).map(|rules| {
+            let mode = policy.waf_mode(scope.as_ref());
             let waf = app
                 .waf()
-                .filter(|w| rules.waf && !ctx.skip_waf && site.waf_mode(Some(w.mode)) != Mode::Off);
-            let mode = site.waf_mode(waf.as_ref().map(|w| w.mode));
+                .filter(|_| rules.waf && !ctx.skip_waf && mode != Mode::Off);
             MessageInspection { rules, waf, mode }
         });
         let host = ctx.host.clone();
@@ -3280,6 +3282,7 @@ async fn body_phase(
 ) -> Option<(String, crate::security::Denial)> {
     let uri = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     let waf_req_headers = crate::waf::wire_headers(&parts.headers, &parts.extensions);
+    let scope = parts.extensions.get::<ScopeKey>();
     let head = RequestHead {
         method: parts.method.as_str(),
         uri,
@@ -3287,7 +3290,7 @@ async fn body_phase(
         headers: waf_req_headers,
         authority: parts.uri.authority().map(|a| a.as_str()),
         peer: SocketAddr::new(ctx.ip, peer.port()),
-        scope: parts.extensions.get::<ScopeKey>(),
+        scope,
     };
     let pending = parts.extensions.get::<crate::waf::PendingHead>();
     let verdict = match waf
@@ -3300,7 +3303,7 @@ async fn body_phase(
     let (tag, denial) = crate::edge_guard::waf_verdict(
         app,
         ctx,
-        mode,
+        (mode, scope),
         &verdict,
         (parts.method.as_str(), &parts.uri, waf_req_headers),
         "waf",
@@ -4725,7 +4728,7 @@ async fn inspect_response(
         let (_, denial) = crate::edge_guard::waf_verdict(
             app,
             ctx,
-            mode,
+            (mode, head.scope),
             &verdict,
             (head.method, uri, head.headers),
             "waf_response",
@@ -5704,12 +5707,15 @@ where
                     continue;
                 };
                 if let Some((code, reason, verdict)) = violation {
-                    let blocking = verdict.is_none() || inspect.mode == Mode::Block;
+                    // A verdict of capabilities in `detect` only is
+                    // recorded, never refused.
+                    let mode = match &verdict {
+                        Some(v) if v.detect_only => inspect.mode.min(Mode::Detect),
+                        _ => inspect.mode,
+                    };
+                    let blocking = verdict.is_none() || mode == Mode::Block;
                     if let Some(verdict) = &verdict {
-                        app.metrics
-                            .waf
-                            .with_label_values(&[inspect.mode.as_str()])
-                            .inc();
+                        app.metrics.waf.with_label_values(&[mode.as_str()]).inc();
                         for rule in &verdict.rules {
                             app.metrics
                                 .waf_rules
@@ -5808,7 +5814,6 @@ mod tests {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let waf = crate::waf::Waf::load(
             &crate::waf::WafConfig {
-                mode: Mode::Block,
                 crs: Some(root.join("third_party/coreruleset")),
                 semantic: false,
                 before_crs: Vec::new(),
@@ -5817,7 +5822,6 @@ mod tests {
             1 << 20,
             "",
         )
-        .unwrap()
         .unwrap();
         MessageInspection {
             rules: crate::security::policy::WebSocketInspection {
@@ -6580,7 +6584,6 @@ mod ws_relay_tests {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let waf = crate::waf::Waf::load(
             &crate::waf::WafConfig {
-                mode: Mode::Block,
                 crs: Some(root.join("third_party/coreruleset")),
                 semantic: false,
                 before_crs: Vec::new(),
@@ -6589,7 +6592,6 @@ mod ws_relay_tests {
             1 << 20,
             "",
         )
-        .unwrap()
         .unwrap();
         let mut inspect = inspection(true);
         inspect.rules.waf = true;
@@ -6717,7 +6719,6 @@ mod ws_relay_tests {
         Arc::clone(CRS.get_or_init(|| {
             let waf = crate::waf::Waf::load(
                 &crate::waf::WafConfig {
-                    mode: Mode::Block,
                     crs: Some(root.join("third_party/coreruleset")),
                     semantic: false,
                     before_crs: Vec::new(),
@@ -6726,7 +6727,6 @@ mod ws_relay_tests {
                 1 << 20,
                 "",
             )
-            .unwrap()
             .unwrap();
             Arc::new(waf)
         }))

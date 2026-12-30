@@ -802,7 +802,7 @@ fn site_api(gw: &Gateway, name: &str) -> Result<Arc<crate::api::SiteApi>, Respon
 }
 
 /// Reconciled four-state API inventory (`documented_active`, `drifted`,
-/// `shadow`, `zombie`) plus BOLA tracker summary (`[sites."<host>".api]`).
+/// `shadow`, `zombie`) plus BOLA tracker summary (`[sites.<name>.api]`).
 pub async fn api_inventory(
     State(gw): State<Arc<Gateway>>,
     wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,

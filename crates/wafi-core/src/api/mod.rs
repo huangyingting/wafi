@@ -1,4 +1,4 @@
-//! Unified Contract-Driven API Security Engine (`[sites."<host>".api]`, Issues #57,
+//! Unified Contract-Driven API Security Engine (`[sites.<name>.api]`, Issues #57,
 //! #82, #141, #149, #169; see `docs/api-security-contract.md`).
 //!
 //! Compiles an OpenAPI 3.x specification (or a traffic-learned draft from
@@ -164,21 +164,21 @@ pub struct ApiConfig {
     /// Fine-grained per-deviation enforcement overrides (`ignore | detect | block`).
     #[serde(default)]
     pub policy: BTreeMap<DeviationKind, Mode>,
-    /// Inline custom API endpoints (`[[sites."<host>".api.endpoints]]`) merged into the
+    /// Inline custom API endpoints (`[[sites.<name>.api.endpoints]]`) merged into the
     /// site's OpenAPI contract (works standalone or alongside `schema`).
     #[serde(default)]
     pub endpoints: Vec<CustomEndpointSpec>,
-    /// Contract-native BOLA / Provenance / Sequence tracker (`[sites."<host>".api.bola]`).
+    /// Contract-native BOLA / Provenance / Sequence tracker (`[sites.<name>.api.bola]`).
     #[serde(default)]
     pub bola: Option<BolaConfig>,
     /// JSON response sensitive-data (PII/secrets) scanning & excessive data
-    /// exposure detection (`[sites."<host>".api.sensitive_data]`, Issue #82).
+    /// exposure detection (`[sites.<name>.api.sensitive_data]`, Issue #82).
     #[serde(default)]
     pub sensitive_data: Option<SensitiveDataConfig>,
-    /// GraphQL deep protocol protection (`[sites."<host>".api.graphql]`, Issue #151).
+    /// GraphQL deep protocol protection (`[sites.<name>.api.graphql]`, Issue #151).
     #[serde(default)]
     pub graphql: Option<GraphQlSiteConfig>,
-    /// gRPC / Protobuf deep protocol protection (`[sites."<host>".api.grpc]`, Issue #151).
+    /// gRPC / Protobuf deep protocol protection (`[sites.<name>.api.grpc]`, Issue #151).
     #[serde(default)]
     pub grpc: Option<GrpcSiteConfig>,
 }
@@ -247,7 +247,7 @@ impl Default for ApiConfig {
     }
 }
 
-/// Custom parameter definition for inline `[[sites."<host>".api.endpoints]]` or runtime
+/// Custom parameter definition for inline `[[sites.<name>.api.endpoints]]` or runtime
 /// `POST /admin/v1/api/endpoints`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -462,7 +462,7 @@ impl CustomEndpointSpec {
 
 impl ApiConfig {
     /// Effective action for a given [`DeviationKind`], honoring explicit
-    /// `[sites."<host>".api.policy]` overrides before falling back to site defaults.
+    /// `[sites.<name>.api.policy]` overrides before falling back to site defaults.
     pub fn action_for(&self, kind: DeviationKind) -> Mode {
         if let Some(&override_act) = self.policy.get(&kind) {
             return override_act;

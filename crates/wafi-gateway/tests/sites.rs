@@ -113,7 +113,6 @@ fn repo(path: &str) -> PathBuf {
 
 fn waf() -> WafConfig {
     WafConfig {
-        mode: Mode::Block,
         crs: Some(repo("third_party/coreruleset")),
         semantic: false,
         before_crs: Vec::new(),
@@ -121,22 +120,35 @@ fn waf() -> WafConfig {
     }
 }
 
-fn proxy_site(
-    host: &str,
-    upstreams: Vec<String>,
-    routes: Vec<SiteRoute>,
-    waf: Option<Mode>,
-) -> Site {
+/// A proxy site named after its host's first label.
+fn proxy_site(host: &str, upstreams: Vec<String>, routes: Vec<SiteRoute>) -> Site {
     Site {
         name: host.split('.').next().unwrap_or_default().into(),
         hosts: vec![host.into()],
         kind: SiteKind::proxy(),
         upstreams,
         routes,
-        waf,
         max_body_bytes: Some(4096),
         ..Default::default()
     }
+}
+
+/// `config` with a security policy giving its sites their WAF modes (the
+/// policy's, #175).
+fn with_modes(mut config: Config, modes: &[(&str, Mode)]) -> Config {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-sites-policy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut policy = String::from("[floor]\nmode = \"off\"\n");
+    for (site, mode) in modes {
+        policy.push_str(&format!(
+            "[sites.{site}]\nwaf = {{ mode = \"{}\" }}\n",
+            mode.as_str()
+        ));
+    }
+    let path = dir.join("policy.toml");
+    std::fs::write(&path, policy).unwrap();
+    config.security.policy_file = Some(path);
+    config
 }
 
 async fn gateway(config: Config) -> SocketAddr {
@@ -162,11 +174,10 @@ async fn dispatches_by_host() {
                 kind: SiteKind::new("llm"),
                 upstreams: vec![],
                 routes: vec![],
-                waf: None,
                 max_body_bytes: None,
                 ..Default::default()
             },
-            proxy_site("app.test", vec![format!("http://{up}")], vec![], None),
+            proxy_site("app.test", vec![format!("http://{up}")], vec![]),
         ],
         ..Config::default()
     })
@@ -202,12 +213,7 @@ async fn dispatches_by_host() {
 async fn proxies_requests_faithfully() {
     let up = upstream("app").await;
     let gw = gateway(Config {
-        sites: vec![proxy_site(
-            "app.test",
-            vec![format!("http://{up}")],
-            vec![],
-            None,
-        )],
+        sites: vec![proxy_site("app.test", vec![format!("http://{up}")], vec![])],
         ..Config::default()
     })
     .await;
@@ -290,7 +296,6 @@ async fn routes_by_path_and_fails_over() {
                 upstreams: vec![format!("http://{dead}"), format!("http://{api}")],
                 ..Default::default()
             }],
-            None,
         )],
         ..Config::default()
     })
@@ -348,7 +353,6 @@ async fn strips_route_prefixes_when_asked() {
                     ..Default::default()
                 },
             ],
-            None,
         )],
         ..Config::default()
     })
@@ -406,30 +410,22 @@ async fn strips_route_prefixes_when_asked() {
 #[tokio::test]
 async fn enforces_body_limit_and_site_waf() {
     let up = upstream("app").await;
-    let gw = gateway(Config {
-        waf: Some(waf()),
-        sites: vec![
-            proxy_site(
-                "block.test",
-                vec![format!("http://{up}")],
-                vec![],
-                Some(Mode::Block),
-            ),
-            proxy_site(
-                "detect.test",
-                vec![format!("http://{up}")],
-                vec![],
-                Some(Mode::Detect),
-            ),
-            proxy_site(
-                "off.test",
-                vec![format!("http://{up}")],
-                vec![],
-                Some(Mode::Off),
-            ),
+    let gw = gateway(with_modes(
+        Config {
+            waf: Some(waf()),
+            sites: vec![
+                proxy_site("block.test", vec![format!("http://{up}")], vec![]),
+                proxy_site("detect.test", vec![format!("http://{up}")], vec![]),
+                proxy_site("off.test", vec![format!("http://{up}")], vec![]),
+            ],
+            ..Config::default()
+        },
+        &[
+            ("block", Mode::Block),
+            ("detect", Mode::Detect),
+            ("off", Mode::Off),
         ],
-        ..Config::default()
-    })
+    ))
     .await;
     let c = client();
     let attack = json!({"q": "1' UNION SELECT password FROM users--"});
@@ -488,22 +484,23 @@ async fn waf_sees_the_connection_header_the_client_sent() {
          SecRule TX:score \"@eq 1\" \"\"\n",
     )
     .unwrap();
-    let gw = gateway(Config {
-        waf: Some(WafConfig {
-            mode: Mode::Block,
-            crs: None,
-            semantic: false,
-            before_crs: Vec::new(),
-            rules: vec![rules],
-        }),
-        sites: vec![proxy_site(
-            "block.test",
-            vec![format!("http://{up}")],
-            vec![],
-            Some(Mode::Block),
-        )],
-        ..Config::default()
-    })
+    let gw = gateway(with_modes(
+        Config {
+            waf: Some(WafConfig {
+                crs: None,
+                semantic: false,
+                before_crs: Vec::new(),
+                rules: vec![rules],
+            }),
+            sites: vec![proxy_site(
+                "block.test",
+                vec![format!("http://{up}")],
+                vec![],
+            )],
+            ..Config::default()
+        },
+        &[("block", Mode::Block)],
+    ))
     .await;
     for (raw_req, label, want) in [
         (
@@ -575,12 +572,7 @@ async fn connection_header_cannot_strip_forwarded_client_ip_or_bypass_bans() {
 
     let up = upstream("app").await;
     let mut config = Config {
-        sites: vec![proxy_site(
-            "ban.test",
-            vec![format!("http://{up}")],
-            vec![],
-            None,
-        )],
+        sites: vec![proxy_site("ban.test", vec![format!("http://{up}")], vec![])],
         ..Config::default()
     };
     config.edge.trusted_proxies = vec!["127.0.0.1".into()];
@@ -617,28 +609,21 @@ async fn bodyless_requests_are_judged_once_on_the_fast_path() {
     // guard with the verdict, judged and charged against the client's budget
     // once.
     let up = upstream("app").await;
-    let gw = gateway(Config {
-        waf: Some(waf()),
-        edge: Edge {
-            requests_per_minute_per_ip: 8,
-            ..Edge::default()
+    let gw = gateway(with_modes(
+        Config {
+            waf: Some(waf()),
+            edge: Edge {
+                requests_per_minute_per_ip: 8,
+                ..Edge::default()
+            },
+            sites: vec![
+                proxy_site("block.test", vec![format!("http://{up}")], vec![]),
+                proxy_site("detect.test", vec![format!("http://{up}")], vec![]),
+            ],
+            ..Config::default()
         },
-        sites: vec![
-            proxy_site(
-                "block.test",
-                vec![format!("http://{up}")],
-                vec![],
-                Some(Mode::Block),
-            ),
-            proxy_site(
-                "detect.test",
-                vec![format!("http://{up}")],
-                vec![],
-                Some(Mode::Detect),
-            ),
-        ],
-        ..Config::default()
-    })
+        &[("block", Mode::Block), ("detect", Mode::Detect)],
+    ))
     .await;
     let c = client();
     let get = |host: &'static str, ua: &'static str| {
@@ -679,24 +664,21 @@ async fn a_decompression_bomb_is_refused_early() {
     let rules = dir.join("bodies.conf");
     std::fs::write(&rules, "SecRuleEngine On\nSecRequestBodyAccess On\n").unwrap();
     let waf = WafConfig {
-        mode: Mode::Block,
         crs: None,
         semantic: false,
         before_crs: Vec::new(),
         rules: vec![rules],
     };
-    let mut site = proxy_site(
-        "bomb.test",
-        vec![format!("http://{up}")],
-        vec![],
-        Some(Mode::Block),
-    );
+    let mut site = proxy_site("bomb.test", vec![format!("http://{up}")], vec![]);
     site.max_body_bytes = Some(16 << 20);
-    let gw = gateway(Config {
-        waf: Some(waf),
-        sites: vec![site],
-        ..Config::default()
-    })
+    let gw = gateway(with_modes(
+        Config {
+            waf: Some(waf),
+            sites: vec![site],
+            ..Config::default()
+        },
+        &[("bomb", Mode::Block)],
+    ))
     .await;
     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     e.write_all(b"a=").unwrap();
@@ -732,24 +714,17 @@ async fn compressed_bodies_are_inspected_decoded() {
     std::fs::write(&lift, "SecRuleRemoveById 920450\n").unwrap();
     let mut waf = waf();
     waf.rules.push(lift);
-    let gw = gateway(Config {
-        waf: Some(waf),
-        sites: vec![
-            proxy_site(
-                "block.test",
-                vec![format!("http://{up}")],
-                vec![],
-                Some(Mode::Block),
-            ),
-            proxy_site(
-                "off.test",
-                vec![format!("http://{up}")],
-                vec![],
-                Some(Mode::Off),
-            ),
-        ],
-        ..Config::default()
-    })
+    let gw = gateway(with_modes(
+        Config {
+            waf: Some(waf),
+            sites: vec![
+                proxy_site("block.test", vec![format!("http://{up}")], vec![]),
+                proxy_site("off.test", vec![format!("http://{up}")], vec![]),
+            ],
+            ..Config::default()
+        },
+        &[("block", Mode::Block), ("off", Mode::Off)],
+    ))
     .await;
     let gzip = |data: &[u8]| {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -800,12 +775,7 @@ async fn compressed_bodies_are_inspected_decoded() {
 async fn streams_responses_incrementally() {
     let up = upstream("app").await;
     let gw = gateway(Config {
-        sites: vec![proxy_site(
-            "app.test",
-            vec![format!("http://{up}")],
-            vec![],
-            None,
-        )],
+        sites: vec![proxy_site("app.test", vec![format!("http://{up}")], vec![])],
         ..Config::default()
     })
     .await;
@@ -834,12 +804,7 @@ async fn streams_responses_incrementally() {
 async fn proxies_websockets() {
     let up = upstream("app").await;
     let gw = gateway(Config {
-        sites: vec![proxy_site(
-            "app.test",
-            vec![format!("http://{up}")],
-            vec![],
-            None,
-        )],
+        sites: vec![proxy_site("app.test", vec![format!("http://{up}")], vec![])],
         ..Config::default()
     })
     .await;
@@ -890,14 +855,14 @@ async fn websocket_waf_sees_connection_nominated_headers_on_messages() {
     let policy = dir.join("policy.toml");
     std::fs::write(
         &policy,
-        "[sites.\"block.test\"]\n\
+        "[defaults]\nwaf = { mode = \"block\" }\n\
+         [sites.block]\n\
          websocket = { max_message_bytes = 1024, max_messages_per_minute = 5, allow_binary = false }\n",
     )
     .unwrap();
     let audit_log = dir.join("audit.jsonl");
     let gw = gateway(Config {
         waf: Some(WafConfig {
-            mode: Mode::Block,
             crs: None,
             semantic: false,
             before_crs: Vec::new(),
@@ -912,7 +877,6 @@ async fn websocket_waf_sees_connection_nominated_headers_on_messages() {
             "block.test",
             vec![format!("http://{up}")],
             vec![],
-            Some(Mode::Block),
         )],
         ..Config::default()
     })
@@ -1014,12 +978,7 @@ async fn http2_clients_keep_body_and_host_on_proxy_sites() {
     // forwarded and upstreams must still see the site's name.
     let up = upstream("app").await;
     let gw = gateway(Config {
-        sites: vec![proxy_site(
-            "app.test",
-            vec![format!("http://{up}")],
-            vec![],
-            None,
-        )],
+        sites: vec![proxy_site("app.test", vec![format!("http://{up}")], vec![])],
         ..Config::default()
     })
     .await;
@@ -1175,9 +1134,9 @@ async fn serves_static_files() {
 async fn compresses_responses_when_asked() {
     use std::io::Read;
     let up = upstream("app").await;
-    let mut compressed = proxy_site("zip.test", vec![format!("http://{up}")], vec![], None);
+    let mut compressed = proxy_site("zip.test", vec![format!("http://{up}")], vec![]);
     compressed.compress = true;
-    let plain = proxy_site("plain.test", vec![format!("http://{up}")], vec![], None);
+    let plain = proxy_site("plain.test", vec![format!("http://{up}")], vec![]);
     let gw = gateway(Config {
         sites: vec![compressed, plain],
         ..Config::default()
@@ -1256,7 +1215,6 @@ async fn health_checks_take_failing_upstreams_out() {
         "hc.test",
         vec![format!("http://{good}"), format!("http://{flaky}")],
         vec![],
-        None,
     );
     site.health_check = Some(
         toml::from_str("path = \"/health\"\ninterval_secs = 1\nfails = 1\npasses = 1\n").unwrap(),
@@ -1347,7 +1305,7 @@ async fn forward_auth_guards_sites() {
             exclude_paths: vec!["/public/".into()],
             timeout_ms: 2000,
         }),
-        ..proxy_site("app.test", vec![format!("http://{up}")], vec![], None)
+        ..proxy_site("app.test", vec![format!("http://{up}")], vec![])
     };
     let gw = gateway(Config {
         sites: vec![site(format!("http://{auth}/verify"))],
@@ -1472,14 +1430,8 @@ async fn rejects_forged_websocket_101_accept_and_framing() {
                 "bad-accept.test",
                 vec![format!("http://{bad_accept}")],
                 vec![],
-                None,
             ),
-            proxy_site(
-                "framed.test",
-                vec![format!("http://{framed_101}")],
-                vec![],
-                None,
-            ),
+            proxy_site("framed.test", vec![format!("http://{framed_101}")], vec![]),
         ],
         ..Config::default()
     })

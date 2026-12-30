@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use wafi_auth::keys::KeyStore;
 use wafi_core::config::{Config, Site, SiteKind};
 use wafi_core::public_router;
-use wafi_core::waf::{Mode, WafConfig};
+use wafi_core::waf::WafConfig;
 use wafi_gateway::{Settings, build};
 
 struct Counting;
@@ -226,7 +226,6 @@ fn main() {
     let up = upstream();
     let tls = matches!(mode.as_str(), "tls" | "tls-new" | "h2");
     let waf = (mode != "plain" && !tls).then(|| WafConfig {
-        mode: Mode::Block,
         crs: Some(repo("third_party/coreruleset")),
         semantic: false,
         before_crs: Vec::new(),
@@ -237,18 +236,22 @@ fn main() {
         hosts: vec![host.into()],
         kind: SiteKind::proxy(),
         upstreams: vec![format!("http://127.0.0.1:{up}")],
-        waf: Some(if mode == "plain" || tls {
-            Mode::Off
-        } else {
-            Mode::Block
-        }),
         ..Default::default()
     };
+    // The WAF blocking: the policy's.
+    let policy = wafi_common::scratch::Scratch::dir("alloc-policy");
+    std::fs::create_dir_all(&policy).unwrap();
+    std::fs::write(
+        policy.join("policy.toml"),
+        "[defaults]\nwaf = { mode = \"block\" }\n",
+    )
+    .unwrap();
     let mut config = Config {
         waf,
         sites: vec![site("shop.example")],
         ..Config::default()
     };
+    config.security.policy_file = Some(policy.join("policy.toml"));
     if mode == "waf-sites" {
         for host in [
             "app.example",

@@ -293,7 +293,8 @@ pub async fn completions(
     let ctx = context(&app, peer, &req);
     let ip = ctx.ip;
     // The WAF goes on with what the edge guard saw: the URI before a
-    // route's `strip_prefix`, and the route's scope.
+    // route's `strip_prefix`, and the route's scope (its WAF mode and
+    // preset, and its LLM protection).
     let request_uri = req
         .extensions()
         .get::<wafi_core::sites::RoutedUri>()
@@ -402,9 +403,10 @@ pub async fn completions(
         }
     };
     let waf = app.waf();
-    let mode = site
-        .as_ref()
-        .map_or(Mode::Off, |s| s.waf_mode(waf.as_ref().map(|w| w.mode)));
+    let mode = match &site {
+        Some(_) => app.security.policy.load().waf_mode(scope.as_ref()),
+        None => Mode::Off,
+    };
     if let (Some(waf), true) = (waf, mode != Mode::Off && !ctx.skip_waf) {
         let head = RequestHead {
             method: &method,
@@ -443,7 +445,7 @@ pub async fn completions(
             let (tag, denial) = waf_verdict(
                 &app,
                 &ctx,
-                mode,
+                (mode, scope.as_ref()),
                 &verdict,
                 (&method, &request_uri, &headers),
                 "waf",
@@ -553,7 +555,11 @@ pub async fn completions(
     }
 
     // Prompt protection (sensitive data, injection, Content Safety).
-    let guard = app.security.policy.load().part::<LlmGuard>("llm");
+    let guard = app
+        .security
+        .policy
+        .load()
+        .part_for::<LlmGuard>("llm", scope.as_ref());
     if let Some(guard) = &guard {
         match guard
             .inspect_request_for(&mut json, &app.imds, &key.id)

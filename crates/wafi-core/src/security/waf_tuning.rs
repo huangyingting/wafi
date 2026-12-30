@@ -1,29 +1,39 @@
-//! CRS tuning as SecLang: paranoia level, anomaly threshold, disabled rules,
-//! variable exclusions, allowed methods and content types — globally and per
-//! site.
+//! The security policy's WAF settings as SecLang: one engine preset per
+//! distinct effective WAF profile (#175) — paranoia level, anomaly
+//! threshold, the CRS's classes and mode, the semantic rules' mode,
+//! disabled rules, exclusions, allowed methods and content types, and what
+//! follows from the scope's handler (the LLM API's relaxation, gRPC's
+//! content types).
 //!
 //! The generated rules are inserted before the last `[waf] rules` entry (the
 //! CRS rule files), so they run after crs-setup and WaFi's own tuning and
 //! before CRS initialisation reads the values, where crs-setup's own
 //! settings are.
 //!
-//! A site's tuning is a preset of the engine (`wafi_modsec`'s `PRESET_TAG`):
-//! the hosts whose rules are the same share one, its rules are tagged with
-//! it, and a request runs the preset of its Host header (`Waf::transaction`).
-//! The engine prepares the rules that only set `TX` once for each preset, so
-//! a site's settings do not make every request run CRS's initialization
-//! again, as a rule matching the Host header before it would. Which host
-//! takes which preset is written into the text as comments ([`PRESET_MAP`]),
-//! so the rules and the map are loaded and compared as one.
+//! A preset's rules are tagged with it (`wafi_modsec`'s `PRESET_TAG`), and a
+//! request runs the preset of its scope, the site and route the router
+//! resolved (`Waf::transaction`); scopes whose settings are the same share
+//! one. The engine prepares the rules that only set `TX` once for each
+//! preset, so a scope's settings do not make every request run CRS's
+//! initialization again. Which scope takes which preset is written into
+//! the text as comments ([`PRESET_MAP`]), so the rules and the map are
+//! loaded and compared as one.
+//!
+//! A capability in `detect` keeps its rules and loses its blocking ones:
+//! the CRS's blocking evaluation (949110/949111, 959100/959101) or the
+//! semantic verdicts (210004/210005), with `tx.wafi_crs_detect` or
+//! `tx.wafi_semantic_detect` set for the rules that record what they would
+//! have blocked (crates/wafi-core/waf/modes-*.conf).
 
 use std::fmt::Write;
 
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 
-use super::policy::{CrsTuning, Exclusion, WafTuning};
-use crate::config::{Config, SiteKind};
+use super::profiles::{CrsClass, WafScope};
+use crate::mode::Mode;
+use crate::scope::ScopeKey;
 
-/// What the LLM API's sites take, in place of CRS's defaults: GET and
+/// What the LLM API's scopes take, in place of CRS's defaults: GET and
 /// POST, JSON. Pipe-delimited as CRS 4.31+ requires (earlier releases match
 /// by substring and accept it too).
 const LLM_METHODS: &str = "|GET| |POST|";
@@ -31,10 +41,12 @@ const LLM_CONTENT_TYPES: &str = "|application/json|";
 /// The LLM API's completion and embedding endpoints (OpenAI and Azure
 /// OpenAI URL styles), whose arguments are model input: prompts, texts to
 /// embed or their token ids, free text by design. The injection rules
-/// (`LLM_INPUT_TAGS`) would read every prompt mentioning code, SQL or a
-/// path as an attack, so they leave those arguments out there (the request
+/// (`LLM_INPUT_TAGS`) and the semantic rules would read every prompt
+/// mentioning code, SQL or a path as an attack, so they leave those
+/// arguments (and, for the semantic rules, the body) out there (the request
 /// line, headers and cookies are still inspected; the LLM guard inspects
-/// the prompts).
+/// the prompts). On a route that takes its prefix off, the paths are below
+/// the prefix.
 const LLM_INPUT_PATHS: &str = "^/(?:openai/)?v1/(?:(?:chat/)?completions|embeddings)$|^/openai/deployments/[^/]+/(?:(?:chat/)?completions|embeddings)$";
 const LLM_INPUT_TAGS: &[&str] = &[
     "attack-sqli",
@@ -49,7 +61,12 @@ const LLM_INPUT_TAGS: &[&str] = &[
     "attack-protocol",
     "attack-fixation",
 ];
-/// The defaults of reverse-proxy and file sites: the CRS's, widened with
+/// The semantic rules' tag, and what they read of a prompt.
+const LLM_SEMANTIC: &[&str] = &[
+    "ctl:ruleRemoveTargetByTag=wafi-semantic;ARGS",
+    "ctl:ruleRemoveTargetByTag=wafi-semantic;REQUEST_BODY",
+];
+/// The defaults of reverse-proxy and file scopes: the CRS's, widened with
 /// what browsers and APIs send as a matter of course, which the CRS's lists
 /// refused as policy violations (docs/evaluation.md, "Combining the CRS and
 /// the semantic rules"): the methods of REST APIs (TRACE stays refused);
@@ -68,16 +85,26 @@ const GRPC_CONTENT_TYPES: &[&str] = &[
     "application/grpc+json",
 ];
 
+/// The semantic engine's rules (semantic.conf, crs-semantic.conf), the
+/// verdicts among them, and the CRS's threshold set out of reach when the
+/// two decide together (210010): with the semantic rules not blocking, the
+/// CRS decides alone, at its own threshold.
+const SEMANTIC_RULES: &str = "210001-210099";
+const SEMANTIC_VERDICTS: &str = "210004-210005";
+const SEMANTIC_CRS_THRESHOLD: &str = "210010";
+/// The CRS's rules past its initialization, and its blocking evaluations.
+const CRS_RULES: &str = "911000-999999";
+const CRS_BLOCKING: &[&str] = &["949110-949111", "959100-959101"];
+
 const FIRST_ID: u32 = 9_000_100;
 
-/// The comment lines that give a preset its hosts: `# wafi-preset <name>
-/// host <host>`, or `# wafi-preset <name> other` for every host that is
-/// none of the named ones; the name [`NO_PRESET`] for none. A request with
-/// no Host runs no preset, nor does a host no line names when no line says
-/// `other`.
+/// The comment lines that give a preset its scopes: `# wafi-preset <name>
+/// scope <site> [<route>]`, or `# wafi-preset <name> default` for requests
+/// no site takes; the name [`NO_PRESET`] for none. A route no line names
+/// runs its site's preset.
 pub const PRESET_MAP: &str = "# wafi-preset ";
 
-/// The preset name of the hosts that run none.
+/// The preset name of the scopes that run none.
 pub const NO_PRESET: &str = "-";
 
 fn rule_ref(spec: &str) -> anyhow::Result<String> {
@@ -115,20 +142,20 @@ fn tag(spec: &str) -> anyhow::Result<&str> {
 }
 
 /// `ctl` actions removing an exclusion's target from its rules and tags.
-fn exclusion_ctls(e: &Exclusion) -> anyhow::Result<Vec<String>> {
+fn exclusion_ctls(rules: &[String], tags: &[String], target: &str) -> anyhow::Result<Vec<String>> {
     ensure!(
-        !e.rules.is_empty() || !e.tags.is_empty(),
+        !rules.is_empty() || !tags.is_empty(),
         "an exclusion needs rules or tags"
     );
-    let target = target(&e.target)?;
+    let target = self::target(target)?;
     let mut out = Vec::new();
-    for rule in &e.rules {
+    for rule in rules {
         out.push(format!(
             "ctl:ruleRemoveTargetById={};{target}",
             single_id(rule)?
         ));
     }
-    for t in &e.tags {
+    for t in tags {
         out.push(format!("ctl:ruleRemoveTargetByTag={};{target}", tag(t)?));
     }
     Ok(out)
@@ -157,236 +184,128 @@ fn token_list(values: &[String], what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The site a tuning key names (by name or hostname): all its hostnames.
-fn site_hosts<'a>(config: &'a Config, key: &str) -> anyhow::Result<&'a [String]> {
-    config
-        .sites
-        .iter()
-        .find(|s| (s.name == key && !s.hosts.is_empty()) || s.hosts.iter().any(|h| h == key))
-        .map(|s| s.hosts.as_slice())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "waf.sites.\"{key}\" names no configured site with hosts (by name or hostname)"
-            )
-        })
-}
-
-/// The requests a tuning applies to, by their Host header.
-enum Scope {
-    All,
-    Hosts(Vec<String>),
-    /// Requests with a Host that is none of these.
-    NotHosts(Vec<String>),
-}
-
-impl Scope {
-    /// Whether a request whose Host is `host` (`None`: some host no scope
-    /// names) is in scope.
-    fn covers(&self, host: Option<&str>) -> bool {
-        match self {
-            Scope::All => true,
-            Scope::Hosts(hosts) => host.is_some_and(|host| hosts.iter().any(|h| h == host)),
-            Scope::NotHosts(hosts) => !host.is_some_and(|host| hosts.iter().any(|h| h == host)),
-        }
-    }
-}
-
-/// What one tuning does, validated: its `setvar`s and `ctl`s, and its path
-/// exclusions (their `ctl`s and the path pattern).
-#[derive(PartialEq, Eq)]
+/// What one scope's preset does, validated: its `setvar`s and `ctl`s, and
+/// its path exclusions (their `ctl`s and the path pattern).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Body {
     actions: Vec<String>,
     paths: Vec<(String, String)>,
 }
 
-struct Gen {
-    units: Vec<(Scope, Body)>,
-}
+impl Body {
+    fn is_empty(&self) -> bool {
+        self.actions.is_empty() && self.paths.is_empty()
+    }
 
-impl Gen {
-    /// Actions that apply a tuning (setvar and ctl), or none.
-    fn actions(tuning: &CrsTuning) -> anyhow::Result<Vec<String>> {
+    /// The preset of a scope's settings.
+    fn of(scope: &WafScope) -> anyhow::Result<Self> {
+        let p = &scope.profile;
         let mut actions = Vec::new();
-        if let Some(p) = tuning.paranoia {
-            actions.push(format!("setvar:tx.blocking_paranoia_level={p}"));
-            actions.push(format!("setvar:tx.detection_paranoia_level={p}"));
+        if let Some(level) = p.paranoia {
+            actions.push(format!("setvar:tx.blocking_paranoia_level={level}"));
+            actions.push(format!("setvar:tx.detection_paranoia_level={level}"));
         }
-        if let Some(t) = tuning.anomaly_threshold {
+        if let Some(t) = p.anomaly_threshold {
             actions.push(format!("setvar:tx.inbound_anomaly_score_threshold={t}"));
         }
-        if let Some(methods) = &tuning.allowed_methods {
-            token_list(methods, "allowed_methods")?;
-            let list: Vec<String> = methods
-                .iter()
-                .map(|m| format!("|{}|", m.to_ascii_uppercase()))
-                .collect();
-            actions.push(format!("setvar:'tx.allowed_methods={}'", list.join(" ")));
+        match &p.allowed_methods {
+            Some(methods) => {
+                token_list(methods, "allowed_methods")?;
+                let list: Vec<String> = methods
+                    .iter()
+                    .map(|m| format!("|{}|", m.to_ascii_uppercase()))
+                    .collect();
+                actions.push(format!("setvar:'tx.allowed_methods={}'", list.join(" ")));
+            }
+            None if scope.llm.is_some() => {
+                actions.push(format!("setvar:'tx.allowed_methods={LLM_METHODS}'"));
+            }
+            None => actions.push(format!("setvar:'tx.allowed_methods={WEB_METHODS}'")),
         }
-        if let Some(types) = &tuning.allowed_content_types {
-            token_list(types, "allowed_content_types")?;
-            let list: Vec<String> = types
-                .iter()
-                .map(|t| format!("|{}|", t.to_ascii_lowercase()))
-                .collect();
+        let grpc = || GRPC_CONTENT_TYPES.iter().map(|t| t.to_string());
+        let types: Option<Vec<String>> = match &p.allowed_content_types {
+            Some(types) => {
+                token_list(types, "allowed_content_types")?;
+                let mut types: Vec<String> = types.iter().map(|t| t.to_ascii_lowercase()).collect();
+                if scope.grpc {
+                    types.extend(grpc().filter(|g| !types.contains(g)).collect::<Vec<_>>());
+                }
+                Some(types)
+            }
+            None if scope.llm.is_some() => Some(vec![LLM_CONTENT_TYPES.trim_matches('|').into()]),
+            // The web content types, and gRPC's on a gRPC site.
+            None => Some(
+                WEB_CONTENT_TYPES
+                    .split_whitespace()
+                    .map(|t| t.trim_matches('|').to_string())
+                    .chain(grpc().filter(|_| scope.grpc))
+                    .collect(),
+            ),
+        };
+        if let Some(types) = types {
+            let list: Vec<String> = types.iter().map(|t| format!("|{t}|")).collect();
             actions.push(format!(
                 "setvar:'tx.allowed_request_content_type={}'",
                 list.join(" ")
             ));
         }
-        for spec in &tuning.disable_rules {
-            actions.push(format!("ctl:ruleRemoveById={}", rule_ref(spec)?));
+        if scope.llm.is_none() {
+            actions.push(format!(
+                "setvar:'tx.allowed_request_content_type_charset={WEB_CHARSETS}'"
+            ));
         }
-        for exclusion in tuning.exclusions.iter().filter(|e| e.path.is_none()) {
-            actions.extend(exclusion_ctls(exclusion)?);
-        }
-        Ok(actions)
-    }
-
-    /// Add `tuning` for the requests in `scope`.
-    fn emit(&mut self, tuning: &CrsTuning, scope: Scope) -> anyhow::Result<()> {
-        let actions = Self::actions(tuning)?;
-        let mut paths = Vec::new();
-        for exclusion in tuning.exclusions.iter() {
-            let Some(path) = &exclusion.path else {
-                continue;
-            };
-            ensure!(
-                path.starts_with('/') && !path.contains(['"', '\\', ' ', ';', '\r', '\n', '\0']),
-                "exclusion path {path:?} is invalid"
-            );
-            let trimmed = path.trim_end_matches('/');
-            let pat = if trimmed.is_empty() {
-                "^/".to_string()
-            } else {
-                format!("^{}(?:/|$)", regex::escape(trimmed))
-            };
-            paths.push((exclusion_ctls(exclusion)?.join(","), pat));
-        }
-        if !actions.is_empty() || !paths.is_empty() {
-            self.units.push((scope, Body { actions, paths }));
-        }
-        Ok(())
-    }
-
-    /// The SecLang of the tunings: those of every request as they are, and
-    /// each scoped one once for each preset whose hosts it covers, tagged
-    /// with it, all in the order they were added; then the hosts of each
-    /// preset ([`PRESET_MAP`]).
-    fn render(self) -> String {
-        let mut hosts: Vec<&str> = Vec::new();
-        for (scope, _) in &self.units {
-            if let Scope::Hosts(names) | Scope::NotHosts(names) = scope {
-                for name in names {
-                    if !hosts.contains(&name.as_str()) {
-                        hosts.push(name);
+        match p.crs {
+            Mode::Off => actions.push(format!("ctl:ruleRemoveById={CRS_RULES}")),
+            crs => {
+                for class in CrsClass::ALL.into_iter().filter(|c| !p.runs(*c)) {
+                    for (lo, hi) in class.ranges() {
+                        actions.push(format!("ctl:ruleRemoveById={lo}-{hi}"));
                     }
                 }
+                if crs == Mode::Detect {
+                    for range in CRS_BLOCKING {
+                        actions.push(format!("ctl:ruleRemoveById={range}"));
+                    }
+                    actions.push("setvar:tx.wafi_crs_detect=1".into());
+                }
             }
         }
-        // The tunings each host's requests run, by position: hosts whose
-        // tunings are the same, in the same order, share a preset; a host
-        // that runs only the tunings of every request takes none.
-        let mut presets: Vec<Vec<usize>> = Vec::new();
-        let mut map = String::new();
-        for host in hosts.iter().map(|h| Some(*h)).chain([None]) {
-            let units: Vec<usize> = (0..self.units.len())
-                .filter(|&i| self.units[i].0.covers(host))
+        match p.semantic {
+            Mode::Off => actions.push(format!("ctl:ruleRemoveById={SEMANTIC_RULES}")),
+            Mode::Detect => {
+                actions.push(format!("ctl:ruleRemoveById={SEMANTIC_VERDICTS}"));
+                actions.push(format!("ctl:ruleRemoveById={SEMANTIC_CRS_THRESHOLD}"));
+                actions.push("setvar:tx.wafi_semantic_detect=1".into());
+            }
+            Mode::Block => {}
+        }
+        for spec in &p.disable_rules {
+            actions.push(format!("ctl:ruleRemoveById={}", rule_ref(spec)?));
+        }
+        for (rules, tags, target) in &p.exclusions {
+            actions.extend(exclusion_ctls(rules, tags, target)?);
+        }
+        let mut paths = Vec::new();
+        if let Some(prefix) = &scope.llm {
+            ensure!(
+                prefix.is_empty()
+                    || (prefix.starts_with('/')
+                        && !prefix.contains(['"', '\\', '\'', ' ', ';', '\r', '\n', '\0'])),
+                "route {prefix:?} cannot be written into the WAF's rules"
+            );
+            let pattern = if prefix.is_empty() {
+                LLM_INPUT_PATHS.to_string()
+            } else {
+                LLM_INPUT_PATHS.replace("^/", &format!("^{}/", regex::escape(prefix)))
+            };
+            let ctls: Vec<String> = LLM_INPUT_TAGS
+                .iter()
+                .map(|tag| format!("ctl:ruleRemoveTargetByTag={tag};ARGS"))
+                .chain(LLM_SEMANTIC.iter().map(|c| c.to_string()))
                 .collect();
-            if units.iter().all(|&i| matches!(self.units[i].0, Scope::All)) {
-                // A named host that runs only the tunings of every request
-                // must not take the preset of the others.
-                if let Some(host) = host {
-                    let _ = writeln!(map, "{PRESET_MAP}{NO_PRESET} host {host}");
-                }
-                continue;
-            }
-            let same = |other: &Vec<usize>| {
-                other.len() == units.len()
-                    && other
-                        .iter()
-                        .zip(&units)
-                        .all(|(&a, &b)| self.units[a].1 == self.units[b].1)
-            };
-            let preset = match presets.iter().position(same) {
-                Some(preset) => preset,
-                None => {
-                    presets.push(units);
-                    presets.len() - 1
-                }
-            };
-            let _ = match host {
-                Some(host) => writeln!(map, "{PRESET_MAP}{} host {host}", preset + 1),
-                None => writeln!(map, "{PRESET_MAP}{} other", preset + 1),
-            };
+            paths.push((ctls.join(","), pattern));
         }
-        let mut out = String::from("# Generated by wafi-gateway from the security policy.\n");
-        let mut id = FIRST_ID;
-        for (index, (scope, body)) in self.units.iter().enumerate() {
-            if matches!(scope, Scope::All) {
-                render_body(&mut out, &mut id, body, "");
-                continue;
-            }
-            for (preset, units) in presets.iter().enumerate() {
-                if units.contains(&index) {
-                    let tag = format!(
-                        ",tag:'{}{}'",
-                        wafi_modsec::engine::ruleset::PRESET_TAG,
-                        preset + 1
-                    );
-                    render_body(&mut out, &mut id, body, &tag);
-                }
-            }
-        }
-        out.push_str(&map);
-        out
-    }
-}
-
-#[cfg(test)]
-impl Gen {
-    /// The SecLang the tunings were before presets: each once, in order,
-    /// scoped by a rule matching the Host header. The presets must do what
-    /// this does (`presets_do_what_host_rules_did`).
-    fn render_host_rules(self) -> String {
-        let host_regex = |hosts: &[String]| {
-            let alternatives: Vec<String> = hosts.iter().map(|h| regex::escape(h)).collect();
-            format!("^(?:{})(?::[0-9]+)?$", alternatives.join("|"))
-        };
-        let mut out = String::from("# Generated by wafi-gateway from the security policy.\n");
-        let mut id = FIRST_ID;
-        for (scope, body) in &self.units {
-            let (hosts, negate) = match scope {
-                Scope::All => {
-                    render_body(&mut out, &mut id, body, "");
-                    continue;
-                }
-                Scope::Hosts(hosts) => (hosts, ""),
-                Scope::NotHosts(hosts) => (hosts, "!"),
-            };
-            let scoped = |id: u32| {
-                format!(
-                    "SecRule REQUEST_HEADERS:Host \"{negate}@rx {}\" \"id:{id},phase:1,pass,nolog,t:none,t:lowercase",
-                    host_regex(hosts)
-                )
-            };
-            if !body.actions.is_empty() {
-                let _ = writeln!(out, "{},{}\"", scoped(id), body.actions.join(","));
-                id += 1;
-            }
-            for (ctls, pat) in &body.paths {
-                let _ = writeln!(out, "{},chain,{ctls}\"", scoped(id));
-                id += 1;
-                let _ = writeln!(
-                    out,
-                    "  SecRule REQUEST_FILENAME \"!@contains ;\" \"t:none,chain\""
-                );
-                let _ = writeln!(
-                    out,
-                    "  SecRule REQUEST_FILENAME \"@rx {pat}\" \"t:none,t:normalizePathWin\""
-                );
-            }
-        }
-        out
+        Ok(Self { actions, paths })
     }
 }
 
@@ -422,12 +341,13 @@ fn render_body(out: &mut String, id: &mut u32, body: &Body, tag: &str) {
     }
 }
 
-/// Engine settings for response inspection, when any site asks for it.
-/// Only those sites' responses are ever given to the engine.
+/// Engine settings for response inspection, when any site or route asks
+/// for it. Only those scopes' responses are ever given to the engine.
 pub fn response_directives(policy: &super::policy::Policy) -> String {
     let inspecting: Vec<_> = policy
         .sites
         .values()
+        .chain(policy.routes.values())
         .filter(|s| s.inspect_responses)
         .collect();
     if inspecting.is_empty() {
@@ -454,221 +374,207 @@ pub fn response_directives(policy: &super::policy::Policy) -> String {
     )
 }
 
-/// Everything the gateway adds to the WAF's rules from its configuration
-/// and policy: the CRS tuning ([`generate`]), response inspection
-/// ([`response_directives`]) and the virtual patches' SecLang.
-pub fn render(
-    config: &Config,
-    policy: &super::policy::Policy,
-    patches: &str,
-) -> anyhow::Result<String> {
-    let mut out = generate(config, &policy.waf)?;
+/// Everything the gateway adds to the WAF's rules from its policy: the
+/// presets ([`generate`]), response inspection ([`response_directives`])
+/// and the virtual patches' SecLang.
+pub fn render(policy: &super::policy::Policy, patches: &str) -> anyhow::Result<String> {
+    let mut out = generate(&policy.waf)?;
     out.push_str(&response_directives(policy));
     out.push_str(patches);
     Ok(out)
 }
 
-/// The requests of the LLM API's sites (`kind = "llm"`, or no `kind` where
-/// the product's default is the LLM API: wafi-gateway): their hosts; the
-/// hosts no other site names when an LLM site names none; every request
-/// when there are no sites and the product serves the LLM API alone then.
-/// `None` without LLM sites (wafi-edge never has one).
-fn llm_scope(config: &Config) -> Option<Scope> {
-    if config.sites.is_empty() {
-        let product = crate::ext::product();
-        let llm = product.implicit_site && !SiteKind::new(product.default_kind).is_web();
-        return llm.then_some(Scope::All);
-    }
-    let llm: Vec<_> = config.sites.iter().filter(|s| !s.kind.is_web()).collect();
-    if llm.is_empty() {
-        None
-    } else if llm.iter().any(|s| s.hosts.is_empty()) {
-        Some(Scope::NotHosts(
-            config
-                .sites
-                .iter()
-                .filter(|s| s.kind.is_web())
-                .flat_map(|s| s.hosts.clone())
-                .collect(),
-        ))
-    } else {
-        Some(Scope::Hosts(
-            llm.iter().flat_map(|s| s.hosts.clone()).collect(),
-        ))
-    }
-}
-
-/// The requests of the reverse-proxy and file sites: their hosts; the hosts
-/// no other site names when such a site names none; every request when
-/// there are no sites and the product serves no LLM API alone then (the
-/// complement of [`llm_scope`]). `None` without such sites.
-fn web_scope(config: &Config) -> Option<Scope> {
-    if config.sites.is_empty() {
-        return llm_scope(config).is_none().then_some(Scope::All);
-    }
-    let web: Vec<_> = config.sites.iter().filter(|s| s.kind.is_web()).collect();
-    if web.is_empty() {
-        None
-    } else if web.iter().any(|s| s.hosts.is_empty()) {
-        Some(Scope::NotHosts(
-            config
-                .sites
-                .iter()
-                .filter(|s| !s.kind.is_web())
-                .flat_map(|s| s.hosts.clone())
-                .collect(),
-        ))
-    } else {
-        Some(Scope::Hosts(
-            web.iter().flat_map(|s| s.hosts.clone()).collect(),
-        ))
-    }
-}
-
-/// SecLang implementing `tuning` for the sites in `config`.
-pub fn generate(config: &Config, tuning: &WafTuning) -> anyhow::Result<String> {
-    Ok(units(config, tuning)?.render())
-}
-
-/// The tunings of `config`'s sites, in order: CRS's early blocking for
-/// every request, the LLM API's methods, content types and input exclusions
-/// for the LLM sites' requests ([`llm_scope`]), gRPC's content types for
-/// gRPC sites, then the policy's global and per-site tuning.
-fn units(config: &Config, tuning: &WafTuning) -> anyhow::Result<Gen> {
-    let mut g = Gen { units: Vec::new() };
+/// The presets of the scopes' WAF settings (`None`: requests no site
+/// takes): CRS's early blocking for every request, then each distinct
+/// preset, its rules tagged with it, then which scope runs which.
+pub fn generate(scopes: &[(Option<ScopeKey>, WafScope)]) -> anyhow::Result<String> {
+    let mut out = String::from("# Generated by wafi-gateway from the security policy.\n");
+    let mut id = FIRST_ID;
     // Requests are judged on their request line and headers before the
     // body is read (and, for the LLM API, before authentication).
-    g.units.push((
-        Scope::All,
-        Body {
+    render_body(
+        &mut out,
+        &mut id,
+        &Body {
             actions: vec!["setvar:tx.early_blocking=1".into()],
             paths: Vec::new(),
         },
-    ));
-    if let Some(scope) = llm_scope(config) {
-        let ctls: Vec<String> = LLM_INPUT_TAGS
-            .iter()
-            .map(|tag| format!("ctl:ruleRemoveTargetByTag={tag};ARGS"))
-            .collect();
-        g.units.push((
-            scope,
-            Body {
-                actions: vec![
-                    format!("setvar:'tx.allowed_methods={LLM_METHODS}'"),
-                    format!("setvar:'tx.allowed_request_content_type={LLM_CONTENT_TYPES}'"),
-                ],
-                paths: vec![(ctls.join(","), LLM_INPUT_PATHS.to_string())],
-            },
-        ));
-    }
-    if let Some(scope) = web_scope(config) {
-        g.units.push((
-            scope,
-            Body {
-                actions: vec![
-                    format!("setvar:'tx.allowed_methods={WEB_METHODS}'"),
-                    format!("setvar:'tx.allowed_request_content_type={WEB_CONTENT_TYPES}'"),
-                    format!("setvar:'tx.allowed_request_content_type_charset={WEB_CHARSETS}'"),
-                ],
-                paths: Vec::new(),
-            },
-        ));
-    }
-    g.emit(&tuning.global, Scope::All)?;
-    for site in config.sites.iter().filter(|s| s.kind.is_web() && s.grpc) {
-        // The web content types and gRPC's.
-        let grpc = CrsTuning {
-            allowed_content_types: Some(
-                WEB_CONTENT_TYPES
-                    .split_whitespace()
-                    .map(|t| t.trim_matches('|').to_string())
-                    .chain(GRPC_CONTENT_TYPES.iter().map(|t| t.to_string()))
-                    .collect(),
-            ),
-            ..CrsTuning::default()
-        };
-        let scope = if site.hosts.is_empty() {
-            Scope::NotHosts(config.sites.iter().flat_map(|s| s.hosts.clone()).collect())
+        "",
+    );
+    let mut presets: Vec<Body> = Vec::new();
+    let mut map = String::new();
+    for (scope, settings) in scopes {
+        let body = if settings.profile.mode == Mode::Off {
+            Body::default()
         } else {
-            Scope::Hosts(site.hosts.clone())
+            Body::of(settings).with_context(|| match scope {
+                Some(s) => format!("waf of {s}"),
+                None => "waf of [defaults]".into(),
+            })?
         };
-        g.emit(&grpc, scope)?;
+        let name = if body.is_empty() {
+            NO_PRESET.to_string()
+        } else {
+            let index = match presets.iter().position(|b| *b == body) {
+                Some(index) => index,
+                None => {
+                    presets.push(body);
+                    presets.len() - 1
+                }
+            };
+            (index + 1).to_string()
+        };
+        let _ = match scope {
+            Some(ScopeKey {
+                site,
+                route: Some(route),
+            }) => writeln!(map, "{PRESET_MAP}{name} scope {site} {route}"),
+            Some(ScopeKey { site, route: None }) => {
+                writeln!(map, "{PRESET_MAP}{name} scope {site}")
+            }
+            None => writeln!(map, "{PRESET_MAP}{name} default"),
+        };
     }
-
-    let mut seen = std::collections::HashSet::new();
-    for (key, site_tuning) in &tuning.sites {
-        let hosts = site_hosts(config, key)?;
-        ensure!(
-            seen.insert(hosts.as_ptr()),
-            "waf.sites names the same site twice ({key})"
+    for (index, body) in presets.iter().enumerate() {
+        let tag = format!(
+            ",tag:'{}{}'",
+            wafi_modsec::engine::ruleset::PRESET_TAG,
+            index + 1
         );
-        g.emit(site_tuning, Scope::Hosts(hosts.to_vec()))?;
+        render_body(&mut out, &mut id, body, &tag);
     }
-    Ok(g)
+    out.push_str(&map);
+    Ok(out)
+}
+
+/// The SecLang of one scope's settings applying to every request, as the
+/// presets were before them: what a scope's preset must do
+/// (`presets_do_what_their_settings_do_alone`).
+#[cfg(test)]
+fn generate_alone(settings: &WafScope) -> anyhow::Result<String> {
+    let mut out = String::from("# Generated by wafi-gateway from the security policy.\n");
+    let mut id = FIRST_ID;
+    render_body(
+        &mut out,
+        &mut id,
+        &Body {
+            actions: vec!["setvar:tx.early_blocking=1".into()],
+            paths: Vec::new(),
+        },
+        "",
+    );
+    if settings.profile.mode != Mode::Off {
+        render_body(&mut out, &mut id, &Body::of(settings)?, "");
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Site;
-    use crate::waf::{Mode, RequestHead, Waf, WafConfig};
+    use crate::config::Config;
+    use crate::security::feeds::Feeds;
+    use crate::security::policy::Policy;
+    use crate::waf::{RequestHead, Verdict, Waf};
     use std::path::PathBuf;
     use wafi_http_types::HeaderMap;
 
-    fn site(hosts: &[&str], kind: SiteKind) -> Site {
-        Site {
-            name: hosts
-                .first()
-                .map_or("default", |h| h.split('.').next().unwrap_or_default())
-                .into(),
-            hosts: hosts.iter().map(|h| h.to_string()).collect(),
-            kind,
-            upstreams: vec!["http://127.0.0.1:1".into()],
-            routes: vec![],
-            waf: None,
-            max_body_bytes: None,
-            ..Default::default()
+    fn root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// An LLM site, proxy sites (one with a route the LLM API serves,
+    /// taking its prefix off, and a route of its own), a gRPC site and a
+    /// catch-all.
+    fn config(semantic: bool) -> Config {
+        Config::parse(&format!(
+            r#"
+            admin_token_file = "/unused"
+            [waf]
+            crs = "{}/third_party/coreruleset"
+            semantic = {semantic}
+
+            [[sites]]
+            name = "llm"
+            hosts = ["llm.example.com"]
+            kind = "llm"
+
+            [[sites]]
+            name = "app"
+            hosts = ["app.example.com", "www.example.com"]
+            kind = "proxy"
+            upstreams = ["http://127.0.0.1:1"]
+              [[sites.routes]]
+              path = "/editor/"
+              upstreams = ["http://127.0.0.1:1"]
+              [[sites.routes]]
+              path = "/ai/"
+              kind = "llm"
+              strip_prefix = true
+
+            [[sites]]
+            name = "strict"
+            hosts = ["strict.example.com"]
+            kind = "proxy"
+            upstreams = ["http://127.0.0.1:1"]
+
+            [[sites]]
+            name = "twin"
+            hosts = ["twin.example.com"]
+            kind = "proxy"
+            upstreams = ["http://127.0.0.1:1"]
+
+            [[sites]]
+            name = "rpc"
+            hosts = ["rpc.example.com"]
+            kind = "proxy"
+            upstreams = ["http://127.0.0.1:1"]
+            grpc = true
+
+            [[sites]]
+            name = "files"
+            hosts = ["files.example.com"]
+            kind = "static"
+            root = "/srv"
+
+            [[sites]]
+            name = "any"
+            kind = "proxy"
+            upstreams = ["http://127.0.0.1:1"]
+            "#,
+            root().display()
+        ))
+        .unwrap()
+    }
+
+    fn compile(config: &Config, policy: &str) -> anyhow::Result<Policy> {
+        Policy::compile(Policy::parse(policy)?, &Feeds::new(None), config)
+    }
+
+    fn waf_for(config: &Config, policy: &str) -> (Waf, String) {
+        let policy = compile(config, policy).unwrap();
+        let text = generate(&policy.waf).unwrap();
+        let waf = Waf::load(config.waf.as_ref().unwrap(), 1 << 20, &text).unwrap();
+        (waf, text)
+    }
+
+    fn scope(site: &str, route: Option<&str>) -> ScopeKey {
+        match route {
+            Some(route) => ScopeKey::route(site, route),
+            None => ScopeKey::site(site),
         }
     }
 
-    fn config() -> Config {
-        Config {
-            sites: vec![
-                site(&["llm.example.com"], SiteKind::new("llm")),
-                site(&["app.example.com", "www.example.com"], SiteKind::proxy()),
-                site(&["strict.example.com"], SiteKind::proxy()),
-            ],
-            ..Config::default()
-        }
-    }
-
-    fn waf_with(text: &str) -> Waf {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        Waf::load(
-            &WafConfig {
-                mode: Mode::Block,
-                crs: Some(root.join("third_party/coreruleset")),
-                semantic: false,
-                before_crs: Vec::new(),
-                rules: vec![],
-            },
-            1 << 20,
-            text,
-        )
-        .unwrap()
-        .unwrap()
-    }
-
-    fn check(
+    fn verdict(
         waf: &Waf,
-        host: &str,
+        scope: Option<&ScopeKey>,
         method: &str,
         uri: &str,
         content_type: Option<&str>,
         body: &[u8],
-    ) -> bool {
+    ) -> Option<Verdict> {
         let mut headers = HeaderMap::new();
-        headers.insert("host", host.parse().unwrap());
+        headers.insert("host", "example.com".parse().unwrap());
         headers.insert("accept", "*/*".parse().unwrap());
         headers.insert("user-agent", "Mozilla/5.0".parse().unwrap());
         if let Some(ct) = content_type {
@@ -682,62 +588,93 @@ mod tests {
             headers: &headers,
             authority: None,
             peer: "203.0.113.7:5000".parse().unwrap(),
-            scope: None,
+            scope,
         };
-        waf.check_body(&head, body).is_some()
+        let whole = waf.check_body(&head, body);
+        // Phase 1 kept and the body phase gone on with it: the same.
+        let (first, pending) = waf.check_head_keeping(&head);
+        let kept = first.or_else(|| waf.check_body_after(&head, body, Some(&pending)));
+        assert_eq!(kept, whole, "{scope:?} {method} {uri}");
+        whole
     }
 
-    /// The LLM API's settings act on its sites alone: a reverse-proxy site
-    /// that serves `/v1/chat/completions` itself keeps the injection rules
-    /// on its arguments (with them global, a proxied OpenAI-style service
-    /// had SQLi, XSS and RCE rules off on its prompts), and its own content
-    /// types and methods.
+    fn blocked(
+        waf: &Waf,
+        scope: Option<&ScopeKey>,
+        method: &str,
+        uri: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> bool {
+        verdict(waf, scope, method, uri, content_type, body).is_some_and(|v| !v.detect_only)
+    }
+
+    const SQLI_PROMPT: &[u8] =
+        br#"{"model":"m","messages":[{"role":"user","content":"1' UNION SELECT password FROM users--"}]}"#;
+    const JSON: Option<&str> = Some("application/json");
+    const FORM: Option<&str> = Some("application/x-www-form-urlencoded");
+
+    /// The LLM API's settings follow from the handler's kind (#175): its
+    /// site, and a proxy site's route it serves (whose paths are below the
+    /// route's prefix), and nothing else — a proxy site serving
+    /// `/v1/chat/completions` itself keeps the injection rules on its
+    /// arguments, and its own content types and methods.
     #[test]
-    fn llm_settings_act_on_llm_sites_alone() {
-        let waf = waf_with(&generate(&config(), &WafTuning::default()).unwrap());
-        let sqli = br#"{"model":"m","messages":[{"role":"user","content":"1' UNION SELECT password FROM users--"}]}"#;
-        let json = Some("application/json");
-        // The LLM site: prompts are free text; forms are not its API.
-        assert!(!check(
+    fn llm_relaxation_acts_on_llm_scopes_alone() {
+        let config = config(false);
+        let (waf, _) = waf_for(&config, "");
+        let llm = scope("llm", None);
+        let ai = scope("app", Some("/ai/"));
+        let app = scope("app", None);
+        // Prompts are free text; forms are not the LLM API's.
+        assert!(!blocked(
             &waf,
-            "llm.example.com",
+            Some(&llm),
             "POST",
             "/v1/chat/completions",
-            json,
-            sqli
+            JSON,
+            SQLI_PROMPT
         ));
-        assert!(check(
+        assert!(!blocked(
             &waf,
-            "llm.example.com",
+            Some(&ai),
             "POST",
-            "/login",
-            Some("application/x-www-form-urlencoded"),
-            b"a=1"
+            "/ai/v1/chat/completions",
+            JSON,
+            SQLI_PROMPT
         ));
-        // A proxy site: the same body is an attack, and forms pass.
-        assert!(check(
+        assert!(blocked(&waf, Some(&llm), "POST", "/login", FORM, b"a=1"));
+        assert!(blocked(&waf, Some(&ai), "POST", "/ai/login", FORM, b"a=1"));
+        // Below the route's prefix only: the same path outside it, or the
+        // unprefixed one, is not a prompt there.
+        assert!(blocked(
             &waf,
-            "app.example.com",
+            Some(&ai),
             "POST",
             "/v1/chat/completions",
-            json,
-            sqli
+            JSON,
+            SQLI_PROMPT
         ));
-        assert!(!check(
-            &waf,
-            "app.example.com",
-            "POST",
-            "/login",
-            Some("application/x-www-form-urlencoded"),
-            b"a=1"
-        ));
-        // Without LLM sites there are no LLM settings at all.
-        let proxies = Config {
-            sites: vec![site(&["app.example.com"], SiteKind::proxy())],
-            ..Config::default()
-        };
-        let text = generate(&proxies, &WafTuning::default()).unwrap();
-        assert!(!text.contains("application/json|'"), "{text}");
+        // The proxy site itself, and requests no site takes: an attack.
+        for s in [Some(&app), None] {
+            assert!(blocked(
+                &waf,
+                s,
+                "POST",
+                "/v1/chat/completions",
+                JSON,
+                SQLI_PROMPT
+            ));
+            assert!(!blocked(&waf, s, "POST", "/login", FORM, b"a=1"));
+        }
+        // Without LLM scopes there are no LLM settings at all.
+        let proxies = Config::parse(
+            "admin_token_file = \"/unused\"\n[[sites]]\nname = \"app\"\nhosts = [\"app.example.com\"]\n\
+             kind = \"proxy\"\nupstreams = [\"http://u\"]\n",
+        )
+        .unwrap();
+        let text = generate(&compile(&proxies, "").unwrap().waf).unwrap();
+        assert!(!text.contains(LLM_METHODS), "{text}");
         assert!(!text.contains("ruleRemoveTargetByTag"), "{text}");
     }
 
@@ -747,11 +684,9 @@ mod tests {
     /// generator does.
     #[test]
     fn llm_settings_match_the_modsec_fixture() {
-        let fixture = std::fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../wafi-modsec/tests/data/llm-api-crs.conf"),
-        )
-        .unwrap();
+        let fixture =
+            std::fs::read_to_string(root().join("crates/wafi-modsec/tests/data/llm-api-crs.conf"))
+                .unwrap();
         let flat = fixture.replace("\\\n", "");
         assert!(flat.contains(&format!("tx.allowed_methods={LLM_METHODS}")));
         assert!(flat.contains(&format!(
@@ -772,29 +707,17 @@ mod tests {
         assert_eq!(tags, LLM_INPUT_TAGS);
     }
 
-    /// Proxy sites accept what browsers and APIs send as a matter of course
-    /// (beacons and reports, the methods of REST APIs, `charset=utf8`),
-    /// still refusing TRACE and a method override header; the LLM site
-    /// keeps its narrow settings. With the semantic rules, as the gateway
-    /// runs by default.
+    /// Proxy scopes accept what browsers and APIs send as a matter of
+    /// course (beacons and reports, the methods of REST APIs,
+    /// `charset=utf8`), still refusing TRACE and a method override header;
+    /// the LLM site keeps its narrow settings. With the semantic rules, as
+    /// the gateway runs by default.
     #[test]
     fn proxy_defaults_take_browser_and_api_traffic() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let text = generate(&config(), &WafTuning::default()).unwrap();
-        let waf = Waf::load(
-            &WafConfig {
-                mode: Mode::Block,
-                crs: Some(root.join("third_party/coreruleset")),
-                semantic: true,
-                before_crs: Vec::new(),
-                rules: vec![],
-            },
-            1 << 20,
-            &text,
-        )
-        .unwrap()
-        .unwrap();
-        let www = "www.example.com";
+        let config = config(true);
+        let (waf, _) = waf_for(&config, "[defaults]\nwaf = { mode = \"block\" }\n");
+        let app = scope("app", None);
+        let llm = scope("llm", None);
         let beacon = br#"{"event":"click","t":1719743069363}"#;
         for (method, ct, body) in [
             ("POST", Some("text/plain;charset=UTF-8"), &beacon[..]),
@@ -818,30 +741,30 @@ mod tests {
             ("DELETE", None, b""),
         ] {
             assert!(
-                !check(&waf, www, method, "/item/1", ct, body),
+                !blocked(&waf, Some(&app), method, "/item/1", ct, body),
                 "{method} {ct:?}"
             );
         }
-        assert!(check(&waf, www, "TRACE", "/", None, b""));
+        assert!(blocked(&waf, Some(&app), "TRACE", "/", None, b""));
         // An attack in a text/plain body is inspected (parsed as a form).
-        assert!(check(
+        assert!(blocked(
             &waf,
-            www,
+            Some(&app),
             "POST",
             "/track",
             Some("text/plain"),
             b"q=1' UNION SELECT password FROM users--"
         ));
-        assert!(check(
+        assert!(blocked(
             &waf,
-            "llm.example.com",
+            Some(&llm),
             "POST",
             "/track",
             Some("text/plain"),
             beacon
         ));
         let mut headers = HeaderMap::new();
-        headers.insert("host", www.parse().unwrap());
+        headers.insert("host", "app.example.com".parse().unwrap());
         headers.insert("x-http-method-override", "DELETE".parse().unwrap());
         let head = RequestHead {
             method: "GET",
@@ -850,248 +773,252 @@ mod tests {
             headers: &headers,
             authority: None,
             peer: "203.0.113.7:5000".parse().unwrap(),
-            scope: None,
+            scope: Some(&app),
         };
         assert!(waf.check_body(&head, b"").is_some());
     }
 
+    /// A site's settings act on its scopes alone, a route's on its route
+    /// alone (inheriting its site's); static sites run the CRS's protocol
+    /// and LFI rules (their built-in profile); gRPC sites take gRPC's
+    /// content types.
     #[test]
-    fn site_tuning_applies_only_to_its_hosts() {
-        let tuning: WafTuning = toml::from_str(
+    fn settings_act_on_their_scopes_alone() {
+        let config = config(false);
+        let (waf, _) = waf_for(
+            &config,
             r#"
-            [sites."app.example.com"]
-            disable_rules = ["942100-942999"]
-            exclusions = [{ tags = ["attack-xss"], target = "ARGS:html", path = "/editor" }]
+            [profiles.strict]
+            waf = { paranoia = 2, allowed_methods = ["GET"] }
 
-            [sites."strict.example.com"]
-            paranoia = 2
-            allowed_methods = ["GET"]
+            [sites.app]
+            waf = { disable_rules = ["942100-942999"] }
+            [sites.app.routes."/editor/"]
+            waf = { exclusions = [{ tags = ["attack-xss"], target = "ARGS:html" }] }
+
+            [sites.strict]
+            profile = "strict"
             "#,
-        )
-        .unwrap();
-        let text = generate(&config(), &tuning).unwrap();
-        let waf = waf_with(&text);
-        let form = Some("application/x-www-form-urlencoded");
+        );
+        let app = scope("app", None);
+        let editor = scope("app", Some("/editor/"));
+        let strict = scope("strict", None);
+        let twin = scope("twin", None);
         let sqli = b"q=1' UNION SELECT password FROM users--";
         let xss = b"html=<script>alert(1)</script>";
-
-        // Proxy sites accept forms (CRS defaults restored); the LLM site does not.
-        assert!(!check(
+        // SQLi rules are off on app and its routes only.
+        assert!(!blocked(&waf, Some(&app), "POST", "/search", FORM, sqli));
+        assert!(!blocked(
             &waf,
-            "www.example.com",
+            Some(&editor),
             "POST",
-            "/search",
-            form,
-            b"q=hello"
-        ));
-        assert!(check(
-            &waf,
-            "llm.example.com",
-            "POST",
-            "/search",
-            form,
-            b"q=hello"
-        ));
-        // SQLi rules are off for app/www only.
-        assert!(!check(
-            &waf,
-            "app.example.com",
-            "POST",
-            "/search",
-            form,
+            "/editor/x",
+            FORM,
             sqli
         ));
-        assert!(!check(
+        assert!(blocked(&waf, Some(&twin), "POST", "/search", FORM, sqli));
+        assert!(blocked(&waf, None, "POST", "/search", FORM, sqli));
+        // The XSS exclusion is the route's: what the router sends there,
+        // whatever its path looks like to the WAF.
+        assert!(!blocked(
             &waf,
-            "WWW.example.com:443",
-            "POST",
-            "/search",
-            form,
-            sqli
-        ));
-        assert!(check(
-            &waf,
-            "strict.example.com",
-            "GET",
-            "/?q=1%27%20UNION%20SELECT%20password%20FROM%20users--",
-            None,
-            b""
-        ));
-        // The XSS exclusion is scoped to /editor on app — exact segment
-        // boundary, normalized paths, and semicolon-free only.
-        assert!(!check(
-            &waf,
-            "app.example.com",
-            "POST",
-            "/editor",
-            form,
-            xss
-        ));
-        assert!(!check(
-            &waf,
-            "app.example.com",
+            Some(&editor),
             "POST",
             "/editor/save",
-            form,
+            FORM,
             xss
         ));
-        // Sibling prefix, dot-segment traversal, encoded traversal, backslash
-        // traversal, and path parameters (`;` / `%3b`) must NOT inherit /editor exclusion!
-        for bypass_path in [
-            "/editor2",
-            "/editor-admin/save",
-            "/editor/../admin",
-            "/editor/%2e%2e/admin",
-            "/editor/..%2fadmin",
-            "/editor/..%5cadmin",
-            "/editor;v=1/admin",
-            "/editor%3bv=1/admin",
-            "/api/%252e%252e/editor",
-            "/api/%u002e%u002e/editor",
-        ] {
-            assert!(
-                check(&waf, "app.example.com", "POST", bypass_path, form, xss),
-                "path exclusion for /editor must NOT apply to {bypass_path}"
-            );
-        }
-        assert!(check(
+        assert!(blocked(&waf, Some(&app), "POST", "/editor/save", FORM, xss));
+        assert!(blocked(&waf, Some(&app), "POST", "/comments", FORM, xss));
+        // An unknown route of a known site takes the site's.
+        let other = scope("app", Some("/nope/"));
+        assert!(!blocked(&waf, Some(&other), "POST", "/search", FORM, sqli));
+        // Methods: strict refuses POST, the others take CRS's defaults.
+        assert!(blocked(&waf, Some(&strict), "POST", "/", FORM, b"a=b"));
+        assert!(!blocked(&waf, Some(&twin), "POST", "/", FORM, b"a=b"));
+        assert!(!blocked(&waf, Some(&app), "OPTIONS", "/", None, b""));
+        // Static files: protocol and LFI only.
+        let files = scope("files", None);
+        assert!(!blocked(
             &waf,
-            "app.example.com",
-            "POST",
-            "/comments",
-            form,
-            xss
-        ));
-        // Method restriction for strict only.
-        assert!(check(&waf, "strict.example.com", "POST", "/", form, b"a=b"));
-        assert!(!check(&waf, "app.example.com", "OPTIONS", "/", None, b""));
-    }
-
-    #[test]
-    fn global_tuning_and_validation() {
-        let tuning = WafTuning {
-            global: CrsTuning {
-                anomaly_threshold: Some(1000),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let waf = waf_with(&generate(&config(), &tuning).unwrap());
-        assert!(!check(
-            &waf,
-            "llm.example.com",
+            Some(&files),
             "GET",
-            "/v1/models?id=1%27%20OR%20%271%27=%271",
+            "/?q=%3Cscript%3Ealert(1)%3C/script%3E",
             None,
             b""
         ));
-
-        let bad = |t: WafTuning| generate(&config(), &t).unwrap_err().to_string();
-        let mut t = WafTuning::default();
-        t.sites
-            .insert("nope.example.com".into(), CrsTuning::default());
-        assert!(bad(t).contains("names no configured site"));
-        let mut t = WafTuning::default();
-        t.global.disable_rules = vec!["942100\" \"id:1".into()];
-        assert!(bad(t).contains("not a rule ID"));
-        let mut t = WafTuning::default();
-        t.global.exclusions = vec![Exclusion {
-            rules: vec!["942100".into()],
-            tags: vec![],
-            target: "ARGS:x\",deny".into(),
-            path: None,
-        }];
-        assert!(bad(t).contains("exclusion target"));
-        let mut t = WafTuning::default();
-        t.global.exclusions = vec![Exclusion {
-            rules: vec!["942100-942200".into()],
-            tags: vec![],
-            target: "ARGS:x".into(),
-            path: None,
-        }];
-        assert!(bad(t).contains("single rule ID"));
-        let mut t = WafTuning::default();
-        t.sites
-            .insert("app.example.com".into(), CrsTuning::default());
-        t.sites
-            .insert("www.example.com".into(), CrsTuning::default());
-        assert!(bad(t).contains("twice"));
+        assert!(blocked(
+            &waf,
+            Some(&files),
+            "GET",
+            "/?f=../../../etc/passwd",
+            None,
+            b""
+        ));
+        assert!(blocked(
+            &waf,
+            Some(&twin),
+            "GET",
+            "/?q=%3Cscript%3Ealert(1)%3C/script%3E",
+            None,
+            b""
+        ));
+        // gRPC's content types on the gRPC site (its messages are the
+        // gRPC guard's to read, not the WAF's body processors').
+        let grpc = Some("application/grpc");
+        let frame = b"";
+        assert!(!blocked(
+            &waf,
+            Some(&scope("rpc", None)),
+            "POST",
+            "/s.S/M",
+            grpc,
+            frame
+        ));
+        assert!(blocked(&waf, Some(&twin), "POST", "/s.S/M", grpc, frame));
     }
 
-    /// Sites tuned every way a policy can: methods, content types (gRPC),
-    /// paranoia 1 to 4, thresholds, disabled rules, exclusions with and
-    /// without a path, two sites tuned alike, a catch-all site and an LLM
-    /// site, and a global tuning.
-    fn varied() -> (Config, WafTuning) {
-        let mut rpc = site(&["rpc.example.com"], SiteKind::proxy());
-        rpc.grpc = true;
-        let config = Config {
-            sites: vec![
-                site(&["llm.example.com"], SiteKind::new("llm")),
-                site(&["app.example.com", "www.example.com"], SiteKind::proxy()),
-                site(&["strict.example.com"], SiteKind::proxy()),
-                site(&["twin.example.com"], SiteKind::proxy()),
-                site(&["pl3.example.com"], SiteKind::proxy()),
-                site(&["pl4.example.com"], SiteKind::proxy()),
-                rpc,
-                site(&[], SiteKind::proxy()),
-            ],
-            ..Config::default()
-        };
-        let tuning: WafTuning = toml::from_str(
+    /// Each capability's mode acts alone (#175): the semantic rules in
+    /// `detect` record while the CRS blocks, and the other way round; a
+    /// detection of a capability in `detect` is a verdict that does not
+    /// refuse, and never stops the other capability from deciding.
+    #[test]
+    fn each_capability_keeps_its_own_mode() {
+        let config = config(true);
+        let (waf, _) = waf_for(
+            &config,
             r#"
-            anomaly_threshold = 6
-            exclusions = [{ tags = ["attack-rce"], target = "ARGS:cmd", path = "/console" }]
-
-            [sites."app.example.com"]
-            disable_rules = ["942100-942999"]
-            exclusions = [{ tags = ["attack-xss"], target = "ARGS:html", path = "/editor" }]
-
-            [sites."strict.example.com"]
-            paranoia = 2
-            allowed_methods = ["GET"]
-
-            [sites."twin.example.com"]
-            paranoia = 2
-            allowed_methods = ["GET"]
-
-            [sites."pl3.example.com"]
-            paranoia = 3
-            anomaly_threshold = 10
-            allowed_methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
-            exclusions = [{ rules = ["942100"], target = "ARGS:q" }]
-
-            [sites."pl4.example.com"]
-            paranoia = 4
-            anomaly_threshold = 3
-            allowed_content_types = ["application/json", "text/plain"]
-
-            [sites."rpc.example.com"]
-            anomaly_threshold = 20
-            disable_rules = ["920420"]
+            [defaults]
+            waf = { mode = "block" }
+            [sites.strict]
+            waf = { semantic = { mode = "detect" } }
+            [sites.twin]
+            waf = { crs = { mode = "detect" } }
+            [sites.app]
+            waf = { crs = { mode = "detect" }, semantic = { mode = "detect" } }
+            [sites.files]
+            waf = { crs = { classes = ["protocol"] }, semantic = { mode = "off" } }
             "#,
-        )
-        .unwrap();
-        (config, tuning)
+        );
+        let sqli = "/search?q=1%27%20UNION%20SELECT%20password%20FROM%20users--";
+        let semantic = |v: &Verdict| {
+            v.rules
+                .iter()
+                .any(|r| r.starts_with("2100") || r.starts_with("2101"))
+        };
+        let crs = |v: &Verdict| v.rules.iter().any(|r| r.starts_with("942"));
+
+        // Semantic in detect, CRS in block: the CRS refuses; the semantic
+        // finding is recorded with it.
+        let strict = scope("strict", None);
+        let v = verdict(&waf, Some(&strict), "GET", sqli, None, b"").unwrap();
+        assert!(
+            !v.detect_only && crs(&v) && v.rules.contains(&"210102".to_string()),
+            "{v:?}"
+        );
+        // A method the CRS refuses: refused.
+        assert!(blocked(&waf, Some(&strict), "TRACE", "/", None, b""));
+
+        // CRS in detect, semantic in block: the semantic rules refuse the
+        // injection; what only the CRS sees is recorded, not refused.
+        let twin = scope("twin", None);
+        let v = verdict(&waf, Some(&twin), "GET", sqli, None, b"").unwrap();
+        assert!(!v.detect_only && semantic(&v), "{v:?}");
+        let v = verdict(&waf, Some(&twin), "TRACE", "/", None, b"").unwrap();
+        assert!(
+            v.detect_only && v.rules.contains(&"911100".to_string()),
+            "{v:?}"
+        );
+
+        // Both in detect: recorded, never refused.
+        let app = scope("app", None);
+        let v = verdict(&waf, Some(&app), "GET", sqli, None, b"").unwrap();
+        assert!(v.detect_only && semantic(&v) && crs(&v), "{v:?}");
+        let v = verdict(&waf, Some(&app), "TRACE", "/", None, b"").unwrap();
+        assert!(v.detect_only, "{v:?}");
+        assert_eq!(
+            verdict(&waf, Some(&app), "GET", "/search?q=books", None, b""),
+            None
+        );
+
+        // Both blocking (the defaults): refused.
+        let rpc = scope("rpc", None);
+        let v = verdict(&waf, Some(&rpc), "GET", sqli, None, b"").unwrap();
+        assert!(!v.detect_only, "{v:?}");
+
+        // Semantic off and the CRS's protocol rules alone: SQL passes, a
+        // method the CRS refuses does not.
+        let files = scope("files", None);
+        assert_eq!(verdict(&waf, Some(&files), "GET", sqli, None, b""), None);
+        assert!(blocked(&waf, Some(&files), "TRACE", "/", None, b""));
+    }
+
+    /// Scopes whose WAF settings are the same share a preset, whatever
+    /// their `waf.mode` (the gateway's, not the rules'); scopes with
+    /// nothing of their own run none; a scope whose WAF is off runs none.
+    #[test]
+    fn presets_dedupe() {
+        let config = config(false);
+        let (_, text) = waf_for(
+            &config,
+            r#"
+            [profiles.strict]
+            waf = { paranoia = 2, allowed_methods = ["GET"] }
+            [floor]
+            mode = "off"
+            [sites.strict]
+            profile = "strict"
+            waf = { mode = "block" }
+            [sites.twin]
+            profile = "strict"
+            waf = { mode = "detect" }
+            [sites.any]
+            waf = { mode = "off", paranoia = 3 }
+            "#,
+        );
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with(PRESET_MAP)).collect();
+        let preset_of = |scope: &str| {
+            lines
+                .iter()
+                .find(|l| l.ends_with(&format!(" scope {scope}")))
+                .map(|l| l.split_whitespace().nth(2).unwrap().to_string())
+                .unwrap_or_else(|| panic!("{scope}: {lines:?}"))
+        };
+        assert_eq!(preset_of("strict"), preset_of("twin"));
+        assert_ne!(preset_of("strict"), NO_PRESET);
+        // Proxy scopes with nothing of their own share the web defaults.
+        assert_ne!(preset_of("app"), NO_PRESET);
+        assert_eq!(preset_of("app /editor/"), preset_of("app"));
+        assert_ne!(preset_of("app"), preset_of("strict"));
+        assert_eq!(preset_of("any"), NO_PRESET);
+        assert_ne!(preset_of("llm"), preset_of("strict"));
+        assert_ne!(preset_of("llm"), preset_of("app /ai/"));
+        assert!(lines.iter().any(|l| l.ends_with(" default")));
+        // Six presets: the web defaults, strict, llm, the /ai/ route (its
+        // paths have the route's prefix), files, rpc.
+        let mut names: Vec<String> = lines
+            .iter()
+            .map(|l| l.split_whitespace().nth(2).unwrap().to_string())
+            .filter(|n| n != NO_PRESET)
+            .collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 6, "{lines:?}");
     }
 
     /// Everything a request leaves behind in the engine that a caller can
     /// read: the intervention, the rules that matched, the messages, the
-    /// matched data and TX, without the generated rules' own records (their
-    /// ids differ between the two forms, and a Host rule matches where a
-    /// preset's rule needs no condition).
+    /// matched data and TX, without the generated rules' own records.
     fn trace(
         waf: &Waf,
-        host: Option<&str>,
+        scope: Option<&ScopeKey>,
         method: &str,
         uri: &str,
         content_type: Option<&str>,
         body: &[u8],
     ) -> String {
         let mut headers = HeaderMap::new();
-        if let Some(host) = host {
-            headers.insert("host", host.parse().unwrap());
-        }
+        headers.insert("host", "example.com".parse().unwrap());
         headers.insert("accept", "*/*".parse().unwrap());
         headers.insert("user-agent", "Mozilla/5.0".parse().unwrap());
         if let Some(ct) = content_type {
@@ -1105,7 +1032,7 @@ mod tests {
             headers: &headers,
             authority: None,
             peer: "203.0.113.7:5000".parse().unwrap(),
-            scope: None,
+            scope,
         };
         let mut tx = waf.transaction(&head).unwrap();
         if tx.intervention().is_none() {
@@ -1243,73 +1170,54 @@ mod tests {
         ("POST", "/notes", Some("text/plain"), b"select * from users"),
     ];
 
-    /// The presets do what the rules matching the Host header did, which
-    /// they replace: for every host, and for requests whose host no site
-    /// names or that have none, the same intervention, matched rules,
-    /// messages, matched data and TX, with user rules before the tuning and
-    /// after it. And each preset keeps CRS's initialization prepared, as a
-    /// rule matching the Host header before it did not.
+    /// Each scope's preset does what its settings do as the only tuning
+    /// (as every request's): for every scope of a policy tuned every way it
+    /// can be, the same intervention, matched rules, messages, matched data
+    /// and TX, with user rules before the tuning and after it. And each
+    /// preset keeps CRS's initialization prepared.
     #[test]
-    fn presets_do_what_host_rules_did() {
-        let (config, tuning) = varied();
-        let presets = units(&config, &tuning).unwrap().render();
-        let host_rules = units(&config, &tuning).unwrap().render_host_rules();
-        // Two sites tuned alike share a preset.
-        let lines: Vec<_> = presets
-            .lines()
-            .filter(|l| l.starts_with(PRESET_MAP))
-            .collect();
-        let preset_of = |host: &str| {
-            lines
-                .iter()
-                .find(|l| l.ends_with(&format!(" host {host}")))
-                .map(|l| l.split_whitespace().nth(2).unwrap().to_string())
-        };
-        assert_eq!(
-            preset_of("strict.example.com"),
-            preset_of("twin.example.com")
-        );
-        assert_ne!(
-            preset_of("strict.example.com"),
-            preset_of("pl3.example.com")
-        );
-        // The LLM site runs its own settings (methods, content types, input
-        // exclusions), which no proxy site shares.
-        assert_ne!(preset_of("llm.example.com").as_deref(), Some(NO_PRESET));
-        assert_ne!(
-            preset_of("llm.example.com"),
-            preset_of("strict.example.com")
-        );
-        // Hosts no site names belong to the catch-all proxy site: they run
-        // its defaults (the widened methods, content types and charsets).
-        assert!(lines.iter().any(|l| l.ends_with(" other")));
-
-        let mut hosts: Vec<Option<&str>> = config
-            .sites
-            .iter()
-            .flat_map(|s| s.hosts.iter().map(|h| Some(h.as_str())))
-            .collect();
-        hosts.extend([
-            Some("unknown.example"),
-            Some("STRICT.Example.com:8443"),
-            Some("pl4.example.com:"),
-            Some("app.example.com."),
-            Some(""),
-            None,
-        ]);
-        // User rules ahead of the tuning (one reads the request and writes
-        // TX, which ends the prepared rules) and behind it.
+    fn presets_do_what_their_settings_do_alone() {
+        let config = config(true);
+        let policy = compile(
+            &config,
+            r#"
+            [floor]
+            mode = "off"
+            [defaults]
+            waf = { mode = "block", anomaly_threshold = 6 }
+            [profiles.strict]
+            waf = { paranoia = 2, allowed_methods = ["GET"] }
+            [sites.app]
+            waf = { disable_rules = ["942100-942999"], semantic = { mode = "detect" } }
+            [sites.app.routes."/editor/"]
+            waf = { exclusions = [{ tags = ["attack-xss"], target = "ARGS:html" }], crs = { mode = "detect" } }
+            [sites.strict]
+            profile = "strict"
+            [sites.twin]
+            profile = "strict"
+            waf = { paranoia = 4, anomaly_threshold = 3, allowed_content_types = ["application/json", "text/plain"] }
+            [sites.rpc]
+            waf = { anomaly_threshold = 20, disable_rules = ["920420"], exclusions = [{ rules = ["942100"], target = "ARGS:q" }] }
+            [sites.any]
+            waf = { paranoia = 3, crs = { classes = ["protocol", "sqli"] }, semantic = { mode = "off" } }
+            "#,
+        )
+        .unwrap();
+        let presets = generate(&policy.waf).unwrap();
         let user = "SecRule ARGS:debug \"@streq 1\" \"id:1001,phase:1,pass,nolog,setvar:tx.debug=1\"\n\
                     SecRule REQUEST_URI \"@beginsWith /admin\" \"id:1002,phase:1,pass,log,msg:'admin area'\"\n";
+        let waf_config = config.waf.as_ref().unwrap();
         for (before, after) in [("", ""), (user, ""), ("", user)] {
-            let old = waf_with(&format!("{before}{host_rules}{after}"));
-            let new = waf_with(&format!("{before}{presets}{after}"));
-            for host in &hosts {
+            let new = Waf::load(waf_config, 1 << 20, &format!("{before}{presets}{after}")).unwrap();
+            for (scope, settings) in &policy.waf {
+                let alone = generate_alone(settings).unwrap();
+                let old =
+                    Waf::load(waf_config, 1 << 20, &format!("{before}{alone}{after}")).unwrap();
                 for (method, uri, ct, body) in SAMPLES {
                     assert_eq!(
-                        trace(&new, *host, method, uri, *ct, body),
-                        trace(&old, *host, method, uri, *ct, body),
-                        "{host:?} {method} {uri} (user rules before: {}, after: {})",
+                        trace(&new, scope.as_ref(), method, uri, *ct, body),
+                        trace(&old, None, method, uri, *ct, body),
+                        "{scope:?} {method} {uri} (user rules before: {}, after: {})",
                         !before.is_empty(),
                         !after.is_empty(),
                     );
@@ -1317,13 +1225,14 @@ mod tests {
             }
         }
 
-        // Every preset's transactions take over all of CRS's initialization,
-        // and its own settings with it.
-        let base = waf_with("").engine().prepared_rule_count();
+        // Every preset's transactions take over all of CRS's
+        // initialization, and its own settings with it.
+        let base = Waf::load(waf_config, 1 << 20, "")
+            .unwrap()
+            .engine()
+            .prepared_rule_count();
         assert!(base > 20, "{base}");
-        let old = waf_with(&host_rules);
-        let new = waf_with(&presets);
-        assert!(old.engine().prepared_rule_count() < base);
+        let new = Waf::load(waf_config, 1 << 20, &presets).unwrap();
         let actions = |tag: &str| {
             presets
                 .lines()
@@ -1335,13 +1244,50 @@ mod tests {
             .filter(|l| l.starts_with("SecAction ") && !l.contains("wafi-preset/"))
             .count();
         assert_eq!(new.engine().prepared_rule_count(), base + global);
+        assert!(new.presets().len() >= 5, "{:?}", new.presets());
         for name in new.engine().ruleset().presets() {
             let preset = new.engine().preset(name);
+            let tag = format!("'wafi-preset/{name}'");
+            // A preset whose semantic rules do not block removes
+            // crs-semantic.conf's threshold (210010), a prepared rule.
+            let removed = presets.lines().any(|l| {
+                l.contains(&tag)
+                    && (l.contains("ruleRemoveById=210010")
+                        || l.contains("ruleRemoveById=210001-210099"))
+            });
             assert_eq!(
                 new.engine().prepared_rule_count_for(preset),
-                base + global + actions(&format!("'wafi-preset/{name}'")),
+                base + global + actions(&tag) - usize::from(removed),
                 "preset {name}"
             );
+        }
+    }
+
+    /// What cannot be written into rules is refused, naming the scope.
+    #[test]
+    fn invalid_settings_are_refused() {
+        let config = config(false);
+        for (policy, needle) in [
+            (
+                "[sites.app]\nwaf = { disable_rules = [\"942100\\\" \\\"id:1\"] }",
+                "not a rule ID",
+            ),
+            (
+                "[sites.app]\nwaf = { exclusions = [{ rules = [\"942100\"], target = \"ARGS:x\\\",deny\" }] }",
+                "exclusion target",
+            ),
+            (
+                "[sites.app]\nwaf = { exclusions = [{ rules = [\"942100-942200\"], target = \"ARGS:x\" }] }",
+                "single rule ID",
+            ),
+            (
+                "[defaults]\nwaf = { allowed_methods = [\"GET\\\"\"] }",
+                "allowed_methods",
+            ),
+        ] {
+            let policy = compile(&config, policy).unwrap();
+            let err = format!("{:#}", generate(&policy.waf).unwrap_err());
+            assert!(err.contains(needle), "{err}");
         }
     }
 }

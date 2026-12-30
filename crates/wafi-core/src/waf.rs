@@ -9,7 +9,9 @@
 //! * the request body, after authentication, for completion requests — so
 //!   unauthenticated traffic cannot make the gateway parse large bodies.
 //!
-//! `detect` mode records what would have been blocked without blocking.
+//! The mode of each capability is the security policy's, per site and
+//! route (`waf.mode`, `waf.crs.mode`, `waf.semantic.mode`, #175): `detect`
+//! records what would have been blocked without blocking.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -23,14 +25,13 @@ use wafi_http_types::HeaderMap;
 use wafi_modsec::ModSecurity;
 
 pub use crate::mode::Mode;
+use crate::scope::ScopeKey;
 
-/// `[waf]`.
+/// `[waf]`: the rules loaded. How each site and route uses them (modes,
+/// tuning) is the security policy's.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WafConfig {
-    /// `off`, `detect` (default) or `block`; sites may override it.
-    #[serde(default)]
-    pub mode: Mode,
     /// The OWASP CRS directory: `crs-setup.conf.example` and `rules/*.conf`
     /// (the packages install it at /usr/share/wafi/coreruleset; `wafi-gateway
     /// waf update-crs` replaces it). Absent: no CRS.
@@ -55,11 +56,10 @@ fn yes() -> bool {
 }
 
 impl WafConfig {
-    /// `mode` with nothing else: the built-in engine settings only, for
-    /// tests that load their own `rules`.
-    pub fn bare(mode: Mode, rules: Vec<PathBuf>) -> Self {
+    /// The built-in engine settings and `rules`, for tests that load their
+    /// own.
+    pub fn bare(rules: Vec<PathBuf>) -> Self {
         Self {
-            mode,
             crs: None,
             semantic: false,
             before_crs: Vec::new(),
@@ -78,11 +78,26 @@ pub mod builtin {
     /// How the CRS and the semantic rules decide together (210010 and the
     /// rules that block alone), before the CRS rules when both run.
     pub const CRS_SEMANTIC: &str = include_str!("../waf/crs-semantic.conf");
+    /// What a scope's capability in `detect` would have blocked (#175):
+    /// after the semantic rules, and after the CRS's request and response
+    /// blocking evaluations.
+    pub const MODES_SEMANTIC: &str = include_str!("../waf/modes-semantic.conf");
+    pub const MODES_CRS_REQUEST: &str = include_str!("../waf/modes-crs-request.conf");
+    pub const MODES_CRS_RESPONSE: &str = include_str!("../waf/modes-crs-response.conf");
 }
+
+/// The rules that record what a capability in `detect` would have blocked
+/// ([`builtin::MODES_SEMANTIC`], ...): a transaction without an
+/// intervention in which one matched is a verdict that does not refuse.
+const DETECT_MARKERS: std::ops::RangeInclusive<u32> = 210_101..=210_119;
 
 /// A request the rules would reject.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Verdict {
+    /// What would have rejected it is a capability in `detect` (the
+    /// scope's semantic rules or CRS): recorded, never refused, whatever
+    /// the scope's `waf.mode`.
+    pub detect_only: bool,
     pub status: u16,
     /// Attack rules that matched (CRS bookkeeping rules omitted).
     pub rules: Vec<String>,
@@ -103,15 +118,14 @@ pub fn matched_variable(data: &str) -> Option<String> {
 
 pub struct Waf {
     engine: ModSecurity,
-    pub mode: Mode,
     /// Whether the semantic rules are loaded: the API guards judge streamed
     /// values with them only then.
     pub semantic: bool,
-    /// The engine preset of each host the tuning names, lowercase (`None`:
-    /// the host runs none).
-    presets: HashMap<String, Option<u16>>,
-    /// The preset of any other host, if there is one.
-    other_preset: Option<u16>,
+    /// The engine preset of each scope the tuning names (`None`: the scope
+    /// runs none); empty when every scope runs the default's.
+    presets: HashMap<ScopeKey, Option<u16>>,
+    /// The preset of requests no site takes, if there is one.
+    default_preset: Option<u16>,
 }
 
 /// Phase 1 of a request whose body is inspected later
@@ -144,9 +158,10 @@ pub fn wire_headers<'a>(
     extensions.get::<WafWireHeaders>().map_or(headers, |w| &w.0)
 }
 
-/// What phase 1 read of a request, hashed with a key random per process: a
-/// body phase whose head differs (a later step changed a header) evaluates
-/// the head again, as it did before phase 1 was kept.
+/// What phase 1 read of a request (and the scope whose preset it ran),
+/// hashed with a key random per process: a body phase whose head differs
+/// (a later step changed a header) evaluates the head again, as it did
+/// before phase 1 was kept.
 fn head_fingerprint(head: &RequestHead<'_>) -> u64 {
     static KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
     let mut h = KEY.get_or_init(Default::default).build_hasher();
@@ -156,6 +171,7 @@ fn head_fingerprint(head: &RequestHead<'_>) -> u64 {
         head.version,
         head.authority,
         head.peer,
+        head.scope,
     )
         .hash(&mut h);
     for (name, value) in head.headers {
@@ -190,9 +206,9 @@ pub struct RequestHead<'a> {
     /// expect one, so it is supplied from here when absent.
     pub authority: Option<&'a str>,
     pub peer: SocketAddr,
-    /// The site and route the edge guard resolved the request to (None:
-    /// no site).
-    pub scope: Option<&'a crate::scope::ScopeKey>,
+    /// The site and route the router resolved for the request: its
+    /// profile's preset ([`Waf::preset`]). `None`: no site takes it.
+    pub scope: Option<&'a ScopeKey>,
 }
 
 /// Real detections are CRS rules 911100–944999 (requests) and 950100–956999
@@ -200,36 +216,33 @@ pub struct RequestHead<'a> {
 /// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping. The
 /// request-body checks of engine.conf (200002–200016, the ids of
 /// modsecurity.conf-recommended) and the semantic rules' verdicts
-/// (210004/210005: a finding; their inspection rules 210001–210003 also log
-/// incomplete inspections, which are not detections) are detections too.
+/// (210004/210005: a finding, 210101/210102 the same in `detect`; their
+/// inspection rules 210001–210003 also log incomplete inspections, which
+/// are not detections) are detections too.
 fn attack_rule(id: &str) -> bool {
     id.parse::<u32>().is_ok_and(|n| {
         (((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100)
             || (200_002..=200_016).contains(&n)
             || (210_004..=210_005).contains(&n)
+            || (210_101..=210_102).contains(&n)
     })
 }
 
 impl Waf {
     /// Load the rules, in this order: the built-in engine settings, the
     /// request body limit (`body_limit`: the largest a site accepts), the
-    /// CRS's setup, `tuning` (generated SecLang: the LLM API's settings for
-    /// its sites, the policy's CRS tuning, response inspection, virtual
-    /// patches), `before_crs`, with the semantic rules how the two decide
-    /// together (crs-semantic.conf), the CRS rules with the semantic rules
-    /// before its blocking evaluation (REQUEST-949, so their anomaly score
-    /// counts in it), then the operator's `rules`. Without the CRS, the semantic rules
-    /// come after the tuning.
-    /// The hosts of the tuning's presets are read from its comments
+    /// CRS's setup, `tuning` (generated SecLang: the presets of the
+    /// policy's profiles, response inspection, virtual patches),
+    /// `before_crs`, with the semantic rules how the two decide together
+    /// (crs-semantic.conf), the CRS rules with the semantic rules before
+    /// its blocking evaluation (REQUEST-949, so their anomaly score counts
+    /// in it), then the operator's `rules`. Without the CRS, the semantic
+    /// rules come after the tuning. The rules recording what a capability
+    /// in `detect` would have blocked follow the semantic rules and the
+    /// CRS's blocking evaluations.
+    /// The scopes of the tuning's presets are read from its comments
     /// (`waf_tuning::PRESET_MAP`).
-    pub fn load(
-        config: &WafConfig,
-        body_limit: usize,
-        tuning: &str,
-    ) -> anyhow::Result<Option<Self>> {
-        if config.mode == Mode::Off {
-            return Ok(None);
-        }
+    pub fn load(config: &WafConfig, body_limit: usize, tuning: &str) -> anyhow::Result<Self> {
         let directives = Self::directives(config, body_limit, tuning)?;
         let engine = ModSecurity::from_string(&directives)
             .map_err(|e| anyhow::anyhow!("loading WAF rules: {e}"))?;
@@ -251,13 +264,8 @@ impl Waf {
             None => engine,
         };
         anyhow::ensure!(engine.rule_count() > 0, "WAF rule set is empty");
-        tracing::info!(
-            rules = engine.rule_count(),
-            mode = config.mode.as_str(),
-            "WAF loaded"
-        );
         let mut presets = HashMap::new();
-        let mut other_preset = None;
+        let mut default_preset = None;
         for line in tuning.lines() {
             let Some(entry) = line.strip_prefix(crate::security::waf_tuning::PRESET_MAP) else {
                 continue;
@@ -274,23 +282,59 @@ impl Waf {
                         .with_context(|| format!("preset {name} has no rules"))?,
                 ),
             };
-            match (kind, words.next(), words.next()) {
-                ("host", Some(host), None) => {
-                    presets.insert(host.to_ascii_lowercase(), preset);
+            match (kind, words.next(), words.next(), words.next()) {
+                ("scope", Some(site), route, None) => {
+                    let scope = match route {
+                        Some(route) => ScopeKey::route(site, route),
+                        None => ScopeKey::site(site),
+                    };
+                    presets.insert(scope, preset);
                 }
-                ("other", None, None) => other_preset = preset,
+                ("default", None, None, None) => default_preset = preset,
                 _ => anyhow::bail!("malformed preset line {line:?}"),
             }
         }
+        let distinct: std::collections::HashSet<u16> = presets
+            .values()
+            .chain(std::iter::once(&default_preset))
+            .flatten()
+            .copied()
+            .collect();
+        tracing::info!(
+            rules = engine.rule_count(),
+            presets = distinct.len(),
+            "WAF loaded"
+        );
+        // Every scope running the same preset (or none): no lookup.
+        if presets.values().all(|p| *p == default_preset) {
+            presets.clear();
+        }
         let waf = Self {
             engine,
-            mode: config.mode,
             semantic: config.semantic,
             presets,
-            other_preset,
+            default_preset,
         };
         waf.warm_up();
-        Ok(Some(waf))
+        Ok(waf)
+    }
+
+    /// The engine presets in use (each distinct effective WAF profile is
+    /// one), and the rules each one's transactions take over prepared.
+    pub fn presets(&self) -> Vec<(String, usize)> {
+        let ruleset = self.engine.ruleset();
+        let mut out: Vec<(String, usize)> = ruleset
+            .presets()
+            .map(|name| {
+                let preset = self.engine.preset(name);
+                (
+                    name.to_string(),
+                    self.engine.prepared_rule_count_for(preset),
+                )
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     /// The SecLang [`load`](Self::load) loads.
@@ -337,20 +381,28 @@ impl Waf {
             out.push('\n');
         }
         let mut semantic = config.semantic.then_some(builtin::SEMANTIC);
-        for file in crs_rules.iter().flatten() {
-            let blocking = file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("REQUEST-949"));
-            if blocking && let Some(text) = semantic.take() {
-                out.push_str(text);
-                out.push('\n');
-            }
-            include(&mut out, file)?;
-        }
-        if let Some(text) = semantic {
+        let push = |out: &mut String, text: &str| {
             out.push_str(text);
             out.push('\n');
+        };
+        for file in crs_rules.iter().flatten() {
+            let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("REQUEST-949")
+                && let Some(text) = semantic.take()
+            {
+                push(&mut out, text);
+                push(&mut out, builtin::MODES_SEMANTIC);
+            }
+            include(&mut out, file)?;
+            if name.starts_with("REQUEST-949") {
+                push(&mut out, builtin::MODES_CRS_REQUEST);
+            } else if name.starts_with("RESPONSE-959") {
+                push(&mut out, builtin::MODES_CRS_RESPONSE);
+            }
+        }
+        if let Some(text) = semantic {
+            push(&mut out, text);
+            push(&mut out, builtin::MODES_SEMANTIC);
         }
         for path in &config.rules {
             include(&mut out, path)?;
@@ -417,30 +469,25 @@ impl Waf {
         &self.engine
     }
 
-    /// The preset of the request's host: its Host header (the first, which
-    /// the router reads too; HTTP/1.1 and HTTP/2 refuse a second), else its
-    /// authority, lowercase, without a port. A request with neither runs
-    /// none, as no rule matching a Host header matches it.
+    /// The preset of the request's scope: the site and route the router
+    /// resolved (#175), never the Host header or path again, so the WAF and
+    /// the handler agree on where the request goes. A route the tuning does
+    /// not name takes its site's; a request no site takes, the default.
     fn preset(&self, head: &RequestHead<'_>) -> Option<u16> {
-        if self.presets.is_empty() && self.other_preset.is_none() {
-            return None;
+        if self.presets.is_empty() {
+            return self.default_preset;
         }
-        let name = match head.authority.filter(|a| !a.is_empty()) {
-            Some(authority) => crate::sites::strip_authority_host_port_bytes(authority.as_bytes()),
-            None => crate::sites::strip_host_port_bytes(
-                head.headers.get(wafi_http_types::header::HOST)?.as_bytes(),
-            ),
+        let Some(scope) = head.scope else {
+            return self.default_preset;
         };
-        let found = std::str::from_utf8(name).ok().and_then(|name| {
-            if name.bytes().any(|b| b.is_ascii_uppercase()) {
-                self.presets.get(&name.to_ascii_lowercase())
-            } else {
-                self.presets.get(name)
-            }
-        });
-        match found {
+        match self.presets.get(scope) {
             Some(preset) => *preset,
-            None => self.other_preset,
+            None if scope.route.is_some() => self
+                .presets
+                .get(&ScopeKey::site(scope.site.clone()))
+                .copied()
+                .unwrap_or(self.default_preset),
+            None => self.default_preset,
         }
     }
 
@@ -448,49 +495,69 @@ impl Waf {
         Self::verdict_since(tx, 0, 0)
     }
 
+    /// The verdict of a transaction's last phase: its intervention, or
+    /// what a capability in `detect` recorded it would have blocked
+    /// ([`DETECT_MARKERS`]). Phase 1 alone (a body phase follows) reports
+    /// only an intervention ([`Self::intervened`]): the detection is
+    /// reported once, with the request's verdict.
     fn verdict_since(
         tx: &wafi_modsec::engine::Transaction,
         msg_start: usize,
         matched_start: usize,
     ) -> Option<Verdict> {
-        tx.intervention().map(|i| {
-            // Detections log a message with a severity; flow-control rules
-            // (skips, setvars) do not.
-            let mut rules: Vec<String> = Vec::new();
-            let mut variables: Vec<(String, String)> = Vec::new();
-            for message in &tx.messages()[msg_start..] {
-                if let (Some(id), Some(_)) = (&message.rule_id, message.severity)
-                    && attack_rule(id)
+        let detect_only = tx.intervention().is_none();
+        if detect_only
+            && !tx.matched_rules()[matched_start..]
+                .iter()
+                .any(|id| id.parse::<u32>().is_ok_and(|n| DETECT_MARKERS.contains(&n)))
+        {
+            return None;
+        }
+        let status = tx.intervention().map_or(403, |i| i.status);
+        // Detections log a message with a severity; flow-control rules
+        // (skips, setvars) do not.
+        let mut rules: Vec<String> = Vec::new();
+        let mut variables: Vec<(String, String)> = Vec::new();
+        for message in &tx.messages()[msg_start..] {
+            if let (Some(id), Some(_)) = (&message.rule_id, message.severity)
+                && attack_rule(id)
+            {
+                if !rules.contains(id) {
+                    rules.push(id.clone());
+                }
+                if let Some(variable) = message.data.as_deref().and_then(matched_variable)
+                    && !variables.iter().any(|(r, v)| r == id && *v == variable)
                 {
-                    if !rules.contains(id) {
-                        rules.push(id.clone());
-                    }
-                    if let Some(variable) = message.data.as_deref().and_then(matched_variable)
-                        && !variables.iter().any(|(r, v)| r == id && *v == variable)
-                    {
-                        variables.push((id.clone(), variable));
-                    }
+                    variables.push((id.clone(), variable));
                 }
             }
-            if rules.is_empty() {
-                rules = tx.matched_rules()[matched_start..]
-                    .iter()
-                    .filter(|id| attack_rule(id))
-                    .cloned()
-                    .collect();
-            }
-            Verdict {
-                status: if i.status >= 400 { i.status } else { 403 },
-                rules,
-                variables,
-            }
+        }
+        if rules.is_empty() {
+            rules = tx.matched_rules()[matched_start..]
+                .iter()
+                .filter(|id| attack_rule(id))
+                .cloned()
+                .collect();
+        }
+        Some(Verdict {
+            detect_only,
+            status: if status >= 400 { status } else { 403 },
+            rules,
+            variables,
         })
+    }
+
+    /// An intervention only: what phase 1 reports when the body phase
+    /// goes on with the transaction.
+    fn intervened(tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
+        tx.intervention()?;
+        Self::verdict(tx)
     }
 
     /// Phase 1 only: request line and headers (a body follows later).
     pub fn check_head(&self, head: &RequestHead<'_>) -> Option<Verdict> {
         match self.transaction(head) {
-            Ok(tx) => Self::verdict(&tx),
+            Ok(tx) => Self::intervened(&tx),
             Err(e) => {
                 tracing::warn!(error = %e, "WAF could not evaluate request headers");
                 None
@@ -503,7 +570,7 @@ impl Waf {
     pub fn check_head_keeping(&self, head: &RequestHead<'_>) -> (Option<Verdict>, PendingHead) {
         match self.transaction(head) {
             Ok(tx) => {
-                let verdict = Self::verdict(&tx);
+                let verdict = Self::intervened(&tx);
                 let kept = (head_fingerprint(head), tx, false);
                 (verdict, PendingHead(Arc::new(Mutex::new(Some(kept)))))
             }
@@ -551,7 +618,7 @@ impl Waf {
         let Some((mut tx, false)) = self.take_kept(pending, fingerprint) else {
             return self.check_body_with(head, body, values);
         };
-        if let Some(v) = Self::verdict(&tx) {
+        if let Some(v) = Self::intervened(&tx) {
             return Some(v);
         }
         let result = tx
@@ -671,7 +738,7 @@ impl Waf {
         values: &[(String, String)],
     ) -> Option<Verdict> {
         let result = self.transaction(head).and_then(|mut tx| {
-            if let Some(v) = Self::verdict(&tx) {
+            if let Some(v) = Self::intervened(&tx) {
                 return Ok(Some(v));
             }
             tx.append_request_body(body).map_err(|e| e.to_string())?;
@@ -787,7 +854,7 @@ pub(crate) struct OwnedHead {
     headers: HeaderMap,
     authority: Option<String>,
     peer: SocketAddr,
-    scope: Option<crate::scope::ScopeKey>,
+    scope: Option<ScopeKey>,
 }
 
 impl OwnedHead {
@@ -839,22 +906,18 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
-    /// The LLM gateway's WAF: the CRS with the tuning of one LLM site for
-    /// every host.
+    /// The LLM gateway's WAF: the CRS with the settings of the LLM API for
+    /// every request.
     pub fn test_waf() -> Waf {
         let root = repo_root();
-        let llm = crate::config::Config {
-            sites: vec![crate::config::Site {
-                name: "default".into(),
-                kind: crate::config::SiteKind::new("llm"),
-                ..Default::default()
-            }],
-            ..Default::default()
+        let llm = crate::security::profiles::WafScope {
+            profile: Default::default(),
+            llm: Some(String::new()),
+            grpc: false,
         };
-        let tuning = crate::security::waf_tuning::generate(&llm, &Default::default()).unwrap();
+        let tuning = crate::security::waf_tuning::generate(&[(None, llm)]).unwrap();
         Waf::load(
             &WafConfig {
-                mode: Mode::Block,
                 crs: Some(root.join("third_party/coreruleset")),
                 semantic: false,
                 before_crs: Vec::new(),
@@ -863,7 +926,6 @@ mod tests {
             1 << 20,
             &tuning,
         )
-        .unwrap()
         .unwrap()
     }
 
@@ -881,7 +943,6 @@ mod tests {
         )
         .unwrap();
         let config = WafConfig {
-            mode: Mode::Block,
             crs: Some(root.join("third_party/coreruleset")),
             semantic: true,
             before_crs: Vec::new(),
@@ -900,9 +961,15 @@ mod tests {
         // that a threshold they set wins, and before the CRS rules.
         assert!(at("pl4.conf") < at("id:210010"));
         assert!(at("id:210010") < at("REQUEST-901-INITIALIZATION.conf"));
-        // The semantic rules count in the CRS's blocking evaluation.
-        assert!(at("id:210005") < at("REQUEST-949-BLOCKING-EVALUATION.conf"));
-        assert!(at("REQUEST-949-BLOCKING-EVALUATION.conf") < at("after-crs"));
+        // The semantic rules count in the CRS's blocking evaluation; what
+        // a capability in `detect` would have blocked is recorded after the
+        // rules that would have blocked it.
+        assert!(at("id:210005") < at("id:210102"));
+        assert!(at("id:210102") < at("REQUEST-949-BLOCKING-EVALUATION.conf"));
+        assert!(at("REQUEST-949-BLOCKING-EVALUATION.conf") < at("id:210112"));
+        assert!(at("id:210112") < at("RESPONSE-950"));
+        assert!(at("RESPONSE-959-BLOCKING-EVALUATION.conf") < at("id:210114"));
+        assert!(at("id:210114") < at("after-crs"));
         assert!(directives.contains("SecRequestBodyLimit 1048576"));
         let tuning = "SecAction \"id:9000100,phase:1,pass,nolog,t:none,\
             setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |application/json|'\"\n";
@@ -910,7 +977,7 @@ mod tests {
             before_crs: Vec::new(),
             ..config
         };
-        let tuned = Waf::load(&config, 1 << 20, tuning).unwrap().unwrap();
+        let tuned = Waf::load(&config, 1 << 20, tuning).unwrap();
         let headers = headers(&[
             ("content-type", "application/x-www-form-urlencoded"),
             ("content-length", "25"),
@@ -933,13 +1000,12 @@ mod tests {
         let root = repo_root();
         let load = |semantic: bool, tuning: &str| {
             let config = WafConfig {
-                mode: Mode::Block,
                 crs: Some(root.join("third_party/coreruleset")),
                 semantic,
                 before_crs: Vec::new(),
                 rules: Vec::new(),
             };
-            Waf::load(&config, 1 << 20, tuning).unwrap().unwrap()
+            Waf::load(&config, 1 << 20, tuning).unwrap()
         };
         // Forms as well as JSON (the LLM API's settings allow JSON only).
         let forms = "SecAction \"id:9000100,phase:1,pass,nolog,t:none,\
@@ -1084,18 +1150,19 @@ mod tests {
         assert!(checked > 30, "{checked}");
     }
 
-    /// Per-site tuning is an engine preset, chosen by the request's host:
-    /// its rules stand before CRS's initialization, where crs-setup's
-    /// settings are, and that initialization stays prepared for every
-    /// preset and for requests of none (a rule matching the Host header
-    /// there made every request run ~55 setup rules again). It acts on its
-    /// hosts alone: one host's methods allow PUT, which CRS's defaults refuse
-    /// elsewhere; another host runs at paranoia level 2.
+    /// A scope's settings are an engine preset, chosen by the scope the
+    /// router resolved for the request: its rules stand before CRS's
+    /// initialization, where crs-setup's settings are, and that
+    /// initialization stays prepared for every preset and for requests of
+    /// none (a rule matching the Host header there made every request run
+    /// ~55 setup rules again). It acts on its scopes alone: one scope's
+    /// methods allow PUT, which CRS's defaults refuse elsewhere; requests
+    /// no site takes run at paranoia level 2. The Host header plays no
+    /// part, and a route the tuning does not name takes its site's.
     #[test]
-    fn site_tuning_keeps_crs_initialization_prepared() {
+    fn scope_presets_keep_crs_initialization_prepared() {
         let root = repo_root();
         let config = WafConfig {
-            mode: Mode::Block,
             crs: Some(root.join("third_party/coreruleset")),
             semantic: false,
             before_crs: Vec::new(),
@@ -1109,10 +1176,12 @@ mod tests {
             SecAction \"id:9000102,phase:1,pass,nolog,t:none,tag:'wafi-preset/strict',\
             setvar:tx.blocking_paranoia_level=2,setvar:tx.detection_paranoia_level=2,\
             ctl:ruleRemoveById=920350\"\n\
-            # wafi-preset put host put.example\n\
-            # wafi-preset strict other\n";
-        let plain = Waf::load(&config, 1 << 20, "").unwrap().unwrap();
-        let tuned = Waf::load(&config, 1 << 20, tuning).unwrap().unwrap();
+            # wafi-preset put scope put\n\
+            # wafi-preset - scope plain\n\
+            # wafi-preset - scope put /plain/\n\
+            # wafi-preset strict default\n";
+        let plain = Waf::load(&config, 1 << 20, "").unwrap();
+        let tuned = Waf::load(&config, 1 << 20, tuning).unwrap();
         let base = plain.engine.prepared_rule_count();
         assert!(base > 20, "{base}");
         assert_eq!(tuned.engine.prepared_rule_count(), base);
@@ -1122,47 +1191,63 @@ mod tests {
         assert_eq!(tuned.engine.prepared_rule_count_for(put), base + 1);
         assert_eq!(tuned.engine.prepared_rule_count_for(strict), base + 1);
 
-        let host = |name: &str| {
-            let mut headers = headers(&[]);
-            headers.insert("host", name.parse().unwrap());
-            headers
+        let put_scope = ScopeKey::site("put");
+        let put_route = ScopeKey::route("put", "/api/");
+        let put_plain = ScopeKey::route("put", "/plain/");
+        let plain_scope = ScopeKey::site("plain");
+        let other = ScopeKey::site("other");
+        for host in ["put.example", "plain.example", "other.example"] {
+            let mut h = headers(&[]);
+            h.insert("host", host.parse().unwrap());
+            let at = |scope: Option<&ScopeKey>| {
+                let mut head = head("GET", "/", &h);
+                head.scope = scope;
+                tuned.preset(&head)
+            };
+            assert_eq!(at(Some(&put_scope)), put);
+            assert_eq!(at(Some(&put_route)), put, "a route takes its site's");
+            assert_eq!(at(Some(&put_plain)), None, "unless it has its own");
+            assert_eq!(at(Some(&plain_scope)), None);
+            assert_eq!(at(Some(&other)), strict, "a scope no line names");
+            assert_eq!(at(None), strict);
+        }
+        let check = |method: &str, scope: Option<&ScopeKey>| {
+            let h = headers(&[]);
+            let mut head = head(method, "/", &h);
+            head.scope = scope;
+            tuned.check_body(&head, b"").is_some()
         };
-        let put_host = host("put.example");
-        let put_host_port = host("PUT.Example:8443");
-        let other_host = host("other.example");
-        let mut no_host = headers(&[]);
-        no_host.remove("host");
-        assert_eq!(tuned.preset(&head("GET", "/", &put_host)), put);
-        assert_eq!(tuned.preset(&head("GET", "/", &put_host_port)), put);
-        assert_eq!(tuned.preset(&head("GET", "/", &other_host)), strict);
-        assert_eq!(tuned.preset(&head("GET", "/", &no_host)), None);
-        assert!(
-            tuned
-                .check_body(&head("PUT", "/", &put_host), b"")
-                .is_none()
-        );
-        assert!(
-            tuned
-                .check_body(&head("PUT", "/", &put_host_port), b"")
-                .is_none()
-        );
-        assert!(
-            tuned
-                .check_body(&head("PUT", "/", &other_host), b"")
-                .is_some()
-        );
-        assert!(tuned.check_body(&head("PUT", "/", &no_host), b"").is_some());
-        // Paranoia level 2 on the other hosts only.
-        let level = |headers: &HeaderMap| {
-            let tx = tuned.transaction(&head("GET", "/", headers)).unwrap();
+        assert!(!check("PUT", Some(&put_scope)));
+        assert!(!check("PUT", Some(&put_route)));
+        assert!(check("PUT", Some(&plain_scope)));
+        assert!(check("PUT", None));
+        // Paranoia level 2 where the default preset runs only.
+        let level = |scope: Option<&ScopeKey>| {
+            let h = headers(&[]);
+            let mut head = head("GET", "/", &h);
+            head.scope = scope;
+            let tx = tuned.transaction(&head).unwrap();
             tx.tx()
                 .iter()
                 .find(|(key, _)| *key == "detection_paranoia_level")
                 .map(|(_, value)| value.to_string())
         };
-        assert_eq!(level(&other_host).as_deref(), Some("2"));
-        assert_eq!(level(&put_host).as_deref(), Some("1"));
-        assert_eq!(level(&no_host).as_deref(), Some("1"));
+        assert_eq!(level(None).as_deref(), Some("2"));
+        assert_eq!(level(Some(&put_scope)).as_deref(), Some("1"));
+        assert_eq!(level(Some(&plain_scope)).as_deref(), Some("1"));
+        // A transaction kept from phase 1 under one scope is not gone on
+        // with under another.
+        let h = headers(&[]);
+        let mut first = head("PUT", "/", &h);
+        first.scope = Some(&put_scope);
+        let (_, pending) = tuned.check_head_keeping(&first);
+        let mut second = head("PUT", "/", &h);
+        second.scope = Some(&plain_scope);
+        assert!(
+            tuned
+                .check_body_after(&second, b"", Some(&pending))
+                .is_some()
+        );
     }
 
     fn head<'a>(method: &'a str, uri: &'a str, headers: &'a HeaderMap) -> RequestHead<'a> {
@@ -1399,13 +1484,7 @@ mod tests {
              SecRule ARGS:q \"@contains bad\" \"id:3,phase:2,deny,status:403,msg:'bad'\"\n",
         )
         .unwrap();
-        let waf = Waf::load(
-            &WafConfig::bare(Mode::Block, vec![rules.to_path_buf()]),
-            1 << 20,
-            "",
-        )
-        .unwrap()
-        .unwrap();
+        let waf = Waf::load(&WafConfig::bare(vec![rules.to_path_buf()]), 1 << 20, "").unwrap();
         std::fs::remove_file(&rules).unwrap();
         let form = ("content-type", "application/x-www-form-urlencoded");
         for (skip, blocked) in [(true, false), (false, true)] {
@@ -1450,13 +1529,7 @@ mod tests {
              SecRule RESPONSE_BODY \"@contains SECRET_STACK_TRACE\" \"id:951100,phase:4,deny,status:500,severity:'CRITICAL',msg:'outbound leak'\"\n",
         )
         .unwrap();
-        let waf = Waf::load(
-            &WafConfig::bare(Mode::Block, vec![rules.to_path_buf()]),
-            1 << 20,
-            "",
-        )
-        .unwrap()
-        .unwrap();
+        let waf = Waf::load(&WafConfig::bare(vec![rules.to_path_buf()]), 1 << 20, "").unwrap();
         std::fs::remove_file(&rules).unwrap();
 
         let req_h = headers(&[("content-type", "application/x-www-form-urlencoded")]);
@@ -1507,13 +1580,7 @@ mod tests {
              SecRule RESPONSE_BODY \"@contains secret\" \"\"\n",
         )
         .unwrap();
-        let waf = Waf::load(
-            &WafConfig::bare(Mode::Block, vec![rules.to_path_buf()]),
-            1 << 20,
-            "",
-        )
-        .unwrap()
-        .unwrap();
+        let waf = Waf::load(&WafConfig::bare(vec![rules.to_path_buf()]), 1 << 20, "").unwrap();
         std::fs::remove_file(&rules).unwrap();
         let form = ("content-type", "application/x-www-form-urlencoded");
         let mut seen = std::collections::HashSet::new();
@@ -1572,98 +1639,5 @@ mod tests {
             );
         }
         assert!(seen.contains(&None));
-    }
-
-    #[test]
-    fn pass29_preset_host_canonicalization_matches_site_routing() {
-        let mut waf = test_waf();
-        waf.presets
-            .insert("strict.example.com".to_string(), Some(7));
-        waf.presets.insert("[::1]".to_string(), Some(9));
-        waf.other_preset = Some(1);
-
-        for (authority, host_hdr, expected_preset, expected_site_host) in [
-            (
-                Some("strict.example.com:8443"),
-                None,
-                Some(7),
-                "strict.example.com",
-            ),
-            (
-                Some("STRICT.EXAMPLE.COM:443"),
-                None,
-                Some(7),
-                "strict.example.com",
-            ),
-            (
-                Some("strict.example.com:"),
-                None,
-                Some(1),
-                "strict.example.com:",
-            ),
-            (
-                Some("strict.example.com:x"),
-                None,
-                Some(1),
-                "strict.example.com:x",
-            ),
-            (
-                None,
-                Some("strict.example.com:"),
-                Some(1),
-                "strict.example.com:",
-            ),
-            (
-                None,
-                Some("strict.example.com:x"),
-                Some(1),
-                "strict.example.com:x",
-            ),
-            (Some("[::1]:8443"), None, Some(9), "[::1]"),
-            (Some("[::1]"), None, Some(9), "[::1]"),
-            (None, Some("[::1]:8443"), Some(9), "[::1]"),
-            (Some("[::1]:"), None, Some(1), "[::1]:"),
-            (
-                Some("other.example.com:443"),
-                None,
-                Some(1),
-                "other.example.com",
-            ),
-        ] {
-            let mut h = wafi_http_types::HeaderMap::new();
-            if let Some(v) = host_hdr {
-                h.insert(wafi_http_types::header::HOST, v.parse().unwrap());
-            }
-            let mut req_head = head("GET", "/", &h);
-            req_head.authority = authority;
-            assert_eq!(
-                waf.preset(&req_head),
-                expected_preset,
-                "preset mismatch: authority={authority:?} host={host_hdr:?}"
-            );
-            let mut rb = wafi_http_types::Request::builder();
-            if let Some(auth) = authority {
-                rb = rb.uri(format!("https://{auth}/"));
-            } else {
-                rb = rb.uri("/");
-            }
-            if let Some(v) = host_hdr {
-                rb = rb.header(wafi_http_types::header::HOST, v);
-            }
-            match rb.body(()) {
-                Ok(req) => assert_eq!(
-                    crate::sites::request_host(&req).as_deref(),
-                    Some(expected_site_host),
-                    "request_host mismatch: authority={authority:?} host={host_hdr:?}"
-                ),
-                // Strict RFC 3986 URI validation rejects non-numeric authority
-                // ports (e.g. `strict.example.com:x`) before a Request can exist.
-                Err(_) => assert_eq!(
-                    authority,
-                    Some("strict.example.com:x"),
-                    "unexpected URI build error for authority={authority:?}"
-                ),
-            }
-        }
     }
 }

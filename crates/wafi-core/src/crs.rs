@@ -13,7 +13,7 @@ use anyhow::{Context, bail, ensure};
 use wafi_common::sha256::Sha256;
 
 use crate::config::Config;
-use crate::waf::{Mode, RequestHead, Waf, WafConfig};
+use crate::waf::{RequestHead, Waf, WafConfig};
 
 const RELEASES: &str = "https://api.github.com/repos/coreruleset/coreruleset/releases";
 const MAX_DOWNLOAD: usize = 64 * 1024 * 1024;
@@ -317,13 +317,12 @@ fn walk(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// The gateway's WAF configuration with `candidate` as its CRS, blocking.
+/// The gateway's WAF configuration with `candidate` as its CRS.
 fn candidate_rules(config: &Config, candidate: &Path) -> WafConfig {
     let mut waf = config
         .waf
         .clone()
-        .unwrap_or_else(|| WafConfig::bare(Mode::Block, Vec::new()));
-    waf.mode = Mode::Block;
+        .unwrap_or_else(|| WafConfig::bare(Vec::new()));
     waf.crs = Some(candidate.to_path_buf());
     waf
 }
@@ -348,6 +347,8 @@ pub fn smoke_test(config: &Config, candidate: &Path) -> anyhow::Result<()> {
         peer: "203.0.113.1:1".parse().unwrap(),
         scope: None,
     };
+    // Detected (refused, or recorded where the policy's defaults have a
+    // capability in `detect`).
     ensure!(
         waf.check_body(
             &head("/v1/models?id=1%27%20UNION%20SELECT%20password%20FROM%20users--"),

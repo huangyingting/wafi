@@ -29,7 +29,7 @@ use wafi_modsec::operators::{DetectSemanticOperator, Operator};
 use super::Mode;
 use crate::waf::ProtocolValues;
 
-/// Site configuration for GraphQL protection (`[sites."<host>".api.graphql]`).
+/// Site configuration for GraphQL protection (`[sites.<name>.api.graphql]`).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GraphQlSiteConfig {
@@ -55,7 +55,7 @@ impl Default for GraphQlSiteConfig {
     }
 }
 
-/// Site configuration for gRPC / Protobuf protection (`[sites."<host>".api.grpc]`).
+/// Site configuration for gRPC / Protobuf protection (`[sites.<name>.api.grpc]`).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GrpcSiteConfig {
@@ -648,7 +648,6 @@ mod tests {
     fn graphql_request_cost() {
         let waf = crate::waf::Waf::load(
             &crate::waf::WafConfig {
-                mode: crate::waf::Mode::Block,
                 crs: None,
                 semantic: true,
                 before_crs: Vec::new(),
@@ -657,7 +656,6 @@ mod tests {
             1 << 20,
             "",
         )
-        .unwrap()
         .unwrap();
         let guard = GraphQlGuard::compile(GraphQlSiteConfig::default()).unwrap();
         let mut headers = wafi_http_types::HeaderMap::new();
