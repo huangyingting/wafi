@@ -1724,7 +1724,7 @@ the backend's. A window pays only when it spans two or more token gaps: at
 quarter at 1,000 streams (21 against 28 µs; the 99th percentile of the time
 to the first token no worse) and added about 10 ms to the 99th percentile
 of the gap between tokens; 10 ms gained nothing (2026-12-29;
-[evaluation.md](evaluation.md#l1-harness-and-stream-write-coalescing-2026-12-29-rig-3-xeon-8370c-4-vcpu)).
+[evaluation.md](evaluation.md#l1-streamed-completions-and-stream-write-coalescing-2026-12-29)).
 
 ## Security policy
 
