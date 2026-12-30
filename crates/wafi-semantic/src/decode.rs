@@ -1286,10 +1286,11 @@ fn decode_base64_text(src: &[u8]) -> Option<Vec<u8>> {
         }
         i += 4;
         // The check below is certain to reject once a byte is neither NUL
-        // nor printable (so not UTF-16) and two control bytes, two NULs or
-        // three non-printables are seen: stop decoding the prefix early.
+        // nor printable (so not UTF-16) and two control bytes or two NULs
+        // are seen: stop decoding the prefix early. (Other non-printable
+        // bytes may still count as UTF-8 text, so they decide nothing yet.)
         let not_text = stack_len - nuls - printable;
-        if not_text > 0 && (non_nul_ctrl > 1 || nuls > 1 || stack_len - printable > 2) {
+        if not_text > 0 && (non_nul_ctrl > 1 || nuls > 1) {
             return None;
         }
     }
