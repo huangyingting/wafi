@@ -94,7 +94,7 @@ comments name them "step 1" to "step 4".
 
 ```mermaid
 flowchart LR
-    V["value (bytes)"] --> P["step 2: ByteProfile<br/>one pass, 32 byte classes"]
+    V["value (bytes)"] --> P["step 2: ByteProfile<br/>one pass, 31 byte classes"]
     P --> G{"guess: maybe_matches<br/>per language"}
     V --> D["step 1: decode<br/>bounded, at most 16 variants"]
     D --> DV["decoded variants<br/>each with its profile and decode path"]
@@ -151,9 +151,9 @@ them to `Engine::inspect_with_variants` instead.
 ### 2.2 Step 2: guess (the byte profile)
 
 `ByteProfile::of` (`crates/wafi-semantic/src/profile.rs`) reads the value
-once and records which of 32 byte classes it holds (lower and upper
-letters, digits, quotes, `<`, `>`, brackets, `$`, `%`, `;`, `|`, `&`,
-`/`, `\`, NUL, control bytes, non-ASCII, ...). Each analyser's
+once and records, in a 32-bit mask, which of 31 byte classes it holds
+(lower and upper letters, digits, quotes, `<`, `>`, brackets, `$`, `%`,
+`;`, `|`, `&`, `/`, `\`, NUL, control bytes, non-ASCII, ...). Each analyser's
 `maybe_matches` tests that mask against what its language needs (SQL needs
 a quote, a space, a parenthesis, an `=` or similar; HTML needs `<` or
 `on...=` or `javascript:`; a path needs `.` or `%`), so most benign
@@ -549,6 +549,10 @@ protected"). The tuning turns a mode into SecLang actions
   loaded after semantic.conf) logs the same findings without refusing, and
   the gateway reports a request in which one matched as a verdict that
   does not refuse.
+
+In both, rule 210010 is gone, so under the CRS the CRS decides alone again,
+at its own anomaly threshold (§6.4): with the semantic rules not blocking,
+injection would otherwise not be blocked by anything.
 
 Detect mode is how a site runs the semantic rules in shadow before
 blocking with them.
