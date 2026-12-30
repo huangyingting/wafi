@@ -109,10 +109,19 @@ something that went wrong or nearly did.
 4. **Parallel agents on one 8-core machine were not faster.** Builds
    compete for the same cores and disk, and merging their edits cost more
    than it saved. Work sequentially, and parallelise only across machines
-   or disjoint files.
+   or disjoint files. What made parallel work pay later (the #175
+   configuration model, 2026-12-30): every build and test on the 48-core
+   build VM (`scripts/ci/vm-cargo.sh`, one source and target directory per
+   worktree), the work split by files, and the shared interface committed
+   first (a `ScopeKey` type both sides coded against), so the two halves
+   merged without conflicts. Give each failing test one owner: two workers
+   fixed the same three failures independently.
 5. **Clean up what you start.** Stale background wait loops piled up
    unnoticed, and debug builds filled the disk. Stop background jobs once
-   their result is read, and keep one target directory per purpose.
+   their result is read, and keep one target directory per purpose. A wait
+   loop must not test `pgrep -f <pattern>` when the pattern is in its own
+   command line: the loop matches itself and never ends (eight such loops
+   ran for up to 29 hours). Wait on a result file or a recorded PID.
 6. **Two machines on one function lose each other's work.** The WAF's
    Content-Type handling was rewritten in four successive waves on one
    machine while the other fixed what each wave broke in the ModSecurity
@@ -245,3 +254,60 @@ work does not repeat the loop.
 5. **Reference archive.** The complete 52-pass multi-parser `decode.rs`
    prototype remains inspectable in git history at commit `8456822`
    (`git show 8456822:crates/wafi-inspect/src/decode.rs`).
+
+## 5. Detection, scoping and evaluation (2026-12-30)
+
+1. **A budget reached is a notice, not a finding.** Hardening that turned
+   probe caps and lookahead byte budgets into Medium findings (XSS quote
+   caps, shell and template lookaheads) took Dev `benign_hard` from 0.17%
+   to 6.3% false positives, and every security test still passed. A limit
+   says the inspection is incomplete; the policy layer decides what that
+   means (`incomplete=match`, rule 210006 scoring, docs/waf-semantic-engine.md).
+   Run the benign baseline after every security change to a detector, as
+   the recall suites run after every change to the engine: the false
+   positive rate is a gate, not a report.
+2. **A protection follows the router's decision; it never matches the
+   path again.** The LLM API's CRS exclusions matched completion paths by
+   regex on every site, so a proxied service with its own
+   `/v1/chat/completions` lost the injection rules on its prompts (security
+   finding E11). Any second matcher (a regex, another normalisation,
+   another case rule) is a differential an attacker can aim between. The
+   gateway now resolves each request's site and route once, in the edge
+   guard, and every protection reads that `ScopeKey`; the same holds for
+   letter case (`path_case`) where the upstream ignores it. Test it with
+   path spellings against each capability (`tests/scopes.rs`), not only
+   against the router.
+3. **Combine detectors by what each is sure of, from per-rule evidence.**
+   OR-ing the CRS and the semantic rules gave the best detection and the
+   CRS's false positives (23% of `benign_full`). Recording each rule's
+   score per request once (`combo_dump`) and computing policies offline
+   (`scripts/eval/combo.py`, seconds per policy) showed one rule, 920420,
+   behind a third of them (browser beacons sent as `text/plain`). The
+   default that followed decides each attack class by the engine that
+   parses it (docs/evaluation.md, "Combining the CRS and the semantic
+   rules"), the way F5's violation ratings and Cloudflare's managed rules
+   do, and widens the allowlists to what browsers and APIs send today. Check
+   the computed policy against the real rule set request by request before
+   shipping it (it caught a multipart counter rule that would have refused
+   every form).
+4. **Keep evaluation splits to their purpose.** `train` is for models;
+   rule-engine baselines are on `val`; `locked_holdout` is read once per
+   release. A holdout reported through months of development is no longer
+   blind, which is why the datasets were re-salted (wafi-datasets#2), and
+   the re-salt showed the ML export's shortcut defences had been tuned to
+   the old split (metadata AUC 0.527 there, 0.675 on the new one). A
+   defence tuned on one split is tested under a second salt before it is
+   trusted.
+5. **A default must not change latency.** The first built-in `llm` profile
+   turned on output scanning, which holds a stream's tokens back for a
+   window: correct as a choice, wrong as a silent default (the streaming
+   tests caught it). Defaults that add buffering or delay are opt-in.
+6. **Bound a randomised test by computing the distribution.** A HyperLogLog
+   test keyed per process failed one run in 170; a simulation of the
+   estimator gave the bound that cannot fail (and the exact failure rate of
+   the old one) instead of a widened guess.
+7. **Check what the documentation claims against the code.** Docs written
+   in parallel from a design overstated what the path-spelling tests
+   covered and promised API state across a process restart that a restart
+   cannot keep; a read of the code before merging corrected both.
+
