@@ -24,7 +24,11 @@ cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
   its bug (or the target's) is fixed, under a name saying what it found
   (`seeds/inspect_ir/cookie-stand-in-code-point-1`), so every run tries it
   again; the fix itself gets a regression test in its crate.
-- **Corpora** grow in `corpus/<target>` (not kept).
+- **Corpora** grow in `corpus/<target>` (not kept). `run.sh` minimises a
+  corpus past `CORPUS_MAX_MB` (64) before fuzzing it, keeping only the
+  inputs that reach code the others do not (libFuzzer's `-merge=1`, as
+  `cargo fuzz cmin`); `CMIN=always` minimises every corpus (the daily and
+  nightly runs do on Sundays), `CMIN=never` none.
 - **Crashes, hangs** (over 10 s) and runs out of memory (4 GiB) land in
   `artifacts/<target>/`. To reproduce one:
   `cargo +nightly fuzz run <target> artifacts/<target>/<file>`.

@@ -8,7 +8,10 @@
 #              DAILY_FUZZ_SECONDS (1800) each, all at once at nice 19, from the
 #              corpora kept in ~/persist/fuzz-corpus (the OS disk: /mnt is
 #              wiped on deallocation); each input that failed is run again
-#              alone and saved under <out>/fuzz/
+#              alone and saved under <out>/fuzz/. On Sundays (UTC) every
+#              corpus is minimised first, on other days one past
+#              CORPUS_MAX_MB (64); DAILY_FUZZ_CMIN=always|auto|never
+#              overrides (fuzz/run.sh's CMIN)
 #   compare    tools/compare's differential tests (cargo test --profile
 #              compare: optimised, with overflow checks and debug assertions)
 #              with the test data, DAILY_COMPARE_SCALE (20) times the inputs and
@@ -33,6 +36,8 @@ ROOT=${DAILY_TARGET_ROOT:-/mnt/build}
 TESTDATA=${TESTDATA:-/mnt/build/testdata}
 PERSIST=${DAILY_PERSIST:-$HOME/persist}
 FUZZ_SECONDS=${DAILY_FUZZ_SECONDS:-1800}
+# Corpora only grow: weekly, each is cut to the inputs that add coverage.
+FUZZ_CMIN=${DAILY_FUZZ_CMIN:-$([ "$(date -u +%u)" = 7 ] && echo always || echo auto)}
 SCALE=${DAILY_COMPARE_SCALE:-20}
 SEED=${DAILY_COMPARE_SEED:-$(date -u +%Y%m%d)}
 export CARGO_TERM_COLOR=never
@@ -63,7 +68,7 @@ fuzz() {
     ln -s "$PERSIST/fuzz-corpus/$name" "$ws/corpus"
     # Every target at once (run.sh's AT_ONCE), one process each, at the
     # lowest priority: the gates of other worktrees on the VM come first.
-    (FUZZ_DIR=$ws CARGO_TARGET_DIR=$ROOT/target-daily-fuzz-$name JOBS=1 \
+    (FUZZ_DIR=$ws CARGO_TARGET_DIR=$ROOT/target-daily-fuzz-$name JOBS=1 CMIN=$FUZZ_CMIN \
       AT_ONCE=${DAILY_FUZZ_AT_ONCE:-1000} nice -n 19 fuzz/run.sh "$FUZZ_SECONDS" \
       >"$OUT/logs/fuzz-$name.log" 2>&1
      echo $? >"$OUT/logs/fuzz-$name.exit") &
@@ -71,11 +76,12 @@ fuzz() {
   done
   wait "${pids[@]}"
 
-  local failing=() flaky=() errors=() runs=0 execs=0
+  local failing=() flaky=() errors=() runs=0 execs=0 minimised=0
   for w in "${FUZZ_WS[@]}"; do
     read -r ws name <<<"$w"
     local bin=$ROOT/target-daily-fuzz-$name/$(rustc +nightly -vV | sed -n 's/^host: //p')/release
-    runs=$((runs + $(grep -c '^== ' "$OUT/logs/fuzz-$name.log")))
+    runs=$((runs + $(grep -c '^== .* s) ' "$OUT/logs/fuzz-$name.log")))
+    minimised=$((minimised + $(grep -c '^== .*: corpus minimised' "$OUT/logs/fuzz-$name.log")))
     execs=$((execs + $(cat "$ws"/logs/*/run.log 2>/dev/null |
       awk '/^stat::number_of_executed_units:/ {s += $NF} END {print s + 0}')))
     mkdir -p "$OUT/logs/fuzz/$name"
@@ -112,7 +118,7 @@ fuzz() {
   done
   local corpus
   corpus=$(du -sh "$PERSIST/fuzz-corpus" | cut -f1)
-  local detail="$runs runs x $FUZZ_SECONDS s, $execs inputs executed, corpora $corpus"
+  local detail="$runs runs x $FUZZ_SECONDS s, $execs inputs executed, corpora $corpus ($minimised minimised, CMIN=$FUZZ_CMIN)"
   if [ ${#errors[@]} -gt 0 ]; then
     status fuzz ERROR "$(printf '%s; ' "${errors[@]}")$detail"
   elif [ ${#failing[@]} -gt 0 ]; then

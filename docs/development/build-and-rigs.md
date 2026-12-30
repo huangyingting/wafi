@@ -220,6 +220,14 @@ How `daily.sh` runs:
   `~/persist/fuzz-corpus/fuzz/` and `~/persist/fuzz-corpus/wafi-http/`
   (the tree's `corpus/` links there), because `/mnt` is wiped when the VM
   is deallocated. Each run starts from what the runs before found.
+  A corpus only grows (an input that reached new code stays even when
+  later inputs reach the same code), so `fuzz/run.sh` minimises it before
+  fuzzing: libFuzzer's `-merge=1` (what `cargo fuzz cmin` runs) keeps only
+  the inputs that reach code the others do not. It does that on Sundays
+  (UTC) for every corpus, on other days for one past 64 MB
+  (`CORPUS_MAX_MB`); `DAILY_FUZZ_CMIN=always|auto|never` overrides. The
+  nightly workflow does the same with its cached corpora. The summary's
+  fuzz line says how many corpora were minimised.
 - **Hangs under load.** A fuzzer at nice 19 on a busy VM can take more
   than 10 seconds on an input that takes milliseconds alone. Every failing
   input is therefore run again alone; a hang that passes alone is listed

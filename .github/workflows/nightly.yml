@@ -2,7 +2,7 @@
 # every night on GitHub's runners, as parallel jobs:
 # - fuzz: every target of fuzz/ and crates/wafi-http/fuzz (fuzz/run.sh)
 #   for a bounded time, in shards, each shard's corpora kept between
-#   nights; failing inputs are uploaded as artifacts;
+#   nights and minimised weekly; failing inputs are uploaded as artifacts;
 # - compare: tools/compare's differential tests with all their data, twenty
 #   times the inputs, the date as seed (rerun a failure with it);
 # - callgrind: instruction counts of key benchmarks against the committed
@@ -91,6 +91,9 @@ jobs:
           # The runner's four cores: four targets at a time.
           AT_ONCE: "4"
         run: |
+          # Corpora only grow: on Sundays every one is cut to the inputs
+          # that add coverage, on other nights one past 64 MB (run.sh).
+          [ "$(date -u +%u)" = 7 ] && export CMIN=always
           # shellcheck disable=SC2086 # the targets, one word each
           fuzz/run.sh "$SECONDS_EACH" $TARGETS
       # Also after a failure: the corpus grew until then.
