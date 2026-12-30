@@ -5,7 +5,7 @@ docs/evaluation.md, "Combining the CRS and the semantic rules". Two steps:
 
   combo.py conf [--semantic FILE] [--no-combination] > combo.conf
       The gateway's rule set for a proxy site (engine.conf, crs-setup,
-      crs-llm.conf, the proxy defaults the tuning restores,
+      the proxy defaults the tuning restores,
       crs-semantic.conf, the CRS rules with the semantic rules before
       REQUEST-949) with `SecRuleEngine DetectionOnly`, so that every rule
       runs. `--semantic` takes an eval copy of semantic.conf that also sets
@@ -56,9 +56,8 @@ def cmd_conf(args):
         "SecRuleEngine DetectionOnly",
         "SecRequestBodyLimit 13107200",
         f'Include "{crs}/crs-setup.conf.example"',
-        f'Include "{waf}/crs-llm.conf"',
-        # waf_tuning.rs's proxy-site defaults (CRS_METHODS, CRS_CONTENT_TYPES,
-        # CRS_CHARSETS); `--crs-defaults`: the CRS's own lists.
+        # waf_tuning.rs's web-site defaults (WEB_METHODS, WEB_CONTENT_TYPES,
+        # WEB_CHARSETS); `--crs-defaults`: the CRS's own lists.
         "SecAction \"id:9000100,phase:1,pass,nolog,t:none,"
         + ("setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS|',"
            "setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| "

@@ -959,12 +959,6 @@ python3 scripts/eval/combo.py table out --variant base --verify combo
 
 A run of the three slices takes about 10 s on 46 threads.
 
-Known issue: `combo.py conf` still includes
-`crates/wafi-core/waf/crs-llm.conf`, a file removed when the LLM API's CRS
-settings became generated for the LLM sites alone (commit `33b2317`).
-Until the script is updated, delete that `Include` line from `base.conf`
-and `combo.conf` (a proxy site never loaded those settings).
-
 ## Results
 
 The results below are grouped by axis. Each block names the date, the
