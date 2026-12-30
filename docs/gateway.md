@@ -1487,8 +1487,8 @@ the CRS then decides alone, at its own threshold).
 Proxy and file scopes' default lists are the CRS's widened with what browsers and APIs
 send as a matter of course: methods GET, HEAD, POST, OPTIONS, PUT, PATCH,
 DELETE (TRACE refused); content types the CRS's (forms, multipart, XML, JSON)
-and `text/plain`, `application/csp-report`, `application/reports+json`;
-charsets `utf-8`, `utf8`, `iso-8859-1`, `iso-8859-15`, `windows-1252`. A body
+and `text/plain`, `text/ping` (`<a ping>` hyperlink auditing),
+`application/csp-report`, `application/reports+json`; charsets `utf-8`, `utf8`, `iso-8859-1`, `iso-8859-15`, `windows-1252`. A body
 of a type no processor takes is still inspected (parsed into arguments, as
 JSON if it is one document, else as a form). `allowed_methods` and
 `allowed_content_types` replace them.

@@ -69,7 +69,7 @@ def cmd_conf(args):
            "setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT| |PATCH| |DELETE|',"
            "setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| "
            "|multipart/form-data| |text/xml| |application/xml| |application/soap+xml| "
-           "|application/json| |text/plain| |application/csp-report| |application/reports+json|',"
+           "|application/json| |text/plain| |text/ping| |application/csp-report| |application/reports+json|',"
            "setvar:'tx.allowed_request_content_type_charset=|utf-8| |utf8| |iso-8859-1| "
            "|iso-8859-15| |windows-1252|'\""),
     ]

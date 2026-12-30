@@ -70,13 +70,15 @@ const LLM_SEMANTIC: &[&str] = &[
 /// what browsers and APIs send as a matter of course, which the CRS's lists
 /// refused as policy violations (docs/benchmarks/evaluation.md, "Combining the CRS and
 /// the semantic rules"): the methods of REST APIs (TRACE stays refused);
-/// `text/plain` (`navigator.sendBeacon`), CSP and Reporting API reports;
-/// `utf8`, a common spelling of UTF-8. A body of a type no processor takes
-/// is still inspected (`SecRequestBodyUnknownArgs`, CRS 901340).
+/// `text/plain` (`navigator.sendBeacon`), CSP and Reporting API reports,
+/// `text/ping` (the HTML standard's hyperlink auditing, `<a ping>`, which
+/// browsers send with the body `PING`); `utf8`, a common spelling of
+/// UTF-8. A body of a type no processor takes is still inspected
+/// (`SecRequestBodyUnknownArgs`, CRS 901340).
 /// Pipe-delimited as CRS 4.31+ requires (earlier releases match by
 /// substring and accept it too).
 const WEB_METHODS: &str = "|GET| |HEAD| |POST| |OPTIONS| |PUT| |PATCH| |DELETE|";
-const WEB_CONTENT_TYPES: &str = "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json| |text/plain| |application/csp-report| |application/reports+json|";
+const WEB_CONTENT_TYPES: &str = "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json| |text/plain| |text/ping| |application/csp-report| |application/reports+json|";
 const WEB_CHARSETS: &str = "|utf-8| |utf8| |iso-8859-1| |iso-8859-15| |windows-1252|";
 /// Content types of gRPC requests (sites with `grpc`).
 const GRPC_CONTENT_TYPES: &[&str] = &[
@@ -721,6 +723,7 @@ mod tests {
         let beacon = br#"{"event":"click","t":1719743069363}"#;
         for (method, ct, body) in [
             ("POST", Some("text/plain;charset=UTF-8"), &beacon[..]),
+            ("POST", Some("text/ping"), b"PING"),
             (
                 "POST",
                 Some("application/csp-report"),
@@ -746,15 +749,18 @@ mod tests {
             );
         }
         assert!(blocked(&waf, Some(&app), "TRACE", "/", None, b""));
-        // An attack in a text/plain body is inspected (parsed as a form).
-        assert!(blocked(
-            &waf,
-            Some(&app),
-            "POST",
-            "/track",
-            Some("text/plain"),
-            b"q=1' UNION SELECT password FROM users--"
-        ));
+        // An attack in a text/plain or text/ping body is inspected (parsed
+        // as a form).
+        for ct in ["text/plain", "text/ping"] {
+            assert!(blocked(
+                &waf,
+                Some(&app),
+                "POST",
+                "/track",
+                Some(ct),
+                b"q=1' UNION SELECT password FROM users--"
+            ));
+        }
         assert!(blocked(
             &waf,
             Some(&llm),

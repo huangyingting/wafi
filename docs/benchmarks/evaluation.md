@@ -994,7 +994,8 @@ How the configuration implements it:
   when one of those matched;
 - the proxy sites' default lists are widened with what browsers and APIs
   send as a matter of course (`crates/wafi-core/src/security/waf_tuning.rs`):
-  content types `text/plain`, `application/csp-report`,
+  content types `text/plain`, `text/ping` (the HTML standard's hyperlink
+  auditing, `<a ping>`; added after the study), `application/csp-report`,
   `application/reports+json`; methods PUT, PATCH, DELETE (TRACE stays
   refused); the charset spelling `utf8`. `X-HTTP-Method-Override` stays
   restricted (it would carry a method past the method list). The LLM sites
