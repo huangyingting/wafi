@@ -12,6 +12,9 @@ W=$(mktemp -d)
 GPID=""
 trap '[ -n "$GPID" ] && kill $GPID 2>/dev/null; rm -rf "$W"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
+# A failing command (curl -f) ends the script: say where, and what the
+# gateway said.
+trap 'echo "FAIL: line $LINENO" >&2; tail -20 "$W/gateway.log" >&2' ERR
 
 TOKEN=console-smoke-token-0123456789
 echo "$TOKEN" > "$W/admin.token"
