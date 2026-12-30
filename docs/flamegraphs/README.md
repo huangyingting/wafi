@@ -1,25 +1,48 @@
 # Flame graphs of wafi-gateway (2026-12-29)
 
-`perf record -F 1999 -g --call-graph dwarf` over 8 s of each workload,
-saturating WaFi on a rig proxy (Standard_D4s_v5, 4 vCPU, Xeon 8370C) with
-`RIG=4 scripts/bench/proxies/profile.sh <out> <binary with symbols>`. Build:
-`security/review` at `be04323`, which has:
-- the HTTP stack;
-- TLS on rustls's unbuffered API;
-- the WAF's first value-cache round.
+Flame graphs of the gateway saturated by each benchmark workload, with a
+table of where its CPU time goes. Use them to see which crate or function
+a workload spends its time in before choosing what to optimise
+([performance-practices.md](../performance-practices.md) §1). Open an SVG
+in a browser: it zooms on a click and searches with Ctrl-F. A frame's width
+is its share of the samples, including what it calls.
 
-It does not yet have the second WAF round (`f7aaa03`–`bfc77c1`). Built with
-`--config profile.release.strip=false --config
-'profile.release.debug="line-tables-only"'`. Open the SVGs in a browser
-(they zoom and search). The 2026-12-28 set (`b432894`) is in the git
-history of this directory.
+## How they were made
 
-**Read the shares, not the rates.** Rates are under the profiler, and rigs
-differ by up to 20% from one day to the next. The profiled CPU per request
-of this set is 12–44% above the 12-28 set's on most rows. But an A/B on one
-rig showed the same throughput before and after the changes in between
-(docs/charts/eval-20261229/09-plain-ab.png). Compare builds with an A/B on
-one rig, or with instruction counts (docs/performance-practices.md).
+- **Where:** a benchmark rig's proxy VM (Standard_D4s_v5, 4 vCPU, Xeon
+  Platinum 8370C, Ice Lake), with the rig's client VM keeping the gateway
+  saturated and its backend VM as the upstream (a rig is three Azure VMs,
+  [build-and-rigs.md](../build-and-rigs.md)).
+- **Command:** `RIG=4 scripts/bench/proxies/profile.sh <out dir> <binary
+  with symbols>` ([scripts/bench/proxies/profile.sh](../../scripts/bench/proxies/profile.sh)):
+  per workload, `perf record -F 1999 -g --call-graph dwarf` over 8 s of
+  the gateway process, folded and drawn with FlameGraph's scripts.
+- **Build:** branch `security/review` at commit `be04323` (2026-12-29), a
+  glibc release build with symbols kept (`--config
+  profile.release.strip=false --config
+  'profile.release.debug="line-tables-only"'`), **without PGO** and before
+  the WAF engine's changes of later that day (commits `f7aaa03` to
+  `bfc77c1`: cross-request misses combined once a phase, decoders writing
+  into the value cache's buffers), which cut another 7–32% of the engine's
+  instructions. Release builds have since been built with profile-guided
+  optimisation, which changes the shares (performance-tuning.md §27).
+- **Workloads:** those of `scripts/bench/proxies/run.sh`
+  ([README](../../scripts/bench/proxies/README.md)): HTTP/1.1 keep-alive
+  over TLS, new TLS connections, HTTP/2, and the WAF fixtures (OWASP CRS
+  4.32 at paranoia level 1, blocking).
+
+The previous set (2026-12-28, commit `b432894`) is in the git history of
+this directory.
+
+## Read the shares, not the rates
+
+Rates are taken under the profiler, and rigs differ by up to 20% from one
+day to the next. The profiled CPU per request of this set is 12–44% above
+the 2026-12-28 set's on most rows, yet an A/B on one rig showed the same
+throughput before and after the changes in between
+([charts/eval-20261229/09-plain-ab.png](../charts/eval-20261229/09-plain-ab.png)).
+To compare builds, run an A/B on one rig, or count instructions
+([performance-practices.md](../performance-practices.md) §2).
 
 | Workload | Graph | req/s (profiled) | CPU µs/req (profiled) | Where the time goes |
 | --- | --- | ---: | ---: | --- |
@@ -34,27 +57,41 @@ one rig, or with instruction counts (docs/performance-practices.md).
 | WAF: multipart | [waf-multipart.svg](waf-multipart.svg) | 11,508 | 334 | wafi_modsec 38%, kernel 16%, mimalloc 9%, wafi_core 5% |
 | WAF: SQL injection (blocked) | [waf-sqli.svg](waf-sqli.svg) | 11,691 | 278 | wafi_modsec 40%, kernel 15%, mimalloc 12%, wafi_core 5% |
 
-What changed since 12-28, in shares (docs/charts/eval-20261229/08-cpu-by-crate.png):
+## What changed since 2026-12-28
+
+In shares ([charts/eval-20261229/08-cpu-by-crate.png](../charts/eval-20261229/08-cpu-by-crate.png)):
+
 - **The WAF engine's share fell on every WAF row:**
 
-  | Row | 12-28 | 12-29 |
+  | Row | 2026-12-28 | 2026-12-29 |
   | --- | ---: | ---: |
   | GET | 51% | 44% |
   | JSON | 45% | 36% |
   | JSON 2 KB | 65% | 54% |
   | form | 51% | 41% |
 
-  This is #134's value-cache and pipeline work. The second WAF round cuts
-  another 7–32% of the engine's instructions.
-- **Allocation is now the next block** on the WAF rows: mimalloc is 6–12%,
+  This is the WAF engine's value-cache and rule-pipeline work of those
+  two days ([component-results.md](../component-results.md); issue #134).
+- **Allocation is the next block** on the WAF rows: mimalloc is 6–12%,
   its share up as the engine's fell, alongside wafi_core's per-request
-  work. These are the allocation follow-ups of #134: match records, TX keys
-  and the JSON reader.
-- **A new TLS connection lost SHA-512** (aws-lc 27% → 13%): since #134's TLS
-  step, AES-128-GCM with the SHA-256 key schedule is preferred. The
-  handshake is now mostly the kernel (43%) and X25519 (11%).
+  work. The allocations to remove were then the WAF's match records, its
+  `TX` variable keys and the JSON reader's (issue #134).
+- **A new TLS connection lost SHA-512** (aws-lc 27% → 13%): the gateway
+  now prefers AES-128-GCM, whose TLS 1.3 suite uses SHA-256 for its key
+  schedule, over AES-256-GCM with SHA-384 (`edge::server_provider` in
+  `crates/wafi-core/src/edge.rs`). The handshake is now mostly the kernel
+  (43%) and X25519 (11%).
 - **Plain proxying is still the kernel's** (53–66%). `http`, the crate
-  WaFi's own types replaced, is gone from the profile.
+  WaFi's own HTTP types replaced, is gone from the profile.
 
-How these are made and read: docs/performance-practices.md §3,
-scripts/profile/profile.sh (the local variant).
+## Making your own
+
+- On a rig: `RIG=n scripts/bench/proxies/profile.sh <out dir> <binary>`,
+  as above; build the binary with the two `--config` flags above so perf
+  can name functions.
+- Locally, without a rig: `scripts/profile/profile.sh [scenario]`
+  ([scripts/profile/profile.sh](../../scripts/profile/profile.sh)) loads a
+  local gateway with wrk and h2load and prints the CPU per crate
+  (`by_crate.py`).
+- Reading profiles of async Rust: performance-tuning.md §5 (symbols,
+  frame pointers, why inclusive percentages mislead in async code).
