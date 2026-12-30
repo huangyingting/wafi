@@ -1,34 +1,50 @@
 # Running work with parallel agents on Azure Spot VMs
 
-How the 2026-12-27/28 work was split between a lead agent and parallel
-workers, and how each piece got CPU: a build VM, leased proxy rigs and
-throwaway quiet VMs, all Azure Spot. Written so another agent can take over
-with the same method. The machinery itself: [build-and-rigs.md](build-and-rigs.md).
-Why things are the way they are: [decisions.md](decisions.md).
+This document describes how WaFi's development work is split between a
+coordinating agent and parallel worker agents, and how each piece of work
+gets CPU: the build VM, leased benchmark rigs and throwaway quiet VMs, all
+Azure Spot. It is written so that another person or agent can take over
+with the same method. The machinery itself is in
+[build-and-rigs.md](build-and-rigs.md); why things are the way they are is
+in [decisions.md](decisions.md).
+
+Terms used below:
+
+- **development machine:** the shared 8-core VM where the repository is
+  checked out and edited, in the virtual network `AgentOS-vnet`;
+- **lead:** the agent that talks with the project owner and coordinates;
+- **worker:** an agent the lead starts for one bounded task;
+- **worktree:** a separate `git worktree` checkout under `~/wafi-work/`, one
+  per worker, so workers never edit the same files;
+- **build VM, rig, label:** see [build-and-rigs.md](build-and-rigs.md).
 
 **What exists.** Test machines come and go; check before relying on one
 (`az vm list -d -o table`, `scripts/ci/rig-lease.sh list`). Whatever is
 missing is recreated by the scripts below in about 30 minutes (§3). The
 Fleet deployment (gateway VM, GPU node, actuator function) is recreated
 from `infra/*.bicep` by `scripts/deploy.py <environment file> up`
-(docs/fleet-operations.md); environment files and `.secrets/` are not in the
-repository. Open work is in the GitHub issues labelled `follow-up`
-(platform: #140; evaluation and gateway: #108, #120–#122, #130–#134).
+([fleet-operations.md](fleet-operations.md)); environment files and
+`.secrets/` are not in the repository. Open work is in the GitHub issues
+labelled `follow-up`.
 
 ## 1. Roles
 
 - **Lead** (one agent, the conversation with the owner): splits the work,
   writes each worker's brief, merges and verifies what comes back,
   measures the whole (the evaluation), writes the docs, reports to the
-  owner. The lead decides by itself (the owner's standing instruction:
-  "make the best decision, then report"), asks only for what is
-  irreversible or outward-facing and not already authorised.
-- **Workers** (forks or fresh agents): one bounded task each, in their own
-  git worktree and branch, touching only the files the brief names.
-- **Other machines** (owner, 2026-12-28): the performance machine works on
-  `main` and merges; the security machine fixes security issues on its own
-  branches and sends pull requests (decisions.md). Findings for it carry a
-  minimal reproducer each and, once fixed, go to
+  owner. The lead decides by itself and reports afterwards (the owner's
+  standing instruction), and asks only for what is irreversible or
+  outward-facing and not already authorised.
+- **Workers** (forks of the lead or fresh agents): one bounded task each, in
+  their own git worktree and branch, touching only the files the brief
+  names.
+- **Two development machines, one branch.** Since 2026-12-29 both machines
+  that work on WaFi commit to the shared branch `security/review`: each
+  fetches and rebases before every push and never force-pushes. One
+  concentrates on performance and architecture, the other on security
+  fixes ([decisions.md](decisions.md), 2026-12-27 and 2026-12-29). A
+  security finding handed to the other machine carries a minimal
+  reproducer and, once fixed, goes into
   [security-findings.md](security-findings.md).
 
 ## 2. A worker's brief
@@ -75,32 +91,33 @@ What made briefs fail, and the fix now in the template:
   the binary's hash on the rig.
 - "Done" claims without numbers: the report must carry before/after and the
   gates run.
-- Open-ended goals ran for hours (2026-12-29: a WAF worker that kept finding
-  gains, and a zstd worker with no commit and no reply after three hours):
-  a time limit, interim reports, a commit per verified step, and stopping
-  when the next step does not fit.
+- Open-ended goals ran for hours (2026-12-29: a WAF optimisation task that
+  kept finding gains, and a zstd task with no commit and no reply after
+  three hours): a time limit, interim reports, a commit per verified step,
+  and stopping when the next step does not fit.
 - A worker's base moved under it (the other machine changed the same files
   three times): tell workers to fetch and rebase onto the shared branch
   before each commit, security fixes winning a conflict.
 
 ## 3. Starting from nothing
 
-Prerequisites: `az login` with rights on the subscription; this machine in
-`AgentOS-vnet` (10.0.0.0/16, resource group `agentos`); its SSH key in
-`~/.ssh/id_rsa` (the scripts put the public key on every VM).
+Prerequisites: `az login` with rights on the subscription; the development
+machine in `AgentOS-vnet` (10.0.0.0/16, resource group `agentos`); its SSH
+key in `~/.ssh/id_rsa` (the scripts put the public key on every VM).
 
 1. **Spot quota** (if `az vm create` reports a quota error): the Quota API
-   answers a fake 429; open a support ticket instead, auto-approved in about
-   a minute:
+   answers with a spurious 429 error; open a support ticket instead,
+   auto-approved in about a minute:
    `az support in-subscription tickets create` with problem classification
    "Compute-VM (cores-vCPUs) subscription limit increases", quota type
    `lowPriorityCores`, region and new limit (240 in southeastasia was
    enough for the build VM and six rigs). Deallocated VMs still count.
 2. **Build VM**: `scripts/ci/build-vm-up.sh` (Spot D48ds_v5 at 10.0.0.5,
    eviction Deallocate; provisions Rust, clang, valgrind, test data). Fetch
-   the test data on this machine first: `scripts/testdata/fetch.sh`.
-3. **Cron** on this machine (stops idle VMs; without it a forgotten VM
-   bills all night):
+   the test data on the development machine first:
+   `scripts/testdata/fetch.sh`.
+3. **Cron** on the development machine (stops idle VMs; without it a
+   forgotten VM bills all night):
    ```
    */5 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME <repo>/scripts/ci/vm-idle.sh
    */2 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME <repo>/scripts/ci/rig-idle.sh
@@ -115,7 +132,7 @@ Prerequisites: `az login` with rights on the subscription; this machine in
 5. **Quiet CPU VMs and fuzz VMs** (`scripts/bench/verify-vm.sh`,
    `fuzz/vm.sh`) run through `az vm run-command` in resource group
    `wafi-cpubench-jpe` (japaneast) and move files through a storage account
-   with shared keys disabled. Neither exists as of 2026-12-29; recreate
+   with shared keys disabled. Neither existed as of 2026-12-29; recreate
    them only for another CPU family (for the rigs' Xeon 8370C, a leased
    rig's proxy VM is the quiet machine):
    ```
@@ -132,18 +149,18 @@ Prerequisites: `az login` with rights on the subscription; this machine in
 
 Constraints that shape all of this: no inbound SSH from the
 internet (rigs and the build VM are reached on private addresses in the
-same VNet; other VMs through run-command), no storage account keys, no NAT
-gateway (a public IP per VM, outbound only), no paid services beyond Spot
-VMs.
+same virtual network; other VMs through run-command), no storage account
+keys, no NAT gateway (a public IP per VM, outbound only), no paid services
+beyond Spot VMs.
 
 ## 4. Which machine for which work
 
 | Work | Where | How |
 | --- | --- | --- |
-| editing, reading, small checks | this machine | the worker's worktree |
+| editing, reading, small checks | development machine | the worker's worktree |
 | build, tests, clippy, ModSecurity suites, CRS corpus | build VM | `scripts/ci/vm.sh <label> <tree> test suites crs clippy fmt` (about 13 min for all) |
 | instruction counts (A/B of a change) | build VM | `scripts/ci/cg.sh <label> <tree> <bench> "<group/fn>\|<iters>"` |
-| wall-time of a kernel per CPU family | quiet Spot VM, one per family | `scripts/bench/verify-vm.sh <vm> <size> <bench dir> <cmd>`, then `delete <vm>` |
+| wall-time of a kernel per CPU family | quiet Spot VM, one per family | `scripts/bench/verify-vm.sh <vm> <size> <bench dir> <cmd>`, then `scripts/bench/verify-vm.sh delete <vm>` |
 | the gateway against nginx, HAProxy, Envoy, Caddy | leased rigs | `scripts/eval/parallel.sh <binary> [scenario...]` (leases `NRIGS` rigs, every engine of a scenario on one rig) |
 | one scenario while developing it | one leased rig | `RIG=$(scripts/ci/rig-lease.sh acquire <owner>)`, `RIG=$RIG scripts/eval/<scenario>.sh`, `release` |
 | long fuzzing | big Spot VM | `JOBS=8 AT_ONCE=6 fuzz/vm.sh start fuzz1 Standard_D48s_v5 3600`, `fetch`, `delete` |
@@ -155,12 +172,13 @@ Rules of thumb:
   artifacts across trees.
 - Wipe target directories for every A/B on a quiet VM, and print the
   binary's identity before trusting a comparison.
-- Timing on this machine is noise (8 shared cores): instruction counts or a
-  quiet VM.
+- Timing on the development machine is noise (8 shared cores): use
+  instruction counts or a quiet VM.
 
 ## 5. The lead's loop
 
-1. Fetch; read the open issues and docs/evaluation.md's results.
+1. Fetch; read the open issues and [evaluation.md](evaluation.md)'s
+   results.
 2. Split the work into tasks with disjoint files; write the briefs;
    start the workers.
 3. While they run: integrate what lands (rebase, gates on the build VM),
@@ -169,10 +187,12 @@ Rules of thumb:
 4. When a worker finishes: check its claims (numbers, commit, gates), remove
    its worktree (`git worktree remove`, only if clean), release its rig.
 5. Measure the whole with `parallel.sh`; update
-   [proxy-benchmark-results.md](proxy-benchmark-results.md) and [evaluation.md](evaluation.md).
+   [proxy-benchmark-results.md](proxy-benchmark-results.md) and
+   [evaluation.md](evaluation.md).
 6. Write lessons as they happen ([engineering-lessons.md](engineering-lessons.md),
    [performance-practices.md](performance-practices.md),
-   [security-practices.md](security-practices.md), issues indexed by #97).
+   [security-practices.md](security-practices.md), and the GitHub issue that
+   indexes the performance lessons, #97).
 7. At the end: everything pushed, worktrees removed, rigs and VMs deleted
    (`RIG=n scripts/bench/proxies/up.sh down`; `az group delete -n
    wafi-build-sea`; `az group delete -n wafi-cpubench-jpe`), cron entries
@@ -186,6 +206,6 @@ Rules of thumb:
 | a rig (D4s_v5 + D16s_v5 + D8s_v5) | 0.31 | stops 5 minutes after release |
 | quiet CPU VM D4s_v5 / D4as_v5 | about 0.04 | delete after the run |
 
-A full evaluation (21 scenarios on 5 rigs) takes about an hour: about
-$1.60 of rigs. Deallocated VMs still pay for disks and public IPs: delete
-what is no longer needed.
+A full evaluation (21 scenarios on 5 rigs) took about an hour in 2026-12:
+about $1.60 of rigs. Deallocated VMs still pay for disks and public IPs:
+delete what is no longer needed.
