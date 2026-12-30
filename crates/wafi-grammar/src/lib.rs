@@ -447,18 +447,35 @@ impl Spec {
         out: &mut Outcome<'s>,
     ) {
         let scan = self.c.scan;
+        let tail_len = scan.min(self.c.tokens);
         if input.len() <= scan {
-            self.window(input, 0, pairs, scratch, out);
+            let hit_tok_budget = self.window(input, 0, pairs, scratch, out);
+            if hit_tok_budget
+                && out.best.as_ref().is_none_or(|m| m.tier != Tier::High)
+                && tail_len > 0
+                && input.len() > tail_len
+            {
+                let off = input.len() - tail_len;
+                self.window(&input[off..], off, pairs, scratch, out);
+            }
         } else {
             out.incomplete = Some(Incomplete {
                 reason: "scan_bytes_truncated",
-                scanned_bytes: 2 * scan,
+                scanned_bytes: (2 * scan).min(input.len()),
                 input_bytes: input.len(),
             });
             self.window(&input[..scan], 0, pairs, scratch, out);
             if out.best.as_ref().is_none_or(|m| m.tier != Tier::High) {
                 let off = input.len() - scan;
-                self.window(&input[off..], off, pairs, scratch, out);
+                let tail_hit_tok_budget = self.window(&input[off..], off, pairs, scratch, out);
+                if tail_hit_tok_budget
+                    && out.best.as_ref().is_none_or(|m| m.tier != Tier::High)
+                    && tail_len > 0
+                    && tail_len < scan
+                {
+                    let soff = input.len() - tail_len;
+                    self.window(&input[soff..], soff, pairs, scratch, out);
+                }
             }
         }
     }
@@ -497,14 +514,18 @@ impl Spec {
         pairs: u128,
         s: &mut Scratch,
         out: &mut Outcome<'s>,
-    ) {
+    ) -> bool {
         let c = &self.c;
+        let mut hit_tok_budget = false;
         for (ci, ctx) in c.contexts.iter().enumerate() {
             let rules = rule_mask(ctx, pairs);
             if rules == 0 {
                 continue;
             }
             let lx = lex(c, ctx, rules, input, s);
+            if lx.tok_budget {
+                hit_tok_budget = true;
+            }
 
             if (lx.tok_budget || lx.depth_budget) && out.incomplete.is_none() {
                 out.incomplete = Some(Incomplete {
@@ -556,9 +577,10 @@ impl Spec {
                 rule: r as usize,
             });
             if rule.tier == Tier::High {
-                return;
+                return hit_tok_budget;
             }
         }
+        hit_tok_budget
     }
 
     /// The first rule of `ctx` (spec order) that matches the lexed tokens.
@@ -571,6 +593,21 @@ impl Spec {
         s: &mut Scratch,
     ) -> Option<(u32, u32, u32)> {
         let c = &self.c;
+        let mut win_mask = regex::EMPTY;
+        let need_win_mask = ctx
+            .rules
+            .iter()
+            .any(|&r| c.rules[r as usize].bytes.is_some());
+        if need_win_mask {
+            for &x in input {
+                regex::mask_set(&mut win_mask, x);
+            }
+        }
+        let best_rule = ctx.rules.iter().copied().find(|&r| {
+            c.rules[r as usize]
+                .bytes
+                .is_none_or(|b| regex::mask_and(&win_mask, &b) != regex::EMPTY)
+        })?;
         let Scratch { toks, vm, .. } = s;
         let t = toks.len();
         if vm.mark.len() < c.prog.len() {
@@ -623,7 +660,6 @@ impl Spec {
 
         vm.found.clear();
         vm.found.resize(c.rules.len(), (NONE, NONE));
-        let best_rule = *ctx.rules.first()?;
         let mut found = std::mem::take(&mut vm.found);
         run(
             c,
@@ -650,7 +686,7 @@ impl Spec {
                     || (rule.balanced && !lx.balanced)
                     || rule
                         .bytes
-                        .is_some_and(|b| !input.iter().any(|&x| regex::mask_has(&b, x)))
+                        .is_some_and(|b| regex::mask_and(&win_mask, &b) == regex::EMPTY)
                 {
                     return false;
                 }
@@ -943,11 +979,15 @@ fn lex(c: &Compiled, ctx: &Context, rules: u64, input: &[u8], s: &mut Scratch) -
     stack.clear();
     stack.extend(ctx.stack.iter().map(|&g| (g, NONE)));
     let prefix = ctx.stack.len();
+    let mut group_depth = [0usize; compile::MAX_GROUPS];
+    let mut overflow = [0usize; compile::MAX_GROUPS];
+    for &g in &ctx.stack {
+        group_depth[g as usize] += 1;
+    }
     let mut mode = ctx.mode as usize;
     let mut pos = 0usize;
     let mut escape = NONE;
     let mut stray = false;
-    let mut overflow = 0usize;
     let mut out = LexOut {
         escape: NONE,
         kinds: 0,
@@ -1039,19 +1079,31 @@ fn lex(c: &Compiled, ctx: &Context, rules: u64, input: &[u8], s: &mut Scratch) -
                 words: 0,
             };
             if let Some(g) = tr.open {
-                if stack.len() < c.depth {
-                    stack.push((g, idx));
-                    tok.open = true;
-                } else {
-                    overflow += 1;
+                let gu = g as usize;
+                if group_depth[gu] >= c.depth {
                     out.depth_budget = true;
                 }
+                if c.inner_groups & (1u64 << gu) == 0 || group_depth[gu] < c.depth {
+                    stack.push((g, idx));
+                    group_depth[gu] += 1;
+                    tok.open = true;
+                } else {
+                    overflow[gu] += 1;
+                }
             } else if let Some(g) = tr.close {
-                if overflow > 0 {
-                    overflow -= 1;
-                } else if let Some(j) = stack.iter().rposition(|e| e.0 == g) {
+                let gu = g as usize;
+                if overflow[gu] > 0 {
+                    overflow[gu] -= 1;
+                } else if group_depth[gu] > 0 {
+                    let j = stack.iter().rposition(|e| e.0 == g).unwrap();
                     // Groups opened above `j` end here without their own close.
-                    for &(_, o) in &stack[j + 1..] {
+                    for &(eg, o) in &stack[j + 1..] {
+                        let egu = eg as usize;
+                        group_depth[egu] -= 1;
+                        if group_depth[egu] < c.depth && overflow[egu] > 0 {
+                            overflow[egu] = 0;
+                            stray = true;
+                        }
                         if o == NONE {
                             if escape == NONE {
                                 escape = idx;
@@ -1061,6 +1113,7 @@ fn lex(c: &Compiled, ctx: &Context, rules: u64, input: &[u8], s: &mut Scratch) -
                         }
                     }
                     let (_, o) = stack[j];
+                    group_depth[gu] -= 1;
                     if o == NONE {
                         if escape == NONE {
                             escape = idx;
@@ -1096,7 +1149,8 @@ fn lex(c: &Compiled, ctx: &Context, rules: u64, input: &[u8], s: &mut Scratch) -
         out.words |= t.words;
     }
     out.escape = escape;
-    out.balanced = !stray && escape == NONE && overflow == 0 && stack.len() == prefix;
+    out.balanced =
+        !stray && escape == NONE && overflow.iter().all(|&o| o == 0) && stack.len() == prefix;
     out
 }
 

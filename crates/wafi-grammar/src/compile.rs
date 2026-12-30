@@ -17,7 +17,7 @@ pub(crate) const MAX_SET_WORD: usize = 64;
 const DEFAULT_SCAN: usize = 256 * 1024;
 const DEFAULT_TOKENS: usize = 65_536;
 const DEFAULT_DEPTH: usize = 32;
-const MAX_GROUPS: usize = 64;
+pub(crate) const MAX_GROUPS: usize = 64;
 
 pub(crate) const NONE: u32 = u32::MAX;
 
@@ -161,6 +161,8 @@ pub(crate) struct Compiled {
     pub words: Vec<Vec<Word>>,
     pub prog: Vec<Ps>,
     pub inners: Vec<Inner>,
+    /// Bitmask of group IDs referenced by `{kind P}` inner-pattern checks.
+    pub inner_groups: u64,
     pub rules: Vec<Rule>,
     pub contexts: Vec<Context>,
     pub expects: Vec<spec::Expect>,
@@ -1022,6 +1024,16 @@ pub(crate) fn compile(
         inners,
         ..
     } = pcx;
+    let mut inner_groups = 0u64;
+    for inner in &inners {
+        for t in &toks {
+            if t.kind == inner.kind
+                && let Some(g) = t.open
+            {
+                inner_groups |= 1u64 << g;
+            }
+        }
+    }
     let gate = crate::gate::Gate::build(&[(&contexts[..], &lit_masks[..])]);
     Ok(Compiled {
         name: ast.name.clone(),
@@ -1036,6 +1048,7 @@ pub(crate) fn compile(
         words,
         prog,
         inners,
+        inner_groups,
         rules,
         contexts,
         expects: ast.expects.clone(),

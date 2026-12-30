@@ -213,3 +213,95 @@ rule high y in c, in = @ ... w ... w ... w ... rp rp
         .join()
         .unwrap();
 }
+
+#[test]
+fn where_bytes_is_linear_and_tail_token_budget_and_group_depth_do_not_bypass() {
+    // Alert 1: `where bytes` must be O(1) per hit, not O(T * S).
+    let wb_src = r#"
+language wb
+limit scan 65536
+limit tokens 16384
+mode m
+token ws /[ \t]+/ skip
+token a "a"
+token b "b"
+token c "c"
+context bare mode m
+rule high wb.req in bare where bytes "'" = a ... b
+rule high wb.other in bare = c c
+"#;
+    let wb = Spec::compile(wb_src).unwrap();
+    let mut s = Scratch::default();
+    let mut payload = Vec::with_capacity(65_540);
+    payload.push(b'a');
+    payload.extend(std::iter::repeat_n(b'b', 16_000));
+    payload.resize(65_536, b' ');
+    payload.push(b'\''); // absent from the 64 KiB head window
+    let t0 = std::time::Instant::now();
+    let out = wb.inspect(&payload, &Presence::of(&payload), &mut s);
+    assert!(out.best.is_none());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(50),
+        "where bytes took {:?} (must be O(N))",
+        t0.elapsed()
+    );
+
+    // Alert 2: suffix window reaches EOF when `limit tokens < limit scan`.
+    let tail_src = r#"
+language tail
+limit scan 256
+limit tokens 32
+mode m
+token star "*"
+token bang "!"
+context bare mode m
+rule high tail.hit in bare = bang bang bang
+"#;
+    let tail = Spec::compile(tail_src).unwrap();
+    for pad in [40usize, 300] {
+        let mut buf = vec![b'*'; pad];
+        buf.extend_from_slice(b"!!!");
+        let res = tail.inspect(&buf, &Presence::of(&buf), &mut s);
+        assert_eq!(
+            res.best.map(|m| m.tier),
+            Some(Tier::High),
+            "tail payload with pad={pad} must not be missed under token_budget"
+        );
+        if let Some(inc) = res.incomplete {
+            assert!(
+                inc.scanned_bytes <= inc.input_bytes,
+                "scanned_bytes {} > input_bytes {}",
+                inc.scanned_bytes,
+                inc.input_bytes
+            );
+        }
+    }
+
+    // Alert 3: per-group overflow does not corrupt outer group or suppress escape,
+    // and deep `(` nesting does not disable plain `{lb}` group matching.
+    let grp_src = r#"
+language grp
+limit depth 2
+mode m
+token lp "(" open paren
+token rp ")" close paren
+token lb "[" open bracket
+token rb "]" close bracket
+token x "x"
+context bare mode m
+context in_br mode m stack bracket
+rule high grp.br_group in bare = x {lb} x
+rule high grp.escape in in_br = @ rb x
+"#;
+    let grp = Spec::compile(grp_src).unwrap();
+    let deep_parens = b"((((((x[x]x))))))";
+    let res = grp.inspect(deep_parens, &Presence::of(deep_parens), &mut s);
+    assert_eq!(res.best.map(|m| m.construct), Some("grp.br_group"));
+    let esc_after_overflow = b"((((((]x";
+    let res2 = grp.inspect(
+        esc_after_overflow,
+        &Presence::of(esc_after_overflow),
+        &mut s,
+    );
+    assert_eq!(res2.best.map(|m| m.construct), Some("grp.escape"));
+}

@@ -20,7 +20,8 @@ use std::ops::Range;
 
 use crate::{Language, LanguageSet, Tier, make_snippet};
 
-const TAIL_OVERLAP: usize = 256;
+const TAIL_OVERLAP: usize = 384;
+const HTML_HIST_CAP: usize = 130;
 
 /// Configuration for [`ResponseScanner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,11 +122,6 @@ impl ResponseCategory {
             Self::HeaderLeak => "header_leak",
         }
     }
-
-    #[inline]
-    const fn bit(self) -> u32 {
-        1u32 << (self as u8)
-    }
 }
 
 /// A finding emitted by [`ResponseScanner`] or [`inspect_headers`].
@@ -138,46 +134,117 @@ pub struct ResponseFinding {
     pub matched_snippet: String,
 }
 
+#[inline]
+fn is_rfc9110_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Strictly parse a single unambiguous RFC 9110 `type/subtype` Content-Type header.
+/// Returns `None` on empty, comma-folded, CFWS/commented, or malformed headers so L0
+/// callers fail closed (`true`).
+fn parse_strict_single_media_type(content_type: &[u8]) -> Option<(&[u8], &[u8])> {
+    let trimmed = content_type.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Fail closed on commas (including inside quoted params), RFC 2045 comments,
+    // backslash escapes, or control bytes.
+    if trimmed
+        .iter()
+        .any(|&b| matches!(b, b',' | b'(' | b')' | b'\\' | b'\r' | b'\n' | 0))
+    {
+        return None;
+    }
+    let mut parts = trimmed.split(|&b| b == b';');
+    let media = parts.next()?.trim_ascii();
+    let slash = media.iter().position(|&b| b == b'/')?;
+    let ty = &media[..slash];
+    let sub = &media[slash + 1..];
+    if ty.is_empty()
+        || sub.is_empty()
+        || !ty.iter().all(|&b| is_rfc9110_tchar(b))
+        || !sub.iter().all(|&b| is_rfc9110_tchar(b))
+    {
+        return None;
+    }
+    // Validate optional `; key=val` parameters so stray quotes fail closed.
+    for param in parts {
+        let p = param.trim_ascii();
+        if p.is_empty() {
+            continue;
+        }
+        let eq = p.iter().position(|&b| b == b'=')?;
+        let name = p[..eq].trim_ascii();
+        let val = p[eq + 1..].trim_ascii();
+        if name.is_empty() || val.is_empty() || !name.iter().all(|&b| is_rfc9110_tchar(b)) {
+            return None;
+        }
+        if val.starts_with(b"\"") {
+            if val.len() < 2
+                || !val.ends_with(b"\"")
+                || val[1..val.len() - 1]
+                    .iter()
+                    .any(|&b| b == b'"' || b < 0x20 || b == 0x7f)
+            {
+                return None;
+            }
+        } else if !val.iter().all(|&b| is_rfc9110_tchar(b)) {
+            return None;
+        }
+    }
+    Some((ty, sub))
+}
+
 /// L0 gate: return `true` when `content_type` is an inspectable text/structured
-/// payload (rejecting binary downloads, images, media, fonts, PDFs, and SSE).
+/// payload (rejecting only strictly valid binary downloads, images, media, fonts,
+/// PDFs, and SSE; failing closed on empty, comma-folded, or malformed headers).
 pub fn is_inspectable_content_type(content_type: &[u8]) -> bool {
-    let ct = content_type
-        .split(|&b| b == b';')
-        .next()
-        .unwrap_or(&[])
-        .trim_ascii();
-    if ct.is_empty() {
+    let Some((ty, sub)) = parse_strict_single_media_type(content_type) else {
         return true;
+    };
+    if ty.eq_ignore_ascii_case(b"text") {
+        return !sub.eq_ignore_ascii_case(b"event-stream");
     }
-    if ct.eq_ignore_ascii_case(b"text/event-stream") {
-        return false;
-    }
-    if ct.len() >= 5 && ct[..5].eq_ignore_ascii_case(b"text/") {
-        return true;
-    }
-    if ct.eq_ignore_ascii_case(b"application/json")
-        || ct.eq_ignore_ascii_case(b"application/xml")
-        || ct.eq_ignore_ascii_case(b"application/xhtml+xml")
-        || ct.eq_ignore_ascii_case(b"application/javascript")
-        || ct.eq_ignore_ascii_case(b"application/x-javascript")
-        || ct.eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
-        || ct.eq_ignore_ascii_case(b"application/problem+json")
-        || ct.eq_ignore_ascii_case(b"application/problem+xml")
+    if ty.eq_ignore_ascii_case(b"application")
+        && (sub.eq_ignore_ascii_case(b"json")
+            || sub.eq_ignore_ascii_case(b"xml")
+            || sub.eq_ignore_ascii_case(b"xhtml+xml")
+            || sub.eq_ignore_ascii_case(b"javascript")
+            || sub.eq_ignore_ascii_case(b"x-javascript")
+            || sub.eq_ignore_ascii_case(b"x-www-form-urlencoded")
+            || sub.eq_ignore_ascii_case(b"problem+json")
+            || sub.eq_ignore_ascii_case(b"problem+xml"))
     {
         return true;
     }
     // Generic `+json` / `+xml` media subtypes (e.g. `application/vnd.api+json`, `application/soap+xml`).
-    (ct.len() >= 5 && ct[ct.len() - 5..].eq_ignore_ascii_case(b"+json"))
-        || (ct.len() >= 4 && ct[ct.len() - 4..].eq_ignore_ascii_case(b"+xml"))
+    (sub.len() >= 5 && sub[sub.len() - 5..].eq_ignore_ascii_case(b"+json"))
+        || (sub.len() >= 4 && sub[sub.len() - 4..].eq_ignore_ascii_case(b"+xml"))
 }
 
 fn is_html_content_type(content_type: &[u8]) -> bool {
-    let ct = content_type
-        .split(|&b| b == b';')
-        .next()
-        .unwrap_or(&[])
-        .trim_ascii();
-    ct.eq_ignore_ascii_case(b"text/html") || ct.eq_ignore_ascii_case(b"application/xhtml+xml")
+    let Some((ty, sub)) = parse_strict_single_media_type(content_type) else {
+        return true;
+    };
+    (ty.eq_ignore_ascii_case(b"text") && sub.eq_ignore_ascii_case(b"html"))
+        || (ty.eq_ignore_ascii_case(b"application") && sub.eq_ignore_ascii_case(b"xhtml+xml"))
 }
 
 /// Phase 3 response-header inspection (server/runtime version disclosure and CRLF injection).
@@ -218,12 +285,23 @@ pub fn inspect_headers(headers: &[(&str, &[u8])], min_tier: Tier) -> Vec<Respons
 enum HtmlState {
     Data,
     TagOpen,
+    MarkupDeclOpen,
+    MarkupDeclDash,
+    BogusMarkupDecl,
     TagName,
     BeforeAttr,
     AttrValQuoted(u8),
-    Comment,
+    /// Comment state carrying the saturated count of bytes seen since `<!--`.
+    Comment(u8),
     ScriptData,
     StyleData,
+}
+
+impl HtmlState {
+    #[inline]
+    fn is_comment(self) -> bool {
+        matches!(self, Self::Comment(_))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +343,18 @@ impl StreamingHtmlState {
             && self.recent[self.recent_len - pat.len()..self.recent_len].eq_ignore_ascii_case(pat)
     }
 
+    fn recent_closes_rawtext_tag(&self, tag_prefix: &[u8]) -> bool {
+        if self.recent_len == 0 || self.recent[self.recent_len - 1] != b'>' {
+            return false;
+        }
+        let mut end = self.recent_len - 1;
+        while end > 0 && self.recent[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        end >= tag_prefix.len()
+            && self.recent[end - tag_prefix.len()..end].eq_ignore_ascii_case(tag_prefix)
+    }
+
     fn advance_byte(&mut self, b: u8) {
         self.push_recent(b);
         match self.state {
@@ -277,8 +367,7 @@ impl StreamingHtmlState {
             }
             HtmlState::TagOpen => {
                 if b == b'!' {
-                    // Check for `<!--` once enough bytes arrive in `recent`.
-                    self.state = HtmlState::BeforeAttr;
+                    self.state = HtmlState::MarkupDeclOpen;
                 } else if b == b'/' {
                     self.closing_tag = true;
                     self.state = HtmlState::TagName;
@@ -287,6 +376,25 @@ impl StreamingHtmlState {
                     self.tag_len = 1;
                     self.state = HtmlState::TagName;
                 } else {
+                    self.state = HtmlState::Data;
+                }
+            }
+            HtmlState::MarkupDeclOpen => {
+                self.state = match b {
+                    b'-' => HtmlState::MarkupDeclDash,
+                    b'>' => HtmlState::Data,
+                    _ => HtmlState::BogusMarkupDecl,
+                };
+            }
+            HtmlState::MarkupDeclDash => {
+                self.state = match b {
+                    b'-' => HtmlState::Comment(0),
+                    b'>' => HtmlState::Data,
+                    _ => HtmlState::BogusMarkupDecl,
+                };
+            }
+            HtmlState::BogusMarkupDecl => {
+                if b == b'>' {
                     self.state = HtmlState::Data;
                 }
             }
@@ -310,9 +418,7 @@ impl StreamingHtmlState {
                 }
             }
             HtmlState::BeforeAttr => {
-                if self.recent_ends_ci(b"<!--") {
-                    self.state = HtmlState::Comment;
-                } else if b == b'\'' || b == b'"' {
+                if b == b'\'' || b == b'"' {
                     self.state = HtmlState::AttrValQuoted(b);
                 } else if b == b'>' {
                     let name = &self.tag_buf[..self.tag_len];
@@ -330,30 +436,48 @@ impl StreamingHtmlState {
                     self.state = HtmlState::BeforeAttr;
                 }
             }
-            HtmlState::Comment => {
-                if self.recent_ends_ci(b"-->") {
+            HtmlState::Comment(after_open) => {
+                let closed = (after_open == 0 && b == b'>')
+                    || (after_open == 1 && b == b'>' && self.recent_ends_ci(b"--->"))
+                    || (after_open >= 2 && self.recent_ends_ci(b"-->"))
+                    || (after_open >= 3 && self.recent_ends_ci(b"--!>"));
+                if closed {
                     self.state = HtmlState::Data;
+                } else {
+                    self.state = HtmlState::Comment(after_open.saturating_add(1));
                 }
             }
             HtmlState::ScriptData => {
-                if self.recent_ends_ci(b"</script>") {
+                if self.recent_closes_rawtext_tag(b"</script") {
                     self.state = HtmlState::Data;
                 }
             }
             HtmlState::StyleData => {
-                if self.recent_ends_ci(b"</style>") {
+                if self.recent_closes_rawtext_tag(b"</style") {
                     self.state = HtmlState::Data;
                 }
             }
         }
     }
+}
 
-    fn is_inert_comment(&self) -> bool {
-        self.state == HtmlState::Comment
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedactMode {
+    None,
+    KeepPrefix,
+    Full,
+}
+
+#[inline]
+const fn tier_rank(t: Tier) -> u8 {
+    match t {
+        Tier::Low => 1,
+        Tier::Medium => 2,
+        Tier::High => 3,
     }
 }
 
-/// Bounded streaming response-body scanner with constant `256 B` tail overlap.
+/// Bounded streaming response-body scanner with constant `384 B` tail overlap.
 pub struct ResponseScanner<'a> {
     cfg: &'a ResponseConfig,
     status: u16,
@@ -362,11 +486,17 @@ pub struct ResponseScanner<'a> {
     tail: [u8; TAIL_OVERLAP],
     tail_len: usize,
     total_seen: usize,
-    emitted_mask: u32,
+    /// Highest emitted tier rank per `ResponseCategory` (0 = none, 1 = Low, 2 = Medium, 3 = High).
+    emitted_tier: [u8; 16],
     html_state: StreamingHtmlState,
-    /// Cross-chunk evidence accumulator for multi-part L1 signatures (e.g. `win.ini`
-    /// having `[extensions]` in chunk 1 and `[fonts]` in chunk 2).
+    html_hist: [HtmlState; HTML_HIST_CAP],
+    html_hist_pos: usize,
+    html_hist_count: usize,
+    /// Cross-chunk evidence accumulator for multi-part L1 signatures (e.g. `win.ini`,
+    /// AWS/Azure IMDS, `/proc/self/environ`).
     seen_flags: u32,
+    /// Absolute byte offset of the first observed Java stack frame for cross-chunk counting.
+    first_java_frame_pos: Option<usize>,
 }
 
 const FLAG_WIN_EXT: u32 = 1 << 0;
@@ -381,6 +511,12 @@ const FLAG_GO_PANIC: u32 = 1 << 8;
 const FLAG_PHPINFO_TITLE: u32 = 1 << 9;
 const FLAG_INDEX_OF: u32 = 1 << 10;
 const FLAG_IMDS_AMI: u32 = 1 << 11;
+const FLAG_AZURE_ENV: u32 = 1 << 12;
+const FLAG_AZURE_SUB: u32 = 1 << 13;
+const FLAG_AZURE_VMID: u32 = 1 << 14;
+const FLAG_PROC_NUL: u32 = 1 << 15;
+const FLAG_PROC_PATH: u32 = 1 << 16;
+const FLAG_PROC_HOME_USER: u32 = 1 << 17;
 
 impl<'a> ResponseScanner<'a> {
     /// Construct a scanner after running the L0 Content-Type gate.
@@ -402,9 +538,13 @@ impl<'a> ResponseScanner<'a> {
             tail: [0u8; TAIL_OVERLAP],
             tail_len: 0,
             total_seen: 0,
-            emitted_mask: 0,
+            emitted_tier: [0u8; 16],
             html_state: StreamingHtmlState::default(),
+            html_hist: [HtmlState::Data; HTML_HIST_CAP],
+            html_hist_pos: 0,
+            html_hist_count: 0,
             seen_flags: 0,
+            first_java_frame_pos: None,
         })
     }
 
@@ -415,12 +555,16 @@ impl<'a> ResponseScanner<'a> {
 
     /// Feed the next response body chunk; any newly confirmed findings are appended to `out`.
     pub fn feed(&mut self, chunk: &[u8], out: &mut Vec<ResponseFinding>) {
+        let base = self.total_seen;
+        self.feed_at(chunk, base, out);
+    }
+
+    fn feed_at(&mut self, chunk: &[u8], chunk_base: usize, out: &mut Vec<ResponseFinding>) {
         if chunk.is_empty() || self.total_seen >= self.cfg.max_scan_bytes {
             return;
         }
         let budget_left = self.cfg.max_scan_bytes - self.total_seen;
         let slice = &chunk[..chunk.len().min(budget_left)];
-        let chunk_base = self.total_seen;
         self.total_seen += slice.len();
 
         // Stitch previous `tail_len` bytes before `slice` so boundary-split tokens match.
@@ -463,7 +607,7 @@ impl<'a> ResponseScanner<'a> {
             self.scan_l2_correlation(window, win_base, trace, out);
         }
 
-        // Update rolling 256-byte tail overlap buffer in O(1) space.
+        // Update rolling tail overlap buffer in O(1) space.
         if slice.len() >= TAIL_OVERLAP {
             self.tail
                 .copy_from_slice(&slice[slice.len() - TAIL_OVERLAP..]);
@@ -484,7 +628,12 @@ impl<'a> ResponseScanner<'a> {
 
     #[inline]
     fn already_emitted(&self, cat: ResponseCategory) -> bool {
-        (self.emitted_mask & cat.bit()) != 0
+        self.emitted_tier[cat as usize] > 0
+    }
+
+    #[inline]
+    fn already_emitted_at_least(&self, cat: ResponseCategory, tier: Tier) -> bool {
+        self.emitted_tier[cat as usize] >= tier_rank(tier)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -498,25 +647,51 @@ impl<'a> ResponseScanner<'a> {
         win_base: usize,
         out: &mut Vec<ResponseFinding>,
     ) {
-        if tier < self.cfg.min_tier || self.already_emitted(category) {
-            return;
-        }
-        self.emitted_mask |= category.bit();
-        let raw_snippet = make_snippet(window, local_span.clone());
-        let snippet = if matches!(
+        let mode = if matches!(
             category,
             ResponseCategory::PrivateKey
                 | ResponseCategory::CloudSecret
+                | ResponseCategory::CloudMetadata
                 | ResponseCategory::PiiCard
                 | ResponseCategory::PiiId
-        ) {
-            let mut prefix_len = raw_snippet.len().min(6);
-            while prefix_len > 0 && !raw_snippet.is_char_boundary(prefix_len) {
-                prefix_len -= 1;
-            }
-            format!("{}***[redacted]", &raw_snippet[..prefix_len])
+        ) || construct == "resp.dotenv_leak"
+        {
+            RedactMode::KeepPrefix
         } else {
-            raw_snippet
+            RedactMode::None
+        };
+        self.emit_with_redaction(
+            category, tier, construct, window, local_span, win_base, mode, out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_with_redaction(
+        &mut self,
+        category: ResponseCategory,
+        tier: Tier,
+        construct: &'static str,
+        window: &[u8],
+        local_span: Range<usize>,
+        win_base: usize,
+        redact: RedactMode,
+        out: &mut Vec<ResponseFinding>,
+    ) {
+        if tier < self.cfg.min_tier || self.already_emitted_at_least(category, tier) {
+            return;
+        }
+        self.emitted_tier[category as usize] = tier_rank(tier);
+        let snippet = match redact {
+            RedactMode::None => make_snippet(window, local_span.clone()),
+            RedactMode::Full => "***[redacted]".to_string(),
+            RedactMode::KeepPrefix => {
+                let raw_snippet = make_snippet(window, local_span.clone());
+                let mut prefix_len = raw_snippet.len().min(6);
+                while prefix_len > 0 && !raw_snippet.is_char_boundary(prefix_len) {
+                    prefix_len -= 1;
+                }
+                format!("{}***[redacted]", &raw_snippet[..prefix_len])
+            }
         };
         out.push(ResponseFinding {
             category,
@@ -537,36 +712,42 @@ impl<'a> ResponseScanner<'a> {
         out: &mut Vec<ResponseFinding>,
     ) {
         // Require the probe itself to contain active unescaped HTML/JS syntax.
-        let probe_is_active = probe.contains(&b'<')
-            || contains_ci(probe, b"javascript:")
-            || contains_ci(probe, b"onerror=")
-            || contains_ci(probe, b"onload=")
-            || contains_ci(probe, b"alert(");
-        if !probe_is_active {
+        if !probe_is_active(probe) {
             for &b in new_slice {
                 self.html_state.advance_byte(b);
             }
             return;
         }
 
-        // Advance streaming HTML state byte-by-byte across `new_slice` and check
-        // whenever the window ending at the current byte matches `probe` outside an HTML comment.
+        // Advance streaming HTML state byte-by-byte across `new_slice` while recording
+        // the pre-byte state in a rolling ring buffer aligned to `probe.len()`.
         let overlap = chunk_base - win_base;
         for (idx, &b) in new_slice.iter().enumerate() {
-            let state_before_match = self.html_state.clone();
+            self.html_hist[self.html_hist_pos] = self.html_state.state;
+            self.html_hist_pos = (self.html_hist_pos + 1) % HTML_HIST_CAP;
+            self.html_hist_count = (self.html_hist_count + 1).min(HTML_HIST_CAP);
             self.html_state.advance_byte(b);
+
             let win_end = overlap + idx + 1;
-            if win_end >= probe.len() {
+            if win_end >= probe.len() && self.html_hist_count >= probe.len() {
                 let win_start = win_end - probe.len();
                 if &window[win_start..win_end] == probe {
-                    // Check whether the HTML state at the reflection point is active (not inside `<!-- ... -->`).
-                    let in_active_ctx = !state_before_match.is_inert_comment()
-                        && (!self.html_state.is_inert_comment()
-                            || self.html_state.state == HtmlState::ScriptData);
-                    // If the probe has no `<` (e.g. `alert(1)`), require `<script>` or attribute context.
+                    let start_slot =
+                        (self.html_hist_pos + HTML_HIST_CAP - probe.len()) % HTML_HIST_CAP;
+                    let s_start = self.html_hist[start_slot];
+                    // Active if at least one byte of the reflected probe executes outside an HTML comment.
+                    let mut in_active_ctx = false;
+                    for step in 0..probe.len() {
+                        if !self.html_hist[(start_slot + step) % HTML_HIST_CAP].is_comment() {
+                            in_active_ctx = true;
+                            break;
+                        }
+                    }
+                    // If the probe has no `<` (e.g. attribute or script breakout), require
+                    // script or attribute context at the reflection start point.
                     let ctx_ok = probe.contains(&b'<')
                         || matches!(
-                            state_before_match.state,
+                            s_start,
                             HtmlState::ScriptData
                                 | HtmlState::BeforeAttr
                                 | HtmlState::AttrValQuoted(_)
@@ -617,7 +798,12 @@ impl<'a> ResponseScanner<'a> {
             if contains_ci(window, b"panic:") {
                 self.seen_flags |= FLAG_GO_PANIC;
             }
-            if let Some(span) = find_stack_trace(window, self.seen_flags) {
+            if let Some(span) = find_stack_trace(
+                window,
+                win_base,
+                self.seen_flags,
+                &mut self.first_java_frame_pos,
+            ) {
                 self.emit(
                     ResponseCategory::StackTrace,
                     Tier::High,
@@ -641,14 +827,29 @@ impl<'a> ResponseScanner<'a> {
             {
                 self.seen_flags |= FLAG_WIN_FONTS;
             }
-            if let Some(span) = find_etc_passwd_or_shadow(window) {
-                self.emit(
+            if window.contains(&0) {
+                self.seen_flags |= FLAG_PROC_NUL;
+            }
+            if contains_ci(window, b"path=/") {
+                self.seen_flags |= FLAG_PROC_PATH;
+            }
+            if contains_ci(window, b"home=/") || contains_ci(window, b"user=") {
+                self.seen_flags |= FLAG_PROC_HOME_USER;
+            }
+            if let Some((span, is_shadow)) = find_etc_passwd_or_shadow(window) {
+                let redact = if is_shadow {
+                    RedactMode::KeepPrefix
+                } else {
+                    RedactMode::None
+                };
+                self.emit_with_redaction(
                     ResponseCategory::OsFileLeak,
                     Tier::High,
                     "resp.os_file_leak",
                     window,
                     span,
                     win_base,
+                    redact,
                     out,
                 );
             } else if (self.seen_flags & (FLAG_WIN_EXT | FLAG_WIN_FONTS))
@@ -667,24 +868,26 @@ impl<'a> ResponseScanner<'a> {
                     win_base,
                     out,
                 );
-            } else if window.contains(&0)
-                && contains_ci(window, b"path=/")
-                && (contains_ci(window, b"home=/") || contains_ci(window, b"user="))
+            } else if (self.seen_flags & (FLAG_PROC_NUL | FLAG_PROC_PATH | FLAG_PROC_HOME_USER))
+                == (FLAG_PROC_NUL | FLAG_PROC_PATH | FLAG_PROC_HOME_USER)
             {
-                self.emit(
+                self.emit_with_redaction(
                     ResponseCategory::OsFileLeak,
                     Tier::High,
                     "resp.os_file_leak",
                     window,
                     0..window.len().min(64),
                     win_base,
+                    RedactMode::Full,
                     out,
                 );
             }
         }
 
         // 4. Raw server source / `.env` / `phpinfo()` / directory listing leaks.
-        if !self.already_emitted(ResponseCategory::SourceLeak) {
+        // Evaluate all Tier::High checks before Tier::Medium `resp.directory_listing` so
+        // directory listings can neither suppress High leaks nor block upgrades.
+        if !self.already_emitted_at_least(ResponseCategory::SourceLeak, Tier::High) {
             if contains_ci(window, b"db_password=") || contains_ci(window, b"database_url=") {
                 self.seen_flags |= FLAG_ENV_DB_PASS;
             }
@@ -704,16 +907,24 @@ impl<'a> ResponseScanner<'a> {
             if (self.seen_flags & (FLAG_ENV_DB_PASS | FLAG_ENV_APP_KEY))
                 == (FLAG_ENV_DB_PASS | FLAG_ENV_APP_KEY)
             {
-                let pos = find_ci(window, b"db_password=")
+                let anchor = find_ci(window, b"db_password=")
+                    .or_else(|| find_ci(window, b"database_url="))
                     .or_else(|| find_ci(window, b"app_key="))
-                    .unwrap_or(0);
-                self.emit(
+                    .or_else(|| find_ci(window, b"aws_secret_access_key="))
+                    .or_else(|| find_ci(window, b"redis_password="))
+                    .or_else(|| find_ci(window, b"jwt_secret="));
+                let (pos, redact) = match anchor {
+                    Some(p) => (p, RedactMode::KeepPrefix),
+                    None => (0, RedactMode::Full),
+                };
+                self.emit_with_redaction(
                     ResponseCategory::SourceLeak,
                     Tier::High,
                     "resp.dotenv_leak",
                     window,
                     pos..(pos + 32).min(window.len()),
                     win_base,
+                    redact,
                     out,
                 );
             } else if (self.seen_flags & FLAG_PHPINFO_TITLE) != 0
@@ -729,7 +940,18 @@ impl<'a> ResponseScanner<'a> {
                     win_base,
                     out,
                 );
-            } else if (self.seen_flags & FLAG_INDEX_OF) != 0
+            } else if let Some(span) = find_raw_source_leak(window) {
+                self.emit(
+                    ResponseCategory::SourceLeak,
+                    Tier::High,
+                    "resp.source_leak",
+                    window,
+                    span,
+                    win_base,
+                    out,
+                );
+            } else if !self.already_emitted_at_least(ResponseCategory::SourceLeak, Tier::Medium)
+                && (self.seen_flags & FLAG_INDEX_OF) != 0
                 && contains_ci(window, b"parent directory")
             {
                 let pos = find_ci(window, b"index of /").unwrap_or(0);
@@ -742,46 +964,53 @@ impl<'a> ResponseScanner<'a> {
                     win_base,
                     out,
                 );
-            } else if let Some(span) = find_raw_source_leak(window) {
-                self.emit(
-                    ResponseCategory::SourceLeak,
-                    Tier::High,
-                    "resp.source_leak",
-                    window,
-                    span,
-                    win_base,
-                    out,
-                );
             }
         }
 
-        // 5. Cloud IMDS metadata JSON disclosure.
+        // 5. Cloud IMDS metadata JSON disclosure (raw JSON and JSON-escaped strings).
         if !self.already_emitted(ResponseCategory::CloudMetadata) {
-            if contains_ci(window, b"\"accesskeyid\"") {
+            if contains_json_key_ci(window, b"accesskeyid") {
                 self.seen_flags |= FLAG_AWS_ACCESS;
             }
-            if contains_ci(window, b"\"secretaccesskey\"") {
+            if contains_json_key_ci(window, b"secretaccesskey") {
                 self.seen_flags |= FLAG_AWS_SECRET;
             }
-            if contains_ci(window, b"\"token\"") {
+            if contains_json_key_ci(window, b"token") {
                 self.seen_flags |= FLAG_AWS_TOKEN;
             }
-            if (self.seen_flags & (FLAG_AWS_ACCESS | FLAG_AWS_SECRET | FLAG_AWS_TOKEN))
-                == (FLAG_AWS_ACCESS | FLAG_AWS_SECRET | FLAG_AWS_TOKEN)
-                || (contains_ci(window, b"\"azenvironment\"")
-                    && contains_ci(window, b"\"subscriptionid\"")
-                    && contains_ci(window, b"\"vmid\""))
-            {
-                let pos = find_ci(window, b"accesskeyid")
+            if contains_json_key_ci(window, b"azenvironment") {
+                self.seen_flags |= FLAG_AZURE_ENV;
+            }
+            if contains_json_key_ci(window, b"subscriptionid") {
+                self.seen_flags |= FLAG_AZURE_SUB;
+            }
+            if contains_json_key_ci(window, b"vmid") {
+                self.seen_flags |= FLAG_AZURE_VMID;
+            }
+            let aws_imds = (self.seen_flags & (FLAG_AWS_ACCESS | FLAG_AWS_SECRET | FLAG_AWS_TOKEN))
+                == (FLAG_AWS_ACCESS | FLAG_AWS_SECRET | FLAG_AWS_TOKEN);
+            let azure_imds = (self.seen_flags
+                & (FLAG_AZURE_ENV | FLAG_AZURE_SUB | FLAG_AZURE_VMID))
+                == (FLAG_AZURE_ENV | FLAG_AZURE_SUB | FLAG_AZURE_VMID);
+            if aws_imds || azure_imds {
+                let anchor = find_ci(window, b"accesskeyid")
+                    .or_else(|| find_ci(window, b"secretaccesskey"))
+                    .or_else(|| find_ci(window, b"token"))
                     .or_else(|| find_ci(window, b"azenvironment"))
-                    .unwrap_or(0);
-                self.emit(
+                    .or_else(|| find_ci(window, b"subscriptionid"))
+                    .or_else(|| find_ci(window, b"vmid"));
+                let (pos, redact) = match anchor {
+                    Some(p) => (p, RedactMode::KeepPrefix),
+                    None => (0, RedactMode::Full),
+                };
+                self.emit_with_redaction(
                     ResponseCategory::CloudMetadata,
                     Tier::High,
                     "resp.cloud_metadata",
                     window,
                     pos..(pos + 48).min(window.len()),
                     win_base,
+                    redact,
                     out,
                 );
             }
@@ -880,14 +1109,22 @@ impl<'a> ResponseScanner<'a> {
                 || self.already_emitted(ResponseCategory::SourceLeak)
                 || find_etc_passwd_or_shadow(window).is_some())
         {
-            let span = find_etc_passwd_or_shadow(window).unwrap_or(0..window.len().min(64));
-            self.emit(
+            let found = find_etc_passwd_or_shadow(window);
+            let (span, redact) = match found {
+                Some((s, false)) => (s, RedactMode::None),
+                Some((s, true)) => (s, RedactMode::KeepPrefix),
+                // Fallback spans may point into `.env` secrets, `/proc/self/environ`,
+                // or raw source credentials; never log raw body bytes unredacted.
+                None => (0..window.len().min(64), RedactMode::Full),
+            };
+            self.emit_with_redaction(
                 ResponseCategory::ConfirmedLfi,
                 Tier::High,
                 "resp.lfi_confirmed",
                 window,
                 span,
                 win_base,
+                redact,
                 out,
             );
         }
@@ -929,16 +1166,23 @@ impl<'a> ResponseScanner<'a> {
                 || imds_listing
                 || internal_banner.is_some()
             {
+                let cloud_meta = self.already_emitted(ResponseCategory::CloudMetadata);
                 let pos = internal_banner
                     .or_else(|| find_ci(window, b"instance-id"))
                     .unwrap_or(0);
-                self.emit(
+                let redact = if cloud_meta {
+                    RedactMode::Full
+                } else {
+                    RedactMode::None
+                };
+                self.emit_with_redaction(
                     ResponseCategory::ConfirmedSsrf,
                     Tier::High,
                     "resp.ssrf_confirmed",
                     window,
                     pos..(pos + 48).min(window.len()),
                     win_base,
+                    redact,
                     out,
                 );
             }
@@ -947,6 +1191,8 @@ impl<'a> ResponseScanner<'a> {
 }
 
 /// Convenience one-shot response-body inspector (e.g. for `@detectResponseLeak`).
+/// When `body.len() > cfg.max_scan_bytes`, inspects both a head and a tail window
+/// within the `cfg.max_scan_bytes` budget so trailing leaks cannot be pushed past a cutoff.
 pub fn inspect_body(
     cfg: &ResponseConfig,
     status: u16,
@@ -958,7 +1204,26 @@ pub fn inspect_body(
     let Some(mut scanner) = ResponseScanner::new(cfg, status, content_type, trace) else {
         return out;
     };
-    scanner.feed(body, &mut out);
+    if body.len() <= cfg.max_scan_bytes {
+        scanner.feed(body, &mut out);
+    } else {
+        let head_len = cfg.max_scan_bytes / 2;
+        let tail_len = cfg.max_scan_bytes - head_len;
+        let tail_start = body.len() - tail_len;
+        if head_len > 0 {
+            scanner.feed_at(&body[..head_len], 0, &mut out);
+        }
+        // Fail closed across the skipped middle gap: reset rolling overlap, HTML
+        // parser state (a comment/`<style>` opened in head may close in the skipped
+        // middle), and probe history while keeping cross-chunk flags and dedup tiers.
+        scanner.tail_len = 0;
+        scanner.html_state = StreamingHtmlState::default();
+        scanner.html_hist_pos = 0;
+        scanner.html_hist_count = 0;
+        if tail_len > 0 {
+            scanner.feed_at(&body[tail_start..], tail_start, &mut out);
+        }
+    }
     scanner.finish(&mut out);
     out
 }
@@ -967,6 +1232,90 @@ pub fn inspect_body(
 // High-precision L1 / L2 detectors
 // ---------------------------------------------------------------------------
 
+fn probe_is_active(probe: &[u8]) -> bool {
+    if probe.contains(&b'<') || contains_ci(probe, b"javascript:") || has_event_handler_attr(probe)
+    {
+        return true;
+    }
+    const JS_SINKS: &[&[u8]] = &[
+        b"alert(",
+        b"prompt(",
+        b"confirm(",
+        b"eval(",
+        b"fetch(",
+        b"document.",
+        b"function(",
+        b"window.",
+        b"location.",
+        b"import(",
+    ];
+    JS_SINKS.iter().any(|sink| contains_ci(probe, sink))
+}
+
+fn has_event_handler_attr(bytes: &[u8]) -> bool {
+    let mut from = 0usize;
+    while let Some(rel) = find_ci(&bytes[from..], b"on") {
+        let pos = from + rel;
+        let boundary_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        if boundary_ok {
+            let mut j = pos + 2;
+            while j < bytes.len() && j - (pos + 2) < 24 && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j >= pos + 4 {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'=') {
+                    return true;
+                }
+            }
+        }
+        from = pos + 2;
+    }
+    false
+}
+
+/// Match a JSON object key (`"key":` or JSON-escaped `\"key\":`) case-insensitively.
+fn contains_json_key_ci(window: &[u8], key: &[u8]) -> bool {
+    let mut from = 0usize;
+    while let Some(rel) = find_ci(&window[from..], key) {
+        let pos = from + rel;
+        if pos > 0 && window[pos - 1] == b'"' {
+            let mut end = pos + key.len();
+            while end < window.len() && window[end] == b'\\' {
+                end += 1;
+            }
+            if window.get(end) == Some(&b'"') {
+                let mut colon = end + 1;
+                while colon < window.len() && window[colon].is_ascii_whitespace() {
+                    colon += 1;
+                }
+                if window.get(colon) == Some(&b':') {
+                    return true;
+                }
+            }
+        }
+        from = pos + key.len();
+    }
+    false
+}
+
+fn json_newline_escape_len(slice: &[u8]) -> usize {
+    if slice.len() >= 2 && slice[0] == b'\\' && matches!(slice[1], b'n' | b'r' | b't') {
+        return 2;
+    }
+    if slice.len() >= 6
+        && slice[0] == b'\\'
+        && matches!(slice[1], b'u' | b'U')
+        && &slice[2..5] == b"000"
+        && matches!(slice[5], b'a' | b'A' | b'd' | b'D' | b'9')
+    {
+        return 6;
+    }
+    0
+}
+
 fn find_sql_error(window: &[u8]) -> Option<Range<usize>> {
     const SIGNATURES: &[&[u8]] = &[
         b"you have an error in your sql syntax",
@@ -974,7 +1323,12 @@ fn find_sql_error(window: &[u8]) -> Option<Range<usize>> {
         b"com.mysql.jdbc.exceptions",
         b"warning: mysql_",
         b"warning: mysqli_",
+        b"<b>warning</b>:  mysql_",
+        b"<b>warning</b>: mysql_",
+        b"<b>warning</b>:  mysqli_",
+        b"<b>warning</b>: mysqli_",
         b"error:  syntax error at or near",
+        b"error: syntax error at or near",
         b"pg::syntaxerror",
         b"org.postgresql.util.psqlexception",
         b"unterminated quoted string at or near",
@@ -999,78 +1353,143 @@ fn find_sql_error(window: &[u8]) -> Option<Range<usize>> {
 }
 
 /// Multi-frame stack trace detector requiring genuine runtime frame structure (#147).
-fn find_stack_trace(window: &[u8], seen_flags: u32) -> Option<Range<usize>> {
-    // Python: `Traceback (most recent call last):` + `File "...", line <N>`
-    if (seen_flags & FLAG_PYTHON_TB) != 0
-        && let Some(pos) = find_ci(window, b"file \"")
-        && contains_ci(&window[pos..window.len().min(pos + 256)], b"\", line ")
-    {
-        return Some(pos..(pos + 64).min(window.len()));
+fn find_stack_trace(
+    window: &[u8],
+    win_base: usize,
+    seen_flags: u32,
+    first_java_frame_pos: &mut Option<usize>,
+) -> Option<Range<usize>> {
+    // Python: `Traceback (most recent call last):` + `File "...", line <N>` (raw or JSON-escaped).
+    if (seen_flags & FLAG_PYTHON_TB) != 0 {
+        let mut from = 0usize;
+        while let Some(rel) = find_ci(&window[from..], b"file ") {
+            let pos = from + rel;
+            let after = &window[pos + 5..];
+            if after.starts_with(b"\"") || after.starts_with(b"\\\"") {
+                let tail = &window[pos..window.len().min(pos + 256)];
+                if contains_ci(tail, b"\", line ") || contains_ci(tail, b"\\\", line ") {
+                    return Some(pos..(pos + 64).min(window.len()));
+                }
+            }
+            from = pos + 5;
+        }
     }
-    // PHP: `Fatal error:` / `Parse error:` / `Uncaught Error:` + ` in /... on line <N>`
+    // PHP: `Fatal error:` / `Parse error:` / `Uncaught Error:` (raw or `html_errors = On`)
+    // + ` in /... on line <N>` (raw, JSON `\/`, or `<b>/...</b>`).
     for marker in [
         b"fatal error:".as_slice(),
         b"parse error:",
         b"uncaught error:",
+        b"<b>fatal error</b>:",
+        b"<b>parse error</b>:",
+        b"<b>uncaught error</b>:",
     ] {
-        if let Some(pos) = find_ci(window, marker) {
+        let mut from = 0usize;
+        while let Some(rel) = find_ci(&window[from..], marker) {
+            let pos = from + rel;
             let tail = &window[pos..window.len().min(pos + 320)];
-            if (contains_ci(tail, b" in /") || contains_ci(tail, b" in c:\\"))
-                && contains_ci(tail, b" on line ")
-            {
+            let has_path = contains_ci(tail, b" in /")
+                || contains_ci(tail, b" in \\/")
+                || contains_ci(tail, b" in c:\\")
+                || contains_ci(tail, b" in <b>/")
+                || contains_ci(tail, b" in <b>\\/")
+                || contains_ci(tail, b" in <b>c:\\");
+            if has_path && contains_ci(tail, b" on line ") {
                 return Some(pos..(pos + 96).min(window.len()));
             }
+            from = pos + marker.len();
         }
     }
-    // Java: >= 2 stack frames `\tat <pkg>.<Cls>(<File>.java:<digits>)`
-    let mut java_frames = 0usize;
-    let mut first_java = None;
-    for (idx, w) in window.windows(4).enumerate() {
-        if (w == b"\tat " || w == b"\nat ") && idx + 8 < window.len() {
-            let line_end = window[idx + 4..]
-                .iter()
-                .position(|&b| b == b'\n' || b == b'\r')
-                .map(|r| idx + 4 + r)
-                .unwrap_or(window.len());
-            let frame = &window[idx + 4..line_end.min(idx + 200)];
-            if contains_ci(frame, b".java:") {
-                if first_java.is_none() {
-                    first_java = Some(idx);
+    // Java: >= 2 distinct stack frames `\tat <pkg>.<Cls>(<File>.java:<digits>)`
+    // (raw or JSON-escaped `\tat ` / `\nat `), with strictly bounded O(1) per-frame scan.
+    let mut idx = 0usize;
+    while idx + 8 < window.len() {
+        let prefix_len =
+            if window[idx..].starts_with(b"\tat ") || window[idx..].starts_with(b"\nat ") {
+                4
+            } else if window[idx..].starts_with(b"\\tat ") || window[idx..].starts_with(b"\\nat ") {
+                5
+            } else {
+                0
+            };
+        if prefix_len > 0 {
+            let frame_start = idx + prefix_len;
+            let limit = window.len().min(frame_start + 200);
+            let mut frame_end = frame_start;
+            while frame_end < limit {
+                let b = window[frame_end];
+                if b == b'\n'
+                    || b == b'\r'
+                    || b == b'"'
+                    || (b == b'\\'
+                        && frame_end + 1 < limit
+                        && matches!(window[frame_end + 1], b'n' | b'r'))
+                {
+                    break;
                 }
-                java_frames += 1;
-                if java_frames >= 2 {
-                    let s = first_java.unwrap_or(idx);
-                    return Some(s..(line_end).min(window.len()));
+                frame_end += 1;
+            }
+            let frame = &window[frame_start..frame_end];
+            if contains_ci(frame, b".java:") {
+                let abs_pos = win_base + idx;
+                match *first_java_frame_pos {
+                    None => *first_java_frame_pos = Some(abs_pos),
+                    Some(first) if abs_pos >= first + 12 => {
+                        let local_start = first.saturating_sub(win_base).min(idx);
+                        return Some(local_start..frame_end);
+                    }
+                    _ => {}
                 }
             }
+            idx = frame_end.max(frame_start);
+            continue;
         }
+        idx += 1;
     }
     // .NET: `Server Error in '/' Application.`
     if let Some(pos) = find_ci(window, b"server error in '/' application.") {
         return Some(pos..(pos + 32).min(window.len()));
     }
     // Go: `panic:` + `goroutine <N> [running]:`
-    if (seen_flags & FLAG_GO_PANIC) != 0
-        && let Some(pos) = find_ci(window, b"goroutine ")
-        && contains_ci(&window[pos..window.len().min(pos + 40)], b"[running]:")
-    {
-        return Some(pos..(pos + 40).min(window.len()));
+    if (seen_flags & FLAG_GO_PANIC) != 0 {
+        let mut from = 0usize;
+        while let Some(rel) = find_ci(&window[from..], b"goroutine ") {
+            let pos = from + rel;
+            if contains_ci(&window[pos..window.len().min(pos + 40)], b"[running]:") {
+                return Some(pos..(pos + 40).min(window.len()));
+            }
+            from = pos + 10;
+        }
     }
     None
 }
 
 /// Strict 7-field `/etc/passwd` (`root:x:0:0:root:/root:/bin/bash`) or `/etc/shadow` check.
-fn find_etc_passwd_or_shadow(window: &[u8]) -> Option<Range<usize>> {
-    if let Some(pos) = find_ci(window, b"root:x:0:0:") {
-        let line_end = window[pos..]
-            .iter()
-            .position(|&b| b == b'\n' || b == b'\r')
-            .map(|r| pos + r)
-            .unwrap_or(window.len());
-        let line = &window[pos..line_end.min(pos + 160)];
-        if line.iter().filter(|&&b| b == b':').count() >= 6 && line.contains(&b'/') {
-            return Some(pos..line_end.min(pos + 160));
+/// Returns `(span, is_shadow)` so `/etc/shadow` password hashes are always redacted.
+fn find_etc_passwd_or_shadow(window: &[u8]) -> Option<(Range<usize>, bool)> {
+    let mut from = 0usize;
+    while let Some(rel) = find_ci(&window[from..], b"root:x:0:0:") {
+        let pos = from + rel;
+        let limit = window.len().min(pos + 160);
+        let mut line_end = pos;
+        while line_end < limit {
+            let b = window[line_end];
+            if b == b'\n'
+                || b == b'\r'
+                || b == b'"'
+                || (b == b'\\'
+                    && line_end + 1 < limit
+                    && matches!(window[line_end + 1], b'n' | b'r'))
+            {
+                break;
+            }
+            line_end += 1;
         }
+        let line = &window[pos..line_end];
+        if line.iter().filter(|&&b| b == b':').count() >= 6 && line.contains(&b'/') {
+            return Some((pos..line_end, false));
+        }
+        from = pos + 11;
     }
     for shadow in [
         b"root:$6$".as_slice(),
@@ -1080,7 +1499,7 @@ fn find_etc_passwd_or_shadow(window: &[u8]) -> Option<Range<usize>> {
         b"root:$2a$",
     ] {
         if let Some(pos) = window.windows(shadow.len()).position(|w| w == shadow) {
-            return Some(pos..(pos + 48).min(window.len()));
+            return Some((pos..(pos + 48).min(window.len()), true));
         }
     }
     None
@@ -1088,31 +1507,43 @@ fn find_etc_passwd_or_shadow(window: &[u8]) -> Option<Range<usize>> {
 
 /// Uninterpreted server-side source code (`<?php ...`, `<%@ page ... %>`) in response.
 fn find_raw_source_leak(window: &[u8]) -> Option<Range<usize>> {
-    if let Some(pos) = find_ci(window, b"<?php")
-        && window.get(pos + 5).is_some_and(u8::is_ascii_whitespace)
-    {
-        let tail = &window[pos + 5..window.len().min(pos + 256)];
-        let looks_like_code = contains_ci(tail, b"function ")
-            || contains_ci(tail, b"$_post")
-            || contains_ci(tail, b"$_get")
-            || contains_ci(tail, b"require_once")
-            || contains_ci(tail, b"include_once")
-            || contains_ci(tail, b"mysqli_")
-            || contains_ci(tail, b"new pdo(")
-            || contains_ci(tail, b"define(");
-        if looks_like_code {
-            return Some(pos..(pos + 64).min(window.len()));
+    let mut from = 0usize;
+    while let Some(rel) = find_ci(&window[from..], b"<?php") {
+        let pos = from + rel;
+        let after = &window[pos + 5..];
+        let sep_len = if after.first().is_some_and(u8::is_ascii_whitespace) {
+            1
+        } else {
+            json_newline_escape_len(after)
+        };
+        if sep_len > 0 {
+            let tail = &window[pos + 5 + sep_len..window.len().min(pos + 5 + 320)];
+            let looks_like_code = contains_ci(tail, b"function ")
+                || contains_ci(tail, b"$_post")
+                || contains_ci(tail, b"$_get")
+                || contains_ci(tail, b"require_once")
+                || contains_ci(tail, b"include_once")
+                || contains_ci(tail, b"mysqli_")
+                || contains_ci(tail, b"new pdo(")
+                || contains_ci(tail, b"define(");
+            if looks_like_code {
+                return Some(pos..(pos + 64).min(window.len()));
+            }
         }
+        from = pos + 5;
     }
-    if let Some(pos) = find_ci(window, b"<%@ page ")
-        && contains_ci(&window[pos..window.len().min(pos + 160)], b"import=")
-    {
-        return Some(pos..(pos + 48).min(window.len()));
+    let mut jsp_from = 0usize;
+    while let Some(rel) = find_ci(&window[jsp_from..], b"<%@ page ") {
+        let pos = jsp_from + rel;
+        if contains_ci(&window[pos..window.len().min(pos + 160)], b"import=") {
+            return Some(pos..(pos + 48).min(window.len()));
+        }
+        jsp_from = pos + 9;
     }
     None
 }
 
-/// PEM private key block with verified Base64 body (excluding placeholder docs).
+/// PEM private key block with verified Base64 body (raw or JSON-escaped, excluding placeholders).
 fn find_pem_private_key(window: &[u8]) -> Option<Range<usize>> {
     let mut i = 0usize;
     while i + 27 <= window.len() {
@@ -1122,19 +1553,53 @@ fn find_pem_private_key(window: &[u8]) -> Option<Range<usize>> {
                 .position(|w| w == b"PRIVATE KEY-----")
         {
             let hdr_end = i + 11 + rel_end + 16;
-            let body = window[hdr_end..window.len().min(hdr_end + 128)].trim_ascii_start();
-            // Verify >= 32 valid Base64 chars follow (or encrypted Proc-Type header) and no doc placeholder.
-            let b64_run = body
-                .iter()
-                .take_while(|&&b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n')
-                })
-                .filter(|&&b| !matches!(b, b'\r' | b'\n'))
-                .count();
-            let is_placeholder = contains_ci(body, b"your_")
-                || contains_ci(body, b"example")
-                || contains_ci(body, b"...");
-            if !is_placeholder && (b64_run >= 32 || contains_ci(body, b"proc-type: 4,encrypted")) {
+            let raw_body = &window[hdr_end..window.len().min(hdr_end + 192)];
+            let mut k = 0usize;
+            while k < raw_body.len() {
+                if raw_body[k].is_ascii_whitespace() {
+                    k += 1;
+                } else {
+                    let esc = json_newline_escape_len(&raw_body[k..]);
+                    if esc > 0 {
+                        k += esc;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let body = &raw_body[k..];
+            // Count Base64 chars, tolerating raw CR/LF and JSON escapes (`\n`, `\r`, `\u000a`, `\/`).
+            let mut b64_run = 0usize;
+            let mut p = 0usize;
+            while p < body.len() {
+                let b = body[p];
+                if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
+                    b64_run += 1;
+                    p += 1;
+                } else if matches!(b, b'\r' | b'\n') {
+                    p += 1;
+                } else if b == b'\\' && p + 1 < body.len() && body[p + 1] == b'/' {
+                    b64_run += 1;
+                    p += 2;
+                } else {
+                    let esc = json_newline_escape_len(&body[p..]);
+                    if esc > 0 {
+                        p += esc;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let key_end = find_ci(body, b"-----end")
+                .or_else(|| body.iter().position(|&b| b == b'"'))
+                .unwrap_or(body.len());
+            let key_payload = &body[..key_end];
+            let is_placeholder = contains_ci(key_payload, b"your_")
+                || contains_ci(key_payload, b"example")
+                || contains_ci(key_payload, b"...");
+            if !is_placeholder
+                && (b64_run >= 32 || contains_ci(key_payload, b"proc-type: 4,encrypted"))
+            {
                 return Some(i..hdr_end);
             }
             i = hdr_end;
@@ -1270,8 +1735,16 @@ fn find_cloud_secret(window: &[u8]) -> Option<(&'static str, Range<usize>)> {
                 return Some(("resp.cloud_secret", i..i + 39));
             }
         }
-        // Credential-bearing database URI (`postgres://user:secret@host`, `mysql://...`, `mongodb://...`, `redis://...`).
-        if b == b':' && i + 3 < window.len() && &window[i..i + 3] == b"://" {
+        // Credential-bearing database URI (`postgres://user:secret@host`, `mysql://...`, `mongodb://...`, `redis://...`),
+        // including RFC 8259 / PHP `json_encode` escaped `:\/\/`.
+        let sep_len = if b == b':' && window[i..].starts_with(b"://") {
+            3
+        } else if b == b':' && window[i..].starts_with(b":\\/\\/") {
+            5
+        } else {
+            0
+        };
+        if sep_len > 0 {
             let mut s = i;
             while s > 0
                 && i - s < 14
@@ -1287,12 +1760,12 @@ fn find_cloud_secret(window: &[u8]) -> Option<(&'static str, Range<usize>)> {
                 || scheme.eq_ignore_ascii_case(b"mongodb+srv")
                 || scheme.eq_ignore_ascii_case(b"redis")
             {
-                let auth_start = i + 3;
+                let auth_start = i + sep_len;
                 let auth_end = window[auth_start..window.len().min(auth_start + 160)]
                     .iter()
                     .position(|&c| {
                         c.is_ascii_whitespace()
-                            || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'/' | b')')
+                            || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'/' | b')' | b'\\')
                     })
                     .map(|r| auth_start + r)
                     .unwrap_or(window.len().min(auth_start + 160));
@@ -1344,8 +1817,13 @@ fn known_card_bin(digits: &[u8]) -> bool {
     match digits.len() {
         15 => digits.starts_with(b"34") || digits.starts_with(b"37"), // Amex
         16 => {
+            let prefix4 = ((digits[0] - b'0') as u16) * 1000
+                + ((digits[1] - b'0') as u16) * 100
+                + ((digits[2] - b'0') as u16) * 10
+                + ((digits[3] - b'0') as u16);
             digits[0] == b'4' // Visa
-                || (digits[0] == b'5' && matches!(digits[1], b'1'..=b'5')) // MC
+                || (digits[0] == b'5' && matches!(digits[1], b'1'..=b'5')) // MC 51-55
+                || (2221..=2720).contains(&prefix4) // MC 2-series
                 || digits.starts_with(b"6011")
                 || digits.starts_with(b"65")
                 || digits.starts_with(b"62") // UnionPay
@@ -1372,6 +1850,7 @@ fn find_context_anchored_card(window: &[u8]) -> Option<Range<usize>> {
             let mut digits = [0u8; 20];
             let mut dlen = 0usize;
             let mut groups = 1usize;
+            let mut first_sep_pos = None;
             let mut j = i;
             while j < window.len() && dlen < 20 {
                 if window[j].is_ascii_digit() {
@@ -1381,9 +1860,12 @@ fn find_context_anchored_card(window: &[u8]) -> Option<Range<usize>> {
                 } else if matches!(window[j], b'-' | b' ')
                     && j + 1 < window.len()
                     && window[j + 1].is_ascii_digit()
-                    && dlen > 0
-                    && dlen.is_multiple_of(4)
+                    && ((dlen > 0 && dlen.is_multiple_of(4))
+                        || (dlen == 10 && (digits[..2] == *b"34" || digits[..2] == *b"37")))
                 {
+                    if first_sep_pos.is_none() {
+                        first_sep_pos = Some(j);
+                    }
                     groups += 1;
                     j += 1;
                 } else {
@@ -1405,7 +1887,9 @@ fn find_context_anchored_card(window: &[u8]) -> Option<Range<usize>> {
                     return Some(i..j);
                 }
             }
-            i = j;
+            // On multi-group failure (e.g. `2026 4532-0151-1283-0366`), step only past
+            // the first digit group so a following PAN is not skipped.
+            i = first_sep_pos.map_or(j, |sep| sep + 1);
             continue;
         }
         i += 1;
@@ -1473,7 +1957,9 @@ fn find_context_anchored_cn_id(window: &[u8]) -> Option<Range<usize>> {
 /// L2 RCE command-output confirmation (`uid=0(root) gid=0(root)`, `uname -a`, `ipconfig`).
 fn find_rce_command_echo(window: &[u8]) -> Option<Range<usize>> {
     // POSIX `id`: `uid=<digits>(<user>) gid=<digits>(<group>)`
-    if let Some(pos) = find_ci(window, b"uid=") {
+    let mut uid_from = 0usize;
+    while let Some(rel) = find_ci(&window[uid_from..], b"uid=") {
+        let pos = uid_from + rel;
         let tail = &window[pos..window.len().min(pos + 96)];
         if tail.len() >= 14
             && tail[4].is_ascii_digit()
@@ -1482,12 +1968,16 @@ fn find_rce_command_echo(window: &[u8]) -> Option<Range<usize>> {
         {
             return Some(pos..(pos + 40).min(window.len()));
         }
+        uid_from = pos + 4;
     }
     // Windows `ipconfig` / `dir`
-    if let Some(pos) = find_ci(window, b"windows ip configuration")
-        && contains_ci(&window[pos..window.len().min(pos + 256)], b"ipv4 address")
-    {
-        return Some(pos..(pos + 48).min(window.len()));
+    let mut ip_from = 0usize;
+    while let Some(rel) = find_ci(&window[ip_from..], b"windows ip configuration") {
+        let pos = ip_from + rel;
+        if contains_ci(&window[pos..window.len().min(pos + 320)], b"ipv4 address") {
+            return Some(pos..(pos + 48).min(window.len()));
+        }
+        ip_from = pos + 24;
     }
     if let Some(pos) = find_ci(window, b"volume serial number is ") {
         return Some(pos..(pos + 36).min(window.len()));

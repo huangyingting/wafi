@@ -426,6 +426,7 @@ fn semantic_phase_operators_detect_and_capture_constructs() {
         r#"SecRule ARGS "@detectSemantic langs=bogus" "id:4,pass""#,
         r#"SecRule RESPONSE_BODY "@detectResponseLeak bogus" "id:5,phase:4,pass""#,
         r#"SecRule RESPONSE_BODY "@detectResponseLeak max_bytes=0" "id:6,phase:4,pass""#,
+        r#"SecRule RESPONSE_BODY "@detectResponseLeak max_bytes=2000000" "id:7,phase:4,pass""#,
     ] {
         assert!(ModSecurity::from_string(bad).is_err(), "{bad}");
     }

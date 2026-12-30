@@ -511,10 +511,16 @@ pub struct DetectResponseLeakOperator {
     config: wafi_semantic::response::ResponseConfig,
 }
 
+const DEFAULT_RESPONSE_LEAK_MAX_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_LEAK_BYTES: usize = 1024 * 1024;
+
 impl DetectResponseLeakOperator {
     /// Parse an optional `@detectResponseLeak` argument (`[low|medium|high] [pii] [max_bytes=N]`).
     pub fn new(argument: &str) -> Result<Self> {
-        let mut config = wafi_semantic::response::ResponseConfig::default();
+        let mut config = wafi_semantic::response::ResponseConfig {
+            max_scan_bytes: DEFAULT_RESPONSE_LEAK_MAX_BYTES,
+            ..Default::default()
+        };
         for token in argument.split_whitespace() {
             if let Some(tier) = Tier::parse(token) {
                 config.min_tier = tier;
@@ -532,9 +538,11 @@ impl DetectResponseLeakOperator {
                 let parsed: usize = n.parse().map_err(|_| Error::Config {
                     message: format!("invalid @detectResponseLeak max_bytes '{n}'"),
                 })?;
-                if parsed == 0 {
+                if parsed == 0 || parsed > MAX_RESPONSE_LEAK_BYTES {
                     return Err(Error::Config {
-                        message: "@detectResponseLeak max_bytes must be > 0".to_string(),
+                        message: format!(
+                            "@detectResponseLeak max_bytes must be between 1 and {MAX_RESPONSE_LEAK_BYTES}"
+                        ),
                     });
                 }
                 config.max_scan_bytes = parsed;

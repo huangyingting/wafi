@@ -821,6 +821,11 @@ impl RequestData {
             .iter()
             .all(|ct| super::content_type::media_type_essence(ct).is_empty());
         let mut rest = if untyped { text } else { "" };
+        // Track whether an earlier `=` opened a form value that has not yet been
+        // closed by `separator`: any subsequent JSON object key (even without
+        // `[separator, '=', '%', '+']`) lands inside that form value, and any `=`
+        // inside an already-open value is literal value data rather than a new split.
+        let mut in_open_value = false;
         while let Some(open) = rest.find('"') {
             let bytes = rest.as_bytes();
             let mut end = open + 1;
@@ -831,17 +836,43 @@ impl RequestData {
                 return false;
             };
             rest = after;
-            if !string.contains([separator, '=', '%', '+']) {
+            let is_object_key = after.trim_ascii_start().starts_with(':');
+            let has_form_delim = string.contains([separator, '=', '%', '+']);
+            if !has_form_delim && !(in_open_value && (is_object_key || string.contains('\\'))) {
                 continue;
             }
             invalid_escape |= has_invalid_escape(string.as_bytes());
-            for pair in string.split(separator).filter(|p| !p.is_empty()) {
+            for (seg_idx, pair) in string.split(separator).enumerate() {
+                if seg_idx > 0 {
+                    in_open_value = false;
+                }
+                if pair.is_empty() {
+                    continue;
+                }
                 if room == 0 {
                     return false;
                 }
                 room -= 1;
-                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-                args.add(form_decode(key), form_decode(value));
+                if in_open_value {
+                    // Already inside an open `k=` form value: preserve any `=`
+                    // verbatim inside the decoded value instead of splitting it.
+                    let decoded = form_decode(pair);
+                    args.add(decoded.clone(), decoded);
+                } else {
+                    match pair.split_once('=') {
+                        Some((key, value)) => {
+                            in_open_value = true;
+                            args.add(form_decode(key), form_decode(value));
+                        }
+                        None => {
+                            // A JSON string without `=` can still land in a form value when
+                            // parsed by a form decoder; record the decoded text as both key
+                            // and value so ARGS value-only rules inspect it too.
+                            let decoded = form_decode(pair);
+                            args.add(decoded.clone(), decoded);
+                        }
+                    }
+                }
             }
         }
         self.urlencoded_error |= invalid_escape;
@@ -3979,6 +4010,47 @@ mod tests {
             req.args_post.all().iter().any(|(_, v)| *v == "' OR 9=9--"),
             "Alert 6A (ndjson): failed to salvage wide NDJSON: {:?}",
             req.args_post.all()
+        );
+    }
+
+    #[test]
+    fn batch7b_sniffed_json_string_without_equals_populates_args_post_value() {
+        let mut req = RequestData::new();
+        req.append_body(br#"{"q":"'; id #"}"#);
+        let parsed = req.parse_sniffed_json_body(false);
+        assert!(parsed, "valid JSON body must be sniffed");
+        assert!(
+            req.args_post.all().iter().any(|(_, v)| *v == "'; id #"),
+            "sniffed JSON string without '=' must populate ARGS_POST value: {:?}",
+            req.args_post.all()
+        );
+    }
+
+    #[test]
+    fn batch5b_sniffed_json_open_form_value_preserves_subsequent_keys_and_equals() {
+        // Case 1: Untyped JSON where an earlier string opens `k=` and a subsequent
+        // JSON object key has NO `[&, =, %, +]` delimiters (`$(id)`).
+        let mut req = RequestData::new();
+        req.append_body(br#"{"a":"k=","$(id)":"1"}"#);
+        assert!(req.parse_sniffed_json_body(false));
+        assert!(
+            req.args_post.all().iter().any(|(_, v)| *v == "$(id)"),
+            "subsequent JSON object key inside open form value must be in ARGS_POST values: {:?}",
+            req.args_post.all()
+        );
+
+        // Case 2: Subsequent JSON object key contains `=` inside an already-open
+        // form value — must NOT be split in half on `=`.
+        let mut req2 = RequestData::new();
+        req2.append_body(br#"{"a":"k=","' OR '1'='1":"1"}"#);
+        assert!(req2.parse_sniffed_json_body(false));
+        assert!(
+            req2.args_post
+                .all()
+                .iter()
+                .any(|(_, v)| *v == "' OR '1'='1"),
+            "subsequent JSON key with '=' inside open form value must stay intact: {:?}",
+            req2.args_post.all()
         );
     }
 }

@@ -55,17 +55,19 @@ token space  /[ \t]+/
 context bare  mode filter
 context value mode value stack paren
 
-def vtok   = vword | star | hex
+def vtok   = vword | star | hex | nul
 # A value as an application writes one, and an injected item that selects
-# entries: at most one run of spaces and at most two other punctuation
+# entries: at most one run of spaces and at most three other punctuation
 # bytes a word (`SG{D6v#s!t|PPv[gm@$vj*!Ye72` asserts a string no entry
 # holds; it selects nothing).
-def word   = <vtok>* (vsym <vtok>*)? (vsym <vtok>*)?
+def word   = <vtok>* (vsym <vtok>*)? (vsym <vtok>*)? (vsym <vtok>*)?
 def val    = (<vtok> | vsym) <word> (space <word>)? | space <word>
 def cval   = vword+ (space vword*)? | space vword*
 def wval   = <word> star <word> (space <word>)? | <word> space <word> star <word>
-# An attribute, or an extensible match's attribute, `:dn` and rule.
-def attrx  = (attr | oid) (colon (attr | oid))*
+# An attribute, or an extensible match's attribute, `:dn` and rule
+# (RFC 4515 permits omitting the leading attribute name, e.g. `:dn:rule:=`).
+def extattr = (attr | oid)? (colon (attr | oid))+
+def attrx  = (attr | oid) (colon (attr | oid))* | colon (attr | oid) (colon (attr | oid))*
 def item   = lparen <attrx> op <val> (rparen | $) | lparen attr:known_attr op rparen
 # A compound filter; an injected one may test a number (`(&(1=0`), which
 # some servers take as an always-false item.
@@ -78,13 +80,18 @@ def comp   = lparen (and | or | not) (lparen (and | or | not))* (lparen (<attrx>
 # `*))%00`, `admin))\0`. One `)` is not enough: what is left of a host
 # filter around the item (`(&(uid=x)`) no longer parses.
 rule high ldap.filter_injection in value = ^ (<vtok> | vsym | space)* @ rparen rparen+ nul
-# An RFC 4526 absolute true/false filter: `admin)(&)`, `*)(&`, `)(|)`.
-rule high ldap.filter_injection in value = @ ... rparen lparen (and | or) (rparen | $)
+# An RFC 4526 absolute true/false filter (including nested/negated forms):
+# `admin)(&)`, `*)(&`, `)(|)`, `*)(!(|))`, `admin)(!(&))`, `*)(|(&))`.
+rule high ldap.filter_injection in value = @ ... rparen lparen? (lparen (and | or | not))* lparen (and | or) (rparen | $)
 # A compound filter: `admin)(&(password=*))`, `)(|(cn=*))`, `admin*)((|userpassword=*)`.
 rule high ldap.filter_injection in value = @ ... rparen lparen? <comp>
-# A wildcard item: `*)(uid=*))(|(uid=*`, `*)(objectClass=*`.
+# A wildcard item: `*)(uid=*))(|(uid=*`, `*)(objectClass=*`, `*)(uid=*!!!)`.
 # An item the value leaves open for the host's `)` holds whatever follows.
 rule high ldap.filter_injection in value = @ ... rparen lparen <attrx> op (<wval> rparen | (<vtok> | vsym | space)* star (<vtok> | vsym | space)* $)
+rule high ldap.filter_injection in value = @ ... rparen lparen (attr:known_attr | <extattr>) op (<vtok> | vsym | space)* star (<vtok> | vsym | space)* (rparen | $)
+# An RFC 4515 extensible match item (`:=` with `:dn` / matching rule OID):
+# `*)(:dn:2.5.13.5:=admin)`, `*)(:1.2.840.113556.1.4.803:=2)`.
+rule high ldap.filter_injection in value = @ ... rparen lparen <extattr> ":=" <val> (rparen | $)
 # Two items, or an item and a NUL truncation: `x)(uid=a)(cn=b)`, `)(cn=))\0`.
 rule high ldap.filter_injection in value = @ ... rparen <item> <item>
 rule high ldap.filter_injection in value = @ ... rparen <item> rparen* nul
@@ -94,16 +101,20 @@ rule medium ldap.filter_injection in value = @ ... rparen lparen attr:known_attr
 
 # -- The value as a whole filter ----------------------------------------------
 
+# Nested RFC 4526 absolute true/false filters (must precede filter_standalone
+# so `(!(&))` / `(&(&))` are not mistaken for plain directory queries).
+rule high ldap.filter_injection in bare = lparen (and | or | not) (lparen (and | or | not))* lparen (and | or) rparen
 # A complete, plain directory query (no `|`, wildcard, escape, NUL or empty
 # value): what a search box or an API that takes filters sends.
 rule medium ldap.filter_standalone in bare where whole, balanced = lparen (and | not) lparen (lparen | rparen | and | not | <attrx> op <cval>)*
 # Any other compound filter.
 rule high ldap.filter_injection in bare = lparen (and | or | not) lparen <attrx> op <wval> (rparen | $)
+rule high ldap.filter_injection in bare = lparen (and | or | not) lparen (attr:known_attr | <extattr>) op (<vtok> | vsym | space)* star (<vtok> | vsym | space)* (rparen | $)
 rule high ldap.filter_injection in bare = lparen (and | or | not) <item> <item>
 rule high ldap.filter_injection in bare = lparen (and | or | not) lparen attr:known_attr op
 rule medium ldap.filter_injection in bare = lparen (and | or | not) <item>
 # The PayloadsAllTheThings probe.
-rule medium ldap.filter_injection in bare = ^ star lparen rparen or (and "'" | "%26'") $
+rule medium ldap.filter_injection in bare = ^ star lparen rparen or (and "'" | "%" "26" "'") $
 
 # -- Corpus ------------------------------------------------------------------
 
@@ -135,3 +146,16 @@ expect none "x)(a=SG{D6v#s!t|PPv[gm@$vj*!Ye72BB4~.e K}%qdhwd{UX%tu%t>OBkx<P|)"
 expect high ldap.filter_injection "x)(mail=*@example.com)"
 expect none "x)(IdBoc;=mk1t?QEIj,zfeNYu/:eW9^*+)"
 expect high ldap.filter_injection "USERID:*)(sAMAccountName=*\nMEMBEROF:Domain Users"
+expect high ldap.filter_injection "*)(!(|))"
+expect high ldap.filter_injection "admin)(!(&))"
+expect high ldap.filter_injection "*)(|(&))"
+expect high ldap.filter_injection "*)(&(&))"
+expect high ldap.filter_injection "(!(&))"
+expect high ldap.filter_injection "*)(:dn:2.5.13.5:=admin)"
+expect high ldap.filter_injection "*)(:1.2.840.113556.1.4.803:=2)"
+expect high ldap.filter_injection "*)(:dn:1.2.3.4:=*)"
+expect high ldap.filter_injection "(|(:dn:2.5.13.5:=admin)(:dn:2.5.13.5:=root))"
+expect medium ldap.filter_injection "admin)(uid=admin\\00)"
+expect high ldap.filter_injection "a\\00))%00"
+expect high ldap.filter_injection "*)(uid=*!!!)"
+expect medium ldap.filter_injection "*()|%26'"

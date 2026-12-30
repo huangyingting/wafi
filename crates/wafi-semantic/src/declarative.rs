@@ -230,4 +230,62 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn batch_7a_engine_and_spec_security_regressions() {
+        // Alert 1: O(N) on 256 KiB + 1 B `where bytes` XPath payload (was 11.6s).
+        let mut dos = Vec::with_capacity(262_200);
+        dos.extend_from_slice(b" node() ");
+        for _ in 0..32_750 {
+            dos.extend_from_slice(b"name(");
+        }
+        dos.resize(262_140, b' ');
+        dos.extend_from_slice(b"|/*!x");
+        let t0 = std::time::Instant::now();
+        let mut xpath_finding = None;
+        inspect_all(&dos, &Presence::of(&dos), |lang, out| {
+            if lang == Language::XPath {
+                xpath_finding = out.finding;
+            }
+        });
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(150),
+            "256 KiB XPath where-bytes payload took {:?}",
+            t0.elapsed()
+        );
+        assert!(xpath_finding.is_none());
+
+        // Alert 2: tail evasion at 65 KiB and 300 KiB under `limit tokens < limit scan`.
+        for n in [65_536usize, 300_000] {
+            let mut ldap_buf = vec![b'*'; n];
+            ldap_buf.extend_from_slice(b")(|(uid=*))");
+            let o = LDAP.inspect(&ldap_buf);
+            assert_eq!(
+                o.finding.map(|f| f.tier),
+                Some(Tier::High),
+                "LDAP tail bypass at pad={n}"
+            );
+        }
+        for n in [32_768usize, 150_000] {
+            let mut xp_buf = b"1+".repeat(n);
+            xp_buf.extend_from_slice(b" | //user/password");
+            let o = XPATH.inspect(&xp_buf);
+            assert_eq!(
+                o.finding.map(|f| f.tier),
+                Some(Tier::High),
+                "XPath tail bypass at pad={n}"
+            );
+        }
+
+        // Alert 3: 90-byte 32-paren XPath union with predicate must still fire High.
+        let nested_xp = format!(
+            "{}a | //user[1]/password | b{}",
+            "(".repeat(32),
+            ")".repeat(32)
+        );
+        assert_eq!(
+            XPATH.inspect(nested_xp.as_bytes()).finding.map(|f| f.tier),
+            Some(Tier::High)
+        );
+    }
 }

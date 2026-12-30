@@ -2196,8 +2196,8 @@ paths:
         "prepending decoy session cookie must not evade active BOLA block"
     );
 
-    // Alert 3: >128-byte leading-zero numeric ID still extracted, canonicalized to "101",
-    // and matched identically in BOLA & ProvenanceBloom.
+    // Alert 3: >128-byte leading-zero and '+'-signed numeric IDs still extracted,
+    // canonicalized to "101", and matched identically in BOLA & ProvenanceBloom.
     let op = spec.find_operation("PUT", "/users/101").unwrap();
     let padded_id = format!("{}101", "0".repeat(130));
     let padded_path = format!("/users/{padded_id}");
@@ -2208,6 +2208,56 @@ paths:
     assert_eq!(padded_acc.numeric_id, Some(101));
     assert_eq!(padded_acc.id_hash, plain_acc.id_hash);
     assert_eq!(padded_acc.cluster_id_hash, plain_acc.cluster_id_hash);
+
+    // Round 3 Alert 1: Leading '+'-signed integers (`+101`, `+000101`) canonicalize identically
+    // in both strict OpenAPI mode and zero-spec mode (`template_segment`).
+    for signed in ["+101", "+000101"] {
+        let s_op_acc = extract_object_access(
+            "PUT",
+            &format!("/users/{signed}"),
+            "",
+            &[],
+            Some(&op),
+            None,
+            &[],
+        )
+        .expect("signed numeric ID must extract in contract mode");
+        assert_eq!(s_op_acc.numeric_id, Some(101));
+        assert_eq!(s_op_acc.id_hash, plain_acc.id_hash);
+
+        let zs_plain =
+            extract_object_access("GET", "/v1/orders/101", "", &[], None, None, &[]).unwrap();
+        let zs_signed = extract_object_access(
+            "GET",
+            &format!("/v1/orders/{signed}"),
+            "",
+            &[],
+            None,
+            None,
+            &[],
+        )
+        .expect("signed numeric ID must extract in zero-spec mode");
+        assert_eq!(zs_signed.resource, zs_plain.resource);
+        assert_eq!(zs_signed.numeric_id, Some(101));
+        assert_eq!(zs_signed.id_hash, zs_plain.id_hash);
+    }
+
+    // Round 3 Alert 2: Prepending >16 decoy session cookies must still retain the
+    // trailing real session cookie in `alt_hashes` (last-cookie-wins upstreams).
+    let mut decoy_cookie = String::new();
+    for i in 0..24 {
+        decoy_cookie.push_str(&format!("session_id=decoy-{i}; "));
+    }
+    decoy_cookie.push_str("session_id=real-victim-sess");
+    let flooded = ActorIdentity::resolve(None, Some(&decoy_cookie), &names, ip, None);
+    assert!(
+        flooded.alt_hashes.contains(&real.hash),
+        "trailing real session cookie must stay in alt_hashes past 24 decoys"
+    );
+    assert!(
+        bola.check_blocked(&flooded, &probe, 1_002).is_some(),
+        "prepending 24 decoy session cookies must not evade active BOLA block"
+    );
 
     // Also verify zero-spec query mode keeps >128B leading-zero numeric IDs.
     let q_acc = extract_object_access(

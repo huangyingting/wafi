@@ -530,7 +530,8 @@ pub(crate) fn is_uuid(s: &str) -> bool {
 /// A path segment as a template part.
 pub(crate) fn template_segment(segment: &str) -> &str {
     let is_hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
-    if !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()) {
+    let digits = segment.strip_prefix('+').unwrap_or(segment);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
         "{id}"
     } else if is_uuid(segment) {
         "{uuid}"

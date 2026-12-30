@@ -444,17 +444,51 @@ impl ActorIdentity {
                     // Conflicting duplicate session cookies (same name with differing
                     // values or multiple configured session cookie names): fall back
                     // to the verified client IP so rotating a decoy cookie cannot
-                    // mint fresh actor identities, while keeping every candidate's
-                    // session hash in `alt_hashes` so existing blocks / provenance
-                    // sessions cannot be evaded.
+                    // mint fresh actor identities, while keeping head + tail distinct
+                    // candidate hashes (including the last occurrence of every session
+                    // cookie name for last-cookie-wins upstreams) in `alt_hashes`.
                     duplicate_session_cookie = Some(conflict_name.to_string());
-                    for (name, value) in candidates.into_iter().take(16) {
+                    let push_candidate = |alt: &mut Vec<u64>, name: &str, value: &str| {
                         let norm_name = name.to_ascii_lowercase();
                         let parts: [&[u8]; 4] =
                             [b"session:", norm_name.as_bytes(), b"=", value.as_bytes()];
                         let h = keyed_hash(&parts);
-                        if !alt_hashes.contains(&h) {
-                            alt_hashes.push(h);
+                        if !alt.contains(&h) {
+                            alt.push(h);
+                        }
+                    };
+                    // 1. Always retain the last occurrence per configured cookie name
+                    //    so prepending arbitrary decoy cookies cannot evict the real
+                    //    session authenticated by last-cookie-wins upstreams.
+                    let mut seen_last_names: Vec<String> = Vec::new();
+                    for &(name, value) in candidates.iter().rev() {
+                        let norm = name.to_ascii_lowercase();
+                        if !seen_last_names.contains(&norm) {
+                            seen_last_names.push(norm);
+                            push_candidate(&mut alt_hashes, name, value);
+                        }
+                    }
+                    // 2. Also retain up to 8 distinct head and 8 distinct tail candidates.
+                    let mut added_head = 0usize;
+                    for &(name, value) in &candidates {
+                        let before = alt_hashes.len();
+                        push_candidate(&mut alt_hashes, name, value);
+                        if alt_hashes.len() > before {
+                            added_head += 1;
+                            if added_head >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                    let mut added_tail = 0usize;
+                    for &(name, value) in candidates.iter().rev() {
+                        let before = alt_hashes.len();
+                        push_candidate(&mut alt_hashes, name, value);
+                        if alt_hashes.len() > before {
+                            added_tail += 1;
+                            if added_tail >= 8 {
+                                break;
+                            }
                         }
                     }
                 }
@@ -588,12 +622,22 @@ pub struct ObjectAccess {
     pub matches_principal: bool,
 }
 
-/// Parse a numeric value from a pure integer or `prefix_123` / `prefix-123`.
-/// Strip leading `'0'`s from pure ASCII-digit numeric object IDs so padded
-/// integers (`"000...101"`) canonicalize to the same object identity as `"101"`.
+/// Return the ASCII-digit slice if `raw` is an unsigned or `'+'`-signed non-empty decimal integer.
+#[inline]
+fn unsigned_ascii_digits(raw: &str) -> Option<&str> {
+    let digits = raw.strip_prefix('+').unwrap_or(raw);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+/// Strip optional leading `'+'` and leading `'0'`s from ASCII-digit numeric object IDs
+/// so signed/padded integers (`"+101"`, `"+000101"`, `"000...101"`) canonicalize to `"101"`.
 fn canonicalize_object_id(raw: &str) -> &str {
-    if raw.len() > 1 && raw.bytes().all(|b| b.is_ascii_digit()) {
-        let trimmed = raw.trim_start_matches('0');
+    if let Some(digits) = unsigned_ascii_digits(raw) {
+        let trimmed = digits.trim_start_matches('0');
         if trimmed.is_empty() { "0" } else { trimmed }
     } else {
         raw
@@ -603,26 +647,25 @@ fn canonicalize_object_id(raw: &str) -> &str {
 #[inline]
 fn object_id_matches_principal(principal_id: Option<&str>, raw: &str, canon: &str) -> bool {
     principal_id.is_some_and(|pid| {
-        pid == raw
-            || (pid.bytes().all(|b| b.is_ascii_digit()) && canonicalize_object_id(pid) == canon)
+        pid == raw || (unsigned_ascii_digits(pid).is_some() && canonicalize_object_id(pid) == canon)
     })
 }
 
 pub(crate) fn parse_numeric_object_id(raw: &str) -> Option<u64> {
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.bytes().all(|b| b.is_ascii_digit()) {
-        return canonicalize_object_id(raw).parse::<u64>().ok();
+    if let Some(digits) = unsigned_ascii_digits(raw) {
+        let trimmed = digits.trim_start_matches('0');
+        let canon = if trimmed.is_empty() { "0" } else { trimmed };
+        return canon.parse::<u64>().ok();
     }
     if let Some((prefix, suffix)) = raw.rsplit_once(['_', '-', ':'])
         && !prefix.is_empty()
         && prefix.len() <= 16
         && prefix.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
-        && !suffix.is_empty()
-        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && let Some(digits) = unsigned_ascii_digits(suffix)
     {
-        return canonicalize_object_id(suffix).parse::<u64>().ok();
+        let trimmed = digits.trim_start_matches('0');
+        let canon = if trimmed.is_empty() { "0" } else { trimmed };
+        return canon.parse::<u64>().ok();
     }
     None
 }
@@ -632,8 +675,7 @@ fn is_prefixed_object_segment(segment: &str) -> bool {
         !prefix.is_empty()
             && prefix.len() <= 16
             && prefix.bytes().all(|b| b.is_ascii_alphabetic())
-            && !suffix.is_empty()
-            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && unsigned_ascii_digits(suffix).is_some()
     } else {
         false
     }
