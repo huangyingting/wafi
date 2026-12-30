@@ -42,6 +42,10 @@ pub struct SseProcessor {
     estimated_completion_tokens: u64,
     /// Output protection (redaction, blocking) applied to each chunk.
     pub filter: Option<crate::guard::StreamFilter>,
+    /// Bytes at the start of `buffer` already searched for an event end
+    /// without finding one, so a long event arriving in small chunks is
+    /// searched once, not again with every chunk.
+    scanned: usize,
     /// Whether an SSE `data: [DONE]` terminator has already been observed;
     /// any non-empty event arriving after `[DONE]` fails closed when output
     /// filtering is active so an upstream cannot flush-and-resume split secrets.
@@ -57,7 +61,25 @@ impl SseProcessor {
             usage: None,
             estimated_completion_tokens: 0,
             filter: None,
+            scanned: 0,
             done_seen: false,
+        }
+    }
+
+    /// The end of the first complete event in `buffer`, searching only what
+    /// arrived since the last search (and the up to three bytes before it
+    /// that may begin a terminator: `\r\n\r` waits for its `\n`).
+    fn next_event_end(&mut self) -> Option<(usize, usize)> {
+        let from = self.scanned.saturating_sub(3);
+        match find_event_end(&self.buffer[from..]) {
+            Some((at, len)) => {
+                self.scanned = 0;
+                Some((from + at, len))
+            }
+            None => {
+                self.scanned = self.buffer.len();
+                None
+            }
         }
     }
 
@@ -264,7 +286,7 @@ impl SseProcessor {
             return None;
         }
         let mut out = BytesMut::new();
-        while let Some(end) = find_event_end(&self.buffer) {
+        while let Some(end) = self.next_event_end() {
             let event = self.buffer.split_to(end.0 + end.1);
             if self.keep(&event[..end.0]) {
                 self.filter_event(&event, end.0, &mut out);
@@ -279,6 +301,7 @@ impl SseProcessor {
         let mut out = BytesMut::new();
         if !self.buffer.is_empty() {
             let rest = self.buffer.split().freeze();
+            self.scanned = 0;
             if self.keep(&rest) {
                 let len = rest.len();
                 self.filter_event(&rest, len, &mut out);
