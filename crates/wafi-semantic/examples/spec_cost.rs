@@ -48,7 +48,7 @@ fn pass_old(values: &[Vec<u8>], profiles: &[ByteProfile]) -> usize {
 fn pass_new(values: &[Vec<u8>], presences: &[Presence]) -> usize {
     let mut hits = 0;
     for (v, p) in values.iter().zip(presences) {
-        inspect_all(v, p, |o| hits += o.finding.is_some() as usize);
+        inspect_all(v, p, |_, o| hits += o.finding.is_some() as usize);
     }
     hits
 }
@@ -143,7 +143,7 @@ fn main() {
             if mode == "explain" {
                 outs.extend([&LDAP, &XPATH].map(|a| a.inspect(&v)));
             } else {
-                inspect_all(&v, &Presence::of(&v), |o| outs.push(o));
+                inspect_all(&v, &Presence::of(&v), |_, o| outs.push(o));
             }
             for o in outs {
                 if let Some(f) = o.finding {

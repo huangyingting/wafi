@@ -70,7 +70,11 @@ fn outcome(language: Language, out: Outcome<'static>) -> AnalysisOutcome {
 /// Every spec language on one value, whose byte presence is `presence`: one
 /// byte-class gate and one literal scan for all of them. Calls `found` with
 /// each language that has a finding or an incomplete inspection.
-pub fn inspect_all(input: &[u8], presence: &Presence, mut found: impl FnMut(AnalysisOutcome)) {
+pub fn inspect_all(
+    input: &[u8],
+    presence: &Presence,
+    mut found: impl FnMut(Language, AnalysisOutcome),
+) {
     let set = spec_set();
     let Some(gate) = set.gate(input, presence) else {
         return;
@@ -79,7 +83,7 @@ pub fn inspect_all(input: &[u8], presence: &Presence, mut found: impl FnMut(Anal
     SCRATCH.with(|s| set.inspect(input, &gate, &mut s.borrow_mut(), &mut outs));
     for (i, o) in outs.into_iter().enumerate() {
         if o.best.is_some() || o.incomplete.is_some() {
-            found(outcome(SPECS[i].0, o));
+            found(SPECS[i].0, outcome(SPECS[i].0, o));
         }
     }
 }
@@ -181,7 +185,7 @@ mod tests {
         for v in &values {
             let p = Presence::of(v);
             let mut together = Vec::new();
-            inspect_all(v, &p, |o| together.push(o));
+            inspect_all(v, &p, |_, o| together.push(o));
             let alone: Vec<AnalysisOutcome> = [&LDAP, &XPATH]
                 .map(|a| a.inspect(v))
                 .into_iter()

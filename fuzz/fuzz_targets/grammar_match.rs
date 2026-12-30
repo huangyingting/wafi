@@ -12,7 +12,7 @@ fuzz_target!(|data: &[u8]| {
     // Both languages together (one gate, one literal scan) find what each
     // finds alone without its prefilters and token DFA.
     let mut together = Vec::new();
-    inspect_all(data, &Presence::of(data), |o| {
+    inspect_all(data, &Presence::of(data), |_, o| {
         if let Some(f) = o.finding {
             together.push((f.construct, f.context, f.span));
         }

@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use wafi_inspect::model::{RequestData, XmlArgsMode};
-use wafi_semantic::declarative::{SpecAnalyser, LDAP, XPATH};
 use wafi_semantic::decode::{decode_variants_with_profile, DecodeConfig};
 use wafi_semantic::profile::ByteProfile;
 use wafi_semantic::{AnalysisOutcome, Tier};
@@ -178,10 +177,17 @@ fn judge_value(v: &[u8], pairs: &mut [Pair; 2]) {
         wafi_semantic::ldap::inspect_with_profile(v, &profile),
         wafi_semantic::xpath::inspect_with_profile(v, &profile),
     ];
-    let news: [&'static SpecAnalyser; 2] = [&LDAP, &XPATH];
+    // Both languages together, as the engine would run them: one gate and
+    // one literal scan (declarative::inspect_all).
+    let mut news: [AnalysisOutcome; 2] = Default::default();
     let presence = wafi_semantic::declarative::Presence::of(v);
+    wafi_semantic::declarative::inspect_all(v, &presence, |lang, o| match lang {
+        wafi_semantic::Language::Ldap => news[0] = o,
+        wafi_semantic::Language::XPath => news[1] = o,
+        _ => {}
+    });
     for (i, p) in pairs.iter_mut().enumerate() {
-        let n = news[i].inspect_with_presence(v, &presence);
+        let n = std::mem::take(&mut news[i]);
         let o = &olds[i];
         better(&mut p.old, o);
         better(&mut p.new, &n);
