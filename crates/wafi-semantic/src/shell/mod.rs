@@ -994,15 +994,19 @@ fn judge_command(
     // Whether `sh` would run this node at all (`posix.rs`): its line parses
     // and the node starts where a simple command can start. For a
     // redirection only the line must parse: it acts whichever word the
-    // shell takes as the command.
-    let mut posix_runs = |redirection: bool| {
+    // shell takes as the command. A command inside a group opened after a
+    // word (`notes (rev 3)`) runs only in PowerShell (`posix_only`: not a
+    // command PowerShell can run, so not at all).
+    let mut posix_runs = |redirection: bool, posix_only: bool| {
         let (sh, zsh) =
             posix_view.get_or_insert_with(|| (posix::view(slice, false), posix::view(slice, true)));
         let start = node.span.start;
         if redirection {
             sh.parses_at(start) || zsh.parses_at(start)
         } else {
-            sh.runs_command_at(start) || zsh.runs_command_at(start)
+            [&*sh, &*zsh]
+                .into_iter()
+                .any(|v| v.runs_command_at(start) && !(posix_only && v.in_word_group(start)))
         }
     };
 
@@ -1084,7 +1088,7 @@ fn judge_command(
                 && (!matches!(node.relation, CmdRelation::Start)
                     || !node.argv.is_empty()
                     || (is_leading_standalone && r.target.norm.starts_with(b"/")))
-                && (r.target.norm.contains(&b'\\') || posix_runs(true))
+                && (r.target.norm.contains(&b'\\') || posix_runs(true, false))
             {
                 // Local noise may not drop this High verdict (#159).
                 update_best(
@@ -1226,7 +1230,7 @@ fn judge_command(
     // A POSIX command must be one `sh` would run. cmd.exe and PowerShell
     // commands are read by other grammars (`;` is no separator there, `^`
     // escapes), so this does not apply to them.
-    if !is_windows_command(cmd) && !posix_runs(false) {
+    if !is_windows_command(cmd) && !posix_runs(false, posix::is_posix_only(cmd)) {
         return;
     }
     // More reasons the command never does anything, from how it runs:

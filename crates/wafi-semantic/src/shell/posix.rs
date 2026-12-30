@@ -23,6 +23,12 @@
 //!   run inside PHP, Ruby or Perl code, so each body is read on its own
 //!   (and so is the text of `${...}` and `$((...))`, which may hold one).
 //!
+//! A `(` after a word and a blank (`notes (rev 3)`) is such an error, but
+//! not one `sh` alone reads: PowerShell evaluates `(...)` in an argument as
+//! an expression, so the command inside it runs there. The view records
+//! these groups ([`PosixView::in_word_group`]) for the analyser to judge
+//! their commands as PowerShell would.
+//!
 //! One linear pass per body with an explicit stack (no recursion); bodies are
 //! queued and scanned once each, up to [`MAX_DEPTH`] levels.
 
@@ -45,6 +51,10 @@ pub(crate) struct PosixView {
     /// Sorted disjoint `(offset, innermost_body_start)` segments derived from
     /// `bodies` so `parses_at` runs in O(log N).
     innermost: Vec<(usize, usize)>,
+    /// `( ... )` groups opened after a word and a blank, from the `(` to
+    /// its `)` (or the end of the body), with their body. Disjoint per
+    /// body, sorted by `(body, start)`.
+    word_groups: Vec<(Range<usize>, usize)>,
 }
 
 impl PosixView {
@@ -68,6 +78,29 @@ impl PosixView {
             .any(|&(_, body)| !self.is_dead(body, pos))
     }
 
+    /// Whether every command start at `pos` that `sh` would run is inside a
+    /// group opened after a word (`notes (rev 3)`): no POSIX shell runs it
+    /// (bash: "syntax error near unexpected token `('"), only PowerShell,
+    /// which reads the group as an argument expression.
+    pub(crate) fn in_word_group(&self, pos: usize) -> bool {
+        let first = self.starts.partition_point(|&(p, _)| p < pos);
+        let mut runs = self.starts[first..]
+            .iter()
+            .take_while(|&&(p, _)| p == pos)
+            .filter(|&&(_, body)| !self.is_dead(body, pos))
+            .peekable();
+        runs.peek().is_some()
+            && runs.all(|&(_, body)| {
+                let idx = self
+                    .word_groups
+                    .partition_point(|(r, b)| (*b, r.start) <= (body, pos));
+                idx > 0 && {
+                    let (ref r, b) = self.word_groups[idx - 1];
+                    b == body && pos < r.end
+                }
+            })
+    }
+
     /// Whether the line holding `pos` parses, read in the innermost body
     /// that holds it, whichever command the shell finds there. A
     /// redirection acts for whatever word starts its simple command
@@ -81,6 +114,75 @@ impl PosixView {
         };
         !self.is_dead(body, pos)
     }
+}
+
+/// Commands of the analyser's lists (`mod.rs`) that a stock Windows does
+/// not have: neither a PowerShell alias nor a program Windows installs
+/// (`cat`, `rm`, `curl`, `tar`, `ssh`, `ping` are; `rev`, `sed`, `grep` are
+/// not). Where only PowerShell would run a command (a group opened after a
+/// word, `notes (rev 3)`), these run nowhere.
+pub(super) fn is_posix_only(cmd: &[u8]) -> bool {
+    matches!(
+        cmd,
+        b"sh"
+            | b"dash"
+            | b"zsh"
+            | b"ksh"
+            | b"csh"
+            | b"tcsh"
+            | b"ash"
+            | b"busybox"
+            | b"nc"
+            | b"ncat"
+            | b"netcat"
+            | b"socat"
+            | b"dig"
+            | b"tcpdump"
+            | b"nmap"
+            | b"mail"
+            | b"sendmail"
+            | b"awk"
+            | b"gawk"
+            | b"nawk"
+            | b"xterm"
+            | b"stdbuf"
+            | b"nsenter"
+            | b"chroot"
+            | b"xargs"
+            | b"nohup"
+            | b"doas"
+            | b"uname"
+            | b"tac"
+            | b"nl"
+            | b"xxd"
+            | b"base64"
+            | b"chmod"
+            | b"chown"
+            | b"dd"
+            | b"touch"
+            | b"grep"
+            | b"sed"
+            | b"rev"
+            | b"strings"
+            | b"mkfifo"
+            | b"mknod"
+            | b"crontab"
+            | b"passwd"
+            | b"useradd"
+            | b"adduser"
+            | b"usermod"
+            | b"pkill"
+            | b"id"
+            | b"env"
+            | b"head"
+            | b"tail"
+            | b"less"
+            | b"ifconfig"
+            | b"export"
+            | b"printenv"
+            | b"who"
+            | b"tr"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +229,8 @@ pub(crate) fn view(src: &[u8], zsh: bool) -> PosixView {
     }
     out.starts.sort_unstable();
     out.starts.dedup();
+    out.word_groups
+        .sort_unstable_by_key(|(r, b)| (*b, r.start, r.end));
     // Sort and coalesce dead intervals per body for O(log N) queries.
     out.dead.sort_unstable_by_key(|(r, b)| (*b, r.start, r.end));
     let mut merged: Vec<(Range<usize>, usize)> = Vec::with_capacity(out.dead.len());
@@ -407,6 +511,11 @@ fn scan_body(
     // last one still waits for its `in`.
     let mut cases: Vec<usize> = Vec::new();
     let mut wait_in = false;
+    // Where the current simple command's first word starts, and the end of
+    // the last group opened after a word (`notes (rev 3)`): one inside it is
+    // part of it, so each byte is scanned for a group's end at most once.
+    let mut simple_start = usize::MAX;
+    let mut word_group_end = range.start;
 
     // A syntax error at `i`: the commands of its line before it never run.
     // Restart after it as if the value began there.
@@ -432,6 +541,7 @@ fn scan_body(
                 match state {
                     State::Initial | State::CmdStart | State::CmdRequired => {
                         out.starts.push((i, body));
+                        simple_start = i;
                         // `${IFS}cat`: the shell splits the leading `$IFS` away.
                         let mut k = i;
                         while let Some(len) = super::lexer::match_ifs_sep(src, k) {
@@ -582,6 +692,29 @@ fn scan_body(
                             state = State::CmdStart;
                             i = k;
                         } else {
+                            // After a word and a blank, unless the word is a
+                            // reserved word a compound command follows
+                            // (`if (id)`), the group is PowerShell's alone.
+                            if !in_word
+                                && i >= word_group_end
+                                && !matches!(
+                                    src.get(simple_start..i).map(<[u8]>::trim_ascii_end),
+                                    Some(
+                                        b"if"
+                                            | b"then"
+                                            | b"else"
+                                            | b"elif"
+                                            | b"do"
+                                            | b"while"
+                                            | b"until"
+                                            | b"time"
+                                            | b"coproc"
+                                    )
+                                )
+                            {
+                                word_group_end = skip_dollar(src, i + 1, end).unwrap_or(end);
+                                out.word_groups.push((i..word_group_end, body));
+                            }
                             error!();
                         }
                     }
