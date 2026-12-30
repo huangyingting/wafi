@@ -39,7 +39,6 @@ max_connections_per_ip = 1000000
 CONF
 }
 CRS=$(find /opt/wafi -path '*coreruleset/rules' -type d | head -1)
-WAFDIR=$(dirname "$(find /opt/wafi -name wafi-engine.conf | head -1)")
 { base; cat <<CONF
 [[sites]]
 kind = "proxy"
@@ -50,7 +49,8 @@ CONF
 { base; cat <<CONF
 [waf]
 mode = "block"
-rules = ["$WAFDIR/wafi-engine.conf", "$(dirname "$CRS")/crs-setup.conf.example", "$WAFDIR/wafi-before-crs.conf", "$CRS/*.conf"]
+crs = "$(dirname "$CRS")"
+semantic = false
 [[sites]]
 kind = "proxy"
 upstreams = ["http://10.80.1.30:8080"]

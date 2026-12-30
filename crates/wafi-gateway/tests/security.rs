@@ -10,7 +10,7 @@ use std::time::Duration;
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::json::Value;
 use wafi_core::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind};
-use wafi_core::waf::{WafConfig, WafMode};
+use wafi_core::waf::{Mode, WafConfig};
 use wafi_core::{App, admin_router, public_router};
 use wafi_gateway::{Settings, build};
 use wafi_http_types::HeaderMap;
@@ -130,13 +130,10 @@ impl Gateway {
                 },
             ],
             waf: Some(WafConfig {
-                mode: WafMode::Block,
-                rules: vec![
-                    repo("deploy/gateway/waf/wafi-engine.conf"),
-                    repo("third_party/coreruleset/crs-setup.conf.example"),
-                    repo("deploy/gateway/waf/wafi-before-crs.conf"),
-                    repo("third_party/coreruleset/rules/*.conf"),
-                ],
+                mode: Mode::Block,
+                crs: Some(repo("third_party/coreruleset")),
+                semantic: false,
+                rules: vec![],
             }),
             edge: Edge {
                 // Tests reach the gateway from loopback and present the

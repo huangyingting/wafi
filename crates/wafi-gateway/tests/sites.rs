@@ -11,7 +11,7 @@ use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_core::config::{Config, Edge, Site, SiteKind, SiteRoute};
 use wafi_core::public_router;
-use wafi_core::waf::{WafConfig, WafMode};
+use wafi_core::waf::{Mode, WafConfig};
 use wafi_gateway::{Settings, build};
 use wafi_http::router::IntoResponse;
 use wafi_http_types::{HeaderMap, StatusCode};
@@ -113,13 +113,10 @@ fn repo(path: &str) -> PathBuf {
 
 fn waf() -> WafConfig {
     WafConfig {
-        mode: WafMode::Block,
-        rules: vec![
-            repo("deploy/gateway/waf/wafi-engine.conf"),
-            repo("third_party/coreruleset/crs-setup.conf.example"),
-            repo("deploy/gateway/waf/wafi-before-crs.conf"),
-            repo("third_party/coreruleset/rules/*.conf"),
-        ],
+        mode: Mode::Block,
+        crs: Some(repo("third_party/coreruleset")),
+        semantic: false,
+        rules: vec![],
     }
 }
 
@@ -127,7 +124,7 @@ fn proxy_site(
     host: &str,
     upstreams: Vec<String>,
     routes: Vec<SiteRoute>,
-    waf: Option<WafMode>,
+    waf: Option<Mode>,
 ) -> Site {
     Site {
         hosts: vec![host.into()],
@@ -413,19 +410,19 @@ async fn enforces_body_limit_and_site_waf() {
                 "block.test",
                 vec![format!("http://{up}")],
                 vec![],
-                Some(WafMode::Block),
+                Some(Mode::Block),
             ),
             proxy_site(
                 "detect.test",
                 vec![format!("http://{up}")],
                 vec![],
-                Some(WafMode::Detect),
+                Some(Mode::Detect),
             ),
             proxy_site(
                 "off.test",
                 vec![format!("http://{up}")],
                 vec![],
-                Some(WafMode::Off),
+                Some(Mode::Off),
             ),
         ],
         ..Config::default()
@@ -489,14 +486,16 @@ async fn waf_sees_the_connection_header_the_client_sent() {
     .unwrap();
     let gw = gateway(Config {
         waf: Some(WafConfig {
-            mode: WafMode::Block,
+            mode: Mode::Block,
+            crs: None,
+            semantic: false,
             rules: vec![rules],
         }),
         sites: vec![proxy_site(
             "block.test",
             vec![format!("http://{up}")],
             vec![],
-            Some(WafMode::Block),
+            Some(Mode::Block),
         )],
         ..Config::default()
     })
@@ -624,13 +623,13 @@ async fn bodyless_requests_are_judged_once_on_the_fast_path() {
                 "block.test",
                 vec![format!("http://{up}")],
                 vec![],
-                Some(WafMode::Block),
+                Some(Mode::Block),
             ),
             proxy_site(
                 "detect.test",
                 vec![format!("http://{up}")],
                 vec![],
-                Some(WafMode::Detect),
+                Some(Mode::Detect),
             ),
         ],
         ..Config::default()
@@ -675,14 +674,16 @@ async fn a_decompression_bomb_is_refused_early() {
     let rules = dir.join("bodies.conf");
     std::fs::write(&rules, "SecRuleEngine On\nSecRequestBodyAccess On\n").unwrap();
     let waf = WafConfig {
-        mode: WafMode::Block,
+        mode: Mode::Block,
+        crs: None,
+        semantic: false,
         rules: vec![rules],
     };
     let mut site = proxy_site(
         "bomb.test",
         vec![format!("http://{up}")],
         vec![],
-        Some(WafMode::Block),
+        Some(Mode::Block),
     );
     site.max_body_bytes = Some(16 << 20);
     let gw = gateway(Config {
@@ -732,13 +733,13 @@ async fn compressed_bodies_are_inspected_decoded() {
                 "block.test",
                 vec![format!("http://{up}")],
                 vec![],
-                Some(WafMode::Block),
+                Some(Mode::Block),
             ),
             proxy_site(
                 "off.test",
                 vec![format!("http://{up}")],
                 vec![],
-                Some(WafMode::Off),
+                Some(Mode::Off),
             ),
         ],
         ..Config::default()
@@ -889,7 +890,9 @@ async fn websocket_waf_sees_connection_nominated_headers_on_messages() {
     let audit_log = dir.join("audit.jsonl");
     let gw = gateway(Config {
         waf: Some(WafConfig {
-            mode: WafMode::Block,
+            mode: Mode::Block,
+            crs: None,
+            semantic: false,
             rules: vec![rules],
         }),
         security: wafi_core::config::SecurityConfig {
@@ -901,7 +904,7 @@ async fn websocket_waf_sees_connection_nominated_headers_on_messages() {
             "block.test",
             vec![format!("http://{up}")],
             vec![],
-            Some(WafMode::Block),
+            Some(Mode::Block),
         )],
         ..Config::default()
     })

@@ -79,7 +79,7 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
 ### v2.5 hardened evaluation (2026-12-29)
 
 Two kinds of rows. The E7, E9, E10 and E5 rows are the shipped rule file
-(`scripts/bench/eval/semantic-rules.conf`) through `wafi-modsec`
+(`crates/wafi-core/waf/semantic.conf`) through `wafi-modsec`
 (`replay_raw`). The Dev and Holdout rows are `semantic_eval`: the engine on
 the evaluator's own field extraction, not the rule file (docs/evaluation.md,
 "Semantic engine evaluation"). On Dev benign traffic the rule file refuses
@@ -89,10 +89,10 @@ under the Holdout rule.
 
 | Corpus | `n` | v2.4 (M+ / H) | **v2.5 (M+ / H)** | FPR (M+ / H) |
 | --- | ---: | ---: | ---: | ---: |
-| E7 BlazeHTTP (canonical `semantic-rules.conf`) | 33,877 (658 atk / 33,219 ben) | 75.8% shipped / 86.02% full | **91.03% (599/658) / 81.16%** | **0.084% (28) / 0.066% (22)** |
-| E9 Payloads (canonical `semantic-rules.conf`) | 5,548 | 60.67% (3,366) | **62.44% (3,464)** (+98) | n/a |
-| E10 CVE PoCs (canonical `semantic-rules.conf`) | 41 (35 atk / 6 ben) | 85.71% (30/35) | **85.71% (30/35) / 82.86%** | **0.000% (0/6)** |
-| E5 Evasion (canonical `semantic-rules.conf`) | 198 (165 atk / 33 ben) | 89.09% (147/165) | **90.91% (150/165)** all 5 classes | 9.09% (3) / 6.06% (2) |
+| E7 BlazeHTTP (canonical `semantic.conf`) | 33,877 (658 atk / 33,219 ben) | 75.8% shipped / 86.02% full | **91.03% (599/658) / 81.16%** | **0.084% (28) / 0.066% (22)** |
+| E9 Payloads (canonical `semantic.conf`) | 5,548 | 60.67% (3,366) | **62.44% (3,464)** (+98) | n/a |
+| E10 CVE PoCs (canonical `semantic.conf`) | 41 (35 atk / 6 ben) | 85.71% (30/35) | **85.71% (30/35) / 82.86%** | **0.000% (0/6)** |
+| E5 Evasion (canonical `semantic.conf`) | 198 (165 atk / 33 ben) | 89.09% (147/165) | **90.91% (150/165)** all 5 classes | 9.09% (3) / 6.06% (2) |
 | Holdout (seen) Attacks (`semantic_eval`) | 40,692 | 90.544% / 82.127% | **90.811% / 82.434%** | — |
 | Holdout (seen) `benign_hard` (`semantic_eval`) | 75,110 | 0.218% / 0.099% | **0.237% / 0.113%** (CRS PL1 App: 42.72%) | — |
 | Holdout (seen) `benign_full` (`semantic_eval`) | 217,634 | 0.181% / 0.045% | **0.193% / 0.051%** | — |
@@ -110,7 +110,7 @@ check of a parsed body now runs rule 210003's languages (`xml`, `xpath`,
 `nosql`, `deser`, `code`) instead of `xml` and `nosql` only: +20 M+ / +23 H
 attacks, no benign request.
 
-| Dev slice | `n` | engine (`semantic_eval`) M+ / H | rule file (`semantic-rules.conf`), refused |
+| Dev slice | `n` | engine (`semantic_eval`) M+ / H | rule file (`semantic.conf`), refused |
 | --- | ---: | ---: | ---: |
 | `attacks_in_scope` (recall) | 176,660 | 85.833% / 78.301% | 85.830% (151,627) |
 | `benign_hard` (FPR) | 272,340 | 0.170% / 0.140% | **0.298% (813)** |
@@ -426,7 +426,7 @@ inspection does. `TX.0` is the reason and `TX.1` the language.
 - `incomplete=pass`: nothing matches.
 
 The canonical
-`scripts/bench/eval/semantic-rules.conf` inspects each value once with
+`crates/wafi-core/waf/semantic.conf` inspects each value once with
 `incomplete=match` and records `setvar:'tx.semantic_%{TX.2}=%{TX.0}'`:
 `tx.semantic_medium`/`tx.semantic_high` deny (210004, 210005), while
 `tx.semantic_incomplete=<reason>` is logged (audit log) and adds a warning
@@ -520,7 +520,7 @@ CPU (callgrind instructions, whole evaluator including request parsing,
 
 ### GraphQL and gRPC values (#151)
 
-The gateway's GraphQL and gRPC guards (`wafi-core` `api_protocols.rs`)
+The gateway's GraphQL and gRPC guards (`wafi-core` `api/protocols.rs`)
 enforce the protocols' structure and extract their string values. The
 values reach the WAF's body phase as the collections
 `GQL_ARGS` (key `<field>.<argument>`), `GQL_VARS` (key the variable's path)
@@ -544,8 +544,8 @@ removes `GQL_VARS` from 210002 for that transaction
 argument limit; `GQL_ARGS` (inline literals, otherwise only inside the
 whole `query` string) and `GRPC_FIELDS` (the WAF does not read a binary
 Protobuf body) are always inspected. Cost (callgrind, 1 thread, 400
-requests over four GraphQL fixtures, guard plus WAF with wafi-engine.conf
-and semantic-rules.conf, `api::protocols::tests::graphql_request_cost`):
+requests over four GraphQL fixtures, guard plus WAF with engine.conf
+and semantic.conf, `api::protocols::tests::graphql_request_cost`):
 307.0 K instructions per request with the guard's own engine pass, 306.8 K
 with the values going to the WAF instead: the rule path costs nothing more
 (measured on `7bb815d`, before Batch 6C's GraphQL parser changes).
@@ -951,11 +951,11 @@ Evaluated on the stratified multi-source corpus (`/data/wafi-datasets/semantic-e
   4. **Wave 4 — Request-level context, HPP & cross-field correlation (`context.rs`)**: new `Engine::detect_field` (surface-aware language selection & header-specific policies for `Path`, `QueryArg`, `BodyArg`, `JsonValue`, `Cookie`, `Header`, `RawBody`) and `Engine::detect_request` (duplicate-key HTTP Parameter Pollution split-payload reassembly and cross-field tier escalation), plus single-pass CPU hotspot optimizations in `xml/mod.rs` (**5.3×–9.9×** faster) and `deser.rs` / `nosql/mod.rs` (**2.2×** faster).
 
 - **v2.5 (Security & Credibility Hardening, #156 / #157–#167)**: resolved every verified DoS, bypass, coverage, taxonomy, and evaluation-credibility gap from the v2.4 review:
-  1. **P0 CPU amplification eliminated (#157)**: fixed all 4 quadratic loops (`code::find_php_tag`/`find_jsp_aspnet_directive`/`find_ssi_directive`, `xss::scan_html` `<!--` and `<style>` monotonic caches, `sql` incremental `prose_words`) and `deser::check_java_serialized` (`rO0ABX` + single-pass gadget matcher + probe cap). End-to-end 64 KiB `replay_raw` latency with `scripts/bench/eval/semantic-rules.conf` dropped from **21.09 s → 7.1 ms** (`<?php `), **5.68 s → 4.9 ms** (`rO0ABQUJD`), **4.06 s → 7.2 ms** (`<style>`), **1.24 s → 8.9 ms** (`<!-- `), and **0.61 s → 6.8 ms** (`union `). Added unified `max_work_bytes` budgeting, `tests/linearity.rs`, and 5 pathological seeds in `fuzz/seeds/semantic_detect/`.
+  1. **P0 CPU amplification eliminated (#157)**: fixed all 4 quadratic loops (`code::find_php_tag`/`find_jsp_aspnet_directive`/`find_ssi_directive`, `xss::scan_html` `<!--` and `<style>` monotonic caches, `sql` incremental `prose_words`) and `deser::check_java_serialized` (`rO0ABX` + single-pass gadget matcher + probe cap). End-to-end 64 KiB `replay_raw` latency with `crates/wafi-core/waf/semantic.conf` dropped from **21.09 s → 7.1 ms** (`<?php `), **5.68 s → 4.9 ms** (`rO0ABQUJD`), **4.06 s → 7.2 ms** (`<style>`), **1.24 s → 8.9 ms** (`<!-- `), and **0.61 s → 6.8 ms** (`union `). Added unified `max_work_bytes` budgeting, `tests/linearity.rs`, and 5 pathological seeds in `fuzz/seeds/semantic_detect/`.
   2. **P0 silent budget drops & forgeable exemptions eliminated (#158, #159)**: added `InspectionReport` + `IncompleteInspection`, head+tail scanning across all length-bounded analysers, JS/template tail-window parsing, decoy-resistant homogeneous BFS decoding, verified structural binary checks (`is_verified_binary`), localized two-sided noise checks (`has_local_telemetry_noise`), strict per-directive W3C CSP validation, and RFC transport-header validation in `context.rs`.
   3. **P1 decoder, SQL, deserialization, code-exec & multi-language coverage (#161–#164)**: fixed all 10 verified decoder gaps (`data=<b64>`, `/api/<b64>`, `tok-<b64>`, MIME-wrapped Base64, UTF-16LE/control-tolerant Base64, depth 4, octal, spaced hex, full RFC 2152 UTF-7, WHATWG named entities) + `inspect_with_variants`; added Claroty PostgreSQL/MySQL/SQLite JSON operators, regex/compare/truthy SQL forms, `ATTACH DATABASE`/`HANDLER`/`PREPARE`/`DO`/`PRAGMA`/`VACUUM`/`MERGE`/`LOAD DATA`/`EXPLAIN`/`KILL`/`WITH`/`UNION TABLE`/`UNION VALUES`; promoted `Deser`, `Ldap`, `XPath`, and `Code` to dedicated `Language` variants (`Language::ALL.len() == 13`, with transitional `langs=` compat + `!lang` exclusion); added Fastjson/Jackson, XStream/`XMLDecoder`, Python `pickle`, .NET `BinaryFormatter`, Ruby `Marshal`/YAML, `node-serialize`, bare PHP/Python/Node/Java/Ruby code injection, CLI argument injection, K8s/AWS/Docker/Actuator/nginx-alias/UNC paths, Alpine/htmx/Vue/`<noscript>` mXSS, and RFC 4526 LDAP breakouts.
-  4. **P1 `detect_request`, business-context precision, canonical ruleset & rich evidence (#160, #165–#167)**: eliminated HPP evidence double-counting, made `detect_request` 100% deterministic with cross-surface Query+Form HPP and >8-value tail coverage, added `ContentKind` policies + Apple plist allowlist + standalone LDAP/XPath + Markdown backtick demotion, updated canonical `scripts/bench/eval/semantic-rules.conf` (IDs `210001–210003`) to `@detectSemantic medium decode` with `TX.0..=TX.5` captures.
-  5. **Verified v2.5 end-to-end numbers via shipped `scripts/bench/eval/semantic-rules.conf`** (`replay_raw`):
+  4. **P1 `detect_request`, business-context precision, canonical ruleset & rich evidence (#160, #165–#167)**: eliminated HPP evidence double-counting, made `detect_request` 100% deterministic with cross-surface Query+Form HPP and >8-value tail coverage, added `ContentKind` policies + Apple plist allowlist + standalone LDAP/XPath + Markdown backtick demotion, updated canonical `crates/wafi-core/waf/semantic.conf` (IDs `210001–210003`) to `@detectSemantic medium decode` with `TX.0..=TX.5` captures.
+  5. **Verified v2.5 end-to-end numbers via shipped `crates/wafi-core/waf/semantic.conf`** (`replay_raw`):
      - **BlazeHTTP E7** (`n = 33,877`): **599/658 (91.03%) attack recall** (+15.2 pp vs v2.4 shipped rules `75.8%`, +5.0 pp vs v2.4 eval `86.0%`), **28/33,219 (0.084%) benign FPR** (web browsing corpus; lower than SafeLine Strict `0.099%`).
      - **Payloads E9** (`n = 5,548`): **3,464/5,548 (62.44%, +98 attacks vs v2.4)** — LDAP **38.28%** (49/128, 2.04× vs v2.4), RCE **51.38%** (616/1199, +5.17 pp), LFI **53.42%**, NoSQL **82.69%**, SQLi **73.96%**, SSTI **98.10%**, XSS **58.56%**, XXE **71.57%**.
      - **Dev `benign_hard`** (`n = 272,340`, browsing/telemetry traffic): **0.173% M+ / 0.143% H** (Dev `attacks_in_scope` `n = 176,660`: **85.82% M+ / 78.29% H**, +914 M+ / +989 H attacks vs v2.4). `detect_request` against the per-field verdict: see "`detect_request` on Dev" below (the earlier "+36 H attacks against +3 H benign" was not reproducible).
@@ -992,7 +992,7 @@ Key takeaways:
 
 ### Reproducible A/B evaluation & FTW regression export
 
-The canonical blocking SecLang ruleset (`scripts/bench/eval/semantic-rules.conf`,
+The canonical blocking SecLang ruleset (`crates/wafi-core/waf/semantic.conf`,
 IDs `210001–210003`, using `@detectSemantic medium decode` with `TX.0..=TX.5`
 captures) is wired into WaFi's evaluation suite for both local
 in-process and 3-VM Azure rig A/B runs (`crs` vs `semantic` vs `crs+semantic`):

@@ -21,11 +21,11 @@ pub mod config;
 pub mod crs;
 pub mod dns;
 pub mod edge;
+pub mod edge_guard;
 pub mod ext;
 pub mod filters;
 pub mod forward_auth;
 pub mod grpc;
-pub mod edge_guard;
 #[cfg(unix)]
 pub mod handoff;
 pub mod http3;
@@ -34,18 +34,19 @@ pub mod ktls;
 /// Moved to `wafi_common` so the WAF engine can use it (`@validateSchema`).
 pub use wafi_common::json_schema;
 pub mod jws;
+pub mod l4_protocols;
+pub mod memory_pressure;
 pub mod metrics;
+pub mod mode;
 pub mod origin;
 pub mod paths;
-pub mod l4_protocols;
 pub mod proxy_proto;
 pub mod ratelimit;
 pub mod redis;
 pub mod reqlog;
-pub mod site_rules;
-pub mod memory_pressure;
 pub mod security;
 pub mod site_proxy;
+pub mod site_rules;
 pub mod sites;
 pub mod static_files;
 pub mod tcp;
@@ -59,6 +60,8 @@ pub mod waf;
 pub mod x509;
 #[cfg(target_os = "linux")]
 pub mod xdp;
+
+pub use mode::Mode;
 
 use std::sync::Arc;
 

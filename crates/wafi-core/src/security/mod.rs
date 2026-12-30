@@ -493,13 +493,12 @@ impl Security {
             None
         };
         let policy = Policy::compile_with_trusted_feeds(file, feeds, config, trusted_feed_urls)?;
-        let mut tuning = waf_tuning::generate(config, &policy.waf)?;
-        tuning.push_str(&waf_tuning::response_directives(&policy));
-        tuning.push_str(patches);
+        let tuning = waf_tuning::render(config, &policy, patches)?;
         let waf = match &config.waf {
-            Some(waf_config) if force_waf || previous != Some(tuning.as_str()) => {
-                Some(Waf::load_with(waf_config, &tuning).context("loading WAF rules")?)
-            }
+            Some(waf_config) if force_waf || previous != Some(tuning.as_str()) => Some(
+                Waf::load(waf_config, config.largest_body_limit(), &tuning)
+                    .context("loading WAF rules")?,
+            ),
             _ => None,
         };
         paths.extend(policy.watched.iter().cloned());
@@ -702,10 +701,9 @@ impl Security {
             let policy = self.policy.load_full();
             let config = self.config.clone();
             tokio::task::spawn_blocking(move || {
-                let mut tuning = waf_tuning::generate(&config, &policy.waf)?;
-                tuning.push_str(&waf_tuning::response_directives(&policy));
-                tuning.push_str(&set.seclang);
-                Waf::load_with(&waf, &tuning).context("loading WAF rules with the patch")
+                let tuning = waf_tuning::render(&config, &policy, &set.seclang)?;
+                Waf::load(&waf, config.largest_body_limit(), &tuning)
+                    .context("loading WAF rules with the patch")
             })
             .await
             .context("validation task failed")??;
@@ -730,10 +728,10 @@ impl Security {
                 &config,
                 Some(&trusted.feed_urls),
             )?;
-            let mut tuning = waf_tuning::generate(&config, &policy.waf)?;
-            tuning.push_str(&waf_tuning::response_directives(&policy));
+            let tuning = waf_tuning::render(&config, &policy, "")?;
             if let Some(waf) = &config.waf {
-                Waf::load_with(waf, &tuning).context("loading WAF rules")?;
+                Waf::load(waf, config.largest_body_limit(), &tuning)
+                    .context("loading WAF rules")?;
             }
             Ok(())
         })
@@ -1786,11 +1784,11 @@ impl Security {
         tracing::warn!(%ip, site, %detail, "API BOLA / IDOR detector fired");
         self.metrics
             .enforcement
-            .with_label_values(&[alert.enforce, "api_bola"])
+            .with_label_values(&[alert.mode, "api_bola"])
             .inc();
         self.audit.record(SecurityEvent {
             ts: wafi_common::util::unix_now(),
-            action: alert.enforce.into(),
+            action: alert.mode.into(),
             source: "api_bola".into(),
             rule: Some(alert.signal.into()),
             client_ip: ip.to_string(),

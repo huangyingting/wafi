@@ -43,16 +43,14 @@ production = true            # false: Let's Encrypt staging (for first trials)
 # key_file = "/etc/wafi/tls/privkey.pem"
 
 # ---------------------------------------------------------------- WAF
-# OWASP Core Rule Set, evaluated in-process. Start new sites in "detect" and
-# switch to "block" once the logs show no false positives.
+# The OWASP Core Rule Set and the semantic engine's rules, evaluated
+# in-process; the engine settings are built in. Start new sites in "detect"
+# and switch to "block" once the logs show no false positives.
 [waf]
-mode = "block"
-rules = [
-  "/etc/wafi/waf/wafi-engine.conf",
-  "/usr/share/wafi/coreruleset/crs-setup.conf.example",
-  "/etc/wafi/waf/wafi-before-crs.conf",
-  "/usr/share/wafi/coreruleset/rules/*.conf",
-]
+mode = "block"                          # off | detect | block (sites may override)
+crs = "/usr/share/wafi/coreruleset"     # omit for no CRS
+semantic = true                         # the semantic engine's rules
+# rules = ["/etc/wafi/waf/local.conf"]  # your own rule files, loaded last
 
 # ---------------------------------------------------------------- Security
 # Rules, IP lists, geography, bans, bot defence, CRS tuning, deep inspection

@@ -62,10 +62,10 @@ kind = "proxy"
 upstreams = ["http://127.0.0.1:$UP"]
 CONF
   if [ "$2" = 1 ]; then
-    printf '[waf]\nmode = "block"\nrules = ["%s", "%s", "%s", "%s"' \
-      "$REPO/deploy/gateway/waf/wafi-engine.conf" "$REPO/third_party/coreruleset/crs-setup.conf.example" \
-      "$REPO/deploy/gateway/waf/wafi-before-crs.conf" "$REPO/third_party/coreruleset/rules/*.conf"
-    for f in $3; do printf ', "%s"' "$f"; done
+    # The CRS alone (as the nginx comparison runs it), and any rule files.
+    printf '[waf]\nmode = "block"\ncrs = "%s"\nsemantic = false\nrules = [' "$REPO/third_party/coreruleset"
+    sep=
+    for f in $3; do printf '%s"%s"' "$sep" "$f"; sep=', '; done
     printf ']\n'
   else
     printf 'waf = "off"\n'

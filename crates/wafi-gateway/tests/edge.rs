@@ -14,7 +14,7 @@ use wafi_core::App;
 use wafi_core::config::{Circuit, Config, Edge, Timeouts, Tls};
 use wafi_core::ext::Gateway;
 use wafi_core::public_router;
-use wafi_core::waf::{WafConfig, WafMode};
+use wafi_core::waf::{Mode, WafConfig};
 use wafi_gateway::{Settings, build_parts};
 use wafi_mock_llm::{AppState as MockState, Args as MockArgs};
 
@@ -26,13 +26,10 @@ fn repo(path: &str) -> PathBuf {
 
 fn waf_config() -> WafConfig {
     WafConfig {
-        mode: WafMode::Block,
-        rules: vec![
-            repo("deploy/gateway/waf/wafi-engine.conf"),
-            repo("third_party/coreruleset/crs-setup.conf.example"),
-            repo("deploy/gateway/waf/wafi-before-crs.conf"),
-            repo("third_party/coreruleset/rules/*.conf"),
-        ],
+        mode: Mode::Block,
+        crs: Some(repo("third_party/coreruleset")),
+        semantic: false,
+        rules: vec![],
     }
 }
 

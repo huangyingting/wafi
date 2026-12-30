@@ -56,9 +56,9 @@ The gateway embeds [zentinel-modsec](https://github.com/zentinelproxy/zentinel-m
 a pure-Rust ModSecurity engine, with the OWASP Core Rule Set vendored in
 `third_party/coreruleset` (v4.32.0). Rules load in this order:
 
-1. `deploy/gateway/waf/wafi-engine.conf` — engine settings, JSON body parsing.
+1. `crates/wafi-core/waf/engine.conf` — engine settings, JSON body parsing.
 2. `crs-setup.conf.example` — CRS defaults (paranoia level 1, threshold 5).
-3. `deploy/gateway/waf/wafi-before-crs.conf` — WaFi tuning.
+3. `crates/wafi-core/waf/crs-llm.conf` — WaFi tuning.
 4. Tuning generated from the security policy (paranoia, thresholds,
    disabled rules, exclusions, methods and content types, globally and per
    site, scoped by Host in phase 1 as CRS documents).

@@ -44,9 +44,8 @@ for bin in wafi-gateway wafi-edge; do
 done
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE"/{bin,waf,systemd,logrotate}
+mkdir -p "$STAGE"/{bin,systemd,logrotate}
 install -m 0755 "$TARGET/release/wafi-gateway" "$TARGET/release/wafi-edge" "$STAGE/bin/"
-cp "$ROOT"/deploy/gateway/waf/*.conf "$STAGE/waf/"
 cp -r "$ROOT/third_party/coreruleset" "$STAGE/coreruleset"
 cp "$ROOT"/deploy/gateway/systemd/{wafi-gateway.service,wafi-crs-update.service,wafi-crs-update.timer,wafi-xdp.service} "$STAGE/systemd/"
 cp "$ROOT/deploy/gateway/logrotate-wafi" "$STAGE/logrotate/wafi"

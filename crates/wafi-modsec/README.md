@@ -56,7 +56,7 @@ are counted separately. The harness reproduces the reference setup: go-ftw's
 request building, Apache's framing and header merging, the albedo backend for
 response rules, the regression plugins, the logging phase, v2 body semantics
 and v2-format log lines for `match_regex`. The gateway runs the engine with
-the same body semantics (`deploy/gateway/waf/wafi-engine.conf`).
+the same body semantics (`crates/wafi-core/waf/engine.conf`).
 
 ### Reading a count change
 

@@ -285,9 +285,11 @@ with `content-type: application/grpc`):
   forwarded.
 * The edge guard checks a call as any request: bans, policy rules, rate
   limits, authentication (`auth`, `forward_auth`), the WAF on its headers
-  and path. Messages are binary (protobuf), so the WAF does not read them.
-  Each is limited to `max_body_bytes`: a larger one ends the call with
-  `RESOURCE_EXHAUSTED`.
+  and path. Messages are binary (protobuf): with `[sites.api.grpc]` the
+  gRPC guard reads them (methods, descriptor set, wire limits) and gives
+  their text fields to the WAF (`GRPC_FIELDS`, below under APIs); without
+  it the WAF does not read them. Each is limited to `max_body_bytes`: a
+  larger one ends the call with `RESOURCE_EXHAUSTED`.
 * Refusals come in gRPC's form (HTTP 200, `grpc-status` and
   `grpc-message`), which gRPC clients understand: policy and WAF blocks
   `PERMISSION_DENIED` (7), no or bad credentials `UNAUTHENTICATED` (16),
@@ -839,10 +841,23 @@ sessions are not handed over).
 
 ```toml
 [waf]
-mode = "block"
-rules = ["/etc/wafi/waf/wafi-engine.conf", "/usr/share/wafi/coreruleset/crs-setup.conf.example",
-         "/etc/wafi/waf/wafi-before-crs.conf", "/usr/share/wafi/coreruleset/rules/*.conf"]
+mode = "block"                          # off | detect | block; [[sites]] waf overrides
+crs = "/usr/share/wafi/coreruleset"     # the OWASP CRS directory; omit for none
+semantic = true                         # the semantic engine's rules (default)
+rules = ["/etc/wafi/waf/local.conf"]    # optional: your rule files, loaded last
 ```
+
+The gateway assembles the rule set itself: its engine settings (body
+processors, the body-error rules 200002–200016), `SecRequestBodyLimit` set to
+the largest `max_body_bytes` of any site, the CRS's `crs-setup.conf.example`,
+the CRS settings for the LLM API, the policy's CRS tuning (below), the CRS
+rules with the semantic rules (`@detectSemantic`, 210001–210007) before the
+CRS's blocking evaluation (REQUEST-949, so their anomaly score counts in it),
+then `rules`. The built-in files are in crates/wafi-core/waf/; `semantic =
+false` leaves the semantic rules out, and a site leaves them out with the
+policy's `disable_rules = ["210001-210007"]`. A semantic finding refuses
+(rules 210004/210005, logged as the request's rules); an inspection that hit a
+budget only adds 3 to the anomaly score (210006).
 
 Requests without a body are inspected before routing; bodies are inspected
 after authentication (LLM) or after being read (proxy). LLM prompt fields are
@@ -1981,7 +1996,11 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
   contract into `documented_active`, `drifted`, `shadow`, and `zombie`
   (`deprecated: true`, inactivity TTL `zombie_after_secs`, or `/v1` vs active
   `/v2` coexistence).
-- **Contract validation (`schema` and/or inline `[[sites.api.endpoints]]`)**:
+- **Switch (`mode`)**: `off | detect | block` for the whole site's API
+  protection and its contract deviations (default `detect`); BOLA, sensitive
+  data, GraphQL and gRPC each take their own `mode` too, `off` leaving that
+  part out.
+- **Contract validation (`openapi` and/or inline `[[sites.api.endpoints]]`)**:
   O(path depth) `PathTrie` routing; OpenAPI `security` and scopes (API2/BFLA,
   401/403); `x-wafi-bind` 1-shot identity-to-object claim binding (403);
   cross-location **Parameter Location Conflict** / HPP BOLA pollution (400);
@@ -2006,7 +2025,7 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
   buffered JSON responses up to `max_bytes` (leaving SSE/streaming responses
   untouched), records normalized JSONPath field hits (`$.data[*].id_card`) in
   the API inventory and OpenAPI export (`x-wafi-sensitive-data`), supports
-  `action = "log" | "redact" | "block"` (502), and tracks per-operation JSON
+  `mode = "off" | "detect" | "redact" | "block"` (502), and tracks per-operation JSON
   array lengths with an EWMA baseline (`api:excessive_data`).
 - **GraphQL & gRPC / Protobuf (`[sites.api.graphql]`, `[sites.api.grpc]`, #151)**:
   - GraphQL: pure-Rust iterative parser (`wafi_inspect::graphql`) enforcing
@@ -2014,33 +2033,32 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
     `max_aliases`, `max_fields`, `max_directives`, `max_batch_size`, circular
     fragment & DAG-bomb protection, `block_introspection` (with optional
     `allow_typename`), and `allow_persisted_only` SHA-256 allowlists
-    (returns GraphQL-spec JSON `{"errors":[...]}`). With `semantic_inspect`
-    (default on) the string arguments and variables go, whole, to the WAF's
+    (returns GraphQL-spec JSON `{"errors":[...]}`). The string arguments
+    and variables go, whole, to the WAF's
     request-body phase as `GQL_ARGS` (key `<field>.<argument>`) and
     `GQL_VARS` (key the variable's path, `input:name`, `ids[0]`), which the
-    canonical semantic rules (scripts/bench/eval/semantic-rules.conf, rule
-    210002) inspect with `@detectSemantic` (a bodyless GET's too: the edge
+    semantic rules (`[waf] semantic`, rule 210002) inspect with
+    `@detectSemantic` (a bodyless GET's too: the edge
     guard leaves its WAF body phase to the GraphQL path): one policy for tiers,
     incomplete inspections (#158), audit and anomaly score. A WAF refusal
     of a GraphQL request is a GraphQL-spec error with code `waf`. Projected
     names and values past a byte budget (8 x the request, at least 64 KiB)
-    refuse the request (`graphql.too_many_fields`). `semantic_tier` is
-    ignored (a warning at load): the rule's tier decides.
+    refuse the request (`graphql.too_many_fields`).
   - gRPC / Protobuf: pure-Rust iterative inspector (`wafi_inspect::protobuf`)
     with method allow/deny lists, optional `.pb` `FileDescriptorSet` schema
     validation (unknown method/field, wire-type mismatch, string & repeated
     limits) or zero-config wire UTF-8 sniffing, bounded `gzip` decompression-bomb
-    guard, and `@detectSemantic` scanning of `GRPC_FIELD:*` values (returns native
-    `grpc-status` headers). With `semantic_inspect` the text fields of the
+    guard (returns native `grpc-status` headers). The text fields of the
     frames read before forwarding go to the WAF's body phase as
     `GRPC_FIELDS` (key the field path), inspected by the semantic rules as
     GraphQL values are; the WAF's body phase for a gRPC call runs after the
     guard has read them. The frames that stream after it (and every frame
-    when the WAF does not take them) the guard judges itself with
-    `@detectSemantic` at `semantic_tier`: a finding refuses, an incomplete
-    inspection is a detect-mode notice (`grpc.semantic_incomplete`).
+    when the WAF's body phase has already run) the guard judges itself with
+    the semantic rules' operator, when `[waf] semantic` is on: a finding is
+    refused per the guard's `mode`, an incomplete inspection is a
+    detect-mode notice (`grpc.semantic_incomplete`).
 - **Granular enforcement (`[sites.api.policy]`)**: override any `DeviationKind`
-  independently to `ignore`, `detect`, or `block`.
+  independently to `off`, `detect`, or `block`.
 
 ```toml
 [[sites]]
@@ -2048,16 +2066,15 @@ hosts = ["api.example.com"]
 upstreams = ["http://10.0.0.5:8080"]
 [sites.api]
 discover = true
-schema = "/etc/wafi/shop-openapi.yaml"
-enforce = "block"
+openapi = "/etc/wafi/shop-openapi.yaml"
+mode = "block"
 [sites.api.bola]
-enabled = true
-enforce = "detect"
+mode = "detect"
 [sites.api.sensitive_data]
 sample = 0.1
 max_bytes = 262144
 detectors = ["default"]
-action = "log"
+mode = "detect"
 ```
 
 Admin API governance (writes audited and persisted to `state_dir/api-contracts/`

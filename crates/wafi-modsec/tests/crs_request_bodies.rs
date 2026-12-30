@@ -1,5 +1,5 @@
 //! Request bodies through the rules a WaFi reverse-proxy site runs: the
-//! gateway's engine settings (deploy/gateway/waf), the vendored OWASP CRS at
+//! gateway's engine settings (crates/wafi-core/waf), the vendored OWASP CRS at
 //! paranoia level 1, and the content-type tuning the gateway generates for a
 //! site (wafi-core's security/waf_tuning.rs), which admits multipart and
 //! XML bodies.
@@ -7,7 +7,7 @@
 //! What a body processor extracts decides what the CRS rules see, so these
 //! check decisions, not variables: an upload a backend stores as `.php` is
 //! blocked however its file name is written, a body the processors cannot
-//! read in full is refused (wafi-engine.conf's 200002–200016), and what
+//! read in full is refused (engine.conf's 200002–200016), and what
 //! browsers, curl, HTTP libraries and LLM clients send passes.
 
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ use wafi_modsec::ModSecurity;
 const TUNING: &str = r#"SecAction "id:9000100,phase:1,pass,nolog,t:none,setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS|',setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json|'""#;
 
 /// The rules as the gateway loads them, with the request-body checks of
-/// wafi-engine.conf (`strict`) or without them, to see what CRS alone does.
+/// engine.conf (`strict`) or without them, to see what CRS alone does.
 fn engine(strict: bool) -> &'static ModSecurity {
     static ENGINES: [OnceLock<ModSecurity>; 2] = [OnceLock::new(), OnceLock::new()];
     ENGINES[usize::from(strict)].get_or_init(|| {
@@ -34,9 +34,10 @@ fn engine(strict: bool) -> &'static ModSecurity {
             "SecRuleRemoveById 200002-200016"
         };
         ModSecurity::from_string(&format!(
-            "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+            "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
+             SecRequestBodyLimit 1048576\n\
              Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-             Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+             Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
              {TUNING}\n\
              Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
              {without}\n"
@@ -462,9 +463,10 @@ fn waffled_malformed_bodies_are_refused_and_salvaged_for_crs() {
         .unwrap();
     let r = repo.display();
     let no_920470 = ModSecurity::from_string(&format!(
-        "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+        "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
+         SecRequestBodyLimit 1048576\n\
          Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-         Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+         Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
          {TUNING}\n\
          Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
          SecRuleRemoveById 200002-200016 920470\n"
@@ -634,7 +636,7 @@ fn pass30_issue126_salvage_hardening_invariants() {
 
     // Helper that removes phase-1 Content-Type syntax/charset blocks
     // (920420/920470/920480) so phase-2 body-processor salvage is actually
-    // exercised even though `wafi-before-crs.conf` enables `early_blocking=1`.
+    // exercised even though `crs-llm.conf` enables `early_blocking=1`.
     let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .canonicalize()
         .expect("the repository");
@@ -646,9 +648,10 @@ fn pass30_issue126_salvage_hardening_invariants() {
             "SecRuleRemoveById 200002-200016"
         };
         ModSecurity::from_string(&format!(
-            "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+            "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
+             SecRequestBodyLimit 1048576\n\
              Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-             Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+             Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
              {TUNING}\n\
              Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
              SecRuleRemoveById 920420 920470 920480 920530 920620\n\
@@ -1271,9 +1274,10 @@ fn pass33_security_review_regressions() {
         .expect("the repository");
     let r = repo.display();
     let p2_crs = ModSecurity::from_string(&format!(
-        "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+        "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
+         SecRequestBodyLimit 1048576\n\
          Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-         Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+         Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
          {TUNING}\n\
          Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
          SecRuleRemoveById 920420 920470 920480 920530 920620 921421 200002-200016\n"
@@ -1446,9 +1450,10 @@ fn pass34_security_review_regressions() {
         .expect("the repository");
     let r = repo.display();
     let p2_crs = ModSecurity::from_string(&format!(
-        "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+        "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
+         SecRequestBodyLimit 1048576\n\
          Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-         Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+         Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
          {TUNING}\n\
          Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
          SecRuleRemoveById 920420 920470 920480 920530 920620 921421 200002-200016\n"
@@ -1613,9 +1618,10 @@ fn pass35_security_review_regressions() {
         .expect("the repository");
     let r = repo.display();
     let p2_crs = ModSecurity::from_string(&format!(
-        "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+        "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
+         SecRequestBodyLimit 1048576\n\
          Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-         Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+         Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
          {TUNING}\n\
          Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
          SecRuleRemoveById 920420 920470 920480 920530 920620 921421 200002-200016\n"

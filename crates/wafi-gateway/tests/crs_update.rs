@@ -121,14 +121,6 @@ async fn install() -> Install {
     let root = wafi_common::scratch::Scratch::dir("wafi-crs");
     let dir = root.join("share/coreruleset");
     copy_dir(&repo("third_party/coreruleset"), &dir);
-    std::fs::create_dir_all(root.join("waf")).unwrap();
-    for f in ["wafi-engine.conf", "wafi-before-crs.conf"] {
-        std::fs::copy(
-            repo(&format!("deploy/gateway/waf/{f}")),
-            root.join("waf").join(f),
-        )
-        .unwrap();
-    }
     std::fs::write(root.join("admin.token"), "admin").unwrap();
     std::fs::write(root.join("keys.json"), "{\"keys\":[]}").unwrap();
     let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -137,7 +129,7 @@ async fn install() -> Install {
     std::fs::write(
         &config,
         format!(
-            "admin_listen = \"{admin_addr}\"\nadmin_token_file = \"{r}/admin.token\"\nkeys_file = \"{r}/keys.json\"\n\n[waf]\nmode = \"block\"\nrules = [\"{r}/waf/wafi-engine.conf\", \"{d}/crs-setup.conf.example\", \"{r}/waf/wafi-before-crs.conf\", \"{d}/rules/*.conf\"]\n",
+            "admin_listen = \"{admin_addr}\"\nadmin_token_file = \"{r}/admin.token\"\nkeys_file = \"{r}/keys.json\"\n\n[waf]\nmode = \"block\"\ncrs = \"{d}\"\n",
             r = root.display(),
             d = dir.display()
         ),

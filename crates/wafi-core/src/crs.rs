@@ -13,7 +13,7 @@ use anyhow::{Context, bail, ensure};
 use wafi_common::sha256::Sha256;
 
 use crate::config::Config;
-use crate::waf::{RequestHead, Waf, WafConfig, WafMode};
+use crate::waf::{Mode, RequestHead, Waf, WafConfig};
 
 const RELEASES: &str = "https://api.github.com/repos/coreruleset/coreruleset/releases";
 const MAX_DOWNLOAD: usize = 64 * 1024 * 1024;
@@ -317,30 +317,22 @@ fn walk(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// The gateway's WAF configuration with paths under `dir` moved to `candidate`.
-fn candidate_rules(config: &Config, dir: &Path, candidate: &Path) -> WafConfig {
-    let base = config.waf.clone().unwrap_or(WafConfig {
-        mode: WafMode::Block,
-        rules: vec![dir.join("crs-setup.conf.example"), dir.join("rules/*.conf")],
-    });
-    WafConfig {
-        mode: WafMode::Block,
-        rules: base
-            .rules
-            .iter()
-            .map(|p| match p.strip_prefix(dir) {
-                Ok(rest) => candidate.join(rest),
-                Err(_) => p.clone(),
-            })
-            .collect(),
-    }
+/// The gateway's WAF configuration with `candidate` as its CRS, blocking.
+fn candidate_rules(config: &Config, candidate: &Path) -> WafConfig {
+    let mut waf = config
+        .waf
+        .clone()
+        .unwrap_or_else(|| WafConfig::bare(Mode::Block, Vec::new()));
+    waf.mode = Mode::Block;
+    waf.crs = Some(candidate.to_path_buf());
+    waf
 }
 
 /// Load the candidate rules with this gateway's tuning and check that they
 /// block an obvious attack and pass an ordinary request.
-pub fn smoke_test(config: &Config, dir: &Path, candidate: &Path) -> anyhow::Result<()> {
+pub fn smoke_test(config: &Config, candidate: &Path) -> anyhow::Result<()> {
     let mut trial = config.clone();
-    trial.waf = Some(candidate_rules(config, dir, candidate));
+    trial.waf = Some(candidate_rules(config, candidate));
     let (_, waf) = crate::security::Security::check(&trial).context("the new rules do not load")?;
     let waf: Waf = waf.context("WAF did not load")?;
     let mut headers = wafi_http_types::HeaderMap::new();
@@ -473,7 +465,7 @@ pub async fn update(opts: &UpdateOptions) -> anyhow::Result<String> {
         );
     }
     let (candidate, version) = unpack(&tarball, &opts.dir)?;
-    if let Err(e) = smoke_test(&config, &opts.dir, &candidate) {
+    if let Err(e) = smoke_test(&config, &candidate) {
         if current.as_deref() != Some(version.as_str()) {
             let _ = std::fs::remove_dir_all(&candidate);
         }
@@ -543,7 +535,7 @@ pub async fn rollback(
             .trim(),
     );
     ensure!(previous.is_dir(), "{} no longer exists", previous.display());
-    smoke_test(&config, dir, &previous)?;
+    smoke_test(&config, &previous)?;
     let replaced = switch(dir, &previous)?;
     if let Some(replaced) = replaced {
         std::fs::write(

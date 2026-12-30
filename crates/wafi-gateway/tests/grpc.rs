@@ -224,11 +224,11 @@ struct Gw {
 /// A gateway with the WAF (blocking), a policy refusing `/test.Echo/Admin`,
 /// and the given sites (`{up}`: the gRPC server).
 async fn gateway(sites: &str, up: SocketAddr) -> Gw {
-    gateway_with(sites, up, "").await
+    gateway_with(sites, up, false).await
 }
 
 /// [`gateway`] with more WAF rule files (`, "<path>"...`) after CRS.
-async fn gateway_with(sites: &str, up: SocketAddr, more_rules: &str) -> Gw {
+async fn gateway_with(sites: &str, up: SocketAddr, semantic: bool) -> Gw {
     wafi_gateway::install();
     let dir = wafi_common::scratch::Scratch::dir("wafi-grpc");
     std::fs::create_dir_all(&dir).unwrap();
@@ -246,20 +246,18 @@ max_body_bytes = 4096
 
 [waf]
 mode = "block"
-rules = ["{engine}", "{setup}", "{before}", "{rules}"{more_rules}]
+crs = "{crs}"
+semantic = {semantic}
 
 [security]
 policy_file = "{dir}/policy.toml"
 
 {sites}
 "#,
-        engine = repo("deploy/gateway/waf/wafi-engine.conf").display(),
-        setup = repo("third_party/coreruleset/crs-setup.conf.example").display(),
-        before = repo("deploy/gateway/waf/wafi-before-crs.conf").display(),
-        rules = repo("third_party/coreruleset/rules/*.conf").display(),
+        crs = repo("third_party/coreruleset").display(),
         dir = dir.display(),
         sites = sites.replace("{up}", &up.to_string()),
-        more_rules = more_rules,
+        semantic = semantic,
     );
     let config = Config::parse(&text).unwrap();
     config.validate().unwrap();
@@ -746,15 +744,11 @@ kind = "proxy"
 upstreams = ["http://{up}"]
 grpc = true
 [sites.api.grpc]
-enforce = "block"
-semantic_inspect = true
+mode = "block"
 deny_methods = ["test.Echo/Fail"]
 "#,
         up,
-        &format!(
-            r#", "{}""#,
-            repo("scripts/bench/eval/semantic-rules.conf").display()
-        ),
+        true,
     )
     .await;
 

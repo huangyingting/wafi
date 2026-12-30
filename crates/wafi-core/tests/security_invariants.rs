@@ -18,7 +18,7 @@ use wafi_core::bulkhead::MemoryBudget;
 use wafi_core::coding::{self, CodingError};
 use wafi_core::paths;
 use wafi_core::security::policy::SitePolicy;
-use wafi_core::waf::{RequestHead, Waf, WafConfig, WafMode};
+use wafi_core::waf::{Mode, RequestHead, Waf, WafConfig};
 use wafi_http_types::{HeaderMap, HeaderValue, header};
 
 fn compress_gzip(data: &[u8]) -> Vec<u8> {
@@ -205,10 +205,11 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
          SecMarker BEGIN-RESPONSE-959-BLOCKING-EVALUATION\n",
     )
     .unwrap();
-    let waf = Waf::load(&WafConfig {
-        mode: WafMode::Block,
-        rules: vec![rules.to_path_buf()],
-    })
+    let waf = Waf::load(
+        &WafConfig::bare(Mode::Block, vec![rules.to_path_buf()]),
+        1 << 20,
+        "",
+    )
     .unwrap()
     .unwrap();
     let _ = std::fs::remove_file(&rules);

@@ -23,8 +23,8 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 use wafi_core::api::{
-    ActorIdentity, ApiConfig, ApiEnforce, BolaConfig, ContractRequest, CustomEndpointSpec,
-    CustomParamSpec, Inventory, SiteApi, Spec, extract_object_access,
+    ActorIdentity, ApiConfig, BolaConfig, ContractRequest, CustomEndpointSpec, CustomParamSpec,
+    Inventory, Mode, SiteApi, Spec, extract_object_access,
 };
 
 #[derive(Debug, Deserialize)]
@@ -238,10 +238,9 @@ fn main() -> anyhow::Result<()> {
         idor_tested += 1;
         let path_tpl = format!("/{}", path_tpl_segs.join("/"));
         let mut cfg = ApiConfig {
-            enforce: ApiEnforce::Block,
+            mode: Mode::Block,
             bola: Some(BolaConfig {
-                enabled: true,
-                enforce: ApiEnforce::Block,
+                mode: Mode::Block,
                 sequential_hits: 6,
                 distinct_ids: 15,
                 adaptive_baseline: false,

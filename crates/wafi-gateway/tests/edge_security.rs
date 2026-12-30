@@ -1279,19 +1279,19 @@ components:
         qty: {type: integer, minimum: 1}
 "##;
 
-async fn start_api(enforce: &str) -> Edge2 {
+async fn start_api(mode: &str) -> Edge2 {
     let dir = wafi_common::scratch::Scratch::dir("wafi-api");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
-    let enforce = match enforce {
-        "block" => wafi_core::api::ApiEnforce::Block,
-        _ => wafi_core::api::ApiEnforce::Detect,
+    let mode = match mode {
+        "block" => wafi_core::api::Mode::Block,
+        _ => wafi_core::api::Mode::Detect,
     };
     let mut edge = Edge2::start_with("[reputation.signals]\napi_violation = 3\n", |config| {
         config.sites[0].api = Some(wafi_core::api::ApiConfig {
             discover: true,
-            schema: Some(dir.join("shop.yaml")),
-            enforce,
+            openapi: Some(dir.join("shop.yaml")),
+            mode,
             max_endpoints: 100,
             ..Default::default()
         });
@@ -1320,7 +1320,7 @@ async fn api_requests_are_held_to_the_description() {
         post(r#"{"item":"book","qty":2}"#).await.unwrap().status(),
         200
     );
-    // Empty POST (no body / Content-Length: 0) must still enforce
+    // Empty POST (no body / Content-Length: 0) must still mode
     // `requestBody.required: true`!
     assert_eq!(
         edge.http
@@ -1440,12 +1440,11 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
         |config| {
             config.sites[0].api = Some(wafi_core::api::ApiConfig {
                 discover: true,
-                schema: Some(dir.join("shop.yaml")),
-                enforce: wafi_core::api::ApiEnforce::Detect,
+                openapi: Some(dir.join("shop.yaml")),
+                mode: wafi_core::api::Mode::Detect,
                 max_endpoints: 100,
                 bola: Some(wafi_core::api::BolaConfig {
-                    enabled: true,
-                    enforce: wafi_core::api::ApiEnforce::Block,
+                    mode: wafi_core::api::Mode::Block,
                     window_secs: 300,
                     distinct_ids: 20,
                     sequential_hits: 5,
@@ -1596,22 +1595,22 @@ paths:
     let mut policy = std::collections::BTreeMap::new();
     policy.insert(
         wafi_core::api::DeviationKind::SchemaDrift,
-        wafi_core::api::PolicyAction::Detect,
+        wafi_core::api::Mode::Detect,
     );
     policy.insert(
         wafi_core::api::DeviationKind::ReadOnlyMassAssignment,
-        wafi_core::api::PolicyAction::Block,
+        wafi_core::api::Mode::Block,
     );
     policy.insert(
         wafi_core::api::DeviationKind::ParamLocationConflict,
-        wafi_core::api::PolicyAction::Block,
+        wafi_core::api::Mode::Block,
     );
 
     let mut edge = Edge2::start_with("", |config| {
         config.sites[0].api = Some(wafi_core::api::ApiConfig {
             discover: true,
-            schema: Some(dir.join("p0.yaml")),
-            enforce: wafi_core::api::ApiEnforce::Detect,
+            openapi: Some(dir.join("p0.yaml")),
+            mode: wafi_core::api::Mode::Detect,
             policy: policy.clone(),
             ..Default::default()
         });
@@ -1686,7 +1685,7 @@ async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
                 sample: 1.0,
                 max_bytes: 262_144,
                 detectors: vec!["default".into()],
-                action: wafi_core::api::SensitiveDataAction::Redact,
+                mode: wafi_core::api::SensitiveDataMode::Redact,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1726,7 +1725,7 @@ async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
                 sample: 1.0,
                 max_bytes: 262_144,
                 detectors: vec!["default".into()],
-                action: wafi_core::api::SensitiveDataAction::Block,
+                mode: wafi_core::api::SensitiveDataMode::Block,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1754,19 +1753,16 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
         // The guards' values reach the WAF (GQL_ARGS, GQL_VARS,
         // GRPC_FIELDS), which the canonical semantic rules inspect.
         config.waf = Some(wafi_core::waf::WafConfig {
-            mode: wafi_core::waf::WafMode::Block,
-            rules: vec![
-                repo("deploy/gateway/waf/wafi-engine.conf"),
-                repo("scripts/bench/eval/semantic-rules.conf"),
-                probe_path,
-            ],
+            mode: wafi_core::waf::Mode::Block,
+            crs: None,
+            semantic: true,
+            rules: vec![probe_path],
         });
         config.sites[0].grpc = true;
         config.sites[0].api = Some(wafi_core::api::ApiConfig {
             graphql: Some(wafi_core::api::GraphQlSiteConfig {
                 paths: vec!["/graphql".into()],
-                enforce: wafi_core::api::ApiEnforce::Block,
-                semantic_inspect: true,
+                mode: wafi_core::api::Mode::Block,
                 limits: wafi_core::api::GraphQlConfig {
                     max_depth: 3,
                     max_aliases: 2,
@@ -1776,8 +1772,7 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
                 ..Default::default()
             }),
             grpc: Some(wafi_core::api::GrpcSiteConfig {
-                enforce: wafi_core::api::ApiEnforce::Block,
-                semantic_inspect: true,
+                mode: wafi_core::api::Mode::Block,
                 limits: wafi_core::api::GrpcConfig {
                     deny_methods: vec!["acme.v1.Admin/*".into()],
                     ..Default::default()
@@ -2057,13 +2052,10 @@ fn repo(path: &str) -> PathBuf {
 async fn false_positives_become_exclusions() {
     let edge = Edge2::start_with("", |config| {
         config.waf = Some(wafi_core::waf::WafConfig {
-            mode: wafi_core::waf::WafMode::Detect,
-            rules: vec![
-                repo("deploy/gateway/waf/wafi-engine.conf"),
-                repo("third_party/coreruleset/crs-setup.conf.example"),
-                repo("deploy/gateway/waf/wafi-before-crs.conf"),
-                repo("third_party/coreruleset/rules/*.conf"),
-            ],
+            mode: wafi_core::waf::Mode::Detect,
+            crs: Some(repo("third_party/coreruleset")),
+            semantic: false,
+            rules: vec![],
         });
     })
     .await;
@@ -2148,13 +2140,10 @@ async fn put_patch(edge: &Edge2, patch: Value) -> (u16, Value) {
 async fn virtual_patches_detect_then_block() {
     let edge = Edge2::start_with("", |config| {
         config.waf = Some(wafi_core::waf::WafConfig {
-            mode: wafi_core::waf::WafMode::Block,
-            rules: vec![
-                repo("deploy/gateway/waf/wafi-engine.conf"),
-                repo("third_party/coreruleset/crs-setup.conf.example"),
-                repo("deploy/gateway/waf/wafi-before-crs.conf"),
-                repo("third_party/coreruleset/rules/*.conf"),
-            ],
+            mode: wafi_core::waf::Mode::Block,
+            crs: Some(repo("third_party/coreruleset")),
+            semantic: false,
+            rules: vec![],
         });
     })
     .await;

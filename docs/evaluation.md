@@ -138,7 +138,7 @@ scripts/bench/eval/semantic-eval.sh --holdout "v2.6 release numbers"   # see the
 extraction (`wafi-inspect`'s parser; path, query, body arguments, cookies,
 User-Agent, Referer and custom `X-*` headers, the raw body; a JSON body
 sent as `text/plain` or without a Content-Type is parsed as JSON). Those
-are not the shipped rule file's (`semantic-rules.conf`) values: it
+are not the shipped rule file's (`semantic.conf`) values: it
 inspects every header, and a body as wafi-modsec's body processors parse
 it. So the script also runs the rule file through `wafi-modsec`
 (`semantic_ab.py`, sets `semeval-<split>-<slice>`) on the same slices, and
@@ -612,9 +612,9 @@ methods and content types CRS allows by default.
 
   | | before | after |
   | --- | ---: | ---: |
-  | `semantic-rules.conf`, `benign_hard` refused | 1,368 (0.502%) | 813 (0.298%) |
-  | `semantic-rules.conf`, `benign_full` refused | 3,059 (0.349%) | 2,500 (0.285%) |
-  | `semantic-rules.conf`, `attacks_in_scope` refused | 151,625 | 151,627 |
+  | `semantic.conf`, `benign_hard` refused | 1,368 (0.502%) | 813 (0.298%) |
+  | `semantic.conf`, `benign_full` refused | 3,059 (0.349%) | 2,500 (0.285%) |
+  | `semantic.conf`, `attacks_in_scope` refused | 151,625 | 151,627 |
   | CRS PL1 with the `-tuned` profile, `benign_hard` refused | 99,458 (36.52%) | 92,920 (34.12%) |
 
   Under CRS, 942550 matched 17,336 requests instead of 22,625, and 7,194
@@ -910,7 +910,7 @@ the attack payload in a parsed field. wafi-gateway `4979720`.
   REQBODY_ERROR, 200003 multipart strict errors, 200004 unmatched
   boundary). With them (the `-rec` variants), WaFi and Caddy refuse every
   request; Envoy's filter loads Coraza's recommended configuration, which
-  has them, hence its 0. The gateway's shipped `wafi-engine.conf` has them
+  has them, hence its 0. The gateway's shipped `engine.conf` has them
   too. nginx still passes 4: the XML requests with a DOCTYPE of internal
   entities, which libxml2 parses (no body error) and whose payload in an
   element no PL1 rule matched.

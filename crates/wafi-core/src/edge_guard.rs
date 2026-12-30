@@ -23,7 +23,7 @@ use crate::reqlog::RequestRecord;
 use crate::security::audit::SecurityEvent;
 use crate::security::policy::{Facts, normalize_path};
 use crate::security::{Decision, Denial, Notes, RequestContext, challenge};
-use crate::waf::{RequestHead, Verdict, WafMode};
+use crate::waf::{Mode, RequestHead, Verdict};
 
 /// The client's address: the peer, or behind trusted proxies the address
 /// they report.
@@ -131,7 +131,7 @@ pub fn denial_response(denial: &Denial, handler: Option<&dyn SiteHandler>) -> Re
 pub async fn waf_verdict(
     app: &App,
     ctx: &RequestContext,
-    mode: WafMode,
+    mode: Mode,
     verdict: &Verdict,
     request: (&str, &Uri, &HeaderMap),
     source: &'static str,
@@ -147,7 +147,7 @@ pub async fn waf_verdict(
     }
     let ip = ctx.ip;
     tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %truncate(uri.path(), 200), request_id = %ctx.request_id, "WAF match");
-    let block = mode == WafMode::Block;
+    let block = mode == Mode::Block;
     let site = ctx.site.as_deref().unwrap_or(ctx.host.as_str());
     for rule in &verdict.rules {
         let variables: Vec<&str> = verdict
@@ -561,7 +561,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
     // to the handler, through the full guard.
     let waf = app
         .waf()
-        .filter(|w| site.waf_mode(Some(w.mode)) != WafMode::Off);
+        .filter(|w| site.waf_mode(Some(w.mode)) != Mode::Off);
     if waf.is_some() && declares_body(req.headers(), req.body()) {
         return FastGuard::Slow(req);
     }
@@ -811,7 +811,7 @@ fn record_post_response(
                 status,
                 now,
             )
-            && api.config.action_for(regression.kind) != crate::api::PolicyAction::Ignore
+            && api.config.action_for(regression.kind) != crate::api::Mode::Off
         {
             let security = app.security.clone();
             let site_owned = site_name.to_string();
@@ -834,7 +834,7 @@ fn record_post_response(
         if let Some(op) = &meta.matched_op {
             let resp_devs = op.check_response_contract(status, response_content_type, None);
             for dev in resp_devs {
-                if api.config.action_for(dev.kind) != crate::api::PolicyAction::Ignore {
+                if api.config.action_for(dev.kind) != crate::api::Mode::Off {
                     let security = app.security.clone();
                     let site_owned = site_name.to_string();
                     let method_owned = method.as_str().to_string();
@@ -1328,16 +1328,16 @@ async fn guarded_inner(
             };
             let outcome = spec.evaluate_request(&creq);
             // Process ALL collected deviations without short-circuiting detect-only
-            // items: block on the first `PolicyAction::Block`, audit all `Detect`s,
+            // items: block on the first `Mode::Block`, audit all `Detect`s,
             // and keep `ApiOperation` attached whenever the request is not refused.
             let mut blocking_dev: Option<crate::api::ContractDeviation> = None;
             for dev in outcome.deviations {
                 let act = api_ref.config.action_for(dev.kind);
-                if act == crate::api::PolicyAction::Ignore {
+                if act == crate::api::Mode::Off {
                     continue;
                 }
                 ensure_request_id(&mut ctx);
-                let block = act == crate::api::PolicyAction::Block;
+                let block = act == crate::api::Mode::Block;
                 let source = if dev.signal == "bola_suspect" {
                     "api_bola"
                 } else {
@@ -1416,9 +1416,9 @@ async fn guarded_inner(
                 let act = api_ref
                     .config
                     .action_for(crate::api::DeviationKind::ParamLocationConflict);
-                if act != crate::api::PolicyAction::Ignore {
+                if act != crate::api::Mode::Off {
                     ensure_request_id(&mut ctx);
-                    let block = act == crate::api::PolicyAction::Block;
+                    let block = act == crate::api::Mode::Block;
                     let reason = format!(
                         "BOLA cookie smuggling: conflicting duplicate session cookie {dup_cookie:?}"
                     );
@@ -1463,9 +1463,9 @@ async fn guarded_inner(
                 let act = api_ref
                     .config
                     .action_for(crate::api::DeviationKind::SequenceViolation);
-                if act != crate::api::PolicyAction::Ignore {
+                if act != crate::api::Mode::Off {
                     ensure_request_id(&mut ctx);
-                    let block = act == crate::api::PolicyAction::Block;
+                    let block = act == crate::api::Mode::Block;
                     let reason = format!(
                         "API sequence violation: {} {} requires prerequisite endpoint(s)",
                         op.method, op.template
@@ -1552,11 +1552,11 @@ async fn guarded_inner(
     let mut waf_denial = None;
     // Taken whatever happens next, so it never travels on with the request.
     let fast_verdict = req.extensions_mut().remove::<WafVerdictFromFastPath>();
-    let mode = site.as_ref().map_or(WafMode::Off, |s| {
+    let mode = site.as_ref().map_or(Mode::Off, |s| {
         s.waf_mode(app.waf().as_ref().map(|w| w.mode))
     });
     if let (Decision::Pass { skip_waf: false }, Some(waf), true) =
-        (&decision, app.waf(), mode != WafMode::Off)
+        (&decision, app.waf(), mode != Mode::Off)
     {
         let uri = req
             .uri()
@@ -1582,7 +1582,7 @@ async fn guarded_inner(
                 s.api
                     .as_ref()
                     .and_then(|a| a.graphql.as_ref())
-                    .is_some_and(|g| g.config.semantic_inspect && g.matches_path(req.uri().path()))
+                    .is_some_and(|g| g.matches_path(req.uri().path()))
             });
         let mut pending = None;
         let verdict = if let Some(WafVerdictFromFastPath(verdict)) = fast_verdict {

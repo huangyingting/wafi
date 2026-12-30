@@ -66,6 +66,10 @@ impl IpRateLimiter {
     /// [`check`](Self::check) with the budget multiplied by `factor` (0-1]:
     /// each request costs `1 / factor`.
     pub fn check_scaled(&self, ip: IpAddr, factor: f64) -> Result<(), u64> {
+        // 0: no per-IP budget.
+        if self.per_minute == 0.0 {
+            return Ok(());
+        }
         let cost = 1.0 / factor.clamp(0.01, 1.0);
         let now = Instant::now();
         let mut bucket = self
@@ -114,6 +118,16 @@ mod tests {
         assert!(limiter.check(a).is_ok());
         assert!(limiter.check(a).unwrap_err() >= 1);
         assert!(limiter.check("198.51.100.2".parse().unwrap()).is_ok());
+    }
+
+    /// 0 is no budget, not a budget of nothing (it refused every request).
+    #[test]
+    fn zero_is_unlimited() {
+        let limiter = IpRateLimiter::new(0);
+        let a: IpAddr = "198.51.100.1".parse().unwrap();
+        for _ in 0..1000 {
+            assert!(limiter.check(a).is_ok());
+        }
     }
 
     #[test]

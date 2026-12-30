@@ -5,8 +5,8 @@
 # freq.c's clock (gcc -O2 freq.c; taskset -c 2 ./a.out) and callgrind's
 # instructions per request: instructions per cycle (§26 of
 # docs/performance-tuning.md). alloc_per_request finds its configuration
-# under the source path it was built in: copy deploy/gateway/waf,
-# third_party/coreruleset and examples/alloc_sites.toml there.
+# under the source path it was built in: copy third_party/coreruleset and
+# examples/alloc_sites.toml there.
 #   [BIN=./alloc_per_request] native-cpu.sh <requests> <rounds> <mode>...
 # For an A/B, BIN="a b" alternates two builds round by round.
 N=$1 R=$2; shift 2

@@ -20,12 +20,8 @@ max_connections_per_ip = 1000000
 
 [waf]
 mode = "@WAF@"
-rules = [
-  "@REPO@/deploy/gateway/waf/wafi-engine.conf",
-  "@REPO@/third_party/coreruleset/crs-setup.conf.example",
-  "@REPO@/deploy/gateway/waf/wafi-before-crs.conf",
-  "@REPO@/third_party/coreruleset/rules/*.conf",
-]
+crs = "@REPO@/third_party/coreruleset"
+semantic = false
 
 [security]
 policy_file = "@DIR@/security.toml"

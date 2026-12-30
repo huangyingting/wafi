@@ -1,7 +1,7 @@
 # WAF request bodies: the v3.0.19 processors and the rules that enforce them
 
 How the engine reads multipart, XML and JSON bodies, which strictness rules
-the gateway loads (`deploy/gateway/waf/wafi-engine.conf`), and why. The
+the gateway loads (`crates/wafi-core/waf/engine.conf`), and why. The
 target is libmodsecurity v3.0.19 (`src/request_body_processor/`,
 its `CHANGES` and advisories); deviations are recorded in
 [waf-feature-parity.md](waf-feature-parity.md#different-on-purpose).
@@ -100,7 +100,7 @@ sites the body phase runs after authentication.
 
 ## The strictness rules the gateway loads
 
-`deploy/gateway/waf/wafi-engine.conf`, before the CRS, phase 2, deny 400,
+`crates/wafi-core/waf/engine.conf`, before the CRS, phase 2, deny 400,
 with modsecurity.conf-recommended's ids so `disable_rules` and logs match
 what operators know:
 

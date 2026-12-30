@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use wafi_common::json;
 use wafi_core::api::{
-    ActorIdentity, ApiConfig, ApiEnforce, BolaConfig, BolaReason, ContractRequest,
-    CustomEndpointSpec, CustomParamSpec, DeviationKind, Inventory, MiniHll, PolicyAction,
-    ProvenanceBloom, SiteApi, Spec, extract_object_access, template_to_path_regex,
+    ActorIdentity, ApiConfig, BolaConfig, BolaReason, ContractRequest, CustomEndpointSpec,
+    CustomParamSpec, DeviationKind, Inventory, MiniHll, Mode, ProvenanceBloom, SiteApi, Spec,
+    extract_object_access, template_to_path_regex,
 };
 
 fn compile_yaml(yaml: &str) -> Spec {
@@ -578,10 +578,9 @@ paths:
     );
 
     let cfg = ApiConfig {
-        enforce: ApiEnforce::Block,
+        mode: Mode::Block,
         bola: Some(BolaConfig {
-            enabled: true,
-            enforce: ApiEnforce::Block,
+            mode: Mode::Block,
             window_secs: 300,
             distinct_ids: 25,
             sequential_hits: 8,
@@ -764,7 +763,6 @@ paths:
     );
     let cfg = ApiConfig {
         bola: Some(BolaConfig {
-            enabled: true,
             provenance: true,
             ..Default::default()
         }),
@@ -1025,7 +1023,7 @@ paths:
 fn runtime_custom_endpoints_inline_upsert_delete_and_hot_swap() {
     // Inline `[[sites.api.endpoints]]` + runtime upsert/delete/replace_contract.
     let mut cfg = ApiConfig {
-        enforce: ApiEnforce::Block,
+        mode: Mode::Block,
         ..Default::default()
     };
     cfg.endpoints.push(CustomEndpointSpec {
@@ -1096,24 +1094,20 @@ fn runtime_custom_endpoints_inline_upsert_delete_and_hot_swap() {
 
     // Per-deviation policy override check.
     let mut pcfg = ApiConfig {
-        enforce: ApiEnforce::Block,
+        mode: Mode::Block,
         ..Default::default()
     };
+    pcfg.policy.insert(DeviationKind::SchemaDrift, Mode::Detect);
     pcfg.policy
-        .insert(DeviationKind::SchemaDrift, PolicyAction::Detect);
-    pcfg.policy
-        .insert(DeviationKind::DeprecatedOrZombie, PolicyAction::Block);
-    assert_eq!(
-        pcfg.action_for(DeviationKind::SchemaDrift),
-        PolicyAction::Detect
-    );
+        .insert(DeviationKind::DeprecatedOrZombie, Mode::Block);
+    assert_eq!(pcfg.action_for(DeviationKind::SchemaDrift), Mode::Detect);
     assert_eq!(
         pcfg.action_for(DeviationKind::DeprecatedOrZombie),
-        PolicyAction::Block
+        Mode::Block
     );
     assert_eq!(
         pcfg.action_for(DeviationKind::ClaimBindingMismatch),
-        PolicyAction::Block
+        Mode::Block
     );
 }
 
@@ -1153,7 +1147,6 @@ fn bounded_memory_mini_hll_and_provenance_bloom_invariants() {
     let site_api = SiteApi::with_spec(
         ApiConfig {
             bola: Some(BolaConfig {
-                enabled: true,
                 max_entries: 64,
                 max_sessions: 32,
                 provenance: true,
@@ -1375,7 +1368,7 @@ paths:
     )
     .unwrap();
     let cfg = ApiConfig {
-        schema: Some(spec_file),
+        openapi: Some(spec_file),
         ..Default::default()
     };
     let sa1 = SiteApi::with_persist_path(cfg.clone(), Some(persist_file.clone())).unwrap();
@@ -1542,14 +1535,14 @@ paths:
 
 #[test]
 fn issue_82_sensitive_data_field_paths_redact_sampling_inventory_and_excessive_baseline() {
-    use wafi_core::api::{SensitiveDataAction, SensitiveDataConfig, SensitiveDataScanner};
+    use wafi_core::api::{SensitiveDataConfig, SensitiveDataMode, SensitiveDataScanner};
 
     // 1. Nested JSON scanning + exact normalized JSONPath (`$.data[*].id_card`) + redaction!
     let scanner = SensitiveDataScanner::compile(SensitiveDataConfig {
         sample: 1.0,
         max_bytes: 262_144,
         detectors: vec!["default".into()],
-        action: SensitiveDataAction::Redact,
+        mode: SensitiveDataMode::Redact,
         ..Default::default()
     })
     .unwrap();
@@ -2181,8 +2174,7 @@ paths:
 
     // Block `real`, then verify `dup1` is STILL blocked via `alt_hashes`.
     let bola = BolaTracker::compile(BolaConfig {
-        enabled: true,
-        enforce: ApiEnforce::Block,
+        mode: Mode::Block,
         distinct_ids: 3,
         sequential_hits: 100,
         provenance: true,
@@ -2287,7 +2279,7 @@ paths:
 #[test]
 fn batch_6b_sensitive_scanner_encoding_dups_depth_keys_and_status_gating() {
     use wafi_core::api::{
-        ResponseScanOutcome, SensitiveDataAction, SensitiveDataConfig, SensitiveDataScanner,
+        ResponseScanOutcome, SensitiveDataConfig, SensitiveDataMode, SensitiveDataScanner,
         is_json_content_type, is_ndjson_content_type,
     };
 
@@ -2302,7 +2294,7 @@ fn batch_6b_sensitive_scanner_encoding_dups_depth_keys_and_status_gating() {
         sample: 1.0,
         max_bytes: 262_144,
         detectors: vec!["default".into()],
-        action: SensitiveDataAction::Redact,
+        mode: SensitiveDataMode::Redact,
         ..Default::default()
     })
     .unwrap();
@@ -2430,7 +2422,7 @@ fn batch_6b_sensitive_scanner_encoding_dups_depth_keys_and_status_gating() {
 #[test]
 fn batch_6b_round2_utf8_ct_detector_span_and_writeonly_regressions() {
     use wafi_core::api::{
-        DeviationKind, ResponseScanOutcome, SensitiveDataAction, SensitiveDataConfig,
+        DeviationKind, ResponseScanOutcome, SensitiveDataConfig, SensitiveDataMode,
         SensitiveDataScanner, Spec, is_json_content_type,
     };
 
@@ -2445,7 +2437,7 @@ fn batch_6b_round2_utf8_ct_detector_span_and_writeonly_regressions() {
         sample: 1.0,
         max_bytes: 262_144,
         detectors: vec!["default".into()],
-        action: SensitiveDataAction::Redact,
+        mode: SensitiveDataMode::Redact,
         ..Default::default()
     })
     .unwrap();

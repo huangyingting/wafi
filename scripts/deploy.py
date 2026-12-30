@@ -420,12 +420,7 @@ production = {str(gw.get('acme_production', True)).lower()}
 
 [waf]
 mode = "{env.cfg.get('waf_mode', 'block')}"
-rules = [
-  "/etc/wafi/waf/wafi-engine.conf",
-  "/usr/share/wafi/coreruleset/crs-setup.conf.example",
-  "/etc/wafi/waf/wafi-before-crs.conf",
-  "/usr/share/wafi/coreruleset/rules/*.conf",
-]
+crs = "/usr/share/wafi/coreruleset"
 
 [security]
 policy_file = "/etc/wafi/security.toml"
@@ -483,7 +478,6 @@ set -eu
 b=/tmp/wafi-bundle
 install -m 0755 "$b"/bin/wafi-gateway "$b"/bin/wafi-controller /usr/local/bin/
 install -m 0644 "$b"/etc/gateway.toml "$b"/etc/controller.toml /etc/wafi/
-install -m 0644 "$b"/waf/*.conf /etc/wafi/waf/
 install -m 0640 -o root -g wafi "$b"/etc/security.toml /etc/wafi/security.toml
 install -d -m 0750 -o wafi -g wafi /var/lib/wafi/gateway/security
 # OWASP CRS in a versioned directory behind a symlink; a newer CRS installed
@@ -664,7 +658,7 @@ def configure(env: Env) -> None:
     release = ROOT / "target" / "release"
     bundle = env.work / "bundle"
     shutil.rmtree(bundle, ignore_errors=True)
-    for d in ["bin", "etc", "waf", "secrets", "artifacts", "systemd"]:
+    for d in ["bin", "etc", "secrets", "artifacts", "systemd"]:
         (bundle / d).mkdir(parents=True)
     for binary in GATEWAY_BINARIES:
         shutil.copy2(release / binary, bundle / "bin" / binary)
@@ -675,8 +669,6 @@ def configure(env: Env) -> None:
     (bundle / "artifacts" / "manifest.json").write_text(json.dumps(manifest, indent=2))
     (bundle / "etc" / "gateway.toml").write_text(render_gateway_toml(env))
     (bundle / "etc" / "controller.toml").write_text(render_controller_toml(env))
-    for conf in (ROOT / "deploy/gateway/waf").glob("*.conf"):
-        shutil.copy2(conf, bundle / "waf" / conf.name)
     shutil.copytree(ROOT / "third_party/coreruleset", bundle / "coreruleset")
     for unit in [*(ROOT / "deploy/gateway/systemd").glob("*.service"),
                  *(ROOT / "deploy/gateway/systemd").glob("*.timer")]:

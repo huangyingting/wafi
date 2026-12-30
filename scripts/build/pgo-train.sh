@@ -55,12 +55,7 @@ max_connections = 1000000
 max_connections_per_ip = 1000000
 [waf]
 mode = "block"
-rules = [
-  "$REPO/deploy/gateway/waf/wafi-engine.conf",
-  "$REPO/third_party/coreruleset/crs-setup.conf.example",
-  "$REPO/deploy/gateway/waf/wafi-before-crs.conf",
-  "$REPO/third_party/coreruleset/rules/*.conf",
-]
+crs = "$REPO/third_party/coreruleset"
 [security]
 policy_file = "$REPO/scripts/profile/security.toml"
 audit_log = "$WORK/logs/security-$1.jsonl"

@@ -26,7 +26,7 @@ use wafi_inspect::graphql::{self, GraphQlConfig, GraphQlReport};
 use wafi_inspect::protobuf::{self, DescriptorSet, GrpcConfig, GrpcReport};
 use wafi_modsec::operators::{DetectSemanticOperator, Operator};
 
-use super::ApiEnforce;
+use super::Mode;
 use crate::waf::ProtocolValues;
 
 /// Site configuration for GraphQL protection (`[sites.api.graphql]`).
@@ -36,18 +36,11 @@ pub struct GraphQlSiteConfig {
     /// Request paths served as GraphQL endpoints (default `["/graphql"]`).
     #[serde(default = "default_graphql_paths")]
     pub paths: Vec<String>,
-    /// `detect` audits and signals reputation; `block` returns a GraphQL-spec
-    /// JSON error response.
+    /// `off`, `detect` (audit, reputation) or `block` (a GraphQL-spec JSON
+    /// error response). The values the guard extracts go to the WAF's
+    /// rules (`GQL_ARGS`, `GQL_VARS`) whatever the mode.
     #[serde(default)]
-    pub enforce: ApiEnforce,
-    /// Give the extracted `GQL_ARG:*` and `GQL_VAR:*` values to the WAF's
-    /// rules as `GQL_ARGS` and `GQL_VARS` (default `true`).
-    #[serde(default = "default_true")]
-    pub semantic_inspect: bool,
-    /// Ignored (a warning at load): the WAF rule's `@detectSemantic` tier
-    /// decides.
-    #[serde(default)]
-    pub semantic_tier: Option<String>,
+    pub mode: Mode,
     #[serde(flatten)]
     pub limits: GraphQlConfig,
 }
@@ -56,9 +49,7 @@ impl Default for GraphQlSiteConfig {
     fn default() -> Self {
         Self {
             paths: default_graphql_paths(),
-            enforce: ApiEnforce::Detect,
-            semantic_inspect: true,
-            semantic_tier: None,
+            mode: Mode::Detect,
             limits: GraphQlConfig::default(),
         }
     }
@@ -75,17 +66,7 @@ pub struct GrpcSiteConfig {
     /// `detect` audits and signals reputation; `block` returns a native gRPC
     /// trailers-only status error (`grpc-status`).
     #[serde(default)]
-    pub enforce: ApiEnforce,
-    /// Inspect the extracted `GRPC_FIELD:*` text values (default `true`):
-    /// the WAF's rules take the first frames' as `GRPC_FIELDS`; the guard
-    /// judges the rest (and all of them without the WAF) with
-    /// `@detectSemantic`.
-    #[serde(default = "default_true")]
-    pub semantic_inspect: bool,
-    /// Minimum tier of the guard's own `@detectSemantic` inspection (`low` |
-    /// `medium` | `high`, default `medium`).
-    #[serde(default = "default_tier")]
-    pub semantic_tier: String,
+    pub mode: Mode,
     #[serde(flatten)]
     pub limits: GrpcConfig,
 }
@@ -94,9 +75,7 @@ impl Default for GrpcSiteConfig {
     fn default() -> Self {
         Self {
             descriptor_set: None,
-            enforce: ApiEnforce::Detect,
-            semantic_inspect: true,
-            semantic_tier: default_tier(),
+            mode: Mode::Detect,
             limits: GrpcConfig::default(),
         }
     }
@@ -105,37 +84,20 @@ impl Default for GrpcSiteConfig {
 fn default_graphql_paths() -> Vec<String> {
     vec!["/graphql".to_string()]
 }
-fn default_true() -> bool {
-    true
-}
-fn default_tier() -> String {
-    "medium".to_string()
-}
 
-/// The `@detectSemantic <tier> decode incomplete=match` operator of the
-/// canonical rules (scripts/bench/eval/semantic-rules.conf): a finding or a
-/// structural budget at or above `tier` refuses; any other incomplete
-/// inspection is a notice (recorded, never blocking alone).
-fn build_semantic(enabled: bool, tier: &str) -> anyhow::Result<Option<DetectSemanticOperator>> {
-    if !enabled {
-        return Ok(None);
-    }
-    let tier = tier.trim();
-    anyhow::ensure!(
-        ["low", "medium", "high"]
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(tier)),
-        "invalid semantic_tier {tier:?}: expected low, medium or high"
-    );
-    let operator = DetectSemanticOperator::new(&format!("tier={tier} decode incomplete=match"))
-        .map_err(|e| anyhow::anyhow!("semantic_tier {tier:?}: {e}"))?;
-    Ok(Some(operator))
+/// The operator of the WAF's semantic rules (`@detectSemantic medium decode
+/// incomplete=match`, crates/wafi-core/waf/semantic.conf): a finding or a
+/// structural budget refuses; any other incomplete inspection is a notice
+/// (recorded, never blocking alone).
+fn semantic_operator() -> DetectSemanticOperator {
+    DetectSemanticOperator::new("medium decode incomplete=match")
+        .expect("the semantic rules' operator arguments parse")
 }
 
 /// What the semantic operator made of one extracted value.
 enum SemanticHit {
     /// A finding (or a structural budget, as tier `medium`): refused per
-    /// the site's `enforce`.
+    /// the site's `mode`.
     Finding { construct: String, tier: String },
     /// No finding, but the inspection hit a budget (#158): a notice.
     Incomplete { reason: String, language: String },
@@ -219,12 +181,6 @@ impl GraphQlGuard {
             !config.paths.is_empty(),
             "api.graphql.paths must contain at least one path"
         );
-        if let Some(tier) = &config.semantic_tier {
-            tracing::warn!(
-                semantic_tier = %tier,
-                "api.graphql.semantic_tier is ignored: the WAF's @detectSemantic rules judge the values"
-            );
-        }
         Ok(Self { config })
     }
 
@@ -271,10 +227,9 @@ impl GraphQlGuard {
     }
 
     /// The report's `GQL_ARG:*` and `GQL_VAR:*` values for the WAF
-    /// (`GQL_ARGS`, `GQL_VARS`), with `semantic_inspect`.
+    /// (`GQL_ARGS`, `GQL_VARS`).
     pub fn protocol_values(&self, report: GraphQlReport) -> Option<ProtocolValues> {
         protocol_values(
-            self.config.semantic_inspect,
             report
                 .values
                 .into_iter()
@@ -284,13 +239,10 @@ impl GraphQlGuard {
     }
 }
 
-/// The values for the WAF, if `enabled` and there are any.
-fn protocol_values(
-    enabled: bool,
-    values: impl Iterator<Item = (String, String)>,
-) -> Option<ProtocolValues> {
+/// The values for the WAF, if there are any.
+fn protocol_values(values: impl Iterator<Item = (String, String)>) -> Option<ProtocolValues> {
     let values: Vec<(String, String)> = values.collect();
-    (enabled && !values.is_empty()).then(|| values.into())
+    (!values.is_empty()).then(|| values.into())
 }
 
 /// Refusal from [`GrpcGuard`].
@@ -317,7 +269,7 @@ fn grpc_refusal(v: protobuf::GrpcViolation) -> GrpcRefusal {
 pub struct GrpcGuard {
     pub config: GrpcSiteConfig,
     descriptors: Option<DescriptorSet>,
-    semantic: Option<DetectSemanticOperator>,
+    semantic: DetectSemanticOperator,
 }
 
 impl GrpcGuard {
@@ -340,7 +292,7 @@ impl GrpcGuard {
         config: GrpcSiteConfig,
         descriptors: Option<DescriptorSet>,
     ) -> anyhow::Result<Self> {
-        let semantic = build_semantic(config.semantic_inspect, &config.semantic_tier)?;
+        let semantic = semantic_operator();
         Ok(Self {
             config,
             descriptors,
@@ -401,13 +353,9 @@ impl GrpcGuard {
         .map_err(grpc_refusal)
     }
 
-    /// The report's `GRPC_FIELD:*` values for the WAF (`GRPC_FIELDS`), with
-    /// `semantic_inspect`.
+    /// The report's `GRPC_FIELD:*` values for the WAF (`GRPC_FIELDS`).
     pub fn protocol_values(&self, report: GrpcReport) -> Option<ProtocolValues> {
-        protocol_values(
-            self.config.semantic_inspect,
-            report.values.into_iter().map(|v| (v.name, v.value)),
-        )
+        protocol_values(report.values.into_iter().map(|v| (v.name, v.value)))
     }
 
     /// Inspect a single complete gRPC frame (`compressed` flag + `payload`)
@@ -442,9 +390,7 @@ impl GrpcGuard {
     /// notice beside `Ok`, recorded in `detect` mode and never blocking
     /// alone.
     fn judge(&self, report: GrpcReport) -> Judged {
-        let Some(operator) = &self.semantic else {
-            return Ok((report, None));
-        };
+        let operator = &self.semantic;
         let values = report
             .values
             .iter()
@@ -561,15 +507,6 @@ mod tests {
                 "{name} in {values:?}"
             );
         }
-        let off = GraphQlGuard::compile(GraphQlSiteConfig {
-            semantic_inspect: false,
-            ..Default::default()
-        })
-        .unwrap();
-        let report = off
-            .inspect("POST", "", Some("application/json"), body.as_bytes())
-            .unwrap();
-        assert!(off.protocol_values(report).is_none());
         // Nor padded LDAP: no verdict here.
         let query = format!("{{ users(q: \"{}\") {{ id }} }}", padded(LDAP, 30_000));
         assert!(graphql(&query, "application/graphql").is_ok());
@@ -668,10 +605,7 @@ mod tests {
 
     #[test]
     fn grpc_inspect_single_frame_enforces_cumulative_limits_and_semantic_on_later_frames() {
-        let mut cfg = GrpcSiteConfig {
-            semantic_inspect: true,
-            ..Default::default()
-        };
+        let mut cfg = GrpcSiteConfig::default();
         cfg.limits.max_frames = 2;
         let guard = GrpcGuard::with_descriptors(cfg, None).unwrap();
 
@@ -712,14 +646,16 @@ mod tests {
     #[test]
     #[ignore]
     fn graphql_request_cost() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let waf = crate::waf::Waf::load(&crate::waf::WafConfig {
-            mode: crate::waf::WafMode::Block,
-            rules: vec![
-                root.join("deploy/gateway/waf/wafi-engine.conf"),
-                root.join("scripts/bench/eval/semantic-rules.conf"),
-            ],
-        })
+        let waf = crate::waf::Waf::load(
+            &crate::waf::WafConfig {
+                mode: crate::waf::Mode::Block,
+                crs: None,
+                semantic: true,
+                rules: vec![],
+            },
+            1 << 20,
+            "",
+        )
         .unwrap()
         .unwrap();
         let guard = GraphQlGuard::compile(GraphQlSiteConfig::default()).unwrap();

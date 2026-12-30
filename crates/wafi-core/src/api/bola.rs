@@ -27,7 +27,7 @@ use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_common::sharded::ShardedMap;
 
-use super::{ApiEnforce, Operation, ParamLocation, template, template_segment};
+use super::{Mode, Operation, ParamLocation, template, template_segment};
 
 /// Deterministic cross-node 64-bit cryptographic hash (domain-separated SHA-256)
 /// used for distributed Redis BOLA keys and shared HyperLogLog element hashes
@@ -208,10 +208,9 @@ impl ProvenanceBloom {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BolaConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+    /// `off`, `detect` (default) or `block`.
     #[serde(default)]
-    pub enforce: ApiEnforce,
+    pub mode: Mode,
     /// Tracking window in seconds (default 300s = 5m).
     #[serde(default = "default_window_secs")]
     pub window_secs: u64,
@@ -272,8 +271,7 @@ pub struct BolaConfig {
 impl Default for BolaConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            enforce: ApiEnforce::Detect,
+            mode: Mode::Detect,
             window_secs: default_window_secs(),
             distinct_ids: default_distinct_ids(),
             sequential_hits: default_sequential_hits(),
@@ -307,7 +305,7 @@ pub struct BolaEndpointRule {
     pub probe_min_distinct: Option<u64>,
     pub denied_ratio: Option<f64>,
     pub points: Option<f64>,
-    pub enforce: Option<ApiEnforce>,
+    pub mode: Option<Mode>,
 }
 
 fn default_true() -> bool {
@@ -356,7 +354,7 @@ struct CompiledEndpointRule {
     probe_min_distinct: u64,
     denied_ratio: f64,
     points: f64,
-    enforce: ApiEnforce,
+    mode: Mode,
 }
 
 impl CompiledEndpointRule {
@@ -959,7 +957,7 @@ pub struct BolaAlert {
     pub denied_ratio: f64,
     pub baseline_mean: Option<f64>,
     pub points: f64,
-    pub enforce: &'static str,
+    pub mode: &'static str,
 }
 
 impl BolaAlert {
@@ -1252,7 +1250,7 @@ impl BolaTracker {
         self.allow_nets.iter().any(|net| net.contains(&ip))
     }
 
-    fn thresholds(&self, method: &str, resource: &str) -> (u64, u64, u64, f64, f64, ApiEnforce) {
+    fn thresholds(&self, method: &str, resource: &str) -> (u64, u64, u64, f64, f64, Mode) {
         let rules = self.endpoints.load();
         if let Some(ep) = rules.iter().find(|e| e.matches(method, resource)) {
             (
@@ -1261,7 +1259,7 @@ impl BolaTracker {
                 ep.probe_min_distinct,
                 ep.denied_ratio,
                 ep.points,
-                ep.enforce,
+                ep.mode,
             )
         } else {
             (
@@ -1270,7 +1268,7 @@ impl BolaTracker {
                 self.config.probe_min_distinct,
                 self.config.denied_ratio,
                 self.config.points,
-                self.config.enforce,
+                self.config.mode,
             )
         }
     }
@@ -1453,7 +1451,7 @@ impl BolaTracker {
         access: &ObjectAccess,
         now: u64,
     ) -> Option<BolaBlock> {
-        if !self.config.enabled || self.is_allowlisted(actor) {
+        if !self.config.mode.is_on() || self.is_allowlisted(actor) {
             return None;
         }
         let res_key = format!("{} {}", access.method, access.resource);
@@ -1488,7 +1486,7 @@ impl BolaTracker {
         cluster_distinct: Option<u64>,
         now: u64,
     ) -> Option<BolaAlert> {
-        if !self.config.enabled || self.is_allowlisted(actor) {
+        if !self.config.mode.is_on() || self.is_allowlisted(actor) {
             return None;
         }
         let res_key = format!("{} {}", access.method, access.resource);
@@ -1504,7 +1502,7 @@ impl BolaTracker {
             }
         }
 
-        let (distinct_lim, seq_lim, probe_min, denied_ratio_lim, points, enforce) =
+        let (distinct_lim, seq_lim, probe_min, denied_ratio_lim, points, mode) =
             self.thresholds(&access.method, &access.resource);
 
         let mut rolled_clean_sample: Option<u64> = None;
@@ -1598,7 +1596,7 @@ impl BolaTracker {
             };
 
         let alert = if let Some((reason, severity)) = trigger {
-            if enforce == ApiEnforce::Block {
+            if mode == Mode::Block {
                 entry.blocked = true;
             }
             entry.last_reason = Some(reason);
@@ -1624,10 +1622,7 @@ impl BolaTracker {
                     denied_ratio: (denied_ratio * 1000.0).round() / 1000.0,
                     baseline_mean,
                     points,
-                    enforce: match enforce {
-                        ApiEnforce::Detect => "detect",
-                        ApiEnforce::Block => "block",
-                    },
+                    mode: mode.as_str(),
                 })
             } else {
                 None
@@ -1735,11 +1730,7 @@ impl BolaTracker {
             }
         }
         json!({
-            "enabled": self.config.enabled,
-            "enforce": match self.config.enforce {
-                ApiEnforce::Detect => "detect",
-                ApiEnforce::Block => "block",
-            },
+            "mode": self.config.mode.as_str(),
             "window_secs": self.config.window_secs,
             "adaptive_baseline": self.config.adaptive_baseline,
             "provenance": self.config.provenance,
@@ -1794,7 +1785,7 @@ fn compile_endpoint_rule(
         probe_min_distinct,
         denied_ratio,
         points,
-        enforce: ep.enforce.unwrap_or(base.enforce),
+        mode: ep.mode.unwrap_or(base.mode),
     })
 }
 

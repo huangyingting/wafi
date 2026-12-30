@@ -38,9 +38,8 @@ NPID=$!
   printf '[edge]\nrequests_per_minute_per_ip = 1000000000\n'
   printf '[[sites]]\nkind = "proxy"\nupstreams = ["http://127.0.0.1:%s"]\n' $UP
   if [ "$MODE" = waf-get ]; then
-    printf '[waf]\nmode = "block"\nrules = ["%s", "%s", "%s", "%s"]\n' \
-      "$REPO/deploy/gateway/waf/wafi-engine.conf" "$REPO/third_party/coreruleset/crs-setup.conf.example" \
-      "$REPO/deploy/gateway/waf/wafi-before-crs.conf" "$REPO/third_party/coreruleset/rules/*.conf"
+    # The CRS alone, as the nginx comparison runs it.
+    printf '[waf]\nmode = "block"\ncrs = "%s"\nsemantic = false\n' "$REPO/third_party/coreruleset"
   else
     printf 'waf = "off"\n'
   fi

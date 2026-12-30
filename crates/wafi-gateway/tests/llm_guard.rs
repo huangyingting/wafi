@@ -649,7 +649,7 @@ fn batch_counts() -> (u64, u64) {
 #[tokio::test]
 async fn llm_waf_inspects_wire_headers_before_connection_stripping() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use wafi_core::waf::{WafConfig, WafMode};
+    use wafi_core::waf::{Mode, WafConfig};
 
     let dir = wafi_common::scratch::Scratch::dir("wafi-llm-wire-headers");
     std::fs::create_dir_all(&dir).unwrap();
@@ -673,7 +673,9 @@ async fn llm_waf_inspects_wire_headers_before_connection_stripping() {
     let (entry, secret) = new_key("t", 10_000, 10_000_000, 64, None);
     let config = Config {
         waf: Some(WafConfig {
-            mode: WafMode::Block,
+            mode: Mode::Block,
+            crs: None,
+            semantic: false,
             rules: vec![rules],
         }),
         ..Config::default()

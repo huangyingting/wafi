@@ -45,32 +45,14 @@ pub use protocols::{
     GraphQlGuard, GraphQlRefusal, GraphQlSiteConfig, GrpcGuard, GrpcRefusal, GrpcSiteConfig,
 };
 pub use sensitive::{
-    ExcessiveDataAlert, ResponseScanOutcome, SensitiveDataAction, SensitiveDataConfig,
+    ExcessiveDataAlert, ResponseScanOutcome, SensitiveDataConfig, SensitiveDataMode,
     SensitiveDataScanner, SensitiveFieldHit, SensitiveScanResult, is_json_content_type,
     is_ndjson_content_type,
 };
 pub use wafi_inspect::graphql::GraphQlConfig;
 pub use wafi_inspect::protobuf::{DescriptorSet, GrpcConfig};
 
-/// Site-wide default enforcement mode for API contract deviations.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ApiEnforce {
-    /// Record deviations only (audit + reputation).
-    #[default]
-    Detect,
-    /// Refuse requests that violate the contract.
-    Block,
-}
-
-/// Per-deviation-kind action override (`[sites.api.policy]`).
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PolicyAction {
-    Ignore,
-    Detect,
-    Block,
-}
+pub use crate::mode::Mode;
 
 /// Orthogonal contract deviation classes emitted by the unified API engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -156,9 +138,12 @@ pub struct ApiConfig {
     #[serde(default)]
     pub discover: bool,
     /// OpenAPI 3 description (YAML or JSON) requests are held to.
-    pub schema: Option<PathBuf>,
+    pub openapi: Option<PathBuf>,
+    /// `off`, `detect` (default) or `block`: what a contract deviation does
+    /// (per kind: `policy`); `off` turns the site's API protection off,
+    /// BOLA, sensitive data, GraphQL and gRPC included.
     #[serde(default)]
-    pub enforce: ApiEnforce,
+    pub mode: Mode,
     /// Endpoints discovery keeps at most.
     #[serde(default = "default_max")]
     pub max_endpoints: usize,
@@ -178,7 +163,7 @@ pub struct ApiConfig {
     pub require_verified_principal: bool,
     /// Fine-grained per-deviation enforcement overrides (`ignore | detect | block`).
     #[serde(default)]
-    pub policy: BTreeMap<DeviationKind, PolicyAction>,
+    pub policy: BTreeMap<DeviationKind, Mode>,
     /// Inline custom API endpoints (`[[sites.api.endpoints]]`) merged into the
     /// site's OpenAPI contract (works standalone or alongside `schema`).
     #[serde(default)]
@@ -202,8 +187,8 @@ impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             discover: false,
-            schema: None,
-            enforce: ApiEnforce::Detect,
+            openapi: None,
+            mode: Mode::Detect,
             max_endpoints: default_max(),
             zombie_after_secs: default_zombie_after_secs(),
             shadow_min_calls: 1,
@@ -265,7 +250,7 @@ pub struct CustomBolaSpec {
     #[serde(default)]
     pub points: Option<f64>,
     #[serde(default)]
-    pub enforce: Option<ApiEnforce>,
+    pub mode: Option<Mode>,
 }
 
 /// Declarative custom API endpoint compiled into standard OpenAPI 3.0.3 so it
@@ -423,14 +408,8 @@ impl CustomEndpointSpec {
             if let Some(v) = b.points {
                 bobj.insert("points".into(), json!(v));
             }
-            if let Some(v) = b.enforce {
-                bobj.insert(
-                    "enforce".into(),
-                    json!(match v {
-                        ApiEnforce::Detect => "detect",
-                        ApiEnforce::Block => "block",
-                    }),
-                );
+            if let Some(v) = b.mode {
+                bobj.insert("mode".into(), json!(v.as_str()));
             }
             op["x-wafi-bola"] = Value::Object(bobj);
         }
@@ -441,7 +420,7 @@ impl CustomEndpointSpec {
 impl ApiConfig {
     /// Effective action for a given [`DeviationKind`], honoring explicit
     /// `[sites.api.policy]` overrides before falling back to site defaults.
-    pub fn action_for(&self, kind: DeviationKind) -> PolicyAction {
+    pub fn action_for(&self, kind: DeviationKind) -> Mode {
         if let Some(&override_act) = self.policy.get(&kind) {
             return override_act;
         }
@@ -450,15 +429,9 @@ impl ApiConfig {
             DeviationKind::DeprecatedOrZombie
             | DeviationKind::WriteOnlyDataExposure
             | DeviationKind::SequenceViolation
-            | DeviationKind::AuthPostureRegression => PolicyAction::Detect,
-            DeviationKind::BolaAnomaly => match self.bola.as_ref().map(|b| b.enforce) {
-                Some(ApiEnforce::Block) => PolicyAction::Block,
-                _ => PolicyAction::Detect,
-            },
-            _ => match self.enforce {
-                ApiEnforce::Block => PolicyAction::Block,
-                ApiEnforce::Detect => PolicyAction::Detect,
-            },
+            | DeviationKind::AuthPostureRegression => Mode::Detect,
+            DeviationKind::BolaAnomaly => self.bola.as_ref().map_or(Mode::Off, |b| b.mode),
+            _ => self.mode,
         }
     }
 }
@@ -2375,14 +2348,10 @@ fn parse_claim_binding(param: &Value, schema: &Value) -> Option<ClaimBinding> {
 
 fn parse_bola_override(op: &Value, method: &str, full_template: &str) -> Option<BolaEndpointRule> {
     let obj = op.get("x-wafi-bola")?.as_object()?;
-    let enforce = obj.get("enforce").and_then(Value::as_str).and_then(|s| {
-        if s.eq_ignore_ascii_case("block") {
-            Some(ApiEnforce::Block)
-        } else if s.eq_ignore_ascii_case("detect") {
-            Some(ApiEnforce::Detect)
-        } else {
-            None
-        }
+    let mode = obj.get("mode").and_then(Value::as_str).and_then(|s| {
+        [Mode::Off, Mode::Detect, Mode::Block]
+            .into_iter()
+            .find(|m| s.eq_ignore_ascii_case(m.as_str()))
     });
     Some(BolaEndpointRule {
         path: full_template.to_string(),
@@ -2392,7 +2361,7 @@ fn parse_bola_override(op: &Value, method: &str, full_template: &str) -> Option<
         probe_min_distinct: obj.get("probe_min_distinct").and_then(Value::as_u64),
         denied_ratio: obj.get("denied_ratio").and_then(Value::as_f64),
         points: obj.get("points").and_then(Value::as_f64),
-        enforce,
+        mode,
     })
 }
 
@@ -3981,14 +3950,18 @@ impl SiteApi {
 
     /// Construct a [`SiteApi`] with optional durable runtime contract storage.
     /// If `persist_path` already exists on disk, it takes precedence over
-    /// `config.schema` (preserving operator runtime edits across restarts).
+    /// `config.openapi` (preserving operator runtime edits across restarts).
     pub fn with_persist_path(
         config: ApiConfig,
         persist_path: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
         let mut doc_opt = match persist_path.as_deref().filter(|p| p.exists()) {
             Some(saved) => Some(load_openapi_doc(saved)?),
-            None => config.schema.as_deref().map(load_openapi_doc).transpose()?,
+            None => config
+                .openapi
+                .as_deref()
+                .map(load_openapi_doc)
+                .transpose()?,
         };
         if !config.endpoints.is_empty() && persist_path.as_deref().is_none_or(|p| !p.exists()) {
             let doc = doc_opt.get_or_insert_with(|| empty_openapi_doc("inline"));
@@ -4001,39 +3974,7 @@ impl SiteApi {
             .map(Spec::compile)
             .transpose()?
             .map(Arc::new);
-        let bola = match config.bola.clone() {
-            Some(bcfg) => {
-                let tracker = BolaTracker::compile(bcfg)?;
-                let overrides = compiled
-                    .as_deref()
-                    .map(Spec::bola_overrides)
-                    .unwrap_or_default();
-                Some(tracker.with_contract_overrides(overrides)?)
-            }
-            None => None,
-        };
-        let sensitive = config
-            .sensitive_data
-            .clone()
-            .map(SensitiveDataScanner::compile)
-            .transpose()?;
-        let graphql = config
-            .graphql
-            .clone()
-            .map(GraphQlGuard::compile)
-            .transpose()?;
-        let grpc = config.grpc.clone().map(GrpcGuard::compile).transpose()?;
-        Ok(Self {
-            config,
-            inventory: Inventory::default(),
-            spec: CurrentOption::new(compiled),
-            doc: Mutex::new(doc_opt),
-            persist_path,
-            bola,
-            sensitive,
-            graphql,
-            grpc,
-        })
+        Self::build(config, compiled, doc_opt, persist_path)
     }
 
     /// Construct a [`SiteApi`] directly from an OpenAPI JSON [`Value`].
@@ -4042,41 +3983,23 @@ impl SiteApi {
             merge_custom_endpoint(&mut doc, ep)?;
         }
         let compiled = Arc::new(Spec::compile(&doc)?);
-        let bola = match config.bola.clone() {
-            Some(bcfg) => {
-                let tracker = BolaTracker::compile(bcfg)?;
-                Some(tracker.with_contract_overrides(compiled.bola_overrides())?)
-            }
-            None => None,
-        };
-        let sensitive = config
-            .sensitive_data
-            .clone()
-            .map(SensitiveDataScanner::compile)
-            .transpose()?;
-        let graphql = config
-            .graphql
-            .clone()
-            .map(GraphQlGuard::compile)
-            .transpose()?;
-        let grpc = config.grpc.clone().map(GrpcGuard::compile).transpose()?;
-        Ok(Self {
-            config,
-            inventory: Inventory::default(),
-            spec: CurrentOption::new(Some(compiled)),
-            doc: Mutex::new(Some(doc)),
-            persist_path: None,
-            bola,
-            sensitive,
-            graphql,
-            grpc,
-        })
+        Self::build(config, Some(compiled), Some(doc), None)
     }
 
     /// Construct a [`SiteApi`] directly from an already-compiled [`Spec`].
     pub fn with_spec(config: ApiConfig, spec: Option<Spec>) -> anyhow::Result<Self> {
-        let compiled = spec.map(Arc::new);
-        let bola = match config.bola.clone() {
+        Self::build(config, spec.map(Arc::new), None, None)
+    }
+
+    /// The parts `config` turns on (a part whose `mode` is `off` is not
+    /// built), with the contract's BOLA overrides.
+    fn build(
+        config: ApiConfig,
+        compiled: Option<Arc<Spec>>,
+        doc: Option<Value>,
+        persist_path: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        let bola = match config.bola.clone().filter(|b| b.mode.is_on()) {
             Some(bcfg) => {
                 let tracker = BolaTracker::compile(bcfg)?;
                 let overrides = compiled
@@ -4090,20 +4013,27 @@ impl SiteApi {
         let sensitive = config
             .sensitive_data
             .clone()
+            .filter(|s| s.mode != SensitiveDataMode::Off)
             .map(SensitiveDataScanner::compile)
             .transpose()?;
         let graphql = config
             .graphql
             .clone()
+            .filter(|g| g.mode.is_on())
             .map(GraphQlGuard::compile)
             .transpose()?;
-        let grpc = config.grpc.clone().map(GrpcGuard::compile).transpose()?;
+        let grpc = config
+            .grpc
+            .clone()
+            .filter(|g| g.mode.is_on())
+            .map(GrpcGuard::compile)
+            .transpose()?;
         Ok(Self {
             config,
             inventory: Inventory::default(),
             spec: CurrentOption::new(compiled),
-            doc: Mutex::new(None),
-            persist_path: None,
+            doc: Mutex::new(doc),
+            persist_path,
             bola,
             sensitive,
             graphql,

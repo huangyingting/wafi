@@ -482,7 +482,7 @@ clones for `host`, `peer_ip`, `request_id`, and `PoolKey`.
    without touching `DashMap` shards; `InFlight::maybe` skips atomic
    inc/dec when the balancer does not track concurrency.
 5. **Zero-`Extensions` direct pipeline & in-place upstream header prep
-   (`wafi-core/src/edge.rs`, `lib.rs`, `guard.rs`, `sites.rs`, `site_proxy.rs`).**
+   (`wafi-core/src/edge.rs`, `lib.rs`, `edge_guard.rs`, `sites.rs`, `site_proxy.rs`).**
    `peer_ip` (`HeaderValue`) is formatted once per connection; `Site`,
    `Policy`, and `RequestContext` pass directly by argument instead of
    allocating an `http::Extensions` map on every request; `request_id` is
@@ -525,7 +525,7 @@ Meanwhile, `perf` showed another `0.62%` CPU inside `parse_hdr` +
 * Pre-size request `HeaderMap` to `len + 6` (min 12) and response
   `HeaderMap` to `len + 4` (min 12) in `wafi-http/src/headers.rs`.
 * Replace `&str` removals with `const HeaderName::from_static(...)` in
-  `wafi-core/src/guard.rs`.
+  `wafi-core/src/edge_guard.rs`.
 
 **Result.** **`mi_realloc` dropped to literally zero calls**, total heap
 allocations fell to **5.78 allocs/req (-90.3% from `f347b7d`)**, and
@@ -561,7 +561,7 @@ request — registering and unlinking a waiter on Tokio's global `watch`
 1. **Pin `drain_watch.wait_for(|&d| d)` once per connection** outside the
    keep-alive loop in `wafi-http/src/server/h1.rs` (zero per-request mutex
    or waker churn; instant graceful drain preserved).
-2. **Synchronous `try_guard_fast` in `wafi-core/src/guard.rs`.**
+2. **Synchronous `try_guard_fast` in `wafi-core/src/edge_guard.rs`.**
    Runs every applicable read-only security check synchronously (zero async
    state machine, zero `ctx.host` / `ctx.site` / `request_id` `String`
    allocations), falling back with zero side effects to

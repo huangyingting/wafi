@@ -1,8 +1,8 @@
 # Unified Contract-Driven API Security Architecture
 
 Design and industry research for WaFi's contract-driven API security engine
-(`crates/wafi-core/src/api.rs`, `crates/wafi-core/src/api_bola.rs`,
-`crates/wafi-core/src/api_contract.rs` / `guard.rs` / `admin.rs`).
+(`crates/wafi-core/src/api.rs`, `crates/wafi-core/src/api/bola.rs`,
+`crates/wafi-core/src/api_contract.rs` / `edge_guard.rs` / `admin.rs`).
 Tracks issues #169, #149, #141, #82, and #57.
 
 ## 1. Core thesis: Security = Contract Diff
@@ -85,21 +85,21 @@ Every deviation emits a typed `ContractDeviation` (`kind`, `status`, `reason`, `
 
 | `DeviationKind` | Default action (`PolicyMode`) | Reputation signal |
 | --- | --- | --- |
-| `UnknownEndpoint` (Shadow path/method) | follows site `enforce` | `api_violation` |
+| `UnknownEndpoint` (Shadow path/method) | follows site `mode` | `api_violation` |
 | `DeprecatedOrZombie` | `detect` | `api_violation` |
-| `AuthViolation` / `BflaScopeViolation` | follows site `enforce` | `auth_failure` / `api_violation` |
-| `ClaimBindingMismatch` (1-shot BOLA) | follows site `enforce` | `bola_suspect` |
-| `ParamLocationConflict` (BOLA pollution) | follows site `enforce` | `bola_suspect` |
-| `ParamValidation` (missing / bad type / format / enum / range) | follows site `enforce` | `api_violation` |
-| `SchemaDrift` (undeclared query/header/body/status/CT) | follows site `enforce` | `api_violation` |
-| `ReadOnlyMassAssignment` (BOPLA request) | follows site `enforce` | `api_violation` |
+| `AuthViolation` / `BflaScopeViolation` | follows site `mode` | `auth_failure` / `api_violation` |
+| `ClaimBindingMismatch` (1-shot BOLA) | follows site `mode` | `bola_suspect` |
+| `ParamLocationConflict` (BOLA pollution) | follows site `mode` | `bola_suspect` |
+| `ParamValidation` (missing / bad type / format / enum / range) | follows site `mode` | `api_violation` |
+| `SchemaDrift` (undeclared query/header/body/status/CT) | follows site `mode` | `api_violation` |
+| `ReadOnlyMassAssignment` (BOPLA request) | follows site `mode` | `api_violation` |
 | `WriteOnlyDataExposure` (BOPLA response) | `detect` | `api_violation` |
 | `SequenceViolation` | `detect` | `api_violation` |
 | `AuthPostureRegression` | `detect` | `api_violation` |
-| `BolaAnomaly` (enumeration / stepping / probing / unissued object) | follows `bola.enforce` | `bola_suspect` |
+| `BolaAnomaly` (enumeration / stepping / probing / unissued object) | follows `bola.mode` | `bola_suspect` |
 
 Operators can override any individual deviation kind via `[sites.api.policy]`
-(`ignore | detect | block`) without turning off the rest of the contract.
+(`off | detect | block`) without turning off the rest of the contract.
 
 ## 4. Security & memory invariants
 
@@ -133,7 +133,7 @@ All extensions are optional; standard OpenAPI 3.0 / 3.1 specs work out of the bo
   allows admin principals to access arbitrary IDs).
 - `x-wafi-requires: ["POST /v1/cart"]` on an operation: require prerequisite
   endpoint(s) in the session's sequence mask before this operation.
-- `x-wafi-bola: { distinct_ids: 10, sequential_hits: 5, enforce: "block" }` on
+- `x-wafi-bola: { distinct_ids: 10, sequential_hits: 5, mode: "block" }` on
   an operation: per-endpoint BOLA threshold override directly in the contract.
 
 ## 6. Governance Admin API
@@ -173,10 +173,10 @@ by `UnknownEndpoint`, `AuthViolation`, `SchemaDrift`, `ReadOnlyMassAssignment`,
 
 | # | Severity | Finding | Root-cause lesson & fix |
 | --- | --- | --- | --- |
-| 1 | **P0** | Detect-mode short-circuit (`?extra=1` caused `check_request` to return `Err` before attaching `ApiOperation`, skipping Body `readOnly`, ClaimBinding, Sequence & BOLA) | Added `Spec::evaluate_request -> CheckOutcome { matched, deviations }`; `guard.rs` evaluates every deviation by `action_for` and always attaches `ApiOperation` unless a `Block` fires |
-| 2 | **P0** | 32-header cap in `guard.rs` let 32 `X-Pad-*` headers hide `Cookie`, declared headers, or BOLA pollution headers | Removed the ad-hoc 32-header cap; collect all UTF-8 headers bounded by the HTTP server framing limit |
-| 3 | **P0** | `guard.rs` passed empty `principal_scopes` / `claims`, breaking live BFLA scope checks and `x-wafi-bind: "claim:*"` | Extended `wafi_core::ext::Principal` with `scopes` and `claims`, populated in `wafi-auth` from verified OAuth tokens, and forwarded in `guard.rs` |
-| 4 | **P0** | `check_response_contract` (`writeOnly` BOPLA + response status/CT drift) and `ProvenanceBloom` feeding were not wired on proxied responses | Wired zero-buffer status/CT contract checks in `guard.rs::record_post_response` and bounded (`<= 256 KiB`) JSON body inspection for `writeOnly` & `ProvenanceBloom` in `site_proxy.rs` |
+| 1 | **P0** | Detect-mode short-circuit (`?extra=1` caused `check_request` to return `Err` before attaching `ApiOperation`, skipping Body `readOnly`, ClaimBinding, Sequence & BOLA) | Added `Spec::evaluate_request -> CheckOutcome { matched, deviations }`; `edge_guard.rs` evaluates every deviation by `action_for` and always attaches `ApiOperation` unless a `Block` fires |
+| 2 | **P0** | 32-header cap in `edge_guard.rs` let 32 `X-Pad-*` headers hide `Cookie`, declared headers, or BOLA pollution headers | Removed the ad-hoc 32-header cap; collect all UTF-8 headers bounded by the HTTP server framing limit |
+| 3 | **P0** | `edge_guard.rs` passed empty `principal_scopes` / `claims`, breaking live BFLA scope checks and `x-wafi-bind: "claim:*"` | Extended `wafi_core::ext::Principal` with `scopes` and `claims`, populated in `wafi-auth` from verified OAuth tokens, and forwarded in `edge_guard.rs` |
+| 4 | **P0** | `check_response_contract` (`writeOnly` BOPLA + response status/CT drift) and `ProvenanceBloom` feeding were not wired on proxied responses | Wired zero-buffer status/CT contract checks in `edge_guard.rs::record_post_response` and bounded (`<= 256 KiB`) JSON body inspection for `writeOnly` & `ProvenanceBloom` in `site_proxy.rs` |
 | 5 | **P1** | `ParamLocationConflict` missed case-insensitive duplicate query params (`?id=1&ID=2`), `path`/`query` vs `Cookie`/`Header`, case-insensitive JSON body key conflicts, and `application/*+json` request body schemas | Hardened all cross-location conflict pairs case-insensitively and compiled `*+json` body schemas |
 | 6 | **P1** | `AuthPosture` unconditionally treated raw `Authorization` headers as authenticated regardless of `require_verified_principal` | Unified `authenticated` definition with `api.config.require_verified_principal` |
 | 7 | **P1** | Admin contract writes lacked operator audit logs, 4 MiB body cap, collision-free `api_inventory_block` patch IDs, OpenAPI `servers` base-path stripping on `DELETE /endpoints`, and restart persistence | Added `admin::record` audit trails, 4 MiB cap on `PUT /contract`, 8-hex SHA-256 suffix on block patch IDs, base-path stripping in `remove_endpoint`, and atomic `<state_dir>/api-contracts/<site>.json` persistence |

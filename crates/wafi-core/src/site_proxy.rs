@@ -19,7 +19,7 @@ use crate::reqlog::RequestRecord;
 use crate::security::RequestContext;
 use crate::security::audit::SecurityEvent;
 use crate::sites::{ProxyRoute, Site};
-use crate::waf::{RequestHead, WafMode};
+use crate::waf::{Mode, RequestHead};
 
 /// Connection-scoped headers that must not be forwarded (RFC 9110 §7.6.1).
 pub(crate) const HOP_BY_HOP: &[&str] = &[
@@ -823,7 +823,7 @@ async fn grpc(
     ctx: &RequestContext,
     req: Request,
     log: Logged,
-    waf: Option<(&Arc<crate::waf::Waf>, WafMode)>,
+    waf: Option<(&Arc<crate::waf::Waf>, Mode)>,
 ) -> Response {
     use crate::grpc::{code, error, forward};
     // Issue #151: gRPC method allow/deny + FileDescriptorSet + Protobuf wire
@@ -840,10 +840,12 @@ async fn grpc(
             .extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some();
+    // Values are judged semantically only with the WAF's semantic rules on.
+    let semantic = waf.is_some_and(|(w, _)| w.semantic);
     let mut waf_values: Vec<(String, String)> = Vec::new();
     if let Some(grpc_guard) = site.api.as_ref().and_then(|a| a.grpc.as_ref()) {
         let req_path = req.uri().path().to_string();
-        let block = grpc_guard.config.enforce == crate::api::ApiEnforce::Block;
+        let block = grpc_guard.config.mode == crate::api::Mode::Block;
         let path_or_enc_err: Result<Option<String>, crate::api::GrpcRefusal> =
             match grpc_guard.inspect_path(&req_path) {
                 Err(refusal) => Err(refusal),
@@ -1035,37 +1037,36 @@ async fn grpc(
                                 rem = &rem[take..];
                                 if buf.len() == frame_wire {
                                     let frame = buf.split_to(frame_wire).freeze();
-                                    let inspected =
-                                        if waf_takes_values && grpc_guard.config.semantic_inspect {
-                                            grpc_guard
-                                                .extract_single_frame(
-                                                    &req_path,
-                                                    enc.as_deref(),
-                                                    (compressed, &frame[5..]),
-                                                    &mut frames_inspected,
-                                                    &mut fields_decoded,
-                                                )
-                                                .map(|report| {
-                                                    waf_values.extend(
-                                                        report
-                                                            .values
-                                                            .into_iter()
-                                                            .map(|v| (v.name, v.value)),
-                                                    );
-                                                    None
-                                                })
-                                        } else {
-                                            grpc_guard
-                                                .inspect_single_frame(
-                                                    &req_path,
-                                                    enc.as_deref(),
-                                                    compressed,
-                                                    &frame[5..],
-                                                    &mut frames_inspected,
-                                                    &mut fields_decoded,
-                                                )
-                                                .map(|(_, notice)| notice)
-                                        };
+                                    let inspected = if waf_takes_values || !semantic {
+                                        grpc_guard
+                                            .extract_single_frame(
+                                                &req_path,
+                                                enc.as_deref(),
+                                                (compressed, &frame[5..]),
+                                                &mut frames_inspected,
+                                                &mut fields_decoded,
+                                            )
+                                            .map(|report| {
+                                                waf_values.extend(
+                                                    report
+                                                        .values
+                                                        .into_iter()
+                                                        .map(|v| (v.name, v.value)),
+                                                );
+                                                None
+                                            })
+                                    } else {
+                                        grpc_guard
+                                            .inspect_single_frame(
+                                                &req_path,
+                                                enc.as_deref(),
+                                                compressed,
+                                                &frame[5..],
+                                                &mut frames_inspected,
+                                                &mut fields_decoded,
+                                            )
+                                            .map(|(_, notice)| notice)
+                                    };
                                     let (refusal, notice) = match inspected {
                                         Ok(notice) => (notice, true),
                                         Err(refusal) => (Some(refusal), false),
@@ -2071,7 +2072,7 @@ async fn handle_inner(
     }
     let waf = app.waf();
     let mode = if ctx.skip_waf {
-        WafMode::Off
+        Mode::Off
     } else {
         site.waf_mode(waf.as_ref().map(|w| w.mode))
     };
@@ -2080,7 +2081,7 @@ async fn handle_inner(
             .extensions_mut()
             .remove::<crate::edge_guard::WafBodyPending>()
             .is_some()
-            && let (Some(waf), true) = (&waf, mode != WafMode::Off)
+            && let (Some(waf), true) = (&waf, mode != Mode::Off)
         {
             crate::edge_guard::ensure_request_id(&mut ctx);
             let (parts, body) = req.into_parts();
@@ -2116,7 +2117,7 @@ async fn handle_inner(
         let host = ctx.host.clone();
         // The WAF's body phase the edge guard left pending runs in `grpc`,
         // after the gRPC guard has read the first frames (`GRPC_FIELDS`).
-        let waf = waf.as_ref().filter(|_| mode != WafMode::Off);
+        let waf = waf.as_ref().filter(|_| mode != Mode::Off);
         return Box::pin(grpc(
             &app,
             &site,
@@ -2154,7 +2155,7 @@ async fn handle_inner(
             .extensions_mut()
             .remove::<crate::edge_guard::WafBodyPending>()
             .is_some()
-            && let (Some(waf), true) = (&waf, mode != WafMode::Off)
+            && let (Some(waf), true) = (&waf, mode != Mode::Off)
         {
             let (parts, body) = req.into_parts();
             if let Some((tag, denial)) =
@@ -2167,9 +2168,9 @@ async fn handle_inner(
             req = Request::from_parts(parts, body);
         }
         let inspect = inspection.as_ref().and_then(|i| i.websocket).map(|rules| {
-            let waf = app.waf().filter(|w| {
-                rules.waf && !ctx.skip_waf && site.waf_mode(Some(w.mode)) != WafMode::Off
-            });
+            let waf = app
+                .waf()
+                .filter(|w| rules.waf && !ctx.skip_waf && site.waf_mode(Some(w.mode)) != Mode::Off);
             let mode = site.waf_mode(waf.as_ref().map(|w| w.mode));
             MessageInspection { rules, waf, mode }
         });
@@ -2279,12 +2280,12 @@ async fn handle_inner(
     let mut _mem_permit: Option<crate::bulkhead::MemoryPermit> = None;
     let mut _waf_decoded_permit: Option<crate::bulkhead::MemoryPermit> = None;
     let keep_waf_decoded = waf.is_some()
-        && mode != WafMode::Off
+        && mode != Mode::Off
         && inspection.as_ref().is_some_and(|i| i.inspect_responses);
     let api_violations: Vec<crate::api::ContractDeviation>;
     let mut graphql_refusal: Option<crate::api::GraphQlRefusal> = None;
     if has_body
-        && (mode != WafMode::Off
+        && (mode != Mode::Off
             || schema.is_some()
             || antivirus.is_some()
             || api_operation.is_some()
@@ -2566,7 +2567,7 @@ async fn handle_inner(
     }
     if let (Some(gql), Some(refusal)) = (graphql_guard, graphql_refusal) {
         crate::edge_guard::ensure_request_id(&mut ctx);
-        let block = gql.config.enforce == crate::api::ApiEnforce::Block;
+        let block = gql.config.mode == crate::api::Mode::Block;
         let detail = match &refusal.operation {
             Some(op) => format!("op={op} {}", refusal.message),
             None => refusal.message.clone(),
@@ -2590,17 +2591,14 @@ async fn handle_inner(
     }
     let mut first_blocking_api_violation: Option<crate::api::ContractDeviation> = None;
     for violation in api_violations {
-        let action = site
-            .api
-            .as_ref()
-            .map_or(crate::api::PolicyAction::Detect, |a| {
-                a.config.action_for(violation.kind)
-            });
-        if action == crate::api::PolicyAction::Ignore {
+        let action = site.api.as_ref().map_or(crate::api::Mode::Detect, |a| {
+            a.config.action_for(violation.kind)
+        });
+        if action == crate::api::Mode::Off {
             continue;
         }
         crate::edge_guard::ensure_request_id(&mut ctx);
-        let block = action == crate::api::PolicyAction::Block;
+        let block = action == crate::api::Mode::Block;
         let source = if violation.signal == "bola_suspect" {
             "api_bola"
         } else {
@@ -2691,7 +2689,7 @@ async fn handle_inner(
     };
 
     let inspect_responses = waf.is_some()
-        && mode != WafMode::Off
+        && mode != Mode::Off
         && inspection.as_ref().is_some_and(|i| i.inspect_responses);
     let api_inspect_responses = api_wants_response_inspection(&site, api_matched.as_ref());
     // Preserve client `parts.headers` whenever API security is enabled so BOLA
@@ -3267,7 +3265,7 @@ async fn body_phase(
     app: &Arc<App>,
     ctx: &crate::security::RequestContext,
     waf: &Arc<crate::waf::Waf>,
-    mode: WafMode,
+    mode: Mode,
     parts: &wafi_http_types::request::Parts,
     peer: SocketAddr,
     (bytes, values): (&[u8], Option<&crate::waf::ProtocolValues>),
@@ -3372,7 +3370,7 @@ struct BodyChecks<'a> {
     peer: SocketAddr,
     ip: std::net::IpAddr,
     waf: Option<&'a Arc<crate::waf::Waf>>,
-    mode: WafMode,
+    mode: Mode,
     inspection: &'a Option<Arc<crate::security::policy::SitePolicy>>,
     schema: Option<&'a crate::security::policy::SchemaCheck>,
     content_type: Option<&'a str>,
@@ -3453,7 +3451,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
             // guard left it pending.
             BodyCheck::Waf => {
                 c.waf.is_some()
-                    && c.mode != WafMode::Off
+                    && c.mode != Mode::Off
                     && (c.body_read
                         || c.parts
                             .extensions
@@ -3702,7 +3700,7 @@ fn graphql_denial(denial: &crate::security::Denial) -> Response {
     response
 }
 
-fn waf_busy(app: &App, mode: WafMode) -> Option<(String, crate::security::Denial)> {
+fn waf_busy(app: &App, mode: Mode) -> Option<(String, crate::security::Denial)> {
     app.metrics
         .bulkhead_rejected
         .with_label_values(&["waf", "waf_pool"])
@@ -3711,7 +3709,7 @@ fn waf_busy(app: &App, mode: WafMode) -> Option<(String, crate::security::Denial
         mode = mode.as_str(),
         "WAF threads busy: a large body was not inspected"
     );
-    (mode == WafMode::Block).then(|| {
+    (mode == Mode::Block).then(|| {
         (
             "waf_busy".to_owned(),
             crate::security::Denial {
@@ -3909,15 +3907,15 @@ async fn inspect_api_response(
     let sensitive_enforcing = api_want_sensitive
         && api.sensitive.as_ref().is_some_and(|s| {
             matches!(
-                s.config.action,
-                crate::api::SensitiveDataAction::Block | crate::api::SensitiveDataAction::Redact
+                s.config.mode,
+                crate::api::SensitiveDataMode::Block | crate::api::SensitiveDataMode::Redact
             )
         });
     let write_only_blocking = api_matched.is_some_and(|m| !m.operation.write_only_paths.is_empty())
         && api
             .config
             .action_for(crate::api::DeviationKind::WriteOnlyDataExposure)
-            == crate::api::PolicyAction::Block;
+            == crate::api::Mode::Block;
     let fail_closed = sensitive_enforcing || write_only_blocking;
 
     let max_api_resp_bytes = api
@@ -4315,10 +4313,10 @@ async fn inspect_api_response(
                 continue;
             }
             let act = api.config.action_for(dev.kind);
-            if act == crate::api::PolicyAction::Ignore {
+            if act == crate::api::Mode::Off {
                 continue;
             }
-            if act == crate::api::PolicyAction::Block {
+            if act == crate::api::Mode::Block {
                 return Err(api_response_fail_closed(
                     app,
                     site,
@@ -4556,7 +4554,7 @@ async fn inspect_api_response(
                 if scan.truncated
                     && sensitive_enforcing
                     && (scan.hits.is_empty()
-                        || scanner.config.action == crate::api::SensitiveDataAction::Redact)
+                        || scanner.config.mode == crate::api::SensitiveDataMode::Redact)
                 {
                     return Err(api_response_fail_closed(
                         app,
@@ -4580,8 +4578,8 @@ async fn inspect_api_response(
 
                 if !scan.hits.is_empty() {
                     let summary_fields = summarize_hits(&scan.hits);
-                    match scanner.config.action {
-                        crate::api::SensitiveDataAction::Block => {
+                    match scanner.config.mode {
+                        crate::api::SensitiveDataMode::Block => {
                             return Err(api_response_fail_closed(
                                 app,
                                 site,
@@ -4602,7 +4600,7 @@ async fn inspect_api_response(
                             )
                             .await);
                         }
-                        crate::api::SensitiveDataAction::Redact => {
+                        crate::api::SensitiveDataMode::Redact => {
                             let Some(redacted) = scan.redacted_body else {
                                 return Err(api_response_fail_closed(
                                     app,
@@ -4669,7 +4667,8 @@ async fn inspect_api_response(
                                 });
                             });
                         }
-                        crate::api::SensitiveDataAction::Log => {
+                        crate::api::SensitiveDataMode::Detect
+                        | crate::api::SensitiveDataMode::Off => {
                             let security = app.security.clone();
                             let site_owned = site.name.clone();
                             let method_owned = req_method.to_string();
@@ -4708,7 +4707,7 @@ async fn inspect_api_response(
 async fn inspect_response(
     app: &App,
     waf: &Arc<crate::waf::Waf>,
-    mode: WafMode,
+    mode: Mode,
     request: (
         &RequestContext,
         &RequestHead<'_>,
@@ -4781,7 +4780,7 @@ async fn inspect_response(
                     request_id = %ctx.request_id,
                     "upstream compressed response could not be decoded for WAF inspection"
                 );
-                if mode == WafMode::Block {
+                if mode == Mode::Block {
                     let status = if matches!(err, crate::coding::CodingError::BudgetExceeded) {
                         StatusCode::SERVICE_UNAVAILABLE.as_u16()
                     } else {
@@ -4860,7 +4859,7 @@ async fn websocket(
     inspect: Option<MessageInspection>,
     site_inspection: Option<Arc<crate::security::policy::SitePolicy>>,
     waf: Option<Arc<crate::waf::Waf>>,
-    mode: WafMode,
+    mode: Mode,
     host: String,
     mut req: Request,
     mut log: Logged,
@@ -4960,7 +4959,7 @@ async fn websocket(
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     let api_matched = req.extensions().get::<crate::api::ApiOperation>().cloned();
     let inspect_responses = waf.is_some()
-        && mode != WafMode::Off
+        && mode != Mode::Off
         && site_inspection
             .as_ref()
             .is_some_and(|i| i.inspect_responses);
@@ -5237,7 +5236,7 @@ struct MessageInspection {
     rules: crate::security::policy::WebSocketInspection,
     /// The WAF, when messages are to be run through it.
     waf: Option<Arc<crate::waf::Waf>>,
-    mode: WafMode,
+    mode: Mode,
 }
 
 /// A client message the site's rules refuse: close code and reason, and the
@@ -5798,7 +5797,7 @@ where
                     continue;
                 };
                 if let Some((code, reason, verdict)) = violation {
-                    let blocking = verdict.is_none() || inspect.mode == WafMode::Block;
+                    let blocking = verdict.is_none() || inspect.mode == Mode::Block;
                     if let Some(verdict) = &verdict {
                         app.metrics
                             .waf
@@ -5900,14 +5899,16 @@ mod tests {
 
     fn message_inspection() -> MessageInspection {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let waf = crate::waf::Waf::load(&crate::waf::WafConfig {
-            mode: WafMode::Block,
-            rules: vec![
-                root.join("deploy/gateway/waf/wafi-engine.conf"),
-                root.join("third_party/coreruleset/crs-setup.conf.example"),
-                root.join("third_party/coreruleset/rules/*.conf"),
-            ],
-        })
+        let waf = crate::waf::Waf::load(
+            &crate::waf::WafConfig {
+                mode: Mode::Block,
+                crs: Some(root.join("third_party/coreruleset")),
+                semantic: false,
+                rules: vec![],
+            },
+            1 << 20,
+            "",
+        )
         .unwrap()
         .unwrap();
         MessageInspection {
@@ -5920,7 +5921,7 @@ mod tests {
                 compression: true,
             },
             waf: Some(Arc::new(waf)),
-            mode: WafMode::Block,
+            mode: Mode::Block,
         }
     }
 
@@ -6479,7 +6480,7 @@ mod ws_relay_tests {
                 compression,
             },
             waf: None,
-            mode: WafMode::Block,
+            mode: Mode::Block,
         }
     }
 
@@ -6668,14 +6669,16 @@ mod ws_relay_tests {
     async fn many_compressed_messages_are_all_echoed() {
         // As the evaluation's wafi-wsi: the WAF (CRS) judges every message.
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let waf = crate::waf::Waf::load(&crate::waf::WafConfig {
-            mode: WafMode::Block,
-            rules: vec![
-                root.join("deploy/gateway/waf/wafi-engine.conf"),
-                root.join("third_party/coreruleset/crs-setup.conf.example"),
-                root.join("third_party/coreruleset/rules/*.conf"),
-            ],
-        })
+        let waf = crate::waf::Waf::load(
+            &crate::waf::WafConfig {
+                mode: Mode::Block,
+                crs: Some(root.join("third_party/coreruleset")),
+                semantic: false,
+                rules: vec![],
+            },
+            1 << 20,
+            "",
+        )
         .unwrap()
         .unwrap();
         let mut inspect = inspection(true);
@@ -6802,14 +6805,16 @@ mod ws_relay_tests {
         static CRS: std::sync::OnceLock<Arc<crate::waf::Waf>> = std::sync::OnceLock::new();
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         Arc::clone(CRS.get_or_init(|| {
-            let waf = crate::waf::Waf::load(&crate::waf::WafConfig {
-                mode: WafMode::Block,
-                rules: vec![
-                    root.join("deploy/gateway/waf/wafi-engine.conf"),
-                    root.join("third_party/coreruleset/crs-setup.conf.example"),
-                    root.join("third_party/coreruleset/rules/*.conf"),
-                ],
-            })
+            let waf = crate::waf::Waf::load(
+                &crate::waf::WafConfig {
+                    mode: Mode::Block,
+                    crs: Some(root.join("third_party/coreruleset")),
+                    semantic: false,
+                    rules: vec![],
+                },
+                1 << 20,
+                "",
+            )
             .unwrap()
             .unwrap();
             Arc::new(waf)
@@ -7076,7 +7081,7 @@ mod ws_relay_tests {
                 binary: crate::security::policy::BinaryMessages::Waf,
                 compression: false,
             },
-            mode: WafMode::Block,
+            mode: Mode::Block,
             waf: None,
         };
         // Tiny client duplex buffer (128 B): upstream floods a 4 KiB frame so

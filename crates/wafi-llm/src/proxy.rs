@@ -14,12 +14,12 @@ use wafi_common::future::StreamExt;
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_core::App;
-use wafi_core::ext::Principal;
 use wafi_core::edge_guard::{WafDetected, context, denial_error, http_version, waf_verdict};
+use wafi_core::ext::Principal;
 use wafi_core::reqlog::RequestRecord;
 use wafi_core::security::Denial;
 use wafi_core::security::audit::SecurityEvent;
-use wafi_core::waf::{PendingHead, RequestHead, WafMode};
+use wafi_core::waf::{Mode, PendingHead, RequestHead};
 use wafi_http::Body;
 use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, State};
 use wafi_http_types::{HeaderValue, StatusCode, header};
@@ -396,8 +396,8 @@ pub async fn completions(
     let waf = app.waf();
     let mode = site
         .as_ref()
-        .map_or(WafMode::Off, |s| s.waf_mode(waf.as_ref().map(|w| w.mode)));
-    if let (Some(waf), true) = (waf, mode != WafMode::Off && !ctx.skip_waf) {
+        .map_or(Mode::Off, |s| s.waf_mode(waf.as_ref().map(|w| w.mode)));
+    if let (Some(waf), true) = (waf, mode != Mode::Off && !ctx.skip_waf) {
         let head = RequestHead {
             method: &method,
             uri: &uri,
@@ -419,7 +419,7 @@ pub async fn completions(
             // The compute pool had no room for a large prompt: refused in
             // block mode (it cannot go on uninspected), let through in
             // detect mode.
-            Err(wafi_core::compute::Busy(_)) if mode == WafMode::Block => {
+            Err(wafi_core::compute::Busy(_)) if mode == Mode::Block => {
                 return reject(
                     fin,
                     StatusCode::SERVICE_UNAVAILABLE,

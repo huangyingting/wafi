@@ -433,7 +433,7 @@ does as well.
 
 ### Scheduler adapters
 
-`crates/wafi-core/src/inspect.rs` implements wafi-inspect's integration
+`crates/wafi-core/src/inspect_runtime.rs` implements wafi-inspect's integration
 traits on wafi-runtime. wafi-core is the one crate that depends on both, so
 wafi-inspect stays free of the gateway:
 

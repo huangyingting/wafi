@@ -5,7 +5,7 @@
 //! - Reports exact normalized JSONPath field paths (e.g. `$.data[*].id_card`,
 //!   `$.user.email`) so findings merge into the site's API `Inventory` and
 //!   OpenAPI export (`x-wafi-sensitive-data`).
-//! - Supports `log` (audit only), `redact` (JSON-preserving value redaction),
+//! - Supports `log` (audit only),/// `off`, `detect` (default), `redact` or `block`.(JSON-preserving value redaction),
 //!   and `block` (502 Bad Gateway + audit).
 //! - Tracks per-operation JSON array record counts with an online EWMA /
 //!   variance baseline to detect **Excessive Data Exposure** (`api:excessive_data`).
@@ -34,20 +34,24 @@ const MAX_PATH_SEGMENT_CHARS: usize = 64;
 /// Maximum total byte length of a normalized JSONPath stored in hits/inventory.
 const MAX_PATH_BYTES: usize = 256;
 
-/// Action taken when sensitive data is found in a JSON API response.
+/// What finding sensitive data in a JSON API response does
+/// (`[sites.api.sensitive_data] mode`): the protections' `off | detect |
+/// block`, and/// `off`, `detect` (default), `redact` or `block`.(masked in the response).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum SensitiveDataAction {
+pub enum SensitiveDataMode {
+    Off,
     #[default]
-    Log,
+    Detect,
     Redact,
     Block,
 }
 
-impl SensitiveDataAction {
+impl SensitiveDataMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Log => "log",
+            Self::Off => "off",
+            Self::Detect => "detect",
             Self::Redact => "redact",
             Self::Block => "block",
         }
@@ -68,9 +72,9 @@ pub struct SensitiveDataConfig {
     /// explicit detector names such as `"cn_resident_id"`, `"credit_card"`).
     #[serde(default = "default_detectors")]
     pub detectors: Vec<String>,
-    /// Enforcement action (`log` | `redact` | `block`, default `log`).
+    /// `off`, `detect` (default), `redact` or `block`.| `redact` | `block`, default `log`).
     #[serde(default)]
-    pub action: SensitiveDataAction,
+    pub mode: SensitiveDataMode,
     /// Enable per-operation JSON record-count EWMA baseline for Excessive Data
     /// Exposure (`api:excessive_data`, default `true`).
     #[serde(default = "default_true")]
@@ -96,7 +100,7 @@ impl Default for SensitiveDataConfig {
             sample: default_sample(),
             max_bytes: default_max_bytes(),
             detectors: default_detectors(),
-            action: SensitiveDataAction::Log,
+            mode: SensitiveDataMode::Detect,
             excessive_data: true,
             excessive_min_samples: default_excessive_min_samples(),
             excessive_sigma: default_excessive_sigma(),
@@ -336,7 +340,7 @@ impl SensitiveDataScanner {
             return self.scan_ndjson_bytes(slice);
         }
 
-        let want_redact = self.config.action == SensitiveDataAction::Redact;
+        let want_redact = self.config.mode == SensitiveDataMode::Redact;
         let nodes_budget = (self.config.max_bytes / 2).max(65_536);
         match self.scan_single_json_doc(slice, want_redact, nodes_budget) {
             Ok(res) => {
@@ -351,7 +355,7 @@ impl SensitiveDataScanner {
     }
 
     fn scan_ndjson_bytes(&self, slice: &[u8]) -> ResponseScanOutcome {
-        let want_redact = self.config.action == SensitiveDataAction::Redact;
+        let want_redact = self.config.mode == SensitiveDataMode::Redact;
         let mut nodes_left = (self.config.max_bytes / 2).max(65_536);
         let mut all_hits: Vec<SensitiveFieldHit> = Vec::new();
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
@@ -547,11 +551,11 @@ impl SensitiveDataScanner {
         if !res.hits.is_empty() {
             self.hits_total
                 .fetch_add(res.hits.len() as u64, Ordering::Relaxed);
-            match self.config.action {
-                SensitiveDataAction::Redact if res.redacted_body.is_some() => {
+            match self.config.mode {
+                SensitiveDataMode::Redact if res.redacted_body.is_some() => {
                     self.redactions_total.fetch_add(1, Ordering::Relaxed);
                 }
-                SensitiveDataAction::Block => {
+                SensitiveDataMode::Block => {
                     self.blocks_total.fetch_add(1, Ordering::Relaxed);
                 }
                 _ => {}
@@ -638,7 +642,7 @@ impl SensitiveDataScanner {
     /// Admin API summary snapshot.
     pub fn summary(&self) -> Value {
         json!({
-            "action": self.config.action.as_str(),
+            "action": self.config.mode.as_str(),
             "sample": self.config.sample,
             "max_bytes": self.config.max_bytes,
             "detectors": self.detectors.len(),

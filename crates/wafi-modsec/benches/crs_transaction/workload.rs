@@ -1,5 +1,5 @@
 //! Full OWASP CRS, one transaction per request, as the gateway runs it: the
-//! rules the gateway loads (deploy/gateway/waf with third_party/coreruleset),
+//! rules the gateway loads (crates/wafi-core/waf with third_party/coreruleset),
 //! blocking mode, and the four requests of scripts/profile (a GET with a
 //! query and browser headers, a 1.8 KB JSON POST, a form POST and a blocked
 //! SQL injection), then the WAF head-to-head fixtures
@@ -195,9 +195,10 @@ pub fn load() -> ModSecurity {
     let repo = repo().canonicalize().expect("the repository");
     let r = repo.display();
     let directives = format!(
-        "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+        "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
+         SecRequestBodyLimit 1048576\n\
          Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-         Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+         Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
          {TUNING}\n\
          Include \"{r}/third_party/coreruleset/rules/*.conf\"\n"
     );

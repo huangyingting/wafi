@@ -381,7 +381,7 @@ fn semantic_phase_operators_detect_and_capture_constructs() {
     );
 
     // Canonical shipped ruleset must compile cleanly (#160).
-    let canonical = include_str!("../../../scripts/bench/eval/semantic-rules.conf");
+    let canonical = include_str!("../../wafi-core/waf/semantic.conf");
     assert!(ModSecurity::from_string(canonical).is_ok());
 
     // The canonical ruleset denies on a finding, and logs and scores an
@@ -549,7 +549,7 @@ fn protocol_values_are_rule_targets() {
 /// once.
 #[test]
 fn canonical_semantic_rules_inspect_protocol_values() {
-    let canonical = include_str!("../../../scripts/bench/eval/semantic-rules.conf");
+    let canonical = include_str!("../../wafi-core/waf/semantic.conf");
     let sqli = "1' UNION SELECT password FROM users--";
     for name in ["GQL_ARG:users.q", "GQL_VAR:q", "GRPC_FIELD:1"] {
         let matched = run_with_values(canonical, "application/graphql", "{ a }", &[(name, sqli)]);
@@ -584,7 +584,7 @@ fn canonical_semantic_rules_inspect_protocol_values() {
     assert!(run_with_values(canonical, "application/graphql", "{ a }", &benign).is_empty());
 
     // A JSON body read by the JSON processor (the forced processor, as
-    // wafi-engine.conf / CRS set it): its variables are ARGS, so
+    // engine.conf / CRS set it): its variables are ARGS, so
     // GQL_VARS is not inspected again (the value only GQL_VARS holds here
     // shows it); GQL_ARGS still is.
     let json = format!(

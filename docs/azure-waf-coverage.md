@@ -38,7 +38,7 @@ this repository ships (`third_party/coreruleset`, 4.32), and writes
   tests at the strictest setting (docs/proxy-comparison.md).
 - **Azure-only, with WaFi equivalents**: 200002 (failed to parse the body),
   200003 (multipart strict validation), 200004 (unmatched boundary): the
-  same ids in `deploy/gateway/waf/wafi-engine.conf`
+  same ids in `crates/wafi-core/waf/engine.conf`
   ([waf-request-bodies.md](waf-request-bodies.md)).
 - **Azure-only, Microsoft's own** (logic not published): DRS 2.1's
   MS-ThreatIntel groups: 5 web-shell rules (99005002–99005006: China

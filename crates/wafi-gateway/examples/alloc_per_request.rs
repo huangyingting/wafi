@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use wafi_auth::keys::KeyStore;
 use wafi_core::config::{Config, Site, SiteKind};
 use wafi_core::public_router;
-use wafi_core::waf::{WafConfig, WafMode};
+use wafi_core::waf::{Mode, WafConfig};
 use wafi_gateway::{Settings, build};
 
 struct Counting;
@@ -226,22 +226,19 @@ fn main() {
     let up = upstream();
     let tls = matches!(mode.as_str(), "tls" | "tls-new" | "h2");
     let waf = (mode != "plain" && !tls).then(|| WafConfig {
-        mode: WafMode::Block,
-        rules: vec![
-            repo("deploy/gateway/waf/wafi-engine.conf"),
-            repo("third_party/coreruleset/crs-setup.conf.example"),
-            repo("deploy/gateway/waf/wafi-before-crs.conf"),
-            repo("third_party/coreruleset/rules/*.conf"),
-        ],
+        mode: Mode::Block,
+        crs: Some(repo("third_party/coreruleset")),
+        semantic: false,
+        rules: vec![],
     });
     let site = |host: &str| Site {
         hosts: vec![host.into()],
         kind: SiteKind::proxy(),
         upstreams: vec![format!("http://127.0.0.1:{up}")],
         waf: Some(if mode == "plain" || tls {
-            WafMode::Off
+            Mode::Off
         } else {
-            WafMode::Block
+            Mode::Block
         }),
         ..Default::default()
     };

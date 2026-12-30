@@ -72,7 +72,8 @@ auth_lockout = {{ max_failures = {lockout_after}, window_secs = 60, block_secs =
 
 [waf]
 mode = "block"
-rules = ["{engine}", "{setup}", "{before}", "{rules}"]
+crs = "{crs}"
+semantic = false
 
 [security]
 policy_file = "{dir}/policy.toml"
@@ -80,10 +81,7 @@ audit_log = "{dir}/audit.jsonl"
 
 {sites}
 "#,
-            engine = repo("deploy/gateway/waf/wafi-engine.conf").display(),
-            setup = repo("third_party/coreruleset/crs-setup.conf.example").display(),
-            before = repo("deploy/gateway/waf/wafi-before-crs.conf").display(),
-            rules = repo("third_party/coreruleset/rules/*.conf").display(),
+            crs = repo("third_party/coreruleset").display(),
             dir = dir.display(),
             sites = sites.replace("{up}", &up.to_string()),
             lockout_after = lockout_after,

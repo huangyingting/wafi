@@ -439,6 +439,20 @@ pub fn response_directives(policy: &super::policy::Policy) -> String {
     )
 }
 
+/// Everything the gateway adds to the WAF's rules from its configuration
+/// and policy: the CRS tuning ([`generate`]), response inspection
+/// ([`response_directives`]) and the virtual patches' SecLang.
+pub fn render(
+    config: &Config,
+    policy: &super::policy::Policy,
+    patches: &str,
+) -> anyhow::Result<String> {
+    let mut out = generate(config, &policy.waf)?;
+    out.push_str(&response_directives(policy));
+    out.push_str(patches);
+    Ok(out)
+}
+
 /// SecLang implementing `tuning` for the sites in `config`.
 pub fn generate(config: &Config, tuning: &WafTuning) -> anyhow::Result<String> {
     Ok(units(config, tuning)?.render())
@@ -504,7 +518,7 @@ fn units(config: &Config, tuning: &WafTuning) -> anyhow::Result<Gen> {
 mod tests {
     use super::*;
     use crate::config::Site;
-    use crate::waf::{RequestHead, Waf, WafConfig, WafMode};
+    use crate::waf::{Mode, RequestHead, Waf, WafConfig};
     use std::path::PathBuf;
     use wafi_http_types::HeaderMap;
 
@@ -533,16 +547,14 @@ mod tests {
 
     fn waf_with(text: &str) -> Waf {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        Waf::load_with(
+        Waf::load(
             &WafConfig {
-                mode: WafMode::Block,
-                rules: vec![
-                    root.join("deploy/gateway/waf/wafi-engine.conf"),
-                    root.join("third_party/coreruleset/crs-setup.conf.example"),
-                    root.join("deploy/gateway/waf/wafi-before-crs.conf"),
-                    root.join("third_party/coreruleset/rules/*.conf"),
-                ],
+                mode: Mode::Block,
+                crs: Some(root.join("third_party/coreruleset")),
+                semantic: false,
+                rules: vec![],
             },
+            1 << 20,
             text,
         )
         .unwrap()

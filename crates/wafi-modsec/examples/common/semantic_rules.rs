@@ -13,7 +13,7 @@ pub fn raw_body_doc_langs() -> LanguageSet {
 }
 
 fn parse_raw_body_doc_langs() -> LanguageSet {
-    const RULES: &str = include_str!("../../../../scripts/bench/eval/semantic-rules.conf");
+    const RULES: &str = include_str!("../../../wafi-core/waf/semantic.conf");
     let rule = RULES
         .split("SecRule ")
         .find(|r| r.starts_with("REQUEST_BODY "))

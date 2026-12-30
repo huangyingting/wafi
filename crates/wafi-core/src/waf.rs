@@ -1,5 +1,7 @@
-//! Embedded web application firewall: OWASP CRS rules evaluated by
-//! wafi-modsec (our copy of zentinel-modsec), a pure-Rust ModSecurity engine.
+//! The web application firewall: wafi-modsec (a ModSecurity v3 engine)
+//! running the gateway's built-in engine settings, the OWASP CRS and the
+//! semantic engine's rules (`@detectSemantic`), each switched in `[waf]`,
+//! plus any rule files of the operator's.
 //!
 //! Evaluation happens in two places:
 //! * request line and headers, before authentication (CRS early blocking),
@@ -20,34 +22,57 @@ use serde::Deserialize;
 use wafi_http_types::HeaderMap;
 use wafi_modsec::ModSecurity;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WafMode {
-    Off,
-    /// Evaluate and record, never block.
-    #[default]
-    Detect,
-    Block,
+pub use crate::mode::Mode;
+
+/// `[waf]`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WafConfig {
+    /// `off`, `detect` (default) or `block`; sites may override it.
+    #[serde(default)]
+    pub mode: Mode,
+    /// The OWASP CRS directory: `crs-setup.conf.example` and `rules/*.conf`
+    /// (the packages install it at /usr/share/wafi/coreruleset; `wafi-gateway
+    /// crs-update` replaces it). Absent: no CRS.
+    #[serde(default)]
+    pub crs: Option<PathBuf>,
+    /// The semantic engine's rules (built in: `waf/semantic.conf`), on by
+    /// default.
+    #[serde(default = "yes")]
+    pub semantic: bool,
+    /// More rule files, loaded after the others (glob patterns allowed).
+    #[serde(default)]
+    pub rules: Vec<PathBuf>,
 }
 
-impl WafMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            WafMode::Off => "off",
-            WafMode::Detect => "detect",
-            WafMode::Block => "block",
+fn yes() -> bool {
+    true
+}
+
+impl WafConfig {
+    /// `mode` with nothing else: the built-in engine settings only, for
+    /// tests that load their own `rules`.
+    pub fn bare(mode: Mode, rules: Vec<PathBuf>) -> Self {
+        Self {
+            mode,
+            crs: None,
+            semantic: false,
+            rules,
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WafConfig {
-    #[serde(default)]
-    pub mode: WafMode,
-    /// Rule files in load order (glob patterns allowed), e.g. engine
-    /// settings, crs-setup.conf, WaFi tuning, CRS rules.
-    pub rules: Vec<PathBuf>,
+/// The built-in rule files (crates/wafi-core/waf/).
+pub mod builtin {
+    /// Engine settings: body access and processors, and the body-error
+    /// rules of modsecurity.conf-recommended (200002-200016).
+    pub const ENGINE: &str = include_str!("../waf/engine.conf");
+    /// CRS settings for the LLM API (methods, content types, completion
+    /// bodies), between crs-setup.conf and the CRS rules; proxy sites get
+    /// CRS's own defaults back from the tuning.
+    pub const CRS_LLM: &str = include_str!("../waf/crs-llm.conf");
+    /// The semantic engine's rules (210001-210007).
+    pub const SEMANTIC: &str = include_str!("../waf/semantic.conf");
 }
 
 /// A request the rules would reject.
@@ -73,7 +98,10 @@ pub fn matched_variable(data: &str) -> Option<String> {
 
 pub struct Waf {
     engine: ModSecurity,
-    pub mode: WafMode,
+    pub mode: Mode,
+    /// Whether the semantic rules are loaded: the API guards judge streamed
+    /// values with them only then.
+    pub semantic: bool,
     /// The engine preset of each host the tuning names, lowercase (`None`:
     /// the host runs none).
     presets: HashMap<String, Option<u16>>,
@@ -162,70 +190,38 @@ pub struct RequestHead<'a> {
 /// Real detections are CRS rules 911100–944999 (requests) and 950100–956999
 /// (responses) whose last three digits are at least 100; lower suffixes are
 /// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping. The
-/// request-body checks of wafi-engine.conf (200002–200016, the ids of
-/// modsecurity.conf-recommended) are detections too.
+/// request-body checks of engine.conf (200002–200016, the ids of
+/// modsecurity.conf-recommended) and the semantic rules' verdicts
+/// (210004/210005: a finding; their inspection rules 210001–210003 also log
+/// incomplete inspections, which are not detections) are detections too.
 fn attack_rule(id: &str) -> bool {
     id.parse::<u32>().is_ok_and(|n| {
         (((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100)
             || (200_002..=200_016).contains(&n)
+            || (210_004..=210_005).contains(&n)
     })
 }
 
-/// The index of the rules entry that loads CRS's initialization
-/// (REQUEST-901-INITIALIZATION.conf, named or matched by a glob); the last
-/// entry when none does. Site tuning goes before it: a rule file after the
-/// CRS (custom rules, the semantic rules) once moved the tuning behind the
-/// CRS rules, too late for them; the proxy defaults that widen
-/// wafi-before-crs.conf's JSON-only content types then came after CRS 920420
-/// had refused every form POST.
-fn crs_entry(rules: &[PathBuf]) -> usize {
-    const INIT: &str = "REQUEST-901-INITIALIZATION.conf";
-    rules
-        .iter()
-        .position(|path| {
-            let Some(text) = path.to_str() else {
-                return false;
-            };
-            if path.file_name().is_some_and(|name| name == INIT) {
-                return true;
-            }
-            text.contains(['*', '?', '['])
-                && wafi_common::glob::glob(text).is_ok_and(|paths| {
-                    paths
-                        .iter()
-                        .any(|p| p.file_name().is_some_and(|n| n == INIT))
-                })
-        })
-        .unwrap_or(rules.len().saturating_sub(1))
-}
-
 impl Waf {
-    pub fn load(config: &WafConfig) -> anyhow::Result<Option<Self>> {
-        Self::load_with(config, "")
-    }
-
-    /// Load the rules with `tuning` (generated SecLang) inserted before the
-    /// CRS rule files (the entry holding REQUEST-901-INITIALIZATION.conf,
-    /// where crs-setup's settings are read; the last entry when none does),
-    /// so that rule files listed after the CRS do not move it past CRS's
-    /// initialization.
+    /// Load the rules, in this order: the built-in engine settings, the
+    /// request body limit (`body_limit`: the largest a site accepts), the
+    /// CRS's setup, the built-in CRS settings for the LLM API, `tuning`
+    /// (generated SecLang: the policy's CRS tuning, response inspection,
+    /// virtual patches), the CRS rules with the semantic rules before its
+    /// blocking evaluation (REQUEST-949, so their anomaly score counts in
+    /// it), then the operator's `rules`. Without the CRS, the semantic rules
+    /// come after the tuning.
     /// The hosts of the tuning's presets are read from its comments
     /// (`waf_tuning::PRESET_MAP`).
-    pub fn load_with(config: &WafConfig, tuning: &str) -> anyhow::Result<Option<Self>> {
-        if config.mode == WafMode::Off {
+    pub fn load(
+        config: &WafConfig,
+        body_limit: usize,
+        tuning: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        if config.mode == Mode::Off {
             return Ok(None);
         }
-        let mut directives = String::new();
-        let crs = crs_entry(&config.rules);
-        for (i, path) in config.rules.iter().enumerate() {
-            if i == crs {
-                directives.push_str(tuning);
-                directives.push('\n');
-            }
-            let text = path.to_str().context("rule paths must be UTF-8")?;
-            anyhow::ensure!(!text.contains('"'), "rule path contains a quote");
-            directives.push_str(&format!("Include \"{text}\"\n"));
-        }
+        let directives = Self::directives(config, body_limit, tuning)?;
         let engine = ModSecurity::from_string(&directives)
             .map_err(|e| anyhow::anyhow!("loading WAF rules: {e}"))?;
         // The rules were prepared on several threads; what they freed stays
@@ -280,11 +276,72 @@ impl Waf {
         let waf = Self {
             engine,
             mode: config.mode,
+            semantic: config.semantic,
             presets,
             other_preset,
         };
         waf.warm_up();
         Ok(Some(waf))
+    }
+
+    /// The SecLang [`load`](Self::load) loads.
+    pub fn directives(
+        config: &WafConfig,
+        body_limit: usize,
+        tuning: &str,
+    ) -> anyhow::Result<String> {
+        fn include(out: &mut String, path: &std::path::Path) -> anyhow::Result<()> {
+            let text = path.to_str().context("rule paths must be UTF-8")?;
+            anyhow::ensure!(!text.contains('"'), "rule path contains a quote");
+            out.push_str(&format!("Include \"{text}\"\n"));
+            Ok(())
+        }
+        let mut out = String::new();
+        out.push_str(builtin::ENGINE);
+        out.push_str(&format!("\nSecRequestBodyLimit {body_limit}\n"));
+        let crs_rules = match &config.crs {
+            Some(dir) => {
+                let pattern = dir.join("rules/*.conf");
+                let pattern = pattern.to_str().context("rule paths must be UTF-8")?;
+                let mut files = wafi_common::glob::glob(pattern)
+                    .with_context(|| format!("listing {pattern}"))?;
+                files.sort();
+                anyhow::ensure!(
+                    files.iter().any(|f| f
+                        .file_name()
+                        .is_some_and(|n| n == "REQUEST-901-INITIALIZATION.conf")),
+                    "{} is not an OWASP CRS directory (no rules/REQUEST-901-INITIALIZATION.conf)",
+                    dir.display()
+                );
+                include(&mut out, &dir.join("crs-setup.conf.example"))?;
+                out.push_str(builtin::CRS_LLM);
+                out.push('\n');
+                Some(files)
+            }
+            None => None,
+        };
+        out.push_str(tuning);
+        out.push('\n');
+        let mut semantic = config.semantic.then_some(builtin::SEMANTIC);
+        for file in crs_rules.iter().flatten() {
+            let blocking = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("REQUEST-949"));
+            if blocking && let Some(text) = semantic.take() {
+                out.push_str(text);
+                out.push('\n');
+            }
+            include(&mut out, file)?;
+        }
+        if let Some(text) = semantic {
+            out.push_str(text);
+            out.push('\n');
+        }
+        for path in &config.rules {
+            include(&mut out, path)?;
+        }
+        Ok(out)
     }
 
     /// Exercise the rule set once so lazily compiled patterns are ready
@@ -766,24 +823,25 @@ mod tests {
 
     pub fn test_waf() -> Waf {
         let root = repo_root();
-        Waf::load(&WafConfig {
-            mode: WafMode::Block,
-            rules: vec![
-                root.join("deploy/gateway/waf/wafi-engine.conf"),
-                root.join("third_party/coreruleset/crs-setup.conf.example"),
-                root.join("deploy/gateway/waf/wafi-before-crs.conf"),
-                root.join("third_party/coreruleset/rules/*.conf"),
-            ],
-        })
+        Waf::load(
+            &WafConfig {
+                mode: Mode::Block,
+                crs: Some(root.join("third_party/coreruleset")),
+                semantic: false,
+                rules: vec![],
+            },
+            1 << 20,
+            "",
+        )
         .unwrap()
         .unwrap()
     }
 
-    /// Rule files listed after the CRS (custom rules, the semantic rules)
-    /// leave the tuning where it belongs, before CRS's initialization. The
-    /// gateway's tuning widens wafi-before-crs.conf's API defaults (JSON
-    /// only) for proxied sites; behind the CRS it came too late for CRS
-    /// 920420's content type policy, and every form POST was refused.
+    /// The operator's rule files come after the CRS and leave the tuning
+    /// where it belongs, before CRS's initialization. The gateway's tuning
+    /// widens crs-llm.conf's API defaults (JSON only) for proxied sites;
+    /// behind the CRS it came too late for CRS 920420's content type
+    /// policy, and every form POST was refused.
     #[test]
     fn rule_files_after_the_crs_keep_the_tuning_before_it() {
         let root = repo_root();
@@ -794,19 +852,22 @@ mod tests {
         )
         .unwrap();
         let config = WafConfig {
-            mode: WafMode::Block,
-            rules: vec![
-                root.join("deploy/gateway/waf/wafi-engine.conf"),
-                root.join("third_party/coreruleset/crs-setup.conf.example"),
-                root.join("deploy/gateway/waf/wafi-before-crs.conf"),
-                root.join("third_party/coreruleset/rules/*.conf"),
-                extra.path().to_path_buf(),
-            ],
+            mode: Mode::Block,
+            crs: Some(root.join("third_party/coreruleset")),
+            semantic: true,
+            rules: vec![extra.path().to_path_buf()],
         };
-        assert_eq!(crs_entry(&config.rules), 3);
+        let directives = Waf::directives(&config, 1 << 20, "# tuning\n").unwrap();
+        let at = |needle: &str| directives.find(needle).unwrap();
+        assert!(at("crs-setup.conf.example") < at("# tuning"));
+        assert!(at("# tuning") < at("REQUEST-901-INITIALIZATION.conf"));
+        // The semantic rules count in the CRS's blocking evaluation.
+        assert!(at("id:210005") < at("REQUEST-949-BLOCKING-EVALUATION.conf"));
+        assert!(at("REQUEST-949-BLOCKING-EVALUATION.conf") < at("after-crs"));
+        assert!(directives.contains("SecRequestBodyLimit 1048576"));
         let tuning = "SecAction \"id:9000100,phase:1,pass,nolog,t:none,\
             setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |application/json|'\"\n";
-        let tuned = Waf::load_with(&config, tuning).unwrap().unwrap();
+        let tuned = Waf::load(&config, 1 << 20, tuning).unwrap().unwrap();
         let headers = headers(&[
             ("content-type", "application/x-www-form-urlencoded"),
             ("content-length", "25"),
@@ -816,9 +877,6 @@ mod tests {
             b"username=alice&remember=1",
         );
         assert!(verdict.is_none(), "{verdict:?}");
-        // No entry holds the CRS: the last one, as before.
-        assert_eq!(crs_entry(&config.rules[..3]), 2);
-        assert_eq!(crs_entry(&[]), 0);
     }
 
     /// Per-site tuning is an engine preset, chosen by the request's host:
@@ -832,13 +890,10 @@ mod tests {
     fn site_tuning_keeps_crs_initialization_prepared() {
         let root = repo_root();
         let config = WafConfig {
-            mode: WafMode::Block,
-            rules: vec![
-                root.join("deploy/gateway/waf/wafi-engine.conf"),
-                root.join("third_party/coreruleset/crs-setup.conf.example"),
-                root.join("deploy/gateway/waf/wafi-before-crs.conf"),
-                root.join("third_party/coreruleset/rules/*.conf"),
-            ],
+            mode: Mode::Block,
+            crs: Some(root.join("third_party/coreruleset")),
+            semantic: false,
+            rules: Vec::new(),
         };
         let tuning = "SecAction \"id:9000100,phase:1,pass,nolog,t:none,tag:'wafi-preset/put',\
             setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT|'\"\n\
@@ -850,8 +905,8 @@ mod tests {
             ctl:ruleRemoveById=920350\"\n\
             # wafi-preset put host put.example\n\
             # wafi-preset strict other\n";
-        let plain = Waf::load_with(&config, "").unwrap().unwrap();
-        let tuned = Waf::load_with(&config, tuning).unwrap().unwrap();
+        let plain = Waf::load(&config, 1 << 20, "").unwrap().unwrap();
+        let tuned = Waf::load(&config, 1 << 20, tuning).unwrap().unwrap();
         let base = plain.engine.prepared_rule_count();
         assert!(base > 20, "{base}");
         assert_eq!(tuned.engine.prepared_rule_count(), base);
@@ -1137,10 +1192,11 @@ mod tests {
              SecRule ARGS:q \"@contains bad\" \"id:3,phase:2,deny,status:403,msg:'bad'\"\n",
         )
         .unwrap();
-        let waf = Waf::load(&WafConfig {
-            mode: WafMode::Block,
-            rules: vec![rules.to_path_buf()],
-        })
+        let waf = Waf::load(
+            &WafConfig::bare(Mode::Block, vec![rules.to_path_buf()]),
+            1 << 20,
+            "",
+        )
         .unwrap()
         .unwrap();
         std::fs::remove_file(&rules).unwrap();
@@ -1187,10 +1243,11 @@ mod tests {
              SecRule RESPONSE_BODY \"@contains SECRET_STACK_TRACE\" \"id:951100,phase:4,deny,status:500,severity:'CRITICAL',msg:'outbound leak'\"\n",
         )
         .unwrap();
-        let waf = Waf::load(&WafConfig {
-            mode: WafMode::Block,
-            rules: vec![rules.to_path_buf()],
-        })
+        let waf = Waf::load(
+            &WafConfig::bare(Mode::Block, vec![rules.to_path_buf()]),
+            1 << 20,
+            "",
+        )
         .unwrap()
         .unwrap();
         std::fs::remove_file(&rules).unwrap();
@@ -1243,10 +1300,11 @@ mod tests {
              SecRule RESPONSE_BODY \"@contains secret\" \"\"\n",
         )
         .unwrap();
-        let waf = Waf::load(&WafConfig {
-            mode: WafMode::Block,
-            rules: vec![rules.to_path_buf()],
-        })
+        let waf = Waf::load(
+            &WafConfig::bare(Mode::Block, vec![rules.to_path_buf()]),
+            1 << 20,
+            "",
+        )
         .unwrap()
         .unwrap();
         std::fs::remove_file(&rules).unwrap();

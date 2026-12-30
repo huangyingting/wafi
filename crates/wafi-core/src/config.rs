@@ -11,7 +11,7 @@ use serde::Deserialize;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
-use crate::waf::WafMode;
+use crate::mode::Mode;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,7 +143,7 @@ pub struct Site {
     #[serde(default)]
     pub routes: Vec<SiteRoute>,
     /// Overrides the global WAF mode for this site.
-    pub waf: Option<WafMode>,
+    pub waf: Option<Mode>,
     /// Overrides the global body limit for this site.
     pub max_body_bytes: Option<usize>,
     /// Static sites: the directory served (and for paths without a more
@@ -161,8 +161,9 @@ pub struct Site {
     /// Proxy sites: probe every upstream; failing ones get no traffic.
     pub health_check: Option<HealthCheck>,
     /// Proxy sites: forward gRPC (HTTP/2 to upstreams, streaming both
-    /// ways, trailers). Messages are not WAF-inspected (binary protobuf);
-    /// each is limited to `max_body_bytes`.
+    /// ways, trailers). Messages are read only by `[sites.api.grpc]`'s
+    /// guard, which gives their text fields to the WAF; each is limited to
+    /// `max_body_bytes`.
     #[serde(default)]
     pub grpc: bool,
     /// Proxy and static sites: an external service authorizes every
@@ -1315,7 +1316,7 @@ pub struct RequiredHeader {
 pub struct Edge {
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
-    /// Pre-authentication request budget per client IP.
+    /// Pre-authentication request budget per client IP (0: none).
     pub requests_per_minute_per_ip: u32,
     pub tls_handshake_timeout_ms: u64,
     /// Slow-header (slowloris) protection.
@@ -1641,6 +1642,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The largest request body a site accepts: the WAF's
+    /// `SecRequestBodyLimit`, so that the WAF refuses no body a site takes
+    /// (each site's own limit applies before the WAF reads it).
+    pub fn largest_body_limit(&self) -> usize {
+        self.sites
+            .iter()
+            .filter_map(|s| s.max_body_bytes)
+            .fold(self.max_body_bytes, usize::max)
+    }
+
     /// Read the configuration file: the core's settings and those of the
     /// installed modules ([`crate::ext::install`]), all checked.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -1852,6 +1863,11 @@ impl Config {
                 "site {:?}: grpc is for proxy sites",
                 site.hosts
             );
+            ensure!(
+                site.grpc || site.api.as_ref().is_none_or(|a| a.grpc.is_none()),
+                "site {:?}: [sites.api.grpc] needs grpc = true (the site forwards no gRPC calls)",
+                site.hosts
+            );
             if let Some(check) = &site.health_check {
                 ensure!(kind == SiteKind::PROXY, "health_check is for proxy sites");
                 ensure!(
@@ -1930,8 +1946,8 @@ impl Config {
             ensure!(
                 self.sites
                     .iter()
-                    .all(|s| matches!(s.waf, None | Some(WafMode::Off))),
-                "a site enables the WAF but [waf] (rules) is not configured"
+                    .all(|s| matches!(s.waf, None | Some(Mode::Off))),
+                "a site enables the WAF but [waf] is not configured"
             );
         }
 
