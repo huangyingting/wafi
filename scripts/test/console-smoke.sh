@@ -23,6 +23,9 @@ action = "block"
 when = { path = ["/attack"] }
 [reputation.signals]
 rule_block = 10
+[sites.shop.api]
+mode = "detect"
+discover = true
 CONF
 cat > "$W/gateway.toml" <<CONF
 listen = "127.0.0.1:18600"
@@ -37,7 +40,6 @@ name = "shop"
 hosts = ["shop.test"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:1"]
-api = { discover = true }
 CONF
 "$GW" serve --config "$W/gateway.toml" > "$W/gateway.log" 2>&1 &
 GPID=$!
@@ -64,7 +66,7 @@ check() {
   done
   echo "ok: $tab"
 }
-check overview "Under-attack mode" "Bans" "shop.test" "admin token · security admin"
+check overview "Under-attack mode" "Bans" "Sites</h2><p>shop" "admin token · security admin"
 check reputation "Reputation" "127.0.0.1" "rule_block"
 check enforcement "203.0.113.9" "smoke" "Throttles"
 check events "Security events" "attack" "/attack"
