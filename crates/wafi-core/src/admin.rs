@@ -816,6 +816,9 @@ pub async fn api_inventory(
             if let Some(bola) = &api.bola {
                 body["bola"] = bola.summary(now);
             }
+            if let Some(sensitive) = &api.sensitive {
+                body["sensitive_data"] = sensitive.summary();
+            }
             Json(body).into_response()
         }
         Err(response) => response,

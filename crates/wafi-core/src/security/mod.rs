@@ -10,6 +10,7 @@ pub mod bots;
 pub mod challenge;
 pub mod consistency;
 pub mod counter;
+pub mod detectors;
 pub mod distribution;
 pub mod export;
 pub mod feeds;

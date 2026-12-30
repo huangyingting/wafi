@@ -207,3 +207,14 @@ with 0 failures).
   `api_contracts` Redis hash (`put_api_contract` / `get_api_contract` /
   `all_api_contracts`) so runtime `PUT /admin/v1/api/contract` and
   `POST/DELETE /admin/v1/api/endpoints` replicate across every gateway instance.
+
+### Issue #82 — Response sensitive-data scanning & excessive data exposure
+
+- Moved PII (including Asian national IDs) and credential detectors from
+  `wafi-llm` into `wafi_core::security::detectors` (re-exported by `wafi-llm`
+  for zero breakage and usable by `wafi-edge` without the LLM crate).
+- Implemented `wafi_core::api::sensitive` (`[sites.api.sensitive_data]`):
+  probabilistic sampling, `max_bytes` cap (SSE & large streams untouched),
+  bounded recursive JSONPath field scanning (`$.data[*].id_card`), `log` /
+  `redact` / `block` (502), inventory + OpenAPI `x-wafi-sensitive-data`
+  aggregation, and per-operation JSON array EWMA baseline (`api:excessive_data`).
