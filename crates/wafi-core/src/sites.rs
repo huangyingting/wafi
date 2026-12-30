@@ -587,6 +587,10 @@ pub struct Site {
     pub compress: bool,
     pub health_check: Option<crate::config::HealthCheck>,
     pub forward_auth: Option<crate::config::ForwardAuth>,
+    /// Identity headers client requests keep (`trusted_identity_headers`,
+    /// lowercase); the others are removed before forwarding
+    /// (`crate::identity_headers`).
+    pub trusted_identity_headers: Vec<wafi_http_types::HeaderName>,
     /// Forwards gRPC.
     pub grpc: bool,
     /// Rewrites, redirects, header changes, CORS.
@@ -962,6 +966,11 @@ impl Sites {
                 compress: site.compress,
                 health_check: site.health_check.clone(),
                 forward_auth: site.forward_auth.clone(),
+                trusted_identity_headers: site
+                    .trusted_identity_headers
+                    .iter()
+                    .filter_map(|n| wafi_http_types::HeaderName::from_bytes(n.as_bytes()).ok())
+                    .collect(),
                 grpc: site.grpc,
                 rules: crate::site_rules::SiteRules::new(
                     &site.rewrites,
@@ -1129,7 +1138,7 @@ pub async fn dispatch(
         let ctx = crate::edge_guard::context(&app, peer, &req);
         req.extensions_mut().insert(ctx);
     }
-    crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |req| {
+    crate::site_proxy::strip_client_headers_for_dispatch(&mut req, &site, |req| {
         req.extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some()
@@ -1238,7 +1247,7 @@ pub(crate) async fn dispatch_fast(
     // WAF-enabled sites reach this path too (bodyless requests the edge
     // guard's WAF passed): keep the wire headers for the WAF's later phases
     // (WebSocket messages, responses), as `dispatch_direct` does.
-    crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |_| {
+    crate::site_proxy::strip_client_headers_for_dispatch(&mut req, &site, |_| {
         gw.app.waf().is_some()
     });
     let web = site.kind_of(route).is_web();
@@ -1293,7 +1302,7 @@ pub(crate) async fn dispatch_direct(
     if let Some(resp) = crate::site_proxy::check_rss_shed(app, &site, &req) {
         return resp;
     }
-    crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |req| {
+    crate::site_proxy::strip_client_headers_for_dispatch(&mut req, &site, |req| {
         req.extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some()

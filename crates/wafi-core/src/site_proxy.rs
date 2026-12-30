@@ -227,22 +227,34 @@ fn has_connection_extras(headers: &HeaderMap) -> bool {
             })
 }
 
-/// Strip client-nominated hop-by-hop headers listed in `Connection` at dispatch
-/// ingress, preserving a [`WafWireHeaders`] snapshot beforehand whenever
-/// deferred WAF body or response inspection still needs the original wire
-/// headers.
-pub(crate) fn strip_client_connection_headers_for_dispatch(
+/// Strip at dispatch ingress what a client must not pass upstream: headers
+/// it nominated in `Connection` ([`strip_client_connection_headers`]) and
+/// the identity headers the site does not trust
+/// ([`crate::identity_headers`]), on every HTTP version and WebSocket
+/// upgrades, before `forward_auth`, plugins and `upstream_auth` add theirs.
+/// A [`WafWireHeaders`] snapshot is kept beforehand whenever deferred WAF
+/// body or response inspection still needs the original wire headers.
+pub(crate) fn strip_client_headers_for_dispatch(
     req: &mut Request,
+    site: &Site,
     preserve_for_waf: impl FnOnce(&Request) -> bool,
 ) {
-    if !has_connection_extras(req.headers()) {
+    let extras = has_connection_extras(req.headers());
+    let identity =
+        crate::identity_headers::any_untrusted(req.headers(), &site.trusted_identity_headers);
+    if !extras && !identity {
         return;
     }
     if req.extensions().get::<WafWireHeaders>().is_none() && preserve_for_waf(req) {
         let wire = req.headers().clone();
         req.extensions_mut().insert(WafWireHeaders(wire));
     }
-    strip_client_connection_headers(req.headers_mut());
+    if extras {
+        strip_client_connection_headers(req.headers_mut());
+    }
+    if identity {
+        crate::identity_headers::strip_untrusted(req.headers_mut(), &site.trusted_identity_headers);
+    }
 }
 
 /// Strip client-nominated hop-by-hop headers listed in `Connection` at ingress,
@@ -1659,7 +1671,7 @@ pub async fn forward_auth(
     // Connection headers so a custom `edge.client_ip_header` cannot be stripped
     // before `client_ip()` reads it.
     let ctx = crate::edge_guard::context(app, peer, req);
-    strip_client_connection_headers_for_dispatch(req, |req| {
+    strip_client_headers_for_dispatch(req, site, |req| {
         req.extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some()

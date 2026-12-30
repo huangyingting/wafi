@@ -29,6 +29,7 @@ pub mod grpc;
 #[cfg(unix)]
 pub mod handoff;
 pub mod http3;
+pub mod identity_headers;
 pub mod inspect_runtime;
 pub mod ktls;
 /// Moved to `wafi_common` so the WAF engine can use it (`@validateSchema`).

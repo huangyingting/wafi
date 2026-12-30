@@ -702,6 +702,10 @@ Proxy behaviour:
   Symfony route on them, past the path the rules saw), and client
   certificate headers (`X-Forwarded-Client-Cert`, `X-SSL-Client-Cert`,
   ...).
+* Identity headers, by which an authenticating proxy tells an application
+  who the user is (`Remote-User`, `X-Forwarded-User`, ...), are removed
+  from client requests; `forward_auth` sets its own after that (see
+  **Identity headers** below).
 * Request bodies sent compressed (`Content-Encoding: gzip`, `deflate`, `br`,
   `zstd`, or several) are inspected decoded wherever a body is inspected
   (WAF, schema, OpenAPI checks, antivirus), so compression does not hide
@@ -1048,6 +1052,72 @@ Security details:
 * gRPC calls are refused in gRPC's form: a login redirect or 401 as
   `UNAUTHENTICATED`, a 403 as `PERMISSION_DENIED`, a service that cannot be
   reached as `UNAVAILABLE`.
+
+**Identity headers.** Many applications let an authenticating proxy in
+front of them say who the user is in a request header: Apache's
+`Remote-User`, Grafana's `X-WebAuth-User`, oauth2-proxy's
+`X-Forwarded-User`, Kong's `X-Consumer-Username`, Azure App Service's
+`X-MS-Client-Principal`, and so on. The application believes the header,
+so a client that can send it directly signs in as anyone. The gateway
+removes every such header from client requests before the request is
+handed to its site (after the edge guard, whose WAF and API protection see
+the request as sent), on HTTP/1.1, HTTP/2, HTTP/3 and WebSocket upgrades,
+and on its way to the `forward_auth` service too, as Envoy,
+oauth2-proxy, Pomerium and the AWS load balancer do with the headers they
+own. Only then do `forward_auth` (its `copy_headers`), plugins and header
+rules (`headers.request`) add theirs, so the upstream sees an identity
+header only when the gateway's configuration put it there.
+
+```mermaid
+flowchart LR
+    C["Client request<br/>X-Forwarded-User: admin"] --> E["Edge guard<br/>(WAF, API protection<br/>see the request as sent)"]
+    E --> S["Identity headers removed<br/>(except the site's trusted ones)"]
+    S --> F["forward_auth adds copy_headers,<br/>plugins and header rules add theirs"]
+    F --> U["Upstream"]
+```
+
+The headers removed, in any case (the list is in
+crates/wafi-core/src/identity_headers.rs, and API protection's
+`trusted_header_spoofing` check uses the same one):
+
+| Who sets them | Headers |
+| --- | --- |
+| Apache, Authelia, Authentik, Grafana, Gitea | `Remote-User`, `Remote-Groups`, `Remote-Email`, `Remote-Name`, `X-Remote-User`, `X-WebAuth-User` |
+| oauth2-proxy | `X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Preferred-Username`, `X-Forwarded-Groups`, `X-Forwarded-Access-Token`, `X-Auth-Request-*` |
+| Kong | `X-Consumer-*`, `X-Authenticated-*`, `X-Credential-Identifier` |
+| Azure App Service authentication | `X-MS-Client-Principal*` |
+| Google Identity-Aware Proxy | `X-Goog-Authenticated-User-*`, `X-Goog-IAP-JWT-Assertion` |
+| AWS Application Load Balancer authentication | `X-Amzn-OIDC-*` |
+| Next.js (marks its middleware's own subrequests) | `X-Middleware-Subrequest` |
+
+A site that sits behind another authenticating proxy, which sets some of
+these headers itself, names the ones to keep:
+
+```toml
+[[sites]]
+name = "wiki"
+hosts = ["wiki.example.com"]
+kind = "proxy"
+upstreams = ["http://127.0.0.1:3000"]
+trusted_identity_headers = ["X-Forwarded-User", "X-Forwarded-Email"]
+```
+
+* A trusted header is neither removed nor refused by API protection's
+  `trusted_header_spoofing` check (the same list decides both). The other
+  identity headers are still removed.
+* Every name must be one of the headers above (in any case); any other is
+  a configuration error, since there is nothing to keep. Proxy and static
+  sites only.
+* Trusting a header is only safe when clients cannot reach the gateway
+  except through that proxy: lock the origin to it (`[edge]
+  trusted_proxies` with `require_header`, or the network; see
+  [security/origin-lockdown.md](security/origin-lockdown.md)).
+* `forward_auth`'s `copy_headers` always come from the service, trusted
+  or not: a client's are removed first.
+* This is a behaviour change with no setting to undo it other than
+  `trusted_identity_headers`: an application that relied on a client (or
+  an unlisted proxy) sending one of these headers through the gateway
+  needs the header listed there.
 
 **Upstream credentials.** When the upstream wants credentials of its own,
 the gateway sends them (Envoy's credential injector, nginx's

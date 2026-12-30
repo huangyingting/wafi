@@ -1,0 +1,387 @@
+//! Identity headers (`Remote-User`, `X-Forwarded-User`, Kong's, Azure's,
+//! Google's, AWS's, Next.js's `X-Middleware-Subrequest`, ...) sent by a
+//! client never reach an upstream, over HTTP/1.1, HTTP/2, HTTP/3 and
+//! WebSocket upgrades; `forward_auth`'s own reach it, and a site's
+//! `trusted_identity_headers` are kept.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use wafi_auth::keys::KeyStore;
+use wafi_common::json::Value;
+use wafi_core::config::{Config, ForwardAuth, Site, SiteKind, Tls};
+use wafi_core::ext::Gateway;
+use wafi_core::identity_headers::{NAMES, PREFIXES};
+use wafi_gateway::{Settings, build};
+use wafi_http::router::IntoResponse;
+use wafi_http_types::{HeaderMap, StatusCode};
+
+/// What an upstream saw: header names and values.
+type Seen = BTreeMap<String, String>;
+
+fn seen(headers: &HeaderMap) -> Seen {
+    headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect()
+}
+
+async fn serve(router: wafi_http::router::Router) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
+    addr
+}
+
+/// The upstream: echoes the headers it got as JSON; on `/ws` it records
+/// them and accepts the WebSocket upgrade.
+async fn upstream(upgrades: Arc<Mutex<Vec<Seen>>>) -> SocketAddr {
+    let echo = |headers: HeaderMap| async move {
+        let h: wafi_common::json::Map = seen(&headers)
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        wafi_http::router::Json(Value::Object(h))
+    };
+    let ws = move |mut req: wafi_http::router::Request| {
+        let upgrades = upgrades.clone();
+        async move {
+            use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+            upgrades.lock().unwrap().push(seen(req.headers()));
+            let key = req
+                .headers()
+                .get("sec-websocket-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let on_upgrade = req
+                .extensions_mut()
+                .remove::<wafi_http::server::h1::OnUpgrade>();
+            tokio::spawn(async move {
+                let Some(u) = on_upgrade else { return };
+                let Ok(io) = u.upgraded().await else { return };
+                let _socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    io,
+                    tokio_tungstenite::tungstenite::protocol::Role::Server,
+                    None,
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+            wafi_http_types::Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-accept", derive_accept_key(key.as_bytes()))
+                .body(wafi_http::Body::empty())
+                .unwrap()
+        }
+    };
+    serve(
+        wafi_http::router::Router::new()
+            .route("/ws", wafi_http::router::get(ws))
+            .fallback(echo),
+    )
+    .await
+}
+
+/// The authentication service: every request is alice's; records what it
+/// was asked.
+async fn auth_service(asked: Arc<Mutex<Vec<Seen>>>) -> SocketAddr {
+    serve(wafi_http::router::Router::new().route(
+        "/verify",
+        wafi_http::router::get(move |headers: HeaderMap| {
+            let asked = asked.clone();
+            async move {
+                asked.lock().unwrap().push(seen(&headers));
+                (
+                    StatusCode::OK,
+                    [
+                        ("remote-user", "alice"),
+                        ("x-forwarded-email", "alice@example.com"),
+                    ],
+                    "",
+                )
+                    .into_response()
+            }
+        }),
+    ))
+    .await
+}
+
+/// Every identity header, as a client would forge it: each listed name,
+/// and a name under each listed prefix, in the case clients write them.
+fn forged() -> Vec<String> {
+    let mut names: Vec<String> = NAMES.iter().map(|n| n.to_string()).collect();
+    names.extend(PREFIXES.iter().map(|p| format!("{p}user")));
+    names
+        .into_iter()
+        .map(|n| {
+            n.split('-')
+                .map(|w| {
+                    let mut c = w.chars();
+                    c.next()
+                        .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join("-")
+        })
+        .collect()
+}
+
+const FORGED_VALUE: &str = "admin";
+
+/// The sites: `plain` (no authentication), `auth` (`forward_auth` copying
+/// `Remote-User` and `X-Forwarded-Email`), `trust` (behind another proxy
+/// that sets `X-Forwarded-User` and `X-Forwarded-Email`).
+fn sites(up: SocketAddr, auth: SocketAddr) -> Vec<Site> {
+    let site = |name: &str| Site {
+        name: name.into(),
+        hosts: vec![format!("{name}.test")],
+        kind: SiteKind::proxy(),
+        upstreams: vec![format!("http://{up}")],
+        ..Default::default()
+    };
+    vec![
+        site("plain"),
+        Site {
+            forward_auth: Some(ForwardAuth {
+                url: format!("http://{auth}/verify"),
+                copy_headers: vec!["Remote-User".into(), "X-Forwarded-Email".into()],
+                exclude_paths: vec![],
+                timeout_ms: 2000,
+            }),
+            ..site("auth")
+        },
+        Site {
+            trusted_identity_headers: vec!["X-Forwarded-User".into(), "x-forwarded-email".into()],
+            ..site("trust")
+        },
+    ]
+}
+
+/// What `site`'s upstream must have seen of a request that carried every
+/// forged identity header and `X-Custom: kept`.
+fn check(site: &str, got: &Seen, how: &str) {
+    assert_eq!(
+        got.get("x-custom").map(String::as_str),
+        Some("kept"),
+        "{site} over {how}: {got:?}"
+    );
+    for name in forged() {
+        let name = name.to_ascii_lowercase();
+        let expected = match (site, name.as_str()) {
+            ("auth", "remote-user") => Some("alice"),
+            ("auth", "x-forwarded-email") => Some("alice@example.com"),
+            ("trust", "x-forwarded-user" | "x-forwarded-email") => Some(FORGED_VALUE),
+            _ => None,
+        };
+        assert_eq!(
+            got.get(&name).map(String::as_str),
+            expected,
+            "{name} at {site} over {how}"
+        );
+    }
+}
+
+async fn gateway(config: Config) -> Arc<Gateway> {
+    build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap()
+}
+
+/// The gateway's public listener (plain TCP: HTTP/1.1 and, by its preface,
+/// HTTP/2).
+async fn listen(gw: &Arc<Gateway>) -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    let (app, gw) = (gw.app.clone(), gw.clone());
+    tokio::spawn(async move {
+        wafi_core::edge::serve_public(app, wafi_core::public_service(gw), listener, None, stopped)
+            .await
+            .unwrap()
+    });
+    addr
+}
+
+#[tokio::test]
+async fn identity_headers_from_clients_never_reach_upstreams() {
+    let upgrades: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let asked: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let up = upstream(upgrades.clone()).await;
+    let auth = auth_service(asked.clone()).await;
+    let gw = gateway(Config {
+        sites: sites(up, auth),
+        ..Config::default()
+    })
+    .await;
+    let addr = listen(&gw).await;
+    let forged = forged();
+
+    // HTTP/1.1.
+    let client = reqwest::Client::new();
+    for site in ["plain", "auth", "trust"] {
+        let mut request = client
+            .get(format!("http://{addr}/page"))
+            .header("host", format!("{site}.test"))
+            .header("x-custom", "kept");
+        for name in &forged {
+            request = request.header(name.as_str(), FORGED_VALUE);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 200, "{site}");
+        let got: Seen = wafi_common::json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        check(site, &got, "HTTP/1.1");
+    }
+    // The authentication service was not shown the forged identity either.
+    for got in asked.lock().unwrap().iter() {
+        for name in &forged {
+            assert!(!got.contains_key(&name.to_ascii_lowercase()), "{name}");
+        }
+    }
+
+    // HTTP/2 (prior knowledge).
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    for site in ["plain", "auth", "trust"] {
+        let mut request =
+            hyper::Request::get(format!("http://{site}.test/page")).header("x-custom", "kept");
+        for name in &forged {
+            request = request.header(name.as_str(), FORGED_VALUE);
+        }
+        let response = sender
+            .send_request(
+                request
+                    .body(http_body_util1::Empty::<bytes::Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{site}");
+        let body = http_body_util1::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let got: Seen = wafi_common::json::from_slice(&body).unwrap();
+        check(site, &got, "HTTP/2");
+    }
+
+    // WebSocket upgrades.
+    for site in ["plain", "auth", "trust"] {
+        let mut request =
+            tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                format!("ws://{addr}/ws"),
+            )
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert("host", format!("{site}.test").parse().unwrap());
+        headers.insert("x-custom", "kept".parse().unwrap());
+        for name in &forged {
+            headers.insert(
+                http1::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                FORGED_VALUE.parse().unwrap(),
+            );
+        }
+        let (_ws, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+        assert_eq!(response.status(), 101, "{site}");
+        let got = upgrades.lock().unwrap().pop().unwrap();
+        check(site, &got, "a WebSocket upgrade");
+    }
+}
+
+/// An HTTP/3 client trusting `cert`.
+async fn h3_client(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    server: SocketAddr,
+) -> h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        endpoint.connect(server, "localhost").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        drop(endpoint);
+    });
+    send
+}
+
+#[tokio::test]
+async fn identity_headers_from_clients_never_reach_upstreams_over_http3() {
+    use bytes::Buf;
+    let up = upstream(Arc::default()).await;
+    let auth = auth_service(Arc::default()).await;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-identity-h3");
+    std::fs::create_dir_all(&dir).unwrap();
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    std::fs::write(dir.join("cert.pem"), generated.cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
+    let gw = gateway(Config {
+        sites: sites(up, auth),
+        tls: Some(Tls::Files {
+            cert_file: dir.join("cert.pem"),
+            key_file: dir.join("key.pem"),
+        }),
+        http3: true,
+        ..Config::default()
+    })
+    .await;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = socket.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    let tls = wafi_core::edge::tls_config(&gw.app).unwrap().unwrap();
+    tokio::spawn(wafi_core::http3::serve(
+        gw.app.clone(),
+        wafi_core::public_router(gw.clone()),
+        socket,
+        tls.config,
+        stopped,
+    ));
+    let mut h3 = h3_client(generated.cert.der().clone(), udp).await;
+    for site in ["plain", "auth", "trust"] {
+        let mut request =
+            http1::Request::get(format!("https://{site}.test/page")).header("x-custom", "kept");
+        for name in forged() {
+            request = request.header(name.as_str(), FORGED_VALUE);
+        }
+        let mut stream = h3.send_request(request.body(()).unwrap()).await.unwrap();
+        stream.finish().await.unwrap();
+        let response = stream.recv_response().await.unwrap();
+        assert_eq!(response.status(), 200, "{site}");
+        let mut body = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+            body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        let got: Seen = wafi_common::json::from_slice(&body).unwrap();
+        check(site, &got, "HTTP/3");
+    }
+}

@@ -178,6 +178,12 @@ pub struct Site {
     /// Proxy and static sites: an external service authorizes every
     /// request first.
     pub forward_auth: Option<ForwardAuth>,
+    /// Identity headers (`crate::identity_headers`) a client request keeps
+    /// on its way upstream: for a site behind another authenticating proxy
+    /// that sets them. Every other identity header is removed, and API
+    /// protection does not refuse these.
+    #[serde(default)]
+    pub trusted_identity_headers: Vec<String>,
     /// Proxy sites: the credentials the gateway presents to the upstreams
     /// (routes may set their own).
     pub upstream_auth: Option<UpstreamAuth>,
@@ -2276,6 +2282,21 @@ impl Config {
                 "forward_auth.timeout_ms must be at least 1"
             );
         }
+        ensure!(
+            web || site.trusted_identity_headers.is_empty(),
+            "trusted_identity_headers is for proxy and static sites ({kind} sites pass no client headers on)"
+        );
+        for name in &site.trusted_identity_headers {
+            ensure!(
+                wafi_http_types::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                "trusted_identity_headers: {name} is not a header name"
+            );
+            ensure!(
+                crate::identity_headers::is_identity_header(name),
+                "trusted_identity_headers: {name} is not an identity header (the gateway removes \
+                 only those, see docs/gateway.md, \"Identity headers\"), so there is nothing to trust"
+            );
+        }
         validate_upstream_access(site, kind)?;
         validate_site_rules(self, site, kind)?;
         if kind == SiteKind::PROXY {
@@ -2813,6 +2834,31 @@ mod tests {
             check("", "on_demand = { allow = [\"a.com\"], per_minute = 0 }")
                 .unwrap_err()
                 .contains("per_minute")
+        );
+    }
+
+    #[test]
+    fn trusted_identity_headers_must_name_identity_headers() {
+        let check = |trusted: &str| {
+            Config::parse(&format!(
+                "admin_token_file = \"/unused\"\n[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u\"]\ntrusted_identity_headers = [{trusted}]\n"
+            ))
+            .and_then(|c| c.validate())
+            .map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(
+            check("\"X-Forwarded-User\", \"x-auth-request-email\""),
+            Ok(())
+        );
+        assert!(
+            check("\"X-Forwarded-For\"")
+                .unwrap_err()
+                .contains("not an identity header")
+        );
+        assert!(
+            check("\"bad name\"")
+                .unwrap_err()
+                .contains("not a header name")
         );
     }
 
