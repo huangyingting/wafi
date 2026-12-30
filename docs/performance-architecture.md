@@ -289,7 +289,7 @@ built with these choices:
 | `lto = "thin"`, `codegen-units = 1`, `strip = true` (root `Cargo.toml`) | inlining across crates | – |
 | profile-guided optimisation (PGO) by default (`scripts/build/pgo.sh`; `PGO=0` skips it) | the gateway is front-end bound: its hot code is larger than the instruction cache; PGO lays hot code together and moves cold code out | 8–27% less CPU a request on Intel, AMD and Arm, identical verdicts (performance-tuning.md §27) |
 | mimalloc as the global allocator (`crates/wafi-gateway/src/main.rs`) | musl's allocator is slow under concurrency | – |
-| `wafi-mem`'s `memcpy`, `memmove`, `memset`, `memcmp`, `bcmp` (`crates/wafi-mem`, musl x86-64 only) | musl's are slow on the small sizes the gateway copies and compares | 13–31% less CPU a request on Intel than musl's own (performance-tuning.md §28) |
+| `wafi-mem`'s `memcpy`, `memmove`, `memset`, `memcmp`, `bcmp` (`crates/wafi-mem`, musl x86-64 only) | musl's are slow on the small sizes the gateway copies and compares | 8–31% less CPU a request on Intel than musl's own (performance-tuning.md §28) |
 | `AWS_LC_SYS_NO_JITTER_ENTROPY=1` (`.cargo/config.toml`) | aws-lc seeds from the kernel instead of 40 ms of CPU jitter at start-up | start-up 60 ms to 19–25 ms (performance-tuning.md §23) |
 
 BOLT (a post-link layout optimiser) gains a further 6–14% on the WAF paths
@@ -319,8 +319,8 @@ What the simulated counters showed: performance-tuning.md §26.
 
 | Area | How | Measured |
 | --- | --- | --- |
-| execution | one single-threaded runtime per core, `SO_REUSEPORT` sockets, a connection never leaves its core | plain proxying is 53–66% kernel time; WaFi's own code 6–12% ([flamegraphs](flamegraphs/README.md), 2026-12-29) |
-| protocols | own HTTP/1.1, HTTP/2 and HTTP/3 drivers ([http-architecture.md](http-architecture.md)): zero-copy fields, pooled buffers, one rule set | ahead of nginx on every proxied workload; h2spec 0 failures ([proxy-benchmark-results.md](proxy-benchmark-results.md)) |
+| execution | one single-threaded runtime per core, `SO_REUSEPORT` sockets, a connection never leaves its core | plain proxying is 53–66% kernel time; WaFi's HTTP and core crates 12–16% ([flamegraphs](flamegraphs/README.md), 2026-12-29) |
+| protocols | own HTTP/1.1, HTTP/2 and HTTP/3 drivers ([http-architecture.md](http-architecture.md)): zero-copy fields, pooled buffers, one rule set | at or ahead of nginx on the headline proxying scenarios (SLO capacity, HTTP/1.1 on one core, HTTP/2, handshakes); h2spec 0 failures ([proxy-benchmark-results.md](proxy-benchmark-results.md)) |
 | WAF | presets, prepared rule states, literal prefilter, byte profiles, a cross-request verdict cache, linear-time automata, large bodies on the compute pool | 5–15× the throughput of nginx with ModSecurity |
 | TLS | rustls with aws-lc, session resumption, rustls's unbuffered API with buffers released when idle | about half of nginx's CPU a full handshake (343 against 663 µs) |
 | configuration | compiled into immutable snapshots, swapped atomically | 0 failed requests across reloads |
