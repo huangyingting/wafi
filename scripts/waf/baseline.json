@@ -7,7 +7,7 @@
   "overrides": {}
  },
  "measured": {
-  "commit": "22f6588",
+  "commit": "2533584f",
   "date": "2026-12-30",
   "crs": "v4.32.0"
  },
@@ -48,8 +48,8 @@
   "val/attacks_in_scope tpr": {
    "kind": "tpr",
    "n": 30889,
-   "refused": 28670,
-   "rate": 92.816
+   "refused": 28686,
+   "rate": 92.868
   },
   "val/attacks_in_scope tpr minimal_probe": {
    "kind": "tpr",
@@ -60,14 +60,14 @@
   "val/attacks_in_scope tpr strong_construct": {
    "kind": "tpr",
    "n": 28861,
-   "refused": 27788,
-   "rate": 96.282
+   "refused": 27804,
+   "rate": 96.338
   },
   "val/benign_hard fpr": {
    "kind": "fpr",
    "n": 34217,
-   "refused": 348,
-   "rate": 1.017
+   "refused": 281,
+   "rate": 0.821
   },
   "val/benign_hard fpr api": {
    "kind": "fpr",
@@ -84,14 +84,14 @@
   "val/benign_hard fpr prose": {
    "kind": "fpr",
    "n": 4217,
-   "refused": 167,
-   "rate": 3.96
+   "refused": 100,
+   "rate": 2.371
   },
   "val/benign_full fpr": {
    "kind": "fpr",
    "n": 106525,
-   "refused": 1596,
-   "rate": 1.498
+   "refused": 1494,
+   "rate": 1.402
   },
   "eval_temporal/attacks_in_scope tpr": {
    "kind": "tpr",
@@ -114,8 +114,8 @@
   "eval_temporal/benign_full fpr": {
    "kind": "fpr",
    "n": 186,
-   "refused": 112,
-   "rate": 60.215
+   "refused": 46,
+   "rate": 24.731
   },
   "api_security/cves_api_security_temporal tpr": {
    "kind": "tpr",
@@ -147,7 +147,7 @@
   },
   "val/attacks_in_scope tpr source=openappsec_malicious": {
    "n": 7328,
-   "rate": 93.04
+   "rate": 93.286
   },
   "val/attacks_in_scope tpr source=payloads_curated": {
    "n": 378,
@@ -163,7 +163,7 @@
   },
   "val/attacks_in_scope tpr source=wamm": {
    "n": 17602,
-   "rate": 94.194
+   "rate": 94.182
   },
   "val/benign_hard fpr source=crs_regression": {
    "n": 11,
@@ -175,11 +175,11 @@
   },
   "val/benign_hard fpr source=openappsec_legit": {
    "n": 33425,
-   "rate": 0.661
+   "rate": 0.616
   },
   "val/benign_hard fpr source=wafi_hard_benign": {
    "n": 153,
-   "rate": 70.588
+   "rate": 36.601
   },
   "val/benign_hard fpr source=wamm": {
    "n": 574,
@@ -195,11 +195,11 @@
   },
   "val/benign_full fpr source=openappsec_legit": {
    "n": 94048,
-   "rate": 1.079
+   "rate": 1.06
   },
   "val/benign_full fpr source=wafi_hard_benign": {
    "n": 263,
-   "rate": 59.696
+   "rate": 27.757
   },
   "val/benign_full fpr source=wamm": {
    "n": 11282,
@@ -211,7 +211,7 @@
   },
   "eval_temporal/benign_full fpr source=wafi_hard_benign": {
    "n": 186,
-   "rate": 60.215
+   "rate": 24.731
   },
   "api_security/cves_api_security_temporal tpr source=nuclei_cves": {
    "n": 681,
