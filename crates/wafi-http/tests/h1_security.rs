@@ -1237,7 +1237,7 @@ fn request_host_rejects_non_numeric_and_invalid_ports() {
 }
 
 #[tokio::test]
-async fn pass6_slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
+async fn slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
     use wafi_http_types::body::util::Full;
 
     // 1. Slow-POST streaming body (Fixed & Chunked) must time out via body_read_idle_timeout.
@@ -1307,7 +1307,7 @@ async fn pass6_slow_post_body_idle_timeout_and_initial_silent_header_timeout() {
 }
 
 #[tokio::test]
-async fn pass35_rejects_malformed_http10_absolute_form_and_connect_targets() {
+async fn rejects_malformed_http10_absolute_form_and_connect_targets() {
     use wafi_http_types::body::util::Full;
 
     let (_tx, rx) = tokio::sync::watch::channel(false);

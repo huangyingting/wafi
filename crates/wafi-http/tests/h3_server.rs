@@ -522,7 +522,7 @@ async fn connect_with_transport(
 }
 
 #[tokio::test]
-async fn pass35_alert7_control_stream_open_timeout_closes_stalled_client() {
+async fn control_stream_open_timeout_closes_stalled_client() {
     let (addr, cert, _ep, _drain) = custom_server(
         h3::Limits {
             max_field_section_size: 16 * 1024,
@@ -549,7 +549,7 @@ async fn pass35_alert7_control_stream_open_timeout_closes_stalled_client() {
 }
 
 #[tokio::test]
-async fn pass35_alert9_rapid_reset_and_control_flood_close_with_excessive_load() {
+async fn rapid_reset_and_control_flood_close_with_excessive_load() {
     // 1. Rapid-reset / malformed request flood (>100 stream resets).
     {
         let s = server().await;
@@ -581,7 +581,7 @@ async fn pass35_alert9_rapid_reset_and_control_flood_close_with_excessive_load()
 }
 
 #[tokio::test]
-async fn pass35_alert9_stop_sending_cancels_inflight_handler() {
+async fn stop_sending_cancels_inflight_handler() {
     let started = Arc::new(tokio::sync::Notify::new());
     let dropped = Arc::new(tokio::sync::Notify::new());
     let started_h = started.clone();
@@ -636,7 +636,7 @@ async fn pass35_alert9_stop_sending_cancels_inflight_handler() {
 }
 
 #[tokio::test]
-async fn pass35_alert10_streaming_post_dispatches_without_blocking_on_first_chunk() {
+async fn streaming_post_dispatches_without_blocking_on_first_chunk() {
     let (addr, cert, _ep, _drain) = custom_server(
         h3::Limits {
             max_field_section_size: 16 * 1024,
@@ -690,7 +690,7 @@ async fn pass35_alert10_streaming_post_dispatches_without_blocking_on_first_chun
 }
 
 #[tokio::test]
-async fn pass35_alert11_options_asterisk_preserves_authority_in_host() {
+async fn options_asterisk_preserves_authority_in_host() {
     let (addr, cert, _ep, _drain) = custom_server(
         h3::Limits {
             max_field_section_size: 16 * 1024,

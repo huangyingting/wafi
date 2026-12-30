@@ -3430,7 +3430,7 @@ async fn server_rejects_rfc9110_forbidden_request_trailers() {
 }
 
 #[tokio::test]
-async fn pass6_h2_tiny_data_flood_and_oversized_settings_rejected() {
+async fn h2_tiny_data_flood_and_oversized_settings_rejected() {
     // 1. 1-byte non-END_STREAM DATA frame flood must trip control_bucket -> ENHANCE_YOUR_CALM.
     {
         let cfg = H2ServerConfig {
