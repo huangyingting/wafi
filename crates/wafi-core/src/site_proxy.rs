@@ -825,6 +825,83 @@ async fn grpc(
     log: Logged,
 ) -> Response {
     use crate::grpc::{code, error, forward};
+    // Issue #151: gRPC method allow/deny + FileDescriptorSet + Protobuf wire
+    // & semantic inspection before forwarding upstream.
+    let mut req = req;
+    if let Some(grpc_guard) = site.api.as_ref().and_then(|a| a.grpc.as_ref()) {
+        let req_path = req.uri().path().to_string();
+        if let Err(refusal) = grpc_guard.inspect_path(&req_path) {
+            let block = grpc_guard.config.enforce == crate::api::ApiEnforce::Block;
+            let event = SecurityEvent::new(
+                ctx,
+                req.method().as_str(),
+                req.uri(),
+                req.headers(),
+                if block { "block" } else { "detect" },
+                "api_grpc",
+                if block { 403 } else { 0 },
+            )
+            .rule(&refusal.rule)
+            .detail(refusal.message.clone());
+            app.security.refused(event, ip, false).await;
+            if block {
+                log.finish(app, site, 200, None, "rejected:api_grpc");
+                return error(refusal.grpc_status, &refusal.message);
+            }
+        } else {
+            let grpc_encoding = req
+                .headers()
+                .get("grpc-encoding")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let max_inspect = grpc_guard
+                .config
+                .limits
+                .max_inspect_bytes
+                .min(site.max_body_bytes.max(1024));
+            let (parts, body) = req.into_parts();
+            use wafi_common::future::StreamExt;
+            let mut stream = body.into_data_stream();
+            let mut prefix = bytes::BytesMut::new();
+            while prefix.len() < max_inspect {
+                match tokio::time::timeout(app.config.timeouts.idle(), stream.next()).await {
+                    Ok(Some(Ok(chunk))) => prefix.extend_from_slice(&chunk),
+                    Ok(None) | Ok(Some(Err(_))) | Err(_) => break,
+                }
+            }
+            let frozen = prefix.freeze();
+            if let Err(refusal) =
+                grpc_guard.inspect_body(&req_path, grpc_encoding.as_deref(), &frozen)
+            {
+                let block = grpc_guard.config.enforce == crate::api::ApiEnforce::Block;
+                let event = SecurityEvent::new(
+                    ctx,
+                    parts.method.as_str(),
+                    &parts.uri,
+                    &parts.headers,
+                    if block { "block" } else { "detect" },
+                    "api_grpc",
+                    if block { 403 } else { 0 },
+                )
+                .rule(&refusal.rule)
+                .detail(refusal.message.clone());
+                app.security.refused(event, ip, false).await;
+                if block {
+                    log.finish(app, site, 200, None, "rejected:api_grpc");
+                    return error(refusal.grpc_status, &refusal.message);
+                }
+            }
+            let rebuilt = if frozen.is_empty() {
+                Body::from_stream(stream)
+            } else {
+                let first = wafi_common::future::stream::once(async move {
+                    Ok::<Bytes, wafi_http::Error>(frozen)
+                });
+                Body::from_stream(first.chain(stream))
+            };
+            req = Request::from_parts(parts, rebuilt);
+        }
+    }
     let mut route_permit = match &route.bulkhead {
         Some(bh) => match bh.acquire().await {
             Ok(permit) => Some(permit),
@@ -1557,7 +1634,13 @@ async fn handle_inner(
         .as_ref()
         .filter(|o| o.operation.body.is_some() || !o.operation.body_content_types.is_empty())
         .cloned();
-    let content_type = if inspection.is_some() || api_operation.is_some() {
+    let graphql_guard = site
+        .api
+        .as_ref()
+        .and_then(|a| a.graphql.as_ref())
+        .filter(|g| g.matches_path(path));
+    let content_type = if inspection.is_some() || api_operation.is_some() || graphql_guard.is_some()
+    {
         req.headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -1592,11 +1675,13 @@ async fn handle_inner(
         && mode != WafMode::Off
         && inspection.as_ref().is_some_and(|i| i.inspect_responses);
     let api_violation;
+    let mut graphql_refusal: Option<crate::api::GraphQlRefusal> = None;
     if has_body
         && (mode != WafMode::Off
             || schema.is_some()
             || antivirus.is_some()
-            || api_operation.is_some())
+            || api_operation.is_some()
+            || graphql_guard.is_some())
     {
         use wafi_common::future::StreamExt;
         crate::guard::ensure_request_id(&mut ctx);
@@ -1785,6 +1870,16 @@ async fn handle_inner(
             }
             Err(refused) => return refused,
         }
+        if let Some(gql) = graphql_guard
+            && let Err(refusal) = gql.inspect(
+                parts.method.as_str(),
+                parts.uri.query().unwrap_or(""),
+                content_type.as_deref(),
+                &inspected,
+            )
+        {
+            graphql_refusal = Some(refusal);
+        }
         if keep_waf_decoded {
             waf_request_body = Some(inspected);
             _waf_decoded_permit = _decoded_permit;
@@ -1818,6 +1913,40 @@ async fn handle_inner(
                 api_violation = violation;
             }
             Err(refused) => return refused,
+        }
+        if let Some(gql) = graphql_guard
+            && let Err(refusal) = gql.inspect(
+                parts.method.as_str(),
+                parts.uri.query().unwrap_or(""),
+                content_type.as_deref(),
+                b"",
+            )
+        {
+            graphql_refusal = Some(refusal);
+        }
+    }
+    if let (Some(gql), Some(refusal)) = (graphql_guard, graphql_refusal) {
+        crate::guard::ensure_request_id(&mut ctx);
+        let block = gql.config.enforce == crate::api::ApiEnforce::Block;
+        let detail = match &refusal.operation {
+            Some(op) => format!("op={op} {}", refusal.message),
+            None => refusal.message.clone(),
+        };
+        let event = SecurityEvent::new(
+            &ctx,
+            parts.method.as_str(),
+            &parts.uri,
+            &parts.headers,
+            if block { "block" } else { "detect" },
+            "api_graphql",
+            if block { refusal.status } else { 0 },
+        )
+        .rule(&refusal.rule)
+        .detail(detail);
+        app.security.refused(event, ip, false).await;
+        if block {
+            log.finish(&app, &site, refusal.status, None, "rejected:api_graphql");
+            return refusal.into_response();
         }
     }
     if let Some(violation) = api_violation {

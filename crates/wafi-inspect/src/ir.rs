@@ -117,6 +117,10 @@ pub enum Source {
     Cookie,
     /// A header field (`REQUEST_HEADERS`), name as sent.
     Header,
+    /// A GraphQL argument literal or variable (`GQL_ARG:*`, `GQL_VAR:*`, #151).
+    GraphQl,
+    /// A gRPC Protobuf field (`GRPC_FIELD:*`, #151).
+    Grpc,
 }
 
 impl Source {
@@ -124,7 +128,13 @@ impl Source {
     pub fn is_argument(self) -> bool {
         matches!(
             self,
-            Source::Query | Source::Form | Source::Json | Source::Xml | Source::Multipart
+            Source::Query
+                | Source::Form
+                | Source::Json
+                | Source::Xml
+                | Source::Multipart
+                | Source::GraphQl
+                | Source::Grpc
         )
     }
 }

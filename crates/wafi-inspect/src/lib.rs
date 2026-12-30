@@ -23,9 +23,11 @@
 
 pub mod cascade;
 pub mod decode;
+pub mod graphql;
 pub mod ir;
 pub mod pipeline;
 pub mod profile;
+pub mod protobuf;
 pub mod sched;
 pub mod stage;
 pub mod stream;

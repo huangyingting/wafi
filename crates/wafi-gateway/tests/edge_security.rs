@@ -1739,6 +1739,118 @@ async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
     assert_eq!(resp_blk.status(), 502);
 }
 
+#[tokio::test]
+async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
+    let edge = Edge2::start_with("", |config| {
+        config.sites[0].grpc = true;
+        config.sites[0].api = Some(wafi_core::api::ApiConfig {
+            graphql: Some(wafi_core::api::GraphQlSiteConfig {
+                paths: vec!["/graphql".into()],
+                enforce: wafi_core::api::ApiEnforce::Block,
+                semantic_inspect: true,
+                limits: wafi_core::api::GraphQlConfig {
+                    max_depth: 3,
+                    max_aliases: 2,
+                    block_introspection: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            grpc: Some(wafi_core::api::GrpcSiteConfig {
+                enforce: wafi_core::api::ApiEnforce::Block,
+                semantic_inspect: true,
+                limits: wafi_core::api::GrpcConfig {
+                    deny_methods: vec!["acme.v1.Admin/*".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    })
+    .await;
+
+    let ip = "198.51.100.91";
+    let gql_post = |body: &'static str| {
+        edge.http
+            .post(format!("{}/graphql", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+
+    // 1. Clean GraphQL query passes.
+    assert_eq!(
+        gql_post(r#"{"query":"{ viewer { id __typename } }"}"#)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 2. GraphQL introspection blocked with GraphQL-spec JSON `errors`!
+    let intro = gql_post(r#"{"query":"{ __schema { types { name } } }"}"#)
+        .await
+        .unwrap();
+    assert_eq!(intro.status(), 403);
+    let intro_json: Value = intro.json().await.unwrap();
+    assert_eq!(
+        intro_json["errors"][0]["extensions"]["code"],
+        "graphql.introspection_blocked"
+    );
+
+    // 3. GraphQL depth bomb blocked!
+    let deep = gql_post(r#"{"query":"{ a { b { c { d } } } }"}"#)
+        .await
+        .unwrap();
+    assert_eq!(deep.status(), 403);
+
+    // 4. SQLi hidden inside GraphQL `variables` caught by `wafi-semantic`!
+    let sqli = gql_post(
+        r#"{"query":"query S($q: String) { users(q: $q) { id } }","variables":{"q":"1' UNION SELECT password FROM users--"}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sqli.status(), 403);
+    let sqli_json: Value = sqli.json().await.unwrap();
+    assert!(
+        sqli_json["errors"][0]["extensions"]["code"]
+            .as_str()
+            .unwrap()
+            .starts_with("graphql.semantic.")
+    );
+
+    // 5. Also verify GrpcGuard directly (HTTP/2 live test lives in tests/grpc.rs).
+    let site = edge
+        .app
+        .sites
+        .all()
+        .into_iter()
+        .find(|s| s.name == "app.test")
+        .unwrap();
+    let grpc_guard = site.api.as_ref().unwrap().grpc.as_ref().unwrap();
+    let denied = grpc_guard
+        .inspect_path("/acme.v1.Admin/DropAll")
+        .unwrap_err();
+    assert_eq!(denied.grpc_status, 7);
+
+    let mut pb_msg = Vec::new();
+    let sqli_bytes = b"' UNION SELECT password FROM users--";
+    pb_msg.push((1u8 << 3) | 2);
+    pb_msg.push(sqli_bytes.len() as u8);
+    pb_msg.extend_from_slice(sqli_bytes);
+    let mut frame = vec![0u8];
+    frame.extend_from_slice(&(pb_msg.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&pb_msg);
+    let sqli_ref = grpc_guard
+        .inspect_body("/acme.v1.Catalog/Search", None, &frame)
+        .unwrap_err();
+    assert_eq!(sqli_ref.grpc_status, 7);
+    assert!(sqli_ref.rule.starts_with("grpc.semantic."));
+}
+
 async fn publish(edge: &Edge2, query: &str, text: &str) -> (u16, Value) {
     let response = edge
         .http

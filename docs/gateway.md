@@ -2008,6 +2008,20 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
   the API inventory and OpenAPI export (`x-wafi-sensitive-data`), supports
   `action = "log" | "redact" | "block"` (502), and tracks per-operation JSON
   array lengths with an EWMA baseline (`api:excessive_data`).
+- **GraphQL & gRPC / Protobuf (`[sites.api.graphql]`, `[sites.api.grpc]`, #151)**:
+  - GraphQL: pure-Rust iterative parser (`wafi_inspect::graphql`) enforcing
+    `max_depth`, `max_complexity` (with list-argument multipliers),
+    `max_aliases`, `max_fields`, `max_directives`, `max_batch_size`, circular
+    fragment & DAG-bomb protection, `block_introspection` (with optional
+    `allow_typename`), `allow_persisted_only` SHA-256 allowlists, and
+    `wafi-semantic` scanning of projected `GQL_ARG:*` / `GQL_VAR:*` values
+    (returns GraphQL-spec JSON `{"errors":[...]}`).
+  - gRPC / Protobuf: pure-Rust iterative inspector (`wafi_inspect::protobuf`)
+    with method allow/deny lists, optional `.pb` `FileDescriptorSet` schema
+    validation (unknown method/field, wire-type mismatch, string & repeated
+    limits) or zero-config wire UTF-8 sniffing, bounded `gzip` decompression-bomb
+    guard, and `wafi-semantic` scanning of `GRPC_FIELD:*` values (returns native
+    `grpc-status` headers).
 - **Granular enforcement (`[sites.api.policy]`)**: override any `DeviationKind`
   independently to `ignore`, `detect`, or `block`.
 
