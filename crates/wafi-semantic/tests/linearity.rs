@@ -151,12 +151,34 @@ fn random_binary(header: &[u8], len: usize) -> Vec<u8> {
     v
 }
 
+/// Plain byte work over `value` (an FNV-1a pass, `passes` times): the yard
+/// stick the engine's time is measured against.
+fn calibration(value: &[u8], passes: usize) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for _ in 0..passes {
+        for &b in value {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
 /// A 100 KiB random binary value (an upload): 1.29 G instructions per
-/// inspect before the shared `find_ci` (about 120 ms), 0.47 G after (about
-/// 45 ms on the dev machine). The bound catches a return to repeated
-/// `windows().any(eq_ignore_ascii_case)` scans (#157 follow-up).
+/// inspect before the shared `find_ci`, 0.47 G after, 0.40 G with the
+/// exact scans of 2026-12-30 (on 3dea0aa). The bound catches a return to whole-value
+/// scans per needle or per probe (#157 follow-up, #171).
+///
+/// It is a ratio, not seconds: each inspect is timed against the same
+/// calibration work over the same bytes, interleaved, best of seven each,
+/// so a loaded machine slows both sides. One inspect is about 8.5 to 10x
+/// the calibration on the dev machine (up to about 1.3x more under heavy
+/// contention, while the inspect alone went from 60 to 190 ms); the bound
+/// leaves that headroom and still fails a doubling (f58316e's 0.68 G
+/// measured 14 to 15x before the exact scans; 0.72 G on 3dea0aa).
 #[test]
 fn random_binary_value_is_cheap() {
+    const CALIBRATION_PASSES: usize = 64;
+    const MAX_RATIO: f64 = 16.0;
     std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(|| {
@@ -166,14 +188,24 @@ fn random_binary_value_is_cheap() {
                 b"\x1f\x8b\x08\0\0\0\0\0\0\x03",
             ] {
                 let value = random_binary(header, 100 * 1024);
-                let best = (0..5)
-                    .map(|_| {
-                        let s = Instant::now();
-                        std::hint::black_box(engine.inspect(&value));
-                        s.elapsed().as_secs_f64()
-                    })
-                    .fold(f64::MAX, f64::min);
-                assert!(best < 0.1, "100 KiB random binary took {best:.3}s");
+                let (mut inspect, mut calib) = (f64::MAX, f64::MAX);
+                for _ in 0..7 {
+                    let s = Instant::now();
+                    std::hint::black_box(engine.inspect(std::hint::black_box(&value)));
+                    inspect = inspect.min(s.elapsed().as_secs_f64());
+                    let s = Instant::now();
+                    std::hint::black_box(calibration(
+                        std::hint::black_box(&value),
+                        CALIBRATION_PASSES,
+                    ));
+                    calib = calib.min(s.elapsed().as_secs_f64());
+                }
+                let ratio = inspect / calib;
+                eprintln!("100 KiB random binary: inspect {inspect:.4}s, calibration {calib:.4}s, ratio {ratio:.2}");
+                assert!(
+                    ratio < MAX_RATIO,
+                    "100 KiB random binary took {inspect:.3}s, {ratio:.1}x the calibration (bound {MAX_RATIO})"
+                );
             }
         })
         .unwrap()
