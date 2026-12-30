@@ -299,7 +299,7 @@ fn generic_head(query: &str, headers: &[(String, String)]) -> Vec<ContractDeviat
     if BEFORE.load(std::sync::atomic::Ordering::Relaxed) {
         return Vec::new();
     }
-    generic::check_head(query, headers)
+    generic::check_head(query, headers, &[])
 }
 
 fn generic_body(

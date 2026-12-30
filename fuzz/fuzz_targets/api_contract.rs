@@ -101,7 +101,7 @@ fuzz_target!(|data: &[u8]| {
         ("cookie".to_string(), format!("s={hdr_val}")),
         (hdr_val.clone(), hdr_val.clone()),
     ];
-    let _ = generic::check_head(&query, &token_headers);
+    let _ = generic::check_head(&query, &token_headers, &[]);
     let _ = generic::carries_credentials([hdr_val.as_str()], &query);
     for ct in [
         Some("application/json"),

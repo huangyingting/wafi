@@ -1426,6 +1426,44 @@ async fn api_violations_are_only_recorded_in_detect_mode() {
 /// the body is read; the same requests signed, without the header, with
 /// an ordinary role or with credentials reach the application.
 #[tokio::test]
+async fn trusted_identity_headers_are_not_refused_by_the_api_checks() {
+    // A site behind another authenticating proxy that sets X-Forwarded-User:
+    // that header passes API protection (and reaches the upstream); the
+    // other identity headers are still refused.
+    let edge = Edge2::start_with("[sites.app.api]\nmode = \"block\"\n", |config| {
+        config.sites[0].trusted_identity_headers = vec!["X-Forwarded-User".into()];
+    })
+    .await;
+    let get = |ip: &str, name: &str| {
+        edge.http
+            .get(format!("{}/api/v1/me", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .header(name, "alice")
+            .send()
+    };
+    assert_eq!(
+        get("198.51.100.71", "x-forwarded-user")
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for (ip, name) in [
+        ("198.51.100.72", "remote-user"),
+        ("198.51.100.73", "x-forwarded-email"),
+        ("198.51.100.74", "x-auth-request-user"),
+    ] {
+        let refused = get(ip, name).await.unwrap();
+        assert_eq!(refused.status(), 403, "{name}");
+        assert_eq!(
+            refused.json::<Value>().await.unwrap()["kind"],
+            "trusted_header_spoofing"
+        );
+    }
+}
+
+#[tokio::test]
 async fn api_checks_without_a_contract_refuse_forged_identity() {
     let edge = Edge2::start("[sites.app.api]\nmode = \"block\"\n").await;
     // Each refusal from its own address, so that no reputation builds up.

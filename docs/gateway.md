@@ -3092,8 +3092,9 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   (`Remote-User`, `X-Remote-User`, `X-WebAuth-User`, `X-Forwarded-User`,
   `X-Auth-Request-User`, Kong's `X-Consumer-*`, ...) or Next.js's internal
   `X-Middleware-Subrequest`, sent by a client, is refused (403,
-  `trusted_header_spoofing`; turn it off for a site behind another
-  authenticating proxy that sets one); a write without any credential
+  `trusted_header_spoofing`; a site behind another authenticating proxy
+  lists the headers that proxy sets in `trusted_identity_headers`, see
+  **Identity headers**); a write without any credential
   that sets a role property to an administrator role, or `is_admin` to
   true, is refused (403, `anonymous_privilege_write`). The lists and
   their limits are in [security/api-contract.md](security/api-contract.md),

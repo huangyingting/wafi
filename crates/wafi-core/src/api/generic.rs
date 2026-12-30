@@ -19,54 +19,9 @@
 //!   assignment (OWASP API3) by an anonymous caller. A contract marking the
 //!   property `readOnly` is the stronger check; this one needs none.
 
-use super::{ContractDeviation, DeviationKind};
+use wafi_http_types::HeaderName;
 
-/// Headers whose value says who the user is (or that the request is the
-/// application's own), as set by an authenticating proxy, a gateway or a
-/// framework in front of the application (lowercase).
-const TRUSTED_HEADERS: &[&str] = &[
-    // Apache `REMOTE_USER` as a header, Authelia, Authentik, Grafana and
-    // Gitea's reverse-proxy authentication.
-    "remote-user",
-    "remote-groups",
-    "remote-email",
-    "remote-name",
-    "x-remote-user",
-    "x-webauth-user",
-    // oauth2-proxy.
-    "x-forwarded-user",
-    "x-forwarded-email",
-    "x-forwarded-preferred-username",
-    "x-forwarded-groups",
-    "x-forwarded-access-token",
-    "x-auth-request-user",
-    "x-auth-request-email",
-    "x-auth-request-preferred-username",
-    "x-auth-request-groups",
-    "x-auth-request-access-token",
-    // Kong.
-    "x-consumer-id",
-    "x-consumer-username",
-    "x-consumer-custom-id",
-    "x-authenticated-userid",
-    "x-authenticated-scope",
-    "x-credential-identifier",
-    "x-authenticated-user",
-    // Azure App Service authentication, Google Identity-Aware Proxy, AWS
-    // Application Load Balancer authentication.
-    "x-ms-client-principal",
-    "x-ms-client-principal-id",
-    "x-ms-client-principal-name",
-    "x-ms-client-principal-idp",
-    "x-goog-authenticated-user-email",
-    "x-goog-authenticated-user-id",
-    "x-goog-iap-jwt-assertion",
-    "x-amzn-oidc-data",
-    "x-amzn-oidc-identity",
-    "x-amzn-oidc-accesstoken",
-    // Next.js marks its middleware's own subrequests with it.
-    "x-middleware-subrequest",
-];
+use super::{ContractDeviation, DeviationKind};
 
 /// Body properties that grant a role or privilege (compared lowercase).
 const ROLE_PROPERTIES: &[&str] = &[
@@ -118,13 +73,21 @@ const MAX_DEPTH: usize = 32;
 
 /// The contract-free checks of a request's head (method, query, headers):
 /// unsigned tokens and spoofed trusted headers. `headers` are the
-/// request's, names in any case.
-pub fn check_head(query: &str, headers: &[(String, String)]) -> Vec<ContractDeviation> {
+/// request's, names in any case. The trusted headers are the identity
+/// headers the proxy removes before forwarding ([`crate::identity_headers`],
+/// one list), but those the site keeps (`trusted`: its
+/// `trusted_identity_headers`, set by another authenticating proxy in
+/// front of it).
+pub fn check_head(
+    query: &str,
+    headers: &[(String, String)],
+    trusted: &[HeaderName],
+) -> Vec<ContractDeviation> {
     let mut out = Vec::new();
     if let Some(name) = headers
         .iter()
         .map(|(k, _)| k.as_str())
-        .find(|k| TRUSTED_HEADERS.iter().any(|t| t.eq_ignore_ascii_case(k)))
+        .find(|k| crate::identity_headers::is_untrusted(k, trusted))
     {
         out.push(ContractDeviation::new(
             DeviationKind::TrustedHeaderSpoofing,
@@ -494,7 +457,7 @@ mod tests {
             (&*format!("t=%65{}", &none[1..]), headers(&[])),
         ] {
             assert_eq!(
-                kinds(&check_head(q, &h)),
+                kinds(&check_head(q, &h, &[])),
                 [DeviationKind::UnsignedToken],
                 "{q} {h:?}"
             );
@@ -526,7 +489,7 @@ mod tests {
             ("", headers(&[("Authorization", "Basic dXNlcjpwYXNz")])),
             ("q=eyJ&next=1", headers(&[("Accept", "application/json")])),
         ] {
-            assert!(check_head(q, &h).is_empty(), "{q} {h:?}");
+            assert!(check_head(q, &h, &[]).is_empty(), "{q} {h:?}");
         }
     }
 
@@ -538,7 +501,7 @@ mod tests {
             "x-webauth-user",
             "X-Middleware-Subrequest",
         ] {
-            let devs = check_head("", &headers(&[("Host", "a"), (name, "admin")]));
+            let devs = check_head("", &headers(&[("Host", "a"), (name, "admin")]), &[]);
             assert_eq!(
                 kinds(&devs),
                 [DeviationKind::TrustedHeaderSpoofing],
@@ -554,9 +517,39 @@ mod tests {
                     ("X-Request-Id", "1"),
                     ("X-User-Agent", "x"),
                     ("X-Forwarded-For", "203.0.113.1"),
-                ])
+                ]),
+                &[]
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn identity_headers_by_prefix_are_refused_and_trusted_ones_pass() {
+        for name in [
+            "X-Auth-Request-User",
+            "X-Consumer-Username",
+            "X-Authenticated-Userid",
+            "X-MS-Client-Principal-Name",
+            "X-Goog-Authenticated-User-Email",
+            "X-Amzn-Oidc-Identity",
+        ] {
+            let devs = check_head("", &headers(&[(name, "admin")]), &[]);
+            assert_eq!(
+                kinds(&devs),
+                [DeviationKind::TrustedHeaderSpoofing],
+                "{name}"
+            );
+        }
+        // A site behind another authenticating proxy trusts what it sets,
+        // and only that.
+        let trusted = [HeaderName::from_static("x-forwarded-user")];
+        let sent = headers(&[("X-Forwarded-User", "alice")]);
+        assert!(check_head("", &sent, &trusted).is_empty());
+        let sent = headers(&[("X-Forwarded-User", "alice"), ("Remote-User", "admin")]);
+        assert_eq!(
+            kinds(&check_head("", &sent, &trusted)),
+            [DeviationKind::TrustedHeaderSpoofing]
         );
     }
 

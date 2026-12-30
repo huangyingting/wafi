@@ -1387,7 +1387,10 @@ async fn guarded_inner(
 
         // The checks that need no contract (`api::generic`), then the
         // contract's.
-        let mut deviations = crate::api::generic::check_head(&query, &req_headers);
+        let trusted = site
+            .as_ref()
+            .map_or(&[][..], |s| &s.trusted_identity_headers[..]);
+        let mut deviations = crate::api::generic::check_head(&query, &req_headers, trusted);
         let mut matched = None;
         if let Some(spec) = api_ref.current_spec() {
             let creq = crate::api::ContractRequest {
