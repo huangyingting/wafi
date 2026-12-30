@@ -440,7 +440,9 @@ The canonical
 `tx.semantic_incomplete=<reason>` is logged (audit log) and adds a warning
 (3) to `tx.inbound_anomaly_score_pl1` (210006), so it counts with other
 signals and never blocks alone; a structural budget denies (tier
-`medium`). Only the structural reasons match by default because of how
+`medium`). Under the CRS, a single CRS detection rule corroborates rather
+than blocks (threshold 7, `crs-semantic.conf`; docs/evaluation.md,
+"Combining the CRS and the semantic rules"). Only the structural reasons match by default because of how
 often normal traffic is incomplete (requests with at least one notice,
 after these changes):
 Dev `benign_hard` 1.40% (1.33% with no Medium finding; 0.016% of
@@ -1005,7 +1007,7 @@ Key takeaways:
 ### Reproducible A/B evaluation & FTW regression export
 
 The canonical blocking SecLang ruleset (`crates/wafi-core/waf/semantic.conf`,
-IDs `210001–210007`, using `@detectSemantic medium decode` with `TX.0..=TX.5`
+IDs `210001–210009`, with `crs-semantic.conf`'s 210010 under the CRS, using `@detectSemantic medium decode` with `TX.0..=TX.5`
 captures) is wired into WaFi's evaluation suite for both local
 in-process and 3-VM Azure rig A/B runs (`crs` vs `semantic` vs `crs+semantic`):
 

@@ -42,6 +42,7 @@ import time
 EVAL_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = EVAL_DIR.parents[1]
 SEMANTIC_RULES = REPO_ROOT / "crates/wafi-core/waf/semantic.conf"
+CRS_SEMANTIC = REPO_ROOT / "crates/wafi-core/waf/crs-semantic.conf"
 HOLDOUT_USES = REPO_ROOT / "docs/locked-holdout-uses.log"
 DEFAULT_CRS_DIR = REPO_ROOT / "crates/wafi-modsec/test-rules/crs"
 DEFAULT_UNICODE_MAP = REPO_ROOT / "crates/wafi-modsec/tests/data/unicode.mapping"
@@ -116,7 +117,9 @@ def build_profile_conf(
         if profile == "crs":
             lines.append(f"Include {rules_glob}")
         else:
-            # As the gateway does: the semantic rules before CRS's REQUEST-949.
+            # As the gateway does: how the two decide together before the
+            # CRS rules, the semantic rules before CRS's REQUEST-949.
+            lines.append(f"Include {CRS_SEMANTIC}")
             rules = sorted(rules_glob.parent.glob("*.conf"))
             before = [f for f in rules if f.name < "REQUEST-949"]
             lines += [f"Include {f}" for f in before]

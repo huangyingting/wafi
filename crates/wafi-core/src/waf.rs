@@ -73,8 +73,11 @@ pub mod builtin {
     /// Engine settings: body access and processors, and the body-error
     /// rules of modsecurity.conf-recommended (200002-200016).
     pub const ENGINE: &str = include_str!("../waf/engine.conf");
-    /// The semantic engine's rules (210001-210007).
+    /// The semantic engine's rules (210001-210009).
     pub const SEMANTIC: &str = include_str!("../waf/semantic.conf");
+    /// How the CRS and the semantic rules decide together (210010 and the
+    /// rules that block alone), before the CRS rules when both run.
+    pub const CRS_SEMANTIC: &str = include_str!("../waf/crs-semantic.conf");
 }
 
 /// A request the rules would reject.
@@ -209,9 +212,10 @@ impl Waf {
     /// request body limit (`body_limit`: the largest a site accepts), the
     /// CRS's setup, `tuning` (generated SecLang: the LLM API's settings for
     /// its sites, the policy's CRS tuning, response inspection, virtual
-    /// patches), `before_crs`, the CRS rules with the semantic rules before its
-    /// blocking evaluation (REQUEST-949, so their anomaly score counts in
-    /// it), then the operator's `rules`. Without the CRS, the semantic rules
+    /// patches), `before_crs`, with the semantic rules how the two decide
+    /// together (crs-semantic.conf), the CRS rules with the semantic rules
+    /// before its blocking evaluation (REQUEST-949, so their anomaly score
+    /// counts in it), then the operator's `rules`. Without the CRS, the semantic rules
     /// come after the tuning.
     /// The hosts of the tuning's presets are read from its comments
     /// (`waf_tuning::PRESET_MAP`).
@@ -324,6 +328,10 @@ impl Waf {
         out.push('\n');
         for path in &config.before_crs {
             include(&mut out, path)?;
+        }
+        if crs_rules.is_some() && config.semantic {
+            out.push_str(builtin::CRS_SEMANTIC);
+            out.push('\n');
         }
         let mut semantic = config.semantic.then_some(builtin::SEMANTIC);
         for file in crs_rules.iter().flatten() {
@@ -880,6 +888,10 @@ mod tests {
         assert!(at("crs-setup.conf.example") < at("# tuning"));
         assert!(at("# tuning") < at("pl4.conf"));
         assert!(at("pl4.conf") < at("REQUEST-901-INITIALIZATION.conf"));
+        // How the two decide together: after the operator's settings, so
+        // that a threshold they set wins, and before the CRS rules.
+        assert!(at("pl4.conf") < at("id:210010"));
+        assert!(at("id:210010") < at("REQUEST-901-INITIALIZATION.conf"));
         // The semantic rules count in the CRS's blocking evaluation.
         assert!(at("id:210005") < at("REQUEST-949-BLOCKING-EVALUATION.conf"));
         assert!(at("REQUEST-949-BLOCKING-EVALUATION.conf") < at("after-crs"));
@@ -900,6 +912,64 @@ mod tests {
             b"username=alice&remember=1",
         );
         assert!(verdict.is_none(), "{verdict:?}");
+    }
+
+    /// With the semantic rules, a single CRS detection rule corroborates
+    /// rather than blocks (crs-semantic.conf: threshold 7), while the
+    /// access policy and the LFI rules still block alone; without them, or
+    /// with a threshold the tuning sets, the CRS blocks at 5 as before.
+    #[test]
+    fn crs_with_semantic_rules_blocks_on_corroboration() {
+        let root = repo_root();
+        let load = |semantic: bool, tuning: &str| {
+            let config = WafConfig {
+                mode: Mode::Block,
+                crs: Some(root.join("third_party/coreruleset")),
+                semantic,
+                before_crs: Vec::new(),
+                rules: Vec::new(),
+            };
+            Waf::load(&config, 1 << 20, tuning).unwrap().unwrap()
+        };
+        let combined = load(true, "");
+        let crs_alone = load(false, "");
+        let tuned = load(
+            true,
+            "SecAction \"id:9000100,phase:1,pass,nolog,t:none,\
+             setvar:tx.inbound_anomaly_score_threshold=5\"\n",
+        );
+        let h = headers(&[]);
+        let rules = |waf: &Waf, method: &str, uri: &str| {
+            waf.check_body(&head(method, uri, &h), b"").map(|v| v.rules)
+        };
+        let has = |rules: &Option<Vec<String>>, rule: &str| {
+            rules
+                .as_ref()
+                .is_some_and(|r| r.iter().any(|id| id == rule))
+        };
+        // One CRS XSS rule (941180, `<!--`) on a tracking beacon, which the
+        // semantic rules pass.
+        let beacon = "/l?act=PC.lcs&ts=1663227141179&svr=%3C!--cvweb03--%3E";
+        assert_eq!(rules(&combined, "GET", beacon), None);
+        let alone = rules(&crs_alone, "GET", beacon);
+        assert!(has(&alone, "941180"), "{alone:?}");
+        assert!(rules(&tuned, "GET", beacon).is_some());
+        // The access policy (911100, a method the API does not allow) and
+        // a restricted file (930130) block alone.
+        for (method, uri, rule) in [("PUT", "/", "911100"), ("GET", "/.git/", "930130")] {
+            for waf in [&combined, &crs_alone] {
+                let verdict = rules(waf, method, uri);
+                assert!(has(&verdict, rule), "{method} {uri}: {verdict:?}");
+            }
+        }
+        // Two CRS matches (a rule scores each value it matches) still block
+        // without a semantic finding, as does a semantic finding alone.
+        let two = "/l?svr=%3C!--cvweb03--%3E&alt=%3C!--cvweb04--%3E";
+        assert!(rules(&combined, "GET", two).is_some());
+        assert!(rules(&combined, "GET", "/?q=hello+world").is_none());
+        let sqli = "/search?q=1%27%20union%20select%20password%20from%20users--";
+        let verdict = rules(&combined, "GET", sqli);
+        assert!(has(&verdict, "210005"), "{verdict:?}");
     }
 
     /// Per-site tuning is an engine preset, chosen by the request's host:

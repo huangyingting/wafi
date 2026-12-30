@@ -857,13 +857,25 @@ the CRS settings of the LLM API for the LLM sites' hosts (GET/POST, JSON, no
 injection rules on completion prompts) and gRPC's content types for gRPC
 sites, the policy's CRS tuning (below),
 `before_crs` (the CRS's REQUEST-900 slot: e.g. `tx.blocking_paranoia_level`,
-argument limits), the CRS rules with the semantic rules (`@detectSemantic`, 210001–210007) before the
-CRS's blocking evaluation (REQUEST-949, so their anomaly score counts in it),
-then `rules`. The built-in files are in crates/wafi-core/waf/; `semantic =
-false` leaves the semantic rules out, and a site leaves them out with the
-policy's `disable_rules = ["210001-210007"]`. A semantic finding refuses
-(rules 210004/210005, logged as the request's rules); an inspection that hit a
-budget only adds 3 to the anomaly score (210006).
+argument limits), with the semantic rules how the two decide together
+(crs-semantic.conf), the CRS rules with the semantic rules (`@detectSemantic`,
+210001–210009) before the CRS's blocking evaluation (REQUEST-949, so their
+anomaly score counts in it), then `rules`. The built-in files are in
+crates/wafi-core/waf/; `semantic = false` leaves the semantic rules out, and a
+site leaves them out with the policy's `disable_rules = ["210001-210010"]`. A
+semantic finding refuses (rules 210004/210005, logged as the request's rules);
+an inspection that hit a budget only adds 3 to the anomaly score (210006).
+
+With the semantic rules, the CRS's anomaly threshold is 7 rather than 5
+unless crs-setup, the policy's `anomaly_threshold` or `before_crs` sets one
+(210010): a single CRS detection rule then corroborates, and two block. The
+access policy (allowed methods, content types and charsets, HTTP versions,
+restricted extensions and headers: 911100, 920420/920430/920440/920450/920480)
+and the LFI rules (REQUEST-930) still block alone (210008/210009). On
+wafi-datasets val this kept attack recall within 1.1 points and cut the
+benign requests refused by 36–45% (docs/evaluation.md, "Combining the CRS
+and the semantic rules"); `anomaly_threshold = 5` restores blocking on one
+rule.
 
 Requests without a body are inspected before routing; bodies are inspected
 after authentication (LLM) or after being read (proxy). LLM prompt fields are

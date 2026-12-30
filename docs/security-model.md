@@ -72,10 +72,15 @@ the operator's rule files (`before_crs`, `rules`); the gateway assembles the res
    site, scoped by Host in phase 1 as CRS documents), response inspection
    and virtual patches.
 4. The operator's `before_crs` files (the CRS's REQUEST-900 slot).
-5. The CRS rules, with `crates/wafi-core/waf/semantic.conf` (built in, the
-   `@detectSemantic` rules 210001–210007) before the CRS's blocking
+5. With the semantic rules, `crates/wafi-core/waf/crs-semantic.conf` (built
+   in): how the two decide together, a CRS anomaly threshold of 7 unless
+   one was set, and the CRS rules that still block alone (the access
+   policy, LFI); docs/evaluation.md, "Combining the CRS and the semantic
+   rules".
+6. The CRS rules, with `crates/wafi-core/waf/semantic.conf` (built in, the
+   `@detectSemantic` rules 210001–210009) before the CRS's blocking
    evaluation (REQUEST-949), so their anomaly score counts in it.
-6. The operator's `rules`.
+7. The operator's `rules`.
 
 The LLM API's settings (crates/wafi-core/src/security/waf_tuning.rs), for
 the LLM sites' requests only (by Host; every request when there are no
