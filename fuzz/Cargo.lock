@@ -3220,7 +3220,7 @@ version = "0.1.0"
 
 [[package]]
 name = "wafi-modsec"
-version = "0.20.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "regex",

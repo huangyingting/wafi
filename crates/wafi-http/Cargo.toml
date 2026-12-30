@@ -3,6 +3,7 @@ name = "wafi-http"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # High-performance, security-hardened HTTP/1.1 and HTTP/2 engine for WaFi.

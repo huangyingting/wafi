@@ -3,7 +3,10 @@ name = "wafi-inspect"
 description = "WaFi's inspection layer: a request analysis IR parsed once and shared by stages, the stage interface, cascades and streaming (docs/performance/architecture.md §4)"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# Partly derived from zentinel-modsec (Apache-2.0, NOTICE and
+# LICENSE-APACHE-2.0 in this directory); the rest is proprietary (the
+# repository's LICENSE).
+license = "LicenseRef-Proprietary AND Apache-2.0"
 publish.workspace = true
 
 [dependencies]

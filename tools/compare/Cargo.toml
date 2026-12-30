@@ -6,7 +6,8 @@
 name = "wafi-compare"
 version = "0.1.0"
 edition = "2024"
-license = "Proprietary"
+license = "LicenseRef-Proprietary"
+license-file = "../../LICENSE"
 publish = false
 
 [workspace]

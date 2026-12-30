@@ -3,6 +3,7 @@ name = "wafi-mem"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # memcpy, memmove, memset, memcmp and bcmp for the static (musl) release,

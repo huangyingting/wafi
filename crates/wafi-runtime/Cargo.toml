@@ -4,6 +4,7 @@ description = "WaFi's compute scheduler: one pool for CPU-heavy work (priorities
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]

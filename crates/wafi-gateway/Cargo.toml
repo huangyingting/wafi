@@ -3,6 +3,7 @@ name = "wafi-gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # The WaFi Gateway: the core with authentication and the LLM API.

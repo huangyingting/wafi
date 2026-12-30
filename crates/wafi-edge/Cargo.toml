@@ -3,6 +3,7 @@ name = "wafi-edge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # WaFi Edge: the gateway core as a reverse proxy and WAF, with

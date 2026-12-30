@@ -1,0 +1,149 @@
+WaFi
+Copyright (c) 2026 huangyingting. All rights reserved (see LICENSE).
+
+WaFi includes, or was partly ported from, the third-party components below.
+Each stays under its own licence, whose terms apply to that component; this
+file reproduces the notices those licences require. The Rust crates that
+are linked into the binaries (dependencies from crates.io) are listed, with
+their licence texts, in THIRD-PARTY-LICENSES, which every release package
+contains (scripts/release/third-party-licenses.py writes it).
+
+-----------------------------------------------------------------------------
+1. OWASP CRS (Core Rule Set) v4.32.0
+   Apache License 2.0. Copyright 2026 OWASP CRS project.
+   https://github.com/coreruleset/coreruleset
+
+   Shipped unmodified in third_party/coreruleset (rules/,
+   crs-setup.conf.example) and in the release package's coreruleset/
+   directory, with its licence (third_party/coreruleset/LICENSE). The
+   gateway loads it as its WAF rule set.
+
+-----------------------------------------------------------------------------
+2. zentinel-modsec 0.20.0
+   Apache License 2.0. Copyright Zentinel Contributors.
+   https://github.com/zentinelproxy/zentinel-modsec
+
+   A pure Rust ModSecurity rule engine. crates/wafi-modsec is derived from
+   it, and the request model and parsers of crates/wafi-inspect (src/model,
+   src/bytes.rs, src/xml.rs) were moved there from wafi-modsec; the
+   multipart processor (crates/wafi-inspect/src/model/multipart.rs) was
+   ported from PQCrypta/pqcrypta-proxy's vendored copy of the same crate
+   (Apache License 2.0). Modifications copyright the WaFi authors; they are
+   recorded in crates/wafi-modsec/README.md and in the Git history. The
+   licence text is in crates/wafi-modsec/LICENSE; the crates' own notices
+   are crates/wafi-modsec/NOTICE and crates/wafi-inspect/NOTICE.
+
+-----------------------------------------------------------------------------
+3. ModSecurity (libmodsecurity) v3.0.19
+   Apache License 2.0. Copyright (c) 2015 - 2021 Trustwave Holdings, Inc.
+   https://github.com/owasp-modsecurity/ModSecurity
+
+   wafi-modsec follows its semantics, and some transformations and
+   operators were ported from its sources (for example
+   crates/wafi-modsec/src/transformations/normalize.rs and
+   src/operators/pattern.rs, which name the files they follow).
+
+-----------------------------------------------------------------------------
+4. libinjection 4.0.2 (with the fix released as 4.0.3)
+   BSD 3-Clause License.
+   https://github.com/libinjection/libinjection
+
+   crates/wafi-modsec/src/libinjection is a line-by-line Rust port of its
+   SQL injection and XSS detectors and HTML5 tokenizer; the fingerprint and
+   keyword tables (sqli_data.rs, xss_data.rs) are generated from its C
+   sources. Its licence:
+
+   Copyright (c) 2012-2016, Nick Galbreath
+   Copyright (c) 2017-2024, libinjection Contributors
+   All rights reserved.
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are
+   met:
+
+   1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+   2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+   3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+   "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+   LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+   A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+   HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+   LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+   DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+   THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+   (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-----------------------------------------------------------------------------
+5. Unicode Character Database 18.0.0 (and the IDNA mapping table and
+   confusables data of the same version)
+   Unicode License v3. https://www.unicode.org/
+
+   Tables generated from these data files are compiled into
+   crates/wafi-common (src/unicode_data.rs, by scripts/gen_unicode.py) and
+   crates/wafi-classifier (src/tokenizer/grapheme_data.rs, by
+   scripts/gen_graphemes.py). Its licence:
+
+   UNICODE LICENSE V3
+
+   COPYRIGHT AND PERMISSION NOTICE
+
+   Copyright © 1991-2026 Unicode, Inc.
+
+   NOTICE TO USER: Carefully read the following legal agreement. BY
+   DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+   SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+   TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+   DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+   Permission is hereby granted, free of charge, to any person obtaining a
+   copy of data files and any associated documentation (the "Data Files") or
+   software and any associated documentation (the "Software") to deal in the
+   Data Files or Software without restriction, including without limitation
+   the rights to use, copy, modify, merge, publish, distribute, and/or sell
+   copies of the Data Files or Software, and to permit persons to whom the
+   Data Files or Software are furnished to do so, provided that either (a)
+   this copyright and permission notice appear with all copies of the Data
+   Files or Software, or (b) this copyright and permission notice appear in
+   associated Documentation.
+
+   THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+   KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+   THIRD PARTY RIGHTS.
+
+   IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+   BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+   OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+   WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+   ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+   FILES OR SOFTWARE.
+
+   Except as contained in this notice, the name of a copyright holder shall
+   not be used in advertising or otherwise to promote the sale, use or other
+   dealings in these Data Files or Software without prior written
+   authorization of the copyright holder.
+
+-----------------------------------------------------------------------------
+Downloaded at run time, not shipped
+
+- The LLM guard's prompt-injection model,
+  protectai/deberta-v3-base-prompt-injection-v2 (Apache License 2.0), is
+  fetched by `wafi-gateway guard fetch-model` from Hugging Face at a pinned
+  revision (crates/wafi-llm/src/guard/injection_model.rs) when an operator
+  enables the guard.
+
+Test suites, reference implementations and datasets used only by the tests,
+benchmarks and evaluations are fetched at run time by
+scripts/test/testdata/fetch.sh and other scripts, each with its licence
+noted there; none of them is in the repository or in a release.

@@ -3,6 +3,7 @@ name = "wafi-grammar"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 description = "Declarative injection grammars: language specs compiled to lexer DFAs and token-pattern automata (docs/waf/declarative-engine.md)"
 
