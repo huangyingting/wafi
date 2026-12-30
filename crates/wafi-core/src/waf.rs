@@ -824,15 +824,18 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
-    /// The LLM gateway's WAF: the CRS with the tuning a configuration
-    /// without sites (the LLM API alone) gets.
+    /// The LLM gateway's WAF: the CRS with the tuning of one LLM site for
+    /// every host.
     pub fn test_waf() -> Waf {
         let root = repo_root();
-        let tuning = crate::security::waf_tuning::generate(
-            &crate::config::Config::default(),
-            &Default::default(),
-        )
-        .unwrap();
+        let llm = crate::config::Config {
+            sites: vec![crate::config::Site {
+                kind: crate::config::SiteKind::new("llm"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let tuning = crate::security::waf_tuning::generate(&llm, &Default::default()).unwrap();
         Waf::load(
             &WafConfig {
                 mode: Mode::Block,

@@ -21,9 +21,7 @@ use std::fmt::Write;
 use anyhow::{bail, ensure};
 
 use super::policy::{CrsTuning, Exclusion, WafTuning};
-use crate::config::Config;
-#[cfg(test)]
-use crate::config::SiteKind;
+use crate::config::{Config, SiteKind};
 
 /// What the LLM API's sites take, in place of CRS's defaults: GET and
 /// POST, JSON. Pipe-delimited as CRS 4.31+ requires (earlier releases match
@@ -457,12 +455,16 @@ pub fn render(
     Ok(out)
 }
 
-/// The requests of the LLM API's sites: their hosts; the hosts no other
-/// site names when an LLM site names none; every request when there are no
-/// sites (the LLM API alone). `None` without LLM sites.
+/// The requests of the LLM API's sites (`kind = "llm"`, or no `kind` where
+/// the product's default is the LLM API: wafi-gateway): their hosts; the
+/// hosts no other site names when an LLM site names none; every request
+/// when there are no sites and the product serves the LLM API alone then.
+/// `None` without LLM sites (wafi-edge never has one).
 fn llm_scope(config: &Config) -> Option<Scope> {
     if config.sites.is_empty() {
-        return Some(Scope::All);
+        let product = crate::ext::product();
+        let llm = product.implicit_site && !SiteKind::new(product.default_kind).is_web();
+        return llm.then_some(Scope::All);
     }
     let llm: Vec<_> = config.sites.iter().filter(|s| !s.kind.is_web()).collect();
     if llm.is_empty() {
