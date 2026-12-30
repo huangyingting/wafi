@@ -1,10 +1,22 @@
 # WaFi Gateway
 
-A single static binary that terminates TLS for your hosts with automatic
-certificates, filters requests with the OWASP Core Rule Set, and serves either
-an **OpenAI / Azure OpenAI compatible LLM API** or **ordinary web applications
-behind a reverse proxy**. It runs inside WaFi, and standalone on any Linux VM
-in place of Caddy.
+This is the operator's manual of the WaFi gateway: how to install it, how
+to configure it, and how to run it. It is written for someone setting the
+gateway up for the first time, and it is the reference for every setting
+afterwards. It ships as the README of the release tarball.
+
+The gateway is a single static binary for x86-64 Linux. It terminates TLS
+for your hosts with automatic certificates, inspects requests with a web
+application firewall (the OWASP Core Rule Set and WaFi's own semantic
+rules), and serves either an **OpenAI / Azure OpenAI compatible LLM API** or
+**ordinary web applications behind a reverse proxy**, or both. It is the
+gateway of the WaFi LLM service, and runs standalone on any Linux VM in
+place of Caddy or nginx.
+
+New to the gateway? Read [How the gateway works](#how-the-gateway-works)
+for the terms and the overall picture, then [Install](#install) and
+[Configuration model](#configuration-model). The rest of the document is
+reference: look up the section you need.
 
 | Capability | How |
 | --- | --- |
@@ -23,9 +35,149 @@ in place of Caddy.
 | Reverse proxy | Host and path routing; load balancing (weighted round robin, least connections, random, failover, consistent hashing, sticky sessions) with passive and active health checks and method-aware retries; rewrites, redirects, header rules, CORS; an RFC 9111 response cache; streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip) |
 | Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
 | Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
-| TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
+| TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); PostgreSQL, MySQL, Redis and SSH inspection (users, databases, commands, read-only); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
 | HTTP versions | HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) on the same port, with the same protections |
 | Operations | `wafi-gateway check`; zero-downtime reloads and upgrades (`systemctl reload`: a new process takes over the sockets, bad configurations leave the old one serving); Prometheus metrics; JSON request log |
+
+## Contents
+
+- [How the gateway works](#how-the-gateway-works): terms, the path of a request, the two configuration files
+- [Products and modules](#products-and-modules): `wafi-gateway` and `wafi-edge`
+- [Install](#install)
+- [Configuration](#configuration)
+  - [Configuration model](#configuration-model): scopes, profiles, attachments, precedence, the floor
+  - [TLS](#tls): ACME, DNS challenges, on-demand certificates
+  - [Sites](#sites): routes, proxying, gRPC, files, headers, CORS, load balancing, cache, mutual TLS, forward auth, upstream credentials, plugins
+  - [TCP (layer 4)](#tcp-layer-4), [UDP](#udp)
+  - [WAF](#waf): what the WAF loads and how the CRS and the semantic rules decide together
+  - [Authentication](#authentication): API keys, Entra ID, any OAuth 2.0 / OpenID Connect provider
+  - [LLM routing](#llm-routing): pools, providers, models
+- [Security policy](#security-policy)
+  - [Rules](#rules), [Bots](#bots)
+  - [Profiles: how each site and route is protected](#profiles-how-each-site-and-route-is-protected)
+  - [Deep inspection](#deep-inspection-proxy-and-static-sites-and-routes): responses, uploads, WebSocket messages
+  - [LLM protection](#llm-protection): personal data, credentials, prompt injection, Content Safety
+  - [Edge protection and DDoS](#edge-protection-and-ddos): connection limits, TLS, the compute pool, XDP
+  - [Reputation, escalation and the under-attack mode](#reputation-escalation-and-the-under-attack-mode)
+  - [Behaviour, client checks, threat intelligence, APIs](#behaviour-client-checks-threat-intelligence-apis)
+  - [Operators, policy versions, false positives, virtual patches](#operators-policy-versions-false-positives-virtual-patches)
+  - [Floods that fill the link](#floods-that-fill-the-link), [Several instances, SIEM, CDNs](#several-instances-siem-cdns), [Tracing](#tracing)
+- [Operations](#operations): commands, reloads, logs, metrics
+- [Migrating from Caddy](#migrating-from-caddy)
+
+## How the gateway works
+
+### Terms
+
+| Term | Meaning |
+| --- | --- |
+| **Site** | A `[[sites]]` entry in gateway.toml: the host names it answers and what serves them. Every site has a `name`. |
+| **Route** | A path prefix of a site (`[[sites.routes]]`), served by its own handler: `/api/` to other upstreams, `/assets/` from a directory, `/ai/` by the LLM API. |
+| **Handler kind** | What serves a site or route: `proxy` (forwards to upstream servers), `static` (files from a directory) or `llm` (the OpenAI-compatible LLM API, in `wafi-gateway` only). |
+| **Upstream** | A server the gateway forwards requests to. |
+| **Scope** | The site and route a request was resolved to. Protection is configured per scope, and every check after the resolution uses that one answer. |
+| **Edge guard** | The stage every public request passes before its handler sees it: site and route resolution, bans, policy rules, rate limits, authentication and the WAF on the request's head. |
+| **WAF** | Web application firewall: inspects requests (and optionally responses) for attacks. WaFi's WAF engine reads ModSecurity's rule language (SecLang) and follows libmodsecurity 3's behaviour. |
+| **CRS** | The OWASP Core Rule Set, the open rule set ModSecurity-compatible WAFs run (rule IDs 9xxxxx, grouped by attack class: SQL injection 942, XSS 941, ...). The release bundles CRS 4.32. |
+| **Anomaly score, threshold** | CRS rules add points to a request's anomaly score instead of blocking on their own; a request whose score reaches the inbound threshold (CRS's default 5) is blocked. |
+| **Paranoia level** | 1 to 4: how many CRS rules run. Higher levels catch more and refuse more legitimate traffic (false positives). |
+| **Semantic rules** | WaFi's own WAF rules (IDs 210001–210011): they parse values as SQL, HTML and JavaScript, shell, templates and other languages instead of matching patterns ([waf-semantic-engine.md](waf-semantic-engine.md)). |
+| **Mode** | How a protection acts: `off` (not evaluated), `detect` (findings are logged and audited, nothing is refused) or `block` (findings are refused). |
+| **Security policy** | security.toml: how requests are protected. It reloads without a restart. |
+| **Profile** | A named set of protection settings in the security policy (`[profiles.<name>]`). Built-in ones exist for each handler kind. |
+| **Attachment** | Where the policy applies a profile and overrides: `[defaults]` (every request), `[sites.<name>]` (a site), `[sites.<name>.routes."<path>"]` (a route). |
+| **Floor** | `[floor]`: the minimum protection no attachment may go below; a policy that does is refused. |
+| **Preset** | One compiled variant of the WAF's rules. Each distinct effective WAF setting becomes one preset; requests pick theirs by their scope. |
+
+### The path of a request
+
+A request passes these stages in order. Any stage can refuse it; the
+refusal goes back through the response stages (headers, CORS), is logged,
+audited and counted toward the client's automatic ban and reputation.
+
+```mermaid
+flowchart TD
+    C([Client]) --> XDP["XDP packet filter, optional, in the network driver:<br/>bans, block lists, SYN and QUIC rates"]
+    XDP --> L["Listener: connection caps, bans and JA4 refusals<br/>before the TLS handshake, TLS, read timeouts"]
+    L --> PARSE["HTTP/1.1, HTTP/2 or HTTP/3 parser:<br/>size limits, request smuggling refused"]
+    PARSE --> RW["The site's rewrites"]
+    RW --> RES["Site by host, route by path:<br/>the request's scope"]
+    RES --> G["Edge guard: origin check, bans, policy rules,<br/>reputation and under-attack mode, per-IP budget,<br/>client certificates, CORS preflights"]
+    G --> AUTH["Authentication:<br/>API keys, OAuth / OpenID Connect, Entra ID"]
+    AUTH --> API["API protection on the request:<br/>contract, parameters, BOLA"]
+    API --> W1["WAF on the request line and headers<br/>(the whole request when it has no body)"]
+    W1 --> FA["forward_auth, then the site's redirects"]
+    FA --> PL["proxy-wasm plugins"]
+    PL --> H{"Handler of the route's kind"}
+    H -->|proxy| PX["Body: WAF body phase, upload scan,<br/>JSON Schema; then the upstream"]
+    H -->|static| ST["Files from root"]
+    H -->|llm| LL["WAF body phase, request limits,<br/>LLM protection of the prompts; then the model"]
+    PX --> RI["Response inspection:<br/>WAF response phases, API response checks"]
+    LL --> LO["LLM protection of the completion,<br/>streamed or not"]
+    RI --> OUT["Response headers, CORS, compression"]
+    ST --> OUT
+    LO --> OUT
+    OUT --> C2([Client])
+```
+
+Each stage is configured in one place:
+
+| Stage | Configured in | Section |
+| --- | --- | --- |
+| XDP filter | gateway.toml `[xdp]` | [Edge protection and DDoS](#edge-protection-and-ddos) |
+| Listener limits, TLS | gateway.toml `[edge]`, `[tls]` | [Edge protection and DDoS](#edge-protection-and-ddos), [TLS](#tls) |
+| Rewrites, routes, redirects, headers, CORS | gateway.toml `[[sites]]` | [Sites](#sites) |
+| Bans, rules, rate limits, bots, reputation | security.toml, global sections | [Security policy](#security-policy) |
+| Authentication | gateway.toml `[sites.auth]`, `[[oauth]]`, `[entra]`, `keys_file` | [Authentication](#authentication) |
+| API protection, WAF modes and tuning, deep inspection, LLM protection | security.toml, per scope | [Profiles](#profiles-how-each-site-and-route-is-protected) |
+| What the WAF loads | gateway.toml `[waf]` | [WAF](#waf) |
+| Handlers | gateway.toml `[[sites]]`, `[[pools]]`, `[[models]]` | [Sites](#sites), [LLM routing](#llm-routing) |
+
+Bans, policy rules, rate limits, reputation and XDP judge the client, so
+they are global. Everything from authentication on is set per site and
+route.
+
+### The two configuration files
+
+gateway.toml says **what serves** a request; security.toml (the security
+policy) says **how it is protected**. The policy refers to sites by their
+`name` and to routes by their `path`, never by host, so hosts can change
+without touching the policy:
+
+```mermaid
+flowchart LR
+    subgraph GW["gateway.toml: what serves"]
+        S["[[sites]] name = app<br/>hosts, kind = proxy, upstreams"]
+        R1["[[sites.routes]] path = /admin/"]
+        R2["[[sites.routes]] path = /ai/, kind = llm"]
+        S --> R1
+        S --> R2
+    end
+    subgraph SEC["security.toml: how it is protected"]
+        D["[defaults]"]
+        SA["[sites.app]"]
+        RA["[sites.app.routes.#quot;/admin/#quot;]"]
+        PR["[profiles.admin-strict]"]
+        F["[floor]"]
+    end
+    SA -. "by name" .-> S
+    RA -. "by path" .-> R1
+    RA -- "profile =" --> PR
+```
+
+A scope's effective settings are layers merged in order, a later layer
+winning, and then checked against the floor:
+
+```mermaid
+flowchart LR
+    B["built-in profile of the<br/>handler kind: web, static, llm"] --> D["[defaults]"]
+    D --> S["[sites.NAME]"]
+    S --> R["[sites.NAME.routes.#quot;PATH#quot;]"]
+    R --> E["effective settings<br/>of the scope"]
+    F["[floor]"] -. "every scope must keep it,<br/>else the policy is refused" .-> E
+```
+
+[Configuration model](#configuration-model) has the details.
 
 ## Products and modules
 
@@ -34,7 +186,7 @@ The gateway is a core (reverse proxy and WAF) with modules compiled in:
 | Crate | What it adds |
 | --- | --- |
 | `wafi-core` | Listeners (HTTP/1, 2, 3), TLS and certificates, XDP, the edge guard (bans, policy, rate limits, WAF), `proxy` and `static` sites, `forward_auth`, metrics, admin API, zero-downtime reloads |
-| `wafi-auth` | API keys, OAuth / OpenID Connect, Entra ID; lockout; `[sites.auth]` |
+| `wafi-auth` | API keys (`keys_file`, the `keys` command), OAuth / OpenID Connect (`[[oauth]]`), Entra ID (`[entra]`), lockout (`[auth_lockout]`), per-site authentication (`[sites.auth]`), operator sign-in to the admin API and console (`[admin_auth]`) |
 | `wafi-llm` | `llm` sites and routes (the OpenAI-compatible API), model routing, quotas, the policy's `llm` capability, `guard` command |
 | `wafi-wasm` | proxy-wasm plugins (`[[plugins]]`, per-site `plugins`) |
 
@@ -62,7 +214,7 @@ ExecReload=
 ExecReload=/usr/local/bin/wafi-edge reload --config /etc/wafi/gateway.toml --pid $MAINPID
 ```
 
-`docs/extensions.md` describes the extension API for writing modules.
+[extensions.md](extensions.md) describes the extension API for writing modules.
 
 ## Install
 
