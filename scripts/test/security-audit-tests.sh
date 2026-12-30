@@ -19,7 +19,7 @@ echo "==> [1/12] wafi-common: tar/PAX, Unicode/IDNA, S3-FIFO LRU, YAML/regex/cod
 cargo test -p wafi-common --test security_invariants --test limits
 
 echo "==> [2/12] wafi-auth: auth/strip_credentials differential, lockout, SSRF/config invariants, hostile JWTs and introspection, keys file, console sign-in"
-cargo test -p wafi-auth --test security_invariants --test oauth_tokens --test credentials --test admin_signin
+cargo test -p wafi-auth --test security_invariants --test oauth_tokens --test credentials --test admin_signin --test module
 
 echo "==> [3/12] wafi-inspect: IR body-processor salvage (#126), NDJSON/XML/multipart/JSON budgets & decoding"
 cargo test -p wafi-inspect --test ir
@@ -40,7 +40,7 @@ echo "==> [8/12] wafi-classifier: crafted safetensors & tokenizer resource-bound
 cargo test -p wafi-classifier --test safetensors_crafted --test tokenizer_limits
 
 echo "==> [9/12] wafi-llm: Unicode/SSE/schema/streaming/combinatorial cross-surface split discovery, request bounds, quotas, stream processor"
-cargo test -p wafi-llm --test guard_invariants --test request_limits --test sse_stream
+cargo test -p wafi-llm --test guard_invariants --test request_limits --test sse_stream --test request_guard_positions --test response_guard_shapes --test node_table
 
 echo "==> [10/12] wafi-wasm: WASM plugin sandbox isolation & resource limits"
 cargo test -p wafi-wasm --test plugins
