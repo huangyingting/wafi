@@ -5,7 +5,7 @@
 mod grammar;
 mod lexer;
 
-use crate::profile::{ByteClass, ByteProfile, binary_policy, is_verified_binary};
+use crate::profile::{ByteClass, ByteProfile, binary_policy, find_any, is_verified_binary};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use grammar::{Before, Seen};
 
@@ -248,6 +248,35 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
         let mut word_all_alpha = bytes[0].is_ascii_alphabetic();
 
         while i < scan_len {
+            // Only `)`, `w` and `u` (either case) start a probe; the bytes
+            // before the next one just move the word count, which stops
+            // mattering once two prose words are seen (`union` needs fewer).
+            let rest = &bytes[i..];
+            let next = if prose_words >= 2 {
+                find_any(rest, *b")wW")
+            } else {
+                find_any(rest, *b")wWuU")
+            };
+            let j = next.map_or(scan_len, |k| i + k);
+            if prose_words < 2 {
+                for &c in &bytes[i..j] {
+                    if c <= 0x20 {
+                        if in_word && word_all_alpha {
+                            prose_words += 1;
+                        }
+                        in_word = false;
+                    } else if !in_word {
+                        in_word = true;
+                        word_all_alpha = c.is_ascii_alphabetic();
+                    } else {
+                        word_all_alpha &= c.is_ascii_alphabetic();
+                    }
+                }
+            }
+            i = j;
+            if i == scan_len {
+                break;
+            }
             let b = bytes[i];
             if has_paren && b == b')' && bytes[i - 1] != b')' {
                 let mut k = i;
