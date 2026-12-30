@@ -119,8 +119,9 @@ short texts to a GPU and back would cost more than the GPU saves.
 
 The prompt-injection classifier
 ([LLM protection](gateway.md#llm-protection)) measured on 4-vCPU Spot VMs
-in japaneast, 2026-12-25 (later classifier changes are not reflected;
-re-measure before relying on small differences):
+in japaneast, 2026-12-25. The int8 kernels changed after this run
+(activations quantized in vector registers, 2026-12-27), so the `int8`
+column in particular may be out of date:
 - **Texts:** short (15 tokens), mid (97) and long (512).
 - **Threads:** 1 and 4 per classification (`threads`).
 - **Method:** each configuration ran as a fresh process in each of three
