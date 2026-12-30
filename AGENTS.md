@@ -60,6 +60,22 @@ directory), `semantic` (on by default) and `rules` (extra files).
      strict, and bounded, and **fail closed** (flag or block structurally
      ambiguous input at the policy layer) instead
      (docs/engineering-lessons.md §4, #172).
+   - **Bound security-review loops; never chase "zero findings" on semantic
+     analysers.** Split findings into two classes:
+     - *Must-fix defects*: crashes/panics, unbounded memory or `O(N^2)` CPU
+       DoS (verified with a concrete reproducer at realistic input limits),
+       request smuggling, auth/BOLA/tenant/CRS-isolation bypasses, and
+       secret-redaction leaks.
+     - *WAF detection edge cases* (`wafi-semantic` parser differentials,
+       adversarial inputs targeting false-positive guards, rare budget-cap
+       signalling gaps): do not fix blindly. Fix only if it is a realistic
+       attack vector not already caught by normalization/CRS/classifier, and
+       does not raise false positives (keep size/probe limits as
+       `IncompleteInspection` signals, never findings).
+     - **Hard stop:** cap automated audit→fix cycles at **2 rounds** per
+       module/batch. After round 2, fix only verified must-fix defects and
+       file remaining edge cases as issues; let real attack/FP corpora and
+       benchmarks drive further detector changes.
 2. **Own the code on the request path.** Third-party crates on the hot or
    untrusted-input path are replaced with in-house code, kept only if it is
    conformant (official suites, differential tests against the replaced
