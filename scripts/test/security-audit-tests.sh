@@ -25,7 +25,7 @@ echo "==> [3/12] wafi-inspect: IR body-processor salvage (#126), NDJSON/XML/mult
 cargo test -p wafi-inspect --test ir --test graphql_lexer
 
 echo "==> [4/12] wafi-modsec: chain symmetry, audit redaction, persistent TTL/overflow, RFC 9110 CT, WAFFLED salvage, hostile bodies"
-cargo test -p wafi-modsec --test security_invariants --test audit_log --test crs_request_bodies --test hostile_bodies --test persistent_collections --test wafi_extensions
+cargo test -p wafi-modsec --test security_invariants --test audit_log --test crs_request_bodies --test hostile_bodies --test persistent_collections --test wafi_extensions --test audit_response_redaction
 
 echo "==> [5/12] wafi-http-types: RFC 3986 URI/authority/port/scheme and HeaderName differential invariants"
 cargo test -p wafi-http-types --test uri_differential --test header_diff --test msg_differential
