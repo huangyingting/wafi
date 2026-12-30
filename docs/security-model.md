@@ -57,7 +57,7 @@ copy of zentinel-modsec) with the OWASP Core Rule Set vendored in
 `third_party/coreruleset` (v4.32.0; installed at
 `/usr/share/wafi/coreruleset`). `[waf]` names the CRS directory (`crs`),
 switches the semantic engine's rules (`semantic`, on by default) and adds
-the operator's rule files (`rules`); the gateway assembles the rest itself
+the operator's rule files (`before_crs`, `rules`); the gateway assembles the rest itself
 (`crates/wafi-core/src/waf.rs`), in this order:
 
 1. `crates/wafi-core/waf/engine.conf` (built in): engine settings, body
@@ -71,10 +71,11 @@ the operator's rule files (`rules`); the gateway assembles the rest itself
    disabled rules, exclusions, methods and content types, globally and per
    site, scoped by Host in phase 1 as CRS documents), response inspection
    and virtual patches.
-5. The CRS rules, with `crates/wafi-core/waf/semantic.conf` (built in, the
+5. The operator's `before_crs` files (the CRS's REQUEST-900 slot).
+6. The CRS rules, with `crates/wafi-core/waf/semantic.conf` (built in, the
    `@detectSemantic` rules 210001–210007) before the CRS's blocking
    evaluation (REQUEST-949), so their anomaly score counts in it.
-6. The operator's `rules`.
+7. The operator's `rules`.
 
 WaFi tuning (`crs-llm.conf`):
 

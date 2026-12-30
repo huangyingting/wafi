@@ -8,7 +8,7 @@
 //! ([`crate::waf::Waf::check_body_after_with`]), so rules inspect them with
 //! the one `@detectSemantic` policy: tiers, structural budgets, incomplete
 //! inspections (#158), audit evidence and anomaly score
-//! (scripts/bench/eval/semantic-rules.conf).
+//! (crates/wafi-core/waf/semantic.conf).
 //!
 //! The frames of a gRPC stream after the first ones arrive once the WAF's
 //! transaction is over: the gRPC guard judges those itself, with the same
@@ -651,6 +651,7 @@ mod tests {
                 mode: crate::waf::Mode::Block,
                 crs: None,
                 semantic: true,
+                before_crs: Vec::new(),
                 rules: vec![],
             },
             1 << 20,

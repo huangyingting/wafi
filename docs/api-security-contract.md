@@ -157,9 +157,12 @@ All extensions are optional; standard OpenAPI 3.0 / 3.1 specs work out of the bo
 
 ## 7. Zero-rule-fitting validation against 2020–2026 CVEs
 
-`scripts/bench/eval/sync_cves.py` exports 2020–2026 API Security CVEs
-(`cves_api_security.jsonl.zst`: IDOR/BOLA, Auth-Bypass/BAC, Shadow/Sensitive
-Exposure, and Parameter-Abuse/Drift). Integration tests in
+The 2020–2026 API Security CVEs come from wafi-datasets' `api_security`
+split (`02_splits/api_security/cves_api_security.jsonl.zst`, and
+`cves_api_security_temporal.jsonl.zst` for 2025–2026: IDOR/BOLA,
+Auth-Bypass/BAC, Shadow/Sensitive Exposure, and Parameter-Abuse/Drift),
+scored by `cargo run --release -p wafi-core --example api_cve_eval -- --cves <file>`
+(docs/evaluation.md). Integration tests in
 `crates/wafi-core/tests/api_security.rs` validate the engine by declaring only
 clean, normal application OpenAPI contracts (zero CVE signatures) and verifying
 that benign traffic passes with 0% FPR while real CVE traces are caught purely

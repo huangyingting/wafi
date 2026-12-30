@@ -116,6 +116,7 @@ fn waf() -> WafConfig {
         mode: Mode::Block,
         crs: Some(repo("third_party/coreruleset")),
         semantic: false,
+        before_crs: Vec::new(),
         rules: vec![],
     }
 }
@@ -490,6 +491,7 @@ async fn waf_sees_the_connection_header_the_client_sent() {
             mode: Mode::Block,
             crs: None,
             semantic: false,
+            before_crs: Vec::new(),
             rules: vec![rules],
         }),
         sites: vec![proxy_site(
@@ -678,6 +680,7 @@ async fn a_decompression_bomb_is_refused_early() {
         mode: Mode::Block,
         crs: None,
         semantic: false,
+        before_crs: Vec::new(),
         rules: vec![rules],
     };
     let mut site = proxy_site(
@@ -895,6 +898,7 @@ async fn websocket_waf_sees_connection_nominated_headers_on_messages() {
             mode: Mode::Block,
             crs: None,
             semantic: false,
+            before_crs: Vec::new(),
             rules: vec![rules],
         }),
         security: wafi_core::config::SecurityConfig {

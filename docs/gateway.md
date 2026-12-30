@@ -846,14 +846,16 @@ sessions are not handed over).
 mode = "block"                          # off | detect | block; [[sites]] waf overrides
 crs = "/usr/share/wafi/coreruleset"     # the OWASP CRS directory; omit for none
 semantic = true                         # the semantic engine's rules (default)
+before_crs = ["/etc/wafi/waf/setup.conf"]  # optional: settings and exclusions before the CRS rules
 rules = ["/etc/wafi/waf/local.conf"]    # optional: your rule files, loaded last
 ```
 
 The gateway assembles the rule set itself: its engine settings (body
 processors, the body-error rules 200002–200016), `SecRequestBodyLimit` set to
 the largest `max_body_bytes` of any site, the CRS's `crs-setup.conf.example`,
-the CRS settings for the LLM API, the policy's CRS tuning (below), the CRS
-rules with the semantic rules (`@detectSemantic`, 210001–210007) before the
+the CRS settings for the LLM API, the policy's CRS tuning (below),
+`before_crs` (the CRS's REQUEST-900 slot: e.g. `tx.blocking_paranoia_level`,
+argument limits), the CRS rules with the semantic rules (`@detectSemantic`, 210001–210007) before the
 CRS's blocking evaluation (REQUEST-949, so their anomaly score counts in it),
 then `rules`. The built-in files are in crates/wafi-core/waf/; `semantic =
 false` leaves the semantic rules out, and a site leaves them out with the

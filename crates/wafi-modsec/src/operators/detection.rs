@@ -81,7 +81,7 @@ fn parse_incomplete_policy(op_name: &str, policy: &str) -> Result<IncompletePoli
 /// `decode_budget`, ...). `TX.2` is `medium` for a structural budget (it
 /// counts as a finding) and `incomplete` otherwise, so a rule can record it
 /// with `setvar:'tx.semantic_%{TX.2}=%{TX.0}'`
-/// (scripts/bench/eval/semantic-rules.conf).
+/// (crates/wafi-core/waf/semantic.conf).
 fn incomplete_match<'a>(
     policy: IncompletePolicy,
     structural_matches: bool,

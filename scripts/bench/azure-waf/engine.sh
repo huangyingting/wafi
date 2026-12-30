@@ -48,7 +48,7 @@ sudo chmod 755 /etc/bench/ext/appgw-waf.start /etc/bench/ext/appgw-waf.stop
 # CRS 3.3.2 at PL1 (production settings), beside the CRS 4.32 -waf variants.
 test -d /opt/bench/crs3 || { echo "no /opt/bench/crs3 (setup.sh copies it when testdata has CRS 3.3)"; exit 1; }
 sed "s|@CRS@|/opt/bench/crs3|" waf.conf.in | sudo tee /etc/bench/waf33.conf > /dev/null
-sudo sed 's|/etc/bench/waf.conf|/etc/bench/waf33.conf|' /etc/bench/wafi-waf.toml | sudo tee /etc/bench/wafi-waf33.toml > /dev/null
+sudo sed 's|/opt/bench/coreruleset|/opt/bench/crs3|' /etc/bench/wafi-waf.toml | sudo tee /etc/bench/wafi-waf33.toml > /dev/null
 sudo sed 's|/etc/bench/waf.conf|/etc/bench/waf33.conf|' /etc/bench/nginx-waf.conf | sudo tee /etc/bench/nginx-waf33.conf > /dev/null
 sudo wafi-gateway check --config /etc/bench/wafi-waf33.toml > /dev/null
 sudo nginx -t -c /etc/bench/nginx-waf33.conf 2> /dev/null

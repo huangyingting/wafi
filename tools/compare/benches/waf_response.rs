@@ -39,6 +39,7 @@ fn waf() -> Waf {
             mode: Mode::Block,
             crs: Some(crs.into()),
             semantic: false,
+            before_crs: Vec::new(),
             rules: vec![conf.to_path_buf()],
         },
         1 << 20,

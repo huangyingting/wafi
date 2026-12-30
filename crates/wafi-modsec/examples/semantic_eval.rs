@@ -12,7 +12,7 @@
 //! as wafi-modsec's body processors parse it (the evaluator also parses a
 //! JSON body sent as `text/plain` or without a Content-Type as JSON). The
 //! raw-body check of a structured body runs the languages rule 210003 of
-//! `scripts/bench/eval/semantic-rules.conf` runs (read from that file).
+//! `crates/wafi-core/waf/semantic.conf` runs (read from that file).
 //! `scripts/eval/semantic-eval.sh` runs it, and the rule file, over the
 //! val slices and prints the tables docs/evaluation.md quotes.
 //!

@@ -36,11 +36,13 @@ sed "s|@CRS@|/opt/bench/coreruleset|" "$HERE/waf.conf.in" > /etc/bench/waf.conf
 # 900005) and an inbound anomaly threshold of 1, so any matching rule blocks.
 ACC='SecAction "id:900005,phase:1,nolog,pass,ctl:ruleRemoveById=910000,setvar:tx.blocking_paranoia_level=4,setvar:tx.crs_validate_utf8_encoding=1,setvar:tx.arg_name_length=100,setvar:tx.arg_length=400,setvar:tx.total_arg_length=64000,setvar:tx.max_num_args=255,setvar:tx.max_file_size=64100,setvar:tx.combined_file_sizes=65535,setvar:tx.inbound_anomaly_score_threshold=1"'
 awk -v acc="$ACC" '/^Include .*crs-setup/ { print acc } { print }' /etc/bench/waf.conf > /etc/bench/waf-acc.conf
+echo "$ACC" > /etc/bench/acc.conf
 # The paranoia level 4 variants (*-pl4, scripts/eval/blazehttp.sh): the same rules at
 # paranoia level 4 with CRS's default anomaly threshold (5), as a deployment
 # would run them, and as BlazeHTTP's published "ModSecurity PARANOIA 4".
 PL4='SecAction "id:900006,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=4"'
 awk -v pl4="$PL4" '/^Include .*crs-setup/ { print pl4 } { print }' /etc/bench/waf.conf > /etc/bench/waf-pl4.conf
+echo "$PL4" > /etc/bench/pl4.conf
 
 # --- wafi-gateway ----------------------------------------------------------
 install -m 0755 "$HERE/wafi-gateway" /usr/local/bin/wafi-gateway
@@ -66,10 +68,19 @@ max_connections_per_ip = 1000000
 CONF
 }
 { base; printf '[[sites]]\nkind = "proxy"\nupstreams = ["http://%s"]\nwaf = "off"\n' $UP; } > /etc/bench/wafi.toml
-{ base; printf '[waf]\nmode = "block"\nrules = ["/etc/bench/waf.conf"]\n[[sites]]\nkind = "proxy"\nupstreams = ["http://%s"]\n' $UP; } \
-  > /etc/bench/wafi-waf.toml
-sed 's|/etc/bench/waf.conf|/etc/bench/waf-acc.conf|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-acc.toml
-sed 's|/etc/bench/waf.conf|/etc/bench/waf-pl4.conf|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-pl4.toml
+# wafi-gateway builds its WAF from the same CRS with its own engine settings
+# (crates/wafi-core/waf/engine.conf: the recommended body rules of waf.conf,
+# stricter) instead of waf.conf's; the variants' settings go before the CRS
+# rules (before_crs). The semantic rules stay off: the CRS alone, as the
+# other engines run it.
+wafi_waf() {
+  base
+  printf '[waf]\nmode = "block"\ncrs = "/opt/bench/coreruleset"\nsemantic = false\nbefore_crs = [%s]\n' "$1"
+  printf '[[sites]]\nkind = "proxy"\nupstreams = ["http://%s"]\n' $UP
+}
+wafi_waf '' > /etc/bench/wafi-waf.toml
+wafi_waf '"/etc/bench/acc.conf"' > /etc/bench/wafi-acc.toml
+wafi_waf '"/etc/bench/pl4.conf"' > /etc/bench/wafi-pl4.toml
 for f in wafi wafi-waf wafi-acc wafi-pl4; do wafi-gateway check --config /etc/bench/$f.toml > /dev/null; done
 
 # --- nginx (+ ModSecurity v3) ----------------------------------------------

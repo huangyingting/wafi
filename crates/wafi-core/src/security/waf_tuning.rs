@@ -552,6 +552,7 @@ mod tests {
                 mode: Mode::Block,
                 crs: Some(root.join("third_party/coreruleset")),
                 semantic: false,
+                before_crs: Vec::new(),
                 rules: vec![],
             },
             1 << 20,

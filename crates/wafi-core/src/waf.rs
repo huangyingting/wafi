@@ -40,7 +40,12 @@ pub struct WafConfig {
     /// default.
     #[serde(default = "yes")]
     pub semantic: bool,
-    /// More rule files, loaded after the others (glob patterns allowed).
+    /// Rule files loaded after the CRS setup and the tuning, before the CRS
+    /// rules (CRS's REQUEST-900 slot: settings such as a paranoia level or
+    /// argument limits, exclusions); glob patterns allowed.
+    #[serde(default)]
+    pub before_crs: Vec<PathBuf>,
+    /// Rule files loaded last (glob patterns allowed).
     #[serde(default)]
     pub rules: Vec<PathBuf>,
 }
@@ -57,6 +62,7 @@ impl WafConfig {
             mode,
             crs: None,
             semantic: false,
+            before_crs: Vec::new(),
             rules,
         }
     }
@@ -207,7 +213,7 @@ impl Waf {
     /// request body limit (`body_limit`: the largest a site accepts), the
     /// CRS's setup, the built-in CRS settings for the LLM API, `tuning`
     /// (generated SecLang: the policy's CRS tuning, response inspection,
-    /// virtual patches), the CRS rules with the semantic rules before its
+    /// virtual patches), `before_crs`, the CRS rules with the semantic rules before its
     /// blocking evaluation (REQUEST-949, so their anomaly score counts in
     /// it), then the operator's `rules`. Without the CRS, the semantic rules
     /// come after the tuning.
@@ -322,6 +328,9 @@ impl Waf {
         };
         out.push_str(tuning);
         out.push('\n');
+        for path in &config.before_crs {
+            include(&mut out, path)?;
+        }
         let mut semantic = config.semantic.then_some(builtin::SEMANTIC);
         for file in crs_rules.iter().flatten() {
             let blocking = file
@@ -828,6 +837,7 @@ mod tests {
                 mode: Mode::Block,
                 crs: Some(root.join("third_party/coreruleset")),
                 semantic: false,
+                before_crs: Vec::new(),
                 rules: vec![],
             },
             1 << 20,
@@ -855,18 +865,28 @@ mod tests {
             mode: Mode::Block,
             crs: Some(root.join("third_party/coreruleset")),
             semantic: true,
+            before_crs: Vec::new(),
             rules: vec![extra.path().to_path_buf()],
+        };
+        let config = WafConfig {
+            before_crs: vec![PathBuf::from("/etc/wafi/waf/pl4.conf")],
+            ..config
         };
         let directives = Waf::directives(&config, 1 << 20, "# tuning\n").unwrap();
         let at = |needle: &str| directives.find(needle).unwrap();
         assert!(at("crs-setup.conf.example") < at("# tuning"));
-        assert!(at("# tuning") < at("REQUEST-901-INITIALIZATION.conf"));
+        assert!(at("# tuning") < at("pl4.conf"));
+        assert!(at("pl4.conf") < at("REQUEST-901-INITIALIZATION.conf"));
         // The semantic rules count in the CRS's blocking evaluation.
         assert!(at("id:210005") < at("REQUEST-949-BLOCKING-EVALUATION.conf"));
         assert!(at("REQUEST-949-BLOCKING-EVALUATION.conf") < at("after-crs"));
         assert!(directives.contains("SecRequestBodyLimit 1048576"));
         let tuning = "SecAction \"id:9000100,phase:1,pass,nolog,t:none,\
             setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |application/json|'\"\n";
+        let config = WafConfig {
+            before_crs: Vec::new(),
+            ..config
+        };
         let tuned = Waf::load(&config, 1 << 20, tuning).unwrap().unwrap();
         let headers = headers(&[
             ("content-type", "application/x-www-form-urlencoded"),
@@ -893,6 +913,7 @@ mod tests {
             mode: Mode::Block,
             crs: Some(root.join("third_party/coreruleset")),
             semantic: false,
+            before_crs: Vec::new(),
             rules: Vec::new(),
         };
         let tuning = "SecAction \"id:9000100,phase:1,pass,nolog,t:none,tag:'wafi-preset/put',\

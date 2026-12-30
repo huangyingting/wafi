@@ -229,6 +229,7 @@ fn main() {
         mode: Mode::Block,
         crs: Some(repo("third_party/coreruleset")),
         semantic: false,
+        before_crs: Vec::new(),
         rules: vec![],
     });
     let site = |host: &str| Site {

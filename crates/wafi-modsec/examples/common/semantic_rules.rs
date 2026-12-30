@@ -1,4 +1,4 @@
-//! What the shipped semantic rule file (`scripts/bench/eval/semantic-rules.conf`)
+//! What the shipped semantic rule file (`crates/wafi-core/waf/semantic.conf`)
 //! runs, for the evaluators that model it (`semantic_eval`, `crs_vs_semantic`).
 
 use std::sync::OnceLock;
@@ -17,11 +17,11 @@ fn parse_raw_body_doc_langs() -> LanguageSet {
     let rule = RULES
         .split("SecRule ")
         .find(|r| r.starts_with("REQUEST_BODY "))
-        .expect("semantic-rules.conf has no REQUEST_BODY rule");
+        .expect("semantic.conf has no REQUEST_BODY rule");
     let list = rule
         .split(|c: char| c.is_whitespace() || c == '"')
         .find_map(|t| t.strip_prefix("langs="))
-        .expect("the REQUEST_BODY rule of semantic-rules.conf has no langs=");
+        .expect("the REQUEST_BODY rule of semantic.conf has no langs=");
     let mut langs = LanguageSet::EMPTY;
     let mut excluded = LanguageSet::EMPTY;
     for item in list.split(',').filter(|i| !i.is_empty()) {

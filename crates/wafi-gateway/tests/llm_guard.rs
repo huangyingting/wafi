@@ -676,6 +676,7 @@ async fn llm_waf_inspects_wire_headers_before_connection_stripping() {
             mode: Mode::Block,
             crs: None,
             semantic: false,
+            before_crs: Vec::new(),
             rules: vec![rules],
         }),
         ..Config::default()

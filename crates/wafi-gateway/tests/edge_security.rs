@@ -1756,6 +1756,7 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
             mode: wafi_core::waf::Mode::Block,
             crs: None,
             semantic: true,
+            before_crs: Vec::new(),
             rules: vec![probe_path],
         });
         config.sites[0].grpc = true;
@@ -2054,6 +2055,7 @@ async fn false_positives_become_exclusions() {
             mode: wafi_core::waf::Mode::Detect,
             crs: Some(repo("third_party/coreruleset")),
             semantic: false,
+            before_crs: Vec::new(),
             rules: vec![],
         });
     })
@@ -2142,6 +2144,7 @@ async fn virtual_patches_detect_then_block() {
             mode: wafi_core::waf::Mode::Block,
             crs: Some(repo("third_party/coreruleset")),
             semantic: false,
+            before_crs: Vec::new(),
             rules: vec![],
         });
     })
