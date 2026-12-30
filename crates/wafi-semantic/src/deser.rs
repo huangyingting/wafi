@@ -1136,13 +1136,13 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
     let (mut best, mut over_budget) = if tail.is_none() {
         detect_window(head, profile)
     } else {
-        let hp = ByteProfile::of(head);
+        let hp = profile.head_profile(input, MAX_SCAN_BYTES);
         detect_window(head, &hp)
     };
     let mut incomplete = None;
     if let Some((tail_offset, tail_slice)) = tail {
         if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
-            let tp = ByteProfile::of(tail_slice);
+            let tp = profile.tail_profile(input, MAX_SCAN_BYTES);
             let (tf, tob) = detect_window(tail_slice, &tp);
             over_budget |= tob;
             if let Some(mut tf) = tf {

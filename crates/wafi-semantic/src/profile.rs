@@ -117,29 +117,125 @@ const TABLE: [u32; 256] = {
     t
 };
 
+/// The window sizes analysers scan values longer than (as a head and a
+/// tail window, [`head_tail_slices`]). [`ByteProfile::of`] computes those
+/// windows' masks with the value's own, so no analyser profiles a window
+/// again (#167).
+/// Ascending.
+pub(crate) const SCAN_WINDOWS: [usize; 3] = [16 * 1024, 128 * 1024, 256 * 1024];
+
 /// Byte-class summary of a byte slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ByteProfile {
     pub len: usize,
     pub mask: u32,
+    /// Head and tail masks per [`SCAN_WINDOWS`] size shorter than `len`.
+    windows: Option<[(u32, u32); SCAN_WINDOWS.len()]>,
+}
+
+/// OR of the classes of `bytes`, stopping once every class is seen.
+#[inline]
+fn mask_of(bytes: &[u8]) -> u32 {
+    let mut mask = 0u32;
+    for chunk in bytes.chunks(64) {
+        for &b in chunk {
+            mask |= TABLE[b as usize];
+        }
+        if mask == ALL_BITS {
+            break;
+        }
+    }
+    mask
 }
 
 impl ByteProfile {
     /// Compute the profile of `input` in a single linear pass.
+    #[inline]
     pub fn of(input: &[u8]) -> Self {
+        if input.len() <= SCAN_WINDOWS[0] {
+            return Self {
+                len: input.len(),
+                mask: mask_of(input),
+                windows: None,
+            };
+        }
+        Self::of_long(input)
+    }
+
+    /// [`ByteProfile::of`] for a value longer than the smallest window.
+    #[inline(never)]
+    fn of_long(input: &[u8]) -> Self {
+        let len = input.len();
+        // The value in segments cut at each head window's end: the whole
+        // mask and every head mask are ORs of leading segments. Tails are
+        // nested suffixes, grown from the shortest. Only windows shorter
+        // than the value are filled ([`ByteProfile::window`] checks).
+        let mut windows = [(0u32, 0u32); SCAN_WINDOWS.len()];
         let mut mask = 0u32;
-        for chunk in input.chunks(64) {
-            for &b in chunk {
-                mask |= TABLE[b as usize];
-            }
-            if mask == ALL_BITS {
+        let mut at = 0usize;
+        let mut tail = 0u32;
+        let mut from = len;
+        for (k, &w) in SCAN_WINDOWS.iter().enumerate() {
+            if len <= w {
                 break;
             }
+            let (head, tail_start) = ((w * 3) / 4, len - (w - (w * 3) / 4));
+            if mask != ALL_BITS {
+                mask |= mask_of(&input[at..head]);
+            }
+            at = head;
+            if tail != ALL_BITS {
+                tail |= mask_of(&input[tail_start..from]);
+            }
+            from = tail_start;
+            windows[k] = (mask, tail);
+        }
+        if mask != ALL_BITS {
+            mask |= mask_of(&input[at..]);
         }
         Self {
-            len: input.len(),
+            len,
             mask,
+            windows: Some(windows),
         }
+    }
+
+    /// The profile of the head window [`head_tail_slices`] cuts from
+    /// `input` (this profile's value, longer than `max_bytes`): taken from
+    /// this profile for a [`SCAN_WINDOWS`] size, else computed.
+    pub(crate) fn head_profile(&self, input: &[u8], max_bytes: usize) -> ByteProfile {
+        let head = &input[..(max_bytes * 3) / 4];
+        match self.window(input, max_bytes) {
+            Some((mask, _)) => ByteProfile {
+                len: head.len(),
+                mask,
+                windows: None,
+            },
+            None => ByteProfile::of(head),
+        }
+    }
+
+    /// The profile of the tail window [`head_tail_slices`] cuts from
+    /// `input`, as [`ByteProfile::head_profile`].
+    pub(crate) fn tail_profile(&self, input: &[u8], max_bytes: usize) -> ByteProfile {
+        let tail = &input[input.len() - (max_bytes - (max_bytes * 3) / 4)..];
+        match self.window(input, max_bytes) {
+            Some((_, mask)) => ByteProfile {
+                len: tail.len(),
+                mask,
+                windows: None,
+            },
+            None => ByteProfile::of(tail),
+        }
+    }
+
+    fn window(&self, input: &[u8], max_bytes: usize) -> Option<(u32, u32)> {
+        let windows = self.windows.as_ref()?;
+        if self.len != input.len() || input.len() <= max_bytes {
+            return None;
+        }
+        let k = SCAN_WINDOWS.iter().position(|&w| w == max_bytes)?;
+        Some(windows[k])
     }
 
     #[inline]
@@ -540,7 +636,7 @@ where
     let mut best = if tail.is_none() {
         f(head, profile)
     } else {
-        let hp = ByteProfile::of(head);
+        let hp = profile.head_profile(input, max_bytes);
         f(head, &hp)
     };
     let Some((tail_offset, tail_slice)) = tail else {
@@ -548,7 +644,7 @@ where
     };
     let scanned = head.len() + tail_slice.len();
     if best.as_ref().is_none_or(|b| b.tier < crate::Tier::High) {
-        let tp = ByteProfile::of(tail_slice);
+        let tp = profile.tail_profile(input, max_bytes);
         if let Some(mut tf) = f(tail_slice, &tp) {
             tf.span = (tf.span.start + tail_offset).min(input.len())
                 ..(tf.span.end + tail_offset).min(input.len());
@@ -558,4 +654,50 @@ where
         }
     }
     (best, Some(scanned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window profiles a value's profile hands out are the ones
+    /// `ByteProfile::of` gives the windows themselves (#167).
+    #[test]
+    fn window_profiles_match_the_windows() {
+        let mut x: u32 = 7;
+        let mut rand = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for len in [
+            16 * 1024 + 1,
+            20_000,
+            128 * 1024 + 7,
+            200_000,
+            256 * 1024 + 1,
+            300_000,
+        ] {
+            // Text with a few rare classes placed near the window edges.
+            let mut v: Vec<u8> = (0..len).map(|_| b'a' + (rand() % 26) as u8).collect();
+            for _ in 0..6 {
+                let at = rand() as usize % len;
+                v[at] = [b'<', b'$', 0, 0x80, b'\\', b'\''][rand() as usize % 6];
+            }
+            let p = ByteProfile::of(&v);
+            assert_eq!(p.mask, mask_of(&v));
+            for w in SCAN_WINDOWS.into_iter().chain([20 * 1024, 64 * 1024]) {
+                if len <= w {
+                    continue;
+                }
+                let (head, tail) = head_tail_slices(&v, w);
+                let (_, tail) = tail.unwrap();
+                let (hp, tp) = (p.head_profile(&v, w), p.tail_profile(&v, w));
+                let (hq, tq) = (ByteProfile::of(head), ByteProfile::of(tail));
+                assert_eq!((hp.len, hp.mask), (hq.len, hq.mask), "head of {len} at {w}");
+                assert_eq!((tp.len, tp.mask), (tq.len, tq.mask), "tail of {len} at {w}");
+            }
+        }
+    }
 }
