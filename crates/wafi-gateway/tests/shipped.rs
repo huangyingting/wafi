@@ -80,6 +80,10 @@ fn shipped_policies_compile() {
 /// The example policy's commented API protection parses as it reads.
 #[test]
 fn shipped_api_example_parses() {
+    // Installed here too: parsing a policy reads the installed modules, and
+    // without them it would install the bare core for the whole binary, the
+    // other tests' installs then ignored (they failed when this ran first).
+    wafi_gateway::install();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let text =
         std::fs::read_to_string(root.join("deploy/standalone/security.example.toml")).unwrap();
