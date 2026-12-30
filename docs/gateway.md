@@ -1468,7 +1468,7 @@ keeps its text waiting (also alone, and also when the text then times out),
 gets no verdict, and it is **never** let through by `fail_open`:
 - in block mode the request is refused with 429 and `Retry-After: 1`
   (logged as `injection_model_throttled`);
-- in log mode it is logged and passes.
+- in detect mode it is recorded and passes.
 
 Metric result `throttled`. So a key that floods the classifier with
 distinct prompts has its own excess refused, and the other keys' prompts

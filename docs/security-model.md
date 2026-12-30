@@ -40,7 +40,7 @@ Distilled security rules, invariants, review checklist, and test-case catalog: [
 | Data leakage in responses (proxied apps) | CRS response rules (SQL/stack-trace errors, directory listings, web shells), opt-in per site |
 | Malicious uploads, malformed API bodies | ClamAV scanning of uploads; JSON Schema validation per route |
 | Abuse over WebSockets | Message size and rate limits, binary policy, WAF on client messages |
-| Sensitive data or credentials sent to or returned by models; prompt injection | LLM protection: PII and credential detectors (block, redact, log), injection heuristics, an in-process prompt-injection classifier on prompts and tool results (blocking in the WaFi policy), Azure AI Content Safety Prompt Shields and harm categories, streamed output filtering |
+| Sensitive data or credentials sent to or returned by models; prompt injection | LLM protection: PII and credential detectors (block, redact, detect), injection heuristics, an in-process prompt-injection classifier on prompts and tool results (blocking in the WaFi policy), Azure AI Content Safety Prompt Shields and harm categories, streamed output filtering |
 | Origin reached around a CDN | `require_header` (e.g. X-Azure-FDID) and trusted-proxy client addresses |
 | Oversized or cost-amplifying requests | 1 MiB body limit; bounds on `max_tokens`, `n`, `best_of`, `logprobs`, message count, stop sequences; per-key token rate |
 | Quota abuse by a valid key | Per-key RPM, TPM and concurrency; model allow-lists; revocation takes effect within seconds |
