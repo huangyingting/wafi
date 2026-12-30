@@ -914,12 +914,14 @@ mod tests {
         assert!(verdict.is_none(), "{verdict:?}");
     }
 
-    /// With the semantic rules, a single CRS detection rule corroborates
-    /// rather than blocks (crs-semantic.conf: threshold 7), while the
-    /// access policy and the LFI rules still block alone; without them, or
-    /// with a threshold the tuning sets, the CRS blocks at 5 as before.
+    /// With the semantic rules, each class is decided by the engine that
+    /// is precise for it (crs-semantic.conf): injection by the semantic
+    /// rules, the CRS's rules for it scoring and logging only; the CRS's
+    /// LFI rules and the access policy block alone. A threshold the tuning
+    /// sets, removing 210008-210010, or no semantic rules restore blocking
+    /// on any CRS rule.
     #[test]
-    fn crs_with_semantic_rules_blocks_on_corroboration() {
+    fn crs_with_semantic_rules_decides_each_class_by_its_engine() {
         let root = repo_root();
         let load = |semantic: bool, tuning: &str| {
             let config = WafConfig {
@@ -931,15 +933,27 @@ mod tests {
             };
             Waf::load(&config, 1 << 20, tuning).unwrap().unwrap()
         };
-        let combined = load(true, "");
-        let crs_alone = load(false, "");
-        let tuned = load(
+        // Forms as well as JSON (the LLM API's settings allow JSON only).
+        let forms = "SecAction \"id:9000100,phase:1,pass,nolog,t:none,\
+            setvar:'tx.allowed_request_content_type=|multipart/form-data| |application/json|'\"\n";
+        let combined = load(true, forms);
+        let crs_alone = load(false, forms);
+        let threshold = load(
             true,
-            "SecAction \"id:9000100,phase:1,pass,nolog,t:none,\
-             setvar:tx.inbound_anomaly_score_threshold=5\"\n",
+            &format!(
+                "{forms}SecAction \"id:9000101,phase:1,pass,nolog,t:none,\
+                 setvar:tx.inbound_anomaly_score_threshold=5\"\n"
+            ),
+        );
+        let removed = load(
+            true,
+            &format!(
+                "{forms}SecAction \"id:9000101,phase:1,pass,nolog,t:none,\
+                 ctl:ruleRemoveById=210008-210010\"\n"
+            ),
         );
         let h = headers(&[]);
-        let rules = |waf: &Waf, method: &str, uri: &str| {
+        let blocked = |waf: &Waf, method: &str, uri: &str| -> Option<Vec<String>> {
             waf.check_body(&head(method, uri, &h), b"").map(|v| v.rules)
         };
         let has = |rules: &Option<Vec<String>>, rule: &str| {
@@ -947,29 +961,119 @@ mod tests {
                 .as_ref()
                 .is_some_and(|r| r.iter().any(|id| id == rule))
         };
-        // One CRS XSS rule (941180, `<!--`) on a tracking beacon, which the
-        // semantic rules pass.
-        let beacon = "/l?act=PC.lcs&ts=1663227141179&svr=%3C!--cvweb03--%3E";
-        assert_eq!(rules(&combined, "GET", beacon), None);
-        let alone = rules(&crs_alone, "GET", beacon);
-        assert!(has(&alone, "941180"), "{alone:?}");
-        assert!(rules(&tuned, "GET", beacon).is_some());
-        // The access policy (911100, a method the API does not allow) and
-        // a restricted file (930130) block alone.
-        for (method, uri, rule) in [("PUT", "/", "911100"), ("GET", "/.git/", "930130")] {
+
+        // SQL injection the semantic rules find: refused by them.
+        let sqli = "/search?q=1%27%20union%20select%20password%20from%20users--";
+        let verdict = blocked(&combined, "GET", sqli);
+        assert!(has(&verdict, "210005"), "{verdict:?}");
+
+        // A CRS SQLi rule alone (942100, libinjection on `1--`) and a CRS
+        // XSS rule alone (941180, `<!--` in a tracking beacon), which the
+        // semantic rules pass: logged, not refused. Without the semantic
+        // rules, or with a threshold set or 210008-210010 removed, the
+        // CRS refuses them.
+        for (uri, rule) in [
+            ("/?id=1--", "942100"),
+            ("/l?act=PC.lcs&svr=%3C!--cvweb03--%3E", "941180"),
+        ] {
+            assert_eq!(blocked(&combined, "GET", uri), None, "{uri}");
+            let mut tx = combined.transaction(&head("GET", uri, &h)).unwrap();
+            tx.append_request_body(b"").unwrap();
+            let _ = tx.process_request_body();
+            assert!(tx.intervention().is_none(), "{uri}");
+            assert!(
+                tx.matched_rules().iter().any(|id| id == rule),
+                "{uri}: {:?}",
+                tx.matched_rules()
+            );
+            for waf in [&crs_alone, &threshold, &removed] {
+                let verdict = blocked(waf, "GET", uri);
+                assert!(has(&verdict, rule), "{uri}: {verdict:?}");
+            }
+        }
+
+        // The CRS's LFI rules (930130, a restricted file) and the access
+        // policy (911100, a method the settings do not allow) block alone.
+        for (method, uri, rule) in [("GET", "/.git/", "930130"), ("PUT", "/", "911100")] {
             for waf in [&combined, &crs_alone] {
-                let verdict = rules(waf, method, uri);
+                let verdict = blocked(waf, method, uri);
                 assert!(has(&verdict, rule), "{method} {uri}: {verdict:?}");
             }
         }
-        // Two CRS matches (a rule scores each value it matches) still block
-        // without a semantic finding, as does a semantic finding alone.
-        let two = "/l?svr=%3C!--cvweb03--%3E&alt=%3C!--cvweb04--%3E";
-        assert!(rules(&combined, "GET", two).is_some());
-        assert!(rules(&combined, "GET", "/?q=hello+world").is_none());
-        let sqli = "/search?q=1%27%20union%20select%20password%20from%20users--";
-        let verdict = rules(&combined, "GET", sqli);
-        assert!(has(&verdict, "210005"), "{verdict:?}");
+
+        // A multipart form passes: the CRS's part counters (922140-922160)
+        // match every multipart body and do not block.
+        let body = b"--b0undary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nalice\r\n--b0undary--\r\n";
+        let len = body.len().to_string();
+        let form = headers(&[
+            ("content-type", "multipart/form-data; boundary=b0undary"),
+            ("content-length", &len),
+        ]);
+        let verdict = combined.check_body(&head("POST", "/profile", &form), body);
+        assert!(verdict.is_none(), "{verdict:?}");
+        assert!(blocked(&combined, "GET", "/?q=hello+world").is_none());
+    }
+
+    /// The rules crs-semantic.conf lets block alone are detections that
+    /// score: a CRS rule in its ids that does not score (a counter, a
+    /// setting) would refuse every request it matches. Checked against the
+    /// CRS files, so that a CRS update that adds such a rule fails here.
+    #[test]
+    fn crs_rules_that_block_alone_all_score() {
+        let root = repo_root();
+        let text = builtin::CRS_SEMANTIC;
+        let start = text.find("SecRuleUpdateActionById").unwrap();
+        let line: String = text[start..]
+            .lines()
+            .take_while(|l| !l.trim_start().starts_with('"'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ranges: Vec<(u32, u32)> = line
+            .split_whitespace()
+            .skip(1)
+            .filter(|w| *w != "\\")
+            .map(|w| match w.split_once('-') {
+                Some((a, b)) => (a.parse().unwrap(), b.parse().unwrap()),
+                None => (w.parse().unwrap(), w.parse().unwrap()),
+            })
+            .collect();
+        assert!(ranges.len() > 5, "{ranges:?}");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(root.join("third_party/coreruleset/rules")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "conf") {
+                continue;
+            }
+            let rules = std::fs::read_to_string(&path).unwrap();
+            // A rule, with its chain, runs from one unindented SecRule or
+            // SecAction to the next.
+            let starts: Vec<usize> = rules
+                .match_indices("\nSecRule ")
+                .chain(rules.match_indices("\nSecAction"))
+                .map(|(i, _)| i)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for (n, &at) in starts.iter().enumerate() {
+                let rule = &rules[at..starts.get(n + 1).copied().unwrap_or(rules.len())];
+                let Some(id) = rule
+                    .split("id:")
+                    .nth(1)
+                    .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|d| d.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if ranges.iter().any(|&(a, b)| (a..=b).contains(&id)) {
+                    checked += 1;
+                    assert!(
+                        rule.contains("inbound_anomaly_score_pl"),
+                        "CRS rule {id} blocks alone (crs-semantic.conf) but does not score"
+                    );
+                }
+            }
+        }
+        assert!(checked > 30, "{checked}");
     }
 
     /// Per-site tuning is an engine preset, chosen by the request's host:

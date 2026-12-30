@@ -10,7 +10,9 @@ docs/evaluation.md, "Combining the CRS and the semantic rules". Two steps:
       REQUEST-949) with `SecRuleEngine DetectionOnly`, so that every rule
       runs. `--semantic` takes an eval copy of semantic.conf that also sets
       `tx.semlang_<language>=<tier>` (`sed` line in the document).
-      `--no-combination` leaves crs-semantic.conf out (the OR of today).
+      `--no-combination` leaves crs-semantic.conf out (the CRS and the
+      semantic rules as an OR); `--crs-defaults` uses the CRS's own method
+      and content-type lists instead of the proxy sites' defaults.
 
   cargo run --release -p wafi-modsec --example combo_dump -- \\
       --conf combo.conf --eval $WAFI_DATASETS_DIR/02_splits/val/<slice>.jsonl.zst \\
@@ -21,7 +23,7 @@ docs/evaluation.md, "Combining the CRS and the semantic rules". Two steps:
       the combination): request-level TPR on attacks_in_scope (all,
       strong_construct, minimal_probe) and FPR on benign_hard and
       benign_full; the CRS rules behind the benign requests blocked; the
-      per-source rates of the recommended policy. `--verify` reads the
+      per-source rates of the default's policy (C3c'). `--verify` reads the
       blocking decision of a run with the combination (CRS 949110/949111,
       semantic 210004/210005, the body-error rules) instead of computing it.
 
@@ -55,12 +57,20 @@ def cmd_conf(args):
         "SecRequestBodyLimit 13107200",
         f'Include "{crs}/crs-setup.conf.example"',
         f'Include "{waf}/crs-llm.conf"',
-        # waf_tuning.rs's CRS_METHODS / CRS_CONTENT_TYPES for proxy sites.
+        # waf_tuning.rs's proxy-site defaults (CRS_METHODS, CRS_CONTENT_TYPES,
+        # CRS_CHARSETS); `--crs-defaults`: the CRS's own lists.
         "SecAction \"id:9000100,phase:1,pass,nolog,t:none,"
-        "setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS|',"
-        "setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| "
-        "|multipart/form-data| |text/xml| |application/xml| |application/soap+xml| "
-        "|application/json|'\"",
+        + ("setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS|',"
+           "setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| "
+           "|multipart/form-data| |text/xml| |application/xml| |application/soap+xml| "
+           "|application/json|'\""
+           if args.crs_defaults else
+           "setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT| |PATCH| |DELETE|',"
+           "setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| "
+           "|multipart/form-data| |text/xml| |application/xml| |application/soap+xml| "
+           "|application/json| |text/plain| |application/csp-report| |application/reports+json|',"
+           "setvar:'tx.allowed_request_content_type_charset=|utf-8| |utf8| |iso-8859-1| "
+           "|iso-8859-15| |windows-1252|'\""),
     ]
     if not args.no_combination:
         out.append(f'Include "{waf}/crs-semantic.conf"')
@@ -149,11 +159,11 @@ def policies():
         ("C3a 932-934/941/942 log only, T=5", lambda r: score(r, {k: 0 for k in OWNED}) >= 5 or sem(r)),
         ("C3b 920420/911100 log only, T=5", lambda r: score(r, {"920420": 0, "911100": 0}) >= 5 or sem(r)),
         ("C3c 932-934/941/942 and 911/920/921/943 log only, T=5", lambda r: score(r, zero) >= 5 or sem(r)),
-        ("C3d C3c + access policy rules block alone",
+        ("C3c' C3c + access policy rules block alone",
          lambda r: score(r, zero) >= 5 or sum(p for i, p in r["crs"].items() if i in POLICY) >= 5 or sem(r)),
         ("C4 932-934/941/942 count with a semantic finding of the class", lambda r: agreement(r) >= 5 or sem(r)),
         ("C5 T=7, LFI (930) blocks alone", lambda r: r["pl1"] >= 7 or family(r, ("930",)) >= 5 or sem(r)),
-        ("C6 T=7, LFI and access policy block alone (crs-semantic.conf)",
+        ("C6 T=7, LFI and access policy block alone",
          lambda r: r["pl1"] >= 7 or family(r, ("930",)) >= 5
          or sum(p for i, p in r["crs"].items() if i in POLICY) >= 5 or sem(r)),
     ]
@@ -176,7 +186,9 @@ def cmd_table(args):
     for name, pol in pols:
         print(f"| {name} | {rate(atk, pol):.2f}% | {rate(strong, pol):.2f}% | {rate(probe, pol):.2f}% "
               f"| {rate(data['benign_hard'], pol):.2f}% | {rate(data['benign_full'], pol):.2f}% |")
-    before, after = pols[2][1], pols[-1][1]
+    # The OR, and the default's policy (C3c'), with the lists of the run.
+    before = pols[2][1]
+    after = next(pol for name, pol in pols if name.startswith("C3c'"))
     if args.verify:
         ver = {s: load(d / f"{args.verify}.{s}.jsonl") for s in SLICES}
         def blocked(r):
@@ -216,6 +228,7 @@ def main():
     c.add_argument("--crs", default=str(REPO / "third_party/coreruleset"))
     c.add_argument("--semantic")
     c.add_argument("--no-combination", action="store_true")
+    c.add_argument("--crs-defaults", action="store_true")
     t = sub.add_parser("table")
     t.add_argument("dir")
     t.add_argument("--variant", default="base")

@@ -440,9 +440,11 @@ The canonical
 `tx.semantic_incomplete=<reason>` is logged (audit log) and adds a warning
 (3) to `tx.inbound_anomaly_score_pl1` (210006), so it counts with other
 signals and never blocks alone; a structural budget denies (tier
-`medium`). Under the CRS, a single CRS detection rule corroborates rather
-than blocks (threshold 7, `crs-semantic.conf`; docs/evaluation.md,
-"Combining the CRS and the semantic rules"). Only the structural reasons match by default because of how
+`medium`). Under the CRS, the semantic rules decide injection and the
+CRS's rules for it score and log; the CRS blocks alone only in the classes
+the semantic engine does not parse and for the access policy
+(`crs-semantic.conf`; docs/evaluation.md, "Combining the CRS and the
+semantic rules"). Only the structural reasons match by default because of how
 often normal traffic is incomplete (requests with at least one notice,
 after these changes):
 Dev `benign_hard` 1.40% (1.33% with no Medium finding; 0.016% of

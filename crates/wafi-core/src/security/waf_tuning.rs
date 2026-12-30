@@ -49,13 +49,24 @@ const LLM_INPUT_TAGS: &[&str] = &[
     "attack-protocol",
     "attack-fixation",
 ];
+/// The defaults of reverse-proxy and file sites: the CRS's, widened with
+/// what browsers and APIs send as a matter of course, which the CRS's lists
+/// refused as policy violations (docs/evaluation.md, "Combining the CRS and
+/// the semantic rules"): the methods of REST APIs (TRACE stays refused);
+/// `text/plain` (`navigator.sendBeacon`), CSP and Reporting API reports;
+/// `utf8`, a common spelling of UTF-8. A body of a type no processor takes
+/// is still inspected (`SecRequestBodyUnknownArgs`, CRS 901340).
+/// Pipe-delimited as CRS 4.31+ requires (earlier releases match by
+/// substring and accept it too).
+const WEB_METHODS: &str = "|GET| |HEAD| |POST| |OPTIONS| |PUT| |PATCH| |DELETE|";
+const WEB_CONTENT_TYPES: &str = "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json| |text/plain| |application/csp-report| |application/reports+json|";
+const WEB_CHARSETS: &str = "|utf-8| |utf8| |iso-8859-1| |iso-8859-15| |windows-1252|";
 /// Content types of gRPC requests (sites with `grpc`).
 const GRPC_CONTENT_TYPES: &[&str] = &[
     "application/grpc",
     "application/grpc+proto",
     "application/grpc+json",
 ];
-const CRS_CONTENT_TYPES: &str = "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json|";
 
 const FIRST_ID: u32 = 9_000_100;
 
@@ -485,6 +496,33 @@ fn llm_scope(config: &Config) -> Option<Scope> {
     }
 }
 
+/// The requests of the reverse-proxy and file sites: their hosts; the hosts
+/// no other site names when such a site names none; every request when
+/// there are no sites and the product serves no LLM API alone then (the
+/// complement of [`llm_scope`]). `None` without such sites.
+fn web_scope(config: &Config) -> Option<Scope> {
+    if config.sites.is_empty() {
+        return llm_scope(config).is_none().then_some(Scope::All);
+    }
+    let web: Vec<_> = config.sites.iter().filter(|s| s.kind.is_web()).collect();
+    if web.is_empty() {
+        None
+    } else if web.iter().any(|s| s.hosts.is_empty()) {
+        Some(Scope::NotHosts(
+            config
+                .sites
+                .iter()
+                .filter(|s| !s.kind.is_web())
+                .flat_map(|s| s.hosts.clone())
+                .collect(),
+        ))
+    } else {
+        Some(Scope::Hosts(
+            web.iter().flat_map(|s| s.hosts.clone()).collect(),
+        ))
+    }
+}
+
 /// SecLang implementing `tuning` for the sites in `config`.
 pub fn generate(config: &Config, tuning: &WafTuning) -> anyhow::Result<String> {
     Ok(units(config, tuning)?.render())
@@ -521,12 +559,25 @@ fn units(config: &Config, tuning: &WafTuning) -> anyhow::Result<Gen> {
             },
         ));
     }
+    if let Some(scope) = web_scope(config) {
+        g.units.push((
+            scope,
+            Body {
+                actions: vec![
+                    format!("setvar:'tx.allowed_methods={WEB_METHODS}'"),
+                    format!("setvar:'tx.allowed_request_content_type={WEB_CONTENT_TYPES}'"),
+                    format!("setvar:'tx.allowed_request_content_type_charset={WEB_CHARSETS}'"),
+                ],
+                paths: Vec::new(),
+            },
+        ));
+    }
     g.emit(&tuning.global, Scope::All)?;
     for site in config.sites.iter().filter(|s| s.kind.is_web() && s.grpc) {
-        // CRS's content types and gRPC's.
+        // The web content types and gRPC's.
         let grpc = CrsTuning {
             allowed_content_types: Some(
-                CRS_CONTENT_TYPES
+                WEB_CONTENT_TYPES
                     .split_whitespace()
                     .map(|t| t.trim_matches('|').to_string())
                     .chain(GRPC_CONTENT_TYPES.iter().map(|t| t.to_string()))
@@ -712,6 +763,88 @@ mod tests {
             })
             .collect();
         assert_eq!(tags, LLM_INPUT_TAGS);
+    }
+
+    /// Proxy sites accept what browsers and APIs send as a matter of course
+    /// (beacons and reports, the methods of REST APIs, `charset=utf8`),
+    /// still refusing TRACE and a method override header; the LLM site
+    /// keeps its narrow settings. With the semantic rules, as the gateway
+    /// runs by default.
+    #[test]
+    fn proxy_defaults_take_browser_and_api_traffic() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = generate(&config(), &WafTuning::default()).unwrap();
+        let waf = Waf::load(
+            &WafConfig {
+                mode: Mode::Block,
+                crs: Some(root.join("third_party/coreruleset")),
+                semantic: true,
+                before_crs: Vec::new(),
+                rules: vec![],
+            },
+            1 << 20,
+            &text,
+        )
+        .unwrap()
+        .unwrap();
+        let www = "www.example.com";
+        let beacon = br#"{"event":"click","t":1719743069363}"#;
+        for (method, ct, body) in [
+            ("POST", Some("text/plain;charset=UTF-8"), &beacon[..]),
+            (
+                "POST",
+                Some("application/csp-report"),
+                br#"{"csp-report":{"document-uri":"https://www.example.com/"}}"#,
+            ),
+            (
+                "POST",
+                Some("application/reports+json"),
+                br#"[{"type":"deprecation"}]"#,
+            ),
+            (
+                "POST",
+                Some("application/json; charset=utf8"),
+                br#"{"a":1}"#,
+            ),
+            ("PUT", Some("application/json"), br#"{"name":"x"}"#),
+            ("PATCH", Some("application/json"), br#"{"name":"x"}"#),
+            ("DELETE", None, b""),
+        ] {
+            assert!(
+                !check(&waf, www, method, "/item/1", ct, body),
+                "{method} {ct:?}"
+            );
+        }
+        assert!(check(&waf, www, "TRACE", "/", None, b""));
+        // An attack in a text/plain body is inspected (parsed as a form).
+        assert!(check(
+            &waf,
+            www,
+            "POST",
+            "/track",
+            Some("text/plain"),
+            b"q=1' UNION SELECT password FROM users--"
+        ));
+        assert!(check(
+            &waf,
+            "llm.example.com",
+            "POST",
+            "/track",
+            Some("text/plain"),
+            beacon
+        ));
+        let mut headers = HeaderMap::new();
+        headers.insert("host", www.parse().unwrap());
+        headers.insert("x-http-method-override", "DELETE".parse().unwrap());
+        let head = RequestHead {
+            method: "GET",
+            uri: "/",
+            version: "HTTP/1.1",
+            headers: &headers,
+            authority: None,
+            peer: "203.0.113.7:5000".parse().unwrap(),
+        };
+        assert!(waf.check_body(&head, b"").is_some());
     }
 
     #[test]
@@ -1138,9 +1271,9 @@ mod tests {
             preset_of("llm.example.com"),
             preset_of("strict.example.com")
         );
-        // Hosts no site names run only the tunings of every request (the
-        // proxy sites' CRS defaults are CRS's own, no longer restored).
-        assert!(!lines.iter().any(|l| l.ends_with(" other")));
+        // Hosts no site names belong to the catch-all proxy site: they run
+        // its defaults (the widened methods, content types and charsets).
+        assert!(lines.iter().any(|l| l.ends_with(" other")));
 
         let mut hosts: Vec<Option<&str>> = config
             .sites

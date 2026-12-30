@@ -866,16 +866,32 @@ site leaves them out with the policy's `disable_rules = ["210001-210010"]`. A
 semantic finding refuses (rules 210004/210005, logged as the request's rules);
 an inspection that hit a budget only adds 3 to the anomaly score (210006).
 
-With the semantic rules, the CRS's anomaly threshold is 7 rather than 5
-unless crs-setup, the policy's `anomaly_threshold` or `before_crs` sets one
-(210010): a single CRS detection rule then corroborates, and two block. The
-access policy (allowed methods, content types and charsets, HTTP versions,
-restricted extensions and headers: 911100, 920420/920430/920440/920450/920480)
-and the LFI rules (REQUEST-930) still block alone (210008/210009). On
-wafi-datasets val this kept attack recall within 1.1 points and cut the
-benign requests refused by 36–45% (docs/evaluation.md, "Combining the CRS
-and the semantic rules"); `anomaly_threshold = 5` restores blocking on one
-rule.
+With the semantic rules, each class of attack is decided by the engine that
+is precise for it (layered by confidence, as F5's violation rating or
+Cloudflare's managed rules beside its OWASP score do): the semantic rules
+decide injection (SQL, XSS, shell, code) and protocol anomalies, and the CRS's
+rules for those (911, 920, 921, 932–934, 941–943) score and log; the CRS
+rules of classes the semantic engine does not parse (scanners 913, multipart
+922100–922130, LFI 930, RFI 931, Java 944) and the access policy (allowed
+methods, content types and charsets, HTTP versions, restricted extensions
+and headers: 911100, 920420/920430/920440/920450/920480) block alone. The
+CRS's anomaly threshold is out of reach (10000, 210010) unless crs-setup, the
+policy's `anomaly_threshold` or `before_crs` sets one, and 210008/210009 raise
+the score to it when a rule that blocks alone matched. On wafi-datasets val
+this refused 0.65% / 1.08% of benign requests (`benign_hard` /
+`benign_full`) against 45% / 23% for the CRS and the semantic rules as an
+OR, at 93.6% of attacks against 97.1% (docs/evaluation.md, "Combining the
+CRS and the semantic rules"). `anomaly_threshold = 5` or `disable_rules =
+["210008-210010"]` restores blocking on any CRS rule.
+
+Proxy sites' default lists are the CRS's widened with what browsers and APIs
+send as a matter of course: methods GET, HEAD, POST, OPTIONS, PUT, PATCH,
+DELETE (TRACE refused); content types the CRS's (forms, multipart, XML, JSON)
+and `text/plain`, `application/csp-report`, `application/reports+json`;
+charsets `utf-8`, `utf8`, `iso-8859-1`, `iso-8859-15`, `windows-1252`. A body
+of a type no processor takes is still inspected (parsed into arguments, as
+JSON if it is one document, else as a form). `allowed_methods` and
+`allowed_content_types` replace them.
 
 Requests without a body are inspected before routing; bodies are inspected
 after authentication (LLM) or after being read (proxy). LLM prompt fields are

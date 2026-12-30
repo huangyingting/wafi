@@ -73,10 +73,12 @@ the operator's rule files (`before_crs`, `rules`); the gateway assembles the res
    and virtual patches.
 4. The operator's `before_crs` files (the CRS's REQUEST-900 slot).
 5. With the semantic rules, `crates/wafi-core/waf/crs-semantic.conf` (built
-   in): how the two decide together, a CRS anomaly threshold of 7 unless
-   one was set, and the CRS rules that still block alone (the access
-   policy, LFI); docs/evaluation.md, "Combining the CRS and the semantic
-   rules".
+   in): how the two decide together, layered by confidence. The semantic
+   rules decide injection and the CRS's rules for it only score and log
+   (anomaly threshold out of reach unless one was set); the CRS rules of
+   classes the semantic engine does not parse (913, 922, 930, 931, 944) and
+   the access policy block alone (docs/evaluation.md, "Combining the CRS
+   and the semantic rules").
 6. The CRS rules, with `crates/wafi-core/waf/semantic.conf` (built in, the
    `@detectSemantic` rules 210001–210009) before the CRS's blocking
    evaluation (REQUEST-949), so their anomaly score counts in it.
@@ -84,9 +86,11 @@ the operator's rule files (`before_crs`, `rules`); the gateway assembles the res
 
 The LLM API's settings (crates/wafi-core/src/security/waf_tuning.rs), for
 the LLM sites' requests only (by Host; every request when there are no
-sites); reverse-proxy and file sites keep the CRS defaults (forms, uploads,
-XML), and a proxied service with its own `/v1/chat/completions` keeps every
-rule on its arguments:
+sites); reverse-proxy and file sites get the CRS defaults (forms, uploads,
+XML) widened with `text/plain`, CSP and Reporting API reports, PUT, PATCH and
+DELETE, and the charset spelling `utf8` (TRACE and `X-HTTP-Method-Override`
+stay refused), and a proxied service with its own `/v1/chat/completions`
+keeps every rule on its arguments:
 
 * Methods `GET POST`; content type `application/json` only.
 * Body arguments of the completion and embedding endpoints are excluded
