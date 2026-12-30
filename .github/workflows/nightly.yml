@@ -71,8 +71,10 @@ jobs:
         id: targets
         working-directory: ${{ matrix.dir }}
         run: |
+          # (if, not &&: a last target of another shard would end the
+          # loop, and with pipefail the step, with status 1.)
           targets=$(cargo +nightly fuzz list | while read -r t; do
-            [ $(( $(printf %s "$t" | cksum | cut -d' ' -f1) % ${{ matrix.shards }} )) = ${{ matrix.shard }} ] && echo "$t"
+            if [ $(( $(printf %s "$t" | cksum | cut -d' ' -f1) % ${{ matrix.shards }} )) = ${{ matrix.shard }} ]; then echo "$t"; fi
           done | paste -sd' ')
           echo "targets: $targets"
           echo "list=$targets" >>"$GITHUB_OUTPUT"
