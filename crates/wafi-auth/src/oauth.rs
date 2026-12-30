@@ -158,14 +158,14 @@ impl Provider {
     fn check_claims(&self, claims: &Value, require_exp: bool) -> Result<Principal, TokenError> {
         let now = wafi_common::util::unix_now() as i64;
         match claims.get("exp").and_then(Value::as_i64) {
-            Some(exp) if exp + SKEW_SECS < now => return Err(TokenError::Expired),
+            Some(exp) if exp.saturating_add(SKEW_SECS) < now => return Err(TokenError::Expired),
             None if require_exp => return Err(TokenError::Malformed),
             _ => {}
         }
         if claims
             .get("nbf")
             .and_then(Value::as_i64)
-            .is_some_and(|nbf| nbf - SKEW_SECS > now)
+            .is_some_and(|nbf| nbf.saturating_sub(SKEW_SECS) > now)
         {
             return Err(TokenError::NotYetValid);
         }
@@ -525,6 +525,11 @@ impl Validator {
 
     async fn refresh(&self, provider: &Provider, set: &KeySet) -> anyhow::Result<usize> {
         let _guard = set.refresh_lock.lock().await;
+        self.fetch_keys(provider, set).await
+    }
+
+    /// Fetch the keys; the caller holds `refresh_lock`.
+    async fn fetch_keys(&self, provider: &Provider, set: &KeySet) -> anyhow::Result<usize> {
         *set.last_refresh.lock().unwrap() = Some(Instant::now());
         let url = self.jwks_url(provider).await?;
         let jwks: Jwks = self
@@ -544,19 +549,19 @@ impl Validator {
     }
 
     async fn refresh_if_due(&self, provider: &Provider, set: &KeySet) {
-        {
-            // Whoever waited behind a refresh in progress sees it as recent.
-            let _turn = set.refresh_lock.lock().await;
-            let due = set
-                .last_refresh
-                .lock()
-                .unwrap()
-                .is_none_or(|t| t.elapsed() > REFRESH_COOLDOWN);
-            if !due {
-                return;
-            }
+        // Whoever waited behind a refresh in progress sees it as recent: the
+        // check and the fetch are one turn of the lock, so tokens with
+        // unknown key IDs arriving together cause one fetch.
+        let _turn = set.refresh_lock.lock().await;
+        let due = set
+            .last_refresh
+            .lock()
+            .unwrap()
+            .is_none_or(|t| t.elapsed() > REFRESH_COOLDOWN);
+        if !due {
+            return;
         }
-        if let Err(e) = self.refresh(provider, set).await {
+        if let Err(e) = self.fetch_keys(provider, set).await {
             tracing::warn!(provider = %provider.name, error = %format!("{e:#}"), "OAuth signing key refresh failed");
         }
     }
@@ -759,7 +764,7 @@ impl Validator {
             NEGATIVE_CACHE
         };
         if let Some(exp) = answer.get("exp").and_then(Value::as_i64) {
-            let left = exp - wafi_common::util::unix_now() as i64;
+            let left = exp.saturating_sub(wafi_common::util::unix_now() as i64);
             ttl = ttl.min(Duration::from_secs(left.max(0) as u64));
         }
         let mut cache = introspector.cache.lock().unwrap();
