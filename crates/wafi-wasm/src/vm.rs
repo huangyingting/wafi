@@ -1810,7 +1810,7 @@ mod tests {
     }
 
     #[test]
-    fn pass6_alert18_table_elements_and_host_quotas_enforced() {
+    fn table_elements_and_host_quotas_enforced() {
         let engine = test_engine();
 
         // 1. Oversized Wasm table (> MAX_TABLE_ELEMENTS) is rejected at instantiation.
