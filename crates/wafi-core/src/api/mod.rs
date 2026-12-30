@@ -3303,7 +3303,8 @@ impl Spec {
 
         // 5. Query parameter presence, schema drift, typed scalar/array validation, and ClaimBinding.
         for (qk, _) in &query_values {
-            if !op.query_params.iter().any(|qp| qp.name == *qk) {
+            if !op.query_params.iter().any(|qp| qp.name == *qk) && !self.is_security_query_param(qk)
+            {
                 deviations.push(ContractDeviation::new(
                     DeviationKind::SchemaDrift,
                     400,
@@ -3530,6 +3531,15 @@ impl Spec {
             return self.headers_satisfy_scheme_presence(branch, req.headers, req.query);
         }
         true
+    }
+
+    /// A query parameter that carries an `apiKey` credential (`in: query`):
+    /// part of the security requirements, which OpenAPI does not list
+    /// among the parameters.
+    fn is_security_query_param(&self, name: &str) -> bool {
+        self.security_schemes
+            .values()
+            .any(|k| matches!(k, SecuritySchemeKind::ApiKeyQuery(n) if n == name))
     }
 
     fn headers_satisfy_scheme_presence(
