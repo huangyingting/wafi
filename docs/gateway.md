@@ -292,7 +292,7 @@ authentication, API protection, LLM protection and the handler all use it,
 and none matches the host or path again. So a protection cannot disagree
 with the handler about the route a request is on, however the path is
 spelled (`/admin/..;/`, `/%61dmin/`, `//admin`;
-[security-model.md, Scopes](security-model.md#scopes)). Requests for a host
+[security-model.md, Scopes](security-model.md#3-scopes-one-route-resolution-for-every-protection)). Requests for a host
 no site serves get the built-in `web` profile and `[defaults]`, until they
 are refused with 421.
 
@@ -417,7 +417,7 @@ The floor classes' rules are protected like `rules`: with `crs_classes =
 921. A policy below the floor at any scope is refused at load, naming the
 scope and the layer, and the previous policy stays. A route that ends up
 with a weaker profile than meant still keeps the baseline
-([security-model.md, Scopes](security-model.md#scopes)).
+([security-model.md, Scopes](security-model.md#3-scopes-one-route-resolution-for-every-protection)).
 
 **The two files checked against each other.** The policy names sites by
 their `name` and routes by their `path` in gateway.toml; one naming a
