@@ -411,7 +411,7 @@ fn a_document_with_trailing_data_is_still_inspected() {
 }
 
 #[test]
-fn pass19_json_content_type_charset_and_folding_validation() {
+fn json_content_type_charset_and_folding_validation() {
     let crs_200002 = "SecRuleEngine On\n\
          SecRequestBodyAccess On\n\
          SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"";

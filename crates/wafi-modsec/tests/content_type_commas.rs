@@ -91,7 +91,7 @@ fn response_mime_fails_closed_on_unclosed_quote_and_cfws_content_type() {
 }
 
 #[test]
-fn pass21_folded_xml_json_urlencoded_and_forced_processor_raise_reqbody_error() {
+fn folded_xml_json_urlencoded_and_forced_processor_raise_reqbody_error() {
     let rule = r#"SecRule REQBODY_ERROR "!@eq 0" "id:1,phase:2,deny,status:400""#;
 
     // Alert 5: Single-header comma-folded XML, JSON, and URLENCODED headers

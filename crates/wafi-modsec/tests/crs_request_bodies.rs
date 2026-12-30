@@ -395,7 +395,8 @@ fn argument_names_repeating_a_long_key_are_refused_in_bounded_time() {
     }
 }
 
-/// Issue #126 (WAFFLED / E14): a body-processor parse error must never empty
+/// A body-processor parse error (the WAFFLED parser-differential class;
+/// issue #126, finding E14) must never empty
 /// `ARGS_POST`, `FILES`, or `XML:/*`. Every processor still sets `REQBODY_ERROR`
 /// (so `200002` refuses the body under gateway rules) AND salvages the
 /// readable fields/files/text nodes so OWASP CRS rules block embedded attacks
@@ -589,7 +590,7 @@ fn waffled_malformed_bodies_are_refused_and_salvaged_for_crs() {
 }
 
 #[test]
-fn pass30_issue126_salvage_hardening_invariants() {
+fn salvage_keeps_payloads_across_decoy_delimiters_rfc2231_and_wide_xml() {
     // Pass-30 Alert 1: non-delimiter `--B...` lines inside open multipart parts
     // and trailing parts after a lenient `--B--   ` closing delimiter must never
     // truncate or drop backend-readable payloads.
@@ -1249,7 +1250,7 @@ fn pass30_issue126_salvage_hardening_invariants() {
     }
 }
 
-/// Pass-33 security-review regressions:
+/// Malformed-body salvage regressions:
 /// - Alert 1: Quoted multipart boundary containing `;` (`boundary="real;x"`)
 ///   must NOT be silently truncated to `"real"` — it returns `REQBODY_ERROR`
 ///   and triggers `salvage_on_ct_headers` so `--real;x` parts are inspected.
@@ -1268,7 +1269,7 @@ fn pass30_issue126_salvage_hardening_invariants() {
 ///   (`{"a\x00:":1,"1":"' OR 1=1 --"}`) must not invert quote parity and drop
 ///   subsequent fields in `salvage_json_body`.
 #[test]
-fn pass33_security_review_regressions() {
+fn quoted_boundaries_stub_floods_doctype_and_nul_json_keys_stay_inspected() {
     let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .canonicalize()
         .expect("the repository");
@@ -1433,7 +1434,7 @@ fn pass33_security_review_regressions() {
     );
 }
 
-/// Pass-34 security-review regressions:
+/// Malformed-body salvage regressions:
 /// - Alert 3: XML/HTML5 polyglot in prolog `<!DOCTYPE ... SYSTEM "> ...">`
 ///   with HTML5 `<?x>` bogus comments, `<a '>` bare-quote tags, or bare stray
 ///   text inside internal subset `[...]` must both set `REQBODY_ERROR = 1` and
@@ -1444,7 +1445,7 @@ fn pass33_security_review_regressions() {
 ///   must have independent room & `ArgumentBudget` so `\x00:`-prefixed nested
 ///   objects cannot starve trailing fields.
 #[test]
-fn pass34_security_review_regressions() {
+fn xml_polyglots_boundary_decoys_and_json_salvage_budgets_stay_inspected() {
     let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .canonicalize()
         .expect("the repository");
@@ -1611,7 +1612,7 @@ fn pass34_security_review_regressions() {
 }
 
 #[test]
-fn pass35_security_review_regressions() {
+fn bogus_xml_markup_boundary_priority_and_json_float_prefix_stay_inspected() {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()

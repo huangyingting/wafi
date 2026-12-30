@@ -339,7 +339,7 @@ fn bodies_grow_linearly() {
 }
 
 #[test]
-fn pass7_wave7a4_7a5_media_type_essence_and_no_files_limit() {
+fn media_type_essence_selects_processor_and_no_files_limit_holds() {
     // 1. Leading whitespace in Content-Type still selects URLENCODED and enforces NoFilesLimit.
     let engine = ModSecurity::from_string(
         r#"
@@ -453,7 +453,7 @@ fn pass7_wave7a4_7a5_media_type_essence_and_no_files_limit() {
 }
 
 #[test]
-fn issue126_malformed_body_salvage_is_linear_and_stack_safe() {
+fn malformed_body_salvage_is_linear_and_stack_safe() {
     // 1. Deeply nested malformed JSON and XML (triggering #126 salvage paths)
     // must not overflow tokio's 2 MiB stack.
     let n = 100_000usize;

@@ -486,7 +486,7 @@ fn xmlns_entities_are_validated_and_latin1_attributes_are_preserved() {
 }
 
 #[test]
-fn pass17_content_type_charset_smuggling_sets_reqbody_error() {
+fn content_type_charset_smuggling_sets_reqbody_error() {
     let body = br#"<root><v>ok</v></root>"#;
     // Valid quoted parameter with benign semicolon and valid quoted charset passes.
     assert!(!run(

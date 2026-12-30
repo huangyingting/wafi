@@ -669,8 +669,8 @@ mod tests {
         }
     }
 
-    /// #164: a legacy umbrella spelling in `langs=` still expands, and is
-    /// noticed at load; the new names and an explicit exclusion are not.
+    /// A legacy umbrella spelling in `langs=` still expands, and is noticed at
+    /// load; the new names and an explicit exclusion are not (issue #164).
     #[test]
     fn detect_semantic_legacy_spelling_notice() {
         let op = DetectSemanticOperator::new("medium langs=nosql,sql").unwrap();
@@ -691,8 +691,8 @@ mod tests {
         }
     }
 
-    /// #166: `kind=` declares the business content of the values a rule
-    /// inspects; the field policies of `ContentKind` then apply.
+    /// `kind=` declares the business content of the values a rule inspects;
+    /// the field policies of `ContentKind` then apply (issue #166).
     #[test]
     fn detect_semantic_content_kind() {
         let handler = "<a href=\"https://example.com\" onclick=\"track('x')\">link</a>";
@@ -715,8 +715,9 @@ mod tests {
         assert!(DetectSemanticOperator::new("kind=html").is_err());
     }
 
-    /// #158: a value whose inspection hit a budget and found nothing passes by
-    /// default and matches with tier `incomplete` under `incomplete=match`.
+    /// A value whose inspection hit a budget and found nothing passes by
+    /// default and matches with tier `incomplete` under `incomplete=match`
+    /// (issue #158).
     #[test]
     fn detect_semantic_incomplete_policy() {
         let enc = |s: &[u8]| s.iter().map(|b| format!("%{b:02x}")).collect::<String>();

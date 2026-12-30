@@ -812,7 +812,7 @@ SecRule ARGS:q "@rxGlobal (a+)+$" "id:9040,phase:1,pass,capture""#,
     }
 }
 
-/// 7. Pass-2 security hardening invariants:
+/// 7. Operator, multipart, cookie, PCRE and SecLang parser hardening invariants:
 ///    - P2-3: `!@rxGlobal` whole-value matching (no multiline newline bypass)
 ///    - P2-5: Multipart QP trailing SP/HTAB before soft breaks + lenient Base64
 ///    - P2-6: Cookie names with trailing whitespace before `=`
@@ -821,7 +821,7 @@ SecRule ARGS:q "@rxGlobal (a+)+$" "id:9040,phase:1,pass,capture""#,
 ///    - P2-9: PCRE `(?x)` comments + POSIX `[[:...:]]` + `\Q...\E` quantifier binding
 ///    - P2-13: `SecIgnoreRuleCompilationErrors` escaped/double quotes & `SecAction`
 #[test]
-fn modsec_pass2_operator_pcre_parser_and_cookie_invariants() {
+fn operator_pcre_parser_and_cookie_invariants() {
     // P2-3: `!@rxGlobal` must not split on newlines and let a second line smuggle a payload.
     let ms = ModSecurity::from_string(
         "SecRuleEngine On\n\
@@ -987,7 +987,7 @@ fn modsec_pass2_operator_pcre_parser_and_cookie_invariants() {
 }
 
 #[test]
-fn pass3_multipart_base64_pcre_and_chain_invariants() {
+fn multipart_base64_pcre_and_chain_invariants() {
     use wafi_modsec::operators::Operator;
 
     // P3-4 & P3-5: Lenient multipart Base64 CTE decoding must accept non-zero
@@ -1117,7 +1117,7 @@ fn pass3_multipart_base64_pcre_and_chain_invariants() {
 }
 
 #[test]
-fn pass4_parser_chain_ruleset_and_base64_invariants() {
+fn chain_quote_unescaping_ruleset_sync_and_base64_padding_invariants() {
     // P4-1: Outer quote unescaping in `failed_rule_declares_chain`:
     //   - `msg:\"bad,chain,more\"` must NOT be treated as a chain (don't drop next rule)
     //   - `msg:\"trusted (v1\",chain` MUST be treated as a chain (drop child rule)
@@ -1282,7 +1282,7 @@ fn pass4_parser_chain_ruleset_and_base64_invariants() {
 }
 
 #[test]
-fn pass5_ruleset_parser_and_multipart_invariants() {
+fn ruleset_parser_and_multipart_invariants() {
     // P5-1: An excluded intervening `SecAction` or cross-phase `SecRule` after a
     // dangling chain starter must clear `pending_chain` so the dangling chain
     // never hijacks the next non-excluded `SecRule`.
@@ -1530,7 +1530,7 @@ fn pass5_ruleset_parser_and_multipart_invariants() {
 }
 
 #[test]
-fn pass6_base64_and_parser_chain_invariants() {
+fn openssl_base64_and_chain_escape_decoding_invariants() {
     // P6-1: OpenSSL Base64 `=`-as-zero sextet (`EVP_DecodeBlock` / `openssl base64 -d -A`)
     // and MIME line-skipping (`BIO_f_base64` / `openssl base64 -d`) bypass vectors.
     let ms_p6_1 = ModSecurity::from_string(
@@ -1669,7 +1669,7 @@ fn pass6_base64_and_parser_chain_invariants() {
 }
 
 #[test]
-fn pass7_base64_and_parser_chain_invariants() {
+fn openssl_mime_and_no_nl_base64_and_chain_lexer_parity() {
     // P7-1 & P7-2: OpenSSL MIME (`openssl base64 -d`) whitespace/1024-byte
     // leading-line skipping and OpenSSL NO_NL (`openssl base64 -d -A`) raw
     // 1024-byte `B64_BLOCK_SIZE2` chunk padding parity.
@@ -1856,7 +1856,7 @@ fn pass7_base64_and_parser_chain_invariants() {
 }
 
 #[test]
-fn pass8_base64_and_parser_chain_invariants() {
+fn openssl_base64_remainders_and_unclosed_quote_chains_fail_closed() {
     // P8-1 & P8-2: OpenSSL MIME (`openssl base64 -d`) >=1024-byte EOF remainder
     // and OpenSSL `-A` (`BIO_FLAGS_BASE64_NO_NL`) per-chunk leading/trailing
     // whitespace/ignorable bytes.
@@ -1965,7 +1965,7 @@ fn pass8_base64_and_parser_chain_invariants() {
 }
 
 #[test]
-fn pass9_base64_parser_and_json_budget_invariants() {
+fn openssl_base64_eof_lines_bare_apostrophes_and_json_name_budget() {
     // P9-1, P9-2, P9-3: Exact OpenSSL 3.x MIME Base64 (`BIO_f_base64` /
     // `openssl base64 -d`) parity for `-` (`B64_EOF`), `>= 1024`-byte line
     // remainders followed by `-\n`/PEM/blank lines, and blank/whitespace lines
@@ -2188,7 +2188,7 @@ SecRule REQBODY_ERROR "!@eq 0" "id:99601,phase:2,deny,status:400"
     );
 }
 
-/// Pass-10 adversarial security invariants:
+/// Adversarial Base64 decoding and SecLang lexer invariants:
 /// - P10-1: OpenSSL 3.x `EVP_DecodeUpdate` flushes complete 4-byte quanta at
 ///   end-of-update so payloads before a later-chunk `'!'` are emitted.
 /// - P10-2: OpenSSL 3.x `b64_read` `start`-mode `tmp_nl` clearing at index
@@ -2201,7 +2201,7 @@ SecRule REQBODY_ERROR "!@eq 0" "id:99601,phase:2,deny,status:400"
 ///   operator `http://internal/?k='`, `ARGS:foo='`, unclosed `ARGS:'unclosed`,
 ///   and bare mid-word apostrophes without `:`).
 #[test]
-fn pass10_base64_and_parser_invariants() {
+fn openssl_base64_chunk_flushes_and_single_quoted_word_spans() {
     let ms_b64 = ModSecurity::from_string(
         r#"
 SecRuleEngine On
