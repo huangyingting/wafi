@@ -18,7 +18,7 @@ libfuzzer-sys = "0.4"
 bytes = "1"
 wafi-common = { path = "../crates/wafi-common" }
 wafi-core = { path = "../crates/wafi-core", features = ["test-hooks"] }
-wafi-guard = { path = "../crates/wafi-guard" }
+wafi-classifier = { path = "../crates/wafi-classifier" }
 wafi-modsec = { path = "../crates/wafi-modsec" }
 wafi-semantic = { path = "../crates/wafi-semantic" }
 wafi-grammar = { path = "../crates/wafi-grammar" }

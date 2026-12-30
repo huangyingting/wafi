@@ -75,7 +75,7 @@ observe, 1 thread, Ice Lake: VictoriaMetrics 17.9 ns against our 22.3, as it
 keeps log-spaced buckets and no sum until a scrape, where we keep the
 Prometheus buckets the API exposes and an exact `_sum`.
 
-## wafi-guard: classifier kernels and tokenizer
+## wafi-classifier: classifier kernels and tokenizer
 
 - **Kernels** (#84, #85): per-CPU paths chosen at start-up. Gateway default
   (f16): −62…−74% on Arm, −14…−35% on mid/long texts on Emerald and Granite

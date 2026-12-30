@@ -1,7 +1,7 @@
 use std::time::Instant;
 fn main() {
-    let isa = wafi_guard::cpu::Isa::X86V4;
-    println!("tile {}", wafi_guard::attention::tile_name(isa));
+    let isa = wafi_classifier::cpu::Isa::X86V4;
+    println!("tile {}", wafi_classifier::attention::tile_name(isa));
     for &(m, n, k) in &[
         (2048usize, 2048usize, 64usize),
         (2048, 2048, 256),
@@ -14,7 +14,7 @@ fn main() {
         let mut t2 = f64::INFINITY;
         for _ in 0..15 {
             let t = Instant::now();
-            wafi_guard::attention::product_t(isa, &mut c, &a, k, &bt, k, m, n, k, 1.0, false);
+            wafi_classifier::attention::product_t(isa, &mut c, &a, k, &bt, k, m, n, k, 1.0, false);
             t1 = t1.min(t.elapsed().as_secs_f64());
             let t = Instant::now();
             unsafe {

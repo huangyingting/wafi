@@ -27,8 +27,8 @@ tests don't think of.
 | Suite | Code under test | Variable | Where |
 | --- | --- | --- | --- |
 | JSON-Schema-Test-Suite, required and optional | JSON Schema validator | `WAFI_TEST_JSON_SCHEMA` | `crates/wafi-common/src/json_schema/mod.rs` |
-| Unicode 18 data: IdnaTestV2, NormalizationTest, GraphemeBreakTest | IDNA, NFC, grapheme segmentation | `WAFI_TEST_UCD` | `crates/wafi-common/src/{idna,unicode}.rs`, `crates/wafi-guard/src/tokenizer/graphemes.rs` |
-| PyTorch outputs of the model; Hugging Face tokenizer ids | the classifier and its tokenizer | `WAFI_TEST_GUARD_MODEL` | `crates/wafi-guard/tests/{reference,tokenizer}.rs` |
+| Unicode 18 data: IdnaTestV2, NormalizationTest, GraphemeBreakTest | IDNA, NFC, grapheme segmentation | `WAFI_TEST_UCD` | `crates/wafi-common/src/{idna,unicode}.rs`, `crates/wafi-classifier/src/tokenizer/graphemes.rs` |
+| PyTorch outputs of the model; Hugging Face tokenizer ids | the classifier and its tokenizer | `WAFI_TEST_GUARD_MODEL` | `crates/wafi-classifier/tests/{reference,tokenizer}.rs` |
 | libpcre2 matches and groups, against generated patterns and subjects | the backtracking regex matcher (#106) | `WAFI_PCRE_REF` (built by `scripts/testdata/pcre-ref.sh`; `WAFI_PCRE_CASES`, `WAFI_PCRE_SEED` for more) | `crates/wafi-modsec/src/pcre.rs` |
 | libfuzzy (ssdeep) digests and scores, against 800 generated inputs | `wafi_common::ssdeep` (`@fuzzyHash`) | `WAFI_SSDEEP_REF` (built by `scripts/testdata/ssdeep-ref.sh`) | `crates/wafi-common/src/ssdeep.rs` |
 | OWASP CRS regression corpus (5463 cases) | the WAF engine with CRS | — | `scripts/crs-conformance.sh` (in CI) |
@@ -54,7 +54,7 @@ directory.
 | yaml/yaml-test-suite | YAML (a subset) | `wafi-common/tests/ext_yaml_test_suite.rs` |
 | date and glob cases | HTTP dates, globs | `wafi-common/tests/ext_tools.rs` |
 | MaxMind-DB test-data and bad-data | MMDB reader | `wafi-core/tests/ext_maxmind.rs` |
-| safetensors header cases | safetensors reader | `wafi-guard/tests/ext_safetensors.rs` |
+| safetensors header cases | safetensors reader | `wafi-classifier/tests/ext_safetensors.rs` |
 | zstd v1.5.7 golden files, 300 decodecorpus frames | zstd decoder (against libzstd and the originals) | `tools/compare/tests/zstd.rs` |
 
 ```bash
@@ -228,7 +228,7 @@ Where a reference implementation exists, run it beside ours:
 
 | Ours | Reference |
 | --- | --- |
-| classifier | PyTorch (`crates/wafi-guard/scripts/reference.py`) |
+| classifier | PyTorch (`crates/wafi-classifier/scripts/reference.py`) |
 | tokenizer | Hugging Face tokenizers |
 | libinjection port | the C libinjection built from its pinned release |
 | WAF engine behaviour | ModSecurity v3 source, pinned with its tests |
@@ -242,7 +242,7 @@ The rules (the checklist in [performance tuning](performance-tuning.md)):
 
 - **Two comparisons, reported as separate tables:**
   - **Portable vs portable:** our code with `WAFI_SIMD=portable` (or
-    `WAFI_GUARD_ISA=portable`) against the original crate's portable path,
+    `WAFI_CLASSIFIER_ISA=portable`) against the original crate's portable path,
     e.g. `sha1` built with `force-soft`.
   - **Best vs best:** each side's fastest path on the CPU.
 - **Alternate A and B within each round** and report medians.

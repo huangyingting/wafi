@@ -418,12 +418,12 @@ async fn guard_command(matches: &Matches) -> anyhow::Result<()> {
                 m.required("precision"),
                 m.flag("whole"),
             );
-            let options = wafi_guard::Options {
+            let options = wafi_classifier::Options {
                 threads,
                 precision: precision.parse()?,
                 ..Default::default()
             };
-            let classifier = wafi_guard::Classifier::load(&dir, "INJECTION", options)?;
+            let classifier = wafi_classifier::Classifier::load(&dir, "INJECTION", options)?;
             let texts: Vec<String> = if whole {
                 vec![std::io::read_to_string(std::io::stdin())?]
             } else {

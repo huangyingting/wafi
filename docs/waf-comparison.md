@@ -41,7 +41,7 @@ median of 5 rounds, one CPU. Two numbers for ours:
 
 The ratios use cold, so they owe nothing to the cache. libmodsecurity and
 Coraza have no such cache. All three engines gave every expected verdict.
-`cargo test --release` for wafi-modsec, wafi-common and wafi-guard passed
+`cargo test --release` for wafi-modsec, wafi-common and wafi-classifier passed
 on both CPUs, SIMD and `WAFI_SIMD=portable` (133 test binaries each).
 `scripts/bench/callgrind-check.sh` passed on AMD (x86-64 only).
 

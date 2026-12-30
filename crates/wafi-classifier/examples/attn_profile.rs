@@ -1,12 +1,12 @@
 // The 11-token attention products repeated, for perf (temporary).
 fn main() {
     let (h, d, s, u) = (768, 64, 11, 21);
-    let isa = wafi_guard::cpu::Isa::X86V4;
+    let isa = wafi_classifier::cpu::Isa::X86V4;
     let qkv: Vec<f32> = (0..s * 3 * h).map(|i| (i as f32 * 0.37).sin()).collect();
     let pos: Vec<f32> = (0..u * h).map(|i| (i as f32 * 0.11).cos()).collect();
     let (mut sc, mut c2p, mut ctx) = (vec![0f32; s * s], vec![0f32; s * u], vec![0f32; s * d]);
     for _ in 0..1_000_000 {
-        wafi_guard::attention::product_t(
+        wafi_classifier::attention::product_t(
             isa,
             &mut sc,
             &qkv,
@@ -19,7 +19,7 @@ fn main() {
             0.125,
             false,
         );
-        wafi_guard::attention::product_t(
+        wafi_classifier::attention::product_t(
             isa,
             &mut c2p,
             &qkv,
@@ -32,7 +32,7 @@ fn main() {
             0.125,
             false,
         );
-        wafi_guard::attention::product(
+        wafi_classifier::attention::product(
             isa,
             &mut ctx,
             d,

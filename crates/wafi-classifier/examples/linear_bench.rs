@@ -1,12 +1,12 @@
 //! One linear layer (`y += x·wᵀ`) per weight precision, k×n in 768×768,
 //! 768×3072, 3072×768 and m in 1, 8, 16, 128, 512 rows, the same shapes and
 //! timing as `ggml-bench` (`~/wafi-work/perf-guard/ggml-bench`) for a
-//! comparison with ggml: `WAFI_GUARD_CALIBRATE=wait linear_bench [threads]`,
+//! comparison with ggml: `WAFI_CLASSIFIER_CALIBRATE=wait linear_bench [threads]`,
 //! median ms.
 use std::time::Instant;
 
-use wafi_guard::Precision;
-use wafi_guard::packed::Packed;
+use wafi_classifier::Precision;
+use wafi_classifier::packed::Packed;
 
 fn main() {
     let threads: usize = std::env::args().nth(1).map_or(1, |t| t.parse().unwrap());
@@ -15,9 +15,9 @@ fn main() {
         .build()
         .unwrap();
     // The kernels a model would use (f16 widening and bf16x3, bf16/int8
-    // instructions), measured now (with WAFI_GUARD_CALIBRATE=wait).
+    // instructions), measured now (with WAFI_CLASSIFIER_CALIBRATE=wait).
     for precision in [Precision::F16, Precision::Bf16, Precision::Int8] {
-        wafi_guard::cpu::prepare(precision);
+        wafi_classifier::cpu::prepare(precision);
     }
     for (k, n) in [(768usize, 768usize), (768, 3072), (3072, 768)] {
         let w: Vec<f32> = (0..n * k)

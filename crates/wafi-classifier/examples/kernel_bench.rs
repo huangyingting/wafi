@@ -1,7 +1,7 @@
 //! Linear-layer kernel throughput: `kernel_bench [threads]`.
 use std::time::Instant;
 
-use wafi_guard::packed::Packed;
+use wafi_classifier::packed::Packed;
 
 fn main() {
     let threads: usize = std::env::args().nth(1).map_or(4, |t| t.parse().unwrap());

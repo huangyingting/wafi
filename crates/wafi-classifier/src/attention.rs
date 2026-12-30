@@ -136,8 +136,8 @@ fn tile(isa: Isa, kind: Kind, n: usize, length: usize) -> &'static Tile {
         .position(|(upto, _)| length <= *upto)
         .unwrap_or(BANDS.len() - 1);
     let chosen = *CHOSEN[slot][kind as usize][band].get_or_init(|| {
-        // WAFI_GUARD_TILE names a shape instead (to compare them).
-        if let Ok(name) = std::env::var("WAFI_GUARD_TILE")
+        // WAFI_CLASSIFIER_TILE names a shape instead (to compare them).
+        if let Ok(name) = std::env::var("WAFI_CLASSIFIER_TILE")
             && let Some(i) = shapes.iter().position(|t| t.name == name)
         {
             return i;

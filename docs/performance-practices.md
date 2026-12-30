@@ -249,7 +249,7 @@ timings lie.
    dispatch (`crates/wafi-common/src/simd.rs`).
 3. **A feature being present doesn't make it fastest.** zen4's AVX-512
    loses to its AVX2 on long classifier inputs; SVE2 on Cobalt is no wider
-   than NEON. Choose per size by measurement (`crates/wafi-guard/src/cpu.rs`
+   than NEON. Choose per size by measurement (`crates/wafi-classifier/src/cpu.rs`
    calibrates) (#85, #96).
 4. **Every vector kernel has a break-even size.** Keep the plain code below
    it: Base64 decode under 32 characters, VBMI under 256 bytes (#90).
@@ -316,7 +316,7 @@ crate it replaced in every measured case (AGENTS.md §2).
 2. **Emulate a numeric scheme in the existing code before writing kernels
    for it.** It took minutes, and settled which of seven schemes could ever
    be a default (#98).
-3. **Keep a numeric oracle in the loop** (`crates/wafi-guard/scripts/reference.py` →
+3. **Keep a numeric oracle in the loop** (`crates/wafi-classifier/scripts/reference.py` →
    `tests/reference.rs`), so every speed change is also an accuracy check
    (#84).
 

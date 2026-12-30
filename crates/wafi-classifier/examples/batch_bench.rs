@@ -8,13 +8,13 @@ fn main() -> anyhow::Result<()> {
     let threads = args.next().map_or(4, |t| t.parse().unwrap());
     let precision = args
         .next()
-        .map_or(Ok(wafi_guard::Precision::F32), |p| p.parse())?;
-    let options = wafi_guard::Options {
+        .map_or(Ok(wafi_classifier::Precision::F32), |p| p.parse())?;
+    let options = wafi_classifier::Options {
         threads,
         precision,
         ..Default::default()
     };
-    let classifier = wafi_guard::Classifier::load(&dir, "INJECTION", options)?;
+    let classifier = wafi_classifier::Classifier::load(&dir, "INJECTION", options)?;
     let texts: Vec<String> = std::io::stdin()
         .lines()
         .map(|l| wafi_common::json::from_str(&l.unwrap()).unwrap())

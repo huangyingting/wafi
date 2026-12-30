@@ -1,6 +1,6 @@
 //! Prompt-injection classification with a DeBERTa model
 //! (`protectai/deberta-v3-base-prompt-injection-v2` by default), run in
-//! process by `wafi-guard`: pure Rust, no Python or native runtime.
+//! process by `wafi-classifier`: pure Rust, no Python or native runtime.
 //!
 //! The model is English-trained; on other scripts its verdicts are
 //! unreliable (on the multilingual benchmark it flagged 43-59% of benign
@@ -114,10 +114,10 @@ fn label() -> String {
 
 /// Loaded models, shared across policy reloads (a model is ~740 MB).
 type Key = (PathBuf, u64, u64, usize, usize, String, String);
-type Loaded = Vec<(Key, Weak<wafi_guard::Classifier>)>;
+type Loaded = Vec<(Key, Weak<wafi_classifier::Classifier>)>;
 static LOADED: LazyLock<Mutex<Loaded>> = LazyLock::new(Default::default);
 
-fn load_shared(config: &InjectionModelConfig) -> anyhow::Result<Arc<wafi_guard::Classifier>> {
+fn load_shared(config: &InjectionModelConfig) -> anyhow::Result<Arc<wafi_classifier::Classifier>> {
     let weights = config.model_dir.join("model.safetensors");
     let meta = std::fs::metadata(&weights).with_context(|| {
         format!(
@@ -150,13 +150,17 @@ fn load_shared(config: &InjectionModelConfig) -> anyhow::Result<Arc<wafi_guard::
         return Ok(model);
     }
     let started = Instant::now();
-    let options = wafi_guard::Options {
+    let options = wafi_classifier::Options {
         threads: config.threads,
         max_windows: config.max_windows,
         precision: config.precision.parse()?,
         ..Default::default()
     };
-    let model = Arc::new(wafi_guard::Classifier::load(&dir, &config.label, options)?);
+    let model = Arc::new(wafi_classifier::Classifier::load(
+        &dir,
+        &config.label,
+        options,
+    )?);
     tracing::info!(dir = %dir.display(), secs = started.elapsed().as_secs_f64(), "prompt-injection model loaded");
     loaded.push((key, Arc::downgrade(&model)));
     Ok(model)
@@ -335,32 +339,32 @@ trait Scorer: Send + Sync + 'static {
     fn score_tokens_batch(
         &self,
         items: &[(&[u32], bool)],
-    ) -> anyhow::Result<Vec<wafi_guard::Score>>;
+    ) -> anyhow::Result<Vec<wafi_classifier::Score>>;
     /// Pre-tokenize `text` into bounded token IDs and exact window/model-token
     /// accounting without running a forward pass.
-    fn prepare_tokens(&self, text: &str) -> wafi_guard::PreparedTokens;
+    fn prepare_tokens(&self, text: &str) -> wafi_classifier::PreparedTokens;
     fn max_model_tokens_per_text(&self) -> usize;
     /// Effective parallel throughput multiplier for `outlasts_timeout` when
     /// `per_window` is measured uncontended: independent mock/session scorers
     /// scale by `max_concurrency`, whereas scorers sharing a single thread
-    /// pool (`wafi_guard::Classifier`) execute at `1x` uncontended throughput.
+    /// pool (`wafi_classifier::Classifier`) execute at `1x` uncontended throughput.
     fn parallel_throughput(&self, max_concurrency: usize) -> usize {
         max_concurrency
     }
 }
 
-impl Scorer for wafi_guard::Classifier {
+impl Scorer for wafi_classifier::Classifier {
     fn score_tokens_batch(
         &self,
         items: &[(&[u32], bool)],
-    ) -> anyhow::Result<Vec<wafi_guard::Score>> {
-        wafi_guard::Classifier::score_tokens_batch(self, items)
+    ) -> anyhow::Result<Vec<wafi_classifier::Score>> {
+        wafi_classifier::Classifier::score_tokens_batch(self, items)
     }
-    fn prepare_tokens(&self, text: &str) -> wafi_guard::PreparedTokens {
-        wafi_guard::Classifier::prepare_tokens(self, text)
+    fn prepare_tokens(&self, text: &str) -> wafi_classifier::PreparedTokens {
+        wafi_classifier::Classifier::prepare_tokens(self, text)
     }
     fn max_model_tokens_per_text(&self) -> usize {
-        wafi_guard::Classifier::max_model_tokens_per_text(self)
+        wafi_classifier::Classifier::max_model_tokens_per_text(self)
     }
     fn parallel_throughput(&self, _max_concurrency: usize) -> usize {
         1
@@ -540,10 +544,10 @@ fn normalized_work_units(model_tokens: usize, est_windows: usize) -> f64 {
     from_tokens.max(est_windows.saturating_sub(1) as f64)
 }
 
-/// Normalized work units actually executed by a scored batch (`wafi-guard`
+/// Normalized work units actually executed by a scored batch (`wafi-classifier`
 /// packs sequences contiguously without cross-sequence padding, so total work
 /// is the sum of each job's normalized 512-token window equivalents).
-fn batch_work_units(batch: &[Job], scores: &[wafi_guard::Score]) -> f64 {
+fn batch_work_units(batch: &[Job], scores: &[wafi_classifier::Score]) -> f64 {
     batch
         .iter()
         .zip(scores)
@@ -675,7 +679,7 @@ impl Drop for ActiveWorkerGuard<'_> {
 
 /// The classifier's work on its lane of the compute pool: each reserved
 /// thread takes what is queued (up to `max_batch` texts and
-/// `wafi_guard::BATCH_TOKENS` model tokens) and scores it in one batch. Texts
+/// `wafi_classifier::BATCH_TOKENS` model tokens) and scores it in one batch. Texts
 /// whose requests stopped waiting are dropped unscored.
 struct GuardLane {
     queue: Arc<Queue>,
@@ -702,7 +706,7 @@ impl wafi_runtime::LaneWork for GuardLane {
             &state.jobs,
             &mut state.rr_clients,
             self.max_batch,
-            wafi_guard::BATCH_TOKENS,
+            wafi_classifier::BATCH_TOKENS,
         );
         let mut batch = Vec::with_capacity(picked.len());
         for &i in picked.iter().rev() {
@@ -843,7 +847,7 @@ impl InjectionModel {
             config.client_floor_windows >= 1,
             "client_floor_windows must be at least 1"
         );
-        config.precision.parse::<wafi_guard::Precision>()?;
+        config.precision.parse::<wafi_classifier::Precision>()?;
         let classifier: Arc<dyn Scorer> = load_shared(&config)?;
         Self::with_scorer(config, classifier)
     }
@@ -1627,7 +1631,12 @@ mod tests {
         // One client: its texts in order, as before.
         let jobs: VecDeque<Job> = (0..6).map(|_| job("a", 1)).collect();
         assert_eq!(
-            pick_round_robin(&jobs, &mut VecDeque::new(), 4, wafi_guard::BATCH_TOKENS),
+            pick_round_robin(
+                &jobs,
+                &mut VecDeque::new(),
+                4,
+                wafi_classifier::BATCH_TOKENS
+            ),
             [0, 1, 2, 3]
         );
         // A backlog from "a" does not hold up "b" and "c".
@@ -1636,11 +1645,22 @@ mod tests {
             .map(|c| job(c, 1))
             .collect();
         assert_eq!(
-            pick_round_robin(&jobs, &mut VecDeque::new(), 4, wafi_guard::BATCH_TOKENS),
+            pick_round_robin(
+                &jobs,
+                &mut VecDeque::new(),
+                4,
+                wafi_classifier::BATCH_TOKENS
+            ),
             [0, 1, 4, 6]
         );
         assert_eq!(
-            pick_round_robin(&jobs, &mut VecDeque::new(), 8, wafi_guard::BATCH_TOKENS).len(),
+            pick_round_robin(
+                &jobs,
+                &mut VecDeque::new(),
+                8,
+                wafi_classifier::BATCH_TOKENS
+            )
+            .len(),
             8
         );
     }
@@ -1667,11 +1687,11 @@ mod tests {
         fn score_tokens_batch(
             &self,
             items: &[(&[u32], bool)],
-        ) -> anyhow::Result<Vec<wafi_guard::Score>> {
+        ) -> anyhow::Result<Vec<wafi_classifier::Score>> {
             std::thread::sleep(Duration::from_millis(10 * items.len() as u64));
             Ok(items
                 .iter()
-                .map(|&(tokens, truncated)| wafi_guard::Score {
+                .map(|&(tokens, truncated)| wafi_classifier::Score {
                     probability: 0.1,
                     tokens: tokens.len(),
                     windows: 1,
@@ -1679,8 +1699,8 @@ mod tests {
                 })
                 .collect())
         }
-        fn prepare_tokens(&self, _text: &str) -> wafi_guard::PreparedTokens {
-            wafi_guard::PreparedTokens {
+        fn prepare_tokens(&self, _text: &str) -> wafi_classifier::PreparedTokens {
+            wafi_classifier::PreparedTokens {
                 tokens: vec![1; 8],
                 windows: 1,
                 model_tokens: 10,
@@ -1803,11 +1823,11 @@ mod tests {
             fn score_tokens_batch(
                 &self,
                 items: &[(&[u32], bool)],
-            ) -> anyhow::Result<Vec<wafi_guard::Score>> {
+            ) -> anyhow::Result<Vec<wafi_classifier::Score>> {
                 std::thread::sleep(Duration::from_micros(1_000 + 250 * items.len() as u64));
                 Ok(items
                     .iter()
-                    .map(|&(tokens, truncated)| wafi_guard::Score {
+                    .map(|&(tokens, truncated)| wafi_classifier::Score {
                         probability: 0.1,
                         tokens: tokens.len(),
                         windows: 1,
@@ -1815,8 +1835,8 @@ mod tests {
                     })
                     .collect())
             }
-            fn prepare_tokens(&self, _text: &str) -> wafi_guard::PreparedTokens {
-                wafi_guard::PreparedTokens {
+            fn prepare_tokens(&self, _text: &str) -> wafi_classifier::PreparedTokens {
+                wafi_classifier::PreparedTokens {
                     tokens: vec![1; 8],
                     windows: 1,
                     model_tokens: 10,
@@ -2166,10 +2186,10 @@ mod tests {
             fn score_tokens_batch(
                 &self,
                 items: &[(&[u32], bool)],
-            ) -> anyhow::Result<Vec<wafi_guard::Score>> {
+            ) -> anyhow::Result<Vec<wafi_classifier::Score>> {
                 Ok(items
                     .iter()
-                    .map(|&(tokens, truncated)| wafi_guard::Score {
+                    .map(|&(tokens, truncated)| wafi_classifier::Score {
                         probability: 0.1,
                         tokens: tokens.len(),
                         windows: 2,
@@ -2177,8 +2197,8 @@ mod tests {
                     })
                     .collect())
             }
-            fn prepare_tokens(&self, _text: &str) -> wafi_guard::PreparedTokens {
-                wafi_guard::PreparedTokens {
+            fn prepare_tokens(&self, _text: &str) -> wafi_classifier::PreparedTokens {
+                wafi_classifier::PreparedTokens {
                     tokens: vec![1; 511],
                     windows: 2,
                     model_tokens: 579,
@@ -2252,14 +2272,14 @@ mod tests {
             }
         }
         let mut rr = VecDeque::new();
-        let b1 = pick_round_robin(&jobs, &mut rr, 4, wafi_guard::BATCH_TOKENS);
+        let b1 = pick_round_robin(&jobs, &mut rr, 4, wafi_classifier::BATCH_TOKENS);
         let b1_clients: Vec<String> = b1.iter().map(|&i| jobs[i].client.to_string()).collect();
         assert_eq!(b1_clients, vec!["c0", "c1", "c2", "c3"]);
         for &i in b1.iter().rev() {
             jobs.remove(i);
         }
         // Second batch must serve c4 and c5 first instead of restarting at c0.
-        let b2 = pick_round_robin(&jobs, &mut rr, 4, wafi_guard::BATCH_TOKENS);
+        let b2 = pick_round_robin(&jobs, &mut rr, 4, wafi_classifier::BATCH_TOKENS);
         let mut b2_clients: Vec<String> = b2.iter().map(|&i| jobs[i].client.to_string()).collect();
         b2_clients.sort();
         assert_eq!(b2_clients, vec!["c0", "c1", "c4", "c5"]);
@@ -2275,12 +2295,12 @@ mod tests {
                 key: [100 + i; 32],
                 client: Arc::from(format!("big{i}")),
                 est_windows: 4,
-                model_tokens: wafi_guard::BATCH_TOKENS,
+                model_tokens: wafi_classifier::BATCH_TOKENS,
                 replies: vec![(None, tx)],
             });
         }
         let mut rr_big = VecDeque::new();
-        let picked = pick_round_robin(&big, &mut rr_big, 4, wafi_guard::BATCH_TOKENS);
+        let picked = pick_round_robin(&big, &mut rr_big, 4, wafi_classifier::BATCH_TOKENS);
         assert_eq!(
             picked.len(),
             1,
@@ -2296,11 +2316,11 @@ mod tests {
             fn score_tokens_batch(
                 &self,
                 items: &[(&[u32], bool)],
-            ) -> anyhow::Result<Vec<wafi_guard::Score>> {
+            ) -> anyhow::Result<Vec<wafi_classifier::Score>> {
                 std::thread::sleep(Duration::from_millis(120 * items.len() as u64));
                 Ok(items
                     .iter()
-                    .map(|&(tokens, truncated)| wafi_guard::Score {
+                    .map(|&(tokens, truncated)| wafi_classifier::Score {
                         probability: 0.1,
                         tokens: tokens.len(),
                         windows: 4,
@@ -2308,11 +2328,11 @@ mod tests {
                     })
                     .collect())
             }
-            fn prepare_tokens(&self, _text: &str) -> wafi_guard::PreparedTokens {
-                wafi_guard::PreparedTokens {
+            fn prepare_tokens(&self, _text: &str) -> wafi_classifier::PreparedTokens {
+                wafi_classifier::PreparedTokens {
                     tokens: vec![1; 512],
                     windows: 4,
-                    model_tokens: wafi_guard::BATCH_TOKENS,
+                    model_tokens: wafi_classifier::BATCH_TOKENS,
                     truncated: false,
                 }
             }
@@ -2397,7 +2417,7 @@ mod tests {
             fn score_tokens_batch(
                 &self,
                 items: &[(&[u32], bool)],
-            ) -> anyhow::Result<Vec<wafi_guard::Score>> {
+            ) -> anyhow::Result<Vec<wafi_classifier::Score>> {
                 if self.block_next.swap(false, Ordering::AcqRel) {
                     if let Some(tx) = self.entered.lock().unwrap().take() {
                         let _ = tx.send(());
@@ -2408,7 +2428,7 @@ mod tests {
                 }
                 Ok(items
                     .iter()
-                    .map(|&(tokens, truncated)| wafi_guard::Score {
+                    .map(|&(tokens, truncated)| wafi_classifier::Score {
                         probability: 0.99,
                         tokens: tokens.len(),
                         windows: 1,
@@ -2416,8 +2436,8 @@ mod tests {
                     })
                     .collect())
             }
-            fn prepare_tokens(&self, _text: &str) -> wafi_guard::PreparedTokens {
-                wafi_guard::PreparedTokens {
+            fn prepare_tokens(&self, _text: &str) -> wafi_classifier::PreparedTokens {
+                wafi_classifier::PreparedTokens {
                     tokens: vec![1; 16],
                     windows: 1,
                     model_tokens: 16,
@@ -2608,7 +2628,7 @@ mod tests {
             fn score_tokens_batch(
                 &self,
                 items: &[(&[u32], bool)],
-            ) -> anyhow::Result<Vec<wafi_guard::Score>> {
+            ) -> anyhow::Result<Vec<wafi_classifier::Score>> {
                 if self.block_next.swap(false, Ordering::AcqRel) {
                     if let Some(tx) = self.entered.lock().unwrap().take() {
                         let _ = tx.send(());
@@ -2619,7 +2639,7 @@ mod tests {
                 }
                 Ok(items
                     .iter()
-                    .map(|&(tokens, truncated)| wafi_guard::Score {
+                    .map(|&(tokens, truncated)| wafi_classifier::Score {
                         probability: 0.95,
                         tokens: tokens.len(),
                         windows: 1,
@@ -2627,8 +2647,8 @@ mod tests {
                     })
                     .collect())
             }
-            fn prepare_tokens(&self, _text: &str) -> wafi_guard::PreparedTokens {
-                wafi_guard::PreparedTokens {
+            fn prepare_tokens(&self, _text: &str) -> wafi_classifier::PreparedTokens {
+                wafi_classifier::PreparedTokens {
                     tokens: vec![1; 16],
                     windows: 1,
                     model_tokens: 16,
@@ -2837,7 +2857,7 @@ mod tests {
             fn score_tokens_batch(
                 &self,
                 items: &[(&[u32], bool)],
-            ) -> anyhow::Result<Vec<wafi_guard::Score>> {
+            ) -> anyhow::Result<Vec<wafi_classifier::Score>> {
                 if self.block_next.swap(false, Ordering::AcqRel) {
                     if let Some(tx) = self.entered.lock().unwrap().take() {
                         let _ = tx.send(());
@@ -2848,7 +2868,7 @@ mod tests {
                 }
                 Ok(items
                     .iter()
-                    .map(|&(tokens, truncated)| wafi_guard::Score {
+                    .map(|&(tokens, truncated)| wafi_classifier::Score {
                         probability: 0.99,
                         tokens: tokens.len(),
                         windows: 1,
@@ -2856,8 +2876,8 @@ mod tests {
                     })
                     .collect())
             }
-            fn prepare_tokens(&self, _text: &str) -> wafi_guard::PreparedTokens {
-                wafi_guard::PreparedTokens {
+            fn prepare_tokens(&self, _text: &str) -> wafi_classifier::PreparedTokens {
+                wafi_classifier::PreparedTokens {
                     tokens: vec![1; 16],
                     windows: 1,
                     model_tokens: 16,

@@ -1,4 +1,4 @@
-"""Reference outputs for wafi-guard's tests, from transformers (PyTorch).
+"""Reference outputs for wafi-classifier's tests, from transformers (PyTorch).
 
   python reference.py <model dir> > ../tests/fixtures/reference.json
 

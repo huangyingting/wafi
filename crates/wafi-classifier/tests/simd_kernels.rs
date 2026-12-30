@@ -5,9 +5,9 @@
 //! shapes around the kernels' tile sizes and inputs that start anywhere
 //! in their buffers (not just aligned).
 
-use wafi_guard::attention;
-use wafi_guard::cpu::{Isa, supported};
-use wafi_guard::packed::{Packed, Precision};
+use wafi_classifier::attention;
+use wafi_classifier::cpu::{Isa, supported};
+use wafi_classifier::packed::{Packed, Precision};
 
 /// xorshift64*: values in [-1, 1).
 struct Values(u64);

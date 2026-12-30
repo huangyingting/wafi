@@ -231,7 +231,7 @@ fn read_f32(bytes: &[u8]) -> Vec<f32> {
 impl Model {
     /// Load `config.json` and `model.safetensors` from `dir`.
     /// Encoder weights are kept in `precision` (or the one
-    /// `WAFI_GUARD_PRECISION` names, see [`crate::cpu::precision`]); the
+    /// `WAFI_CLASSIFIER_PRECISION` names, see [`crate::cpu::precision`]); the
     /// pooler, the classifier and the positional projections stay f32.
     pub fn load(dir: &Path, precision: Precision) -> anyhow::Result<Self> {
         let precision = crate::cpu::precision(precision);

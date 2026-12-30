@@ -36,8 +36,8 @@ cargo test -p wafi-http --test h1_security --test h2_server_security --test h2_c
 echo "==> [7/11] wafi-core: decompression/polyglot, CRS/CT agreement, SSRF, SQL lexer, X.509 fuzz, origin, parser limits"
 cargo test -p wafi-core --test security_invariants --test dns_validation --test json_limits --test mmdb_crafted --test redis_limits --test schema_recursion --test operational_hardening
 
-echo "==> [8/11] wafi-guard: crafted safetensors & tokenizer resource-bound invariants"
-cargo test -p wafi-guard --test safetensors_crafted --test tokenizer_limits
+echo "==> [8/11] wafi-classifier: crafted safetensors & tokenizer resource-bound invariants"
+cargo test -p wafi-classifier --test safetensors_crafted --test tokenizer_limits
 
 echo "==> [9/11] wafi-llm: Unicode/SSE/schema/streaming/combinatorial cross-surface split discovery"
 cargo test -p wafi-llm --test guard_invariants
@@ -57,8 +57,8 @@ if [[ "$WITH_EXT" == "1" ]]; then
     cargo test --release -p wafi-common --test 'ext_*'
     echo "==> [EXT 2/4] wafi-core external conformance (JSONTestSuite/MaxMind/protocols)"
     cargo test --release -p wafi-core --test 'ext_*'
-    echo "==> [EXT 3/4] wafi-guard external conformance (safetensors)"
-    cargo test --release -p wafi-guard --test 'ext_*'
+    echo "==> [EXT 3/4] wafi-classifier external conformance (safetensors)"
+    cargo test --release -p wafi-classifier --test 'ext_*'
     echo "==> [EXT 4/4] wafi-modsec upstream ModSecurity / libinjection / digest regression suites"
     cargo test --release -p wafi-modsec --test 'ext_*'
 fi

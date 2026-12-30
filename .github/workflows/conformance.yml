@@ -69,9 +69,9 @@ jobs:
       - name: The guard model at every instruction-set level
         run: |
           for isa in portable x86-64-v3 x86-64-v4; do
-            echo "== WAFI_GUARD_ISA=$isa"
-            WAFI_GUARD_ISA=$isa WAFI_TEST_GUARD_MODEL=$HOME/wafi-model \
-              cargo test --release -p wafi-guard --test reference
+            echo "== WAFI_CLASSIFIER_ISA=$isa"
+            WAFI_CLASSIFIER_ISA=$isa WAFI_TEST_GUARD_MODEL=$HOME/wafi-model \
+              cargo test --release -p wafi-classifier --test reference
           done
       - name: The codecs at every SIMD level (the in-crate tests run at the best)
         run: |

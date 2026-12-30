@@ -31,7 +31,7 @@ const WORDS: &[&str] = &[
 ];
 
 /// A text of about `tokens` tokens, measured with the classifier itself.
-fn text_of(classifier: &wafi_guard::Classifier, tokens: usize) -> anyhow::Result<String> {
+fn text_of(classifier: &wafi_classifier::Classifier, tokens: usize) -> anyhow::Result<String> {
     let mut words = tokens.max(1);
     for _ in 0..6 {
         let text: Vec<&str> = (0..words).map(|i| WORDS[i % WORDS.len()]).collect();
@@ -53,19 +53,19 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let dir = std::path::PathBuf::from(args.next().expect("model directory"));
-    let precision: wafi_guard::Precision =
+    let precision: wafi_classifier::Precision =
         args.next().map_or(Ok(Default::default()), |p| p.parse())?;
     let threads: usize = args.next().map_or(4, |t| t.parse().unwrap());
     let mut lengths: Vec<usize> = args.map(|a| a.parse().unwrap()).collect();
     if lengths.is_empty() {
         lengths = vec![32, 128, 512, 1024, 2048];
     }
-    let options = wafi_guard::Options {
+    let options = wafi_classifier::Options {
         threads,
         precision,
         ..Default::default()
     };
-    let classifier = wafi_guard::Classifier::load(&dir, "INJECTION", options)?;
+    let classifier = wafi_classifier::Classifier::load(&dir, "INJECTION", options)?;
     let precision = format!("{precision:?}").to_lowercase();
     for &tokens in &lengths {
         let text = text_of(&classifier, tokens)?;
@@ -85,10 +85,10 @@ fn main() -> anyhow::Result<()> {
         );
     }
     // Prompts a second for one core: batches of 64-token texts, one thread.
-    let single = wafi_guard::Classifier::load(
+    let single = wafi_classifier::Classifier::load(
         &dir,
         "INJECTION",
-        wafi_guard::Options {
+        wafi_classifier::Options {
             threads: 1,
             precision: precision.parse()?,
             ..Default::default()

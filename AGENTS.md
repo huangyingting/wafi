@@ -23,7 +23,7 @@ Spot GPU LLM service for Asia (README.md).
 | `wafi-runtime` | the compute pool (priorities, per-key fairness, deadlines, admission, reserved lanes, batching), the stage result cache (and re-exports the arenas) |
 | `wafi-mem` | `memcpy`, `memmove`, `memset`, `memcmp`, `bcmp` for the static (musl) release (x86-64 SSE2), in place of musl's; linked by the gateway binaries, exported only on musl |
 | `wafi-grammar` | declarative injection grammars: language specs compiled to lexer DFAs and token-pattern automata with derived prefilters (pilot: wafi-semantic's LDAP and XPath specs, docs/semantic-declarative-engine.md) |
-| `wafi-guard` | DeBERTa prompt-injection classifier and tokenizer, with per-CPU kernels |
+| `wafi-classifier` | DeBERTa prompt-injection classifier and tokenizer, with per-CPU kernels |
 | `wafi-auth`, `wafi-llm`, `wafi-wasm` | gateway auth (API keys, OAuth/OIDC, Entra, admin sessions), OpenAI-compatible LLM proxy + guardrails, Proxy-Wasm plugins |
 | `wafi-gateway`, `wafi-edge` | the two gateway binaries (with and without the LLM API) |
 | `wafi-controller`, `wafi-node-agent`, `wafi-mock-llm` | Fleet control-plane controller, GPU node agent, local mock LLM server |

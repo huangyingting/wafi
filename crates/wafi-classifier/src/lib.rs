@@ -84,7 +84,7 @@ impl Classifier {
         ensure!(options.threads >= 1, "threads must be at least 1");
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(options.threads)
-            .thread_name(|i| format!("wafi-guard-{i}"))
+            .thread_name(|i| format!("wafi-classifier-{i}"))
             .build()?;
         let model = pool.install(|| Model::load(dir, options.precision))?;
         // One line on what runs, as operators cannot tell otherwise (a

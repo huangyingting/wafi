@@ -1,4 +1,4 @@
-//! safetensors files (wafi-guard's `safetensors::Tensors::parse`, which
+//! safetensors files (wafi-classifier's `safetensors::Tensors::parse`, which
 //! reads the guard model's weights). No panic; every tensor's bytes are
 //! as many as its shape and type say, and together they are the file's
 //! data, exactly.
@@ -17,7 +17,7 @@ fn size(dtype: &str) -> usize {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(tensors) = wafi_guard::safetensors::Tensors::parse(data) else {
+    let Ok(tensors) = wafi_classifier::safetensors::Tensors::parse(data) else {
         return;
     };
     let header = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;

@@ -21,8 +21,8 @@ fn main() -> anyhow::Result<()> {
     let threads = args.next().map_or(4, |t| t.parse().unwrap());
     let precision = args
         .next()
-        .map_or(Ok(wafi_guard::Precision::F16), |p| p.parse())?;
-    let options = wafi_guard::Options {
+        .map_or(Ok(wafi_classifier::Precision::F16), |p| p.parse())?;
+    let options = wafi_classifier::Options {
         threads,
         precision,
         ..Default::default()
@@ -41,7 +41,7 @@ fn main() -> anyhow::Result<()> {
         })
     };
     let t = Instant::now();
-    let classifier = wafi_guard::Classifier::load(&dir, "INJECTION", options)?;
+    let classifier = wafi_classifier::Classifier::load(&dir, "INJECTION", options)?;
     let load_secs = t.elapsed().as_secs_f64();
     let load_peak = status("VmHWM:");
     done.store(true, std::sync::atomic::Ordering::Relaxed);

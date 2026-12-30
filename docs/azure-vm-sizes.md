@@ -63,7 +63,7 @@ Notes:
     --scripts "lscpu | grep -E 'Model name|Flags'"
   ```
 
-  `WAFI_GUARD_ISA` overrides the classifier's choice, for comparisons.
+  `WAFI_CLASSIFIER_ISA` overrides the classifier's choice, for comparisons.
 
 ## Recommendations
 

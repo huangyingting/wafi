@@ -1,4 +1,4 @@
-//! The guard's tokenizer (wafi-guard's `tokenizer::Tokenizer`, the
+//! The guard's tokenizer (wafi-classifier's `tokenizer::Tokenizer`, the
 //! DeBERTa-v3 SentencePiece unigram with its normalizer) on any text, as
 //! prompts reach it. The model's tokenizer.json with its vocabulary cut
 //! to 3000 pieces (data/tokenizer-mini.json: the normalizer, its
@@ -9,7 +9,7 @@
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use wafi_guard::tokenizer::Tokenizer;
+use wafi_classifier::tokenizer::Tokenizer;
 
 pub fn tokenizer() -> &'static Tokenizer {
     static T: OnceLock<Tokenizer> = OnceLock::new();

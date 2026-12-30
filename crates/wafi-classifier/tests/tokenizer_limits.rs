@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use wafi_guard::tokenizer::Tokenizer;
+use wafi_classifier::tokenizer::Tokenizer;
 
 fn tokenizer() -> Tokenizer {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

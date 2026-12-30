@@ -1,4 +1,4 @@
-//! wafi-guard's safetensors reader (`safetensors::Tensors::parse`, which
+//! wafi-classifier's safetensors reader (`safetensors::Tensors::parse`, which
 //! reads the guard model's weights) against `safetensors` 0.8.0's
 //! `SafeTensors::deserialize`, as the model loader called it: generated
 //! files (as writers emit them, and with escapes, spaces, other fields,
@@ -37,7 +37,7 @@ const DTYPES: &[(&str, usize)] = &[
 type Read = BTreeMap<String, (String, Vec<usize>, Vec<u8>)>;
 
 fn ours(file: &[u8]) -> Option<Read> {
-    let t = wafi_guard::safetensors::Tensors::parse(file).ok()?;
+    let t = wafi_classifier::safetensors::Tensors::parse(file).ok()?;
     Some(
         t.names()
             .map(|n| {
@@ -321,7 +321,7 @@ fn model_file_agrees() {
         return;
     };
     let f = std::fs::read(dir.join("model.safetensors")).unwrap();
-    let a = wafi_guard::safetensors::Tensors::parse(&f).unwrap();
+    let a = wafi_classifier::safetensors::Tensors::parse(&f).unwrap();
     let b = safetensors::SafeTensors::deserialize(&f).unwrap();
     let mut names: Vec<&str> = a.names().collect();
     names.sort();

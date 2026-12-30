@@ -405,7 +405,7 @@ failing.
 | O2 rule update under load | `ruleupdate.sh` (wafi and nginx; a rule added and the engine reloaded) | done |
 | O4 one-hour soak | `soak.sh` (asked for by name: `all.sh soak`; wafi and nginx) | done |
 | L1 LLM streaming | `llm.sh`, `llm.py` (`UNIQUE=1`: a different prompt each time; `MOCKS` mock instances; `LLM_KEYS`) | done |
-| L2 prompt classifier | `classifier.sh` (wafi-guard's `latency` example, then `llm.sh` with the classifier on) | done |
+| L2 prompt classifier | `classifier.sh` (wafi-classifier's `latency` example, then `llm.sh` with the classifier on) | done |
 | C5 WebSocket | `websocket.sh` (Autobahn's Docker image on the client; gorilla/websocket's echo server on the backend, :9001; the `-ws` variants made on the proxy) | done |
 | C6 HTTP/3 | `h3spec.sh` (the `-h3` variants made on the proxy) | done |
 | C7 HTTP Garden | `garden.sh`, `garden/` (the Garden's images built on the client; wafi as one more transducer; `garden_fuzz.py`) | done |
@@ -1357,7 +1357,7 @@ the kernel: one read from the backend and one TLS write to the client (system
 calls are 42% of the CPU).
 
 L2, the prompt-injection classifier (protectai/deberta-v3-base-prompt-injection-v2,
-wafi-guard, 4 threads, nothing else running):
+wafi-classifier, 4 threads, nothing else running):
 
 | Prompt tokens | f16 p50 / p99 | int8 p50 / p99 |
 | ---: | ---: | ---: |

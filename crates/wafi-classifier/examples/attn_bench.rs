@@ -1,6 +1,6 @@
 //! Attention products against gemm on the model's shapes, one by one (temporary).
 use std::time::Instant;
-use wafi_guard::cpu::Isa;
+use wafi_classifier::cpu::Isa;
 
 #[allow(clippy::too_many_arguments)]
 fn gemm_t(
@@ -107,7 +107,7 @@ fn main() {
         .nth(1)
         .map(|n| vec![Isa::from_name(&n).unwrap()])
         .unwrap_or_else(|| {
-            wafi_guard::cpu::supported()
+            wafi_classifier::cpu::supported()
                 .iter()
                 .copied()
                 .filter(|l| *l != Isa::Portable)
@@ -117,7 +117,7 @@ fn main() {
         println!(
             "{}: tile {}",
             isa.name(),
-            wafi_guard::attention::tile_name(isa)
+            wafi_classifier::attention::tile_name(isa)
         );
     }
     for &(s, u) in &[
@@ -163,7 +163,7 @@ fn main() {
                 for &isa in &levels {
                     match idx {
                         0 => fs.push(Box::new(move || {
-                            wafi_guard::attention::product_t(
+                            wafi_classifier::attention::product_t(
                                 isa,
                                 &mut *sc_ptr,
                                 qkv,
@@ -178,7 +178,7 @@ fn main() {
                             )
                         })),
                         1 => fs.push(Box::new(move || {
-                            wafi_guard::attention::product_t(
+                            wafi_classifier::attention::product_t(
                                 isa,
                                 &mut *c2p_ptr,
                                 qkv,
@@ -193,7 +193,7 @@ fn main() {
                             )
                         })),
                         _ => fs.push(Box::new(move || {
-                            wafi_guard::attention::product(
+                            wafi_classifier::attention::product(
                                 isa,
                                 &mut *ctx_ptr,
                                 d,

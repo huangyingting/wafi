@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use wafi_guard::safetensors::Tensors;
+use wafi_classifier::safetensors::Tensors;
 
 fn file(header: &str, data: &[u8]) -> Vec<u8> {
     let mut out = (header.len() as u64).to_le_bytes().to_vec();

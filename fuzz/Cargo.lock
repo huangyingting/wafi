@@ -3026,6 +3026,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
+name = "wafi-classifier"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "memmap2",
+ "rayon",
+ "regex",
+ "tracing",
+ "wafi-common",
+]
+
+[[package]]
 name = "wafi-common"
 version = "0.1.0"
 dependencies = [
@@ -3093,9 +3105,9 @@ dependencies = [
  "unicode-normalization",
  "unicode-security",
  "url",
+ "wafi-classifier",
  "wafi-common",
  "wafi-core",
- "wafi-guard",
  "wafi-http",
  "wafi-http-types",
  "wafi-inspect",
@@ -3148,11 +3160,11 @@ dependencies = [
  "serde_json",
  "tokenizers",
  "tokio",
+ "wafi-classifier",
  "wafi-common",
  "wafi-compare",
  "wafi-core",
  "wafi-grammar",
- "wafi-guard",
  "wafi-http",
  "wafi-http-types",
  "wafi-inspect",
@@ -3164,18 +3176,6 @@ dependencies = [
 [[package]]
 name = "wafi-grammar"
 version = "0.1.0"
-
-[[package]]
-name = "wafi-guard"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "memmap2",
- "rayon",
- "regex",
- "tracing",
- "wafi-common",
-]
 
 [[package]]
 name = "wafi-http"

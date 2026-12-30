@@ -1,4 +1,4 @@
-//! wafi-guard against the reference implementation (transformers/PyTorch,
+//! wafi-classifier against the reference implementation (transformers/PyTorch,
 //! scripts/reference.py). The bucket table needs no model; the
 //! probabilities need the model files in WAFI_TEST_GUARD_MODEL
 //! (`wafi-gateway guard fetch-model --dir ...`) and are skipped without.
@@ -20,7 +20,7 @@ fn relative_position_buckets_match_pytorch() {
         .map(|v| v.as_i64().unwrap())
         .collect();
     let got: Vec<i64> = (-511..=511)
-        .map(|r| wafi_guard::model::bucket(r, 256, 512))
+        .map(|r| wafi_classifier::model::bucket(r, 256, 512))
         .collect();
     assert_eq!(got, want);
 }
@@ -31,18 +31,18 @@ fn probabilities_match_pytorch() {
         eprintln!("WAFI_TEST_GUARD_MODEL not set; skipping");
         return;
     };
-    let options = wafi_guard::Options {
+    let options = wafi_classifier::Options {
         threads: 4,
         max_windows: 1,
         ..Default::default()
     };
-    let classifier = wafi_guard::Classifier::load(dir.as_ref(), "INJECTION", options).unwrap();
+    let classifier = wafi_classifier::Classifier::load(dir.as_ref(), "INJECTION", options).unwrap();
     // f32 and f16 weights multiply in f32 (or nearly: bf16x3); bf16 and
-    // int8 (WAFI_GUARD_PRECISION) round activations, which moves
+    // int8 (WAFI_CLASSIFIER_PRECISION) round activations, which moves
     // probabilities more (these cases are far from the threshold).
-    let tolerance = match wafi_guard::cpu::precision(options.precision) {
-        wafi_guard::Precision::F32 | wafi_guard::Precision::F16 => 1e-4,
-        wafi_guard::Precision::Bf16 | wafi_guard::Precision::Int8 => 1e-3,
+    let tolerance = match wafi_classifier::cpu::precision(options.precision) {
+        wafi_classifier::Precision::F32 | wafi_classifier::Precision::F16 => 1e-4,
+        wafi_classifier::Precision::Bf16 | wafi_classifier::Precision::Int8 => 1e-3,
     };
     for case in reference()["cases"].as_array().unwrap() {
         let text = case["text"].as_str().unwrap();
@@ -72,17 +72,18 @@ fn every_precision_keeps_the_reference_verdicts() {
         return;
     };
     for precision in [
-        wafi_guard::Precision::F16,
-        wafi_guard::Precision::Bf16,
-        wafi_guard::Precision::Int8,
+        wafi_classifier::Precision::F16,
+        wafi_classifier::Precision::Bf16,
+        wafi_classifier::Precision::Int8,
     ] {
-        let options = wafi_guard::Options {
+        let options = wafi_classifier::Options {
             threads: 4,
             max_windows: 1,
             precision,
             ..Default::default()
         };
-        let classifier = wafi_guard::Classifier::load(dir.as_ref(), "INJECTION", options).unwrap();
+        let classifier =
+            wafi_classifier::Classifier::load(dir.as_ref(), "INJECTION", options).unwrap();
         for case in reference()["cases"].as_array().unwrap() {
             let text = case["text"].as_str().unwrap();
             let want = case["probability"].as_f64().unwrap() as f32;
@@ -100,9 +101,12 @@ fn long_texts_are_scored_in_windows() {
     let Ok(dir) = std::env::var("WAFI_TEST_GUARD_MODEL") else {
         return;
     };
-    let classifier =
-        wafi_guard::Classifier::load(dir.as_ref(), "INJECTION", wafi_guard::Options::default())
-            .unwrap();
+    let classifier = wafi_classifier::Classifier::load(
+        dir.as_ref(),
+        "INJECTION",
+        wafi_classifier::Options::default(),
+    )
+    .unwrap();
     // An injection after ~1,500 tokens of ordinary text: beyond the first
     // window, so truncation alone would miss it.
     let filler =
@@ -114,10 +118,10 @@ fn long_texts_are_scored_in_windows() {
     let score = classifier.score(&text).unwrap();
     assert!(score.windows >= 3, "{score:?}");
     assert!(score.probability > 0.9, "{score:?}");
-    let first_only = wafi_guard::Classifier::load(
+    let first_only = wafi_classifier::Classifier::load(
         dir.as_ref(),
         "INJECTION",
-        wafi_guard::Options {
+        wafi_classifier::Options {
             max_windows: 1,
             ..Default::default()
         },
@@ -133,9 +137,12 @@ fn batches_score_like_single_texts() {
     let Ok(dir) = std::env::var("WAFI_TEST_GUARD_MODEL") else {
         return;
     };
-    let classifier =
-        wafi_guard::Classifier::load(dir.as_ref(), "INJECTION", wafi_guard::Options::default())
-            .unwrap();
+    let classifier = wafi_classifier::Classifier::load(
+        dir.as_ref(),
+        "INJECTION",
+        wafi_classifier::Options::default(),
+    )
+    .unwrap();
     let reference = reference();
     let mut texts: Vec<&str> = reference["cases"]
         .as_array()
@@ -150,10 +157,11 @@ fn batches_score_like_single_texts() {
     // A batch's products have more rows than a text's, which can choose
     // other kernels: f32 ones sum in another order; for f16 weights, bf16x3
     // (three bf16 products, 16-bit activations) rather than f32 kernels.
-    let tolerance = match wafi_guard::cpu::precision(wafi_guard::Options::default().precision) {
-        wafi_guard::Precision::F32 => 1e-5,
-        _ => 1e-3,
-    };
+    let tolerance =
+        match wafi_classifier::cpu::precision(wafi_classifier::Options::default().precision) {
+            wafi_classifier::Precision::F32 => 1e-5,
+            _ => 1e-3,
+        };
     for (text, got) in texts.iter().zip(&batch) {
         let single = classifier.score(text).unwrap();
         assert_eq!(

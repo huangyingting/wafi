@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# L2 (docs/evaluation.md): the prompt-injection classifier (wafi-guard running
+# L2 (docs/evaluation.md): the prompt-injection classifier (wafi-classifier running
 # protectai/deberta-v3-base-prompt-injection-v2) on the proxy machine.
 # 1. Latency by prompt length (32 to 2,048 tokens; p50 and p99) and prompts a
 #    second for one core, at f16 (the default), int8 and bf16 (each where the
-#    CPU has instructions for it, f16 elsewhere): wafi-guard's `latency`
+#    CPU has instructions for it, f16 elsewhere): wafi-classifier's `latency`
 #    example, nothing else running.
 # 2. Streamed completions through the gateway with the classifier on (block
 #    mode, f16, its default 2 threads and 2 batches at once) and off, every
@@ -14,7 +14,7 @@
 #
 #   [RIG=7] [OUT=dir] classifier.sh <latency example binary> <wafi-mock-llm binary>
 #
-# Build the example with `cargo build --release -p wafi-guard --example
+# Build the example with `cargo build --release -p wafi-classifier --example
 # latency`. The model is fetched on the proxy once (`wafi-gateway guard
 # fetch-model`, about 740 MB). STREAMS ("10 50 200"), SECS (20).
 set -uo pipefail

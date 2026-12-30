@@ -10,26 +10,26 @@ fn main() -> anyhow::Result<()> {
     let max_windows = args.next().map_or(8, |t| t.parse().unwrap());
     let precision = args
         .next()
-        .map_or(Ok(wafi_guard::Precision::F32), |p| p.parse())?;
-    let options = wafi_guard::Options {
+        .map_or(Ok(wafi_classifier::Precision::F32), |p| p.parse())?;
+    let options = wafi_classifier::Options {
         threads,
         max_windows,
         precision,
         ..Default::default()
     };
     let t = Instant::now();
-    let classifier = wafi_guard::Classifier::load(&dir, "INJECTION", options)?;
-    let precision = wafi_guard::cpu::precision(precision);
-    let mut dots = wafi_guard::cpu::dot_choice(precision)
+    let classifier = wafi_classifier::Classifier::load(&dir, "INJECTION", options)?;
+    let precision = wafi_classifier::cpu::precision(precision);
+    let mut dots = wafi_classifier::cpu::dot_choice(precision)
         .map(|d| format!("; {} products: {d}", precision.name()))
         .unwrap_or_default();
-    if let Some(f16) = wafi_guard::cpu::f16_chosen() {
+    if let Some(f16) = wafi_classifier::cpu::f16_chosen() {
         dots.push_str(&format!("; f16 weights {f16}"));
     }
     eprintln!(
         "loaded in {:?}; kernels: {}{dots}",
         t.elapsed(),
-        wafi_guard::cpu::choice()
+        wafi_classifier::cpu::choice()
     );
     for line in std::io::stdin().lines() {
         let text: String = wafi_common::json::from_str(&line?)?;

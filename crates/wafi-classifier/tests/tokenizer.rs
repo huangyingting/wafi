@@ -12,7 +12,7 @@ fn ids_match_hugging_face() {
         eprintln!("WAFI_TEST_GUARD_MODEL not set; skipping");
         return;
     };
-    let tokenizer = wafi_guard::tokenizer::Tokenizer::from_file(
+    let tokenizer = wafi_classifier::tokenizer::Tokenizer::from_file(
         &std::path::Path::new(&dir).join("tokenizer.json"),
     )
     .unwrap();

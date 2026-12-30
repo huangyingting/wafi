@@ -117,7 +117,7 @@ and the modules.
 | API gateway | routing, auth and rate limits (exist); schema validation as a stage | response caching and request/response transforms as stages; cluster-wide limits through the own Redis client |
 | LLM gateway | streaming stages, per-key fairness, deadlines | token accounting and quotas; a semantic cache (reuse answers to equivalent prompts, bounded and per tenant); routing by model, cost and load |
 | semantic engine | the shared IR (no second decoding), the result cache, cascades | per-language analysers (docs/waf-semantic-engine.md) as stages with per-value budgets |
-| AI WAF | cascades (the model sees only undecided requests), the compute pool, deadlines | **dynamic micro-batching** across requests within a latency budget; per-CPU kernels (AVX-512, AMX: wafi-guard's); small or distilled models aiming at under 1 ms per decision; frozen weights, no online learning |
+| AI WAF | cascades (the model sees only undecided requests), the compute pool, deadlines | **dynamic micro-batching** across requests within a latency budget; per-CPU kernels (AVX-512, AMX: wafi-classifier's); small or distilled models aiming at under 1 ms per decision; frozen weights, no online learning |
 
 ## 6. The network side (the kernel's share)
 

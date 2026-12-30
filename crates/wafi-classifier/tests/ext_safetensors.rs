@@ -4,7 +4,7 @@
 //! here as those tests craft them, with the reference's verdict. Needs no
 //! external data, so it always runs.
 
-use wafi_guard::safetensors::Tensors;
+use wafi_classifier::safetensors::Tensors;
 
 /// A file from a header and data.
 fn file(header: &str, data: &[u8]) -> Vec<u8> {

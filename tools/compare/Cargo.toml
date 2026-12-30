@@ -14,7 +14,7 @@ publish = false
 [dependencies]
 wafi-common = { path = "../../crates/wafi-common" }
 wafi-core = { path = "../../crates/wafi-core", features = ["test-hooks"] }
-wafi-guard = { path = "../../crates/wafi-guard" }
+wafi-classifier = { path = "../../crates/wafi-classifier" }
 wafi-modsec = { path = "../../crates/wafi-modsec" }
 wafi-http = { path = "../../crates/wafi-http" }
 wafi-http-types = { path = "../../crates/wafi-http-types" }

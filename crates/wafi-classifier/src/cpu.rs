@@ -16,14 +16,14 @@
 //! the fastest for each is kept: weight products of a short text run on
 //! the short text's winner (the weights' layout is the same on every
 //! level), everything else on the long one's. No CPU model or vendor is
-//! looked up. `WAFI_GUARD_ISA` names a level instead (a lower one than the
+//! looked up. `WAFI_CLASSIFIER_ISA` names a level instead (a lower one than the
 //! CPU has, to compare; never a higher one).
 //!
 //! Two ways of multiplying f16 weights are measured the same way, for a
 //! short text and a long one: widening the weights a block at a time
 //! rather than as they are read, and, where the CPU has bf16 instructions
 //! (AMX, Arm's BF16), bf16x3 (see [`crate::packed`]; within 2⁻¹⁶ of the f32
-//! products). `WAFI_GUARD_WIDEN` and `WAFI_GUARD_BF16X3` (on, off) decide
+//! products). `WAFI_CLASSIFIER_WIDEN` and `WAFI_CLASSIFIER_BF16X3` (on, off) decide
 //! instead.
 //!
 //! Weights held in bf16 or int8 ([`Precision`], opt-in: they change
@@ -31,7 +31,7 @@
 //! those types ([`Dot`]): AMX tiles, AVX-512 BF16 or VNNI, Arm's BF16 and
 //! I8MM matrix multiply-accumulates. Where a CPU has more than one (AMX
 //! CPUs have AVX-512 too), they are timed in the same way.
-//! `WAFI_GUARD_DOT` names one instead; `WAFI_GUARD_PRECISION` overrides
+//! `WAFI_CLASSIFIER_DOT` names one instead; `WAFI_CLASSIFIER_PRECISION` overrides
 //! the precision a model is loaded with (to test every path).
 
 use std::sync::OnceLock;
@@ -266,10 +266,10 @@ fn request_tile_data() -> bool {
 }
 
 /// The precision a model is loaded with: `requested`, unless
-/// `WAFI_GUARD_PRECISION` names another (f32, f16, bf16, int8), to run
+/// `WAFI_CLASSIFIER_PRECISION` names another (f32, f16, bf16, int8), to run
 /// every path's tests on one CPU.
 pub fn precision(requested: Precision) -> Precision {
-    std::env::var("WAFI_GUARD_PRECISION")
+    std::env::var("WAFI_CLASSIFIER_PRECISION")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(requested)
@@ -277,7 +277,7 @@ pub fn precision(requested: Precision) -> Precision {
 
 /// The instructions for products of `rows` rows with weights in
 /// `precision`, if the CPU has any: the fastest of them for a short or a
-/// long text, measured once per precision, or the one `WAFI_GUARD_DOT`
+/// long text, measured once per precision, or the one `WAFI_CLASSIFIER_DOT`
 /// names.
 pub fn dot_for(precision: Precision, rows: usize) -> Option<Dot> {
     let choice = dot_plan(precision)?;
@@ -294,7 +294,7 @@ pub struct DotChoice {
     pub long: Dot,
     /// For products of at most [`SHORT_ROWS`] rows.
     pub short: Dot,
-    /// "only", "WAFI_GUARD_DOT" or "measured".
+    /// "only", "WAFI_CLASSIFIER_DOT" or "measured".
     pub by: &'static str,
     /// For "measured": each one's time for a short and a long text's
     /// sample work, in ms.
@@ -359,7 +359,7 @@ fn dot_plan(precision: Precision) -> Option<&'static DotChoice> {
 /// bf16x3; bf16 or int8 instructions), as a model loads: in a background
 /// thread, while texts are scored with a default plan, so loading takes no
 /// longer than without these measurements; or, with
-/// `WAFI_GUARD_CALIBRATE=wait` (tests, benchmarks), before returning.
+/// `WAFI_CLASSIFIER_CALIBRATE=wait` (tests, benchmarks), before returning.
 pub fn prepare(precision: Precision) {
     let measure = move || {
         match precision {
@@ -374,12 +374,12 @@ pub fn prepare(precision: Precision) {
         tracing::info!("prompt-injection model: measured: {}", plan(precision));
     };
     static STARTED: [std::sync::Once; 4] = [const { std::sync::Once::new() }; 4];
-    if std::env::var("WAFI_GUARD_CALIBRATE").as_deref() == Ok("wait") {
+    if std::env::var("WAFI_CLASSIFIER_CALIBRATE").as_deref() == Ok("wait") {
         return STARTED[precision as usize].call_once(measure);
     }
     STARTED[precision as usize].call_once(|| {
         let spawned = std::thread::Builder::new()
-            .name("wafi-guard-calibrate".into())
+            .name("wafi-classifier-calibrate".into())
             .spawn(measure);
         // Without a thread, the default plan stays (and is still right).
         drop(spawned);
@@ -394,13 +394,13 @@ fn choose_dot(precision: Precision) -> Option<DotChoice> {
         by,
         timings: Vec::new(),
     };
-    if let Some(wanted) = std::env::var("WAFI_GUARD_DOT")
+    if let Some(wanted) = std::env::var("WAFI_CLASSIFIER_DOT")
         .ok()
         .as_deref()
         .and_then(Dot::from_name)
         && dots.contains(&wanted)
     {
-        return Some(only(wanted, "WAFI_GUARD_DOT"));
+        return Some(only(wanted, "WAFI_CLASSIFIER_DOT"));
     }
     match dots {
         [] => return None,
@@ -482,7 +482,7 @@ pub struct Choice {
     pub isa: Isa,
     /// The level of weight products of at most [`SHORT_ROWS`] rows.
     pub short: Isa,
-    /// "only", "WAFI_GUARD_ISA" or "measured".
+    /// "only", "WAFI_CLASSIFIER_ISA" or "measured".
     pub by: &'static str,
     /// For "measured": each level's time for the sample work of a short
     /// text and of a long one, in ms.
@@ -503,7 +503,7 @@ pub struct F16Choice {
     /// Whether f16 weight products run as bf16x3 (three bf16 products;
     /// [`bf16x3_available`]), for a short text's rows and a long one's.
     pub bf16x3: (bool, bool),
-    /// How that was chosen: "unavailable", "WAFI_GUARD_BF16X3", or the
+    /// How that was chosen: "unavailable", "WAFI_CLASSIFIER_BF16X3", or the
     /// weight products' times (bf16x3, the level's) for a short text and a
     /// long one, in ms.
     pub bf16x3_by: Bf16x3By,
@@ -557,7 +557,7 @@ impl std::fmt::Display for F16Choice {
             Bf16x3By::Measured([(s3, sl), (l3, ll)]) => {
                 write!(f, " ({s3:.2}/{l3:.2} ms, f32 kernels {sl:.2}/{ll:.2})")
             }
-            _ => write!(f, " (WAFI_GUARD_BF16X3)"),
+            _ => write!(f, " (WAFI_CLASSIFIER_BF16X3)"),
         }
     }
 }
@@ -685,9 +685,9 @@ fn choose_f16() -> F16Choice {
     let &Choice { isa, short, by, .. } = choice();
     // Widening f16 weights by blocks, for a short text and a long one on
     // their levels, where it is faster.
-    // (WAFI_GUARD_WIDEN, on or off, decides instead.)
+    // (WAFI_CLASSIFIER_WIDEN, on or off, decides instead.)
     let mut widen_timings = [(f64::INFINITY, f64::INFINITY); 2];
-    let widen = match std::env::var("WAFI_GUARD_WIDEN").as_deref() {
+    let widen = match std::env::var("WAFI_CLASSIFIER_WIDEN").as_deref() {
         Ok("on") => (true, true),
         Ok("off") => (false, false),
         _ => {
@@ -707,14 +707,14 @@ fn choose_f16() -> F16Choice {
         }
     };
     // bf16x3 where it is faster than the level's own f16 products, for a
-    // short text and a long one; or as WAFI_GUARD_BF16X3 says (on, off).
-    // Not with a level named in WAFI_GUARD_ISA: that tests the level.
-    let named = std::env::var("WAFI_GUARD_BF16X3").ok();
+    // short text and a long one; or as WAFI_CLASSIFIER_BF16X3 says (on, off).
+    // Not with a level named in WAFI_CLASSIFIER_ISA: that tests the level.
+    let named = std::env::var("WAFI_CLASSIFIER_BF16X3").ok();
     let (bf16x3, bf16x3_by) = match named.as_deref() {
         _ if !bf16x3_available() => ((false, false), Bf16x3By::Unavailable),
         Some("on") => ((true, true), Bf16x3By::Named),
         Some("off") => ((false, false), Bf16x3By::Named),
-        _ if by == "WAFI_GUARD_ISA" => ((false, false), Bf16x3By::Named),
+        _ if by == "WAFI_CLASSIFIER_ISA" => ((false, false), Bf16x3By::Named),
         _ => {
             let mut t = [(f64::INFINITY, f64::INFINITY); 2];
             for _ in 0..2 {
@@ -740,7 +740,7 @@ fn choose_f16() -> F16Choice {
 /// the timings.
 fn choose_level() -> (Isa, Isa, &'static str, Vec<(Isa, f64, f64)>) {
     let levels = supported();
-    if let Some(wanted) = std::env::var("WAFI_GUARD_ISA")
+    if let Some(wanted) = std::env::var("WAFI_CLASSIFIER_ISA")
         .ok()
         .as_deref()
         .and_then(Isa::from_name)
@@ -758,7 +758,7 @@ fn choose_level() -> (Isa, Isa, &'static str, Vec<(Isa, f64, f64)>) {
                 })
                 .unwrap_or(&Isa::Portable),
         };
-        return (isa, isa, "WAFI_GUARD_ISA", Vec::new());
+        return (isa, isa, "WAFI_CLASSIFIER_ISA", Vec::new());
     }
     let vector: Vec<Isa> = levels
         .iter()

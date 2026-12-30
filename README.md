@@ -39,7 +39,7 @@ clients ── HTTPS ──▶ gateway VM (on-demand)
 | `crates/wafi-controller` | Capacity reconciler and actuator client |
 | `crates/wafi-node-agent` | Eviction notices, readiness, heartbeats |
 | `crates/wafi-semantic` | Semantic attack detection (SQL injection by lexer and grammar) for the WAF's `@detectSQLi2` |
-| `crates/wafi-guard` | Pure-Rust DeBERTa inference for the gateway's prompt-injection classifier |
+| `crates/wafi-classifier` | Pure-Rust DeBERTa inference for the gateway's prompt-injection classifier |
 | `crates/wafi-mock-llm` | OpenAI-compatible simulator used until vLLM is deployed |
 | `tools/compare`, `fuzz/` | Differential tests and benchmarks against the replaced crates; fuzz targets |
 | `actuator/` | Per-tenant Azure Function (Python) that owns all VM power actions |

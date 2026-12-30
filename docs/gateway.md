@@ -1350,7 +1350,7 @@ What is inspected:
 **Prompt-injection classifier.** `[llm.injection_model]` scores user
 messages and tool results with
 [protectai/deberta-v3-base-prompt-injection-v2](https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2)
-(Apache-2.0) inside the gateway. The `wafi-guard` crate runs it in pure
+(Apache-2.0) inside the gateway. The `wafi-classifier` crate runs it in pure
 Rust, with no Python, PyTorch or ONNX runtime. At start-up it measures
 which of its kernels is fastest on the CPU (AVX-512, AVX2, NEON or
 portable, and the reduced-precision instructions below) and uses those.
@@ -1425,11 +1425,11 @@ rate unchanged.
 
   | Variable | Values | Overrides |
   | --- | --- | --- |
-  | `WAFI_GUARD_ISA` | `x86-64-v4`, `x86-64-v3`, `neon`, `portable` | the kernel level |
-  | `WAFI_GUARD_PRECISION` | `f32`, `f16`, `bf16`, `int8` | the configured precision |
-  | `WAFI_GUARD_DOT` | `amx`, `avx512`, `mmla` | the instruction for bf16 and int8 products |
-  | `WAFI_GUARD_BF16X3` | `on`, `off` | the use of bf16x3 |
-  | `WAFI_GUARD_WIDEN` | `on`, `off` | widening f16 weights a block at a time |
+  | `WAFI_CLASSIFIER_ISA` | `x86-64-v4`, `x86-64-v3`, `neon`, `portable` | the kernel level |
+  | `WAFI_CLASSIFIER_PRECISION` | `f32`, `f16`, `bf16`, `int8` | the configured precision |
+  | `WAFI_CLASSIFIER_DOT` | `amx`, `avx512`, `mmla` | the instruction for bf16 and int8 products |
+  | `WAFI_CLASSIFIER_BF16X3` | `on`, `off` | the use of bf16x3 |
+  | `WAFI_CLASSIFIER_WIDEN` | `on`, `off` | widening f16 weights a block at a time |
 
 **Batching.** Texts waiting for the model are scored together, up to
 `max_batch` (default 8). A lone request is scored at once. Under load, the

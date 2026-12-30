@@ -4,9 +4,9 @@
 //! turn, ms per layer.
 use std::time::Instant;
 
-use wafi_guard::Precision;
-use wafi_guard::cpu::{self, Isa};
-use wafi_guard::packed::Packed;
+use wafi_classifier::Precision;
+use wafi_classifier::cpu::{self, Isa};
+use wafi_classifier::packed::Packed;
 
 const SHAPES: [(usize, usize); 4] = [(768, 2304), (768, 768), (768, 3072), (3072, 768)];
 

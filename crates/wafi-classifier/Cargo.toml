@@ -1,5 +1,5 @@
 [package]
-name = "wafi-guard"
+name = "wafi-classifier"
 description = "Pure-Rust CPU inference for DeBERTa-v2/v3 text classifiers (prompt-injection detection)"
 version.workspace = true
 edition.workspace = true
