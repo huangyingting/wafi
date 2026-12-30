@@ -1,68 +1,95 @@
 # Architecture of the Fleet LLM service
 
-How the Fleet deployment (gateway VM, controller, actuators, Spot GPU
-nodes) fits together. The gateway's internals: [http-architecture.md](http-architecture.md),
-[performance-architecture.md](performance-architecture.md), [extensions.md](extensions.md).
+Fleet is one deployment of the WaFi gateway: a service that serves
+OpenAI-compatible LLM APIs from Azure Spot VMs in several Asian regions and
+several Microsoft Entra tenants. It is where WaFi started, but it is not
+part of the gateway product: the gateway runs anywhere
+([gateway.md](gateway.md)), and Fleet adds a control plane, GPU nodes and
+Azure automation around it. This document explains how Fleet's parts fit
+together; operating it is in [fleet-operations.md](fleet-operations.md).
+The gateway's own internals are in
+[http-architecture.md](http-architecture.md),
+[performance-architecture.md](performance-architecture.md) and
+[extensions.md](extensions.md).
 
-WaFi serves OpenAI-compatible LLM APIs from Azure Spot VMs in several Asian
-regions and several Microsoft Entra tenants. Spot capacity disappears without
-warning; WaFi keeps each model at its replica target by draining evicted
-nodes and starting replacements elsewhere.
+Spot VMs are cheap because Azure can take them back ("evict" them) with
+about 30 seconds' notice when it needs the capacity. Fleet keeps each model
+at its replica target by draining evicted nodes and starting replacements
+elsewhere.
+
+Status: the GPU part is not built yet. Today the nodes are small CPU VMs
+that run `wafi-mock-llm`, an OpenAI-compatible simulator with vLLM's
+streaming, usage and abort behaviour, in place of vLLM
+([azure-vm-sizes.md](azure-vm-sizes.md#model-nodes) lists what is missing).
 
 ## Components
 
-```
-clients ── HTTPS :443 ──▶ gateway VM (on-demand, fixed public IP)
-                          ├─ wafi-gateway     TLS, WAF, auth, quotas, routing, SSE
-                          ├─ wafi-controller  capacity planner
-                          └─ WireGuard hub     10.77.0.1, UDP 51820
-                                  ▲                      │ HTTPS + function key
-             tunnel (nodes dial out)                     ▼
-  Spot node (per tenant/region)              wafi-actuator Function (per tenant)
-  ├─ wafi-node-agent  :9100                 managed identity → ARM start/deallocate
-  └─ model backend     :8000 (vLLM; phase 1: wafi-mock-llm)
+```mermaid
+flowchart LR
+    clients(["clients"]) -- "HTTPS :443" --> gw
+    subgraph gwvm["gateway VM: on-demand, fixed public IP"]
+        gw["wafi-gateway: TLS, WAF, auth, quotas, routing, SSE"]
+        ctl["wafi-controller: capacity planner"]
+        hub["WireGuard hub 10.77.0.1, UDP 51820"]
+    end
+    subgraph node["Spot node, per tenant and region"]
+        agent["wafi-node-agent :9100"]
+        backend["model backend :8000: vLLM, today wafi-mock-llm"]
+    end
+    node -- "WireGuard tunnel, dialled by the node" --> hub
+    gw -- "requests over the tunnel" --> backend
+    agent -- "heartbeats" --> ctl
+    ctl -- "desired power states, HTTPS + function key" --> act
+    act["wafi-actuator Azure Function, one per tenant"] -- "managed identity: ARM start, deallocate" --> node
 ```
 
 | Component | Runs on | Responsibility |
 | --- | --- | --- |
-| `wafi-gateway` | gateway VM | TLS (ACME), WAF (OWASP CRS), API keys, per-key and per-IP limits, request validation, backend selection, streaming, metrics, request log. Built from `wafi-core` (proxy, WAF, edge) with the `wafi-auth` and `wafi-llm` modules ([extensions.md](extensions.md)) |
-| `wafi-controller` | gateway VM | Desired capacity per model, eviction handling, region/quota backoff, replacement, node table for the gateway, desired power state for actuators |
-| `wafi-actuator` | Azure Function, one per tenant | The only principal that changes VM power state in its tenant, using the Function's managed identity |
-| `wafi-node-agent` | every node | Watches Azure Scheduled Events, probes the local backend, heartbeats to the controller |
-| `wafi-mock-llm` | every node (phase 1) | OpenAI-compatible simulator with vLLM's streaming, usage and abort behaviour |
+| `wafi-gateway` | gateway VM | The WaFi gateway: TLS (ACME), WAF (OWASP CRS), API keys, per-key and per-IP limits, request validation, backend selection, streaming, metrics, request log. Built from `wafi-core` (proxy, WAF, edge protection) with the `wafi-auth`, `wafi-llm` and `wafi-wasm` modules ([extensions.md](extensions.md)) |
+| `wafi-controller` | gateway VM | Desired capacity per model, eviction handling, region and quota backoff, replacement, the node table it gives the gateway, the desired power state it gives the actuators |
+| `wafi-actuator` (`actuator/`) | Azure Function, one per tenant | The only principal that changes VM power state in its tenant, using the Function's managed identity |
+| `wafi-node-agent` | every node | Watches Azure Scheduled Events (where eviction notices arrive), probes the local backend, sends heartbeats to the controller |
+| `wafi-mock-llm` | every node, for now | OpenAI-compatible simulator with vLLM's streaming, usage and abort behaviour |
 
-Managed identities are tenant-bound and some tenants forbid app registrations,
-so no central process can control every VM. The controller therefore decides
-and each tenant's actuator executes.
+Why an actuator per tenant: managed identities are bound to their tenant
+and some tenants forbid app registrations, so no central process can
+control every VM. The controller therefore decides and each tenant's
+actuator executes.
 
 ## Request path
 
+A request to the LLM API passes the gateway's usual stages
+([extensions.md](extensions.md#the-request-path) gives the full order),
+then the LLM module's own:
+
 1. TCP accept: global and per-IP connection caps; TLS handshake timeout.
 2. HTTP: header read timeout, header size limit, HTTP/2 stream limit.
-3. Per-IP request budget, then WAF on the request line and headers (requests
+3. Edge guard: per-IP request budget and policy rules, then authentication
+   (API key lookup by SHA-256, with a per-IP lockout after repeated
+   failures), then the WAF on the request line and headers (requests
    without a body are evaluated completely here).
-4. Authentication (SHA-256 key lookup) with per-IP lockout after repeated
-   failures.
-5. Content type and query checks, body read with size and time limits, WAF on
+4. Content type and query checks, body read with size and time limits, WAF on
    the body (prompt fields excluded from injection rules), structural
-   validation and bounds on cost-driving parameters.
-6. Per-key request, token and concurrency limits; global concurrency cap.
-7. Backend choice: power-of-two-choices on in-flight requests among `ready`
-   nodes; nodes with recent failures are avoided.
-8. Streams are forwarded event by event. Retries happen only before any byte
+   validation and bounds on cost-driving parameters, the prompt-injection
+   classifier.
+5. Per-key request, token and concurrency limits; global concurrency cap.
+6. Backend choice (`crates/wafi-llm/src/nodes.rs`): power-of-two-choices on
+   in-flight requests among `ready` nodes (pick two at random, use the less
+   busy); nodes with recent failures are avoided.
+7. Streams are forwarded event by event. Retries happen only before any byte
    reaches the client. A client disconnect closes the backend connection,
    which makes vLLM abort the generation.
-9. One metrics update and one request-log record per request.
+8. One metrics update and one request-log record per request.
 
 ## Capacity control
 
-The controller ticks every second and plans from:
+The controller ticks every second (`tick_ms`) and plans from:
 
 * **heartbeats** from node agents (ready, backend health, eviction notice);
-* **power states** from actuators (batched per subscription; every 60 s, or
-  15 s while nodes are in transition);
+* **power states** from actuators (batched per subscription; every 60 s,
+  `states_poll_secs`, or every 15 s while nodes are starting or stopping);
 * **persisted memory**: which nodes are selected, draining, retiring, backed
-  off, and region/quota backoffs.
+  off, and region and quota backoffs.
 
 Rules:
 
@@ -75,10 +102,14 @@ Rules:
   replacement starts in another region immediately.
 * Start failures are classified by the actuator: capacity → region backoff,
   quota → backoff of that tenant's region, others → node backoff.
-* A selected node that does not become ready within `boot_timeout_secs`, or
-  stays unready for `unhealthy_timeout_secs`, is replaced and backed off.
-* A surplus ready node retires: it drains for `retire_grace_secs` before it is
-  deallocated.
+* A selected node that does not become ready within `boot_timeout_secs`
+  (default 900), or stays unready for `unhealthy_timeout_secs` (default
+  300), is replaced and backed off.
+* A surplus ready node retires: it drains for `retire_grace_secs` (default
+  60) before it is deallocated.
+
+The timing settings and their defaults are in
+`crates/wafi-controller/src/config.rs`.
 
 ### Fencing
 
@@ -92,18 +123,19 @@ gateway's current table.
 ### When the controller is down
 
 The gateway keeps routing with its last node table. Each actuator's timer
-re-applies the last desired state every two minutes, restarting evicted VMs
-that should run. After `controller_silence_limit_seconds` (default one day)
-without controller contact, the timer stops starting VMs but still
-deallocates, so an abandoned wafi stops costing money.
+re-applies the last desired state every two minutes (`reconcileSchedule` in
+`infra/actuator/main.bicep`), restarting evicted VMs that should run. After
+`controller_silence_limit_seconds` (default one day) without controller
+contact, the timer stops starting VMs but still deallocates, so an
+abandoned deployment stops costing money.
 
 ## Actuator
 
-* `GET /api/v1/states` — power states for the inventory (one
+* `GET /api/v1/states`: power states for the inventory (one
   `statusOnly` list per subscription) and the outcome of the last action.
-* `PUT /api/v1/desired` — `{epoch, generation, vms: {name: running|deallocated}}`.
-  Persisted to Blob (ETag concurrency) before any action; VMs absent from the
-  map are left alone.
+* `PUT /api/v1/desired`: `{epoch, generation, vms: {name: running|deallocated}}`.
+  Persisted to Blob storage (ETag concurrency) before any action; VMs absent
+  from the map are left alone.
 * Starts and deallocations are begun, never awaited. The async-operation URL
   is stored and resolved on later calls, which is how asynchronous Spot
   allocation failures are classified.
@@ -112,11 +144,12 @@ deallocates, so an abandoned wafi stops costing money.
 
 ## Networking
 
-* Gateway NSG: 443 from the internet; UDP 51820 (WireGuard) from the
-  internet; SSH only from operator CIDRs; everything else denied. Host
-  nftables mirror these rules. WireGuard does not answer packets without a
-  valid peer key, so the open port is not discoverable; it cannot be
-  restricted by source because node egress IPs change.
+* Gateway NSG (Azure network security group): 443 from the internet; UDP
+  51820 (WireGuard) from the internet; SSH only from operator CIDRs;
+  everything else denied. Host nftables mirror these rules. WireGuard does
+  not answer packets without a valid peer key, so the open port is not
+  discoverable; it cannot be restricted by source because node egress IPs
+  change.
 * Nodes: no public IP, NSG denies all inbound, egress through Azure default
   outbound access (no cost, no inbound path). A per-node public IP mode
   (`outbound_mode: "publicIp"`, NSG still deny-all) exists as a fallback.

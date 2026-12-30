@@ -1,5 +1,15 @@
 # Operating the Fleet deployment
 
+This is the runbook for the Fleet deployment: the gateway VM, its
+controller, the per-tenant actuators and the Spot nodes described in
+[fleet-architecture.md](fleet-architecture.md). It is for the operator who
+deploys, watches and repairs it. Everything here goes through
+`scripts/deploy.py`, which reads one environment file. For running the
+gateway on its own, outside Fleet, see [gateway.md](gateway.md).
+
+In the commands below, `ENV` stands for the environment file,
+`deploy/environments/<env>.local.json`.
+
 ## Prerequisites
 
 Operator machine: Azure CLI (logged in to every tenant used), Rust toolchain,
@@ -20,22 +30,25 @@ WireGuard tools (`wg`), OpenSSH, Python 3.12.
    ```
 
    This deploys the gateway VM, the node groups, and each tenant's actuator
-   (published with its code),
-   builds release binaries and installs the gateway host. It is idempotent;
-   re-run after any change. `infra` and `configure` run the halves.
-   A running gateway takes the new binaries and configuration through
-   `systemctl reload`, with no connection dropped. When port 22 is closed
-   (by policy, say), `configure`, `status` and `create-key` go through Azure
-   run-command instead of SSH:
+   (published with its code), builds release binaries and installs the
+   gateway host. It is idempotent; re-run after any change. `infra` and
+   `configure` run the two halves (Azure resources; the gateway host's
+   binaries and configuration). A running gateway takes the new binaries
+   and configuration through `systemctl reload`, with no connection
+   dropped. When port 22 is closed (by policy, say), `configure`, `status`
+   and `create-key` go through Azure run-command instead of SSH:
    * the bundle is encrypted with a one-time key;
    * it is put in a private storage account of the gateway's resource
      group, and fetched through a read-only link that expires in an hour;
    * it is deleted once installed.
-3. Create an API key:
+3. Create an API key (`--rpm`, `--tpm` and `--concurrency` set its limits):
 
    ```bash
    scripts/deploy.py deploy/environments/<env>.local.json create-key alice --rpm 600
    ```
+
+Secrets (the SSH key, the gateway admin token, the backend key) and the
+deployment's state live in `.secrets/<env>/`, outside the repository.
 
 ## Observe
 
@@ -49,14 +62,15 @@ scripts/deploy.py ENV ssh sudo tail -f /var/log/wafi/security.jsonl   # blocks, 
 
 Controller status lists every node (`ready`, `booting`, `draining`,
 `retiring`, `down`, `backed_off`), its power and desired state, the last
-actuator action, and active region/quota backoffs. Metrics:
+actuator action, and active region and quota backoffs. Metrics:
 
-* gateway (`127.0.0.1:9101/metrics`, admin token): requests, latency, TTFB,
-  tokens, rejections by reason, WAF matches, security decisions and rule
-  matches, policy reloads, per-node in-flight, prompt-injection classifier
-  latency and results;
-* controller (`127.0.0.1:9102/metrics`): node status, ready/selected/target
-  replicas, evictions, start failures by class, backoffs, recovery time.
+* gateway (`127.0.0.1:9101/metrics`, admin token): requests, latency, time
+  to first byte, tokens, rejections by reason, WAF matches, security
+  decisions and rule matches, policy reloads, per-node in-flight requests,
+  prompt-injection classifier latency and results;
+* controller (`127.0.0.1:9102/metrics`): node status, ready, selected and
+  target replicas, evictions, start failures by class, backoffs, recovery
+  time.
 
 ## Common tasks
 
@@ -81,7 +95,8 @@ to `[defaults]`'s `waf` in `deploy/gateway/security.toml` (for example
 arguments use ModSecurity v2 names, so `{"input": ...}` is `ARGS:input` and
 `{"a": {"b": ...}}` is `ARGS:a.b`), then
 run `configure`. For a quick stop-gap, set `waf_mode = "detect"` (the
-environment's, written into the policy's `[defaults]` by `configure`).
+environment's setting, written into the policy's `[defaults]` by
+`configure`): the WAF then logs what it would block and blocks nothing.
 
 **Change the security policy.** Edit `deploy/gateway/security.toml` and run
 `configure`, or edit `/etc/wafi/security.toml` on the gateway for an
@@ -115,13 +130,14 @@ gateway restarts.
   `injection_model`. Set `mode = "detect"` in `[defaults.llm.injection_model]` while
   investigating, or raise `threshold`. To score a text by hand, run
   `wafi-gateway guard score --dir /var/lib/wafi/models/prompt-injection`.
-* **Timeouts:** `results_total{result="timeout"}` rising means
-  classifications are queueing; requests still pass (`fail_open`). Raise
-  `max_concurrency` on a larger VM.
+* **Timeouts:** `wafi_gateway_injection_model_results_total{result="timeout"}`
+  rising means classifications are queueing; requests still pass
+  (`fail_open`, on by default). Raise `max_concurrency` on a larger VM.
 
 **Kernel packet filter (XDP).** `wafi-xdp.service` attaches the gateway's
 XDP filter to `eth0`. It drops the gateway's bans and the Spamhaus lists in
-the network driver, and caps each source at 50 new connections a second.
+the network driver, and caps each source at 50 new connections a second
+(`xdp_syn_per_second` in the environment).
 
 * **Status:** `sudo wafi-gateway xdp status` shows the counters
   (`denied`, `syn_limited`, ...), and `journalctl -u wafi-xdp` the updates.
@@ -132,10 +148,20 @@ the network driver, and caps each source at 50 new connections a second.
   partner's NAT, say): add it to `[xdp] allow`, or raise
   `xdp_syn_per_second` in the environment, then run `configure`.
 
+**Lock down an origin.** `scripts/deploy.py ENV lock-origin --nsg-resource-group <rg> --nsg <nsg> --ports 443`
+adds NSG rules that let only the gateway reach an origin's ports
+(`--dry-run` shows them first); [origin-lockdown.md](origin-lockdown.md)
+explains this and the per-request proof that goes with it.
+
+**DDoS protection.** `scripts/deploy.py ENV ddos status|enable|disable`
+manages Azure DDoS IP Protection on the gateway's public IP (a paid
+service: `enable` needs `--yes`); when to use it is in
+[ddos-runbook.md](ddos-runbook.md).
+
 **Eviction drill.** `az vm simulate-eviction -g <node rg> -n wafi-<node>`
-sends a real `Preempt` notice ~30 s before eviction. Watch `status`: the node
-becomes `draining`, a replacement in another region is selected, and the
-evicted region enters backoff.
+sends a real `Preempt` notice about 30 s before eviction. Watch `status`:
+the node becomes `draining`, a replacement in another region is selected,
+and the evicted region enters backoff.
 
 **Rotate the gateway admin token or backend key.** Delete the file under
 `.secrets/<env>/` and run `up` (node custom data changes for the backend key,
@@ -146,7 +172,7 @@ so node VMs are re-created).
 | Symptom | Meaning | Action |
 | --- | --- | --- |
 | `wafi_controller_actuator_errors_total{op="desired"}` rising, log says *fenced* | Another controller with a newer epoch exists | Stop the stale controller |
-| Model `ready < target` with nodes `backed_off` | Capacity or quota exhausted in candidate regions | Add node groups in other regions/tenants or raise quota |
+| Model `ready < target` with nodes `backed_off` | Capacity or quota exhausted in candidate regions | Add node groups in other regions or tenants, or raise quota |
 | Node stuck `booting` | VM running but agent not heartbeating | Check node boot diagnostics and serial log; WireGuard handshake (`sudo wg show` on the gateway) |
 | Gateway returns 503 `no_capacity` | No ready node for the model | See controller status |
 

@@ -1,24 +1,48 @@
 # High availability
 
-One gateway is one point of failure: every site goes down with it. Two or
-more gateways, sharing their state, remove it.
+One gateway is one point of failure: every site behind it goes down with
+it. Two or more gateways, sharing their security state, remove it. This
+document is for operators who run more than one gateway: what the
+instances share and how, how the Fleet deployment tooling
+(`scripts/deploy.py`) creates several gateway VMs, and how clients reach
+them.
+
+The state sharing works for any set of gateways (`[security.redis]` in the
+gateway's configuration file,
+[gateway.md](gateway.md#several-instances-siem-cdns)); the deployment and load
+balancer sections are specific to `scripts/deploy.py` and its Bicep
+templates ([fleet-operations.md](fleet-operations.md)).
+
+```mermaid
+flowchart LR
+    clients(["clients"]) --> entry{"DNS with every address, or an Azure Standard Load Balancer"}
+    entry --> gw1["gateway 1"]
+    entry --> gw2["gateway 2"]
+    gw1 <-->|"counters, bans, pub/sub announcements"| redis[("Redis")]
+    gw2 <-->|"counters, bans, pub/sub announcements"| redis
+    gw1 --> origin["origins"]
+    gw2 --> origin
+```
 
 ## What the gateways share
 
 With `[security.redis]`, instances share everything that decides a
-request's fate:
+request's fate (`crates/wafi-core/src/security/shared.rs`):
 
 | Shared | How |
 | --- | --- |
-| Bans, network bans, throttles, JA4 bans, flagged networks | Redis hashes, announced over pub/sub (`tests/shared_state.rs`) |
+| Bans, network bans, throttles, JA4 bans (by TLS client fingerprint), flagged networks | Redis hashes, announced to every instance over pub/sub (`crates/wafi-gateway/tests/shared_state.rs`) |
 | Rate-limit and auto-ban counters, behaviour detector counts | one Redis counter per window |
 | Reputation scores | summed in Redis (an atomic decay-and-add) |
 | The under-attack mode | a Redis key, announced |
 | Policy versions (canary, then all) | Redis, announced; each instance reports its version |
 | Virtual patches | Redis, announced |
 
-Each XDP guard follows its own gateway's enforcement stream, so a ban made
-on one instance reaches every instance's driver within moments.
+Each instance keeps a local copy of the bans, refreshed periodically in
+case an announcement was missed, so ban checks never wait for the network.
+Each XDP packet filter follows its own gateway's enforcement stream, so a
+ban made on one instance reaches every instance's network driver within
+moments.
 
 Kept per instance: per-second throttle and under-attack budgets, distinct
 path counts (scraping), API inventories, rule statistics, UDP sessions,
@@ -36,7 +60,7 @@ keeps serving.
 
 ## Deploying several gateways
 
-The environment's `gateway` takes:
+The environment file's `gateway` object takes:
 
 ```json
 "gateway": {
@@ -51,8 +75,9 @@ The environment's `gateway` takes:
 Azure run-command). The first instance keeps the single gateway's resource
 names, so an existing deployment grows without being recreated.
 
-**Zones** spread VMs over availability zones. They apply to new VMs only: an
-existing VM without a zone cannot move into one.
+**Zones** spread VMs over availability zones (separate datacentres within
+a region). They apply to new VMs only: an existing VM without a zone cannot
+move into one.
 
 ## Getting clients to them
 
@@ -67,7 +92,7 @@ With `standard`, the load balancer's IP takes the DNS label; the VMs get
 `<label>-<i>`. Moving an existing gateway behind a load balancer moves its
 label: deploy once with the new layout under a temporary label, switch DNS,
 then rename. The VMs keep their own public IPs for outbound traffic and
-administration. The XDP guard always lets Azure's health probes (from
+administration. The XDP filter always lets Azure's health probes (from
 168.63.129.16) through.
 
 Azure Managed Redis adds its own cost (the smallest Balanced tier is a few
