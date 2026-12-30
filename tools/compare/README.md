@@ -209,6 +209,10 @@ describes its own. All of them:
   `!!!`).
 - Reported 2026-12-25, excluded until fixed: ours takes tags libyaml cannot
   scan on flow keys (`{!d": 1}`).
+- Reported 2026-12-30, excluded until fixed: ours reads a byte order mark
+  after blank lines at the start as text (`\n\u{feff}:` is the key U+FEFF,
+  `\n\u{feff}\n` the string U+FEFF); YAML 1.2 takes it as a document
+  prefix.
 - libyaml refuses some long multi-line scalars, tabs before comments, and
   `!!null` without a value.
 

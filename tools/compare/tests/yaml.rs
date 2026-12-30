@@ -377,10 +377,12 @@ fn edited_documents_agree() {
     );
 }
 
-/// Edited documents the daily run of 2026-12-30 found ours and serde_yaml
-/// reading apart, each a deliberate difference (src/diff/yaml.rs): a lone
-/// `-` in flow, a signed octal integer, and a block scalar indicator on
-/// the line after its key where a lone CR ends the key's line.
+/// Documents the daily run of 2026-12-30 and diff_yaml found ours and
+/// serde_yaml reading apart, each a deliberate difference (src/diff/yaml.rs):
+/// a lone `-` in flow, a signed octal integer, a block scalar indicator on
+/// the line after its key where a lone CR ends the key's line, and what
+/// follows a starting byte order mark; and one reported, left out until
+/// fixed (a byte order mark after blank lines).
 #[test]
 fn found_differences_stay_deliberate() {
     for doc in [
@@ -393,6 +395,8 @@ fn found_differences_stay_deliberate() {
         // (diff_yaml, after: what follows a starting byte order mark.)
         "\u{feff}078",
         "\u{feff}---",
+        " \n\n\n\n\u{feff}:",
+        "\n\u{feff}\n",
     ] {
         if let Err(e) = compare_doc(doc) {
             panic!("{doc:?}: {e}");

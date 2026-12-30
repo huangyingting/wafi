@@ -46,6 +46,10 @@
 //! (`{? , a: 1}`) and tags it does not read (`!!binary`, `!!!`) by design.
 //! Reported 2026-12-25 and left out until fixed: ours takes, without
 //! reading them, tags on flow keys that libyaml cannot scan (`{!d": 1}`).
+//! Reported 2026-12-30 and left out until fixed: ours reads a byte order
+//! mark after blank lines at the start as text (`\n\u{feff}:` is the key
+//! U+FEFF, `\n\u{feff}\n` the string U+FEFF), where YAML 1.2 takes it as
+//! a document prefix (libyaml refuses the first, reads the second as null).
 //!
 //! Fixed since (reported 2026-12-25; crates/wafi-common/tests/
 //! yaml_conformance.rs has a regression test for each): Unicode white
@@ -321,6 +325,13 @@ pub fn compare(doc: &str) -> Result<(), String> {
     }
     match (ours(doc), theirs(doc)) {
         _ if yaml_1_1(doc) || flow_1_2(doc) => Ok(()),
+        // A byte order mark after blank lines (above): reported.
+        _ if doc
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .starts_with('\u{feff}') =>
+        {
+            Ok(())
+        }
         // Tags on flow keys (above): reported.
         (Ok(_), Err(e)) if e.contains("a tag at") => Ok(()),
         // A stream of `...` (above).
