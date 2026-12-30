@@ -64,7 +64,7 @@ Companion documents:
      set `REQBODY_ERROR` / `URLENCODED_ERROR`. Existing #126 WAFFLED salvage
      stays as a frozen baseline; **do not** add new salvage state machines or
      emulate backend parser quirks—handle malformed bodies at the policy layer
-     via rule `200002` (reject on `REQBODY_ERROR`) and rule `210008` (inspect
+     via rule `200002` (reject on `REQBODY_ERROR`) and rule `210011` (inspect
      raw `REQUEST_BODY` across all semantic languages when `REQBODY_ERROR != 0`).
    - An overloaded prompt-injection classifier throttles rather than passing
      prompts unchecked (`E5`), and `forward_auth` errors return 503.
@@ -172,7 +172,7 @@ Companion documents:
 > malformed-syntax recovery parsers (such as template-in-JSON salvage); new
 > malformed-body gaps are handled fail-closed at the policy layer via
 > `REQBODY_ERROR` (`200002`) and full-language raw-body semantic inspection
-> (`210008`).
+> (`210011`).
 
 1. **Keep existing salvage strictly bounded (#126 WAFFLED).**
    Real frameworks (PHP, Go `mime/multipart`, Python `email`/Werkzeug, Tomcat,
@@ -320,7 +320,7 @@ driver, codec, redactor, or policy engine:
 
 - [ ] **Trust boundary & fail-closed:** Is this live untrusted input (not an
       operator config or unwired code)? Can a strict rejection, policy rule
-      (`REQBODY_ERROR` / `210008`), or whole-body redaction solve it instead
+      (`REQBODY_ERROR` / `210011`), or whole-body redaction solve it instead
       of adding salvage or backend-parser emulation?
 - [ ] **Complexity budget:** Does the target production file stay ≤ 2,000
       lines and this fix add ≤ +300 production lines (excluding tests)? If
