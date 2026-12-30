@@ -22,6 +22,7 @@ Spot GPU LLM service for Asia (README.md).
 | `wafi-inspect` | the request analysis IR, stages and cascade, and the request/body parsers wafi-modsec uses |
 | `wafi-runtime` | the compute pool (priorities, per-key fairness, deadlines, admission, reserved lanes, batching), the stage result cache (and re-exports the arenas) |
 | `wafi-mem` | `memcpy`, `memmove`, `memset`, `memcmp`, `bcmp` for the static (musl) release (x86-64 SSE2), in place of musl's; linked by the gateway binaries, exported only on musl |
+| `wafi-grammar` | declarative injection grammars: language specs compiled to lexer DFAs and token-pattern automata with derived prefilters (pilot: wafi-semantic's LDAP and XPath specs, docs/semantic-declarative-engine.md) |
 | `wafi-guard` | DeBERTa prompt-injection classifier and tokenizer, with per-CPU kernels |
 | `wafi-auth`, `wafi-llm`, `wafi-wasm` | gateway auth (API keys, OAuth/OIDC, Entra, admin sessions), OpenAI-compatible LLM proxy + guardrails, Proxy-Wasm plugins |
 | `wafi-gateway`, `wafi-edge` | the two gateway binaries (with and without the LLM API) |
@@ -141,6 +142,7 @@ FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60   # the HTTP/1.1 and HTTP/2 codecs
 | testing | docs/testing.md |
 | results per component vs replaced crate and best in class | docs/component-results.md |
 | WAF vs libmodsecurity/Coraza, feature parity | docs/waf-comparison.md, docs/waf-feature-parity.md |
+| semantic engine; languages as declarative specs | docs/waf-semantic-engine.md, docs/semantic-declarative-engine.md |
 | test machines, build VM, rigs, CPU families | docs/agent-workloads.md, docs/build-and-rigs.md, docs/azure-vm-sizes.md |
 | dated owner decisions | docs/decisions.md |
 

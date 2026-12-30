@@ -74,6 +74,14 @@ fn main() {
     let mode = args[1].as_str();
     if mode == "prefilter" {
         for a in [&LDAP, &XPATH] {
+            let (dfa, prog) = a.spec().sizes();
+            println!(
+                "{}: lexer over-scan {} bytes, {} lexer states, {} pattern states",
+                a.spec().name(),
+                a.spec().overscan(),
+                dfa,
+                prog
+            );
             for l in a.spec().prefilter_summary() {
                 println!("{} {l}", a.spec().name());
             }

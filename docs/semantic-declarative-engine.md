@@ -133,8 +133,9 @@ At load, per spec (`crates/wafi-grammar/src/compile.rs`):
    form a DAG and records its longest path `K`; then each token over-scans
    at most `K` bytes and lexing is `O(N * (1 + K))`. A spec that violates
    it does not load (the error names the mode and says to add an
-   unterminated alternative such as `/\*.*(\*\/)?/`). K is 1-3 in the
-   pilot's specs.
+   unterminated alternative such as `/\*.*(\*\/)?/`). K is 4 bytes
+   for the pilot's LDAP spec (59 lexer states, 1,137 pattern states) and
+   2 for XPath (123 and 375).
 3. **Patterns.** Every rule (and every `{kind P}` interior) becomes a
    Thompson NFA over token predicates, all rules of a language in one
    automaton with one accepting state per rule.
@@ -142,8 +143,10 @@ At load, per spec (`crates/wafi-grammar/src/compile.rs`):
    written by hand, so neither can drop a value a rule would match (the
    fuzz targets compare every verdict with and without them):
    - *Byte classes.* For each rule, the token kinds every match must
-     contain, mapped to the bytes that can start them; a rule needs one
-     byte of each set. Checked against a 64-bit presence of byte classes
+     contain, mapped to the bytes that can start them and the bytes every
+     token of the kind contains (`=` for LDAP's filter types, the letters
+     all of a set's words share); a rule needs one byte of each set,
+     folded into one mask test for the single classes. Checked against a 64-bit presence of byte classes
      (NUL, controls, `\t`, `\n`, `\r`, space, each ASCII punctuation
      byte, digits, non-ASCII, letters in case pairs), one table lookup a
      byte, shared by every spec. A rule in a context that opens groups
@@ -199,6 +202,9 @@ At load, per spec (`crates/wafi-grammar/src/compile.rs`):
   not matched and `token_budget` is reported.
 - `limit depth`: deeper groups are counted but not recorded; reported as
   `depth_budget`.
+- Memory: one reusable scratch per thread, at most `limit tokens` tokens
+  of 32 bytes (2 MiB at the pilot's 65,536) plus the VM's thread lists
+  (pattern states) and one byte per token per `{kind P}` pattern.
 - No other cap exists: the lexer and the VM are linear, so nothing needs a
   silent "first N" bound. Every reason reaches `IncompleteInspection` with
   the language, so `@detectSemantic incomplete=...` treats it like any
@@ -216,7 +222,7 @@ existing engine as today.
 
 For the corners regular tokens and modes cannot describe, a token may be
 `plugin NAME`: the lexer calls a registered Rust function at that position
-with the input and the previous token kind, and the function returns the
+with the input and the previous token's text, and the function returns the
 token's length (or none). Its contract: look at most at the bytes it
 consumes plus a constant, so linearity holds. Intended uses: shell here-doc
 delimiters and quote removal, PostgreSQL `$tag$` strings, MySQL `/*!50000`
@@ -251,8 +257,9 @@ XPath need none.
    compile time; matching is `O(T x S)` (`S` pattern states, at most a
    few hundred); `{kind P}` interiors are decided once per group per
    pattern. Group depth is bounded and iterative; nothing recurses on the
-   input. `tests/` include the 2x-growth test on the pathological units of
-   `tests/linearity.rs` and the spec compiler is fuzzed.
+   input. `wafi-grammar/tests/engine.rs` and
+   `wafi-semantic/tests/declarative.rs` check 2x growth on pathological
+   inputs on a 2 MiB stack, and the spec compiler is fuzzed.
 2. **No silent pass.** The only caps are the three `limit`s, each reported
    (§1.6). The prefilter is derived from the rules, never written by hand.
 3. **No forgeable exemption.** The engine has no notion of "this looks
@@ -322,6 +329,215 @@ read. Then shadow mode (#118) before the hand-written code is deleted.
 - **Context-sensitive corners** (shell, SQL dialects, JS) need plugins;
   if plugins grow large, the gain shrinks. The pilot does not test this.
 
-## 7. Pilot results
+## 7. Pilot results (2026-12-30, Dev only)
 
-(Filled in below as each step is verified.)
+### 7.1 What was built
+
+| Part | Where | Size |
+| --- | --- | --- |
+| Engine | `crates/wafi-grammar` (`spec.rs`, `regex.rs`, `compile.rs`, `literal.rs`, `lib.rs`) | 3,400 lines of code, written once; `tests/engine.rs` |
+| LDAP | `crates/wafi-semantic/specs/ldap.wsg` | 137 lines: 55 of tokens, contexts, defs and 13 rules; 28 corpus lines |
+| XPath | `crates/wafi-semantic/specs/xpath.wsg` | 125 lines: 68 of tokens, contexts, defs and 12 rules; 25 corpus lines |
+| Adapter | `wafi-semantic/src/declarative.rs` (`SpecAnalyser: Analyser`) | 120 lines, shared by every spec |
+| Checks | `wafi-semantic/tests/declarative.rs`; fuzz `grammar_spec`, `grammar_match` | |
+| Tools | `wafi-semantic/examples/spec_cost.rs` (callgrind per value), `wafi-modsec/examples/semantic_spec_parity.rs` (Dev parity) | |
+
+The hand-written analysers are 570 (`ldap.rs`) and 467 (`xpath.rs`)
+lines of Rust (492 and 417 without comments and blank lines). The specs
+replace each with about 60 lines of grammar and rules plus their test
+corpus; nothing in the engine knows either language.
+
+### 7.2 Detection: pilot against the hand-written analysers
+
+`semantic_spec_parity` runs both analysers on exactly the same inputs:
+every field `semantic_eval` extracts with the production request parser,
+raw and decoded (`wafi_semantic::decode`, default budgets). A request
+counts when any value has a finding at Medium or above. Dev only. Final
+specs, build VM, 2026-12-30:
+
+| Dev slice | requests | LDAP hand-written (M+ / H) | LDAP pilot | XPath hand-written | XPath pilot |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `attacks_in_scope` | 176,660 | 49 / 49 | 49 / 49 (the same 49) | 0 / 0 | 2,406 / 2,406 |
+| `attacks_out_of_scope` | 23,449 | 27 / 26 | **34 / 33** (+7, none lost) | 18 / 16 | **41 / 39** (+23, none lost) |
+| `benign_hard` | 272,340 | 4 / 4 | **3 / 3** (all also hand-written) | 1 / 1 | **0 / 0** |
+| `benign_full` | 876,585 | 4 / 4 | **3 / 3** (all also hand-written) | 2 / 2 | **1 / 1** (also hand-written) |
+| incomplete, no finding: `benign_hard` | | 1,345 | 242 | 1,659 | 108 |
+| incomplete, no finding: `benign_full` | | 3,128 | 391 | 3,624 | 169 |
+
+Rows labelled for the language (`orig_class` LDAP or XPath, in
+`attacks_out_of_scope`) and the E9 LDAP payloads (PayloadsAllTheThings,
+`patt-ldap.txt`):
+
+| Set | n | hand-written | pilot |
+| --- | ---: | ---: | ---: |
+| LDAP-labelled requests | 42 | 23 | **26** |
+| XPath-labelled requests | 27 | 17 | **26** |
+| E9 LDAP payloads (`patt-ldap.txt`) | 46 | 17 | 17 |
+
+What the differences are:
+
+- **LDAP, gained:** seven requests, six of them CVE-2024-37393 (SecurEnvoy,
+  `USERID:*)(sAMAccountName=*\nMEMBEROF:Domain Users`), from
+  nuclei-cves and modsec30d. The hand-written analyser refuses a newline
+  inside an assertion value; RFC 4515 allows it, and the spec follows the
+  RFC. The seventh is an Active Directory extensible match,
+  `*)(!(userAccountControl:1.2.840.113556.1.4.803:=2))`, which the spec
+  reads as RFC 4515 writes it (`attr:rule:=value`).
+- **XPath, gained:** 23 requests. Two are `x' or name()='username' or
+  'x'='y`: the hand-written rule (`or name()=`) would match it, but the
+  analyser's hand-written prefilter needs a `/`, `:` or bracket in the
+  value and drops it first, the kind of silent miss a derived prefilter
+  cannot have. The rest are breakouts from a string the hand-written
+  analyser has no rule for, found by the Su-Wassermann rules of the
+  quoted contexts (after the escape: `or`/`and` and a library function,
+  a path or a string comparison, or a predicate): `' or '1'='1`,
+  `" or "x"="x`, `' or number(//user[1]/id)>0 or 'a'='b`,
+  `admin'[not(contains(.,'")) or 'a'='a`, an injected JWT `kid`. Of the
+  27 XPath-labelled values, 26 are found alone; the 27th is
+  entity-encoded and found once decoded. The string-comparison rule also
+  matches 2,406 SQL-injection requests of `attacks_in_scope`
+  (`' or '1'='1` is an XPath injection too); attribution stays with SQL
+  (`DETECT_ORDER`).
+- **False positives:** every pilot-only benign hit in the first runs was
+  telemetry symbol soup (Akamai `sensor_data`) or a decoded binary
+  value. Each was removed by a rule about the language, not about the
+  traffic: LDAP values are UTF-8 (binary data is no filter); a NUL
+  truncation needs two `)` (with one, what remains of the host filter no
+  longer parses); an attribute description ends in a letter, digit or
+  hyphen (RFC 4512: `IdBoc;` is none); an injected wildcard item that
+  closes itself holds at most two other punctuation bytes a word (such a
+  value asserts a string no entry holds); XPath functions come from the
+  XPath function library. A rule that flagged any complete item after a
+  breakout (`x)(adminCount=1)`) found two more attacks but ten soup
+  values and was dropped.
+- **Incomplete notices** (requests with no finding but an incomplete
+  inspection) fall by an order of magnitude: the analysers read 16 KiB
+  windows, the specs 256 KiB, and lexing is linear.
+
+### 7.3 The analysers' tests and the #158/#159 invariants
+
+`tests/declarative.rs`, against the pilot:
+
+- every LDAP and XPath row of `tests/framework.rs` and
+  `tests/robustness.rs` (detected and benign), and the
+  `telemetry_soup_is_rejected_by_structure` soup rows: all pass;
+- #158: six samples x 15 paddings x 17 lengths (0 to 300 KB): never a
+  silent clean (padding glued to a word that changes the sample, as
+  `aancestor::*`, is skipped as in `tests/p0_invariants.rs`);
+- #159: forged PDF/ZIP/PNG/GZIP headers, control bytes, symbol soup on
+  one or both sides, CSP text: a High sample stays High. The one skip:
+  `*))%00` behind bytes that are not UTF-8, where the truncation no
+  longer bypasses anything (as a path behind a NUL is no traversal);
+- 21 pathological units at 64 and 128 KiB on a 2 MiB stack: 2x the input
+  is at most 3.5x the time.
+
+### 7.4 CPU: instructions per value
+
+`spec_cost` under callgrind on the build machine's toolchain (portable
+path; two passes minus one, so loading is excluded). The `req_*` sets
+are every value and decoded variant of the first 3,000 requests of each
+Dev slice (what the engine sees per request); `benign_hard values` is
+the syntax-heavy `value_slices` set (first 20,000 Dev values, up to
+16 KiB each). The hand-written analysers read a `ByteProfile` and the
+pilot a byte-class `Presence`; each is computed once per value and
+shared by every language, so it is listed apart:
+
+| Values | n | LDAP hand-written | LDAP pilot | XPath hand-written | XPath pilot | `ByteProfile` | `Presence` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `req_benign_full` | 8,258 | 53 | 507 | 632 | 1,283 | 213 | 186 |
+| `req_benign_hard` | 35,704 | 43 | 215 | 194 | 1,123 | 170 | 149 |
+| `req_attacks_in_scope` | 14,649 | 85 | 342 | 208 | 1,754 | 117 | 96 |
+| `benign_hard` values (syntax-heavy) | 20,000 | 7,282 | 41,139 | 45,415 | 191,256 | 3,759 | 3,428 |
+| `by_lang` attack values (all languages) | 84,283 | 658 | 902 | 1,557 | 11,410 | 480 | 354 |
+
+The pilot costs more on every set: 1.4 to 10 times the hand-written
+analyser per value. In absolute terms it is small next to the engine:
+LDAP and XPath together cost about 1,800 instructions per realistic
+`benign_full` value against 685 (a request has 2.75 values on average),
+where the whole `semantic_eval` evaluator (request parsing and all 13
+analysers) spends about 240,000 per `benign_hard` request
+(waf-semantic-engine.md, #171). Where it goes, from callgrind's
+function profiles:
+
+- The hand-written analysers reject almost every value from the byte
+  profile alone (LDAP needs a parenthesis together with `=`, a letter
+  and one of `|&!*%\` or NUL, or similar), then scan for a two-byte
+  trigger (`)(`, `(&(`) and parse only there.
+- The pilot's byte-class prefilter cannot express adjacency, so it
+  passes more often (a parenthesis and a `%` let the NUL-truncation rule
+  through), and the literal prefilter's pass (`)(`, `))`, `(&(`, the
+  XPath function names) runs on about a third of realistic values: about
+  220 of LDAP's 500 instructions, the per-rule checks most of the rest.
+- A value that passes both is lexed whole, once per context: XPath has
+  three (bare, inside `'`, inside `"`), and the common function names
+  (`name`, `count`, `true`) let most JSON and script values through. On
+  the syntax-heavy set, lexing is a third of the cost and the Pike VM
+  two thirds.
+
+Tried and kept, on the way from 76 times to these figures (the first
+complete pilot cost 162,000 instructions per attack value for LDAP and
+XPath together): rules split by where they start, first-step dispatch by
+token kind and set word, the `@ ...` rewrite, set membership looked up
+once per token, DFA run acceleration, the literal prefilter (with finite
+token patterns, case folding and a first-byte skip), bytes every token of
+a kind contains, per-rule checks folded into one mask, and a 64-class
+presence (it costs less than the `ByteProfile`). The spec's 256 KiB
+window against the analysers' 16 KiB makes no difference on these sets
+(their values are shorter); it only removes incomplete notices.
+
+### 7.5 Fuzzing
+
+`fuzz/run.sh` on the build VM, 600 s per target with 4 processes each,
+on the final code: `grammar_spec` (the spec compiler on any text, then
+the compiled spec on a value) 392,358 runs, `grammar_match` (the shipped
+specs on any bytes) 1,403,729 runs, no failure. Both compare every
+verdict with and without the derived prefilters, check spans, and
+`grammar_match` checks the #158 padding invariant. An earlier build ran
+452,000 and 1,650,000 runs clean. The one failure found was in the
+target: it applied the padding invariant to the PayloadsAllTheThings
+probe `*()|&'`, a rule anchored at the value's start that no padded value
+can be (fixed as in `tests/p0_invariants.rs`: a sample counts only if it
+is still found behind a short padding).
+
+The linear-time check rejected one of the pilot's own token patterns
+while it was written: an extensible-match operator
+`(:dn)?(:[0-9A-Za-z.-]+)?:=` reads `:aaaa...` to the end without a
+match; split into a `:` token and the `:=` operator it loads.
+
+## 8. Conclusion and recommendation
+
+| Question | Answer |
+| --- | --- |
+| Recall | Matches or beats: no attack request lost on any Dev slice, LDAP +7 and XPath +23 requests on `attacks_out_of_scope`, 26 of 27 labelled XPath values alone. |
+| False positives | Better: `benign_hard` LDAP 4 to 3 and XPath 1 to 0 requests, `benign_full` LDAP 4 to 3 and XPath 2 to 1; no benign request is flagged by the pilot alone. |
+| CPU | No: 1.4 to 10 times the hand-written analysers' instructions per value on every set (LDAP 53 to 507 and XPath 632 to 1,283 on realistic `benign_full` values; 4 to 6 times on syntax-heavy values). Small in absolute terms (about 1,800 instructions a value for both), but AGENTS.md §2 asks a replacement to be no slower anywhere. |
+| Cost of a language | About 60 lines of grammar and rules and 25 corpus lines per language, against 470-570 lines of Rust; every rule change was a spec edit, and the linear-time check, the derived prefilters, the incomplete reporting and the evidence spans came with the engine. |
+
+**Recommendation: go for the engine, no-go yet for migrating the next
+languages.** The model holds: the Su-Wassermann contexts found real
+attacks the hand-written code missed, every false positive was removed
+by a rule about the language, and a new language costs a spec instead of
+a parser. But AGENTS.md §2 requires a replacement to be no slower in
+every measured case, and the pilot is 1.4 to 10 times slower. Before the
+next language, in this order:
+
+1. One literal scan for all spec languages together (one automaton, a
+   bit per language), and the per-rule byte-class checks of all
+   languages flattened into a few mask tests, so a value no rule of any
+   language can match costs a few instructions, as with the
+   `ByteProfile`.
+2. Lex only where a match can be: spec-declared synchronisation points
+   (tokens after which the lexer state is known, such as LDAP's `)(` in
+   filter mode), so a context is lexed in windows around literal hits
+   rather than whole. On the syntax-heavy set, the 890 of 20,000 values
+   with an LDAP literal hold 5.97 MB; windows of 64 bytes before and 256
+   after each hit hold 0.45 MB, 13 times less to lex.
+3. A lazy token-level DFA for the unanchored rules instead of the Pike
+   VM (one table lookup per token).
+4. The `Presence` in the `wafi-inspect` IR next to the `ByteProfile` (or
+   replacing it), computed once per value.
+
+Gate for each step: instructions per value on the `req_*` sets at most
+the hand-written analysers'. Then template engines (13 dialects in
+1,959 lines of Rust: the most code per detected construct) as the first
+migration, with the parity gates of §5.
