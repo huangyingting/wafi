@@ -337,11 +337,11 @@ impl Spec {
         for ctx in &c.contexts {
             for (i, &r) in ctx.rules.iter().enumerate() {
                 out.push(format!(
-                    "{} rule {} {}: {} class reqs, literal reqs {:?}",
+                    "{} rule {} {}: {} class sets, literal reqs {:?}",
                     ctx.name,
                     r,
                     c.rules[r as usize].construct,
-                    ctx.reqs[i].len(),
+                    ctx.reqs[i].all.count_ones() as usize + ctx.reqs[i].any.len(),
                     ctx.lit_reqs[i]
                         .iter()
                         .map(|m| c.lits.strings_of(*m))
@@ -397,33 +397,40 @@ impl Spec {
         filtered: bool,
     ) -> Outcome<'s> {
         let mut out = Outcome::default();
-        if input.is_empty() || (filtered && !self.maybe_matches(presence)) {
+        if input.is_empty() {
             return out;
         }
-        // The strings of the literal prefilter, found in one pass.
-        let found = filtered.then(|| self.c.lits.scan(input));
-        if found.is_some()
-            && !self
-                .c
-                .contexts
-                .iter()
-                .any(|ctx| ctx_passes(ctx, presence, found))
-        {
-            return out;
+        // The contexts whose rules can match: by byte classes, then by the
+        // strings of the literal prefilter (one pass, only when needed).
+        let mut ctxs = u64::MAX;
+        if filtered {
+            if !self.maybe_matches(presence) {
+                return out;
+            }
+            let found = Some(self.c.lits.scan(input));
+            ctxs = 0;
+            for (i, ctx) in self.c.contexts.iter().enumerate() {
+                if ctx_passes(ctx, presence, found) {
+                    ctxs |= 1 << i;
+                }
+            }
+            if ctxs == 0 {
+                return out;
+            }
         }
         let scan = self.c.scan;
         if input.len() <= scan {
-            self.window(input, 0, presence, found, scratch, &mut out);
+            self.window(input, 0, ctxs, scratch, &mut out);
         } else {
             out.incomplete = Some(Incomplete {
                 reason: "scan_bytes_truncated",
                 scanned_bytes: 2 * scan,
                 input_bytes: input.len(),
             });
-            self.window(&input[..scan], 0, presence, found, scratch, &mut out);
+            self.window(&input[..scan], 0, ctxs, scratch, &mut out);
             if out.best.as_ref().is_none_or(|m| m.tier != Tier::High) {
                 let off = input.len() - scan;
-                self.window(&input[off..], off, presence, found, scratch, &mut out);
+                self.window(&input[off..], off, ctxs, scratch, &mut out);
             }
         }
         out
@@ -460,14 +467,13 @@ impl Spec {
         &'s self,
         input: &[u8],
         offset: usize,
-        presence: &Presence,
-        found: Option<u64>,
+        ctxs: u64,
         s: &mut Scratch,
         out: &mut Outcome<'s>,
     ) {
         let c = &self.c;
         for (ci, ctx) in c.contexts.iter().enumerate() {
-            if found.is_some() && !ctx_passes(ctx, presence, found) {
+            if ctxs & (1 << ci) == 0 {
                 continue;
             }
             let lx = lex(c, ctx, input, s);
@@ -618,8 +624,7 @@ fn ctx_passes(ctx: &Context, presence: &Presence, found: Option<u64>) -> bool {
         return false;
     }
     ctx.reqs.iter().zip(&ctx.lit_reqs).any(|(rq, lq)| {
-        rq.iter().all(|&m| presence.meets(m))
-            && found.is_none_or(|f| lq.iter().all(|&m| f & m != 0))
+        rq.passes(presence.0) && found.is_none_or(|f| lq.iter().all(|&m| f & m != 0))
     })
 }
 

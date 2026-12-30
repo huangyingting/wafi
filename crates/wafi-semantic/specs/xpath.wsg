@@ -15,6 +15,11 @@ set dfunc0 position last node text
 set gfunc substring count contains name
 set gfunc0 true false
 set andf ci count string-length substring starts-with contains local-name
+# The XPath 1.0 function library (and XSLT's document()).
+set xfunc last position count id local-name namespace-uri name string concat
+set xfunc starts-with contains substring-before substring-after substring
+set xfunc string-length normalize-space translate boolean not true false lang
+set xfunc number sum floor ceiling round document
 
 mode code
 token ws       /[ \t\r\n]+/          skip
@@ -78,6 +83,12 @@ rule high xpath.injection in bare, squote, dquote = axis star
 rule high xpath.injection in bare, squote, dquote where bytes "'\"[]/|" = axis name
 # A union with a location path.
 rule high xpath.injection in bare, squote, dquote = pipe <locpath> <uend>
+# Breaking out of a string into a boolean on an XPath expression: a call
+# (`' or number(//user[1]/id)>0 or 'a'='b`), a path, a predicate
+# (`admin'[not(...)`), or a comparison of strings (`' or '1'='1`).
+rule high xpath.injection in squote, dquote = @ (sq_end | dq_end) ("or" | "and") (name:xfunc lparen | dslash | slash | axis)
+rule high xpath.injection in squote, dquote = @ (sq_end | dq_end) lbracket name:xfunc lparen
+rule high xpath.injection in squote, dquote = @ (sq_end | dq_end) ("or" | "and") <quote> (eq | cmp) <quote>
 # Breaking out of a predicate's string into a path: `']//*`, `"]/*`.
 rule high xpath.injection in squote, dquote = @ (sq_end | dq_end) rbracket (dslash | slash star)
 rule high xpath.injection in squote, dquote = @ (sq_end | dq_end) rbracket ... <call>
@@ -95,6 +106,13 @@ expect high xpath.injection "x'] | //password | //a['"
 expect high xpath.injection "x'] | //user/password"
 expect high xpath.injection "x'] | /* or '1'='1"
 expect medium xpath.query_standalone "//div[@class='item']/a[contains(@href,'x')]"
+expect high xpath.injection "' or number(//user[1]/id)>0 or 'a'='b"
+expect high xpath.injection "' or '1'='1"
+expect high xpath.injection "admin' or '1'='1' and '1'='1"
+expect high xpath.injection "admin'[not(contains(.,'\")) or 'a'='a"
+expect none "it's or 'nothing'"
+expect none "O'Brien and Sons"
+expect none "LEB'[ IQJ(qq?/<WENVLwT[w5Gd0JH)"
 expect none "https://example.com/a/b"
 expect none "foo | bar"
 expect none "std::vector<int>"

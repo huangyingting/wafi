@@ -182,6 +182,9 @@ pub(crate) fn lit_reqs(p: &Pat, cx: &LitCx<'_>) -> Vec<LitReq> {
 #[derive(Debug, Clone)]
 pub(crate) struct Lits {
     strings: Vec<Vec<u8>>,
+    /// Bytes a string starts with (either case): the only ones that leave
+    /// the root.
+    first: [bool; 256],
     class: [u8; 256],
     nclass: usize,
     trans: Vec<u16>,
@@ -275,8 +278,16 @@ impl Lits {
                 }
             }
         }
+        let mut first = [false; 256];
+        for s in strings {
+            if let Some(&b) = s.first() {
+                first[b.to_ascii_lowercase() as usize] = true;
+                first[b.to_ascii_uppercase() as usize] = true;
+            }
+        }
         Lits {
             strings: strings.to_vec(),
+            first,
             class,
             nclass,
             trans,
@@ -304,8 +315,8 @@ impl Lits {
         let mut i = 0;
         while i < input.len() {
             if st == 0 {
-                // At the root, bytes no string holds change nothing.
-                while i < input.len() && self.class[input[i] as usize] == 0 {
+                // At the root, only a byte a string starts with moves on.
+                while i < input.len() && !self.first[input[i] as usize] {
                     i += 1;
                 }
                 if i == input.len() {

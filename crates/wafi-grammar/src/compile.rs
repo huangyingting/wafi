@@ -88,6 +88,37 @@ pub(crate) struct Inner {
     pub kind: u16,
 }
 
+/// A rule's byte-class prefilter, folded for one mask test in the common
+/// case.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuleCheck {
+    pub all: u64,
+    pub any: Vec<u64>,
+}
+
+impl RuleCheck {
+    fn of(reqs: &[u64]) -> Self {
+        let mut all = 0u64;
+        for &m in reqs {
+            if m.count_ones() == 1 {
+                all |= m;
+            }
+        }
+        let mut any: Vec<u64> = Vec::new();
+        for &m in reqs {
+            if m.count_ones() != 1 && m & all == 0 && !any.contains(&m) {
+                any.push(m);
+            }
+        }
+        RuleCheck { all, any }
+    }
+
+    #[inline]
+    pub(crate) fn passes(&self, p: u64) -> bool {
+        p & self.all == self.all && self.any.iter().all(|&m| p & m != 0)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Context {
     pub name: String,
@@ -100,8 +131,9 @@ pub(crate) struct Context {
     pub starts: [u32; 4],
     /// The context's rules, in spec order.
     pub rules: Vec<u32>,
-    /// Per rule (same order): byte sets that must all be present.
-    pub reqs: Vec<Vec<u64>>,
+    /// Per rule (same order): the byte classes that must all be present
+    /// (`all`), and class sets each of which must have one present (`any`).
+    pub reqs: Vec<RuleCheck>,
     /// A value with none of these byte classes passes no rule: the union,
     /// over rules, of one class set each rule needs.
     pub any_req: u64,
@@ -356,6 +388,8 @@ fn nullable(p: &Pat) -> bool {
 
 struct ReqCx<'a> {
     kind_first: &'a HashMap<String, Mask>,
+    kind_must: &'a HashMap<String, Vec<Mask>>,
+    set_must: &'a HashMap<String, Vec<Mask>>,
     set_first: &'a HashMap<String, Mask>,
     escape: Mask,
 }
@@ -363,11 +397,20 @@ struct ReqCx<'a> {
 /// Byte sets every match of `p` must contain one byte of (sound, not tight).
 fn reqs(p: &Pat, cx: &ReqCx<'_>) -> Vec<Mask> {
     match p {
-        Pat::Kind(k) => vec![*cx.kind_first.get(k).unwrap_or(&FULL)],
-        Pat::KindSet(k, s) => vec![mask_and(
-            cx.kind_first.get(k).unwrap_or(&FULL),
-            cx.set_first.get(s).unwrap_or(&FULL),
-        )],
+        Pat::Kind(k) => {
+            let mut out = vec![*cx.kind_first.get(k).unwrap_or(&FULL)];
+            out.extend(cx.kind_must.get(k).into_iter().flatten().copied());
+            out
+        }
+        Pat::KindSet(k, s) => {
+            let mut out = vec![mask_and(
+                cx.kind_first.get(k).unwrap_or(&FULL),
+                cx.set_first.get(s).unwrap_or(&FULL),
+            )];
+            out.extend(cx.kind_must.get(k).into_iter().flatten().copied());
+            out.extend(cx.set_must.get(s).into_iter().flatten().copied());
+            out
+        }
         Pat::Text(t) => {
             let mut out: Vec<Mask> = Vec::new();
             for &b in t {
@@ -417,6 +460,9 @@ pub(crate) fn compile(
     if ast.contexts.is_empty() {
         return Err(err(0, "no `context`"));
     }
+    if ast.contexts.len() > 64 {
+        return Err(err(0, "more than 64 contexts"));
+    }
     let scan = ast.limit_scan.unwrap_or(DEFAULT_SCAN).max(1);
     let tokens = ast.limit_tokens.unwrap_or(DEFAULT_TOKENS).max(1);
     let depth = ast.limit_depth.unwrap_or(DEFAULT_DEPTH).clamp(1, 1024);
@@ -444,6 +490,7 @@ pub(crate) fn compile(
 
     let mut toks: Vec<TokRule> = Vec::new();
     let mut tok_first: Vec<Mask> = Vec::new();
+    let mut tok_must: Vec<Vec<Mask>> = Vec::new();
     let mut modes: Vec<Mode> = Vec::new();
     let mut overscan = 1;
     for m in &ast.modes {
@@ -502,6 +549,7 @@ pub(crate) fn compile(
             match &re {
                 Some(re) => {
                     tok_first.push(regex::first_bytes(re));
+                    tok_must.push(regex::must_bytes(re));
                     let acc = nb
                         .states
                         .len()
@@ -513,6 +561,7 @@ pub(crate) fn compile(
                 }
                 None => {
                     tok_first.push(FULL);
+                    tok_must.push(Vec::new());
                     mode_plugins.push(idx);
                 }
             }
@@ -539,6 +588,18 @@ pub(crate) fn compile(
     let mut openers = vec![false; kinds.len()];
     let mut kind_first: HashMap<String, Mask> = HashMap::new();
     kind_first.insert("other".into(), FULL);
+    // Byte sets every token of a kind contains one byte of (common to all
+    // its token patterns).
+    let mut kind_must: HashMap<String, Vec<Mask>> = HashMap::new();
+    for (i, t) in toks.iter().enumerate() {
+        let name = &kinds[t.kind as usize];
+        match kind_must.get_mut(name) {
+            None => {
+                kind_must.insert(name.clone(), tok_must[i].clone());
+            }
+            Some(common) => common.retain(|m| tok_must[i].contains(m)),
+        }
+    }
     for (i, t) in toks.iter().enumerate() {
         if t.open.is_some() {
             openers[t.kind as usize] = true;
@@ -553,6 +614,7 @@ pub(crate) fn compile(
     let mut sets = Vec::new();
     let mut set_ids: HashMap<String, u16> = HashMap::new();
     let mut set_first: HashMap<String, Mask> = HashMap::new();
+    let mut set_must: HashMap<String, Vec<Mask>> = HashMap::new();
     for s in &ast.sets {
         let mut words: Vec<Vec<u8>> = Vec::new();
         let mut first = EMPTY;
@@ -575,6 +637,18 @@ pub(crate) fn compile(
         words.dedup();
         set_ids.insert(s.name.clone(), sets.len() as u16);
         set_first.insert(s.name.clone(), first);
+        let mut common: Option<Vec<Mask>> = None;
+        for w in &words {
+            let mine: Vec<Mask> = w.iter().map(|&b| byte_mask(b, s.ci)).collect();
+            common = Some(match common {
+                None => mine,
+                Some(mut c) => {
+                    c.retain(|m| mine.contains(m));
+                    c
+                }
+            });
+        }
+        set_must.insert(s.name.clone(), common.unwrap_or_default());
         sets.push(SetTab { ci: s.ci, words });
     }
 
@@ -725,6 +799,8 @@ pub(crate) fn compile(
         }
         let rcx = ReqCx {
             kind_first: &kind_first,
+            kind_must: &kind_must,
+            set_must: &set_must,
             set_first: &set_first,
             escape,
         };
@@ -747,7 +823,7 @@ pub(crate) fn compile(
                 rq.push(crate::mask_classes(&escape));
             }
             ctx_rules.push(r as u32);
-            ctx_reqs.push(rq);
+            ctx_reqs.push(RuleCheck::of(&rq));
             ctx_lits.push(lit_masks[r].clone());
         }
         let mut starts = [NONE; 4];
@@ -765,12 +841,16 @@ pub(crate) fn compile(
             mode,
             stack,
             starts,
-            any_req: ctx_reqs.iter().fold(0u64, |acc, rq| {
-                acc | rq
-                    .iter()
-                    .copied()
-                    .min_by_key(|m| m.count_ones())
-                    .unwrap_or(u64::MAX)
+            any_req: ctx_reqs.iter().fold(0u64, |acc, rc| {
+                acc | if rc.all != 0 {
+                    1 << rc.all.trailing_zeros()
+                } else {
+                    rc.any
+                        .iter()
+                        .copied()
+                        .min_by_key(|m| m.count_ones())
+                        .unwrap_or(u64::MAX)
+                }
             }),
             rules: ctx_rules,
             reqs: ctx_reqs,

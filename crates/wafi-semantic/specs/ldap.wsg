@@ -28,7 +28,10 @@ token star   "*"
 token nul    /\x00|%00|\\x00|\\00/
 token hex    /\\[0-9A-Fa-f][0-9A-Fa-f]/
 token space  /[ \t]+/
-token vword  /([\x01-\x08\x0a-\x1f!-$&-'+-\[\]-\x7f]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf][\x80-\xbf]|[\xf0-\xf4][\x80-\xbf][\x80-\xbf][\x80-\xbf])+|%|\\/
+# Letters, digits and the punctuation of names, mail addresses and DNs.
+token vword  /([\x01-\x08\x0a-\x1f'+,\-.\/0-9:=@A-Z_a-z\x7f]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf][\x80-\xbf]|[\xf0-\xf4][\x80-\xbf][\x80-\xbf][\x80-\xbf])+|\\/
+# Any other punctuation, one a token.
+token vsym   /[!"#$%&;<>?\[\]^`{|}~]/
 
 # Filter syntax: `(`, `)`, `&`, `|`, `!`, attribute, filter type.
 mode filter
@@ -39,9 +42,12 @@ token or     "|"
 token not    "!"
 token star   "*"
 token op     /[~<>:]?=/             -> value
+# Between the parts of an extensible match, `attr:dn:rule:=`.
+token colon  ":"
 token oid    /[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)*/
 token num    /[0-9]+(\.[0-9]+)*/
-token attr   /[A-Za-z][A-Za-z0-9;.\-]*/
+# An attribute description (RFC 4512): a name and options, `cn;lang-en`.
+token attr   /[A-Za-z][A-Za-z0-9\-]*(;[A-Za-z0-9\-]+)*/
 token nul    /\x00|%00|\\x00|\\00/
 token space  /[ \t]+/
 
@@ -50,13 +56,20 @@ context bare  mode filter
 context value mode value stack paren
 
 def vtok   = vword | star | hex
-# A value as an application writes one: at most one run of spaces.
-def val    = <vtok>+ (space <vtok>*)? | space <vtok>*
+# A value as an application writes one, and an injected item that selects
+# entries: at most one run of spaces and at most two other punctuation
+# bytes a word (`SG{D6v#s!t|PPv[gm@$vj*!Ye72` asserts a string no entry
+# holds; it selects nothing).
+def word   = <vtok>* (vsym <vtok>*)? (vsym <vtok>*)?
+def val    = (<vtok> | vsym) <word> (space <word>)? | space <word>
 def cval   = vword+ (space vword*)? | space vword*
-def wval   = (<vtok> | space)* star (<vtok> | space)*
-def attrx  = attr | oid
+def wval   = <word> star <word> (space <word>)? | <word> space <word> star <word>
+# An attribute, or an extensible match's attribute, `:dn` and rule.
+def attrx  = (attr | oid) (colon (attr | oid))*
 def item   = lparen <attrx> op <val> (rparen | $) | lparen attr:known_attr op rparen
-def comp   = lparen (and | or | not) (lparen <attrx> op | <attrx> op)
+# A compound filter; an injected one may test a number (`(&(1=0`), which
+# some servers take as an always-false item.
+def comp   = lparen (and | or | not) (lparen (and | or | not))* (lparen (<attrx> | num) op | <attrx> op)
 
 # -- After breaking out of the assertion value -------------------------------
 
@@ -64,17 +77,19 @@ def comp   = lparen (and | or | not) (lparen <attrx> op | <attrx> op)
 # and the filter around it and truncates the rest of the host filter:
 # `*))%00`, `admin))\0`. One `)` is not enough: what is left of a host
 # filter around the item (`(&(uid=x)`) no longer parses.
-rule high ldap.filter_injection in value = ^ (<vtok> | space)* @ rparen rparen+ nul
+rule high ldap.filter_injection in value = ^ (<vtok> | vsym | space)* @ rparen rparen+ nul
 # An RFC 4526 absolute true/false filter: `admin)(&)`, `*)(&`, `)(|)`.
 rule high ldap.filter_injection in value = @ ... rparen lparen (and | or) (rparen | $)
 # A compound filter: `admin)(&(password=*))`, `)(|(cn=*))`, `admin*)((|userpassword=*)`.
 rule high ldap.filter_injection in value = @ ... rparen lparen? <comp>
 # A wildcard item: `*)(uid=*))(|(uid=*`, `*)(objectClass=*`.
-rule high ldap.filter_injection in value = @ ... rparen lparen <attrx> op <wval> (rparen | $)
+# An item the value leaves open for the host's `)` holds whatever follows.
+rule high ldap.filter_injection in value = @ ... rparen lparen <attrx> op (<wval> rparen | (<vtok> | vsym | space)* star (<vtok> | vsym | space)* $)
 # Two items, or an item and a NUL truncation: `x)(uid=a)(cn=b)`, `)(cn=))\0`.
 rule high ldap.filter_injection in value = @ ... rparen <item> <item>
 rule high ldap.filter_injection in value = @ ... rparen <item> rparen* nul
-# One item on a directory attribute: `x)(uid=admin)`.
+# One item on a directory attribute: `x)(uid=admin)`. (Any item at all,
+# `x)(abc=1)`, is as common in symbol soup as in attacks.)
 rule medium ldap.filter_injection in value = @ ... rparen lparen attr:known_attr op <val> (rparen | $)
 
 # -- The value as a whole filter ----------------------------------------------
@@ -111,4 +126,12 @@ expect none "hello (world)"
 expect none "I like this (a lot)(really)"
 expect none "price (USD)"
 expect none "a b)%00"
+expect none "6)(vYzJC=g0kH+rxXW9j6QZT&I5.3)2BOWaD2b&6)"
+expect none "MRrE((!(7==_FJ!g)5t[ed1Pt8"
+expect high ldap.filter_injection "admin)(!(&(1=0"
+expect high ldap.filter_injection "*)(!(userAccountControl:1.2.840.113556.1.4.803:=2))"
+expect high ldap.filter_injection "dv360=*)(objectClass=*&gam=y-WA7HM~A&ydsp=y-u.kUP~A&tbla=y-OO~A"
+expect none "x)(a=SG{D6v#s!t|PPv[gm@$vj*!Ye72BB4~.e K}%qdhwd{UX%tu%t>OBkx<P|)"
+expect high ldap.filter_injection "x)(mail=*@example.com)"
+expect none "x)(IdBoc;=mk1t?QEIj,zfeNYu/:eW9^*+)"
 expect high ldap.filter_injection "USERID:*)(sAMAccountName=*\nMEMBEROF:Domain Users"

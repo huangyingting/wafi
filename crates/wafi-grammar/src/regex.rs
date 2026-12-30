@@ -376,6 +376,36 @@ pub(crate) fn finite_strings(re: &Re, cap: usize) -> Option<Vec<Vec<u8>>> {
     }
 }
 
+/// Byte sets every match contains a byte of (each set a requirement).
+pub(crate) fn must_bytes(re: &Re) -> Vec<Mask> {
+    match re {
+        Re::Set(m) => vec![*m],
+        Re::Seq(v) => {
+            let mut out: Vec<Mask> = Vec::new();
+            for e in v {
+                for m in must_bytes(e) {
+                    if !out.contains(&m) {
+                        out.push(m);
+                    }
+                }
+            }
+            out
+        }
+        Re::Alt(v) => {
+            let mut it = v.iter().map(must_bytes);
+            let Some(mut common) = it.next() else {
+                return Vec::new();
+            };
+            for other in it {
+                common.retain(|m| other.contains(m));
+            }
+            common
+        }
+        Re::Rep(e, min, _) if *min > 0 => must_bytes(e),
+        Re::Rep(..) => Vec::new(),
+    }
+}
+
 /// Bytes a match can start with.
 pub(crate) fn first_bytes(re: &Re) -> Mask {
     fn go(re: &Re) -> (Mask, bool) {
