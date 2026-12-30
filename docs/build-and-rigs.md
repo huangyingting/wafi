@@ -1,10 +1,37 @@
 # Building on the build VM, measuring on leased rigs
 
-How all work is built, gated and measured since 2026-12-27: a large Spot
-build VM that starts on demand and stops when idle, and a pool of
-three-VM proxy rigs that workers lease while they measure. The scripts are
-in `scripts/ci/`; their state (leases, activity marks, logs) lives outside
-the repository in `$WAFI_CI_STATE` (default `~/wafi-work/ci`).
+How WaFi is built, gated and measured since 2026-12-27. This is for anyone
+(a developer, or one of several agents working in parallel) who needs to
+run the full test gate or a benchmark. Two kinds of Azure Spot VM do the
+work:
+
+- a large **build VM** that starts on demand and stops when idle; it runs
+  the builds, the test gate ([testing.md](testing.md#6-the-gate-ci-and-the-build-vm))
+  and instruction counts;
+- a pool of **rigs**, each three VMs (proxy, client, backend) that compare
+  the gateway with other proxies; whoever measures leases one and releases
+  it after.
+
+Code is edited on the **development machine**, a shared 8-core VM in the
+same virtual network, which runs the scripts below. The scripts are in
+`scripts/ci/`; their state (leases, activity marks, logs) lives outside the
+repository in `$WAFI_CI_STATE` (default `~/wafi-work/ci`).
+
+```mermaid
+flowchart LR
+    subgraph vnet["AgentOS-vnet, 10.0.0.0/16, southeastasia"]
+        dev["development machine: worktrees, scripts/ci"]
+        build["build VM build-sea, 10.0.0.5: Spot D48ds_v5"]
+        subgraph rig["rig n: wafi-bench-sea n"]
+            proxy["proxy 10.0.0.n0: D4s_v5"]
+            client["client 10.0.0.n1: D16s_v5"]
+            backend["backend 10.0.0.n2: D8s_v5"]
+        end
+    end
+    dev -- "vm.sh: rsync and SSH" --> build
+    dev -- "rig-lease.sh acquire, SSH" --> rig
+    client --> proxy --> backend
+```
 
 ## Why
 
@@ -12,11 +39,13 @@ the repository in `$WAFI_CI_STATE` (default `~/wafi-work/ci`).
   1–1.5 h there and its timings are noisy.
 - Public SSH is closed by governance, and `az vm run-command` returns early
   on long scripts and re-uploads the tree every run. A VM in the
-  development machine's own VNet (`AgentOS-vnet`, 10.0.0.0/16) is reached by
-  SSH and rsync on its private address: incremental copies, live output.
+  development machine's own virtual network (`AgentOS-vnet`, 10.0.0.0/16)
+  is reached by SSH and rsync on its private address: incremental copies,
+  live output.
 - On the 48-core build VM the full gates take about 13 minutes.
-- Cost: the build VM bills about $0.53/h and a rig about $0.31/h on Spot,
-  only while running. Deallocated VMs still pay for disks and public IPs.
+- Cost (southeastasia Spot prices, 2026-12): the build VM bills about
+  $0.53/h and a rig about $0.31/h, only while running. Deallocated VMs
+  still pay for disks and public IPs.
 
 ## The build VM
 
@@ -29,12 +58,12 @@ the repository in `$WAFI_CI_STATE` (default `~/wafi-work/ci`).
 
 - `scripts/ci/build-vm-up.sh` creates and provisions it: build packages,
   clang, valgrind, Rust with clippy, rustfmt and `wasm32-wasip1`, and the
-  test data copied to `~/persist`. The first build VM used the Delete
-  eviction policy and lost everything to an eviction on 2026-12-28.
+  test data copied to `~/persist`. (The first build VM used the Delete
+  eviction policy and lost everything to an eviction on 2026-12-28.)
 - `scripts/ci/vm-ensure.sh` starts it if deallocated (about a minute),
   waits for SSH and restores `/mnt/build/testdata` from `~/persist`. It is
-  serialised by a lock, so workers may call it at once. When Spot capacity
-  refuses the start it says so: build locally then.
+  serialised by a lock, so several callers may run it at once. When Spot
+  capacity refuses the start it says so: build locally then.
 - `scripts/ci/vm-idle.sh`, from cron every 5 minutes, deallocates it after
   20 idle minutes. Busy means a live caller (`$STATE/active/<label>.<pid>`
   with that process alive), activity within the last 20 minutes
@@ -45,36 +74,42 @@ What runs there:
 
 | Script | Use |
 | --- | --- |
-| `scripts/ci/vm.sh <label> <worktree> <step>...` | the gates of a worktree: steps `test`, `suites`, `crs`, `clippy`, `fmt`, `compare:<t1,t2>`, `bench:<name>:<filter>` (`scripts/ci/gates.sh`); report in `~/wafi-work/verify/build-sea/<label>/report.txt`, logs beside it; at most `VM_SLOTS` (2) run at once, the rest wait (five at once took the VM to load 230 and each gate three times as long) |
+| `scripts/ci/vm.sh <label> <worktree> <step>...` | the gates of a worktree: steps `test`, `suites`, `crs`, `clippy`, `fmt`, `compare:<t1,t2>`, `bench:<name>:<filter>` (defined in `scripts/ci/gates.sh`); report in `~/wafi-work/verify/build-sea/<label>/report.txt`, logs beside it. At most `VM_SLOTS` (2) gates run at once and the rest wait (five at once took the VM to a load of 230 and made each gate three times as long); one gate at a time per worktree |
 | `scripts/ci/vm-cargo.sh <worktree> [--fetch <path>]... -- <cargo args>` | any cargo command; `--fetch release/wafi-gateway` copies artifacts back to `~/wafi-work/verify/build-sea/bin/<name>/` |
 | `scripts/ci/build-bin.sh <label> <worktree> <out>` | a release `wafi-gateway` of a worktree |
 | `scripts/ci/cg.sh <label> <worktree> <bench> "<group/fn>\|<iters>"...` | callgrind instructions per iteration of `tools/compare` benchmarks, portable path (as `scripts/bench/callgrind-check.sh`) |
 | `scripts/ci/fetch-result.sh <vm> <stamp>` | collect a `scripts/bench/verify-vm.sh` result blob when run-command returned early (`WAFI_BENCH_STORAGE`) |
 
-- Each worktree keeps its own tree and target directory on the VM
-  (`/mnt/build/src-<name>`, `target-<name>`; `wt-mem` is `mem`, the main
-  tree `main`): a worker's builds stay warm and two trees never share
-  artifacts (tar and rsync keep mtimes; a stale artifact once made an A/B
-  compare a binary with itself, see engineering-lessons.md §3).
-- `gates.sh` also runs on a run-command VM (`scripts/bench/verify-vm.sh`):
-  as root it installs the toolchain and re-runs itself as `azureuser`,
-  because some tests check file permissions, which root passes.
+The **label** names one gate run and its report directory. Each worktree keeps its own tree and target directory
+on the VM (`/mnt/build/src-<name>`, `target-<name>`, where `<name>` is the
+worktree's directory name without its `wt-` prefix, and `main` for the main
+tree), so a worktree's builds stay warm and two trees never share
+artifacts. Tar and rsync keep modification times, and a stale artifact once
+made an A/B comparison compare a binary with itself
+([engineering-lessons.md](engineering-lessons.md) §3, item 10).
+
+`gates.sh` also runs on a VM reached only through run-command
+(`scripts/bench/verify-vm.sh`): as root it installs the toolchain and
+re-runs itself as `azureuser`, because some tests check file permissions,
+which root passes.
 
 ## The rig pool
 
 A rig is three Spot VMs in their own resource group
-(`scripts/bench/proxies/up.sh`; rig n is `wafi-bench-sea<n>`, rig 2
-`wafi-bench-sea`): proxy D4s_v5 at 10.0.0.n0, client D16s_v5 at n1, backend
-D8s_v5 at n2. Every rig carries every engine (WaFi, nginx, HAProxy, Envoy,
-Caddy, the WAF variants), so any rig runs any scenario.
+(`scripts/bench/proxies/up.sh`; rig n is `wafi-bench-sea<n>`, except rig 2,
+which is `wafi-bench-sea`): proxy D4s_v5 at 10.0.0.n0, client D16s_v5 at
+n1, backend D8s_v5 at n2. Every rig carries every engine (WaFi, nginx,
+HAProxy, Envoy, Caddy, the WAF variants), so any rig runs any scenario
+([evaluation.md](evaluation.md)).
 
-- Rigs are needed only while measuring, not while writing code: workers
-  share a few running rigs instead of each keeping one.
+- Rigs are needed only while measuring, not while writing code, so
+  everyone shares a few running rigs instead of each keeping one.
 - `scripts/ci/rig-lease.sh acquire <owner> [minutes]` prints a rig number:
   a running free rig first, a deallocated one started only if none is.
   `renew`, `release`, `list`; `hold <rig> <owner>` leases one given rig
   (up.sh and setup.sh hold the rig they build). A lease lasts 60 minutes
-  unless renewed.
+  unless renewed. `acquire` hands out a started rig once all three machines
+  answer, not only the proxy.
 - `scripts/ci/rig-idle.sh`, from cron every 2 minutes, never deallocates a
   leased rig; deallocates a released one 5 minutes after its release; and
   one used without a lease once its three VMs have been quiet (load under
@@ -83,11 +118,11 @@ Caddy, the WAF variants), so any rig runs any scenario.
   while it runs and releases them however it ends; `STOP=1` deallocates
   them at the end. Its rigs take the scenarios from one queue, so none
   stands idle while another has work queued; `DRY=1` shows the schedule
-  without a rig (docs/evaluation.md, "Running it").
+  without a rig ([evaluation.md](evaluation.md), "Running it").
 - `RIG=n scripts/bench/proxies/up.sh down` deletes a rig when the whole
   effort is over.
 
-Cron (the development machine):
+Cron on the development machine:
 
     */5 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME <repo>/scripts/ci/vm-idle.sh
     */2 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME <repo>/scripts/ci/rig-idle.sh
@@ -95,10 +130,14 @@ Cron (the development machine):
 ## Profile-guided builds (PGO, BOLT)
 
 `scripts/build/pgo.sh <out> [work dir]` builds wafi-gateway with
-profile-guided optimisation (performance-tuning.md §27: 8–26% less user CPU
-per request on Intel, AMD and Cobalt); `BOLT=1` adds BOLT (`llvm-bolt`,
-`merge-fdata`: Ubuntu's `bolt-20` package, named by `LLVM_BOLT` and
-`MERGE_FDATA`). Release packages are built with PGO by default (`scripts/package-gateway.sh`; `PGO=0` for a quick build that is not a release).
+profile-guided optimisation, PGO: an instrumented build runs a training
+workload, and the compiler then lays out the code by the profile it
+recorded ([performance-tuning.md](performance-tuning.md) §27: 8–26% less
+user CPU per request on Intel, AMD and Cobalt, 2026-12-29). `BOLT=1` adds
+BOLT, a post-link optimiser (`llvm-bolt` and `merge-fdata`: Ubuntu's
+`bolt-20` package, named by `LLVM_BOLT` and `MERGE_FDATA`). Release
+packages are built with PGO by default (`scripts/package-gateway.sh`;
+`PGO=0` for a quick build that is not a release).
 
 - It runs where the binary will run: the instrumented binary is trained by
   `scripts/build/pgo-train.sh` on that machine, so an aarch64 build trains
@@ -122,32 +161,33 @@ per request on Intel, AMD and Cobalt); `BOLT=1` adds BOLT (`llvm-bolt`,
 
 ## Rules that came from using it
 
-- Every worker builds on the build VM; parallel workers get their own
-  worktree, their own crates, their own build label and lease a rig only to
-  measure (decisions.md, 2026-12-27/28).
+- Every build and gate runs on the build VM; people or agents working in
+  parallel each get their own worktree, their own crates, their own build
+  label, and lease a rig only to measure ([decisions.md](decisions.md),
+  2026-12-27/28).
 - Never stop processes by pattern on the shared machine: a `pgrep -f … |
   xargs kill` once ended another run's jobs on five rigs
-  (engineering-lessons.md §3, item 13).
-- Spot quota: the Quota API answers a fake 429; raise `lowPriorityCores` by
-  support ticket (`az support in-subscription tickets create`), auto-approved
-  within a minute. southeastasia holds 240 Spot vCPUs, and deallocated VMs
-  still count against it.
+  ([engineering-lessons.md](engineering-lessons.md) §3, item 13).
+- Spot quota: the Quota API answers with a spurious 429 error; raise
+  `lowPriorityCores` by support ticket
+  (`az support in-subscription tickets create`), auto-approved within a
+  minute. southeastasia holds 240 Spot vCPUs, and deallocated VMs still
+  count against it.
 - A rig deallocated during its first boot (by rig-idle.sh, before up.sh
   held a lease) came back with empty SSH host keys and an empty
   `/etc/sudoers.d/90-cloud-init-users`: SSH refused, setup failed on
   `sudo`. Repair with run-command (`ssh-keygen -A`, restart ssh, rewrite
-  the sudoers line), then setup.sh again; setup.sh now fails when a
+  the sudoers line), then run setup.sh again; setup.sh now fails when a
   machine's installer fails instead of exiting 0.
 - Rigs are Spot with eviction policy **Deallocate** (since 2026-12-29). With
   Delete, an eviction removed rig 2's client with its disk and setup.
   Azure cannot change the policy of an existing VM, so older rig VMs keep
   Delete until recreated. `RIG=n up.sh` recreates only the missing
   machines; then start the rig and run setup.sh.
-- `rig-lease.sh acquire` hands out a started rig once all three machines
-  answer, not only the proxy. up.sh and setup.sh release the hold they
-  take when they exit; a hold left behind once blocked a rig for 90
-  minutes.
+- up.sh and setup.sh release the hold they take when they exit; a hold left
+  behind once blocked a rig for 90 minutes.
 - profile.sh refuses to run without its binary. A missing binary once made
   it profile whatever build the rig still had.
 - Under zsh, brace a host before `:` in scp/rsync targets (`"${P}:path"`):
-  `$P:w` is a zsh modifier (engineering-lessons.md §3, item 10).
+  `$P:w` is a zsh modifier ([engineering-lessons.md](engineering-lessons.md)
+  §3, item 10).
