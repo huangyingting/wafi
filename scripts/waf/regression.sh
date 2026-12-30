@@ -14,7 +14,7 @@
 #
 #   [WAFI_DATASETS_DIR=<artifacts>] scripts/waf/regression.sh [--fetch]
 #       [--revision REV] [--update] [--bin PATH] [--out DIR] [--threads N]
-#       [--crs DIR]
+#       [--crs DIR] [--totals SPLIT]
 #
 #   WAFI_DATASETS_DIR  wafi-datasets' artifacts directory, holding
 #              02_splits/<split>/<slice>.jsonl.zst and 02_splits/manifest.json
@@ -37,14 +37,23 @@
 #   --out      where the per-request lines and metrics.json go; default
 #              ~/wafi-work/reports/waf-regression/<date>-<commit>
 #   --crs      the CRS directory; default third_party/coreruleset
+#   --totals   instead of the check: one split's detection and
+#              false-positive rates (its attacks_in_scope, benign_hard and
+#              benign_full slices, at the baseline's revision), printed as
+#              a Markdown table of counts and rates. Nothing is compared,
+#              the per-request lines are deleted (no request is kept), and
+#              --out defaults to a temporary directory. For a release's
+#              numbers on locked_holdout (docs/benchmarks/evaluation.md,
+#              "Holdout rule"; .github/workflows/release.yml runs it once
+#              per release); that split needs a clean, committed tree
 #
-# Exit status: 0 within tolerance (or --update), 1 a regression, 2 the data
-# differ from the baseline's, or an error. Never commit the data or the
-# per-request lines.
+# Exit status: 0 within tolerance (or --update, or --totals), 1 a
+# regression, 2 the data differ from the baseline's, or an error. Never
+# commit the data or the per-request lines.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-UPDATE='' BIN='' OUT='' THREADS=$(nproc) CRS=$REPO/third_party/coreruleset FETCH='' REV=''
+UPDATE='' BIN='' OUT='' THREADS=$(nproc) CRS=$REPO/third_party/coreruleset FETCH='' REV='' TOTALS=''
 HF=https://huggingface.co/datasets/huangyingting/wafi-datasets/resolve
 while [ $# -gt 0 ]; do
   case $1 in
@@ -55,6 +64,7 @@ while [ $# -gt 0 ]; do
     --out) OUT=$2; shift 2 ;;
     --threads) THREADS=$2; shift 2 ;;
     --crs) CRS=$2; shift 2 ;;
+    --totals) TOTALS=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -65,10 +75,24 @@ if [ -z "${COMMIT:-}" ]; then
     COMMIT="$COMMIT-dirty"
   fi
 fi
-OUT=${OUT:-$HOME/wafi-work/reports/waf-regression/$(date -u +%Y%m%d-%H%M)-$COMMIT}
-# The slices regression.py measures (its SLICES), as <split>/<slice>.
-SLICES=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import regression
+if [ -n "$TOTALS" ]; then
+  [[ $TOTALS =~ ^[a-z_]+$ ]] || { echo "--totals: not a split name: $TOTALS" >&2; exit 2; }
+  [ -z "$UPDATE" ] || { echo "--totals compares nothing: no --update" >&2; exit 2; }
+  if [ "$TOTALS" = locked_holdout ] && [[ $COMMIT == *-dirty || $COMMIT == unknown ]]; then
+    echo "locked_holdout numbers must name a commit: commit first (tree: $COMMIT)" >&2
+    exit 2
+  fi
+  # Totals only: the per-request lines go to a directory of their own,
+  # removed at the end.
+  [ -n "$OUT" ] || { OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT; }
+  SLICES=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import regression
+print(" ".join(f"{sys.argv[2]}/{s}" for s, _ in regression.TOTAL_SLICES))' "$HERE" "$TOTALS") || exit 2
+else
+  # The slices regression.py measures (its SLICES), as <split>/<slice>.
+  SLICES=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import regression
 print(" ".join(f"{a}/{b}" for a, b, _ in regression.SLICES))' "$HERE") || exit 2
+fi
+OUT=${OUT:-$HOME/wafi-work/reports/waf-regression/$(date -u +%Y%m%d-%H%M)-$COMMIT}
 
 # 0. The data: fetched at the baseline's revision (or --revision), or
 # where WAFI_DATASETS_DIR says.
@@ -92,6 +116,7 @@ print(json.load(open(sys.argv[1]))["dataset"].get("hf_revision") or "")' "$HERE/
   get splits/manifest.json "$DS/02_splits/manifest.json"
   get manifests/latest.lock.json "$DS/manifests/latest.lock.json"
   # The slices whose file is missing or differs from the manifest.
+  # shellcheck disable=SC2086 # one slice a word
   stale=$(python3 -I - "$DS/02_splits" $SLICES <<'PY'
 import hashlib, json, pathlib, sys
 sp = pathlib.Path(sys.argv[1])
@@ -118,9 +143,10 @@ DS=${DS:-${WAFI_DATASETS_DIR:?set WAFI_DATASETS_DIR to the wafi-datasets artifac
 SP=$DS/02_splits
 
 # 1. The slices, checked against the splits' manifest and (unless
-# --update) the data the baseline was measured on.
+# --update or --totals) the data the baseline was measured on.
 BASELINE=$HERE/baseline.json
-[ -n "$UPDATE" ] && BASELINE=none
+[ -n "$UPDATE$TOTALS" ] && BASELINE=none
+# shellcheck disable=SC2086 # one slice a word
 python3 -I - "$SP" "$BASELINE" $SLICES <<'EOF' || exit 2
 import hashlib, json, pathlib, sys
 sp = pathlib.Path(sys.argv[1])
@@ -155,7 +181,18 @@ for s in $SLICES; do
 done
 echo "measured in $(($(date +%s) - start)) s: $OUT" >&2
 
-# 3. The rates, against the baseline.
+# 3. The rates: one split's totals, or against the baseline.
+CRS_VERSION=$(sed -n '1s/^OWASP CRS \(v[^:]*\):.*/\1/p' "$CRS/VERSION" 2>/dev/null || true)
+if [ -n "$TOTALS" ]; then
+  SNAPSHOT=$(python3 -I -c 'import json, sys
+print(json.load(open(sys.argv[1])).get("snapshot_id") or "")' "$DS/manifests/latest.lock.json" 2>/dev/null || true)
+  status=0
+  python3 -I "$HERE/regression.py" totals "$OUT" --split "$TOTALS" --commit "$COMMIT" \
+    ${REV:+--revision "$REV"} ${SNAPSHOT:+--snapshot "$SNAPSHOT"} ${CRS_VERSION:+--crs-version "$CRS_VERSION"} ||
+    status=$?
+  rm -f "$OUT"/*.jsonl
+  exit $status
+fi
 python3 -I "$HERE/regression.py" check "$OUT" --manifest "$SP/manifest.json" \
   --lock "$DS/manifests/latest.lock.json" --commit "$COMMIT" ${REV:+--revision "$REV"} \
-  --crs-version "$(sed -n '1s/^OWASP CRS \(v[^:]*\):.*/\1/p' "$CRS/VERSION" 2>/dev/null)" $UPDATE
+  --crs-version "$CRS_VERSION" $UPDATE

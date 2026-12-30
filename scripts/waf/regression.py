@@ -6,20 +6,27 @@ per-request lines and compares them with scripts/waf/baseline.json.
 
   regression.py check <out dir> --manifest <02_splits/manifest.json>
       [--lock <manifests/latest.lock.json>] [--commit C] [--baseline FILE] [--update]
+  regression.py totals <out dir> --split SPLIT [--commit C] [--snapshot S]
+      [--revision R] [--crs-version V]
 
 <out dir> holds one `<split>__<slice>.jsonl` per slice (the waf_verdicts
-example's lines). Writes <out dir>/metrics.json and prints a table.
+example's lines). `check` writes <out dir>/metrics.json and prints a
+table. `totals` prints one split's rates as a Markdown table (counts and
+rates only, no request, no source) and writes nothing: a release's numbers
+on locked_holdout (regression.sh --totals).
 
 Exit status: 0 every gated metric is within tolerance of the baseline (or
---update rewrote the baseline), 1 a regression, 2 the data or the files
-differ from what the baseline was measured on (or another error).
+--update rewrote the baseline; `totals`: the table was printed), 1 a
+regression, 2 the data or the files differ from what the baseline was
+measured on (or another error).
 
-Stdlib only. Validation and evaluation splits only: never locked_holdout.
-A record carries the split the dataset assigns it (`eval_split`), and a
-slice can mix them: api_security/cves_api_security holds 944
-`locked_holdout` records beside its 681 `eval_temporal` ones, so the check
-reads cves_api_security_temporal (those 681) instead, and refuses (exit 2)
-any line whose `eval_split` is `locked_holdout`.
+Stdlib only. `check` reads validation and evaluation splits only, never
+locked_holdout. A record carries the split the dataset assigns it
+(`eval_split`), and a slice can mix them: api_security/cves_api_security
+holds 944 `locked_holdout` records beside its 681 `eval_temporal` ones, so
+`check` reads cves_api_security_temporal (those 681) instead, and refuses
+(exit 2) any line whose `eval_split` is `locked_holdout`. `totals` is the
+one reader of locked_holdout: a release's numbers, totals only.
 """
 
 import argparse
@@ -40,6 +47,13 @@ SLICES = (
     # Not cves_api_security: 944 of its records are locked_holdout.
     ("api_security", "cves_api_security_temporal", "tpr"),
 )
+# The slices of a split's totals (regression.sh --totals): the headline
+# detection and false-positive rates, as `check` measures them on val.
+TOTAL_SLICES = (
+    ("attacks_in_scope", "tpr"),
+    ("benign_hard", "fpr"),
+    ("benign_full", "fpr"),
+)
 # Default tolerances, used when the baseline sets none: in percentage
 # points by kind, and a change of at most `min_requests` requests always
 # passes (on a slice of 186 requests one request is 0.5 points).
@@ -50,15 +64,16 @@ def rate(rows):
     return round(100.0 * sum(1 for r in rows if r["refused"]) / len(rows), 3) if rows else None
 
 
-def measure(out):
-    """Gated metrics (headline rates) and per-source rates (informational)."""
+def measure(out, slices=SLICES, holdout=False):
+    """Gated metrics (headline rates) and per-source rates (informational).
+    `holdout`: the slices are a release's locked_holdout totals (`totals`)."""
     gated, info, dropped = {}, {}, {}
-    for split, slc, kind in SLICES:
+    for split, slc, kind in slices:
         path = out / f"{split}__{slc}.jsonl"
         rows = [json.loads(line) for line in path.open()]
         name = f"{split}/{slc}"
         held = sum(1 for r in rows if r.get("eval_split") == "locked_holdout")
-        if held:
+        if held and not (holdout and split == "locked_holdout"):
             raise ValueError(f"{name}: {held} locked_holdout records; the check never reads them")
         if any("eval_split" not in r for r in rows):
             raise ValueError(f"{name}: lines without eval_split (an older waf_verdicts)")
@@ -203,6 +218,23 @@ def report(gated, base, info):
     return status
 
 
+def totals(args):
+    """One split's rates, counts only: no request, no source."""
+    gated, _, _ = measure(pathlib.Path(args.out), [(args.split, slc, kind) for slc, kind in TOTAL_SLICES],
+                          holdout=True)
+    about = ", ".join(f"{k} {v}" for k, v in (("commit", args.commit), ("CRS", args.crs_version),
+                                               ("dataset snapshot", args.snapshot),
+                                               ("revision", args.revision)) if v)
+    print(f"Detection on wafi-datasets' `{args.split}` split ({about}): the gateway's default WAF "
+          "(the CRS and the semantic rules, blocking). TPR: share of attacks refused; FPR: share "
+          "of legitimate requests refused.\n")
+    print("| metric | requests | refused | rate % |")
+    print("| --- | ---: | ---: | ---: |")
+    for key, m in gated.items():
+        print(f"| {key} | {m['n']} | {m['refused']} | {m['rate']:.3f} |")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -215,9 +247,16 @@ def main():
     c.add_argument("--crs-version", default="unknown")
     c.add_argument("--baseline", default=str(pathlib.Path(__file__).resolve().parent / "baseline.json"))
     c.add_argument("--update", action="store_true")
+    t = sub.add_parser("totals")
+    t.add_argument("out")
+    t.add_argument("--split", required=True)
+    t.add_argument("--commit")
+    t.add_argument("--snapshot")
+    t.add_argument("--revision")
+    t.add_argument("--crs-version")
     args = ap.parse_args()
     try:
-        return check(args)
+        return totals(args) if args.cmd == "totals" else check(args)
     except Exception as e:  # an error is not a regression: exit 2, not 1
         print(f"regression.py: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
