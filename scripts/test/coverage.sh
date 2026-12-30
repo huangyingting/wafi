@@ -11,7 +11,8 @@
 # (scripts/test/redis-servers.sh), git (the CRS checkout), and the test
 # data in WAFI_TEST_DATA (scripts/test/testdata/fetch.sh).
 # With --vm it copies the tree to the build VM (as scripts/dev/vm-cargo.sh
-# does: /mnt/build/src-<name>), runs itself there and copies the report back.
+# does: /mnt/build/src-<name>), runs itself there and copies the report back;
+# BUILD_VM_N (default 1) names the VM (scripts/dev/vm-select.sh).
 #
 # Extra arguments go to `cargo llvm-cov test`, e.g. `-p wafi-auth -p wafi-llm`
 # for a few crates (the default is --workspace).
@@ -53,19 +54,18 @@ OUT=${COVERAGE_OUT:-$HOME/wafi-work/reports/coverage/$DATE}
 
 if [ "${1:-}" = --vm ]; then
   shift
-  VM=${BUILD_VM:-azureuser@10.0.0.5}
+  source "$ROOT/scripts/dev/vm-select.sh"
   NAME=$(basename "$ROOT"); NAME=${NAME#wt-}; [ "$ROOT" = "$HOME/Fleet" ] && NAME=main
-  STATE=${WAFI_CI_STATE:-$HOME/wafi-work/ci}
-  mkdir -p "$STATE/active"; touch "$STATE/active/coverage-$NAME.$$"
-  trap 'rm -f "$STATE/active/coverage-$NAME.$$"; date +%s > "$STATE/last-active"' EXIT
-  # A gate slot and the tree's lock, as scripts/dev/vm.sh takes them.
+  touch "$VM_STATE/active/coverage-$NAME.$$"
+  trap 'rm -f "$VM_STATE/active/coverage-$NAME.$$"; date +%s > "$VM_STATE/last-active"' EXIT
+  # A gate slot of the VM and the tree's lock, as scripts/dev/vm.sh takes them.
   while :; do
     for i in $(seq 1 "${VM_SLOTS:-2}"); do
-      exec {slot}>"$STATE/vm-slot.$i"; flock -n "$slot" && break 2; exec {slot}>&-
+      exec {slot}>"$VM_STATE/vm-slot.$i"; flock -n "$slot" && break 2; exec {slot}>&-
     done
     sleep 20
   done
-  exec {tree_lock}>"$STATE/vm-tree-$NAME.lock"; flock "$tree_lock"
+  exec {tree_lock}>"$VM_STATE/vm-tree-$NAME.lock"; flock "$tree_lock"
   "$ROOT/scripts/dev/vm-ensure.sh" || exit 1
   rsync -a --delete --exclude /target --exclude /tools/compare/target --exclude /fuzz/target \
     "$ROOT"/ "$VM:/mnt/build/src-$NAME/"

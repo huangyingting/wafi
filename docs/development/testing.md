@@ -123,15 +123,18 @@ counts against the baseline). Both start on every push to `main` and
 `security/review`, on pull requests, and by hand. The test data and build
 artefacts are cached between runs.
 
-**On the build VM** (48 cores, started on demand, [build-and-rigs.md](build-and-rigs.md)):
+**On a build VM** (48 cores, started on demand; there are two,
+[build-and-rigs.md](build-and-rigs.md#choosing-a-vm)):
 
 ```bash
-scripts/dev/vm.sh <label> <worktree>                  # every step
+scripts/dev/vm.sh <label> <worktree>                  # every step, on VM 1
 scripts/dev/vm.sh <label> <worktree> test clippy fmt  # some steps
+scripts/dev/vm.sh --vm 2 <label> <worktree>           # on VM 2 (--vm any: the first free slot)
 ```
 
 `<label>` keeps a source and target directory per worktree on the VM;
-results come back to `~/wafi-work/verify/build-sea/<label>/`. Use it before
+results come back to `~/wafi-work/verify/<VM name>/<label>/` (`build-sea`
+or `build-sea-2`). Use it before
 pushing: it is faster than CI and shows failures before anyone else sees
 them.
 
@@ -142,7 +145,7 @@ flowchart LR
         direction LR
         test["test"] --> suites["suites"] --> crs["crs"] --> e2e["e2e"] --> clippy["clippy"] --> fmt["fmt"]
     end
-    vm -- "report.txt and logs" --> verify["~/wafi-work/verify/build-sea/label/"]
+    vm -- "report.txt and logs" --> verify["~/wafi-work/verify/VM name/label/"]
     push["git push"] --> gh["GitHub Actions: the same steps"]
 ```
 
@@ -198,7 +201,7 @@ since a configuration change the same day.
 ## Coverage
 
 ```bash
-scripts/test/coverage.sh --vm      # line coverage of the workspace on the build VM, about 20 minutes
+scripts/test/coverage.sh --vm      # line coverage of the workspace on the build VM (BUILD_VM_N), about 20 minutes
 scripts/test/coverage-gaps.py <report>        # files ranked by exposure x uncovered lines
 scripts/test/coverage-gaps.py --fn <file>     # uncovered lines per function
 ```
