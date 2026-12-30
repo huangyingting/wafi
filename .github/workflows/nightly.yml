@@ -134,7 +134,9 @@ jobs:
       - name: Cache the conformance suites
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/wafi-testdata
+          path: |
+            /home/runner/wafi-testdata
+            !/home/runner/wafi-testdata/guard-model
           key: compare-testdata-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
       - name: JSON-Schema-Test-Suite, the CRS tests (YAML), zstd's files
         run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh jsts crs_tests zstd
@@ -156,25 +158,15 @@ jobs:
             [ -s "$f" ] || curl -sSfL --retry 3 "https://download.db-ip.com/free/dbip-$db-lite-$MONTH.mmdb.gz" | gunzip >"$f"
           done
       # The guard model's files at the revision the gateway pins, each
-      # checked against its digest in injection_model.rs.
+      # checked against its digest in injection_model.rs (fetch.sh
+      # guard_model; the same cache as ci.yml's).
       - name: Cache the guard model
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/wafi-model
+          path: /home/runner/wafi-testdata/guard-model
           key: guard-model-${{ hashFiles('crates/wafi-llm/src/guard/injection_model.rs') }}
       - name: The guard model
-        run: |
-          src=crates/wafi-llm/src/guard/injection_model.rs
-          repo=$(sed -n 's/^pub const DEFAULT_REPO: &str = "\(.*\)";/\1/p' "$src")
-          rev=$(sed -n 's/^pub const DEFAULT_REVISION: &str = "\(.*\)";/\1/p' "$src")
-          mkdir -p ~/wafi-model
-          sed -n '/^pub const DEFAULT_FILES/,/^];/p' "$src" | grep -o '"[^"]*"' | tr -d '"' | paste - - |
-            while read -r name sum; do
-              f=~/wafi-model/$name
-              echo "$sum  $f" | sha256sum -c --quiet - 2>/dev/null && continue
-              curl -sSfL --retry 3 -o "$f" "https://huggingface.co/$repo/resolve/$rev/$name"
-              echo "$sum  $f" | sha256sum -c -
-            done
+        run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh guard_model
       - name: Differential tests, twenty times the inputs, the date as seed
         working-directory: tools/compare
         run: |
@@ -183,7 +175,7 @@ jobs:
           export WAFI_TEST_STRICT=1 WAFI_TEST_DATA=$D \
             WAFI_TEST_JSON_SCHEMA=$D/json-schema-test-suite/validation \
             WAFI_TEST_YAML_CORPUS=$D/crs-tests WAFI_TEST_MMDB=$HOME/wafi-mmdb \
-            WAFI_TEST_GUARD_MODEL=$HOME/wafi-model \
+            WAFI_TEST_GUARD_MODEL=$D/guard-model \
             COMPARE_SCALE=20 COMPARE_SEED=$SEED
           echo "COMPARE_SEED=$COMPARE_SEED COMPARE_SCALE=20 (rerun a failure with them)" | tee -a "$GITHUB_STEP_SUMMARY"
           cargo test --profile compare --no-fail-fast

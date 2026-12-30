@@ -310,9 +310,8 @@ How `daily.sh` runs:
   one edits; `DAILY_REF` names another commit or branch (a local branch
   needs no push). The scripts it runs on the VM come from that tree.
 - **The VM.** It starts the build VM with `vm-ensure.sh`, runs the shared
-  provisioning (`scripts/dev/build-vm-provision.sh`, when the tree has it)
-  and `scripts/dev/vm-tools.sh` (valgrind, the nightly toolchain,
-  cargo-fuzz), copies what is missing of the guard model (the
+  provisioning (`scripts/dev/build-vm-provision.sh`: among the rest
+  valgrind, the nightly toolchain, cargo-fuzz), copies what is missing of the guard model (the
   prompt-injection classifier's files, from
   `~/models/deberta-v3-base-prompt-injection-v2` on the development
   machine to the VM's `~/persist/testdata/guard-model`, where the gate

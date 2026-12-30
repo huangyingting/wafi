@@ -10,7 +10,7 @@
 #    worktree, ~/wafi-work/wt-daily; the scripts it runs come from there.
 # 2. Starts the build VM (vm-ensure.sh), copies the tree to
 #    /mnt/build/src-daily (build directories /mnt/build/target-daily-*),
-#    provisions what is missing (build-vm-provision.sh, vm-tools.sh) and
+#    provisions what is missing (build-vm-provision.sh) and
 #    copies the guard model to the test data.
 # 3. Runs scripts/dev/daily-vm.sh there: fuzzing, tools/compare's
 #    differential tests, the callgrind instruction counts and the WAF
@@ -74,12 +74,9 @@ for d in target tools/compare/target fuzz/{target,corpus,artifacts,logs} \
 done
 rsync -a --delete "${x[@]}" "$TREE"/ "$VM:/mnt/build/src-daily/" || fail "copying the tree failed"
 # What the VM lacks: the shared provisioning (one at a time, as the gates
-# run it), then the daily run's own tools.
-ssh -n "$VM" 'cd /mnt/build/src-daily && if [ -x scripts/dev/build-vm-provision.sh ]; then
-  ( flock 9; scripts/dev/build-vm-provision.sh ) 9>~/persist/.provision.lock; fi' >>"$REPORT/logs/vm.log" 2>&1 ||
-  fail "provisioning the VM failed (logs/vm.log)"
-ssh "$VM" bash -s <"$TREE/scripts/dev/vm-tools.sh" >>"$REPORT/logs/vm.log" 2>&1 ||
-  fail "installing the VM's tools failed (logs/vm.log)"
+# run it).
+ssh -n "$VM" 'cd /mnt/build/src-daily && ( flock 9; scripts/dev/build-vm-provision.sh ) 9>~/persist/.provision.lock' \
+  >>"$REPORT/logs/vm.log" 2>&1 || fail "provisioning the VM failed (logs/vm.log)"
 echo "tools: $(tail -1 "$REPORT/logs/vm.log")" >>"$SUMMARY"
 # The guard model, in the test data where the gate reads it too (kept on
 # the OS disk, and in /mnt's copy).

@@ -42,10 +42,10 @@ ssh -n azureuser@$IP 'set -e
   command -v cargo-llvm-cov >/dev/null || cargo install --locked -q cargo-llvm-cov
   sudo install -d -o azureuser -g azureuser /mnt/build
   cargo --version'
-ssh azureuser@$IP bash -s <"$(dirname "$0")/vm-tools.sh"
 ssh -n azureuser@$IP "mkdir -p ~/persist/testdata/guard-model"
-# What the gate needs besides (Redis, Node.js, Go, Chrome, Docker, ...):
-# build-vm-provision.sh, which gates.sh also runs to catch up.
+# What the gate and the daily run need besides (Redis, Node.js, Go, Chrome,
+# Docker, nightly, cargo-fuzz, ...): build-vm-provision.sh, which gates.sh
+# and daily.sh also run to catch up.
 rsync -a "$(dirname "$0")/build-vm-provision.sh" azureuser@$IP:persist/
 ssh -n azureuser@$IP persist/build-vm-provision.sh
 rsync -a ~/wafi-work/testdata/ azureuser@$IP:persist/testdata/
