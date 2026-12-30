@@ -375,6 +375,8 @@ pub struct Facts<'a> {
     pub method: &'a str,
     /// Normalized with [`normalize_path`].
     pub path: &'a str,
+    /// How the request's site compares paths: `path` conditions so.
+    pub path_case: crate::paths::PathCase,
     pub query: &'a str,
     pub headers: &'a HeaderMap,
     pub ja4: Option<&'a str>,
@@ -583,7 +585,11 @@ impl Matcher {
                     HostPattern::Exact(h) => f.host == h,
                     HostPattern::Suffix(s) => f.host.ends_with(s.as_str()),
                 }))
-            && (self.path.is_empty() || self.path.iter().any(|p| f.path.starts_with(p.as_str())))
+            && (self.path.is_empty()
+                || self
+                    .path
+                    .iter()
+                    .any(|p| f.path_case.starts_with(f.path, p.as_str())))
             && self.path_regex.as_ref().is_none_or(|r| r.is_match(f.path))
             && (self.method.is_empty()
                 || self.method.iter().any(|m| m.eq_ignore_ascii_case(f.method)))
@@ -644,7 +650,14 @@ impl Rule {
             match part {
                 LimitPart::Ip => key.push_str(&super::ipset::client_key(f.ip).to_string()),
                 LimitPart::Host => key.push_str(f.host),
-                LimitPart::Path => key.push_str(f.path),
+                // One counter for the spellings the site's upstreams serve
+                // as one path.
+                LimitPart::Path => match f.path_case {
+                    crate::paths::PathCase::Sensitive => key.push_str(f.path),
+                    crate::paths::PathCase::Insensitive => {
+                        key.push_str(&f.path.to_ascii_lowercase())
+                    }
+                },
                 LimitPart::Method => key.push_str(f.method),
                 LimitPart::Country => key.push_str(f.geo.country.as_deref().unwrap_or("-")),
                 LimitPart::Asn => key.push_str(&f.geo.asn.unwrap_or(0).to_string()),
@@ -1762,6 +1775,7 @@ mod tests {
             host: "app.example.com",
             method: "GET",
             path,
+            path_case: Default::default(),
             query: "",
             headers,
             ja4: None,
@@ -1841,6 +1855,12 @@ mod tests {
                 .matches(&facts("198.51.100.1", "/public", &h, &geo), &[])
                 .await
         );
+        // Another case is another path, unless the site's upstreams ignore
+        // case (`path_case`).
+        let mut cased = facts("198.51.100.1", "/ADMIN/users", &h, &geo);
+        assert!(!rule(0).matches(&cased, &[]).await);
+        cased.path_case = crate::paths::PathCase::Insensitive;
+        assert!(rule(0).matches(&cased, &[]).await);
         let mut ua = HeaderMap::new();
         ua.insert("user-agent", "Mozilla/5.0 Nikto/2.5".parse().unwrap());
         assert!(
@@ -1892,6 +1912,11 @@ mod tests {
             name = "login"
             action = "rate_limit"
             limit = {{ requests = 5, window_secs = 60, by = ["ip", "header:x-tenant"] }}
+
+            [[rules]]
+            name = "paths"
+            action = "rate_limit"
+            limit = {{ requests = 5, window_secs = 60, by = ["path"] }}
             "#,
             db.display()
         ))
@@ -1916,6 +1941,12 @@ mod tests {
             policy.rules[1].limit_key(&facts("192.0.2.1", "/", &tenant, &other)),
             "login|192.0.2.1|acme"
         );
+        // Spellings of one path share a counter where the site's upstreams
+        // ignore case.
+        let mut cased = facts("192.0.2.1", "/Login", &h, &other);
+        assert_eq!(policy.rules[2].limit_key(&cased), "paths|/Login");
+        cased.path_case = crate::paths::PathCase::Insensitive;
+        assert_eq!(policy.rules[2].limit_key(&cased), "paths|/login");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

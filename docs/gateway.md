@@ -373,6 +373,7 @@ max_body_bytes = 10485760     # how it is protected: the security policy's [site
 
 compress = true               # zstd/br/gzip for clients that accept it (off by default)
 health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails = 2, passes = 2 }
+# path_case = "insensitive"   # the upstreams ignore case (IIS); default "sensitive"
 
   [[sites.routes]]             # longest path prefix wins
   path = "/api/"
@@ -426,7 +427,22 @@ the paths below (`/api` takes `/api` and `/api/x`, not `/apix`). Paths are
 compared normalized, as upstreams get them: percent-decoded once (`%2f` is a
 slash, `%2e%2e` a `..`), `.` and `..` segments, empty segments (`//`) and
 `;` parameters (`..;`) resolved, backslashes as slashes; overlong UTF-8 is
-not decoded. Prefixes are compared as written (`/API/` is not `/api/`).
+not decoded. Prefixes are compared as the site's upstreams compare paths:
+`path_case = "sensitive"` (the default, as nginx, Apache and most servers):
+as written, `/API/` is not `/api/`; `path_case = "insensitive"` (IIS, some
+Windows and Java servers, which serve `/Admin/x` as `/admin/x`): without
+regard to ASCII case, so `/Admin/x`, `/ADMIN/x` and `/%41dmin/x` are the
+`/admin/` route's, with its protection and upstream, and `strip_prefix`
+takes off the length matched. Set it on every site whose upstreams ignore
+case: otherwise `/Admin/x` is the site's path, under the site's protection,
+while the upstream serves `/admin/x`. Routes differing only in case are
+refused there. The site's `rewrites` and `redirects` (`path`) and the
+security policy's `path` conditions (`[[rules]]`, virtual patches,
+`by = ["path"]` rate-limit counters, behaviour detectors) compare paths the
+same way for the site's requests; regular expressions (`regex`,
+`path_regex`) are as written (start one with `(?i)`). Lists of paths
+exempt from authentication (`forward_auth.exclude_paths`, `auth`'s) stay
+as written: another case is authenticated.
 
 Each route is served by its `kind`: `proxy` (its `upstreams`), `static`
 (its `root`), or a module's (`llm`: the LLM API, in wafi-gateway only;
@@ -1417,10 +1433,11 @@ dropping `;` path parameters, so `/public/..;/admin` and `/admin;x` match a
 rule for `/admin`, as Tomcat, Jetty and Spring route them),
 `path_regex`, `method`, `user_agent`, `headers = { name = "regex" }`,
 `query`, `ja4`, `verified_bot`, `claimed_bot`, `bot`, `dnsbl`. All given
-conditions must hold; lists match any entry; `unless` excludes. Paths and
-regexes are case-sensitive: start a regex with `(?i)` when the upstream
-treats paths case-insensitively (IIS, Windows), or `/ADMIN` gets past a
-rule for `/admin`. Actions:
+conditions must hold; lists match any entry; `unless` excludes. `path`
+compares case as the request's site does (`path_case` in gateway.toml:
+on a site whose upstreams ignore case, `/ADMIN` matches a rule for
+`/admin`); regexes are as written: start one with `(?i)` for any case.
+Actions:
 `allow` (skips remaining rules, the per-IP budget and the WAF), `block`
 (`status`), `log`, `rate_limit` (`limit.by`: ip, host, path, method, country,
 asn, ja4, `header:<name>`), `ban` (`ban_secs`), `challenge`. `dry_run = true`

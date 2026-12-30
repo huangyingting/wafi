@@ -19,6 +19,7 @@ use crate::ext::{
     AuthOutcome, Category, ErrorInfo, Gateway, PRINCIPAL_HEADER, PRINCIPAL_NAME_HEADER,
     SiteHandler, render_error,
 };
+use crate::paths::PathCase;
 use crate::reqlog::RequestRecord;
 use crate::scope::ScopeKey;
 use crate::security::audit::SecurityEvent;
@@ -449,6 +450,9 @@ where
     let site_name = site
         .as_ref()
         .map_or_else(|| "default".to_string(), |s| s.name.clone());
+    let path_case = site
+        .as_ref()
+        .map_or_else(PathCase::default, |s| s.path_case);
     let ja4 = ctx.ja4.clone();
     if let Some(site) = site {
         req.extensions_mut().insert(site);
@@ -480,6 +484,7 @@ where
         observe,
         &method,
         &path,
+        path_case,
         response.status().as_u16(),
         resp_ct.as_deref(),
     );
@@ -716,6 +721,9 @@ async fn guarded_direct_slow(
     let site_name = site
         .as_ref()
         .map_or_else(|| "default".to_string(), |s| s.name.clone());
+    let path_case = site
+        .as_ref()
+        .map_or_else(PathCase::default, |s| s.path_case);
     let ja4 = ctx.ja4.clone();
     let method = req.method().clone();
     let path = normalize_path(req.uri().path());
@@ -739,6 +747,7 @@ async fn guarded_direct_slow(
         observe,
         &method,
         &path,
+        path_case,
         response.status().as_u16(),
         resp_ct.as_deref(),
     );
@@ -818,6 +827,7 @@ fn record_post_response(
     observe: bool,
     method: &wafi_http_types::Method,
     path: &str,
+    path_case: PathCase,
     status: u16,
     response_content_type: Option<&str>,
 ) {
@@ -925,11 +935,19 @@ fn record_post_response(
             }
         }
     }
-    if observe && app.security.observes(method.as_str(), path, status) {
+    if observe
+        && app
+            .security
+            .observes(method.as_str(), path, path_case, status)
+    {
         let security = app.security.clone();
         let method = method.clone();
         let path = path.to_string();
-        tokio::spawn(async move { security.observe(ip, method.as_str(), &path, status).await });
+        tokio::spawn(async move {
+            security
+                .observe(ip, method.as_str(), &path, path_case, status)
+                .await
+        });
     }
 }
 
@@ -1141,6 +1159,9 @@ async fn guarded_inner(
                 host: &ctx.host,
                 method: req.method().as_str(),
                 path: &path,
+                path_case: site
+                    .as_ref()
+                    .map_or_else(PathCase::default, |s| s.path_case),
                 query: req.uri().query().unwrap_or(""),
                 headers: req.headers(),
                 ja4: ctx.ja4.as_deref(),

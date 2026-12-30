@@ -13,6 +13,7 @@ use wafi_http_types::{Request, StatusCode, header};
 
 use crate::config::{Config, SiteKind};
 use crate::ext::Gateway;
+use crate::paths::PathCase;
 use crate::scope::ScopeKey;
 
 /// Serializes rare circuit-breaker ejection checks (`max_ejection_percent`)
@@ -370,6 +371,8 @@ pub struct ProxyRoute {
     pub has_upstream_bulkhead: bool,
     /// The route's header changes (after the site's).
     pub headers: crate::site_rules::Headers,
+    /// How its site compares paths: its prefix too.
+    pub path_case: PathCase,
 }
 
 #[inline]
@@ -391,17 +394,15 @@ fn has_path_ambiguity(path: &str) -> bool {
 }
 
 #[inline]
-fn route_matches_prefix(norm_path: &str, prefix: &str) -> bool {
+fn route_matches_prefix(norm_path: &str, prefix: &str, case: PathCase) -> bool {
     if prefix == "/" {
         return norm_path.starts_with('/');
     }
     if prefix.ends_with('/') {
-        norm_path.starts_with(prefix)
+        case.starts_with(norm_path, prefix)
     } else {
-        norm_path == prefix
-            || norm_path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
+        case.strip_prefix(norm_path, prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 }
 
@@ -453,11 +454,12 @@ impl ProxyRoute {
             Some(q) => (&path_and_query[..q], Some(&path_and_query[q..])),
             None => (path_and_query, None),
         };
-        let raw_matches = !prefix.is_empty() && route_matches_prefix(raw_path, prefix);
+        let case = self.path_case;
+        let raw_matches = !prefix.is_empty() && route_matches_prefix(raw_path, prefix, case);
         let must_normalize =
             has_path_ambiguity(raw_path) || (self.strip && !prefix.is_empty() && !raw_matches);
         if !must_normalize {
-            return match path_and_query.strip_prefix(prefix) {
+            return match case.strip_prefix(path_and_query, prefix) {
                 Some(rest) if self.strip && !prefix.is_empty() => {
                     let rest = if rest.starts_with('/') {
                         Cow::Borrowed(rest)
@@ -471,7 +473,7 @@ impl ProxyRoute {
             };
         }
         let norm = encode_uri_path_bytes(&crate::security::policy::normalize_path(raw_path));
-        if self.strip && !prefix.is_empty() && route_matches_prefix(&norm, prefix) {
+        if self.strip && !prefix.is_empty() && route_matches_prefix(&norm, prefix, case) {
             let stripped = &norm[prefix.len()..];
             let mut target = if stripped.starts_with('/') {
                 stripped.to_string()
@@ -594,6 +596,9 @@ pub struct Site {
     pub forward_client_cert: bool,
     /// Proof of origin on upstream requests (`origin_auth`).
     pub origin_auth: Option<Arc<crate::origin::OriginAuth>>,
+    /// How its upstreams compare paths (`path_case`): its routes, rules and
+    /// the policy's path conditions compare them so.
+    pub path_case: PathCase,
 }
 
 impl Site {
@@ -628,7 +633,7 @@ impl Site {
         RouteMatch(
             self.routes
                 .iter()
-                .position(|r| route_matches_prefix(&norm, &r.prefix)),
+                .position(|r| route_matches_prefix(&norm, &r.prefix, self.path_case)),
         )
     }
 
@@ -884,6 +889,7 @@ impl Sites {
                         Some(r) => crate::site_rules::Headers::new(&r.headers)?,
                         None => crate::site_rules::Headers::default(),
                     },
+                    path_case: site.path_case,
                 })
             };
             let mut routes: Vec<ProxyRoute> = Vec::new();
@@ -956,10 +962,12 @@ impl Sites {
                     &site.redirects,
                     &site.headers,
                     site.cors.as_ref(),
+                    site.path_case,
                 )?,
                 cache,
                 client_certs: site.client_certs,
                 forward_client_cert: site.forward_client_cert,
+                path_case: site.path_case,
             });
             if site.hosts.is_empty() {
                 default = Some(runtime.clone());
@@ -1751,6 +1759,69 @@ mod tests {
         assert_eq!(u.consecutive_5xx(), 0);
         assert_eq!(u.consecutive_failures(), 1);
         assert!(!u.is_circuit_open());
+    }
+
+    #[test]
+    fn path_case_insensitive_sites_route_every_case() {
+        let site = |path_case| {
+            let mut cfg = Config::default();
+            cfg.sites.push(SiteConfig {
+                name: "app".into(),
+                hosts: vec!["app.example.com".into()],
+                kind: SiteKind::proxy(),
+                upstreams: vec!["http://root".into()],
+                path_case,
+                routes: vec![
+                    SiteRoute {
+                        path: "/admin/".into(),
+                        upstreams: vec!["http://admin".into()],
+                        strip_prefix: true,
+                        ..SiteRoute::default()
+                    },
+                    SiteRoute {
+                        path: "/api".into(),
+                        upstreams: vec!["http://api".into()],
+                        strip_prefix: true,
+                        ..SiteRoute::default()
+                    },
+                ],
+                ..SiteConfig::default()
+            });
+            Sites::from_config(&cfg)
+                .unwrap()
+                .find(Some("app.example.com"))
+                .unwrap()
+        };
+        let (sensitive, insensitive) = (site(PathCase::Sensitive), site(PathCase::Insensitive));
+        for (path, route, target) in [
+            ("/Admin/x?q=1", "/admin/", "/x?q=1"),
+            ("/ADMIN/x", "/admin/", "/x"),
+            ("/aDmIn/x", "/admin/", "/x"),
+            ("/%41dmin/x", "/admin/", "/x"),
+            ("/%2541dmin/x", "/", "/%2541dmin/x"),
+            ("/x/../ADMIN/x", "/admin/", "/x"),
+            ("/ADMIN;a=1/x", "/admin/", "/x"),
+            ("/API", "/api", "/"),
+            ("/Api/users", "/api", "/users"),
+            ("/APIx", "/", "/APIx"),
+        ] {
+            let r = insensitive.route(path).unwrap();
+            assert_eq!(r.prefix, route, "{path}");
+            assert_eq!(insensitive.scope_of(insensitive.resolve(path)), &r.scope);
+            let (got, stripped) = r.upstream_target(path);
+            if route != "/" {
+                assert_eq!(got, target, "{path}");
+                assert_eq!(stripped, Some(route.trim_end_matches('/')), "{path}");
+            }
+            // Where the upstreams compare case, another case is another path.
+            if path.bytes().any(|b| b.is_ascii_uppercase()) && !path.contains("%41") {
+                assert_eq!(sensitive.route(path).unwrap().prefix, "/", "{path}");
+                assert_eq!(
+                    sensitive.scope_of(sensitive.resolve(path)),
+                    &ScopeKey::site("app")
+                );
+            }
+        }
     }
 
     #[test]

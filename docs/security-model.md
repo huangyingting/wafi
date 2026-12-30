@@ -176,21 +176,30 @@ while the router matched prefixes with its own `..`/`;`/encoding handling,
 and the WAF's per-site tuning was chosen by the Host header: every
 difference between the two was a way to reach a route under another
 route's protection (`/public/..;/admin`, `/%2e%2e/`, `//admin`). Now there
-is one answer. `crates/wafi-gateway/tests/scopes.rs` sends 32 path
+is one answer. `crates/wafi-gateway/tests/scopes.rs` sends 41 path
 spellings (trailing slashes and prefix boundaries, case, `//` and `.`/`..`
 segments, `%2e%2e`, `%2f`, backslashes, `..;` and `..%3b`, `;` parameters,
-overlong UTF-8 and double encoding) and asserts that the scope the
-request carries is the route whose upstream answers. Exclusions
+overlong UTF-8 and double encoding) to sites of both `path_case`s and
+asserts that the scope the request carries is the route whose upstream
+answers. Exclusions
 accordingly have no `path`; they are attached to the route that serves
 the paths.
 
-Route prefixes are compared as written, so `/Admin/` is not the route
-`/admin/`: it lands on the site's own scope and its protection. An
-upstream that treats paths case-insensitively (IIS, some Windows and Java
-servers) then serves it as `/admin/` under the site's protection, not the
-route's. For such upstreams, put the protection a path needs on the site
-(or the floor), or refuse other spellings with a `[[rules]]` `path_regex`
-starting with `(?i)`.
+Route prefixes are compared as the site's upstreams compare paths
+(`path_case` on the site in gateway.toml). By default (`"sensitive"`, as
+nginx) `/Admin/` is not the route `/admin/` but the site's path. An
+upstream that ignores case (IIS, some Windows and Java servers) would
+serve it as `/admin/` under the site's protection, not the route's: such
+sites set `path_case = "insensitive"`, and every ASCII case of a route's
+prefix (`/Admin/x`, `/ADMIN/x`, `/%41dmin/x`) is that route, its scope and
+its upstream; routes differing only in case are refused. The site's
+rewrites and redirects and the policy's `path` conditions (rules, virtual
+patches, rate-limit counters by path, behaviour detectors) fold case for
+its requests too; regular expressions stay as written. Lists that exempt
+paths from authentication stay case-sensitive, which can only ask for
+more. `tests/scopes.rs` checks every spelling against a route's WAF
+profile, a route's exclusion, the site's API contract and a route's LLM
+guard, on both kinds of site.
 
 **The floor.** `[floor]` sets what every scope keeps whatever its
 attachments say. By default it only keeps the body-error rules

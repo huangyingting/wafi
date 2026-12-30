@@ -47,7 +47,15 @@ Companion documents:
      never match the path again (#175). `wafi-gateway/tests/scopes.rs`
      asserts the scope equals the serving route for `..;`, `%2e%2e`, `%2f`,
      case, trailing slash, `//`, `/./`, `;params`, overlong UTF-8 and prefix
-     boundaries.
+     boundaries, and that a route's WAF profile, exclusion, API contract and
+     LLM guard hold for every spelling the route serves.
+   - Compare a request path with a site's configured paths through the
+     site's `PathCase` (`wafi-core/src/paths.rs`, `path_case` in
+     gateway.toml): where upstreams ignore case, a comparison that does not
+     fold case lets `/Admin/` reach `/admin/` under weaker protection (route
+     prefixes, rewrites/redirects, policy `path` conditions, rate-limit keys
+     by path, behaviour detectors). Allow-lists that exempt paths from
+     protection stay exact: their misses only ask for more.
    - Match media types by prefix/essence case-insensitively everywhere
      (`media_type_essence`), never exact string equality on `Content-Type`
      (`engineering-lessons.md` §1.4).

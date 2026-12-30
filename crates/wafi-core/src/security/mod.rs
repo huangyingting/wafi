@@ -49,6 +49,7 @@ use self::policy::{Action, Facts, Policy, PolicyFile};
 use self::state::State;
 use crate::config::Config;
 use crate::metrics::Metrics;
+use crate::paths::PathCase;
 use crate::waf::Waf;
 
 /// What the edge learned about a request, available to later stages as a
@@ -1709,17 +1710,17 @@ impl Security {
 
     /// Whether a response to this request counts for a behaviour detector
     /// (checked before spending anything on it).
-    pub fn observes(&self, method: &str, path: &str, status: u16) -> bool {
+    pub fn observes(&self, method: &str, path: &str, case: PathCase, status: u16) -> bool {
         self.policy
             .load()
             .behavior
             .iter()
-            .any(|d| d.matches(method, path, status))
+            .any(|d| d.matches(method, path, case, status))
     }
 
     /// Count a response toward the behaviour detectors it matches; a
     /// detector that fires signals the client's reputation and is audited.
-    pub async fn observe(&self, ip: IpAddr, method: &str, path: &str, status: u16) {
+    pub async fn observe(&self, ip: IpAddr, method: &str, path: &str, case: PathCase, status: u16) {
         if self.client_ip.is_trusted(ip) {
             return;
         }
@@ -1728,7 +1729,7 @@ impl Security {
         for detector in policy
             .behavior
             .iter()
-            .filter(|d| d.matches(method, path, status))
+            .filter(|d| d.matches(method, path, case, status))
         {
             let fired = match (detector.threshold, detector.distinct_paths) {
                 (Some(threshold), _) => {

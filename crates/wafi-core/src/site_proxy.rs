@@ -3238,7 +3238,7 @@ async fn serve_files(
             &crate::security::policy::normalize_path(parts.uri.path()),
         );
         let p = prefix.trim_end_matches('/');
-        let rest = normalized.strip_prefix(p).unwrap_or("/");
+        let rest = site.path_case.strip_prefix(&normalized, p).unwrap_or("/");
         let rest = if rest.starts_with('/') {
             rest.to_string()
         } else {

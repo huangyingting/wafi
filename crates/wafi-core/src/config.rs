@@ -148,6 +148,11 @@ pub struct Site {
     /// Proxy and static sites: path-prefix routes (longest prefix wins).
     #[serde(default)]
     pub routes: Vec<SiteRoute>,
+    /// How the site's upstreams compare paths: `sensitive` (default, as
+    /// nginx) or `insensitive` (IIS, some Windows and Java servers). Routes,
+    /// rewrites, redirects and the policy's `path` conditions follow it.
+    #[serde(default)]
+    pub path_case: crate::paths::PathCase,
     /// Overrides the global body limit for this site.
     pub max_body_bytes: Option<usize>,
     /// Static sites: the directory served (and for paths without a more
@@ -2151,10 +2156,26 @@ impl Config {
             );
         }
         let mut paths = HashSet::new();
+        // On a site whose upstreams ignore case, routes differing only in
+        // case would be one path served under two routes' protections.
+        let fold = site.path_case == crate::paths::PathCase::Insensitive;
         for route in &site.routes {
             let path = &route.path;
             ensure!(path.starts_with('/'), "route path {path} must start with /");
-            ensure!(paths.insert(path.as_str()), "route {path} is defined twice");
+            let key = if fold {
+                path.to_ascii_lowercase()
+            } else {
+                path.clone()
+            };
+            ensure!(
+                paths.insert(key),
+                "route {path} is defined twice{}",
+                if fold {
+                    " (path_case = \"insensitive\": routes differing only in case are one)"
+                } else {
+                    ""
+                }
+            );
             ensure!(
                 !route.strip_prefix || path != "/",
                 "route /: strip_prefix has nothing to strip"
@@ -2976,6 +2997,22 @@ mod tests {
         let twice = "[[sites.routes]]\npath = \"/a/\"\nupstreams = [\"http://v\"]\n";
         let e = routes(&format!("{twice}{twice}")).unwrap_err();
         assert!(e.contains("route /a/ is defined twice"), "{e}");
+        // Routes differing only in case: two routes, or one where the
+        // upstreams ignore case.
+        let cased = "[[sites.routes]]\npath = \"/A/\"\nupstreams = [\"http://v\"]\n";
+        assert_eq!(routes(&format!("{twice}{cased}")), Ok(()));
+        let e = check(&format!(
+            "{}path_case = \"insensitive\"\n{twice}{cased}",
+            site("app", "a.test")
+        ))
+        .unwrap_err();
+        assert!(e.contains("route /A/ is defined twice"), "{e}");
+        let e = check(&format!(
+            "{}path_case = \"ignore\"\n",
+            site("app", "a.test")
+        ))
+        .unwrap_err();
+        assert!(e.contains("`insensitive`"), "{e}");
         // Kinds resolved at parse: the route's own, else what it names.
         let config = Config::parse(&format!(
             "admin_token_file = \"/unused\"\n{}[[sites.routes]]\npath = \"/a/\"\nupstreams = [\"http://v\"]\n",

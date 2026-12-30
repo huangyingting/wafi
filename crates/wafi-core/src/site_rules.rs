@@ -12,6 +12,7 @@ use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, he
 
 use crate::config::{Cors, HeaderOps, HeaderRules, Redirect, Rewrite};
 use crate::ext::Gateway;
+use crate::paths::PathCase;
 use crate::sites::Site;
 
 /// Request headers rules cannot touch: framing, hop-by-hop, the identity
@@ -214,18 +215,20 @@ pub fn valid_origin_pattern(origin: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b))
 }
 
+/// A rule's paths: compared as the site's upstreams compare them
+/// (`path_case`); a regex as written (`(?i)` for any case).
 enum Matcher {
-    Exact(String),
-    Prefix(String),
+    Exact(String, PathCase),
+    Prefix(String, PathCase),
     Regex(regex::Regex),
 }
 
 impl Matcher {
-    fn new(path: Option<&str>, regex: Option<&str>) -> anyhow::Result<Self> {
+    fn new(path: Option<&str>, regex: Option<&str>, case: PathCase) -> anyhow::Result<Self> {
         Ok(match (path, regex) {
             (Some(p), _) => match p.strip_suffix('*') {
-                Some(prefix) => Self::Prefix(prefix.into()),
-                None => Self::Exact(p.into()),
+                Some(prefix) => Self::Prefix(prefix.into(), case),
+                None => Self::Exact(p.into(), case),
             },
             (None, Some(re)) => Self::Regex(regex::Regex::new(re)?),
             (None, None) => bail!("set path or regex"),
@@ -235,8 +238,8 @@ impl Matcher {
     /// Whether `path` matches, and the captures of a regex.
     fn matches<'p>(&self, path: &'p str) -> Option<Option<regex::Captures<'p>>> {
         match self {
-            Self::Exact(p) => (path == p).then_some(None),
-            Self::Prefix(p) => path.starts_with(p.as_str()).then_some(None),
+            Self::Exact(p, case) => case.same(path, p).then_some(None),
+            Self::Prefix(p, case) => case.starts_with(path, p).then_some(None),
             Self::Regex(re) => re.captures(path).map(Some),
         }
     }
@@ -491,13 +494,14 @@ impl SiteRules {
         redirects: &[Redirect],
         headers: &HeaderRules,
         cors: Option<&Cors>,
+        case: PathCase,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             rewrites: rewrites
                 .iter()
                 .map(|r| {
                     Ok(Rule {
-                        matcher: Matcher::new(r.path.as_deref(), r.regex.as_deref())?,
+                        matcher: Matcher::new(r.path.as_deref(), r.regex.as_deref(), case)?,
                         to: Template::parse(&r.to, true)?,
                     })
                 })
@@ -507,7 +511,7 @@ impl SiteRules {
                 .map(|r| {
                     Ok((
                         Rule {
-                            matcher: Matcher::new(r.path.as_deref(), r.regex.as_deref())?,
+                            matcher: Matcher::new(r.path.as_deref(), r.regex.as_deref(), case)?,
                             to: Template::parse(&r.to, true)?,
                         },
                         StatusCode::from_u16(r.status)?,
@@ -884,7 +888,7 @@ mod tests {
         assert!(Template::parse("{host", false).is_err());
 
         let rule = Rule {
-            matcher: Matcher::new(None, Some("^/blog/(\\d+)$")).unwrap(),
+            matcher: Matcher::new(None, Some("^/blog/(\\d+)$"), PathCase::Sensitive).unwrap(),
             to: Template::parse("/posts/$1", true).unwrap(),
         };
         assert_eq!(
@@ -893,13 +897,21 @@ mod tests {
         );
         assert!(rule.apply("/blog/x", "", &vars()).is_none());
         let prefix = Rule {
-            matcher: Matcher::new(Some("/old/*"), None).unwrap(),
+            matcher: Matcher::new(Some("/old/*"), None, PathCase::Sensitive).unwrap(),
             to: Template::parse("https://new.test{path}", true).unwrap(),
         };
         assert_eq!(
             prefix.apply("/old/a", "", &vars()).unwrap(),
             "https://new.test/x"
         );
+        assert!(prefix.apply("/OLD/a", "", &vars()).is_none());
+        // Where the upstreams ignore case, so do the site's path rules.
+        let (exact, prefix) = (
+            Matcher::new(Some("/wp-admin"), None, PathCase::Insensitive).unwrap(),
+            Matcher::new(Some("/old/*"), None, PathCase::Insensitive).unwrap(),
+        );
+        assert!(exact.matches("/WP-Admin").is_some() && exact.matches("/wp-adminx").is_none());
+        assert!(prefix.matches("/OLD/a").is_some() && prefix.matches("/olx/a").is_none());
         // Never a path that browsers read as another host, including HTAB/control prefixes.
         assert_eq!(safe_path("//evil.test/x".into()), "/evil.test/x");
         assert_eq!(safe_path("/\\evil.test".into()), "/evil.test");
