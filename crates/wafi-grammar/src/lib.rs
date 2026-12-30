@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod compile;
+mod gate;
 mod literal;
 mod regex;
 mod spec;
@@ -22,6 +23,7 @@ use std::collections::BinaryHeap;
 use std::ops::Range;
 
 use compile::{Anch, Compiled, Context, NONE, Pred, Ps};
+use literal::Found;
 pub use spec::Expect;
 
 /// How sure and how dangerous a finding is.
@@ -148,11 +150,6 @@ impl Presence {
         }
         Presence(a | b)
     }
-
-    #[inline]
-    fn meets(&self, need: u64) -> bool {
-        self.0 & need != 0
-    }
 }
 
 /// A rule that matched.
@@ -243,6 +240,9 @@ pub struct Spec {
 
 struct LexOut {
     escape: u32,
+    /// Kinds (by [`compile::kind_bit`]) and words of the tokens.
+    kinds: u64,
+    words: u64,
     balanced: bool,
     tok_budget: bool,
     depth_budget: bool,
@@ -321,15 +321,23 @@ impl Spec {
     /// Which contexts' derived prefilters pass (for measurements).
     #[doc(hidden)]
     pub fn contexts_passing(&self, presence: &Presence) -> Vec<(&str, bool)> {
+        let g = &self.c.gate;
+        let mut ctxs = [0];
+        g.contexts(g.by_presence(presence.0), Found::MAX, &mut ctxs);
+        self.context_bits(ctxs[0])
+    }
+
+    fn context_bits(&self, ctxs: u64) -> Vec<(&str, bool)> {
         self.c
             .contexts
             .iter()
-            .map(|ctx| (ctx.name.as_str(), ctx_passes(ctx, presence, None)))
+            .enumerate()
+            .map(|(i, ctx)| (ctx.name.as_str(), ctxs & (1 << i) != 0))
             .collect()
     }
 
-    /// Per context and rule, the literal requirements (bit masks) and how
-    /// many byte-class requirements (for measurements).
+    /// Per context and rule, the literal requirements and how many
+    /// byte-class requirements (for measurements).
     #[doc(hidden)]
     pub fn prefilter_summary(&self) -> Vec<String> {
         let c = &self.c;
@@ -342,7 +350,7 @@ impl Spec {
                     r,
                     c.rules[r as usize].construct,
                     ctx.reqs[i].all.count_ones() as usize + ctx.reqs[i].any.len(),
-                    ctx.lit_reqs[i]
+                    c.lit_masks[r as usize]
                         .iter()
                         .map(|m| c.lits.strings_of(*m))
                         .collect::<Vec<_>>()
@@ -355,21 +363,19 @@ impl Spec {
     /// Which contexts pass both prefilters (for measurements).
     #[doc(hidden)]
     pub fn contexts_passing_literals(&self, input: &[u8]) -> Vec<(&str, bool)> {
-        let presence = Presence::of(input);
-        let found = Some(self.c.lits.scan(input));
-        self.c
-            .contexts
-            .iter()
-            .map(|ctx| (ctx.name.as_str(), ctx_passes(ctx, &presence, found)))
-            .collect()
+        let g = &self.c.gate;
+        let mut ctxs = [0];
+        g.contexts(
+            g.by_presence(Presence::of(input).0),
+            self.c.lits.scan(input),
+            &mut ctxs,
+        );
+        self.context_bits(ctxs[0])
     }
 
     /// The derived prefilter: false only when no rule of any context can match.
     pub fn maybe_matches(&self, presence: &Presence) -> bool {
-        self.c
-            .contexts
-            .iter()
-            .any(|ctx| ctx_passes(ctx, presence, None))
+        self.c.gate.by_presence(presence.0) != 0
     }
 
     /// Judge `input`, whose byte presence is `presence`.
@@ -404,36 +410,50 @@ impl Spec {
         // strings of the literal prefilter (one pass, only when needed).
         let mut ctxs = u64::MAX;
         if filtered {
-            if !self.maybe_matches(presence) {
+            let g = &self.c.gate;
+            let passing = g.by_presence(presence.0);
+            if passing == 0 {
                 return out;
             }
-            let found = Some(self.c.lits.scan(input));
-            ctxs = 0;
-            for (i, ctx) in self.c.contexts.iter().enumerate() {
-                if ctx_passes(ctx, presence, found) {
-                    ctxs |= 1 << i;
-                }
-            }
-            if ctxs == 0 {
+            let found = if g.needs_literals(passing) {
+                self.c.lits.scan(input)
+            } else {
+                Found::MAX
+            };
+            let mut c = [0];
+            g.contexts(passing, found, &mut c);
+            if c[0] == 0 {
                 return out;
             }
+            ctxs = c[0];
         }
+        self.inspect_contexts(input, ctxs, scratch, &mut out);
+        out
+    }
+
+    /// Read `input` in the contexts `ctxs` (bit per context).
+    fn inspect_contexts<'s>(
+        &'s self,
+        input: &[u8],
+        ctxs: u64,
+        scratch: &mut Scratch,
+        out: &mut Outcome<'s>,
+    ) {
         let scan = self.c.scan;
         if input.len() <= scan {
-            self.window(input, 0, ctxs, scratch, &mut out);
+            self.window(input, 0, ctxs, scratch, out);
         } else {
             out.incomplete = Some(Incomplete {
                 reason: "scan_bytes_truncated",
                 scanned_bytes: 2 * scan,
                 input_bytes: input.len(),
             });
-            self.window(&input[..scan], 0, ctxs, scratch, &mut out);
+            self.window(&input[..scan], 0, ctxs, scratch, out);
             if out.best.as_ref().is_none_or(|m| m.tier != Tier::High) {
                 let off = input.len() - scan;
-                self.window(&input[off..], off, ctxs, scratch, &mut out);
+                self.window(&input[off..], off, ctxs, scratch, out);
             }
         }
-        out
     }
 
     /// Run the spec's `expect` corpus; returns a description of each failure.
@@ -489,6 +509,13 @@ impl Spec {
                 });
             }
             if !ctx.stack.is_empty() && lx.escape == NONE {
+                continue;
+            }
+            // Some rule's tokens all occur.
+            if !ctx.treqs.iter().any(|rq| {
+                rq.iter()
+                    .all(|&(k, w)| lx.kinds & k != 0 || lx.words & w != 0)
+            }) {
                 continue;
             }
             let Some((r, st, en)) = self.judge(ci, ctx, input, &lx, s) else {
@@ -592,9 +619,12 @@ impl Spec {
             t,
             lx.escape,
             vm,
-            &mut |h, st, en| {
+            &mut |h, st, mut en| {
                 let Hit::Rule(r) = h else { return false };
                 let rule = &c.rules[r as usize];
+                if rule.to_end {
+                    en = t as u32;
+                }
                 if found[r as usize].0 != NONE
                     || (rule.whole && (st != 0 || en as usize != t))
                     || (rule.balanced && !lx.balanced)
@@ -617,15 +647,81 @@ impl Spec {
     }
 }
 
-/// Whether some rule of `ctx` can match a value with these bytes (and, when
-/// known, these strings of the literal prefilter).
-fn ctx_passes(ctx: &Context, presence: &Presence, found: Option<u64>) -> bool {
-    if !presence.meets(ctx.any_req) {
-        return false;
+/// Several specs judged together: one byte-class gate and one literal scan
+/// per value for all of them (docs/semantic-declarative-engine.md §1.5).
+pub struct SpecSet {
+    specs: Vec<Spec>,
+    lits: literal::Lits,
+    /// Every spec's checks, on the shared literal automaton.
+    gate: gate::Gate,
+}
+
+/// Most specs a [`SpecSet`] holds.
+pub const MAX_SET: usize = 16;
+
+/// Which contexts of each spec of a [`SpecSet`] can match a value (bit per
+/// context); see [`SpecSet::gate`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SetGate([u64; MAX_SET]);
+
+impl SpecSet {
+    /// Panics with more than [`MAX_SET`] specs.
+    pub fn new(specs: Vec<Spec>) -> SpecSet {
+        assert!(specs.len() <= MAX_SET, "more than {MAX_SET} specs");
+        let all: Vec<Vec<literal::LitReq>> = specs
+            .iter()
+            .flat_map(|s| s.c.rule_lits.iter().cloned())
+            .collect();
+        let (lits, masks) = literal::Lits::build(&all);
+        let mut parts = Vec::new();
+        let mut off = 0;
+        for s in &specs {
+            let n = s.c.rule_lits.len();
+            parts.push((&s.c.contexts[..], &masks[off..off + n]));
+            off += n;
+        }
+        let gate = gate::Gate::build(&parts);
+        SpecSet { specs, lits, gate }
     }
-    ctx.reqs.iter().zip(&ctx.lit_reqs).any(|(rq, lq)| {
-        rq.passes(presence.0) && found.is_none_or(|f| lq.iter().all(|&m| f & m != 0))
-    })
+
+    pub fn specs(&self) -> &[Spec] {
+        &self.specs
+    }
+
+    /// Both derived prefilters of every spec on `input`, whose byte presence
+    /// is `presence`: `None` when no rule of any spec can match.
+    #[inline]
+    pub fn gate(&self, input: &[u8], presence: &Presence) -> Option<SetGate> {
+        let g = &self.gate;
+        let passing = g.by_presence(presence.0);
+        if passing == 0 || input.is_empty() {
+            return None;
+        }
+        let found = if g.needs_literals(passing) {
+            self.lits.scan(input)
+        } else {
+            Found::MAX
+        };
+        let mut out = SetGate::default();
+        g.contexts(passing, found, &mut out.0);
+        (out != SetGate::default()).then_some(out)
+    }
+
+    /// Judge `input` with every spec its gate lets through: `out[i]` is spec
+    /// `i`'s outcome (`out` holds at least as many).
+    pub fn inspect<'s>(
+        &'s self,
+        input: &[u8],
+        gate: &SetGate,
+        scratch: &mut Scratch,
+        out: &mut [Outcome<'s>],
+    ) {
+        for (i, spec) in self.specs.iter().enumerate() {
+            if gate.0[i] != 0 {
+                spec.inspect_contexts(input, gate.0[i], scratch, &mut out[i]);
+            }
+        }
+    }
 }
 
 /// Kinds of the first token any match from `start` must consume.
@@ -740,6 +836,8 @@ fn lex(c: &Compiled, ctx: &Context, input: &[u8], s: &mut Scratch) -> LexOut {
     let mut overflow = 0usize;
     let mut out = LexOut {
         escape: NONE,
+        kinds: 0,
+        words: 0,
         balanced: false,
         tok_budget: false,
         depth_budget: false,
@@ -867,6 +965,7 @@ fn lex(c: &Compiled, ctx: &Context, input: &[u8], s: &mut Scratch) -> LexOut {
     }
     // Which sets and texts each token is (one lookup a token).
     for t in toks.iter_mut() {
+        out.kinds |= compile::kind_bit(t.kind);
         let text = &input[t.start as usize..t.end as usize];
         for (w, ci, bit) in &c.words[text[0].to_ascii_lowercase() as usize] {
             if w.len() == text.len()
@@ -879,6 +978,7 @@ fn lex(c: &Compiled, ctx: &Context, input: &[u8], s: &mut Scratch) -> LexOut {
                 t.words |= bit;
             }
         }
+        out.words |= t.words;
     }
     out.escape = escape;
     out.balanced = !stray && escape == NONE && overflow == 0 && stack.len() == prefix;

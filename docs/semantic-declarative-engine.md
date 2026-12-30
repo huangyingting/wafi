@@ -156,15 +156,31 @@ At load, per spec (`crates/wafi-grammar/src/compile.rs`):
      (`(`, `//`, the axis names), a set's words, a pattern text, and, in
      a spec with no skipped tokens (consecutive tokens are consecutive
      bytes), the concatenation of consecutive such elements (`)(&`,
-     `))`). At most 64 strings a spec; one Aho-Corasick pass
-     (case-insensitive, which only finds more) tells which occur.
+     `))`). At most 127 strings an automaton; one Aho-Corasick pass
+     (case-insensitive, which only finds more) tells which occur. The
+     automaton's states that end a string are numbered last and its rows
+     are indexed by a `u16`, so a byte costs a class lookup, a transition
+     and one comparison, with no bounds check.
+   - *Flattened.* The (context, rule) requirements of every spec are
+     deduplicated into checks, a check that a weaker one of the same
+     contexts implies is dropped, and up to 32 checks are decided together
+     by eight lookups on the presence (per presence byte: the checks one
+     of whose classes it lacks, and the class sets it has none of).
+   - *Tokens.* Per rule, the token kinds and set words every match must
+     contain; after lexing a context, the VM runs only when the tokens
+     seen cover some rule's.
+   - A `SpecSet` judges several specs together: one presence gate and
+     one literal scan per value for all of them
+     (`wafi_semantic::declarative::inspect_all`).
 5. **Search plan.** Rules are split by where a match can start: anywhere,
    at the escape (`@ x`), at the first token (`^ x`), or at any token from
    the escape on (`@ ... x`, rewritten so no thread carries the `...`).
    For the unanchored ones the compiler lists, per token kind, the first
    automaton states that can take a token of that kind and the set words
    such a token needs (dispatch); a token no rule can start at is skipped
-   with one table lookup.
+   with one table lookup. A `whole` rule starts at the first token only,
+   and one ending in `...` is compiled without it (its match reaches the
+   end once the rest matches from the first token).
 6. **Lexer acceleration.** A DFA state that loops on itself for 16 or more
    byte values (identifier bodies, string bodies, value words) scans its
    run in a tight loop.
@@ -176,7 +192,8 @@ At load, per spec (`crates/wafi-grammar/src/compile.rs`):
 ### 1.5 Matching, per value
 
 1. Prefilters: the byte-class presence (shared by all specs), then the
-   literal scan when some rule's byte classes are present.
+   literal scan (shared by the specs of a `SpecSet`) when some rule's byte
+   classes are present.
 2. Per context whose rules can still match: lex from the context's mode and
    group stack. Tokens carry kind, byte span, the bits of the sets and
    texts their text is in (looked up once a token), and, for open tokens,

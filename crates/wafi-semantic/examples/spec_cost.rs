@@ -6,13 +6,15 @@
 //!   valgrind --tool=callgrind spec_cost <old|new|profile|presence> <values.bin> <passes> [max]
 //!
 //! `values.bin` holds values as a 4-byte little-endian length and the bytes.
-//! `old` and `new` exclude the per-value prefilter pass (`profile`, a
+//! `new` judges both languages together (one gate and one literal scan,
+//! `declarative::inspect_all`); `new-apart`, `new-ldap` and `new-xpath` each
+//! language on its own. `old` and `new` exclude the per-value prefilter pass (`profile`, a
 //! `ByteProfile`; `presence`, a `Presence`), which the engine computes once
 //! and shares across languages; those two modes measure it alone.
 
 use std::hint::black_box;
 
-use wafi_semantic::declarative::{LDAP, Presence, XPATH};
+use wafi_semantic::declarative::{LDAP, Presence, XPATH, inspect_all};
 use wafi_semantic::profile::ByteProfile;
 
 fn load(path: &str, max: usize) -> Vec<Vec<u8>> {
@@ -44,6 +46,16 @@ fn pass_old(values: &[Vec<u8>], profiles: &[ByteProfile]) -> usize {
 
 #[inline(never)]
 fn pass_new(values: &[Vec<u8>], presences: &[Presence]) -> usize {
+    let mut hits = 0;
+    for (v, p) in values.iter().zip(presences) {
+        inspect_all(v, p, |o| hits += o.finding.is_some() as usize);
+    }
+    hits
+}
+
+/// Each language on its own (its own gate and literal scan).
+#[inline(never)]
+fn pass_new_apart(values: &[Vec<u8>], presences: &[Presence]) -> usize {
     let mut hits = 0;
     for (v, p) in values.iter().zip(presences) {
         hits += LDAP.inspect_with_presence(v, p).finding.is_some() as usize;
@@ -123,11 +135,18 @@ fn main() {
         }
         return;
     }
-    if mode == "explain" {
-        // The pilot's findings on each value, with the matched bytes.
+    if mode == "explain" || mode == "explain-set" {
+        // The pilot's findings on each value, with the matched bytes; with
+        // `explain-set`, from `inspect_all` (both languages together).
         for v in load(&args[2], usize::MAX) {
-            for a in [&LDAP, &XPATH] {
-                if let Some(f) = a.inspect(&v).finding {
+            let mut outs = Vec::new();
+            if mode == "explain" {
+                outs.extend([&LDAP, &XPATH].map(|a| a.inspect(&v)));
+            } else {
+                inspect_all(&v, &Presence::of(&v), |o| outs.push(o));
+            }
+            for o in outs {
+                if let Some(f) = o.finding {
                     let snip = String::from_utf8_lossy(&v[f.span.clone()]);
                     println!(
                         "{:?} {} {} [{}] {:?}",
@@ -158,6 +177,7 @@ fn main() {
         hits += match mode {
             "old" => pass_old(black_box(&values), &profiles),
             "new" => pass_new(black_box(&values), &presences),
+            "new-apart" => pass_new_apart(black_box(&values), &presences),
             "profile" => pass_profile(black_box(&values)),
             "presence" => pass_presence(black_box(&values)),
             "old-ldap" => values

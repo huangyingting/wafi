@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 
 pub use wafi_grammar::Presence;
-use wafi_grammar::{Scratch, Spec};
+use wafi_grammar::{Outcome, Scratch, Spec, SpecSet};
 
 use crate::profile::ByteProfile;
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
@@ -18,16 +18,71 @@ use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, 
 /// An [`Analyser`] whose language is a `wafi-grammar` spec.
 pub struct SpecAnalyser {
     language: Language,
-    src: &'static str,
-    spec: OnceLock<Spec>,
+    /// The spec's index in [`SPECS`].
+    index: usize,
 }
 
+/// The spec languages, in the order of [`spec_set`]'s specs.
+pub const SPECS: [(Language, &str); 2] = [
+    (Language::Ldap, include_str!("../specs/ldap.wsg")),
+    (Language::XPath, include_str!("../specs/xpath.wsg")),
+];
+
 /// LDAP filters (`specs/ldap.wsg`).
-pub static LDAP: SpecAnalyser =
-    SpecAnalyser::new(Language::Ldap, include_str!("../specs/ldap.wsg"));
+pub static LDAP: SpecAnalyser = SpecAnalyser::new(Language::Ldap, 0);
 /// XPath expressions (`specs/xpath.wsg`).
-pub static XPATH: SpecAnalyser =
-    SpecAnalyser::new(Language::XPath, include_str!("../specs/xpath.wsg"));
+pub static XPATH: SpecAnalyser = SpecAnalyser::new(Language::XPath, 1);
+
+static SET: OnceLock<SpecSet> = OnceLock::new();
+
+/// Every spec language, compiled once, on first use.
+pub fn spec_set() -> &'static SpecSet {
+    SET.get_or_init(|| {
+        SpecSet::new(
+            SPECS
+                .iter()
+                .map(|(lang, src)| match Spec::compile(src) {
+                    Ok(s) => s,
+                    Err(e) => panic!("built-in spec {}: {e}", lang.as_str()),
+                })
+                .collect(),
+        )
+    })
+}
+
+fn outcome(language: Language, out: Outcome<'static>) -> AnalysisOutcome {
+    AnalysisOutcome {
+        finding: out.best.map(|m| Finding {
+            tier: tier(m.tier),
+            construct: m.construct,
+            context: m.context,
+            span: m.span,
+        }),
+        incomplete: out.incomplete.map(|i| IncompleteInspection {
+            language: Some(language),
+            reason: i.reason,
+            scanned_bytes: i.scanned_bytes,
+            input_bytes: i.input_bytes,
+        }),
+    }
+}
+
+/// Every spec language on one value, whose byte presence is `presence`: one
+/// byte-class gate and one literal scan for all of them. Calls `found` with
+/// each language that has a finding or an incomplete inspection.
+pub fn inspect_all(input: &[u8], presence: &Presence, mut found: impl FnMut(AnalysisOutcome)) {
+    let set = spec_set();
+    let Some(gate) = set.gate(input, presence) else {
+        return;
+    };
+    let mut outs: [Outcome<'static>; SPECS.len()] = Default::default();
+    SCRATCH.with(|s| set.inspect(input, &gate, &mut s.borrow_mut(), &mut outs));
+    for (i, o) in outs.into_iter().enumerate() {
+        if o.best.is_some() || o.incomplete.is_some() {
+            found(outcome(SPECS[i].0, o));
+        }
+    }
+}
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
@@ -42,20 +97,13 @@ fn tier(t: wafi_grammar::Tier) -> Tier {
 }
 
 impl SpecAnalyser {
-    pub const fn new(language: Language, src: &'static str) -> Self {
-        SpecAnalyser {
-            language,
-            src,
-            spec: OnceLock::new(),
-        }
+    const fn new(language: Language, index: usize) -> Self {
+        SpecAnalyser { language, index }
     }
 
     /// The compiled spec.
     pub fn spec(&'static self) -> &'static Spec {
-        self.spec.get_or_init(|| match Spec::compile(self.src) {
-            Ok(s) => s,
-            Err(e) => panic!("built-in spec {}: {e}", self.language.as_str()),
-        })
+        &spec_set().specs()[self.index]
     }
 
     /// Inspect `input` given its byte presence (computed once per value and
@@ -66,24 +114,8 @@ impl SpecAnalyser {
         presence: &Presence,
     ) -> AnalysisOutcome {
         let spec = self.spec();
-        let out = SCRATCH.with(|s| {
-            let mut s = s.borrow_mut();
-            spec.inspect(input, presence, &mut s)
-        });
-        AnalysisOutcome {
-            finding: out.best.map(|m| Finding {
-                tier: tier(m.tier),
-                construct: m.construct,
-                context: m.context,
-                span: m.span,
-            }),
-            incomplete: out.incomplete.map(|i| IncompleteInspection {
-                language: Some(self.language),
-                reason: i.reason,
-                scanned_bytes: i.scanned_bytes,
-                input_bytes: i.input_bytes,
-            }),
-        }
+        let out = SCRATCH.with(|s| spec.inspect(input, presence, &mut s.borrow_mut()));
+        outcome(self.language, out)
     }
 
     /// Inspect `input` on its own.
@@ -115,6 +147,54 @@ impl Analyser for &'static SpecAnalyser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn specs_are_in_their_slots() {
+        for a in [&LDAP, &XPATH] {
+            assert_eq!(SPECS[a.index].0, a.language);
+            assert_eq!(a.spec().name(), a.language.as_str());
+        }
+    }
+
+    #[test]
+    fn languages_together_judge_as_each_alone() {
+        let mut values: Vec<Vec<u8>> = Vec::new();
+        for (_, src) in SPECS {
+            for line in src.lines().filter(|l| l.starts_with("expect ")) {
+                if let Some(q) = line.find('"') {
+                    values.push(line.as_bytes()[q + 1..line.len() - 1].to_vec());
+                }
+            }
+        }
+        values.push(b"x' or count(//user)>0 or 'a'='b)(uid=*))".to_vec());
+        values.push(b"*)(&".repeat(3000));
+        for v in &values {
+            let p = Presence::of(v);
+            let mut together = Vec::new();
+            inspect_all(v, &p, |o| together.push(o));
+            let alone: Vec<AnalysisOutcome> = [&LDAP, &XPATH]
+                .map(|a| a.inspect(v))
+                .into_iter()
+                .filter(|o| o.finding.is_some() || o.incomplete.is_some())
+                .collect();
+            let key = |o: &AnalysisOutcome| {
+                (
+                    o.finding
+                        .as_ref()
+                        .map(|f| (f.tier, f.construct, f.context, f.span.clone())),
+                    o.incomplete
+                        .as_ref()
+                        .map(|i| (i.language, i.reason, i.scanned_bytes)),
+                )
+            };
+            assert_eq!(
+                together.iter().map(key).collect::<Vec<_>>(),
+                alone.iter().map(key).collect::<Vec<_>>(),
+                "{:?}",
+                String::from_utf8_lossy(&v[..v.len().min(80)])
+            );
+        }
+    }
 
     #[test]
     fn shipped_specs_compile_and_pass_their_corpus() {

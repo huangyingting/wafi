@@ -78,6 +78,9 @@ pub(crate) struct Rule {
     pub tier: Tier,
     pub construct: String,
     pub whole: bool,
+    /// A `whole` rule whose pattern ends in `...`, compiled without it: a
+    /// match of the rest from the first token reaches the end.
+    pub to_end: bool,
     pub balanced: bool,
     pub bytes: Option<Mask>,
 }
@@ -112,11 +115,6 @@ impl RuleCheck {
         }
         RuleCheck { all, any }
     }
-
-    #[inline]
-    pub(crate) fn passes(&self, p: u64) -> bool {
-        p & self.all == self.all && self.any.iter().all(|&m| p & m != 0)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -131,15 +129,11 @@ pub(crate) struct Context {
     pub starts: [u32; 4],
     /// The context's rules, in spec order.
     pub rules: Vec<u32>,
+    /// Per rule (same order): its token-level requirements.
+    pub treqs: Vec<Vec<TokReq>>,
     /// Per rule (same order): the byte classes that must all be present
     /// (`all`), and class sets each of which must have one present (`any`).
     pub reqs: Vec<RuleCheck>,
-    /// A value with none of these byte classes passes no rule: the union,
-    /// over rules, of one class set each rule needs.
-    pub any_req: u64,
-    /// Per rule (same order): strings of which one per mask must occur
-    /// (bits of [`Compiled::lits`]).
-    pub lit_reqs: Vec<Vec<u64>>,
 }
 
 pub(crate) struct Compiled {
@@ -165,9 +159,75 @@ pub(crate) struct Compiled {
     pub kind_first: Vec<Mask>,
     /// The literal prefilter's strings.
     pub lits: crate::literal::Lits,
+    /// Per rule: the strings every match contains (one of each list), and
+    /// their masks in [`Compiled::lits`].
+    pub rule_lits: Vec<Vec<crate::literal::LitReq>>,
+    pub lit_masks: Vec<Vec<crate::literal::Found>>,
+    /// Both prefilters, flattened over rules and contexts.
+    pub gate: crate::gate::Gate,
     pub plugins: Vec<&'static dyn LexPlugin>,
     /// Union of every context's prefilter, for `maybe_matches`.
     pub overscan: usize,
+}
+
+/// A token-level requirement: a token of one of these kinds (bit per kind;
+/// kinds from 63 on share bit 63) or one whose text is in one of these sets
+/// or pattern texts (bits as in [`Compiled::words`]) occurs.
+pub(crate) type TokReq = (u64, u64);
+
+#[inline]
+pub(crate) fn kind_bit(k: u16) -> u64 {
+    1 << k.min(63)
+}
+
+struct TokCx<'a> {
+    kinds: &'a HashMap<String, u16>,
+    sets: &'a HashMap<String, u16>,
+    texts: &'a [Vec<u8>],
+}
+
+/// Token-level requirements every match of `p` meets (sound, not tight).
+fn tok_reqs(p: &Pat, cx: &TokCx<'_>) -> Vec<TokReq> {
+    let kind = |k: &str| cx.kinds.get(k).map_or(u64::MAX, |&k| kind_bit(k));
+    match p {
+        Pat::Kind(k) => vec![(kind(k), 0)],
+        Pat::KindSet(k, s) => {
+            let mut out = vec![(kind(k), 0)];
+            if let Some(&s) = cx.sets.get(s) {
+                out.push((0, 1 << s));
+            }
+            out
+        }
+        Pat::Text(t) => match cx.texts.iter().position(|x| x == t) {
+            Some(i) => vec![(0, 1 << (cx.sets.len() + i))],
+            None => Vec::new(),
+        },
+        Pat::Seq(v) => v.iter().flat_map(|e| tok_reqs(e, cx)).collect(),
+        Pat::Alt(v) => {
+            let mut acc = (0u64, 0u64);
+            for e in v {
+                // One requirement of each branch: any match meets its
+                // branch's, so it meets their union.
+                let Some(r) = tok_reqs(e, cx)
+                    .into_iter()
+                    .min_by_key(|r| r.0.count_ones() + r.1.count_ones())
+                else {
+                    return Vec::new();
+                };
+                acc = (acc.0 | r.0, acc.1 | r.1);
+            }
+            vec![acc]
+        }
+        Pat::Plus(e) => tok_reqs(e, cx),
+        Pat::Group(k, inner) => {
+            let mut out = vec![(kind(k), 0)];
+            if let Some(i) = inner {
+                out.extend(tok_reqs(i, cx));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn err(line: usize, msg: impl Into<String>) -> SpecError {
@@ -678,16 +738,6 @@ pub(crate) fn compile(
         if nullable(&full) {
             return Err(err(rd.line, "the rule can match without a token"));
         }
-        let accept = pcx.push(Ps::MatchRule(r as u32), rd.line)?;
-        // `@ ... rest` is `rest` started at any token from the escape on:
-        // no thread has to carry the `...` from the escape to each start.
-        let (start, lead_class) = match &rd.pat {
-            Pat::Seq(v) if v.len() > 2 && v[0] == Pat::Escape && v[1] == Pat::AnyRun => {
-                (pcx.build(&Pat::Seq(v[2..].to_vec()), accept, rd.line)?, 3)
-            }
-            _ => (pcx.build(&rd.pat, accept, rd.line)?, lead(&full)),
-        };
-        rule_starts.push((start, lead_class));
         let mut bytes = None;
         let mut whole = false;
         let mut balanced = false;
@@ -704,10 +754,42 @@ pub(crate) fn compile(
                 }
             }
         }
+        let accept = pcx.push(Ps::MatchRule(r as u32), rd.line)?;
+        // A `whole` match starts at the first token; one that ends in `...`
+        // reaches the end once its head matches: no thread starts elsewhere
+        // or carries the `...` to the end.
+        let mut to_end = false;
+        let mut pat = rd.pat.clone();
+        if whole {
+            let mut core = full.clone();
+            if let Pat::Seq(v) = &full
+                && v.len() > 1
+                && v.last() == Some(&Pat::AnyRun)
+                && !nullable(&Pat::Seq(v[..v.len() - 1].to_vec()))
+            {
+                core = Pat::Seq(v[..v.len() - 1].to_vec());
+                to_end = true;
+            }
+            pat = if lead(&core) == 0 {
+                Pat::Seq(vec![Pat::Start, core])
+            } else {
+                core
+            };
+        }
+        // `@ ... rest` is `rest` started at any token from the escape on:
+        // no thread has to carry the `...` from the escape to each start.
+        let (start, lead_class) = match &pat {
+            Pat::Seq(v) if v.len() > 2 && v[0] == Pat::Escape && v[1] == Pat::AnyRun => {
+                (pcx.build(&Pat::Seq(v[2..].to_vec()), accept, rd.line)?, 3)
+            }
+            _ => (pcx.build(&pat, accept, rd.line)?, lead(&pat)),
+        };
+        rule_starts.push((start, lead_class));
         rules.push(Rule {
             tier: rd.tier,
             construct: rd.construct.clone(),
             whole,
+            to_end,
             balanced,
             bytes,
         });
@@ -806,7 +888,7 @@ pub(crate) fn compile(
         };
         let mut ctx_rules = Vec::new();
         let mut ctx_reqs = Vec::new();
-        let mut ctx_lits = Vec::new();
+        let mut ctx_treqs = Vec::new();
         for (r, rd) in ast.rules.iter().enumerate() {
             if !rd.contexts.iter().any(|c| c == &cd.name) {
                 continue;
@@ -824,7 +906,15 @@ pub(crate) fn compile(
             }
             ctx_rules.push(r as u32);
             ctx_reqs.push(RuleCheck::of(&rq));
-            ctx_lits.push(lit_masks[r].clone());
+            let tcx = TokCx {
+                kinds: &kind_ids,
+                sets: &set_ids,
+                texts: &pcx.texts,
+            };
+            let mut tr = tok_reqs(&expanded[r], &tcx);
+            tr.sort_unstable();
+            tr.dedup();
+            ctx_treqs.push(tr);
         }
         let mut starts = [NONE; 4];
         for &r in ctx_rules.iter().rev() {
@@ -841,20 +931,9 @@ pub(crate) fn compile(
             mode,
             stack,
             starts,
-            any_req: ctx_reqs.iter().fold(0u64, |acc, rc| {
-                acc | if rc.all != 0 {
-                    1 << rc.all.trailing_zeros()
-                } else {
-                    rc.any
-                        .iter()
-                        .copied()
-                        .min_by_key(|m| m.count_ones())
-                        .unwrap_or(u64::MAX)
-                }
-            }),
             rules: ctx_rules,
+            treqs: ctx_treqs,
             reqs: ctx_reqs,
-            lit_reqs: ctx_lits,
         });
     }
     for rd in &ast.rules {
@@ -891,6 +970,7 @@ pub(crate) fn compile(
         inners,
         ..
     } = pcx;
+    let gate = crate::gate::Gate::build(&[(&contexts[..], &lit_masks[..])]);
     Ok(Compiled {
         name: ast.name.clone(),
         scan,
@@ -909,6 +989,9 @@ pub(crate) fn compile(
         expects: ast.expects.clone(),
         kind_first: kind_first_by_id,
         lits,
+        rule_lits,
+        lit_masks,
+        gate,
         plugins: plugins.iter().map(|(_, p)| *p).collect(),
         overscan,
     })
