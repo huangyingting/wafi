@@ -1,13 +1,21 @@
 # WAF engine: feature parity with ModSecurity v3 and Coraza
 
-What wafi-modsec supports of the SecLang features that ModSecurity v3.0.19
-(libmodsecurity, the reference) and Coraza v3.9.0 implement, what is
-missing, and what differs on purpose. Status as of 2026-12-29 (#107's suite gaps, #104's `@validateDTD`);
-the work is tracked in #109, one issue per gap below.
-Speed against the two is in [waf-engine-benchmark.md](waf-engine-benchmark.md); the
-request-body processors and the strictness rules the gateway loads in
-[waf-request-bodies.md](waf-request-bodies.md); Azure Application Gateway's
-rules in [azure-waf-coverage.md](azure-waf-coverage.md).
+WaFi's WAF engine, `wafi-modsec`, reads rules written in SecLang, the
+rule language of ModSecurity, so that the OWASP Core Rule Set (CRS) and
+operators' existing rule files run unchanged. This document says which
+SecLang features it supports of those that ModSecurity v3.0.19
+(libmodsecurity, the reference) and Coraza v3.9.0 (the Go engine)
+implement, what is missing, and what differs on purpose and why. It is for
+operators bringing their own rule files and for anyone working on the
+engine.
+
+Status as of 2026-12-29, after the last v3.0.19 suite gaps (issue #107)
+and `@validateDTD` (issue #104) were closed; the work is tracked in issue
+#109, with one issue per gap below. Speed against the two engines is in
+[waf-engine-benchmark.md](waf-engine-benchmark.md); the request-body
+processors and the strictness rules the gateway loads in
+[waf-request-bodies.md](waf-request-bodies.md); Azure Application
+Gateway's rules in [azure-waf-coverage.md](azure-waf-coverage.md).
 
 ## How it is measured
 
@@ -20,6 +28,12 @@ rules in [azure-waf-coverage.md](azure-waf-coverage.md).
 - **The ModSecurity v3.0.19 regression and unit suites, and the CRS
   corpus** (docs/testing.md) check behaviour. Every remaining failure is
   listed with a reason in `crates/wafi-modsec/tests/data/*.known`.
+
+The inventory below was taken on 2026-12-26, before GEO, uploads on disk
+and the later rows of "Done recently" landed (GEO, FILES_TMPNAMES and
+FILES_TMP_CONTENT are supported now); re-run the script
+([Regenerating](#regenerating)) for current counts. The suite results
+after it are current (2026-12-29; they match the `.known` ratchets).
 
 | kind | supported | accepted, no effect | not known |
 | --- | --- | --- | --- |
@@ -39,7 +53,7 @@ Suites:
 
 | Feature | Commit |
 | --- | --- |
-| WaFi's GQL_ARGS, GQL_VARS, GRPC_FIELDS: the values the gateway's GraphQL and gRPC guards extract (`Transaction::add_protocol_value`) | #151 |
+| WaFi's GQL_ARGS, GQL_VARS, GRPC_FIELDS: the values the gateway's GraphQL and gRPC guards extract (`Transaction::add_protocol_value`) | `ce958f6` |
 | SecArgumentSeparator, FULL_REQUEST(_LENGTH), header blanks trimmed, quoted `maturity`/`accuracy` | `136f589` |
 | HIGHEST_SEVERITY, RULE and `%{rule.*}`, ENV + `setenv`, REMOTE_USER, URLENCODED_ERROR, STATUS(_LINE), RESPONSE_PROTOCOL, RESPONSE_CONTENT_LENGTH, MODSEC_BUILD, MSC_PCRE_ERROR | `be0bc3b` |
 | `@rxGlobal`, `@verifySVNR`, `%{COLLECTION:key}` macros | `be0bc3b` |
@@ -54,38 +68,38 @@ Suites:
 | A cookie pair without `=` is also a value | `09d10b0` |
 | Coraza's `@validateSchema` with a JSON Schema; the JSON Schema validator moved to `wafi_common::json_schema` | `0c32eed` |
 | `@fuzzyHash` (ssdeep, in-house) | `c0d0c35` |
-| PCRE-only patterns on a backtracking matcher, `SecPcreMatchLimit`, MSC_PCRE_LIMITS_EXCEEDED (#106); the verify operators step as v3 for `\K` and `\G` | `b7579ce` |
-| The audit log (#105): SecAuditEngine and the other SecAuditLog directives, native and JSON, serial and concurrent; `redirect:'...'` without its quotes | this change |
-| Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | earlier |
-| Configuration errors v3 reports (#107): SecDefaultAction without a disruptive action (or only `block`), with `id`/`rev`/`ver`/`maturity`/`accuracy`/`chain` or `t:none`, or twice for a phase; `xmlns` not `prefix=http://...`; a `!` with no operator after it | this change |
-| Response bodies as v3 (#107): SecResponseBodyAccess off unless On; SecResponseBodyLimit 512 KiB and SecRequestBodyLimit 128 MiB when not set (they were unbounded); SecResponseBodyMimeTypesClear inspects no type; OUTBOUND_DATA_ERROR empty for a body not inspected | this change |
-| XML into ARGS as v3 (#107): attributes (`xml.r.a.@id`) and the text of an element with children are arguments, counted against SecArgumentsLimit and the argument budget (namespace declarations are counted, not added: below); with OnlyArgs a parse error reads `Failed to parse document for ARGS.` | this change |
-| `@validateDTD` (#104): an in-house DTD reader and validator, content models run as automata (linear) | this change |
-| XPath in `XML:` targets (#107): location paths, predicates, unions and the common functions, over a tree built for the rule (`variables/xpath.rs`), bounded | this change |
-| `COLLECTION.key` as `COLLECTION:key` (`TX.score`), as v3's scanner reads it | this change |
-| SecRuleUpdateActionById keeps the rule's disruptive action unless the update names one (it took a rule's `deny` away: fails open), and updates every id and range listed; SecRuleUpdateTargetById takes ids after a range (`13-15 16 18`) | this change |
+| PCRE-only patterns on a backtracking matcher, `SecPcreMatchLimit`, MSC_PCRE_LIMITS_EXCEEDED (issue #106); the verify operators step as v3 for `\K` and `\G` | `b7579ce` |
+| The audit log (issue #105): SecAuditEngine and the other SecAuditLog directives, native and JSON, serial and concurrent; `redirect:'...'` without its quotes | `b861f8b` |
+| Coraza's response body processor (`ctl:responseBodyProcessor=JSON` fills RESPONSE_ARGS; XML, as Coraza's, reads nothing into RESPONSE_XML), RES_BODY_PROCESSOR, RES_BODY_ERROR(_MSG), RES_BODY_PROCESSOR_ERROR(_MSG), SecResponseBodyJsonDepthLimit; SecIgnoreRuleCompilationErrors (a faulty rule is left out with its whole chain); the JSON variable (empty, as Coraza's) | `d20e550` |
+| Configuration errors v3 reports (issue #107): SecDefaultAction without a disruptive action (or only `block`), with `id`/`rev`/`ver`/`maturity`/`accuracy`/`chain` or `t:none`, or twice for a phase; `xmlns` not `prefix=http://...`; a `!` with no operator after it | `3144331` |
+| Response bodies as v3 (issue #107): SecResponseBodyAccess off unless On; SecResponseBodyLimit 512 KiB and SecRequestBodyLimit 128 MiB when not set (they were unbounded); SecResponseBodyMimeTypesClear inspects no type; OUTBOUND_DATA_ERROR empty for a body not inspected | `d1f5c8c` |
+| XML into ARGS as v3 (issue #107): attributes (`xml.r.a.@id`) and the text of an element with children are arguments, counted against SecArgumentsLimit and the argument budget (namespace declarations are counted, not added: below); with OnlyArgs a parse error reads `Failed to parse document for ARGS.` | `d1f5c8c`, `a7b407f` |
+| `@validateDTD` (issue #104): an in-house DTD reader and validator, content models run as automata (linear) | `d1f5c8c` |
+| XPath in `XML:` targets (issue #107): location paths, predicates, unions and the common functions, over a tree built for the rule (`variables/xpath.rs`), bounded; prefixes the rule binds with `xmlns` resolved by namespace URI | `d1f5c8c`, `eada139` |
+| `COLLECTION.key` as `COLLECTION:key` (`TX.score`), as v3's scanner reads it | `d1f5c8c` |
+| SecRuleUpdateActionById keeps the rule's disruptive action unless the update names one (it took a rule's `deny` away: fails open), and updates every id and range listed; SecRuleUpdateTargetById takes ids after a range (`13-15 16 18`) | `8a0b0e2` |
 
 ## Missing
 
 Ordered by what to do first. "Both" means v3 and Coraza implement it.
 
-### 1. Coraza's extensions (#101)
+### 1. Coraza's extensions (issue #101)
 
-Done but for `ctl:debugLogLevel`, which comes with the debug log (#105).
+Done but for `ctl:debugLogLevel`, which comes with the debug log (section 5).
 Coraza's own engine tests (`testing/engine`, 165 profiles, 462 stages) run
 against this engine in the gates' suites step (`fetch.sh coraza`); 113
 stages fail, each profile listed in
 `crates/wafi-modsec/tests/data/ext_coraza_engine.known`: 76 are the
 deviations below (22 of them `block` without SecDefaultAction), 37 are gaps
-for #107: a chain started by SecAction, a trailing or leading blank of an
+(issue #107): a chain started by SecAction, a trailing or leading blank of an
 operator's argument, `msg:'x' deny` without a comma, skipAfter to a quoted
 marker, `@pm` capture and TX.1-9, RULE:severity in chains, setenv and
 setvar corners, FULL_REQUEST header lines, XML:/* trimmed, multipart
 `filename*` charset, @restpath on a CONNECT target, regex keys with `\x{..}`,
 non-UTF-8 exclusion names, and @validateSchema with SecArgumentsLimit
-(#104).
+(issue #104).
 
-### 2. GEO and `@geoLookup`, `@rbl` (#102)
+### 2. GEO and `@geoLookup`, `@rbl` (issue #102)
 
 Done: `@geoLookup` with SecGeoLookupDb (a MaxMind DB, read by
 `wafi_common::mmdb`) fills GEO as v3 does from one; `@rbl` with
@@ -94,7 +108,7 @@ SecHttpBlKey asks the resolver the host gives the engine
 gateway's `RblCache` never waits on DNS). Not done: v3's legacy GeoIP
 (`.dat`) databases, a format MaxMind retired.
 
-### 3. File uploads (both) (#103)
+### 3. File uploads (both) (issue #103)
 
 Done: with SecUploadKeepFiles On or SecTmpSaveUploadedFiles On, file parts
 go to SecUploadDir under names of the engine's own (created new, mode
@@ -107,22 +121,22 @@ match), killed after 10 s, 4 KiB of its output read. Not done: Lua
 approvers (`.lua` is refused at load, as all Lua). SecTmpDir is accepted
 and unused (v3 uses it only for its own temporary files).
 
-### 4. Validation and fuzzy hashing (#104)
+### 4. Validation and fuzzy hashing (issue #104)
 
 - **`@validateSchema`:** Coraza's JSON Schema form is done: a `.json` operand is a schema file, compiled at load by `wafi_common::json_schema` (drafts 4 to 2020-12, `$ref`s to files, none fetched); a value that is not JSON, repeats a member name, or violates the schema matches. v3's form, an XML Schema (`.xsd`), is not implemented (the operator does not match).
 - **`@validateDTD`:** done, as v3 (`operators/validate_dtd.rs`): the DTD file is read when the rules load (a missing one fails the load), and the XML body the processor read as a tree is validated against it as libxml2's `xmlValidateDtd` does: elements declared, content models (`EMPTY`, `ANY`, mixed, element content run as an automaton over the children, linear whatever the model), attributes declared and of their type (`ID` unique, `IDREF` to an `ID`, enumerations, `#REQUIRED`, `#FIXED`). As v3, the rule matches when there is no tree (no XML body, a body with an error, SecParseXmlIntoArgs OnlyArgs) or the DTD cannot be read; a parameter entity reference or a conditional section in the DTD is not expanded, so such a DTD cannot be read (fails closed). v3's XML Schema `@validateSchema`, `@validateHash`, `@gsbLookup` and `@rsub` never match, and say so in a warning when the rules load.
 - **`@fuzzyHash`:** done, as v3 (`<file of ssdeep digests> <threshold>`): the value's digest (`wafi_common::ssdeep`, written from the algorithm and checked against libfuzzy digest for digest and score for score, `scripts/testdata/ssdeep-ref.sh`) scores at least the threshold against one of the file's.
 - **SecXmlExternalEntity:** not planned. This engine never fetches external entities, and that stays so.
 
-### 5. ModSecurity audit and debug logs (both) (#105)
+### 5. ModSecurity audit and debug logs (both) (issue #105)
 
 Done: the audit log as v3 writes it (`engine/audit.rs`, `engine/transaction/audit.rs`): SecAuditEngine (On, RelevantOnly, Off), SecAuditLog, SecAuditLog2, SecAuditLogParts (A to K, Z), SecAuditLogType Serial and Concurrent (Parallel), SecAuditLogFormat Native and JSON, SecAuditLogStorageDir, SecAuditLogRelevantStatus (PCRE syntax, look-ahead included), SecAuditLogDirMode, SecAuditLogFileMode and SecAuditLogPrefix, with `ctl:auditEngine` and `ctl:auditLogParts`. A record is kept as v3 keeps it: with the engine On, or RelevantOnly and a relevant status or a message for the audit log. The parts and fields are v3's, the match text (`Matched "Operator ...`) included; times are UTC; the match reference (offsets) is empty. Files open when the rules load (a path that cannot be written fails the load); a concurrent record is a file under the storage directory, named by time and unique id (cut to safe characters), with an index line. Not done: v3's HTTPS type (refused at load), the debug log (SecDebugLog, SecDebugLogLevel, `ctl:debugLogLevel`, accepted and ignored). The gateway keeps its own log as well.
 
-### 6. PCRE-only regular expressions (v3) (#106)
+### 6. PCRE-only regular expressions (v3) (issue #106)
 
 Done: a pattern the linear-time engine refuses for a construct only PCRE's backtracking has (look-around, back-references, atomic groups, possessive quantifiers, `\K`, `\G`, `\Z`, `\h`, `\R`, `\Q...\E`, `(*UTF)`, `(*FAIL)`) runs on a backtracking matcher (`wafi-modsec/src/pcre.rs`), in `@rx`, `@rxGlobal`, the verify operators and key selectors. It matches as PCRE2 does, group for group: checked against libpcre2 on generated patterns (over a million cases, `scripts/testdata/pcre-ref.sh`). Its work is bounded: `SecPcreMatchLimit` steps (1,000,000 when unset; PCRE2's own default is ten times that) and 262,144 backtracking points; past them the rule neither matches nor fails, and MSC_PCRE_LIMITS_EXCEEDED and MSC_PCRE_ERROR are set, with their TX copies (v3's `reportRegexSearchError`; the recommended rule 200005 denies). Linear-time matching stays the default: CRS never reaches this matcher. Not done: recursion and subroutine calls, conditionals, callouts and the backtracking control verbs other than `(*FAIL)` (the pattern is reported at load and its rule never matches).
 
-### 7. Configuration errors and remaining v3.0.19 suite gaps (#107)
+### 7. Configuration errors and remaining v3.0.19 suite gaps (issue #107)
 
 Done: the configuration errors the suite checks, response bodies, XML
 into ARGS, nested Include paths (the suite's runner now resolves them from
@@ -132,7 +146,7 @@ v3's `test/` directory, as v3's runner does), XPath. Left:
 | --- | --- |
 | Directives v3 refuses at load ("not yet supported"), which this engine accepts and ignores: SecConnEngine, SecHash\*, SecGsbLookupDb, SecGuardianLog, SecContentInjection, SecStream\*BodyInspection, SecRuleInheritance, SecRulePerfTime, SecSensorId, SecServerSignature, SecCacheTransformations, SecChrootDir, SecCookieV0Separator, SecStatusEngine, SecInterceptOnError, SecConn\*StateLimit, SecDisableBackendCompression | none fails |
 | A quoted operator argument that spans lines (a CR LF inside the quotes) | 1 |
-| XPath: the rule's `xmlns` prefixes (a prefix matches as written), axes other than child, descendant, self, parent and attribute, arithmetic | none fails |
+| XPath: axes other than child, descendant, descendant-or-self, self, parent and attribute; arithmetic (such an expression selects nothing and is reported at load) | none fails |
 
 ### 8. Not planned without a need
 
@@ -147,10 +161,10 @@ Each is in the `.known` ratchets with its reason.
 
 | This engine | v3 / Coraza | Why |
 | --- | --- | --- |
-| Linear-time regexes, but for the patterns only backtracking can run (#106), which stop at 1,000,000 steps when `SecPcreMatchLimit` is unset | PCRE with limits (v3, ten times that by default), RE2 (Coraza) | no regex denial of service |
+| Linear-time regexes, but for the patterns only backtracking can run (section 6), which stop at 1,000,000 steps when `SecPcreMatchLimit` is unset | PCRE with limits (v3, ten times that by default), RE2 (Coraza) | no regex denial of service |
 | An empty `@rx` pattern matches every value | as v3 (it was refused) | v3's `Rx::evaluate` |
 | ENV holds only what `setenv` set | v3 exposes the process environment | it holds the gateway's secrets |
-| `block` with no SecDefaultAction denies | both let it pass | a rule that says block should block (the owner's decision, 2026-12-26) |
+| `block` with no SecDefaultAction denies | both let it pass | a rule that says block should block (decided 2026-12-26, [decisions.md](decisions.md)) |
 | Reading a whole persistent collection reads this transaction's record | v3 lists every record in the store | one client must not read another's |
 | A setvar on a collection no rule named does nothing | v3 writes to one record every request shares | as ModSecurity v2 |
 | Collections are bounded: 100,000 records, timeout, 256 variables of 64 KiB | v3's in-memory store is unbounded | keys come from requests |
@@ -172,11 +186,11 @@ Each is in the `.known` ratchets with its reason.
 | SecArgumentsLimit counts the query's and the body's arguments together | Coraza counts each source apart | as v3; a long query leaves less room for the body, which then errs |
 | `@inspectFile` kills a program after 10 s (a match) | v3 waits for it | a request is not held forever |
 | A urlencoded, JSON or XML body over SecRequestBodyNoFilesLimit gets SecRequestBodyLimitAction once phase 2's rules have run and none decided: Reject (also when unset) refuses it, ProcessPartial inspects its first bytes | v3 leaves it unparsed and to a rule on REQBODY_ERROR (as here when such a rule decides); ModSecurity v2 and Coraza reject it | without the rule, the body passed uninspected |
-| A body-processor parse error (`MULTIPART`, `JSON`, `XML`, `URLENCODED`) still sets `REQBODY_ERROR` / `URLENCODED_ERROR` AND salvages readable fields, filenames, and XML text nodes into `ARGS_POST` / `FILES` / `XML:/*` within `ArgumentBudget` (#126) | v3 drops all parsed values after a parse/header/DTD/encoding error | backends (PHP, Go, Flask, Spring, libxml2) still parse malformed bodies; keeping `REQBODY_ERROR` enforces `200002` while salvage ensures OWASP CRS rules still block payloads when `200002` is off |
+| A body-processor parse error (`MULTIPART`, `JSON`, `XML`, `URLENCODED`) still sets `REQBODY_ERROR` / `URLENCODED_ERROR` AND salvages readable fields, filenames, and XML text nodes into `ARGS_POST` / `FILES` / `XML:/*` within the argument budget (issue #126, after the WAFFLED evaluation; the salvage is frozen, [waf-request-bodies.md](waf-request-bodies.md)) | v3 drops all parsed values after a parse/header/DTD/encoding error | backends (PHP, Go, Flask, Spring, libxml2) still parse malformed bodies; keeping `REQBODY_ERROR` enforces `200002` while salvage ensures OWASP CRS rules still block payloads when `200002` is off |
 | A raw `#` ends the request target (URI_PARSE_ERROR is set) | Coraza keeps the query after it | rules written for v3 match the values without it; a rule can reject on the flag |
 | REQBODY_PROCESSOR_ERROR is REQBODY_ERROR | Coraza leaves it 0 for arguments over the limit | a rule blocking on it keeps blocking |
 | A `ctl:ruleEngine=On` after `Off` turns the engine back on | Coraza keeps it off for the transaction | the rules after it still run |
-| A body of a type no processor takes (`text/plain`, `application/x-ndjson`, none) is also parsed into ARGS: one strict JSON document (an object or array, within the JSON processor's limits) as JSON (`json.` names; REQBODY_PROCESSOR stays empty, never a body error), with no media type also the form arguments of each of its strings holding the separator, `=`, `%` or `+`; anything else as a form. `SecRequestBodyUnknownArgs Off` turns it off | both leave ARGS empty: only rules reading REQUEST_BODY see it | an application that parses such a body anyway would get an attack no ARGS rule saw. JSON is sniffed because beacons, CSP reports and bot telemetry (Akamai's `sensor_data`) send it so, and split as a form it gave fragments of JSON syntax and of opaque strings that CRS 942550 and the semantic rules took for injections. With no media type Rack and Python's `cgi` read the body as a form, so what they get is still inspected in pieces: each string's form arguments, and the strings, numbers and literals between, though not a value spanning two strings as one (the JSON joining them, such as `","`, is not inspected with them; REQUEST_BODY has it). A declared type the transaction leaves unparsed no mainstream framework reads as a form (they read urlencoded and multipart only, which the transaction parses as such); code that form-parses the raw body itself gets fragments whose text is in a JSON value, `%`-encoded. An application reading the body as JSON now has its values inspected decoded (`\u0027`). The cost of the form view: a body with line breaks gives argument names with line breaks (CRS 921150) once a site allows such types (E11 in [evaluation.md](evaluation.md)) |
+| A body of a type no processor takes (`text/plain`, `application/x-ndjson`, none) is also parsed into ARGS: one strict JSON document (an object or array, within the JSON processor's limits) as JSON (`json.` names; REQBODY_PROCESSOR stays empty, never a body error), with no media type also the form arguments of each of its strings holding the separator, `=`, `%` or `+`; anything else as a form. `SecRequestBodyUnknownArgs Off` turns it off | both leave ARGS empty: only rules reading REQUEST_BODY see it | an application that parses such a body anyway would get an attack no ARGS rule saw. JSON is sniffed because beacons, CSP reports and bot telemetry (Akamai's `sensor_data`) send it so, and split as a form it gave fragments of JSON syntax and of opaque strings that CRS 942550 and the semantic rules took for injections. With no media type Rack and Python's `cgi` read the body as a form, so what they get is still inspected in pieces: each string's form arguments, and the strings, numbers and literals between, though not a value spanning two strings as one (the JSON joining them, such as `","`, is not inspected with them; REQUEST_BODY has it). A declared type the transaction leaves unparsed no mainstream framework reads as a form (they read urlencoded and multipart only, which the transaction parses as such); code that form-parses the raw body itself gets fragments whose text is in a JSON value, `%`-encoded. An application reading the body as JSON now has its values inspected decoded (`\u0027`). The cost of the form view: a body with line breaks gives argument names with line breaks (CRS 921150) once a site allows such types (the evaluation's comparison of the CRS as shipped against the CRS tuned for APIs, E11 in [evaluation.md](evaluation.md)) |
 | A body with no Content-Type has no REQBODY_PROCESSOR | Coraza names it URLENCODED | as v3 |
 | `@geoLookup` without a database, or for an address it lacks, does not match | Coraza's always matches and fills nothing | as v3 |
 | A key or regex selector on ARGS, ARGS_GET, ARGS_POST (a form, not JSON or XML), REQUEST_COOKIES or the FILES collections also finds what was sent under a name PHP files under it (`user.id`, ` user id`, `user[id` are `user_id`); the `*_NAMES` lists hold both names, each entry named by its own (so CRS 921180 counts one parameter once) | v3 knows the name as sent | a PHP backend reads `$_GET['user_id']` (as Coraza, which does not do it for cookies) |
