@@ -225,6 +225,16 @@ suite_crs_tests() { # coreruleset v4.32.0 regression tests (Apache-2.0), the pin
 		LICENSE tests/regression/tests
 }
 
+suite_crs() { # the same release whole enough to run (rules, setup, regression
+	# tests and plugins): CRS_DIR for the corpus tests in wafi-modsec
+	# (tests/crs_conformance.rs, setvar_effects.rs, engine/values.rs), with
+	# crs-setup.conf made from its example as scripts/test/crs-conformance.sh does
+	github crs coreruleset/coreruleset 8721d76b6a308862871bf9ce7f00f4886a49da10 \
+		b72649a3ff48e64e00458e92a1dab0b2cc583e6ef0efc0642b93e5f8674f266e \
+		LICENSE rules crs-setup.conf.example tests/regression
+	cp "$DEST/crs/crs-setup.conf.example" "$DEST/crs/crs-setup.conf"
+}
+
 suite_zstd() { # facebook/zstd v1.5.7 (BSD-3-Clause): the golden decompression
 	# files, and frames from its decodecorpus generator (every block, literals
 	# and sequences mode of RFC 8878), for tools/compare/tests/zstd.rs. The
@@ -286,7 +296,7 @@ suite_coraza() { # corazawaf/coraza v3.9.0 (Apache-2.0): its engine test profile
 	stamp coraza "$pin"
 }
 
-ALL=(json modsecurity libinjection test262 maxmind yaml html wpt rfc cavp hiredis safetensors jsts ucd crs_tests zstd coraza)
+ALL=(json modsecurity libinjection test262 maxmind yaml html wpt rfc cavp hiredis safetensors jsts ucd crs_tests crs zstd coraza)
 for s in "${@:-${ALL[@]}}"; do
 	"suite_$s"
 done

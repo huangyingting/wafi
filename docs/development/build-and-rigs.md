@@ -59,10 +59,10 @@ flowchart LR
 
 - `scripts/dev/build-vm-up.sh` creates and provisions it: build packages,
   clang, Rust with clippy, rustfmt and `wasm32-wasip1`, the tools of the
-  [daily run](#the-daily-run) (`scripts/dev/vm-tools.sh`: valgrind, the
-  nightly toolchain, cargo-fuzz, Node.js 24), and in `~/persist` the test
-  data and the guard model. (The first build VM used the Delete eviction
-  policy and lost everything to an eviction on 2026-12-28.)
+  gate and of the [daily run](#the-daily-run) (`scripts/dev/build-vm-provision.sh`,
+  [below](#the-gate)), and in `~/persist` the test data and the guard
+  model. (The first build VM used the Delete eviction policy and lost
+  everything to an eviction on 2026-12-28.)
 - `scripts/dev/vm-ensure.sh` starts it if deallocated (about a minute),
   waits for SSH and restores `/mnt/build/testdata` from `~/persist`. It is
   serialised by a lock, so several callers may run it at once. When Spot
@@ -77,7 +77,7 @@ What runs there:
 
 | Script | Use |
 | --- | --- |
-| `scripts/dev/vm.sh <label> <worktree> <step>...` | the gates of a worktree: steps `test`, `suites`, `crs`, `clippy`, `fmt`, `compare:<t1,t2>`, `bench:<name>:<filter>` (defined in `scripts/dev/gates.sh`); report in `~/wafi-work/verify/build-sea/<label>/report.txt`, logs beside it. At most `VM_SLOTS` (2) gates run at once and the rest wait (five at once took the VM to a load of 230 and made each gate three times as long); one gate at a time per worktree |
+| `scripts/dev/vm.sh <label> <worktree> [step]...` | the gate of a worktree ([below](#the-gate)): with no step all of `test`, `suites`, `crs`, `e2e`, `clippy`, `fmt`; also `compare:<t1,t2>`, `bench:<name>:<filter>` (defined in `scripts/dev/gates.sh`); report in `~/wafi-work/verify/build-sea/<label>/report.txt`, logs beside it. At most `VM_SLOTS` (2) gates run at once and the rest wait (five at once took the VM to a load of 230 and made each gate three times as long); one gate at a time per worktree |
 | `scripts/dev/vm-cargo.sh <worktree> [--fetch <path>]... -- <cargo args>` | any cargo command; `--fetch release/wafi-gateway` copies artifacts back to `~/wafi-work/verify/build-sea/bin/<name>/` |
 | `scripts/dev/build-bin.sh <label> <worktree> <out>` | a release `wafi-gateway` of a worktree |
 | `scripts/perf/micro/cg.sh <label> <worktree> <bench> "<group/fn>\|<iters>"...` | callgrind instructions per iteration of `tools/compare` benchmarks, portable path (as `scripts/perf/micro/callgrind-check.sh`) |
@@ -91,6 +91,98 @@ tree), so a worktree's builds stay warm and two trees never share
 artifacts. Tar and rsync keep modification times, and a stale artifact once
 made an A/B comparison compare a binary with itself
 ([engineering-lessons.md](engineering-lessons.md) §3, item 10).
+
+## The gate
+
+`scripts/dev/vm.sh <label> <worktree>` with no step runs the whole gate,
+the check before every push: `test suites crs e2e clippy fmt`, in that
+order. Steps can also be named one by one. vm.sh exits 0 only when every
+step passed, and the report says the same on its last line
+(`== done: 0 failed`).
+
+```mermaid
+flowchart LR
+    deps["deps: test data, guard model, reference programs"] --> test
+    redis["Redis: plain, AUTH, ACL, TLS"] --> test
+    test["test (strict)"] --> suites["suites"] --> crs["crs"] --> e2e["e2e"] --> clippy["clippy"] --> fmt["fmt"]
+```
+
+| Step | What runs |
+| --- | --- |
+| `test` | `cargo test --workspace --release --no-fail-fast --features wafi-core/test-hooks`, strict and with every dependency (below); then `shared_state` against the Redis server with a password, `wafi-common` and `wafi-modsec` unit tests at `WAFI_SIMD=portable`, and the classifier's reference test at each `WAFI_CLASSIFIER_ISA` (`portable`, `x86-64-v3`, `x86-64-v4`) |
+| `suites` | every crate's `tests/ext_*.rs` conformance runners, one cargo run per crate, with `--nocapture` so the report shows each suite's counts |
+| `crs` | `scripts/test/crs-conformance.sh`: the OWASP CRS regression corpus, exact pass count |
+| `e2e` | a release build of `wafi-gateway`, `wafi-controller`, `wafi-node-agent` and `wafi-mock-llm`, then `scripts/test/proxy-e2e.py`, `scripts/test/console-smoke.sh` (headless Chrome), `scripts/test/acme-pebble-check.sh` (Pebble in Docker), `scripts/test/xdp.sh` (a network namespace, sudo) and `fleet/scripts/local-e2e.py` |
+| `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
+| `fmt` | `cargo fmt --all --check` |
+| `compare:<t1,t2>`, `bench:<name>:<filter>` | not part of the default run: the named `tools/compare` tests, or one `tools/compare` benchmark |
+
+**Strict mode.** A test that needs something from outside the repository
+(test data, a model, a service, a program, a kernel module) asks for it
+through `wafi_common::test_env`: `require("<VAR>")` returns the variable's
+value, and `missing("<what>")` reports anything else that is absent.
+Without `WAFI_TEST_STRICT` such a test prints `...: skipping` and passes,
+so `cargo test` works on any machine. The gate sets `WAFI_TEST_STRICT=1`,
+and then the same test fails with `<VAR> is not set (WAFI_TEST_STRICT)`:
+a green gate means every test really ran.
+
+**Dependencies.** Before `test` and `suites`, the gate makes sure of each
+one (a step `deps` in the report, logs in `logs/deps.log`) and sets the
+variables that name them:
+
+| Variable | What | Where it comes from |
+| --- | --- | --- |
+| `WAFI_TEST_DATA` | the conformance suites | `scripts/test/testdata/fetch.sh` into `/mnt/build/testdata` (idempotent: a suite already at its pin is skipped) |
+| `WAFI_TEST_UCD`, `WAFI_TEST_JSON_SCHEMA` | Unicode 18 test files, JSON-Schema-Test-Suite | the same, `ucd18/` and `json-schema-test-suite/validation/` |
+| `WAFI_TEST_CORAZA` | Coraza's engine test profiles | `fetch.sh coraza`, dumped with Go |
+| `CRS_DIR` | the CRS release the corpus tests use, with `crs-setup.conf` | `fetch.sh crs` |
+| `WAFI_TEST_GUARD_MODEL` | the prompt-injection model | `wafi-gateway guard fetch-model` (pinned revision, every file's SHA-256 checked), when a file is missing |
+| `WAFI_PCRE_REF`, `WAFI_SSDEEP_REF` | libpcre2 and libfuzzy behind small programs, the references of the regex matcher and ssdeep | `scripts/test/testdata/pcre-ref.sh`, `ssdeep-ref.sh`, built each run |
+| `WAFI_TEST_REDIS_*` | Redis plain, with a password, with an ACL user and over TLS | `scripts/test/redis-servers.sh`, started for the run on ports of its own (from 16400, by the label) and stopped at its end |
+
+What was fetched is copied to `~/persist/testdata` on the OS disk, so a
+deallocated VM gets it back from there. wafi-core's `test-hooks` feature
+is on in `test` and `suites`: without it `ext_protocols.rs`,
+`redis_limits.rs` and the RESP and DNS hook tests compile to nothing, and
+a unit test says so (and fails under strict mode).
+
+**Tools on the VM.** `scripts/dev/build-vm-provision.sh` installs what the
+steps need besides Rust, all on the OS disk: Redis, libpcre2 and libfuzzy
+headers, Docker (for Pebble), `python3-venv`, Node.js (the challenge
+solver test, V8 as regex oracle), Go (the Coraza profiles), Google Chrome
+(the console test), a Python virtual environment with the Fleet
+actuator's requirements (`~/persist/venv-actuator`), and the kernel `tls`
+module, loaded now and at boot (the kernel TLS tests). It checks each one
+before installing, so it takes a second when all is there. build-vm-up.sh
+runs it on a new VM, and the gate runs it before `test`, `suites` and
+`e2e` (under a lock), so a VM provisioned by an older version catches up.
+
+**e2e** scripts listen on fixed ports, so only one gate runs them at a
+time on the VM (a lock; the report says when it waited). They use the
+release binaries of the gate's own target directory.
+
+**The report** (`~/wafi-work/verify/build-sea/<label>/report.txt`) has a
+line per step and sub-step with its exit status and time, the test totals
+(`N passed, N failed, N ignored (N test binaries)`), failing tests,
+panics, errors and any line ending in `: skipping`, and each conformance
+suite's counts. The full output of each is in `logs/<step>.log`.
+
+### Before a commit: scripts/test/quick.sh
+
+`scripts/test/quick.sh` is the quick check before a commit: `cargo fmt
+--all --check`, then clippy and `cargo test --release` of the crates the
+branch changes, measured from its merge base with `origin/security/review`
+(committed and uncommitted changes and untracked files). A change to the
+workspace's `Cargo.toml` or `Cargo.lock` takes the whole workspace.
+
+    scripts/test/quick.sh                  # on this machine
+    scripts/test/quick.sh --vm             # clippy and tests on the build VM (vm-cargo.sh)
+    scripts/test/quick.sh --dependants     # also the crates that depend on the changed ones
+    scripts/test/quick.sh --base <ref>     # changed against another base
+
+It is not strict: tests that need external data skip, and the gate runs them.
+
+### On a VM reached only through run-command
 
 `gates.sh` also runs on a VM reached only through run-command
 (`scripts/dev/verify-vm.sh`): as root it installs the toolchain and

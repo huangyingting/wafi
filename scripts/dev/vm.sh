@@ -2,7 +2,9 @@
 # The gates of one worktree on the build VM, over SSH (the VM is in this
 # machine's VNet: docs/development/build-and-rigs.md). Starts the VM if it is
 # deallocated (vm-ensure.sh); vm-idle.sh deallocates it when idle.
-#   vm.sh <label> <worktree> <step>...   (steps: see gates.sh)
+#   vm.sh <label> <worktree> [step]...   (steps: see gates.sh; none: all of
+#                                          test suites crs e2e clippy fmt)
+# Exits 0 when every step passed.
 # The tree goes to /mnt/build/src-<name> by rsync (mtimes kept: cargo's
 # freshness holds), builds land in /mnt/build/target-<name>; <name> is the
 # worktree's (wt-mem -> mem, the main tree -> main), so a worker's builds
@@ -36,12 +38,18 @@ done
 exec {tree_lock}>"$STATE/vm-tree-$NAME.lock"
 flock -n "$tree_lock" || { echo "vm.sh $LABEL: another gate of $NAME is running, waiting"; flock "$tree_lock"; }
 "$CI/vm-ensure.sh" || exit 1
+# The CRS checkout crs-conformance.sh makes in the tree stays (excluded
+# from --delete), so the crs step does not clone it again each run.
 rsync -a --delete --exclude /target --exclude /tools/compare/target --exclude /fuzz/target \
-  "$TREE"/ "$VM:/mnt/build/src-$NAME/"
-rsync -a "$CI/gates.sh" "$VM:/mnt/build/"
-ssh "$VM" "source ~/.cargo/env; ulimit -n 1048576 2>/dev/null; mkdir -p /mnt/build/out-$LABEL; \
+  --exclude /crates/wafi-modsec/test-rules/ "$TREE"/ "$VM:/mnt/build/src-$NAME/"
+# This label's own copy: another gate may be running another version.
+ssh -n "$VM" "mkdir -p /mnt/build/out-$LABEL"
+rsync -a "$CI/gates.sh" "$VM:/mnt/build/out-$LABEL/gates.sh"
+ssh "$VM" "source ~/.cargo/env; ulimit -n 1048576 2>/dev/null; \
   cd /mnt/build/out-$LABEL && OUT=/mnt/build/out-$LABEL TREE=/mnt/build/src-$NAME TARGET_NAME=$NAME \
-  TARGET_ROOT=/mnt/build TESTDATA=/mnt/build/testdata /mnt/build/gates.sh $LABEL $*"
+  TARGET_ROOT=/mnt/build TESTDATA=/mnt/build/testdata ./gates.sh $LABEL $*"
+code=$?
 mkdir -p ~/wafi-work/verify/build-sea/$LABEL
-rsync -a --delete "$VM:/mnt/build/out-$LABEL/" ~/wafi-work/verify/build-sea/$LABEL/
+rsync -a --delete --exclude /gates.sh --exclude /redis/ "$VM:/mnt/build/out-$LABEL/" ~/wafi-work/verify/build-sea/$LABEL/
 cat ~/wafi-work/verify/build-sea/$LABEL/report.txt
+exit $code

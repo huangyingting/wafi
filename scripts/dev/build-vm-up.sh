@@ -4,10 +4,11 @@
 # warm builds and test data survive an eviction; the first one, with the
 # Delete policy, lost all of it on 2026-12-28), then provisions it: build
 # packages, Rust (clippy, rustfmt, wasm32-wasip1, llvm-tools, cargo-llvm-cov)
-# for azureuser, redis-server (for the tests), the daily run's tools
-# (vm-tools.sh: valgrind, nightly, cargo-fuzz), and the test data in
-# ~/persist (vm-ensure.sh restores it to /mnt after a start), with the
-# guard model in testdata/guard-model (the gate's and tools/compare's tests).
+# for azureuser, the tools of the gate and the daily run
+# (build-vm-provision.sh: Redis, Docker, Node.js, Go, Chrome, valgrind,
+# nightly, cargo-fuzz, ...), and the test data in ~/persist (vm-ensure.sh
+# restores it to /mnt after a start), with the guard model in
+# testdata/guard-model (the gate's and tools/compare's tests).
 #   build-vm-up.sh            create and provision
 set -euo pipefail
 RG=${BUILD_VM_RG:-wafi-build-sea} NAME=${BUILD_VM_NAME:-build-sea} LOC=southeastasia
@@ -43,6 +44,11 @@ ssh -n azureuser@$IP 'set -e
   cargo --version'
 ssh azureuser@$IP bash -s <"$(dirname "$0")/vm-tools.sh"
 ssh -n azureuser@$IP "mkdir -p ~/persist/testdata/guard-model"
+# What the gate needs besides (Redis, Node.js, Go, Chrome, Docker, ...):
+# build-vm-provision.sh, which gates.sh also runs to catch up.
+rsync -a "$(dirname "$0")/build-vm-provision.sh" azureuser@$IP:persist/
+rsync -a "$(dirname "$0")/../../fleet/actuator/requirements.txt" azureuser@$IP:persist/actuator-requirements.txt
+ssh -n azureuser@$IP 'ACTUATOR_REQUIREMENTS=~/persist/actuator-requirements.txt ~/persist/build-vm-provision.sh'
 rsync -a ~/wafi-work/testdata/ azureuser@$IP:persist/testdata/
 MODEL=${GUARD_MODEL:-$HOME/models/deberta-v3-base-prompt-injection-v2}
 rsync -a "$MODEL"/{config.json,tokenizer.json,model.safetensors,LICENSE} azureuser@$IP:persist/testdata/guard-model/
