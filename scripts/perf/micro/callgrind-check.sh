@@ -22,6 +22,9 @@ TOLERANCE=${TOLERANCE:-0.15}
 BASELINE=benches/callgrind-baseline.tsv
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
 export WAFI_SIMD=portable
+# Cargo's "Executable" lines are read below: no colour codes in them
+# (dtolnay/rust-toolchain sets CARGO_TERM_COLOR=always).
+export CARGO_TERM_COLOR=never
 unset WAFI_TEST_GUARD_MODEL WAFI_TEST_MMDB WAFI_TEST_YAML_CORPUS
 
 # bench | group (a filter naming one group) | ours | theirs | iterations
