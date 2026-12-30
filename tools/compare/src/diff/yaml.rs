@@ -24,7 +24,12 @@
 //! "more than one document", tabs before comments, and `!!null` with no
 //! value, which YAML 1.2 (and ours) take; and `[:x]`, which YAML 1.2
 //! takes. libyaml takes a block scalar whose indicator is on the line
-//! after its key or `-`, at their indentation; ours refuses it.
+//! after its key or `-`, at their indentation; ours refuses it. A lone
+//! `-` in a flow collection (`[-]`) starts no plain scalar in YAML 1.2
+//! (yaml-test-suite G5U8): ours refuses it, libyaml reads `-`. A sign
+//! before a hexadecimal or octal integer (`-0o7`), and a binary integer
+//! (`0b101`), are text in YAML 1.2's core schema and ours, numbers in
+//! `serde_yaml`.
 //!
 //! YAML 1.2 reads three more things libyaml does not: `#` right after a
 //! flow indicator (`{a,#x}`) starts no comment, so ours refuses it as a
@@ -243,6 +248,10 @@ pub fn normal(v: &Value) -> Value {
         {
             Value::Null
         }
+        // A sign before a hexadecimal or octal integer (`-0o7`), and a
+        // binary one (`0b101`): text in ours, as YAML 1.2's core schema has
+        // neither, a number in `serde_yaml` (README.md).
+        Value::String(s) if radix_int(s).is_some() => json!(radix_int(s)),
         Value::Number(n) => match n.as_f64() {
             Some(f) if f.fract() == 0.0 && f.abs() < 9e15 => json!(f as i64),
             Some(f) => json!(f),
@@ -252,6 +261,42 @@ pub fn normal(v: &Value) -> Value {
         Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), normal(v))).collect()),
         _ => v.clone(),
     }
+}
+
+/// `+0x1F`, `-0o7`, `0b101` as `serde_yaml` reads them.
+fn radix_int(s: &str) -> Option<i64> {
+    let (negative, rest) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (digits, radix) = match rest.get(..2)? {
+        "0x" => (&rest[2..], 16),
+        "0o" => (&rest[2..], 8),
+        "0b" => (&rest[2..], 2),
+        _ => return None,
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let n = i64::from_str_radix(digits, radix).ok()?;
+    Some(if negative { -n } else { n })
+}
+
+/// Whether a flow collection holds a lone `-` (`[-]`, `{a: -}`): YAML 1.2
+/// starts a plain scalar with `-` only before a character a plain scalar
+/// may hold (yaml-test-suite G5U8), so ours refuses it; libyaml reads `-`.
+fn lone_dash_in_flow(text: &str) -> bool {
+    let b = text.as_bytes();
+    (0..b.len()).any(|i| {
+        b[i] == b'-'
+            && b.get(i + 1).is_none_or(|c| b",[]{}".contains(c))
+            && b[..i]
+                .iter()
+                .rev()
+                .find(|&&c| c != b' ')
+                .is_some_and(|c| b"[{,:".contains(c))
+    })
 }
 
 /// One document: the same value, or both refusing, or a difference
@@ -287,11 +332,19 @@ pub fn compare(doc: &str) -> Result<(), String> {
             Ok(())
         }
         (Err(e), Ok(_)) if e.contains("tabs cannot indent") && doc.contains('\t') => Ok(()),
+        (Err(e), Ok(_))
+            if e.contains("cannot start with an indicator") && lone_dash_in_flow(doc) =>
+        {
+            Ok(())
+        }
         // A block scalar's indicator on the line after its key or `-`, no
-        // further in: libyaml takes it (above).
+        // further in: libyaml takes it (above). (A lone CR ends a line
+        // too: `k:\r|-`.)
         (Err(e), Ok(_))
             if (e.contains("expected `key: value`") || e.contains("unexpected text"))
-                && doc.lines().any(|l| l.trim_start().starts_with(['|', '>'])) =>
+                && doc
+                    .split(['\n', '\r'])
+                    .any(|l| l.trim_start().starts_with(['|', '>'])) =>
         {
             Ok(())
         }

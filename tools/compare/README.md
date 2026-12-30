@@ -180,6 +180,12 @@ describes its own. All of them:
 - U+0085, U+2028 and U+2029 are no line breaks.
 - A top-level block scalar's indentation indicator counts from column -1.
 - `007` is the integer 7.
+- `-0o7`, `+0x1F` and `0b101` are text: the core schema's hexadecimal and
+  octal integers have no sign, and it has no binary ones (serde_yaml reads
+  -7, 31 and 5).
+- In flow, a lone `-` (`[-]`, `{a: -}`) is refused: `-` starts a plain scalar
+  only before a character the scalar may hold (yaml-test-suite G5U8);
+  libyaml reads `-`.
 - Anchors may hold any non-flow character.
 - `[:x]` is a plain scalar, and `{a:}` is `a` with an empty value.
 - In flow, `#` right after an indicator (`{a,#x}`) starts no comment (ours
@@ -189,7 +195,8 @@ describes its own. All of them:
   other than the standard ones, merge keys, anchors or tags on implicit keys,
   repeated keys, single-pair mappings in flow sequences.
 - Ours refuses flow collections that go back to their key's indentation, and a
-  block scalar indicator on the line after its key at the key's indentation.
+  block scalar indicator on the line after its key at the key's indentation
+  (also where a lone CR ends the key's line: `k:\r|-`).
 - Ours keeps integers past 64 bits and `.inf`/`.nan` as text.
 - Ours accepts control characters YAML does not allow in a stream (NUL among
   them).

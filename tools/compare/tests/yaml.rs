@@ -376,3 +376,23 @@ fn edited_documents_agree() {
         |doc| compare_doc(doc),
     );
 }
+
+/// Edited documents the daily run of 2026-12-30 found ours and serde_yaml
+/// reading apart, each a deliberate difference (src/diff/yaml.rs): a lone
+/// `-` in flow, a signed octal integer, and a block scalar indicator on
+/// the line after its key where a lone CR ends the key's line.
+#[test]
+fn found_differences_stay_deliberate() {
+    for doc in [
+        "    dependsOn: [-]\n    jobs:\n      - template: templates/matrix.yml\n",
+        "{a: -}\n",
+        "      -0o7\n",
+        "a: +0x1F\nb: 0b101\n",
+        "in'fo: \r|-\n\n",
+        "m'eta:\r|-\n\n",
+    ] {
+        if let Err(e) = compare_doc(doc) {
+            panic!("{doc:?}: {e}");
+        }
+    }
+}
