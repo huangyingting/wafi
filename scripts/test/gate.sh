@@ -167,7 +167,7 @@ for step in "$@"; do
         [ "$crate" = wafi-core ] && features=(--features test-hooks)
         run "suites-$crate" cargo test --release -p "$crate" "${features[@]}" "${args[@]}" -- --nocapture
         grep -E "^[a-zA-Z0-9_ .:/-]+: [0-9]+ (passed|cases)|passed.*(failed|unsupported)|FEWER" \
-          "$OUT/logs/suites-$crate.log" | head -20 | sed 's/^/  /' >> "$OUT/report.txt"
+          "$OUT/logs/suites-$crate.log" | grep -v "^test result:" | sort -u | head -20 | sed 's/^/  /' >> "$OUT/report.txt"
       done ;;
     crs) run crs scripts/test/crs-conformance.sh; tail -5 "$OUT/logs/crs.log" >> "$OUT/report.txt" ;;
     e2e)
