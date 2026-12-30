@@ -367,8 +367,9 @@ three-VM benchmark setups used only to measure. Both are described in
   clippy and the workspace tests; `waf-conformance` (the CRS corpus, exact
   count) and `waf-modsecurity-suites` (the ModSecurity v3 suites against
   their `.known` ratchets); XDP (with the proxy end-to-end test and the
-  console smoke test), ACME against Pebble, the actuator's Python tests, the
-  Fleet end-to-end test (`fleet/scripts/local-e2e.py`) and the Bicep templates.
+  console smoke test) and ACME against Pebble. (The Spot deployment's tests,
+  its actuator, end-to-end test and Bicep templates, moved with it to
+  [spotkeeper](https://github.com/huangyingting/spotkeeper).)
 - `.github/workflows/conformance.yml`: the gated suites with their data
   (fetched at pinned versions, SHA-256 checked, cached), Redis with AUTH,
   an ACL user and TLS (`scripts/test/redis-servers.sh`), the guard model at

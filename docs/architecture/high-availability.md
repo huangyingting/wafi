@@ -3,15 +3,17 @@
 One gateway is one point of failure: every site behind it goes down with
 it. Two or more gateways, sharing their security state, remove it. This
 document is for operators who run more than one gateway: what the
-instances share and how, how the Fleet deployment tooling
-(`fleet/scripts/deploy.py`) creates several gateway VMs, and how clients reach
-them.
+instances share and how, how several gateway VMs are laid out on Azure,
+and how clients reach them.
 
 The state sharing works for any set of gateways (`[security.redis]` in the
 gateway's configuration file,
-[gateway.md](../gateway.md#several-instances-siem-cdns)); the deployment and load
-balancer sections are specific to `fleet/scripts/deploy.py` and its Bicep
-templates ([fleet/operations.md](../fleet/operations.md)).
+[gateway.md](../gateway.md#several-instances-siem-cdns)). The Azure layouts
+are general; the deployment tooling that creates them from an environment
+file, a `scripts/deploy.py` and its Bicep templates, belongs to
+[spotkeeper](https://github.com/huangyingting/spotkeeper) (Azure Spot
+capacity management, which deploys the gateway in front of its Spot VM
+pools), and the commands below are its.
 
 ```mermaid
 flowchart LR
@@ -60,7 +62,7 @@ keeps serving.
 
 ## Deploying several gateways
 
-The environment file's `gateway` object takes:
+spotkeeper's environment file's `gateway` object takes:
 
 ```json
 "gateway": {
@@ -70,7 +72,7 @@ The environment file's `gateway` object takes:
 }
 ```
 
-`fleet/scripts/deploy.py ENV.json infra` creates the VMs (`<name>`,
+`scripts/deploy.py ENV.json infra` creates the VMs (`<name>`,
 `<name>-1`, ...). `configure` installs the same bundle on every one (through
 Azure run-command). The first instance keeps the single gateway's resource
 names, so an existing deployment grows without being recreated.
@@ -102,8 +104,10 @@ serve without it.
 
 ## Checking a layout without deploying
 
+In a spotkeeper checkout:
+
 ```bash
-az deployment group what-if -g <rg> --template-file fleet/infra/gateway/main.bicep \
+az deployment group what-if -g <rg> --template-file infra/gateway/main.bicep \
   --parameters name=<name> dnsLabel=<label> sshPublicKey=... adminSourceCidrs='[...]' \
                instanceCount=2 loadBalancer=standard zones='["1","2"]'
 ```

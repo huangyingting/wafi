@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wafi_auth::keys::{KeyStore, new_key};
-use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
 use wafi_common::json;
 use wafi_core::App;
 use wafi_core::config::{Circuit, Config, Edge, Timeouts, Tls};
@@ -16,6 +15,7 @@ use wafi_core::ext::Gateway;
 use wafi_core::public_router;
 use wafi_core::waf::WafConfig;
 use wafi_gateway::{Settings, build_parts};
+use wafi_llm::node_table::{GatewayNode, NodeTable, RouteState};
 use wafi_mock_llm::{AppState as MockState, Args as MockArgs};
 
 fn repo(path: &str) -> PathBuf {

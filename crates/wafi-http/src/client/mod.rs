@@ -1,6 +1,6 @@
 //! An outbound HTTP/1.1 client for WaFi's own calls: ACME, threat feeds,
-//! OAuth/OIDC, cloud metadata, log export, model and rule downloads, the
-//! controller's actuator, LLM backends and plugin callouts. It replaces
+//! OAuth/OIDC, cloud metadata, log export, model and rule downloads, LLM
+//! backends and plugin callouts. It replaces
 //! `reqwest` with the API those callers used, on top of the inline,
 //! per-thread pooled connections of [`crate::client::h1`].
 //!

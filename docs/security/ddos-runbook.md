@@ -78,13 +78,16 @@ Prometheus alert:
    a decision on cost.
 
    ```bash
-   fleet/scripts/deploy.py ENV.json ddos status
-   fleet/scripts/deploy.py ENV.json ddos enable --yes     # refused without --yes
-   fleet/scripts/deploy.py ENV.json ddos disable          # when it is over
+   az network public-ip show -g <rg> -n <gateway ip> --query ddosSettings.protectionMode
+   az network public-ip update -g <rg> -n <gateway ip> --ddos-protection-mode Enabled
+   az network public-ip update -g <rg> -n <gateway ip> --ddos-protection-mode Disabled   # when it is over
    ```
 
-   Set `"ddos_ip_protection": true` in the environment's gateway so the
-   next `infra` run keeps it.
+   For a gateway deployed by
+   [spotkeeper](https://github.com/huangyingting/spotkeeper),
+   `scripts/deploy.py ENV.json ddos status|enable --yes|disable` runs the
+   same commands; set `"ddos_ip_protection": true` in its environment's
+   gateway too, so the next `infra` run keeps it.
 4. **A scrubbing front.** Azure Front Door or a CDN such as Cloudflare in
    front of the gateway absorbs floods at the edge of their networks. Then:
    - `edge.trusted_proxies` lists the front's addresses (clients are known

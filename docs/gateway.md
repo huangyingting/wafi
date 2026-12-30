@@ -53,6 +53,7 @@ reference: look up the section you need.
   - [WAF](#waf): what the WAF loads and how the CRS and the semantic rules decide together
   - [Authentication](#authentication): API keys, Entra ID, any OAuth 2.0 / OpenID Connect provider
   - [LLM routing](#llm-routing): pools, providers, models
+  - [Dynamic backend pool API](#dynamic-backend-pool-api): backends set at run time by an orchestrator
 - [Security policy](#security-policy)
   - [Rules](#rules), [Bots](#bots)
   - [Profiles: how each site and route is protected](#profiles-how-each-site-and-route-is-protected)
@@ -1703,6 +1704,7 @@ max_concurrent_requests = 2048  # across all callers
 max_attempts = 3                # backends tried per request
 stream_coalesce_ms = 0          # see below; at most 100
 # backend_api_key_file = "/etc/wafi/secrets/backend.key"   # sent to pool backends (vLLM --api-key)
+# node_table_file = "/var/lib/wafi/gateway/nodes.json"    # see "Dynamic backend pool API" below
 
 [request_limits]                # requests asking for more are refused (400)
 max_output_tokens = 16384
@@ -1725,6 +1727,74 @@ quarter at 1,000 streams (21 against 28 µs; the 99th percentile of the time
 to the first token no worse) and added about 10 ms to the 99th percentile
 of the gap between tokens; 10 ms gained nothing (2026-12-29;
 [evaluation.md](benchmarks/evaluation.md#l1-streamed-completions-and-stream-write-coalescing-2026-12-29)).
+
+
+### Dynamic backend pool API
+
+A pool's backends need not be fixed in `[[pools]]`. An orchestrator (an
+autoscaler, or a manager of short-lived VMs) can tell the gateway at run
+time which backends ("nodes") serve each pool, and take them away
+gracefully. [spotkeeper](https://github.com/huangyingting/spotkeeper), a
+manager of Azure Spot VM capacity, is one such orchestrator: it adds the
+replacement when Azure evicts a Spot VM and drains the VM that received
+the eviction notice.
+
+```mermaid
+sequenceDiagram
+    participant O as orchestrator
+    participant G as gateway (admin listener)
+    participant N as nodes
+    O->>G: PUT /admin/v1/nodes {version, nodes}
+    G-->>O: 200 {version}, or 409 stale_version
+    Note over G,N: new requests go to ready nodes only;<br/>draining nodes finish what they have
+    G->>N: requests
+```
+
+The orchestrator sends the complete table each time, on the admin listener
+with the admin token:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  127.0.0.1:9101/admin/v1/nodes -d '{
+  "version": 7,
+  "nodes": [
+    {"id": "jpe-1", "region": "japaneast", "model": "llama-70b",
+     "base_url": "http://10.77.1.11:8000", "state": "ready"},
+    {"id": "sea-1", "region": "southeastasia", "model": "llama-70b",
+     "base_url": "http://10.77.2.11:8000", "state": "draining"}
+  ]}'
+```
+
+- **`model`** is the pool the node serves: the name `[[models]]` targets
+  use (`{ pool = "llama-70b" }`), or, without `[[models]]`, the public
+  model name itself. Nodes join the `[[pools]]` backends of the same name,
+  which stay whatever the table says.
+- **`state`**: `ready` nodes take new requests; `draining` nodes take none
+  and finish those they have. A node missing from the table gets no new
+  requests either; requests already on it finish.
+- **`base_url`**: the backend's origin, without `/v1` (`http` or `https`,
+  no path, query or user name). Unspecified, multicast, broadcast,
+  link-local and cloud metadata addresses are refused.
+- **`version`**: a table older than the one the gateway holds is refused
+  (`409 {"error": "stale_version", "current": N}`); the same version again
+  is accepted. An orchestrator that restarts must not go back: spotkeeper
+  puts its restart count in the high 32 bits.
+- **`region`** labels the node in the metrics.
+
+A table with a node that lacks an `id` or `model`, or whose `base_url` is
+refused, is refused whole (`400 {"error": "invalid_node", "node_id": ...,
+"message": ...}`). `GET /admin/v1/nodes` returns the table in use, with
+each node's `ready`, `inflight` and `circuit_open` (a node that just
+failed is avoided for a while).
+
+Requests are balanced over a pool's ready nodes by the power of two
+choices: two at random, the one with fewer requests in flight. With
+`node_table_file` set, the gateway saves each accepted table there and
+loads it at start, so a restarted gateway routes at once instead of
+waiting for the orchestrator. Metrics: `wafi_gateway_node_ready`,
+`wafi_gateway_node_inflight_requests` (per node) and
+`wafi_gateway_node_table_version`. The types are in
+`crates/wafi-llm/src/node_table.rs`.
 
 ## Security policy
 
@@ -2191,7 +2261,7 @@ rate unchanged.
   layers stay f16, because in int8 they changed verdicts.
 * **Speed** depends on the CPU family. Measured times for each precision,
   1 and 4 threads, short and long texts, are in
-  [choosing Azure VM sizes](fleet/azure-vm-sizes.md#classifier-speed-per-cpu-family).
+  [choosing Azure VM sizes](performance/azure-vm-sizes.md#classifier-speed-per-cpu-family).
   - When first measured (2026-12-23, Xeon 8370C, 4 threads, `f16`), a
     12-token prompt took 11 ms, 135 tokens 71 ms and 553 tokens 321 ms.
   - PyTorch on the same CPU took 62 ms at 15 tokens, about 115 ms at 135
@@ -2587,11 +2657,12 @@ For that, traffic has to be absorbed before it reaches the VM:
 
 * Azure's free DDoS infrastructure protection covers every public IP;
 * Azure DDoS IP Protection adapts that protection to your traffic, about
-  US$199 per IP a month. When the gateway is deployed with WaFi's Azure
-  scripts, set `"ddos_ip_protection": true` in the environment file's
-  `gateway` section (`fleet/deploy/environments/example.json`) and run
-  `fleet/scripts/deploy.py <env>.json infra`. (`"http3": true` likewise opens
-  UDP 443 and turns HTTP/3 on.)
+  US$199 per IP a month. Turn it on for the gateway's public IP with
+  `az network public-ip update -g <rg> -n <ip> --ddos-protection-mode Enabled`.
+  A gateway deployed by [spotkeeper](https://github.com/huangyingting/spotkeeper)'s
+  scripts takes `"ddos_ip_protection": true` in its environment file's
+  `gateway` section instead (`"http3": true` there likewise opens UDP 443
+  and turns HTTP/3 on).
 * a CDN or proxy in front (Azure Front Door, Cloudflare), with
   `trusted_proxies` and `require_header` so the origin cannot be reached
   around it.
@@ -3036,8 +3107,9 @@ Matches are audited with `source = "patch"`; a patch may expire.
 **Origins** should only answer the gateway, or attackers go around it:
 see [origin-lockdown.md](security/origin-lockdown.md). `origin_auth` on a site
 signs every upstream request (`X-WaFi-Origin`, checked by the origin or
-with `wafi-gateway origin verify`), and `fleet/scripts/deploy.py <env>.json
-lock-origin` restricts the origin's network to the gateway.
+with `wafi-gateway origin verify`), and two network security group rules
+restrict the origin's network to the gateway (origin-lockdown.md gives
+them).
 
 ### Floods that fill the link
 
@@ -3059,8 +3131,7 @@ Metrics `wafi_gateway_nic_rx_bits_per_second`,
 `wafi_gateway_nic_rx_packets_per_second`,
 `wafi_gateway_nic_rx_dropped_per_second`,
 `wafi_gateway_nic_utilization_percent`; a `volumetric_suspected` audit
-event. What to do next (Azure DDoS IP Protection with
-`fleet/scripts/deploy.py <env>.json ddos enable --yes`, a scrubbing service in
+event. What to do next (Azure DDoS IP Protection, a scrubbing service in
 front) is in [ddos-runbook.md](security/ddos-runbook.md); running several gateways
 in [high-availability.md](architecture/high-availability.md).
 

@@ -1160,7 +1160,7 @@ was (64%, 69%, 43%, 55%) in every variant.
 **conntrack.** On every Azure Ubuntu VM `nf_conntrack` is loaded and
 tracks every flow even without a firewall of ours: the Azure agent's
 `table ip security` OUTPUT rule (`ct state invalid,new drop` for
-168.63.129.16) uses it. The gateway VM's own nftables (`fleet/infra/gateway`)
+168.63.129.16) uses it. The gateway VM's own nftables (from the gateway VM template, now spotkeeper's `infra/gateway`)
 also admit replies by `ct state established`. `__nf_conntrack_find_get`
 and its kin are about 4% of the gateway's samples; all netfilter symbols
 about 6% (`profile.sh`, HTTP/1.1 1 KiB). A raw-table `notrack` for the

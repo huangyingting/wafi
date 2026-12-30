@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use wafi_common::current::Current;
-use wafi_common::gateway::{GatewayNode, NodeTable, RouteState};
 pub(crate) use wafi_core::{is_forbidden_backend_ip, is_forbidden_metadata_host};
+
+use crate::node_table::{GatewayNode, NodeTable, RouteState};
 
 fn validate_backend_url_common(raw: &str) -> Result<wafi_http::url::Url, String> {
     let url = wafi_http::url::Url::parse(raw).map_err(|e| {
@@ -152,7 +153,8 @@ pub enum UpdateError {
 pub struct NodeRegistry {
     table: Current<Table>,
     update_lock: std::sync::Mutex<()>,
-    /// Backends from configuration; always present alongside controller nodes.
+    /// Backends from configuration; always present alongside the
+    /// orchestrator's nodes (`PUT /admin/v1/nodes`).
     static_nodes: Vec<Arc<NodeRuntime>>,
 }
 

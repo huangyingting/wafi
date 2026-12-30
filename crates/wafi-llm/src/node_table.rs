@@ -1,4 +1,9 @@
-//! Controller → gateway: the routable node table.
+//! The node table of the dynamic backend pool API: the gateway's routable
+//! LLM backends ("nodes"), set at run time by an orchestrator through
+//! `PUT /admin/v1/nodes` on the admin listener (`docs/gateway.md`,
+//! "Dynamic backend pool API"). spotkeeper, a manager of Azure Spot VM
+//! capacity, is one such orchestrator; these types are the JSON contract,
+//! and clients keep their own copy of it.
 
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +13,8 @@ use serde::{Deserialize, Serialize};
 pub enum RouteState {
     /// Accepts new requests.
     Ready,
-    /// Finishing in-flight requests only (eviction notice received).
+    /// Finishing in-flight requests only (the orchestrator is taking it
+    /// away, for example after an eviction notice).
     Draining,
 }
 
@@ -22,16 +28,10 @@ pub struct GatewayNode {
     pub state: RouteState,
 }
 
-/// The complete set of routable nodes. The controller always sends the whole
-/// table; the gateway rejects versions older than the one it holds.
+/// The complete set of routable nodes. The orchestrator always sends the
+/// whole table; the gateway rejects versions older than the one it holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeTable {
     pub version: u64,
     pub nodes: Vec<GatewayNode>,
-}
-
-/// Version numbers embed the controller epoch in the high 32 bits so a
-/// restarted controller (new epoch) always supersedes tables from older runs.
-pub fn table_version(epoch: u64, counter: u64) -> u64 {
-    (epoch << 32) | (counter & 0xffff_ffff)
 }

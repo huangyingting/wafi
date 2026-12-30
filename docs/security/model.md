@@ -282,15 +282,23 @@ for exceptions.
 | Outage during changes | Reloads and upgrades hand the listening sockets to a new process (no refused connection); a configuration that fails to start leaves the running gateway serving |
 | Log flooding | Bounded log queues (dropped and counted, never blocking requests); logs rotated at 512 MB, checked hourly |
 
-### The Fleet back end (GPU nodes behind the gateway)
+### Dynamic backends (the node table)
+
+An orchestrator can set a pool's backends at run time through
+`PUT /admin/v1/nodes` (the dynamic backend pool API,
+[gateway.md](../gateway.md#dynamic-backend-pool-api)).
 
 | Threat | Controls |
 | --- | --- |
-| Backend exposure | Backends have no inbound path from the internet; only the hub reaches them through WireGuard; backend API key |
-| WireGuard port open to the internet | Silent to unauthenticated packets (no handshake response without a valid peer key); only configured peers' tunnel addresses are accepted |
-| Lateral movement between nodes | Node firewalls admit only the hub; the hub does not forward |
-| Rogue or stale controller | Epoch/generation fencing at every actuator |
-| Leaked actuator key | Actuator accepts calls only from the gateway IP; its identity can only power VMs in its node resource groups |
+| Someone else rewrites the routing | The API is on the admin listener (loopback by default) and takes the admin token |
+| A node table that points the gateway at internal services (server-side request forgery) | `base_url` must be a plain `http`/`https` origin with no user name, path or query; unspecified, multicast, broadcast, link-local and cloud metadata addresses are refused; one bad node refuses the whole table |
+| A stale orchestrator undoing a newer one's table | Versions only go forward (`409 stale_version`) |
+
+The back ends themselves (how they are reached, isolated and started) are
+the deployment's. [spotkeeper](https://github.com/huangyingting/spotkeeper),
+which runs Azure Spot VM pools behind the gateway, describes its own:
+WireGuard tunnels dialled by the nodes, nodes without inbound access,
+fenced controllers, per-tenant actuators with managed identities.
 
 ## 5. The WAF
 
@@ -476,23 +484,20 @@ set on every response.
 | Secret | Where |
 | --- | --- |
 | API keys | SHA-256 hashes only, `/var/lib/wafi/gateway/keys.json` |
-| Gateway admin token, backend key, actuator function keys | `/etc/wafi/secrets` (root:wafi 0640) |
-| WireGuard hub key | `/etc/wireguard/wg0.conf` (root 0600) |
-| WireGuard node keys, backend key | Node custom data (secure deployment parameter), on node 0600/0640 |
-| All deployment secrets | `.secrets/<env>/` on the operator machine, never committed |
+| Gateway admin token, backend key (`backend_api_key_file`), other secret files the configuration names | `/etc/wafi/secrets` (root:wafi 0640) |
 
-Actuators use their managed identity; no client secret exists anywhere.
-Their storage accounts accept Microsoft Entra authorization only and, in the
-default `private` network mode, are reachable only through a private
-endpoint in the actuator's own VNet.
+Calls to Azure services (Managed Redis, Content Safety, Azure OpenAI,
+Azure Monitor) can authenticate with the VM's managed identity instead of a
+stored secret.
 
 ## 10. Hosts
 
-* Ubuntu 24.04, Trusted Launch (secure boot, vTPM), unattended security
-  updates; the gateway also uses Azure automatic guest patching (reboots are
-  scheduled by an operator).
-* SSH: keys only, no root login, no forwarding, gateway only from operator
-  CIDRs; nodes accept no inbound connections at all.
-* Services run as the unprivileged `wafi` user with systemd sandboxing
-  (read-only system, no new privileges, syscall filter, no capabilities
-  except `CAP_NET_BIND_SERVICE` for the gateway).
+* The shipped systemd units (`deploy/gateway/systemd/`) run the gateway as
+  the unprivileged `wafi` user with systemd sandboxing (read-only system,
+  no new privileges, syscall filter, no capabilities except
+  `CAP_NET_BIND_SERVICE`).
+* The host itself (operating system, patching, SSH) is the deployment's.
+  The gateway VMs spotkeeper deploys run Ubuntu 24.04 with Trusted Launch
+  (secure boot, vTPM), unattended security updates and Azure automatic
+  guest patching, and take SSH with keys only, from operator addresses
+  only.

@@ -22,20 +22,31 @@ flowchart LR
 
 ## 1. The network
 
-`fleet/scripts/deploy.py lock-origin` writes two NSG rules on the origin's
-network security group: allow the gateway's address to the origin's ports,
-then deny every other source (the virtual network included).
+Two rules on the origin's network security group (NSG, Azure's
+firewall for a subnet or network interface): allow the gateway's address
+to the origin's ports, then deny every other source (the virtual network
+included). With the Azure CLI:
 
 ```bash
-fleet/scripts/deploy.py ENV.json lock-origin \
-  --nsg-resource-group rg-shop --nsg nsg-shop-backend --ports 443,8080 \
-  [--source 20.1.2.3/32]      # the gateway (default: its public IP)
-  [--load-balancer]           # also Azure load balancer health probes
-  [--dry-run]                 # print the az commands only
+# 1. The gateway (20.1.2.3) may reach ports 443 and 8080. Behind an Azure
+#    load balancer, add AzureLoadBalancer to the sources for its probes.
+az network nsg rule create --resource-group rg-shop --nsg-name nsg-shop-backend \
+  --name wafi-allow-gateway --priority 100 --access Allow --direction Inbound \
+  --protocol Tcp --source-address-prefixes 20.1.2.3/32 --destination-port-ranges 443 8080 \
+  --description "WaFi: only the gateway reaches the origin"
+# 2. Nothing else may (a lower priority: evaluated after rule 1).
+az network nsg rule create --resource-group rg-shop --nsg-name nsg-shop-backend \
+  --name wafi-deny-direct --priority 110 --access Deny --direction Inbound \
+  --protocol Tcp --source-address-prefixes '*' --destination-port-ranges 443 8080 \
+  --description "WaFi: no direct access around the gateway"
 ```
 
 An origin reached over a private network sees the gateway's private
-address: give that with `--source`.
+address: allow that one instead. A gateway deployed by
+[spotkeeper](https://github.com/huangyingting/spotkeeper) gets the same two
+rules from its `scripts/deploy.py ENV.json lock-origin --nsg-resource-group
+rg-shop --nsg nsg-shop-backend --ports 443,8080` (`--dry-run` prints the
+commands).
 
 ## 2. Each request
 

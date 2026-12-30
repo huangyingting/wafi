@@ -21,10 +21,11 @@ Terms used below:
 **What exists.** Test machines come and go; check before relying on one
 (`az vm list -d -o table`, `scripts/dev/rig-lease.sh list`). Whatever is
 missing is recreated by the scripts below in about 30 minutes (§3). The
-Fleet deployment (gateway VM, GPU node, actuator function) is recreated
-from `fleet/infra/*.bicep` by `fleet/scripts/deploy.py <environment file> up`
-([fleet/operations.md](../fleet/operations.md)); environment files and
-`.secrets/` are not in the repository. Open work is in the GitHub issues
+Spot LLM deployment (gateway VM, node pools, actuator functions) is
+recreated from its environment file by `scripts/deploy.py <environment
+file> up` in the [spotkeeper](https://github.com/huangyingting/spotkeeper)
+repository, where that deployment's tooling moved; environment files and
+`.secrets/` are in no repository. Open work is in the GitHub issues
 labelled `follow-up`.
 
 ## 1. Roles
@@ -145,7 +146,7 @@ key in `~/.ssh/id_rsa` (the scripts put the public key on every VM).
      --assignee <your object id> --scope <the account's id>
    export WAFI_BENCH_STORAGE=<name>
    ```
-   CPU families and the VM size for each: [azure-vm-sizes.md](../fleet/azure-vm-sizes.md).
+   CPU families and the VM size for each: [azure-vm-sizes.md](../performance/azure-vm-sizes.md).
 
 Constraints that shape all of this: no inbound SSH from the
 internet (rigs and the build VM are reached on private addresses in the

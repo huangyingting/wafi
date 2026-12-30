@@ -2827,21 +2827,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wafi-controller"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "serde",
- "tokio",
- "toml",
- "tracing",
- "wafi-common",
- "wafi-http",
- "wafi-http-types",
-]
-
-[[package]]
 name = "wafi-core"
 version = "0.1.0"
 dependencies = [
@@ -3031,20 +3016,6 @@ dependencies = [
  "wafi-common",
  "wafi-inspect",
  "wafi-semantic",
-]
-
-[[package]]
-name = "wafi-node-agent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "tokio",
- "toml",
- "tracing",
- "wafi-common",
- "wafi-http",
- "wafi-http-types",
 ]
 
 [[package]]

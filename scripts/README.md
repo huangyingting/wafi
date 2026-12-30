@@ -42,4 +42,6 @@ The WAF has scripts in two places on purpose: `waf/` measures detection on
 its own (in process, on the datasets), `eval/waf/` measures it through each
 proxy on a rig as part of the whole evaluation.
 
-The Fleet deployment's scripts are in [`fleet/scripts/`](../fleet/scripts/).
+The scripts that deploy the gateway with its Spot VM pools on Azure (and
+its end-to-end tests) moved with that deployment to
+[spotkeeper](https://github.com/huangyingting/spotkeeper).

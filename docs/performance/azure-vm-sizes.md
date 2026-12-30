@@ -1,7 +1,7 @@
 # Choosing Azure VM sizes
 
 This page is for whoever picks the Azure VM size for a WaFi gateway (or a
-Fleet model node, or a test VM of a given CPU family). WaFi picks
+test VM of a given CPU family). WaFi picks
 CPU-specific code at start-up: AVX-512 or AVX2 on x86, NEON on Arm, plus
 special instructions where the CPU has them, such as SHA-NI (SHA hashing),
 AVX-512 VNNI and BF16 (int8 and bfloat16 dot products), AMX (Intel's matrix
@@ -9,7 +9,7 @@ units), and Arm's BF16 and I8MM. Every path has a portable fallback, so any
 size runs WaFi correctly; the size decides how fast. This page maps the
 Azure VM series to their CPUs and instruction sets, gives the
 prompt-injection classifier's measured speed per CPU family, and recommends
-sizes for the gateway and the model nodes.
+sizes for the gateway.
 
 ## Series share CPUs within a generation
 
@@ -92,25 +92,21 @@ prompt-injection classifier. It needs little memory.
 Avoid:
 
 * **B series in production.** Once CPU credits run out, a burstable VM
-  drops to its baseline. B2als_v2 remains the default for tests
-  (`fleet/infra/gateway/main.bicep`, `fleet/deploy/environments/example.json`).
+  drops to its baseline. B2als_v2 suits tests (it is the default of the
+  gateway VM template in spotkeeper, below).
 * **M, HB, HX and N series.** They are priced for memory, HPC or GPUs that
   the gateway doesn't use.
 * **Confidential sizes (DC, EC), unless you need memory encryption.** They
   have the same instructions as their generation, at some extra cost per
   request.
 
-### Model nodes
+### LLM backends
 
-Model nodes belong to the Fleet deployment
-([fleet/architecture.md](architecture.md)). They are meant to run
-vLLM on Spot GPU sizes (N series). Today the nodes run `wafi-mock-llm`, an
-OpenAI-compatible simulator, on small CPU sizes. The following aren't built
-yet:
-
-* the NVIDIA driver and vLLM in the node image;
-* GPU health and metrics in the node agent;
-* placing models by GPU memory in the controller.
+The model servers behind an `llm` site are not the gateway's, and need
+sizes for their model (GPU sizes, the N series, for vLLM).
+[spotkeeper](https://github.com/huangyingting/spotkeeper), which keeps
+pools of Azure Spot VMs as backends of the gateway, has its own guide for
+them, and deploys the gateway VM itself with the sizes above in mind.
 
 The classifier stays on the gateway's CPU. It is small enough that copying
 short texts to a GPU and back would cost more than the GPU saves.

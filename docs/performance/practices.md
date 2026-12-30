@@ -126,7 +126,7 @@ gives timings that lie.
    busy development machine and a 0.89× loss on a quiet VM (#90). Use
    `scripts/dev/verify-vm.sh` (a Spot VM created on demand) or a leased
    rig (`scripts/dev/rig-lease.sh`), and the families in
-   [azure-vm-sizes.md](../fleet/azure-vm-sizes.md).
+   [azure-vm-sizes.md](azure-vm-sizes.md).
 6. **Use the shipping build profile and the real shapes.** Kernels tuned on
    large square products, in a scratch crate with default settings, or on
    cache-hot samples gave answers production never sees (#85).

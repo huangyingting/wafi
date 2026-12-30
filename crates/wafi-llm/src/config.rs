@@ -25,8 +25,9 @@ pub const CONFIG_KEYS: &[&str] = &[
 pub struct LlmConfig {
     /// Shared secret presented to backends (vLLM `--api-key`).
     pub backend_api_key_file: Option<PathBuf>,
-    /// Last node table from the controller, so a restarted gateway serves
-    /// immediately instead of waiting for the next push.
+    /// Last node table from the orchestrator (`PUT /admin/v1/nodes`), so a
+    /// restarted gateway serves immediately instead of waiting for the next
+    /// push.
     pub node_table_file: Option<PathBuf>,
     /// Upper bound on concurrent proxied requests across all keys.
     #[serde(default = "default_max_concurrent")]
@@ -50,8 +51,8 @@ pub struct LlmConfig {
     /// External OpenAI-compatible endpoints usable as targets.
     #[serde(default)]
     pub providers: Vec<Provider>,
-    /// Backends defined in configuration (standalone use without the
-    /// controller); merged with controller-managed nodes of the same pool.
+    /// Backends defined in configuration (use without an orchestrator);
+    /// merged with the orchestrator's nodes of the same pool.
     #[serde(default)]
     pub pools: Vec<StaticPool>,
 }

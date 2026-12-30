@@ -15,7 +15,6 @@ flowchart TB
     waf --> bench["benchmarks/: what was measured and the results"]
     perf --> bench
     dev["development/: testing, machines, decisions, lessons"]
-    fleet["fleet/: the Fleet LLM deployment"]
 ```
 
 ## Running the gateway
@@ -62,6 +61,7 @@ flowchart TB
 | [performance/practices.md](performance/practices.md) | What optimising WaFi taught, and how to measure without hardware counters |
 | [performance/tuning.md](performance/tuning.md) | Every tuning question: method, result and decision, dated |
 | [performance/component-results.md](performance/component-results.md) | Each in-house component against the crate it replaced |
+| [performance/azure-vm-sizes.md](performance/azure-vm-sizes.md) | Choosing Azure VM sizes for the gateway, with the classifier's speed per CPU family |
 | [performance/flamegraphs/](performance/flamegraphs/README.md) | CPU flame graphs of the gateway |
 
 ## Benchmarks and evaluation
@@ -86,13 +86,13 @@ flowchart TB
 | [development/decisions.md](development/decisions.md) | Decisions, dated, with what each replaced |
 | [development/engineering-lessons.md](development/engineering-lessons.md) | Lessons from security fixes, differential tests and shared branches |
 
-## Fleet
+## Moved out
 
-| Document | What it covers |
-| --- | --- |
-| [fleet/architecture.md](fleet/architecture.md) | The Fleet LLM service: one deployment of the gateway on Spot GPU VMs |
-| [fleet/operations.md](fleet/operations.md) | Deploying and running Fleet |
-| [fleet/azure-vm-sizes.md](fleet/azure-vm-sizes.md) | Choosing Azure VM sizes, with the classifier's speed per CPU family |
+The Spot VM capacity manager that WaFi started with ("Fleet": its
+controller, node agent, Azure Function and deployment, with their
+architecture and operations documents) is now its own project,
+[spotkeeper](https://github.com/huangyingting/spotkeeper). The gateway's
+side of it is the [dynamic backend pool API](gateway.md#dynamic-backend-pool-api).
 
 Crate-level documents stay next to their crate, for example
 [crates/wafi-modsec/README.md](../crates/wafi-modsec/README.md), and the

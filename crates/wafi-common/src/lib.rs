@@ -1,11 +1,6 @@
-//! Types and helpers shared by the gateway, controller, and node agent.
-//!
-//! The actuator protocol types mirror `fleet/actuator/wafi_actuator/models.py`;
-//! keep field names in sync with that module. The other modules are small
-//! readers and helpers kept here rather than taken from third parties.
+//! Types and helpers shared by WaFi's crates: small readers, codecs and
+//! helpers kept here rather than taken from third parties.
 
-pub mod actuator;
-pub mod agent;
 pub mod arena;
 pub mod cache;
 pub mod cidr;
@@ -16,7 +11,6 @@ pub mod ecma_regex;
 pub mod find;
 pub mod form;
 pub mod future;
-pub mod gateway;
 pub mod idna;
 pub mod json;
 pub mod json_schema;

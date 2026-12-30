@@ -24,8 +24,14 @@ LLM proxy with pure-Rust prompt-injection classifier, and Proxy-Wasm plugins.
 | `wafi-classifier` | pure-Rust DeBERTa prompt-injection classifier and tokenizer with per-CPU kernels |
 | `wafi-auth`, `wafi-llm`, `wafi-wasm` | auth (API keys, OAuth/OIDC, Entra, sessions), LLM proxy + guardrails, Proxy-Wasm plugins |
 | `wafi-gateway`, `wafi-edge` | gateway binaries (with and without the LLM API) |
-| `wafi-controller`, `wafi-node-agent`, `wafi-mock-llm` | control plane, GPU node agent, local mock LLM |
+| `wafi-mock-llm` | OpenAI-compatible test backend standing in for vLLM (LLM integration tests) |
 | `tools/compare`, `fuzz/` | separate workspaces for differential tests/benchmarks and cargo-fuzz targets |
+
+The Spot VM capacity manager that began here as "Fleet" (controller, node
+agent, per-tenant actuator, Azure deployment scripts) is now
+[spotkeeper](https://github.com/huangyingting/spotkeeper), which pins
+WaFi's crates; the gateway's side is the dynamic backend pool API
+(`PUT /admin/v1/nodes`, `wafi_llm::node_table`, `docs/gateway.md`).
 
 Every protection takes one switch, `mode = "off" | "detect" | "block"`
 (`wafi_core::mode::Mode`; sensitive data adds `redact`): `waf` (and its

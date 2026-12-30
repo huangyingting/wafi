@@ -48,7 +48,7 @@ and operating it. Release packages are fully static (musl) binaries built by
 
 | Crate | What it holds |
 | --- | --- |
-| `wafi-common` | In-house replacements of third-party crates: codecs (hex, Base64, percent-encoding, forms, zstd), JSON and JSON Schema, YAML, Unicode and IDNA, a bounded cache, metrics, per-request memory arenas, CPU instruction-set selection, and the types shared by the gateway, the controller and the node agent |
+| `wafi-common` | In-house replacements of third-party crates: codecs (hex, Base64, percent-encoding, forms, zstd), JSON and JSON Schema, YAML, Unicode and IDNA, a bounded cache, metrics, per-request memory arenas, and CPU instruction-set selection |
 | `wafi-http-types` | The HTTP message model (request, response, URI, headers, method, status, version) and the body traits |
 | `wafi-http` | HTTP/1.1, HTTP/2 and HTTP/3 codecs, servers and clients on one set of message rules and limits; the router, WHATWG URL parser, WebSocket and server-sent events ([architecture/http.md](docs/architecture/http.md)) |
 | `wafi-grammar` | Declarative injection grammars: language specifications compiled to lexers and token-pattern automata ([waf/declarative-engine.md](docs/waf/declarative-engine.md)) |
@@ -63,7 +63,7 @@ and operating it. Release packages are fully static (musl) binaries built by
 | `wafi-wasm` | Gateway module: proxy-wasm plugins in a WebAssembly sandbox (Wasmtime) |
 | `wafi-mem` | `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp` for the static release, in place of musl's slower ones |
 | `wafi-gateway`, `wafi-edge` | The two gateway binaries (above), and the gateway's integration tests |
-| `wafi-controller`, `wafi-node-agent`, `wafi-mock-llm` | The Fleet deployment's control plane, GPU node agent and local LLM simulator (below) |
+| `wafi-mock-llm` | An OpenAI-compatible test backend that stands in for vLLM (its streaming, usage reporting, API key and abort behaviour): the gateway's LLM integration tests run against it, and so do deployments without model servers yet |
 
 How the main crates depend on each other (from their `Cargo.toml`; an arrow
 points from a crate to one it uses; `wafi-common`, used by almost every
@@ -103,43 +103,22 @@ Other directories:
 | `third_party/coreruleset` | OWASP CRS v4.32.0, the rules the gateway ships (Apache-2.0) |
 | `deploy/` | Installing and running the gateway: `deploy/standalone/` (any Linux host: install script and example configuration), `deploy/gateway/` (systemd units, log rotation, the default security policy) |
 | `scripts/` | Scripts by purpose: tests, performance, WAF detection quality, the rig evaluation, release builds and the development machines ([README](scripts/README.md)) |
-| `docs/` | Documents by area: architecture, security, WAF, performance, benchmarks, development, Fleet ([index](docs/README.md)) |
-| `fleet/` | Everything of the Fleet deployment that is not a crate: its Azure Function, Bicep templates, node cloud-init and deployment scripts ([README](fleet/README.md)) |
+| `docs/` | Documents by area: architecture, security, WAF, performance, benchmarks, development ([index](docs/README.md)) |
 
-## Fleet: the deployment WaFi started as
+## spotkeeper: the Spot deployment WaFi started as
 
-WaFi began as the gateway of **Fleet**, a service that serves open-source
-LLMs from Azure Spot GPU VMs (cheap VMs Azure can take back at short notice)
-across several Asian regions and Microsoft Entra tenants. Fleet is one
-deployment of the gateway, not part of the gateway product: a fixed gateway
-VM runs `wafi-gateway` and a controller (`wafi-controller`) that keeps each
-model at its replica count; each GPU node runs a node agent
-(`wafi-node-agent`) and the model server; a per-tenant Azure Function
-(`fleet/actuator/`) starts and stops the VMs. Today the nodes run
-`wafi-mock-llm`, an OpenAI-compatible simulator, in place of vLLM.
-
-```mermaid
-flowchart LR
-    clients(["clients"]) -- HTTPS --> gw
-    subgraph gwvm["gateway VM (on-demand)"]
-        gw["wafi-gateway"]
-        ctl["wafi-controller"]
-        wg["WireGuard hub"]
-    end
-    subgraph node["Spot node, per tenant and region"]
-        agent["wafi-node-agent"]
-        model["model server: vLLM, for now wafi-mock-llm"]
-    end
-    node -- "WireGuard tunnel (the node dials out)" --> wg
-    gw -- "requests over the tunnel" --> model
-    agent -- heartbeats --> ctl
-    ctl -- "HTTPS + function key" --> act["wafi-actuator Azure Function (per tenant)"]
-    act -- "managed identity: start, deallocate" --> node
-```
-
-Fleet's design: [fleet/architecture.md](docs/fleet/architecture.md); how to
-deploy and run it: [fleet/operations.md](docs/fleet/operations.md); several
-gateways sharing state: [high-availability.md](docs/architecture/high-availability.md).
+WaFi began as the gateway of a service that serves open-source LLMs from
+Azure Spot VMs (cheap VMs Azure can take back at short notice) across
+several regions and Microsoft Entra tenants. The parts of that service
+that keep the Spot VMs running (a controller, an agent on each VM, a
+per-tenant Azure Function that starts and stops them, and the deployment
+scripts) are now their own project,
+[spotkeeper](https://github.com/huangyingting/spotkeeper). spotkeeper uses
+WaFi's crates and deploys WaFi's gateway release, and tells the gateway
+which backends are ready or draining through its
+[dynamic backend pool API](docs/gateway.md#dynamic-backend-pool-api), which
+any orchestrator can use. Running several gateways that share state is in
+[high-availability.md](docs/architecture/high-availability.md).
 
 ## Where to read next
 
@@ -152,7 +131,7 @@ gateways sharing state: [high-availability.md](docs/architecture/high-availabili
 | understand the WAF engine | [crates/wafi-modsec/README.md](crates/wafi-modsec/README.md), [waf/feature-parity.md](docs/waf/feature-parity.md), [benchmarks/waf-engine.md](docs/benchmarks/waf-engine.md) |
 | see how performance is measured and tuned | [performance/architecture.md](docs/performance/architecture.md), [performance/tuning.md](docs/performance/tuning.md), [benchmarks/proxy-results.md](docs/benchmarks/proxy-results.md) |
 | test a change | [testing.md](docs/development/testing.md) |
-| pick an Azure VM size | [azure-vm-sizes.md](docs/fleet/azure-vm-sizes.md) |
+| pick an Azure VM size | [azure-vm-sizes.md](docs/performance/azure-vm-sizes.md) |
 | work on the code (goals, rules, the full document index) | [AGENTS.md](AGENTS.md) |
 
 ## Development
@@ -161,8 +140,6 @@ gateways sharing state: [high-availability.md](docs/architecture/high-availabili
 cargo test --workspace                                   # every crate's tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
-(cd actuator && python -m unittest discover -s tests)    # the Fleet actuator
-python fleet/scripts/local-e2e.py   # Fleet end to end: gateway, controller, fake actuators, simulated nodes
 ```
 
 The conformance suites, the CRS corpus, the differential tests and fuzzing

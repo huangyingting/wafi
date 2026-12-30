@@ -39,13 +39,16 @@ fn shipped_example_is_valid() {
 fn shipped_policies_compile() {
     wafi_gateway::install();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    // The Fleet gateway serves the LLM API alone (no sites); the
+    // The LLM gateway policy serves the LLM API alone (no sites); the
     // standalone example policy names the example configuration's sites.
     for (file, config) in [
         ("deploy/gateway/security.toml", Config::default()),
         ("deploy/standalone/security.example.toml", example_config()),
     ] {
         let mut text = std::fs::read_to_string(root.join(file)).unwrap();
+        // The probes rule refuses Spring Boot Actuator paths (`/actuator/env`
+        // and the like); a bulk rename once turned it into `fleet/actuator/`.
+        assert!(text.contains(r"xmlrpc\.php|actuator/|"), "{file}");
         // The model the WaFi policy names exists only on gateways: use
         // the test model, or leave the section out.
         let deployed = "/var/lib/wafi/models/prompt-injection";

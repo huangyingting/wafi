@@ -151,7 +151,7 @@ beyond the run-to-run range.
 - Three CPU families: Intel Ice Lake, AMD Zen 4 and Arm Neoverse N2. The
   lead is smallest on Arm, where our per-request time is highest relative
   to the others; Zen 5, Emerald/Granite Rapids and Cobalt 200 are not
-  measured yet (docs/fleet/azure-vm-sizes.md).
+  measured yet (docs/performance/azure-vm-sizes.md).
 - Request phases only. Response inspection (phases 3 and 4) is not in this
   benchmark.
 - Paranoia level 1. Higher levels run more rules and regexes.
