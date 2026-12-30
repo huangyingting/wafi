@@ -7235,7 +7235,11 @@ mod tests {
             let _ = insp.on_upstream(&greeting);
 
             let mut hs = Vec::new();
-            let flags = MYSQL_CLIENT_SECURE_CONNECTION | MYSQL_CLIENT_CONNECT_WITH_DB;
+            // PROTOCOL_41 too: without it the capability check refuses the
+            // handshake before the character set is looked at.
+            let flags = MYSQL_CLIENT_PROTOCOL_41
+                | MYSQL_CLIENT_SECURE_CONNECTION
+                | MYSQL_CLIENT_CONNECT_WITH_DB;
             hs.extend_from_slice(&flags.to_le_bytes());
             hs.extend_from_slice(&16_777_216u32.to_le_bytes());
             hs.push(bad_cs);
@@ -7247,6 +7251,13 @@ mod tests {
             assert!(
                 act.close && act.forward.is_empty() && !act.reply_to_client.is_empty(),
                 "MySQL HandshakeResponse41 with unsafe charset {bad_cs} must be blocked"
+            );
+            // Refused for the character set (ER_UNKNOWN_CHARACTER_SET).
+            let err = &act.reply_to_client;
+            assert_eq!(
+                (err[4], u16::from_le_bytes([err[5], err[6]])),
+                (0xff, 1115),
+                "charset {bad_cs} refused for another reason"
             );
         }
 
