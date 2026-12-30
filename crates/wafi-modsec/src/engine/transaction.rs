@@ -691,12 +691,16 @@ impl Transaction {
             self.request.parse_form_body_with_limit(true);
             self.request.body_processor = "URLENCODED".to_string();
         } else {
-            // No processor takes this type. Parsing it as a form anyway
+            // No processor takes this type. Parsing it anyway
             // (`SecRequestBodyUnknownArgs On`) inspects an attack sent under
-            // a type the application parses regardless; v3 leaves ARGS empty.
+            // a type the application parses regardless: one JSON document as
+            // JSON (with no media type, also its strings as forms), anything
+            // else as a form (`RequestData::parse_unknown_body`). v3 leaves
+            // ARGS empty.
             self.request.body_processor.clear();
-            if self.ruleset.body_config().unknown_body_args {
-                self.request.parse_form_body_with_limit(false);
+            let config = self.ruleset.body_config();
+            if config.unknown_body_args {
+                self.request.parse_unknown_body(config.json_v2_names);
             }
         }
 

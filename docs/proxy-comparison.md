@@ -86,8 +86,9 @@ unchanged: BlazeHTTP 78.27% at PL1, 1,506 false positives per 10,000.
   already does more (35,464 against 30,941 req/s), so the ratio is lower.
 - WAF false positives where its rules differ from the other engines':
   - E11 CRS "tuned": 1,115 against nginx's 829 per 10,000. With v3's body
-    handling (`SecRequestBodyUnknownArgs Off`) it is 836: WaFi parses
-    unknown bodies as forms on purpose.
+    handling (`SecRequestBodyUnknownArgs Off`) it is 836: WaFi parsed
+    unknown bodies as forms on purpose (since then, one JSON document is
+    read as JSON: evaluation.md, "Follow-up (JSON sniffing)").
   - BlazeHTTP PL4 (50.88% of benign passed against 50.69%).
   - CSIC and nemesida's false-positive set: the same as nginx (47.4%),
     behind Envoy's older CRS (26.3%).

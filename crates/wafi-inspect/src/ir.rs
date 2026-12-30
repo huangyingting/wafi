@@ -35,7 +35,8 @@ pub struct Config {
     /// `SecParseXmlIntoArgs`.
     pub xml_args: XmlArgsMode,
     /// `SecRequestBodyUnknownArgs`: a body of a type no processor takes is
-    /// parsed as a form (On, the default).
+    /// parsed as JSON if it is one JSON document, else as a form (On, the
+    /// default; `RequestData::parse_unknown_body`).
     pub unknown_body_args: bool,
     /// Whether the request body is analysed at all (`SecRequestBodyAccess`).
     pub body_access: bool,
@@ -105,7 +106,8 @@ pub enum Source {
     /// A urlencoded body, or a body of no known type read as one
     /// (`ARGS_POST`).
     Form,
-    /// A JSON body (`ARGS_POST`, `json.` names).
+    /// A JSON body (`ARGS_POST`, `json.` names), one of no known type
+    /// sniffed as one included (with its strings' form arguments).
     Json,
     /// An XML body's leaf elements (`ARGS_POST` with `SecParseXmlIntoArgs`).
     Xml,
@@ -343,6 +345,9 @@ impl<'r> Ir<'r> {
     }
 
     fn body_source(&self) -> Source {
+        if self.model().body_sniffed_json {
+            return Source::Json;
+        }
         match self.processor {
             Processor::Json => Source::Json,
             Processor::Xml => Source::Xml,
@@ -479,7 +484,7 @@ impl<'r> Ir<'r> {
             Processor::Auto => {
                 // Auto resolved in `new`; a type no processor takes.
                 if self.config.unknown_body_args {
-                    data.parse_form_body_with_limit(false);
+                    data.parse_unknown_body(self.config.json_v2_names);
                 }
             }
         }

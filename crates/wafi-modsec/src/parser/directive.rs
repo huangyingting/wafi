@@ -113,7 +113,8 @@ pub enum Directive {
     SecRequestBodyVariable(bool),
     /// SecRequestBodyUnknownArgs directive (a WaFi extension): with `On`
     /// (the default) a body of a type no body processor takes, such as
-    /// `text/plain`, is still parsed as a form into `ARGS`, so an attack sent
+    /// `text/plain`, is still parsed into `ARGS` (one JSON document as JSON,
+    /// anything else as a form), so an attack sent
     /// under such a type to an application that parses it anyway is
     /// inspected; `Off` leaves `ARGS` empty, as libmodsecurity v3, and only
     /// the rules reading `REQUEST_BODY` see the body. True means `On`.

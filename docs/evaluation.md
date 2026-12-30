@@ -145,8 +145,10 @@ it. So the script also runs the rule file through `wafi-modsec`
 the report puts the two side by side; quote the rule file's row for what
 a deployment sees. On Dev (2026-12-29) they agree on attacks but not on
 benign traffic: the rule file refuses two to three times as many
-requests, mostly telemetry beacons sent as `text/plain` or without a
-Content-Type (docs/waf-semantic-engine.md, "Reproducing the numbers").
+requests: telemetry beacons sent as `text/plain` or without a
+Content-Type, which wafi-modsec parsed as forms; since it reads one JSON
+document as JSON there (2026-12-30), the gap is about half that
+(docs/waf-semantic-engine.md, "Reproducing the numbers").
 The raw-body check of a parsed body runs exactly rule 210003's languages
 (read from the rule file). The rule file is also measured on BlazeHTTP,
 E9 and E10 (`LOCAL=1 semantic.sh`).
@@ -598,6 +600,32 @@ methods and content types CRS allows by default.
     passes; the same value from the UTF-8 sequence's end on is blocked
     (bisected on the start offset). Likely `t:utf8toUnicode` cutting the
     value short. 4 samples.
+- **Follow-up (JSON sniffing, 2026-12-30).** Most of those bodies are one
+  JSON document (beacons, CSP reports, Akamai's `sensor_data`). With
+  `SecRequestBodyUnknownArgs On`, a body of no processor's type that is
+  one strict JSON document is now read as JSON (`json.` names; with no
+  media type, also each string's form arguments, since Rack reads such a
+  POST as a form); anything else is still a form
+  (`RequestData::parse_unknown_body`, docs/waf-feature-parity.md for the
+  security analysis). On Dev of the semantic corpus (`semantic_ab.py`,
+  `semeval-dev-*`, against the parent commit):
+
+  | | before | after |
+  | --- | ---: | ---: |
+  | `semantic-rules.conf`, `benign_hard` refused | 1,368 (0.502%) | 813 (0.298%) |
+  | `semantic-rules.conf`, `benign_full` refused | 3,059 (0.349%) | 2,500 (0.285%) |
+  | `semantic-rules.conf`, `attacks_in_scope` refused | 151,625 | 151,627 |
+  | CRS PL1 with the `-tuned` profile, `benign_hard` refused | 99,458 (36.52%) | 92,920 (34.12%) |
+
+  Under CRS, 942550 matched 17,336 requests instead of 22,625, and 7,194
+  are no longer refused; 656 `text/plain` JSON bodies are refused that
+  were not (942100 and 943110 on JSON-decoded values, as they would be
+  sent as `application/json`). No attack passes that was refused; two
+  more are refused (a path in a JSON body with no Content-Type). Adding
+  each string's form arguments under a declared type too was measured
+  and kept 1,328 of the 1,368 semantic refusals: the form fragments of
+  `sensor_data`, more than the JSON syntax, are what the rules took for
+  attacks.
 
 ### Azure Application Gateway WAF (2026-12-28, rig 4; a paid test, approved once)
 

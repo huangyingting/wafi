@@ -64,6 +64,12 @@ fn deeply_nested_bodies_do_not_overflow_the_stack() {
             "application/json",
             ("{\"a\":".repeat(n) + "1" + &"}".repeat(n)).into_bytes(),
         );
+        // Sniffed as JSON under a type no processor takes; too deep, read
+        // as a form instead
+        request(
+            "text/plain",
+            ("{\"a\":".repeat(n) + "1" + &"}".repeat(n)).into_bytes(),
+        );
         request(
             "application/xml",
             ("<a>".repeat(n) + &"</a>".repeat(n)).into_bytes(),
@@ -245,6 +251,21 @@ fn bodies_grow_linearly() {
                         .collect::<String>()
                 )
             }),
+        ),
+        (
+            "sniffed json, form strings",
+            "text/plain",
+            Box::new(|n| format!("[{}1]", "\"a=1&\\\"\",".repeat(n / 8))),
+        ),
+        (
+            "sniffed json, one form string",
+            "text/plain",
+            Box::new(|n| format!("{{\"s\":\"{}\"}}", "a=%27&".repeat(n / 6))),
+        ),
+        (
+            "sniffed json, malformed at the end",
+            "text/plain",
+            Box::new(|n| format!("[{}1,]", "\"a=1&x\",".repeat(n / 9))),
         ),
         (
             "xml",

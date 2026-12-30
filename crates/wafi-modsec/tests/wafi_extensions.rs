@@ -136,6 +136,110 @@ fn unknown_body_arguments() {
 }
 
 #[test]
+fn unknown_body_json_is_read_as_json() {
+    let rules = r#"
+        SecRule ARGS:json.k "@streq secret" "id:1,phase:2,pass,log"
+        SecRule ARGS_NAMES "@contains {" "id:2,phase:2,pass,log"
+        SecRule REQBODY_PROCESSOR "@rx ." "id:3,phase:2,pass,log"
+        SecRule REQBODY_ERROR "!@eq 0" "id:4,phase:2,pass,log"
+        SecRule REQUEST_BODY "@contains secret" "id:5,phase:2,pass,log"
+        SecRule ARGS:k "@streq secret" "id:6,phase:2,pass,log"
+        SecRule ARGS:q "@detectSQLi" "id:7,phase:2,pass,log,t:none"
+        SecRule ARGS "@detectSQLi" "id:8,phase:2,pass,log,t:none"
+    "#;
+    let ids = |ct: Option<&str>, body: &str| {
+        let mut ids = run(rules, ct, body);
+        ids.sort();
+        ids
+    };
+    // One JSON document sent as text/plain or with no type (beacons, CSP
+    // reports, bot telemetry) is read as JSON: no fragments of JSON syntax
+    // in ARGS, REQBODY_PROCESSOR still empty, no body error, the raw body
+    // still in REQUEST_BODY.
+    for ct in [
+        Some("text/plain;charset=UTF-8"),
+        None,
+        Some("application/csp-report"),
+    ] {
+        assert_eq!(
+            ids(ct, r#" {"k":"secret","n":[1,{"m":null}]} "#),
+            ["1", "5"]
+        );
+        assert_eq!(ids(ct, r#"[{"k":"secret"}]"#), ["5"]);
+    }
+    // A form with no type is still a form.
+    assert_eq!(ids(None, "k=secret&x=1"), ["5", "6"]);
+    // An attack in such a document is inspected: in a value, and with no
+    // media type (Rack reads such a POST as a form) in the form arguments
+    // of a string (separator, `%` and `+` decoded, escaped quotes skipped)
+    let sqli = r#"{"q":"1' UNION SELECT password FROM users--"}"#;
+    assert!(ids(Some("text/plain"), sqli).contains(&"8".to_string()));
+    assert!(ids(None, sqli).contains(&"8".to_string()));
+    let hidden = r#"{"x":"a\"&q=1%27+UNION+SELECT+password+FROM+users--"}"#;
+    for ct in [None, Some("")] {
+        let got = ids(ct, hidden);
+        assert!(got.contains(&"7".to_string()), "{ct:?}: {got:?}");
+    }
+    let got = ids(None, r#"{"x":"\"&k=secret&"}"#);
+    assert!(got.contains(&"6".to_string()), "{got:?}");
+    // Under a declared type no framework reads as a form, the string is one
+    // value, its fragment's text in it (a rule decoding it sees the attack)
+    let got = ids(Some("text/plain"), hidden);
+    assert!(!got.contains(&"7".to_string()), "{got:?}");
+    let decoding =
+        r#"SecRule ARGS:json.x "@detectSQLi" "id:9,phase:2,pass,log,t:none,t:urlDecodeUni""#;
+    assert!(has(&run(decoding, Some("text/plain"), hidden), "9"));
+    // Not one strict document: a form, as before, without a body error.
+    for body in [
+        r#"{"k":"secret",}"#,
+        r#"{"a":1}&k=secret&b=[1]"#,
+        r#"{"k":"secret"/**/}"#,
+        r#"{'k':'secret'}"#,
+        r#"{"k":"secret"} {}"#,
+    ] {
+        let got = ids(Some("text/plain"), body);
+        assert!(got.contains(&"2".to_string()), "{body}: {got:?}");
+        assert!(!got.contains(&"1".to_string()) && !got.contains(&"4".to_string()));
+    }
+}
+
+#[test]
+fn unknown_body_json_over_a_limit_is_read_as_a_form() {
+    let probe = r#"
+        SecRule ARGS_NAMES "@beginsWith json." "id:1,phase:2,pass,log"
+        SecRule ARGS_NAMES "@contains {" "id:2,phase:2,pass,log"
+    "#;
+    let deep = r#"{"a":{"b":{"c":1}}}"#;
+    let wide = r#"{"a":1,"b":2,"c":3}"#;
+    let nested = r#"{"a":"x=1&y=2&z=3"}"#;
+    // Within the limits: JSON (the strings' form arguments only with no
+    // media type)
+    for ct in [Some("text/plain"), None] {
+        for body in [deep, wide, nested] {
+            assert_eq!(run(probe, ct, body), ["1"], "{body}");
+        }
+    }
+    for (limit, body, ct) in [
+        ("SecRequestBodyNoFilesLimit 10", deep, Some("text/plain")),
+        ("SecRequestBodyJsonDepthLimit 2", deep, Some("text/plain")),
+        ("SecArgumentsLimit 2", wide, Some("text/plain")),
+        // The string's form arguments count too
+        ("SecArgumentsLimit 3", nested, None),
+    ] {
+        let got = run(&format!("{limit}\n{probe}"), ct, body);
+        assert!(has(&got, "2") && !has(&got, "1"), "{limit}: {got:?}");
+    }
+    assert_eq!(
+        run(
+            &format!("SecArgumentsLimit 3\n{probe}"),
+            Some("text/plain"),
+            nested
+        ),
+        ["1"]
+    );
+}
+
+#[test]
 fn directive_values_are_checked() {
     for bad in [
         "SecRequestBodyVariable Sometimes",

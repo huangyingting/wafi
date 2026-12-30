@@ -65,7 +65,7 @@ pub fn flatten_json_body(
         room,
         max_depth,
         &mut budget,
-        &mut pass2_budget,
+        Some(&mut pass2_budget),
         &mut over_room,
     )
 }
@@ -73,7 +73,9 @@ pub fn flatten_json_body(
 /// Flatten one JSON document with a caller-supplied root prefix (e.g.
 /// `"json"` or `"ndjson.0"`) and shared [`ArgumentBudget`]s so multi-document
 /// processors (NDJSON) enforce one `SecArgumentsLimit` and one byte budget
-/// across the whole body.
+/// across the whole body. With `salvage` (its own budget), a document the
+/// strict parse refuses is also read leniently ([`salvage_json_body`]);
+/// without, the strict parse's arguments are all there is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flatten_json_body_with_budget(
     body: &[u8],
@@ -83,7 +85,7 @@ pub(crate) fn flatten_json_body_with_budget(
     room: usize,
     max_depth: Option<usize>,
     budget: &mut ArgumentBudget,
-    salvage_pass2_budget: &mut ArgumentBudget,
+    salvage: Option<&mut ArgumentBudget>,
     over_room_out: &mut bool,
 ) -> Result<(), String> {
     // The arguments a body may build are bounded by bytes, as in v3.0.19
@@ -128,12 +130,9 @@ pub(crate) fn flatten_json_body_with_budget(
         // in depth while preserving the exact strict error so `REQBODY_ERROR`
         // stays 1.
         Err(_) if flattener.depth_hit => {
-            salvage_json_body(
-                body,
-                &mut flattener,
-                salvage_pass2_budget,
-                budget_before_doc,
-            );
+            if let Some(pass2_budget) = salvage {
+                salvage_json_body(body, &mut flattener, pass2_budget, budget_before_doc);
+            }
             Err(format!(
                 "JSON parsing error: more than {} nested arrays and objects. Parsing depth \
                  limit exceeded",
@@ -146,12 +145,9 @@ pub(crate) fn flatten_json_body_with_budget(
             // comments, single quotes, unquoted keys, lone surrogates, invalid
             // UTF-8, trailing commas, concatenated roots) while still
             // returning the strict parse error so `REQBODY_ERROR` stays 1.
-            salvage_json_body(
-                body,
-                &mut flattener,
-                salvage_pass2_budget,
-                budget_before_doc,
-            );
+            if let Some(pass2_budget) = salvage {
+                salvage_json_body(body, &mut flattener, pass2_budget, budget_before_doc);
+            }
             Err(format!("JSON parsing error: {e}"))
         }
     };
@@ -1345,7 +1341,7 @@ mod tests {
                 usize::MAX,
                 None,
                 &mut budget,
-                &mut pass2,
+                Some(&mut pass2),
                 &mut over,
             );
             args.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>()

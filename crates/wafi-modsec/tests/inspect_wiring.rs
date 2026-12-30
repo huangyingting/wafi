@@ -239,12 +239,13 @@ fn the_ir_reads_the_arguments_the_transaction_reads() {
                     "[1,\"x\",{\"k\":null}]",
                     "{\"n\":{\"m\":true}}",
                     "\"\\u0041\\n\"",
+                    "\"p=1&q=%27+\\\"&\"",
                 ]);
                 let tail = rng.pick(&["", "}", ",", "]", " trailing"]);
-                (
-                    "application/json".into(),
-                    format!("{{\"{key}\":{v}}}{tail}").into_bytes(),
-                )
+                // Under a type no processor takes, the document is sniffed
+                // (RequestData::parse_unknown_body)
+                let ct = rng.pick(&["application/json", "application/json", "text/plain", ""]);
+                (ct.into(), format!("{{\"{key}\":{v}}}{tail}").into_bytes())
             }
             2 => {
                 let t = rng.pick(&[

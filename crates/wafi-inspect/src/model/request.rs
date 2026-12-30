@@ -97,6 +97,9 @@ pub struct RequestData {
     /// (`MULTIPART`, `URLENCODED`, `JSON`, or empty when none ran). Backs
     /// `REQBODY_PROCESSOR`.
     pub body_processor: String,
+    /// A body of a type no processor takes was read as one JSON document
+    /// ([`Self::parse_unknown_body`]); `body_processor` stays empty.
+    pub body_sniffed_json: bool,
     /// `REQUEST_BODY` is withheld (`SecRequestBodyVariable Processor` and
     /// no URLENCODED processor or forced variable).
     pub body_variable_hidden: bool,
@@ -438,7 +441,7 @@ impl RequestData {
     /// Whether a PHP backend reads `ARGS_POST` under its own names
     /// (`resolver::php_name`): a form, not a JSON or XML body.
     pub fn php_post_names(&self) -> bool {
-        !matches!(self.body_processor.as_str(), "JSON" | "XML")
+        !self.body_sniffed_json && !matches!(self.body_processor.as_str(), "JSON" | "XML")
     }
 
     /// Get body as string.
@@ -717,6 +720,132 @@ impl RequestData {
         }
     }
 
+    /// A body of a type no processor takes, under `SecRequestBodyUnknownArgs
+    /// On`: one complete JSON document is read as the JSON processor reads
+    /// it ([`Self::parse_sniffed_json_body`]), anything else as a form.
+    /// `REQBODY_PROCESSOR` stays empty and no body error comes of the
+    /// sniff: no processor took the declared type.
+    pub fn parse_unknown_body(&mut self, v2_names: bool) {
+        if !self.parse_sniffed_json_body(v2_names) {
+            self.parse_form_body_with_limit(false);
+        }
+    }
+
+    /// Read the body as JSON if it is one strict JSON document (an object
+    /// or an array, UTF-8, nothing after it) within the JSON processor's
+    /// limits (`SecRequestBodyNoFilesLimit`, `SecRequestBodyJsonDepthLimit`,
+    /// `SecArgumentsLimit`, the argument budget). False, with nothing
+    /// added, if not: the caller parses it as a form.
+    ///
+    /// Beacons, CSP reports and bot telemetry send JSON as `text/plain` or
+    /// with no type. Split on `&` and `=`, the document became fragments of
+    /// JSON syntax (`{"a":"x`, `1","b":[2]}`) and of opaque strings (Akamai's
+    /// `sensor_data`) that SQL, shell and JSON injection rules took for
+    /// attacks.
+    ///
+    /// Who reads such a body as a form: Rack (Rails, Sinatra) and Python's
+    /// `cgi` read a POST with no media type as one; for a declared type,
+    /// PHP, Rack, Django, Flask, Express, Go, Servlet containers and ASP.NET
+    /// read only the urlencoded and multipart types as forms, which the
+    /// transaction parses as such whatever their parameters. So with no
+    /// media type, where an application gets the form's fragments, the
+    /// form's view is kept where it differs from the document's: every
+    /// string, as written, that holds the argument separator, `=`, `%` or
+    /// `+` is parsed as a form too, its arguments added after the
+    /// document's. In a strict document those four bytes occur only inside
+    /// strings (`+` also in an exponent), so every fragment the application
+    /// can get is a string's form arguments, or the tail of one string, the
+    /// JSON between (whole strings, numbers, literals, `","`) and the head of
+    /// a later one: each piece inspected, the JSON syntax joining them not.
+    /// Under a declared type only code reading the raw body as a form itself
+    /// (`parse_str(file_get_contents('php://input'))`) would; for it, the
+    /// text of each fragment is in a JSON value, still `%`-encoded
+    /// (docs/waf-feature-parity.md).
+    ///
+    /// The sniff costs one byte check unless the body starts with `{` or `[`
+    /// and ends with `}` or `]`; a document that then fails is read again
+    /// as a form, so at most two linear passes, over at most
+    /// `SecRequestBodyNoFilesLimit` bytes.
+    fn parse_sniffed_json_body(&mut self, v2_names: bool) -> bool {
+        let text = self.body.trim_ascii();
+        if !matches!(
+            (text.first(), text.last()),
+            (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']'))
+        ) || self
+            .limits
+            .no_files
+            .is_some_and(|limit| self.body.len() > limit)
+        {
+            return false;
+        }
+        let mut room = self.argument_room();
+        let mut args = HashMapCollection::new();
+        let mut budget = ArgumentBudget::new(self.body.len());
+        let mut over_room = false;
+        if flatten_json_body_with_budget(
+            &self.body,
+            &mut args,
+            "json",
+            v2_names,
+            room,
+            self.limits.json_depth,
+            &mut budget,
+            None,
+            &mut over_room,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        // Strict JSON is UTF-8, and a string ends at the first `"` not
+        // escaped by a backslash
+        let Ok(text) = std::str::from_utf8(&self.body) else {
+            return false;
+        };
+        room = room.saturating_sub(args.count());
+        let separator = self.argument_separator();
+        let mut invalid_escape = false;
+        let untyped = self
+            .headers
+            .values("content-type")
+            .iter()
+            .all(|ct| super::content_type::media_type_essence(ct).is_empty());
+        let mut rest = if untyped { text } else { "" };
+        while let Some(open) = rest.find('"') {
+            let bytes = rest.as_bytes();
+            let mut end = open + 1;
+            while let Some(&b) = bytes.get(end).filter(|&&b| b != b'"') {
+                end += if b == b'\\' { 2 } else { 1 };
+            }
+            let (Some(string), Some(after)) = (rest.get(open + 1..end), rest.get(end + 1..)) else {
+                return false;
+            };
+            rest = after;
+            if !string.contains([separator, '=', '%', '+']) {
+                continue;
+            }
+            invalid_escape |= has_invalid_escape(string.as_bytes());
+            for pair in string.split(separator).filter(|p| !p.is_empty()) {
+                if room == 0 {
+                    return false;
+                }
+                room -= 1;
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                args.add(form_decode(key), form_decode(value));
+            }
+        }
+        self.urlencoded_error |= invalid_escape;
+        self.body_sniffed_json = true;
+        if self.args_post.count() == 0 {
+            self.args_post = args;
+        } else {
+            for (key, value) in args.iter() {
+                self.args_post.add(key.to_owned(), value.to_owned());
+            }
+        }
+        true
+    }
+
     /// Parse a JSON body into `args_post`, mirroring ModSecurity's JSON
     /// request body processor.
     ///
@@ -796,7 +925,7 @@ impl RequestData {
             room,
             self.limits.json_depth,
             &mut budget,
-            &mut pass2_budget,
+            Some(&mut pass2_budget),
             &mut over_room,
         ) {
             self.arguments_limit_reached |= over_room || msg.contains("SecArgumentsLimit exceeded");
@@ -865,7 +994,7 @@ impl RequestData {
                 room,
                 self.limits.json_depth,
                 &mut budget,
-                &mut pass2_budget,
+                Some(&mut pass2_budget),
                 &mut over_room,
             );
             for (name, value) in line_args.iter() {

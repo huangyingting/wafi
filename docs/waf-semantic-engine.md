@@ -100,29 +100,33 @@ attacks, no benign request.
 
 | Dev slice | `n` | engine (`semantic_eval`) M+ / H | rule file (`semantic-rules.conf`), refused |
 | --- | ---: | ---: | ---: |
-| `attacks_in_scope` (recall) | 176,660 | 85.833% / 78.301% | 85.829% (151,625) |
-| `benign_hard` (FPR) | 272,340 | 0.170% / 0.140% | **0.502% (1,368)** |
-| `benign_full` (FPR) | 876,585 | 0.192% / 0.065% | **0.349% (3,059)** |
+| `attacks_in_scope` (recall) | 176,660 | 85.833% / 78.301% | 85.830% (151,627) |
+| `benign_hard` (FPR) | 272,340 | 0.170% / 0.140% | **0.298% (813)** |
+| `benign_full` (FPR) | 876,585 | 0.192% / 0.065% | **0.285% (2,500)** |
 
-The rule file catches the same attacks as the engine but refuses about
-twice to three times as much benign traffic. Of the 1,368 `benign_hard`
-requests it refuses, the engine passes 925:
-- 877 send a body as `text/plain` (592) or without a Content-Type (285),
+The rule file catches the same attacks as the engine but refuses more
+benign traffic. Of the 1,368 `benign_hard` requests it refused before
+2026-12-30, the engine passed 925:
+- 877 sent a body as `text/plain` (592) or without a Content-Type (285),
   mostly bot-manager telemetry (`{"sensor_data":"…"}`) and CSP reports.
-  wafi-modsec parses a body of an unknown type as a form
-  (`SecRequestBodyUnknownArgs On`, its default), so the JSON blob reaches
+  wafi-modsec parsed a body of an unknown type as a form
+  (`SecRequestBodyUnknownArgs On`, its default), so the JSON blob reached
   rule 210002 cut at every `&` and `=` into fragments that no longer look
   like telemetry: `sql.comment_truncation` (about 490), `xss.attr_breakout`
-  (78), `sql.tautology` (55), `ssrf.loopback` (33). The evaluator parses
-  the same bodies as JSON.
+  (78), `sql.tautology` (55), `ssrf.loopback` (33). It now reads one JSON
+  document of an unknown type as JSON (`RequestData::parse_unknown_body`;
+  docs/evaluation.md, "Follow-up (JSON sniffing)"), as the evaluator does:
+  1,368 refused became 813, and `benign_full`'s 3,059 became 2,500, with
+  two more attacks refused and none fewer. What is left of them: the 285
+  without a Content-Type are binary bodies, not JSON, and some
+  `sensor_data` values are refused as one JSON string as well.
 - 185 are rule 210003's structural budget `scan_bytes_truncated` (xml) on
   a large `REQUEST_BODY`, which matches as Medium by default since #158.
   The rule for a structural budget is below 0.001% of Dev benign traffic;
   through the rule file it is 0.068% of `benign_hard`.
 
-Until one of the two changes (the rule file, or wafi-modsec's handling of
-a JSON body of an unknown type), quote the rule file's row for what a
-deployment sees, and the engine's for the analysers.
+Quote the rule file's row for what a deployment sees, and the engine's
+for the analysers.
 
 Per language (strict single-language `strong_construct` attacks, engine):
 
