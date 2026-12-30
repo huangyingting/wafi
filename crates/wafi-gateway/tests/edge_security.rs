@@ -1293,6 +1293,7 @@ async fn start_api(enforce: &str) -> Edge2 {
             schema: Some(dir.join("shop.yaml")),
             enforce,
             max_endpoints: 100,
+            ..Default::default()
         });
     })
     .await;
@@ -1425,6 +1426,237 @@ async fn api_violations_are_only_recorded_in_detect_mode() {
             .as_str()
             .unwrap()
             .contains("not in the API description")
+    );
+}
+
+#[tokio::test]
+async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-149");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
+
+    let mut edge = Edge2::start_with(
+        "[reputation.signals]\napi_violation = 3\nbola_suspect = 8\n",
+        |config| {
+            config.sites[0].api = Some(wafi_core::api::ApiConfig {
+                discover: true,
+                schema: Some(dir.join("shop.yaml")),
+                enforce: wafi_core::api::ApiEnforce::Detect,
+                max_endpoints: 100,
+                bola: Some(wafi_core::api::BolaConfig {
+                    enabled: true,
+                    enforce: wafi_core::api::ApiEnforce::Block,
+                    window_secs: 300,
+                    distinct_ids: 20,
+                    sequential_hits: 5,
+                    adaptive_baseline: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        },
+    )
+    .await;
+    edge.files = Some(dir);
+
+    let ip = "198.51.100.71";
+    // 1. Call an undeclared shadow route in detect mode -> passes & shows up as `shadow`!
+    assert_eq!(
+        edge.get(ip, "/rest/domains/list", false).await.status(),
+        200
+    );
+    let (st, inv) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=app.test",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(inv["summary"]["shadow"], 1);
+    assert!(inv["bola"]["enabled"].as_bool().unwrap());
+
+    // 2. OpenAPI patch contains the shadow route.
+    let (st, patch) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/openapi/patch?site=app.test",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert!(patch["paths"]["/rest/domains/list"]["get"].is_object());
+
+    // 3. One-click governance: block the shadow route via reload-free virtual patch!
+    let (st, blk_patch) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/api/inventory/block?site=app.test",
+            Some(json!({"method": "GET", "path": "/rest/domains/list", "status": 403})),
+        )
+        .await;
+    assert_eq!(st, 200, "{blk_patch}");
+    assert_eq!(
+        edge.get(ip, "/rest/domains/list", false).await.status(),
+        403,
+        "virtual patch from /admin/v1/api/inventory/block must block shadow API immediately"
+    );
+
+    // 4. Runtime custom endpoint addition & deletion (`POST/DELETE /admin/v1/api/endpoints`).
+    let (st, added) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/api/endpoints?site=app.test",
+            Some(json!({
+                "method": "GET",
+                "path": "/v2/invoices/{invoice_id}",
+                "parameters": [
+                    {"name": "invoice_id", "in": "path", "required": true, "type": "integer"}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{added}");
+    let (st, active_doc) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/contract?site=app.test",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert!(active_doc["paths"]["/v2/invoices/{invoice_id}"]["get"].is_object());
+
+    let (st, del) = edge
+        .admin(
+            reqwest::Method::DELETE,
+            "/admin/v1/api/endpoints?site=app.test&method=GET&path=/v2/invoices/%7Binvoice_id%7D",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{del}");
+
+    // 5. Live sequential BOLA traversal on `/v1/orders/{id}`: 1..=10 triggers
+    //    `bola_suspect` reputation + active 403 block on subsequent calls!
+    let bola_ip = "198.51.100.72";
+    let mut saw_403 = false;
+    for id in 1..=12 {
+        let resp = edge.get(bola_ip, &format!("/v1/orders/{id}"), false).await;
+        if resp.status() == 403 {
+            saw_403 = true;
+            break;
+        }
+        // Small yield so the async post-response BOLA observer commits before next request.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_403,
+        "sequential BOLA traversal must actively block within window when bola.enforce = block"
+    );
+    let score = wait_score(&edge, bola_ip, 8.0).await;
+    assert!(
+        score["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["signal"] == "bola_suspect"),
+        "expected bola_suspect signal in reputation history: {score}"
+    );
+}
+
+#[tokio::test]
+async fn api_round1_p0_regressions_detect_short_circuit_and_32_header_bypass() {
+    // Regression #1 (P0): appending `?extra=1` when `schema_drift = detect`
+    // MUST NOT bypass `read_only_mass_assignment = block` on the request body!
+    // Regression #2 (P0): prepending 35 dummy `X-Pad-*` headers MUST NOT hide
+    // a conflicting BOLA pollution header `orderId: 999`!
+    let spec_yaml = r##"
+openapi: 3.0.3
+info: {title: p0, version: "1"}
+paths:
+  /v1/orders/{orderId}:
+    patch:
+      parameters:
+        - {name: orderId, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: {type: string}
+                role: {type: string, readOnly: true}
+      responses: {"200": {description: ok}}
+"##;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-p0");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p0.yaml"), spec_yaml).unwrap();
+
+    let mut policy = std::collections::BTreeMap::new();
+    policy.insert(
+        wafi_core::api::DeviationKind::SchemaDrift,
+        wafi_core::api::PolicyAction::Detect,
+    );
+    policy.insert(
+        wafi_core::api::DeviationKind::ReadOnlyMassAssignment,
+        wafi_core::api::PolicyAction::Block,
+    );
+    policy.insert(
+        wafi_core::api::DeviationKind::ParamLocationConflict,
+        wafi_core::api::PolicyAction::Block,
+    );
+
+    let mut edge = Edge2::start_with("", |config| {
+        config.sites[0].api = Some(wafi_core::api::ApiConfig {
+            discover: true,
+            schema: Some(dir.join("p0.yaml")),
+            enforce: wafi_core::api::ApiEnforce::Detect,
+            policy: policy.clone(),
+            ..Default::default()
+        });
+    })
+    .await;
+    edge.files = Some(dir);
+
+    let ip = "198.51.100.79";
+    // 1. `?extra=1` is detect-only, yet `{"role":"administrator"}` MUST still be blocked 400!
+    let resp = edge
+        .http
+        .patch(format!("{}/v1/orders/42?extra=1", edge.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", ip)
+        .header("content-type", "application/json")
+        .body(r#"{"note":"ok","role":"administrator"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        400,
+        "detect-mode query drift must NOT bypass readOnly Mass Assignment blocking"
+    );
+
+    // 2. 35 padding headers BEFORE `orderId: 999` MUST NOT hide BOLA header pollution!
+    let mut req = edge
+        .http
+        .patch(format!("{}/v1/orders/42", edge.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", ip)
+        .header("content-type", "application/json");
+    for i in 0..35 {
+        req = req.header(format!("x-pad-{i}"), "1");
+    }
+    let resp2 = req
+        .header("orderId", "999")
+        .body(r#"{"note":"ok"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp2.status(),
+        400,
+        "35 dummy headers must NOT hide BOLA parameter-pollution header past #32"
     );
 }
 

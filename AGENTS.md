@@ -135,6 +135,7 @@ FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60   # the HTTP/1.1 and HTTP/2 codecs
 | Topic | Document |
 | --- | --- |
 | security rules, review checklist, test catalog | docs/security-practices.md |
+| unified contract-driven API security architecture | docs/api-security-contract.md |
 | performance rules and pitfalls | docs/performance-practices.md, docs/performance-tuning.md |
 | workflow and differential-testing lessons | docs/engineering-lessons.md |
 | testing | docs/testing.md |

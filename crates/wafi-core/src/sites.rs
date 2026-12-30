@@ -840,7 +840,22 @@ impl Sites {
             let api = site
                 .api
                 .clone()
-                .map(|api| crate::api::SiteApi::new(api).map(Arc::new))
+                .map(|api| {
+                    let persist_path = config.security.state_dir.as_ref().map(|dir| {
+                        let safe_name: String = name
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        dir.join("api-contracts").join(format!("{safe_name}.json"))
+                    });
+                    crate::api::SiteApi::with_persist_path(api, persist_path).map(Arc::new)
+                })
                 .transpose()
                 .map_err(|e| e.context(format!("site {name}: api")))?;
             let origin_auth = site

@@ -2,6 +2,7 @@
 //! Azure-style `api-key` header) and OAuth bearer tokens (`[[oauth]]`
 //! providers and the `[entra]` preset).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use wafi_http_types::{HeaderMap, header};
@@ -9,6 +10,21 @@ use wafi_http_types::{HeaderMap, header};
 use crate::Auth;
 use crate::keys::{KEY_PREFIX, KeyEntry};
 use crate::oauth::{Principal, TokenError};
+
+/// Verified caller returned by [`authenticate`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Authenticated {
+    pub entry: Arc<KeyEntry>,
+    pub scopes: Vec<String>,
+    pub claims: BTreeMap<String, String>,
+}
+
+impl std::ops::Deref for Authenticated {
+    type Target = KeyEntry;
+    fn deref(&self) -> &Self::Target {
+        &self.entry
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
@@ -99,7 +115,16 @@ pub async fn authenticate(
     auth: &Auth,
     headers: &HeaderMap,
     methods: Methods<'_>,
-) -> Result<Arc<KeyEntry>, AuthError> {
+) -> Result<Authenticated, AuthError> {
+    let key_auth = |entry: Arc<KeyEntry>| {
+        let mut claims = BTreeMap::new();
+        claims.insert("sub".to_string(), entry.id.clone());
+        Authenticated {
+            entry,
+            scopes: Vec::new(),
+            claims,
+        }
+    };
     let mut api_keys = headers.get_all("api-key").iter();
     if let Some(raw_key) = api_keys.next() {
         // Never fall through to `Authorization` when `api-key` is present
@@ -112,6 +137,7 @@ pub async fn authenticate(
         return auth
             .keys
             .authenticate(key.trim())
+            .map(key_auth)
             .ok_or(AuthError::InvalidKey);
     }
     let mut auth_headers = headers.get_all(header::AUTHORIZATION).iter();
@@ -134,7 +160,11 @@ pub async fn authenticate(
         if !methods.api_keys {
             return Err(AuthError::InvalidKey);
         }
-        return auth.keys.authenticate(token).ok_or(AuthError::InvalidKey);
+        return auth
+            .keys
+            .authenticate(token)
+            .map(key_auth)
+            .ok_or(AuthError::InvalidKey);
     }
     let Some(oauth) = &auth.oauth else {
         return Err(AuthError::InvalidKey);
@@ -143,9 +173,11 @@ pub async fn authenticate(
         return Err(AuthError::InvalidKey);
     }
     match oauth.validate_for(token, methods.providers).await {
-        Ok(principal) if methods.allows_provider(&principal.provider) => {
-            Ok(principal_entry(auth, &principal))
-        }
+        Ok(principal) if methods.allows_provider(&principal.provider) => Ok(Authenticated {
+            entry: principal_entry(auth, &principal),
+            scopes: principal.scopes,
+            claims: principal.claims,
+        }),
         // A provider this site does not accept: as unknown.
         Ok(_) => Err(AuthError::InvalidToken(TokenError::Issuer)),
         Err(TokenError::Unavailable) => Err(AuthError::Unavailable),

@@ -248,6 +248,12 @@ impl App {
                     break;
                 };
                 app.ip_limiter.sweep();
+                let now = crate::security::state::now();
+                for site in app.sites.all() {
+                    if let Some(bola) = site.api.as_ref().and_then(|a| a.bola.as_ref()) {
+                        bola.sweep(now);
+                    }
+                }
             }
         });
         let rss_app = Arc::downgrade(self);
@@ -262,6 +268,56 @@ impl App {
                 let _ = app.check_rss_pressure();
             }
         });
+        if let Some(shared) = self.security.state.shared.clone() {
+            let sync_app = Arc::downgrade(self);
+            let mut rx = self.security.subscribe_api_contracts();
+            tokio::spawn(async move {
+                // Startup catch-up from Redis shared `api_contracts` hash.
+                if let Some(app) = sync_app.upgrade()
+                    && let Some(all) = crate::security::shared::attempt(
+                        &shared,
+                        "api_contracts_sync",
+                        shared.all_api_contracts(),
+                    )
+                    .await
+                {
+                    for (site_name, raw_doc) in all {
+                        if let Some(site) =
+                            app.sites.all().into_iter().find(|s| s.name == site_name)
+                            && let Some(api) = &site.api
+                            && let Ok(doc) = crate::api::parse_openapi_text(&raw_doc)
+                            && let Err(e) = api.replace_contract(doc)
+                        {
+                            tracing::warn!(site = %site_name, error = %format!("{e:#}"), "failed applying synced API contract");
+                        }
+                    }
+                }
+                loop {
+                    let site_name = match rx.recv().await {
+                        Ok(s) => s,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    let Some(app) = sync_app.upgrade() else {
+                        break;
+                    };
+                    if let Some(Some(raw_doc)) = crate::security::shared::attempt(
+                        &shared,
+                        "api_contract_fetch",
+                        shared.get_api_contract(&site_name),
+                    )
+                    .await
+                        && let Some(site) =
+                            app.sites.all().into_iter().find(|s| s.name == site_name)
+                        && let Some(api) = &site.api
+                        && let Ok(doc) = crate::api::parse_openapi_text(&raw_doc)
+                        && let Err(e) = api.replace_contract(doc)
+                    {
+                        tracing::warn!(site = %site_name, error = %format!("{e:#}"), "failed applying peer API contract update");
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -514,7 +570,20 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             get(admin::waf_suggestions),
         )
         .route("/admin/v1/api/inventory", get(admin::api_inventory))
+        .route(
+            "/admin/v1/api/inventory/block",
+            post(admin::api_inventory_block),
+        )
         .route("/admin/v1/api/openapi", get(admin::api_openapi))
+        .route("/admin/v1/api/openapi/patch", get(admin::api_openapi_patch))
+        .route(
+            "/admin/v1/api/contract",
+            get(admin::api_get_contract).put(admin::api_put_contract),
+        )
+        .route(
+            "/admin/v1/api/endpoints",
+            post(admin::api_upsert_endpoint).delete(admin::api_delete_endpoint),
+        )
         .route(
             "/admin/v1/security/enforcement/stream",
             get(admin::enforcement_stream),

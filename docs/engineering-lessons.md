@@ -38,6 +38,19 @@ something that went wrong or nearly did.
    checks the time roughly doubles (`bodies_grow_linearly`).
 6. **Limits need tests at the boundary:** one byte under, at, and over,
    for frames, messages, entries, depth and totals.
+7. **Detect-mode deviations must never short-circuit downstream security
+   context.** When an ingress check (e.g. OpenAPI query validation) returns
+   `Err` on the first `detect`-only deviation before attaching matched
+   operation context (`ApiOperation`), an attacker can append `?extra=1` to
+   skip downstream `block`-mode checks (`readOnly` Mass Assignment, JSON
+   Schema, Sequence, BOLA). Once a route matches, evaluate and collect all
+   deviations, block only on `Block` actions, and keep the matched context
+   attached when passing through.
+8. **Never truncate untrusted header or parameter collections below the HTTP
+   framing limit inside a security check.** An ad-hoc cap like
+   `headers.len() < 32` lets an attacker prepend 32 dummy headers to hide
+   `Cookie`, `Authorization`, declared headers, or parameter-pollution
+   headers from validation; rely on the HTTP parser's framing cap instead.
 
 ## 2. Differential tests
 

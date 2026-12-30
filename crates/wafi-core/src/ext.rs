@@ -25,6 +25,7 @@
 //! includes before loading its configuration.
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -201,6 +202,12 @@ pub struct Principal {
     pub id: String,
     /// For logs: a key's name, a user name or e-mail.
     pub name: String,
+    /// Verified scopes and roles granted to this caller (used by API contract
+    /// BFLA scope checks and `x-wafi-bind-bypass-scopes`).
+    pub scopes: Vec<String>,
+    /// Verified scalar identity claims (e.g. `sub`, `tid`, `org`, `tenant_id`)
+    /// used by API contract `x-wafi-bind: "claim:<name>"` 1-shot BOLA checks.
+    pub claims: BTreeMap<String, String>,
     /// The authenticator's own record (an API key's quotas, say).
     pub data: Arc<dyn Any + Send + Sync>,
 }
