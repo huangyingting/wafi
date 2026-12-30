@@ -73,7 +73,7 @@ def measure(out):
     return gated, info, dropped
 
 
-def dataset(manifest, lock):
+def dataset(manifest, lock, revision):
     man = json.loads(manifest.read_text())
     slices = {}
     for split, slc, _ in SLICES:
@@ -86,6 +86,10 @@ def dataset(manifest, lock):
         snapshot = json.loads(lock.read_text()).get("snapshot_id")
     return {
         "snapshot": snapshot,
+        # The Hugging Face dataset and the commit of it the data came from
+        # (`regression.sh --fetch` downloads it); None when not known.
+        "hf_repo": "huangyingting/wafi-datasets",
+        "hf_revision": revision,
         "split_salt": man.get("split_salt"),
         "splits_generated_at": man.get("generated_at_utc"),
         "slices": slices,
@@ -104,7 +108,8 @@ def tolerance(base, key, m):
 def check(args):
     out = pathlib.Path(args.out)
     gated, info, dropped = measure(out)
-    data = dataset(pathlib.Path(args.manifest), pathlib.Path(args.lock) if args.lock else None)
+    data = dataset(pathlib.Path(args.manifest), pathlib.Path(args.lock) if args.lock else None,
+                   args.revision)
     run = {
         "measured": {"commit": args.commit, "date": datetime.date.today().isoformat(),
                      "crs": args.crs_version},
@@ -118,6 +123,10 @@ def check(args):
     base = json.loads(baseline_path.read_text()) if baseline_path.is_file() else None
 
     if args.update:
+        # Data not fetched by revision: keep the baseline's revision if the
+        # data are the same.
+        if data["hf_revision"] is None and base and base["dataset"]["slices"] == data["slices"]:
+            data["hf_revision"] = base["dataset"].get("hf_revision")
         new = {
             "about": base.get("about") if base else
             "WAF detection regression baseline (scripts/waf/regression.sh). Rates in percent; "
@@ -191,6 +200,7 @@ def main():
     c.add_argument("--manifest", required=True)
     c.add_argument("--lock")
     c.add_argument("--commit", default="unknown")
+    c.add_argument("--revision", help="the Hugging Face dataset revision the data came from")
     c.add_argument("--crs-version", default="unknown")
     c.add_argument("--baseline", default=str(pathlib.Path(__file__).resolve().parent / "baseline.json"))
     c.add_argument("--update", action="store_true")

@@ -1165,10 +1165,23 @@ data say nothing about the code.
 ### Running it
 
 ```bash
-export WAFI_DATASETS_DIR=~/wafi-datasets-v2      # see "Splits" for the download
+scripts/waf/regression.sh --fetch                # downloads the data, builds waf_verdicts, checks
+export WAFI_DATASETS_DIR=~/wafi-datasets-v2      # or data already there (see "Splits")
 scripts/waf/regression.sh                        # builds waf_verdicts with cargo, then checks
 scripts/waf/regression.sh --bin <path>/waf_verdicts   # with a binary built elsewhere
 ```
+
+`--fetch` downloads only the slices the check reads (about 290 MB, almost
+all of it `val/benign_full`), the splits' `manifest.json` and the
+snapshot's lock file, over HTTPS from the public Hugging Face dataset
+`huangyingting/wafi-datasets`, at the revision the baseline was measured
+on: `baseline.json` records it (`dataset.hf_revision`, a commit of the
+dataset repository, so the files cannot change under it). They go to
+`WAFI_DATASETS_DIR`, or `~/.cache/wafi-datasets/<revision>` when it is
+not set; a file already there with the right SHA-256 is not downloaded
+again, so a cache keyed on the revision makes later runs offline. Each
+file is then checked against the manifest and the baseline as always.
+It needs `curl`, `zstd` and Python 3 (standard library only).
 
 On the development machine, build the example on the build VM and fetch
 it (`scripts/dev/vm-cargo.sh <worktree> --fetch
@@ -1187,18 +1200,33 @@ not).
 
 The per-request lines and `metrics.json` go to
 `~/wafi-work/reports/waf-regression/<date>-<commit>/` (`--out` changes
-it); comparing two runs' lines shows which requests changed. A run takes
-about 25 s on the build VM (48 threads; 11 s with the data in the page
-cache) and 30 s to a minute on an 8-vCPU development machine, depending
-on what else runs there.
+it); comparing two runs' lines shows which requests changed. The last
+line printed is `result: within tolerance`, `result: REGRESSION` or, with
+`--update`, `result: baseline`.
+
+| Where | Measurement | Building `waf_verdicts` from nothing |
+| --- | ---: | ---: |
+| Build VM, 48 threads | about 25 s (11 s with the data in the page cache) | about 5 min |
+| Build VM limited to 4 cores (`taskset -c 0-3`, `--threads 4`) | about 75 s | 5.7 min (release profile: thin LTO, one codegen unit); 3.7 min with `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` |
+| 8-vCPU development machine | 30 s to a minute, depending on what else runs there | (built on the build VM) |
+
+The faster build profile gives the same verdict on every request (it was
+compared request by request); a 4-vCPU CI runner, slower per core than
+the build VM, should take a few minutes more than the 4-core row.
+
+**Adopting a new snapshot.** `scripts/waf/regression.sh --fetch
+--revision <commit of the dataset repository> --update` downloads the
+new snapshot, measures it and writes the baseline with its revision and
+checksums; commit `baseline.json` on its own, saying which snapshot it
+is.
 
 **Changing detection on purpose.** Make the change, run the check, and
 read what moved (the per-source lines say where). If the change is
 intended, rewrite the baseline with `scripts/waf/regression.sh --update`
 and commit `scripts/waf/baseline.json` in the same commit as the change,
 saying in the message what moved and why. A new snapshot of
-wafi-datasets is adopted the same way (`--update` on the new data, in a
-commit of its own), and so is a new CRS version (the baseline records
+wafi-datasets is adopted the same way (below, in a commit of its own),
+and so is a new CRS version (the baseline records
 the CRS version and the check prints a note when it differs).
 
 ### The current baseline (2026-12-30)

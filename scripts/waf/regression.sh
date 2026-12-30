@@ -6,13 +6,24 @@
 # slices and the zero-shot CVE slices, in process, compared with
 # scripts/waf/baseline.json.
 #
-#   WAFI_DATASETS_DIR=<artifacts> scripts/waf/regression.sh
-#       [--update] [--bin PATH] [--out DIR] [--threads N] [--crs DIR]
+#   [WAFI_DATASETS_DIR=<artifacts>] scripts/waf/regression.sh [--fetch]
+#       [--revision REV] [--update] [--bin PATH] [--out DIR] [--threads N]
+#       [--crs DIR]
 #
 #   WAFI_DATASETS_DIR  wafi-datasets' artifacts directory, holding
 #              02_splits/<split>/<slice>.jsonl.zst and 02_splits/manifest.json
-#              (`wafi-ds pull-hf --what splits`); its
-#              manifests/latest.lock.json, if there, names the snapshot
+#              (`wafi-ds pull-hf --what splits`, or --fetch); its
+#              manifests/latest.lock.json, if there, names the snapshot.
+#              With --fetch, default ~/.cache/wafi-datasets/<revision>
+#   --fetch    download the slices this check reads (about 300 MB) from the
+#              public Hugging Face dataset huangyingting/wafi-datasets at
+#              the revision the baseline was measured on (baseline.json's
+#              dataset.hf_revision), into WAFI_DATASETS_DIR; files already
+#              there with the right SHA-256 are kept. Every file is then
+#              checked against the splits' manifest and the baseline
+#   --revision the dataset revision (a commit of the Hugging Face dataset
+#              repository) to fetch instead, with --update: adopting a new
+#              snapshot
 #   --update   rewrite the baseline with this run's numbers (an intended
 #              change in detection, or a new snapshot); commit it
 #   --bin      a built waf_verdicts example (e.g. fetched from the build
@@ -27,10 +38,12 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-DS=${WAFI_DATASETS_DIR:?set WAFI_DATASETS_DIR to the wafi-datasets artifacts directory}
-UPDATE='' BIN='' OUT='' THREADS=$(nproc) CRS=$REPO/third_party/coreruleset
+UPDATE='' BIN='' OUT='' THREADS=$(nproc) CRS=$REPO/third_party/coreruleset FETCH='' REV=''
+HF=https://huggingface.co/datasets/huangyingting/wafi-datasets/resolve
 while [ $# -gt 0 ]; do
   case $1 in
+    --fetch) FETCH=1; shift ;;
+    --revision) REV=$2; shift 2 ;;
     --update) UPDATE=--update; shift ;;
     --bin) BIN=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
@@ -47,10 +60,56 @@ if [ -z "${COMMIT:-}" ]; then
   fi
 fi
 OUT=${OUT:-$HOME/wafi-work/reports/waf-regression/$(date -u +%Y%m%d-%H%M)-$COMMIT}
-SP=$DS/02_splits
 # The slices regression.py measures (its SLICES), as <split>/<slice>.
 SLICES=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import regression
 print(" ".join(f"{a}/{b}" for a, b, _ in regression.SLICES))' "$HERE") || exit 2
+
+# 0. The data: fetched at the baseline's revision (or --revision), or
+# where WAFI_DATASETS_DIR says.
+DS=''
+if [ -n "$FETCH" ]; then
+  if [ -z "$REV" ]; then
+    REV=$(python3 -I -c 'import json, sys
+print(json.load(open(sys.argv[1]))["dataset"].get("hf_revision") or "")' "$HERE/baseline.json") || exit 2
+    [ -n "$REV" ] || { echo "baseline.json names no hf_revision: give --revision" >&2; exit 2; }
+  fi
+  [[ $REV =~ ^[0-9a-f]{40}$ ]] || { echo "--revision must be a full commit id" >&2; exit 2; }
+  DS=${WAFI_DATASETS_DIR:-$HOME/.cache/wafi-datasets/$REV}
+  get() { # <path in the dataset repository> <local path>
+    mkdir -p "$(dirname "$2")"
+    if ! curl -fsSL --retry 3 -o "$2.part" "$HF/$REV/$1"; then
+      echo "could not fetch $1 at revision $REV" >&2
+      exit 2
+    fi
+    mv "$2.part" "$2"
+  }
+  get splits/manifest.json "$DS/02_splits/manifest.json"
+  get manifests/latest.lock.json "$DS/manifests/latest.lock.json"
+  # The slices whose file is missing or differs from the manifest.
+  stale=$(python3 -I - "$DS/02_splits" $SLICES <<'PY'
+import hashlib, json, pathlib, sys
+sp = pathlib.Path(sys.argv[1])
+man = json.loads((sp / "manifest.json").read_text())
+for name in sys.argv[2:]:
+    f = man["files"].get(name)
+    if f is None:
+        sys.exit(f"{name}: not in manifest.json")
+    path = sp / f["file"]
+    if path.is_file():
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() == f["sha256"]:
+            continue
+    print(f["file"])
+PY
+) || exit 2
+  for f in $stale; do get "splits/$f" "$DS/02_splits/$f"; done
+  echo "data: $DS (revision $REV)" >&2
+fi
+DS=${DS:-${WAFI_DATASETS_DIR:?set WAFI_DATASETS_DIR to the wafi-datasets artifacts directory, or use --fetch}}
+SP=$DS/02_splits
 
 # 1. The slices, checked against the splits' manifest and (unless
 # --update) the data the baseline was measured on.
@@ -92,5 +151,5 @@ echo "measured in $(($(date +%s) - start)) s: $OUT" >&2
 
 # 3. The rates, against the baseline.
 python3 -I "$HERE/regression.py" check "$OUT" --manifest "$SP/manifest.json" \
-  --lock "$DS/manifests/latest.lock.json" --commit "$COMMIT" \
+  --lock "$DS/manifests/latest.lock.json" --commit "$COMMIT" ${REV:+--revision "$REV"} \
   --crs-version "$(sed -n '1s/^OWASP CRS \(v[^:]*\):.*/\1/p' "$CRS/VERSION" 2>/dev/null)" $UPDATE

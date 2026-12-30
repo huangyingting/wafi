@@ -13,6 +13,8 @@
  },
  "dataset": {
   "snapshot": "20261230_v2.1",
+  "hf_repo": "huangyingting/wafi-datasets",
+  "hf_revision": "ddd5f28812696764217b4766d1f736f9ccdc78d2",
   "split_salt": "wafi-split-v2",
   "splits_generated_at": "2026-12-30T10:56:46Z",
   "slices": {
