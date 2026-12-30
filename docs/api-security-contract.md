@@ -5,20 +5,32 @@ Design and industry research for WaFi's contract-driven API security engine
 `protocols.rs`; wired in `edge_guard.rs`, `site_proxy.rs` and `admin.rs`).
 Tracks issues #169, #149, #141, #82, and #57.
 
-A site's API protection is configured in the security policy as
-`[sites.<name>.api]`, by the site's `name` in gateway.toml (beside the
-site's other protection settings, or in a profile its attachment names;
-per site, as its state is: refused on routes and `[defaults]`,
-compiled into `SitePolicy::api` and hot-reloaded with the policy;
-docs/gateway.md, **APIs**). It is the gateway's only check of request
-bodies against JSON Schemas (the policy's earlier per-route `schemas`
-were removed 2026-12-30). A reload that leaves a site's `api` and the
-files it names unchanged keeps its `SiteApi` (inventory, BOLA trackers,
-baselines, runtime contract edits); any change builds a new one
-(`SiteApi::reuse_or_build`), which starts from the contract edits
-persisted in `state_dir/api-contracts/` and, with Redis, the contract
-its peers share. Below, `[sites.api.X]` stands for
-`[sites.<name>.api.X]`.
+A site's API protection is configured in the security policy as the
+`api` key of the site's attachment, `[sites.<name>.api]`, keyed by the
+site's `name` in gateway.toml (or in a profile that attachment names;
+docs/gateway.md, **Configuration model** and **APIs**; #175). It is per
+site, not per route or global: a route attachment or `[defaults]` setting
+`api` is refused, because the protection's state is the site's. Its
+contract is matched in the edge guard against the request's path after
+the site's rewrites and before a route's `strip_prefix` (normalized:
+percent-decoded, dot segments and `;` parameters resolved). The policy
+compiles it into `SitePolicy::api` and hot-reloads it (a changed policy
+file, a version published over the admin API, the `openapi` or
+`descriptor_set` file changing on disk). It is the gateway's only check of
+request bodies against JSON Schemas (the policy's earlier per-route
+`schemas` were removed 2026-12-30).
+
+What survives, by site name:
+
+| Change | The site's `SiteApi` (inventory, BOLA trackers and baselines, sensitive-data baselines, runtime contract edits) |
+| --- | --- |
+| a policy reload, the site's `api` and its files unchanged | kept, whatever else changed |
+| the site's `api` or a file it names changed | built anew (`SiteApi::reuse_or_build`): empty inventory, trackers and baselines; the contract from the runtime edits persisted in `state_dir/api-contracts/<name>.json`, else `openapi` and `endpoints`; with Redis, the contract its peers share |
+| a gateway.toml reload or restart (a new process) | as a change: the in-memory state starts empty, the persisted edits and Redis's contract are applied |
+| the site renamed | as a new site: its persisted edits stay in the old name's file |
+
+The admin API's `?site=` is the site's `name`. Below, `[sites.api.X]`
+stands for `[sites.<name>.api.X]`.
 
 ## 1. Core thesis: Security = Contract Diff
 

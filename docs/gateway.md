@@ -86,7 +86,190 @@ reachable; DNS for every site host pointing at the VM before enabling ACME.
 ## Configuration
 
 `deploy/standalone/gateway.example.toml` (installed as
-`/etc/wafi/gateway.toml`) is annotated. Highlights:
+`/etc/wafi/gateway.toml`) and `deploy/standalone/security.example.toml`
+(installed as `/etc/wafi/security.toml`) are annotated. Highlights:
+
+### Configuration model
+
+Two files, configured at the same scopes (#175):
+
+| File | Holds | Applied by |
+| --- | --- | --- |
+| gateway.toml | **What serves a request**: listeners, TLS, sites (each with a `name`), their routes (`[[sites.routes]]`), the handler of each (`kind = "proxy"`, `"static"` or `"llm"`), and what handlers and engines load: upstreams, pools, providers and models, the CRS directory and rule files (`[waf]`) | a reload: a new process takes over the sockets; a configuration that fails leaves the old one serving |
+| security.toml (`[security] policy_file`) | **How it is protected**: profiles, their attachments to sites and routes, the floor; WAF modes and tuning, API protection, LLM protection, deep inspection; and the global controls (rules, IP sets, bans, rate limits, bots, reputation) | a hot reload: the file changing, `systemctl reload`, or the admin policy API; a broken policy is refused and the previous one stays |
+
+**Scopes.** Protection is set for every request, for a site, or for a
+route of a site:
+
+| Scope | Attachment in security.toml | Keyed by |
+| --- | --- | --- |
+| global | `[defaults]` | — |
+| site | `[sites.<name>]` | the site's `name` in gateway.toml, never a host: hosts can change without orphaning the policy |
+| route | `[sites.<name>.routes."<path>"]` | the route's `path`, exactly as gateway.toml writes it |
+
+**Where a request lands.** The edge guard resolves each request's site and
+route once, and everything after uses that answer:
+
+1. The site, by the request's host.
+2. The site's `rewrites`.
+3. The route: the longest route `path` that the normalized request path
+   is, or is below (**Sites**, below: prefix boundaries, normalization). A
+   path no route takes belongs to the site itself.
+4. Only then a route's `strip_prefix`, for its handler.
+
+This happens before authentication and WAF phase 1. The result, the
+request's scope (site name and route path), travels with the request: the
+WAF preset, the policy's attachments, authentication, API protection, LLM
+protection and the handler all use it, and none matches the host or path
+again. So a protection cannot disagree with the handler about the route a
+request is on (`/admin/..;/`, `/%61dmin/`, `//admin`: docs/security-model.md,
+**Scopes**). Requests for a host no site serves get the built-in `web`
+profile and `[defaults]`, until they are refused with 421.
+
+**Profiles and attachments.** `[profiles.<name>]` is a named set of
+capabilities: `waf`, `api`, `llm` and the deep-inspection keys (**Profiles**,
+under Security policy, has the keys). A profile can start from another,
+built-in or the policy's, with `profile = "<name>"`; names are letters,
+digits, `-`, `_` and `.`, at most 64. `[defaults]`, `[sites.<name>]` and
+`[sites.<name>.routes."<path>"]` each name a `profile` and may set any of
+its keys inline, as overrides:
+
+```toml
+# gateway.toml
+[waf]
+crs = "/usr/share/wafi/coreruleset"
+semantic = true
+
+[[sites]]
+name = "app"
+hosts = ["app.example.com"]
+kind = "proxy"
+upstreams = ["http://10.0.0.5:8080"]
+
+  [[sites.routes]]
+  path = "/admin/"
+  upstreams = ["http://10.0.0.6:8080"]
+
+  [[sites.routes]]
+  path = "/ai/"
+  kind = "llm"            # served by the LLM API: models, keys, quotas
+  strip_prefix = true
+
+# security.toml
+[defaults]
+waf = { mode = "block" }
+
+[profiles.admin-strict]
+profile = "web"
+waf = { paranoia = 3, allowed_methods = ["GET", "POST"] }
+
+[sites.app]
+profile = "web"                        # the built-in profile of proxy sites
+api = { mode = "block", openapi = "/etc/wafi/app-openapi.yaml" }
+
+[sites.app.routes."/admin/"]
+profile = "admin-strict"
+waf = { disable_rules = ["942440"] }   # appended to the profile's
+
+[sites.app.routes."/ai/"]
+llm = { input = { pii = "block" } }    # over the built-in llm profile
+```
+
+**Precedence.** A scope's settings are layers, merged in this order, a
+later layer winning:
+
+1. the built-in profile of the scope's handler kind (a route's `kind`,
+   else its site's);
+2. `[defaults]`;
+3. the site's attachment;
+4. the route's attachment.
+
+Each attachment contributes its profile first (after the profiles that
+one starts from), then its own keys. Tables merge key by key. Scalars and
+lists replace what came before, except `waf.disable_rules`,
+`waf.exclusions`, `llm.patterns` and `api.endpoints`, which append. A
+route without an attachment of its own has its site's. The site's
+`profile`, though, applies only to its routes of the site's kind: a route
+of another kind (the `llm` route `/ai/` above) starts from its own kind's
+built-in profile unless the route names a profile; the site's inline keys
+and `[defaults]` still apply to it. The profile a scope reports (audit
+log, `--explain`) is the one its most specific attachment names, else its
+built-in one.
+
+API protection keeps state per site (its inventory, BOLA trackers and
+runtime contract edits), so `api` is set only on `[sites.<name>]` or in a
+profile the site's attachment names; a route or `[defaults]` setting it
+is refused. Deep inspection applies to proxy and static scopes, and an
+attachment setting it on a site or route of another kind is refused.
+
+**Built-in profiles**, one per handler kind. The policy may name them, or
+start its own from one (`[profiles.mine] profile = "static"`), but not
+take their names:
+
+| Profile | Applied to | CRS | Semantic rules | API protection | LLM protection |
+| --- | --- | --- | --- | --- | --- |
+| `web` | `proxy` sites and routes | every class | on | when the site sets `api` | — |
+| `static` | `static` sites and routes | `protocol` and `lfi` (911, 920, 921, 930) | on (no bodies: URI, headers, query, cookies) | — | — |
+| `llm` | `llm` sites and routes | on, except on prompt fields | on, except on prompt fields | — | injection, personal data, credentials: `detect` |
+| `grpc`, `graphql` | where named (endpoints whose values the site's `api.grpc` or `api.graphql` guard extracts) | `protocol` | on (the values the guard extracts) | the guard | — |
+
+The built-ins set no `waf.mode`. With nothing set it is `detect`, so set
+`waf = { mode = "block" }` in `[defaults]` or a profile for the WAF to
+refuse what it finds.
+
+**The LLM relaxation** follows from the handler kind, not from a switch,
+a profile or a path name: the scopes whose handler is `llm` (an `llm`
+site, a `kind = "llm"` route) get the LLM API's WAF settings (GET and
+POST, JSON only, the completion and embedding inputs left to the LLM
+guard; **WAF**, below), for a route with `strip_prefix` on the API's paths
+below its prefix. No other scope gets them, whatever its paths look like:
+a proxied application with its own `/v1/chat/completions` keeps every
+rule (security finding E11).
+
+**The floor.** `[floor]` holds for every scope, whatever its attachments
+say. The default is narrow, the body-error rules and nothing else, as
+operators turn CRS rules (920350, 920450, ...) and sites' WAF off
+routinely; raise it to your baseline:
+
+```toml
+[floor]
+mode = "detect"                 # the least waf.mode (and waf.crs.mode, where the CRS is loaded) of any scope; default "off"
+crs_classes = ["protocol"]      # CRS classes every scope where the WAF runs keeps (911, 920, 921); default none
+rules = ["200002-200016"]       # rules no such scope turns off or excludes a target from (the default)
+max_body_bytes = 10485760       # no site in gateway.toml accepts larger bodies; default unset
+```
+
+The floor classes' rules are protected like `rules`: with `crs_classes =
+["protocol"]`, no scope can turn off or exclude a target from 911, 920 or
+921. A policy below the floor at any scope is refused at load, naming the
+scope and the layer, and the previous policy stays. A route that ends up
+with a weaker profile than meant still keeps the baseline
+(docs/security-model.md, **Scopes**).
+
+**The two files checked against each other.** The policy names sites by
+their `name` and routes by their `path` in gateway.toml; one naming a
+site, route or profile that does not exist is refused, and the policy in
+force stays. A gateway.toml reload is a new process that compiles the
+running policy against the new configuration: if the policy no longer
+fits (a site or route it names is gone, the floor's body limit is
+exceeded), the new process fails and the running one keeps serving
+(`wafi-gateway reload` prints why).
+
+**Cost, `--explain`, audit.** Each distinct effective WAF profile is an
+engine preset, capped by `[limits] waf_presets`; `wafi-gateway check
+--config <file> --explain <host> <path>` prints a request's scope, profile and every
+setting with the layers it comes from; the audit log records each
+decision's `site`, `route` and `profile` (**Profiles**, below).
+
+**What stays global.** Per-IP rate limits, bans and automatic bans,
+reputation, bot checks and XDP judge clients, not routes. They are not
+attached per scope; `[[rules]]` conditions (`host`, `path`, `method`,
+`ip`, ...) make their exceptions.
+
+No backward compatibility: the earlier keys (`waf` on a `[[sites]]` entry,
+`[waf] mode` in gateway.toml, the policy's `[waf]`, `[waf.sites."<host>"]`,
+`[sites."<host>"]` keyed by host, the global `[llm]`, exclusions' `path`)
+are refused at load.
 
 ### TLS
 
@@ -283,8 +466,9 @@ Proxy behaviour:
   an attack from them; the upstream gets the bytes as sent. A body that
   decodes past `max_body_bytes` gets 413, one in a coding the gateway cannot
   decode 415, a corrupt one 400. (CRS itself refuses `Content-Encoding` on
-  requests, rule 920450; sites that accept compressed uploads remove that
-  rule.)
+  requests, rule 920450; sites that accept compressed uploads turn that
+  rule off in their attachment's `waf.disable_rules`, which a floor whose
+  `crs_classes` includes `protocol` refuses.)
 * Upstream redirects are returned to the client, never followed.
 * Upstreams are used round-robin unless `lb` says otherwise (below). An
   upstream that refuses connections or answers 502–504 is avoided for
@@ -1189,6 +1373,13 @@ budget, then the WAF. The file reloads within two seconds of a change (also
 on `systemctl reload wafi-gateway` and `POST /admin/v1/security/reload`); a
 broken file is refused and the previous policy stays.
 
+The file has two halves:
+
+| | Sections | Scope |
+| --- | --- | --- |
+| Client controls | `[[rules]]`, `[ip_sets.*]`, `[geo]`, `[auto_ban]`, `[challenge]`, `[[bots]]`, `[reputation]`, `[under_attack]`, `[[behavior]]`, `[client_checks]`, `[intel]`, `[antivirus]` | global; `[[rules]]` conditions narrow them to hosts, paths, methods |
+| Protection by scope | `[profiles.<name>]`, `[defaults]`, `[sites.<name>]`, `[sites.<name>.routes."<path>"]`, `[floor]`, `[limits]` | per site and route (**Configuration model**, above; **Profiles**, below) |
+
 ### Rules
 
 ```toml
@@ -1271,7 +1462,8 @@ are cached.
 
 gateway.toml says what serves a request (its sites, by `name`, and their
 routes, by `path`, each with its handler's `kind`); the policy says how it
-is protected, at the same scopes (#175):
+is protected, at the same scopes (#175; **Configuration model**, above).
+The routes below are routes of site `app` in gateway.toml:
 
 ```toml
 [profiles.admin-strict]                 # a named set of capabilities
@@ -1282,7 +1474,7 @@ waf = { mode = "block", anomaly_threshold = 5 }
 
 [sites.app]                             # the site named app in gateway.toml
 profile = "web"                         # the built-in one of proxy sites (its default anyway)
-waf = { paranoia = 2, disable_rules = ["920350", "942100-942199"], exclusions = [
+waf = { paranoia = 2, disable_rules = ["942100-942199"], exclusions = [
   { rules = ["942100"], target = "ARGS:search" },
 ] }
 api = { mode = "block", openapi = "/etc/wafi/app-openapi.yaml" }
@@ -1312,59 +1504,14 @@ rules = ["200002-200016"]               # the default
 | `waf.semantic` | `{ mode }`: the semantic rules' mode (`block` by default) |
 | `waf.paranoia`, `waf.anomaly_threshold` | CRS paranoia level 1-4, inbound anomaly threshold |
 | `waf.disable_rules` | rule IDs or ranges turned off |
-| `waf.exclusions` | `{ rules or tags, target }`: a variable the rules do not read |
+| `waf.exclusions` | `{ rules or tags, target }`: a variable the rules do not read. No `path`: an exclusion for some paths is set on the route that serves them, so it covers exactly the requests that route serves (add a route, with the site's upstreams, where the paths have none) |
 | `waf.allowed_methods`, `waf.allowed_content_types` | replace CRS's (gRPC sites keep gRPC's content types) |
 | `api` | API protection (below, under **APIs**): per site, its state being the site's; refused on routes and `[defaults]` |
 | `llm` | LLM protection (below), for the scopes the LLM API serves |
 | `inspect_responses`, `response_limit_bytes`, `response_types`, `scan_uploads`, `websocket` | deep inspection (below), proxy and static scopes |
 
-**Built-in profiles.** Each scope starts from the profile of its
-handler's kind (a route's `kind`, else its site's); a site's `profile`
-applies to its routes of the same kind, and a route of another kind (an
-LLM route of a proxy site) starts from its own kind's unless it names a
-profile itself. The policy may name
-them, or start its own from one (`[profiles.mine] profile = "static"`), but
-not take their names:
-
-| Profile | For | CRS | Semantic rules | LLM protection |
-| --- | --- | --- | --- | --- |
-| `web` | `proxy` | every class | on | — |
-| `static` | `static` | `protocol`, `lfi` | on (no bodies: URI, headers, query, cookies) | — |
-| `llm` | `llm` | on except prompt fields | on except prompt fields | injection, personal data, credentials: `detect` |
-| `grpc`, `graphql` | named | `protocol` | on (the values the site's `api` guard extracts) | — |
-
-The WAF's LLM relaxation (GET/POST, JSON, completion and embedding inputs
-left to the LLM guard) follows from the kind, not the profile: a route with
-`kind = "llm"` gets it for its paths (below its prefix with
-`strip_prefix`), and no other scope does, whatever its paths look like.
-
-**Precedence.** A scope's settings are layers, a later one winning: the
-built-in profile of its kind; `[defaults]`; the site's attachment; the
-route's. Each attachment applies its `profile` (after the profiles that one
-is based on) then its own keys. Scalars and lists replace what came before,
-except `waf.disable_rules`, `waf.exclusions`, `llm.patterns` and
-`api.endpoints`, which append. The profile a scope reports (audit log,
-`--explain`) is the one its most specific attachment names, else its
-built-in one.
-
-**Floor.** `[floor]` holds for every scope: a `waf.mode` (and, where the
-CRS is loaded, `waf.crs.mode`) of at least `mode`, the CRS classes in
-`crs_classes`, none of the `rules` or the floor classes' rules turned off
-or excluded where the WAF runs, and no site of gateway.toml accepting
-bodies above `max_body_bytes` (when set). The default is narrow — the
-body-error rules (200002–200016) and nothing else — as operators turn CRS
-rules (920350, 920450, ...) and sites' WAF off routinely; a policy raises
-it (`mode = "detect"`, `crs_classes = ["protocol"]`, ...). A policy below
-it is refused at load, naming the scope and the layer.
-
-**Validation both ways.** The policy names sites by their `name` and
-routes by their `path` in gateway.toml; one naming a site, route or profile
-that does not exist is refused, and the policy in force stays. A
-gateway.toml reload is a new process that compiles the running policy
-against the new configuration: if the policy no longer fits (a site or
-route it names is gone, the floor's body limit is exceeded), the new
-process fails and the running one keeps serving (`wafi-gateway reload`
-prints why).
+Built-in profiles, precedence, the floor, the LLM relaxation and the
+validation against gateway.toml are in **Configuration model**, above.
 
 **Presets.** Each distinct effective WAF profile is a preset of the engine
 (its rules tagged `wafi-preset/<n>`), chosen by the scope the router
@@ -1400,8 +1547,13 @@ scope: site app, route /admin/ (kind proxy, profile admin-strict)
   waf.crs.classes = all    # default
   waf.semantic.mode = block    # default
   waf.paranoia = 3    # profile admin-strict (named by [sites.app.routes."/admin/"])
-  waf.disable_rules = ["920350", "942100-942199"]    # [sites.app]
-floor: waf.mode >= off, CRS classes [], rules ["200002-200016"]
+  waf.anomaly_threshold = 5    # [defaults]
+  waf.allowed_methods = ["GET", "POST"]    # profile admin-strict (named by [sites.app.routes."/admin/"])
+  waf.disable_rules = ["942100-942199"]    # [sites.app]
+  waf.exclusions: ARGS:search from rules ["942100"] tags []    # [sites.app]
+  api: the site's
+  inspect_responses = true    # [sites.app]
+floor: waf.mode >= detect, CRS classes [protocol], rules ["200002-200016"]
 ```
 
 The audit log records the site, route and profile of each WAF decision
@@ -1468,7 +1620,8 @@ refused at load).
   protobuf with small numbers and ASCII strings); they are judged as text,
   and a NUL byte in one trips 920270 (other control bytes trip 920271 from
   paranoia level 2). If that happens, exclude those rules for the site's
-  WebSocket path in its CRS tuning.
+  WebSocket path: `waf.disable_rules` on the attachment of the route that
+  serves it (refused by a floor whose `crs_classes` includes `protocol`).
 - **What "limits" lets through.** Attack text with one invalid byte
   added (`\xff<script>...`) is not UTF-8, so `"limits"` does not judge it.
   A backend that decodes binary messages leniently reads the attack
@@ -2211,8 +2364,10 @@ or in a profile the site's attachment names; per site, not per route —
 full design in [api-security-contract.md](api-security-contract.md)):
 unified contract-driven discovery, positive validation, lifecycle governance
 and BOLA/IDOR protection. It is the only check of request bodies against a
-JSON Schema. Below, `api.bola` and the like stand for
-`[sites.<name>.api.bola]`.
+JSON Schema. The contract is matched in the edge guard against the
+request's path after the site's rewrites and before any route's
+`strip_prefix`, so its templates are written as clients send the paths.
+Below, `api.bola` and the like stand for `[sites.<name>.api.bola]`.
 
 - **Discovery & reconciliation (`discover = true`)**: records endpoints clients
   call as method and path templates (`{id}`, `{uuid}`, `{hex}`, `{token}`),
@@ -2311,22 +2466,26 @@ unknown_endpoint = "detect"
 
 **Reloads.** A site's API protection reloads with the policy (a changed
 file, a version published over the admin API, the `openapi` file or
-`descriptor_set` changing on disk, both watched). A reload that leaves the
+`descriptor_set` changing on disk, both watched); its state is the
+site's, by `name`. A policy reload that leaves the
 site's `api` and the files it names as they were keeps it as it is: its
 inventory, BOLA trackers and baselines, sensitive-data baselines and
 runtime contract edits. Any change builds it anew: the inventory, the
 trackers and the baselines start empty, and the contract is the runtime
-edits persisted in `state_dir/api-contracts/<site>.json` when there are
+edits persisted in `state_dir/api-contracts/<name>.json` when there are
 any (they take precedence over `openapi` and `endpoints`, as after a
 restart; delete the file, or `PUT` a contract, to go back to the
 description), otherwise `openapi` and `endpoints`. With Redis, the
 contract its peers share is applied to the new one, as at startup. A
 contract edit made while a reload rebuilds the site is kept on disk but
-may be missing from the new one until the next restart or edit. A policy
+may be missing from the new one until the next restart or edit. A
+gateway.toml reload is a new process: it starts as after a restart (the
+persisted edits, Redis's contract; the inventory and trackers empty), and
+a renamed site starts as a new one. A policy
 submitted over the admin API cannot name an `openapi` or `descriptor_set`
 the policy on disk does not (below).
 
-Admin API governance (writes audited and persisted to `state_dir/api-contracts/`
+Admin API governance (`site` is the site's `name`; writes audited and persisted to `state_dir/api-contracts/`
 and synced across Redis-connected instances):
 - `GET /admin/v1/api/inventory?site=...` — four-state reconciled inventory & BOLA summary;
 - `GET /admin/v1/api/openapi?site=...` / `GET /admin/v1/api/openapi/patch?site=...` — full draft or shadow/drift OpenAPI patch;

@@ -35,6 +35,7 @@ Distilled security rules, invariants, review checklist, and test-case catalog: [
 | WAF denial of service | Linear-time regex engine (no catastrophic backtracking); no request decompression (no zip bombs) |
 | Log flooding | Bounded log queues (dropped and counted, never blocking requests); logs rotated at 512 MB, checked hourly |
 | Injection / scanners / known exploits in headers, URI, query | OWASP CRS 4.32 on the in-house engine (wafi-modsec) with the semantic engine's rules, anomaly scoring, early blocking; modes and tuning per site and route (profiles), with a floor no attachment goes below |
+| A route protected less than meant, or a path that reaches one route while its protection is chosen for another | Protection keyed by the site and route the router resolved, once, in the edge guard (no protection matches paths itself); a floor no profile or attachment can go below, checked at load (**Scopes**, below) |
 | Known-bad networks, unwanted regions, abusive sources | Policy rules on IP sets (inline, files, refreshed feeds such as Spamhaus DROP), country and ASN, DNS blocklists; automatic bans after repeated blocks; operator bans |
 | Bots, credential stuffing, scraping | Per-route rate limits (by IP, header, JA4, ...), browser proof-of-work challenge, crawler verification by reverse+forward DNS, JA4 TLS fingerprints |
 | Data leakage in responses (proxied apps) | CRS response rules (SQL/stack-trace errors, directory listings, web shells), opt-in per site or route |
@@ -139,8 +140,9 @@ configure `[edge] trusted_proxies` and `require_header`.
 admin API; a broken file is refused and the previous policy stays) holds
 everything above the CRS: IP sets and feeds, geography, ordered rules with
 allow, block, log, rate-limit, ban and challenge actions, automatic bans,
-bot verification, CRS tuning, deep inspection and API protection for
-proxied sites, and LLM protection. Every decision is written to the security audit log
+bot verification; and, per site and route, profiles of WAF modes and
+tuning, deep inspection, API protection and LLM protection over a floor
+(**Scopes**, below). Every decision is written to the security audit log
 (`/var/log/wafi/security.jsonl`) with credentials redacted, and can be sent
 to Azure Monitor / Microsoft Sentinel, Splunk or an HTTP collector. With
 `[security.redis]`, several gateways share rate-limit counters and bans;
@@ -151,6 +153,71 @@ are redacted reach the model redacted; blocked prompts never reach it.
 Streamed completions are filtered as they flow: text is held back only while
 a detector could still match across chunk boundaries, and a blocked span
 ends the stream (and the generation) with `finish_reason: content_filter`.
+
+## Scopes
+
+What serves a request (gateway.toml: sites by `name`, routes by path
+prefix, a handler kind per route) and how it is protected (security.toml:
+profiles attached globally, per site and per route, over a floor) are
+configured separately, at the same scopes (docs/gateway.md, **Configuration
+model**; #175). Three properties make that safe.
+
+**One route resolution.** The edge guard resolves a request's site (by
+host) and route (the longest prefix of the path after the site's
+rewrites, normalized as upstreams get it: percent-decoded once, dot and
+empty segments and `;` parameters resolved, backslashes as slashes) once,
+before authentication and WAF phase 1. The resulting scope
+(`wafi_core::scope::ScopeKey`: site name, route path) travels with the
+request; the WAF preset, the policy's attachments, authentication, API and
+LLM protection and the handler all take it from there, and no protection
+matches the host or path itself. Before, WAF path exclusions matched
+`REQUEST_FILENAME` with their own regular expressions and normalisation
+while the router matched prefixes with its own `..`/`;`/encoding handling,
+and the WAF's per-site tuning was chosen by the Host header: every
+difference between the two was a way to reach a route under another
+route's protection (`/public/..;/admin`, `/%2e%2e/`, `//admin`). Now there
+is one answer. `crates/wafi-gateway/tests/scopes.rs` sends 32 path
+spellings (trailing slashes and prefix boundaries, case, `//` and `.`/`..`
+segments, `%2e%2e`, `%2f`, backslashes, `..;` and `..%3b`, `;` parameters,
+overlong UTF-8 and double encoding) and asserts that the scope the
+request carries is the route whose upstream answers. Exclusions
+accordingly have no `path`; they are attached to the route that serves
+the paths.
+
+Route prefixes are compared as written, so `/Admin/` is not the route
+`/admin/`: it lands on the site's own scope and its protection. An
+upstream that treats paths case-insensitively (IIS, some Windows and Java
+servers) then serves it as `/admin/` under the site's protection, not the
+route's. For such upstreams, put the protection a path needs on the site
+(or the floor), or refuse other spellings with a `[[rules]]` `path_regex`
+starting with `(?i)`.
+
+**The floor.** `[floor]` sets what every scope keeps whatever its
+attachments say. By default it only keeps the body-error rules
+(200002–200016) from being disabled or excluded; operators raise it to
+their baseline: a least `mode` (`"detect"`: no scope turns the WAF off),
+CRS classes every scope keeps (`crs_classes = ["protocol"]`: 911, 920,
+921), more `rules`, a `max_body_bytes` bound. A policy below the floor
+anywhere is refused at load, naming the scope and the layer, and the
+previous one stays. F5 NGINX App Protect gives the same advice for its
+per-`location` policies: keep a baseline policy at the `http`/`server`
+level, because a request can reach a location whose policy is weaker or
+disabled. With attachments per route, a mistaken profile, a route added
+without one, or a path that lands on an unexpected route cannot take a
+request below the baseline. The default stays narrow because operators
+turn CRS rules (920350, 920450, ...) and sites' WAF off routinely.
+
+**The two files checked against each other.** A policy naming a site,
+route or profile that does not exist is refused; a gateway.toml reload
+whose new process cannot compile the running policy against it (a site or
+route it names gone, the floor's body limit exceeded) fails, and the
+running gateway keeps serving. Neither file can leave the other pointing
+at nothing, which with host keys silently dropped a site's protection
+when its hosts changed.
+
+Capabilities that judge clients rather than routes (per-IP rate limits,
+bans, reputation, bot checks, XDP) stay global, with `[[rules]]`
+conditions for exceptions.
 
 ## OAuth and Entra ID
 

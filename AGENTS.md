@@ -31,10 +31,14 @@ Spot GPU LLM service for Asia (README.md).
 | `fuzz/` | cargo-fuzz targets (own workspace) |
 
 Every protection takes one switch, `mode = "off" | "detect" | "block"`
-(`wafi_core::mode::Mode`; sensitive data adds `redact`): `[waf]`, a site's
-`waf`, the security policy's `[sites."<host>".api]` and each of its parts. The gateway assembles the WAF's
-rules itself from `[waf] crs` (the CRS directory), `semantic` (on by
-default) and `rules` (extra files) (docs/gateway.md).
+(`wafi_core::mode::Mode`; sensitive data adds `redact`): `waf` (and its
+`crs` and `semantic`), `api` and each of its parts, in the security
+policy's profiles and attachments. gateway.toml says what serves a request
+(sites by `name`, routes, a handler `kind` per route); security.toml how
+it is protected, per site and route over a floor, chosen by the route the
+edge guard resolved (docs/gateway.md, **Configuration model**). The
+gateway assembles the WAF's rules itself from `[waf] crs` (the CRS
+directory), `semantic` (on by default) and `rules` (extra files).
 
 ## 2. Goals
 
