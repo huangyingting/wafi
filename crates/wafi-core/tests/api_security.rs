@@ -1968,6 +1968,323 @@ paths:
 }
 
 #[test]
+fn batch_6a_round2_multischeme_dupcookie_longid_and_json_conflict_regressions() {
+    use wafi_core::api::{ActorIdentity, BolaConfig, BolaTracker, DeviationKind};
+    use wafi_core::ext::VerifiedAuthMethod;
+
+    // Alert 1: OAuth2-to-HttpBearer isolation, mutualTLS/unknown fail-closed,
+    // and strict multi-scheme AND-branch verification.
+    let yaml = r#"
+openapi: 3.1.0
+info: { title: Round2Auth, version: "1.0" }
+components:
+  securitySchemes:
+    oauth2:
+      type: oauth2
+    bearerAuth:
+      type: http
+      scheme: bearer
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+    mtls:
+      type: mutualTLS
+paths:
+  /admin/orders:
+    post:
+      security:
+        - oauth2: ["admin:write"]
+        - bearerAuth: []
+      responses: { "200": { description: ok } }
+  /bearer-only:
+    get:
+      security:
+        - bearerAuth: []
+      responses: { "200": { description: ok } }
+  /mtls-only:
+    get:
+      security:
+        - mtls: []
+      responses: { "200": { description: ok } }
+  /mtls-or-oauth:
+    post:
+      security:
+        - oauth2: ["admin:write"]
+        - mtls: []
+      responses: { "200": { description: ok } }
+  /mfa-and:
+    post:
+      security:
+        - oauth2: ["orders:write"]
+          apiKey: []
+      responses: { "200": { description: ok } }
+  /users/{id}:
+    put:
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id: { type: string }
+                user:
+                  type: object
+                  properties:
+                    role: { type: string, readOnly: true }
+      responses: { "200": { description: ok } }
+"#;
+    let spec = compile_yaml(yaml);
+    let empty_claims = BTreeMap::new();
+
+    // 1a: Unprivileged OAuth2 caller cannot bypass `admin:write` via sibling `bearerAuth: []`.
+    let r1 = spec.evaluate_request(&ContractRequest {
+        method: "POST",
+        path: "/admin/orders",
+        query: "",
+        headers: &[("authorization".into(), "Bearer jwt".into())],
+        principal_id: Some("u-1"),
+        principal_scopes: &["read".into()],
+        principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
+        claims: &empty_claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        r1.deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::BflaScopeViolation),
+        "OAuth2 without admin:write must not satisfy sibling bearerAuth: {:?}",
+        r1.deviations
+    );
+
+    // 1b: OAuth2 caller cannot satisfy `bearerAuth`-only endpoint when spec defines `oauth2`.
+    let r2 = spec.evaluate_request(&ContractRequest {
+        method: "GET",
+        path: "/bearer-only",
+        query: "",
+        headers: &[("authorization".into(), "Bearer jwt".into())],
+        principal_id: Some("u-1"),
+        principal_scopes: &[],
+        principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
+        claims: &empty_claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        r2.deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::AuthViolation),
+        "OAuth2 must not satisfy bearerAuth-only endpoint: {:?}",
+        r2.deviations
+    );
+
+    // 1c: `mutualTLS` fails closed for non-mTLS callers and cannot bypass sibling scoped OAuth2.
+    let r3 = spec.evaluate_request(&ContractRequest {
+        method: "GET",
+        path: "/mtls-only",
+        query: "",
+        headers: &[("x-api-key".into(), "k".into())],
+        principal_id: Some("u-1"),
+        principal_scopes: &[],
+        principal_auth: Some(VerifiedAuthMethod::ApiKeyHeader),
+        claims: &empty_claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        r3.deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::AuthViolation),
+        "mutualTLS must fail closed for ApiKeyHeader: {:?}",
+        r3.deviations
+    );
+    let r4 = spec.evaluate_request(&ContractRequest {
+        method: "POST",
+        path: "/mtls-or-oauth",
+        query: "",
+        headers: &[("authorization".into(), "Bearer jwt".into())],
+        principal_id: Some("u-1"),
+        principal_scopes: &["read".into()],
+        principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
+        claims: &empty_claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        r4.deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::BflaScopeViolation),
+        "mutualTLS sibling branch must not bypass OAuth2 scope: {:?}",
+        r4.deviations
+    );
+
+    // 1d: AND-branch (`oauth2` AND `apiKey`) must reject bogus unverified `X-Api-Key: dummy`.
+    let r5 = spec.evaluate_request(&ContractRequest {
+        method: "POST",
+        path: "/mfa-and",
+        query: "",
+        headers: &[
+            ("authorization".into(), "Bearer jwt".into()),
+            ("x-api-key".into(), "dummy".into()),
+        ],
+        principal_id: Some("u-1"),
+        principal_scopes: &["orders:write".into()],
+        principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
+        claims: &empty_claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        r5.deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::AuthViolation),
+        "bogus X-Api-Key header must not satisfy AND-branch: {:?}",
+        r5.deviations
+    );
+
+    // Alert 2: Duplicate conflicting session cookies fall back to verified IP (stable hash)
+    // and retain candidate hashes so active BOLA blocks cannot be evaded with a decoy cookie.
+    let ip: IpAddr = "198.51.100.77".parse().unwrap();
+    let names = vec!["session_id".to_string(), "PHPSESSID".to_string()];
+    let real = ActorIdentity::resolve(None, Some("session_id=real-victim-sess"), &names, ip, None);
+    let dup1 = ActorIdentity::resolve(
+        None,
+        Some("session_id=nonce-1; session_id=real-victim-sess"),
+        &names,
+        ip,
+        None,
+    );
+    let dup2 = ActorIdentity::resolve(
+        None,
+        Some("session_id=nonce-2; session_id=real-victim-sess"),
+        &names,
+        ip,
+        None,
+    );
+    let cross = ActorIdentity::resolve(
+        None,
+        Some("PHPSESSID=nonce-3; session_id=real-victim-sess"),
+        &names,
+        ip,
+        None,
+    );
+    assert_eq!(
+        dup1.hash, dup2.hash,
+        "rotating decoy cookie must not mint new actor identity"
+    );
+    assert_eq!(dup1.hash, cross.hash);
+    assert!(dup1.duplicate_session_cookie.is_some());
+    assert!(dup1.alt_hashes.contains(&real.hash));
+
+    // Block `real`, then verify `dup1` is STILL blocked via `alt_hashes`.
+    let bola = BolaTracker::compile(BolaConfig {
+        enabled: true,
+        enforce: ApiEnforce::Block,
+        distinct_ids: 3,
+        sequential_hits: 100,
+        provenance: true,
+        ..Default::default()
+    })
+    .unwrap();
+    for id in 1..=5u64 {
+        let acc = extract_object_access("GET", &format!("/orders/{id}"), "", &[], None, None, &[])
+            .unwrap();
+        let _ = bola.observe(&real, &acc, 200, None, 1_000);
+    }
+    let probe = extract_object_access("GET", "/orders/99", "", &[], None, None, &[]).unwrap();
+    assert!(
+        bola.check_blocked(&dup1, &probe, 1_001).is_some(),
+        "prepending decoy session cookie must not evade active BOLA block"
+    );
+
+    // Alert 3: >128-byte leading-zero numeric ID still extracted, canonicalized to "101",
+    // and matched identically in BOLA & ProvenanceBloom.
+    let op = spec.find_operation("PUT", "/users/101").unwrap();
+    let padded_id = format!("{}101", "0".repeat(130));
+    let padded_path = format!("/users/{padded_id}");
+    let padded_acc = extract_object_access("PUT", &padded_path, "", &[], Some(&op), None, &[])
+        .expect(">128B leading-zero numeric ID must not be dropped");
+    let plain_acc =
+        extract_object_access("PUT", "/users/101", "", &[], Some(&op), None, &[]).unwrap();
+    assert_eq!(padded_acc.numeric_id, Some(101));
+    assert_eq!(padded_acc.id_hash, plain_acc.id_hash);
+    assert_eq!(padded_acc.cluster_id_hash, plain_acc.cluster_id_hash);
+
+    // Also verify zero-spec query mode keeps >128B leading-zero numeric IDs.
+    let q_acc = extract_object_access(
+        "GET",
+        "/v1/orders",
+        &format!("order_id={padded_id}"),
+        &[],
+        None,
+        None,
+        &["order_id".into()],
+    )
+    .expect(">128B query object ID must not be dropped");
+    assert_eq!(q_acc.numeric_id, Some(101));
+
+    // Alert 4: Case-variant keys (`{"ID":"101","id":"999"}`) and shadowed duplicate keys
+    // (`{"id":"999","id":"101"}`, `{"user":{"role":"admin"},"user":{}}`) are caught.
+    let matched = spec
+        .evaluate_request(&ContractRequest {
+            method: "PUT",
+            path: "/users/101",
+            query: "",
+            headers: &[],
+            principal_id: None,
+            principal_scopes: &[],
+            principal_auth: None,
+            claims: &empty_claims,
+            require_verified_principal: false,
+        })
+        .matched
+        .unwrap();
+
+    for (body, label) in [
+        (
+            br#"{"ID":"101","id":"999"}"#.as_slice(),
+            "case-variant ID/id",
+        ),
+        (
+            br#"{"ID":null,"id":"999"}"#.as_slice(),
+            "case-variant null ID/id",
+        ),
+        (
+            br#"{"id":"999","id":"101"}"#.as_slice(),
+            "duplicate shadowed id",
+        ),
+    ] {
+        let devs = matched.operation.evaluate_body_contract(
+            Some("application/json"),
+            body,
+            &matched.path_values,
+            &matched.query_values,
+        );
+        assert!(
+            devs.iter()
+                .any(|d| d.kind == DeviationKind::ParamLocationConflict),
+            "{label} must trigger ParamLocationConflict: {devs:?}"
+        );
+    }
+
+    let dup_ro = matched.operation.evaluate_body_contract(
+        Some("application/json"),
+        br#"{"user":{"role":"admin"},"user":{}}"#,
+        &matched.path_values,
+        &matched.query_values,
+    );
+    assert!(
+        dup_ro
+            .iter()
+            .any(|d| d.kind == DeviationKind::ReadOnlyMassAssignment),
+        "duplicate shadowed readOnly field must trigger ReadOnlyMassAssignment: {dup_ro:?}"
+    );
+}
+
+#[test]
 fn batch_6b_sensitive_scanner_encoding_dups_depth_keys_and_status_gating() {
     use wafi_core::api::{
         ResponseScanOutcome, SensitiveDataAction, SensitiveDataConfig, SensitiveDataScanner,
@@ -2108,4 +2425,119 @@ fn batch_6b_sensitive_scanner_encoding_dups_depth_keys_and_status_gating() {
     let list = inv.list();
     assert!(list["endpoints"].as_array().unwrap().is_empty());
     assert_eq!(list["summary"]["sensitive_endpoints"], 0);
+}
+
+#[test]
+fn batch_6b_round2_utf8_ct_detector_span_and_writeonly_regressions() {
+    use wafi_core::api::{
+        DeviationKind, ResponseScanOutcome, SensitiveDataAction, SensitiveDataConfig,
+        SensitiveDataScanner, Spec, is_json_content_type,
+    };
+
+    // Alert 1: Non-ASCII / lossy UTF-8 obs-text Content-Type must not panic on `+json` suffix check.
+    assert!(!is_json_content_type("text/\u{FFFD}abcd"));
+    assert!(!is_json_content_type("text/éabcd"));
+    assert!(is_json_content_type("application/vnd.é+json"));
+
+    // Alert 2: Longer enclosing secret beats shorter inner secret (`connection_string_password`
+    // and `azure_storage_key` over inner `aws_access_key`).
+    let scanner = SensitiveDataScanner::compile(SensitiveDataConfig {
+        sample: 1.0,
+        max_bytes: 262_144,
+        detectors: vec!["default".into()],
+        action: SensitiveDataAction::Redact,
+        ..Default::default()
+    })
+    .unwrap();
+    let conn = br#"{"dsn":"Server=db;Password=AKIAIOSFODNN7EXAMPLE!RealDbSecret99;"}"#;
+    match scanner.scan_response_bytes(Some("application/json"), conn) {
+        ResponseScanOutcome::Scanned(res) => {
+            let out = String::from_utf8(res.redacted_body.unwrap()).unwrap();
+            assert!(
+                !out.contains("RealDbSecret99"),
+                "longer connection_string_password must not be suppressed by aws_access_key: {out}"
+            );
+        }
+        other => panic!("expected Scanned for conn string, got {other:?}"),
+    }
+
+    // Alert 3: `writeOnly` BOPLA check catches lone UTF-16 surrogates, NDJSON lines,
+    // shadowed duplicate parent keys, and fails closed on malformed JSON.
+    let spec = Spec::compile(
+        &wafi_core::api::parse_openapi_text(
+            r#"
+openapi: "3.0.3"
+info: { title: "bopla-r2", version: "1" }
+paths:
+  /users/{id}:
+    get:
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  password_hash: { type: string, writeOnly: true }
+                  user:
+                    type: object
+                    properties:
+                      password_hash: { type: string, writeOnly: true }
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let op = spec.find_operation("GET", "/users/1").unwrap();
+
+    for (ct, body, label) in [
+        (
+            "application/json",
+            br#"{"password_hash":"$2b$12$secret","x":"\uD800"}"#.as_slice(),
+            "lone surrogate alongside writeOnly field",
+        ),
+        (
+            "application/x-ndjson",
+            b"{\"ok\":true}\n{\"password_hash\":\"$2b$12$secret\"}\n".as_slice(),
+            "NDJSON line with writeOnly field",
+        ),
+        (
+            "application/json",
+            br#"{"user":{"password_hash":"$2b$12$secret"},"user":{"name":"alice"}}"#.as_slice(),
+            "shadowed duplicate parent key with writeOnly field",
+        ),
+        (
+            "application/json",
+            br#"{"password_hash": truncated"#.as_slice(),
+            "malformed JSON fail-closed on writeOnly endpoint",
+        ),
+    ] {
+        let devs = op.check_response_contract(200, Some(ct), Some(body));
+        assert!(
+            devs.iter()
+                .any(|d| d.kind == DeviationKind::WriteOnlyDataExposure),
+            "{label} must emit WriteOnlyDataExposure: {devs:?}"
+        );
+    }
+
+    // Clean benign JSON scalar and clean NDJSON pass without false positives.
+    assert!(
+        op.check_response_contract(200, Some("application/json"), Some(b"{\"name\":\"alice\"}"))
+            .is_empty()
+    );
+    assert!(
+        op.check_response_contract(
+            200,
+            Some("application/x-ndjson"),
+            Some(b"{\"name\":\"alice\"}\n{\"name\":\"bob\"}\n"),
+        )
+        .iter()
+        .all(|d| d.kind != DeviationKind::WriteOnlyDataExposure)
+    );
 }

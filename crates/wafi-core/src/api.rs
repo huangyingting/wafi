@@ -1794,6 +1794,8 @@ pub enum SecuritySchemeKind {
     ApiKeyQuery(String),
     ApiKeyCookie(String),
     OAuth2OrOidc,
+    MutualTls,
+    Unknown,
 }
 
 /// One compiled operation (`EndpointContract`) of the site's `ApiContract`.
@@ -2046,32 +2048,230 @@ fn collect_flagged_paths(
     }
 }
 
-/// Check if a parsed JSON document contains any of `flagged_paths`.
-fn find_flagged_path_in_json(value: &Value, flagged_paths: &[Vec<String>]) -> Option<String> {
-    for path in flagged_paths {
-        if json_has_path(value, path) {
-            return Some(path.join("."));
-        }
-    }
-    None
+#[derive(Default)]
+struct RawBodyContractFindings {
+    conflict_detail: Option<String>,
+    flagged_field: Option<String>,
+    parse_error: bool,
+    truncated: bool,
 }
 
-fn json_has_path(value: &Value, path: &[String]) -> bool {
-    let Some((head, tail)) = path.split_first() else {
-        return true;
-    };
-    if head == "*" {
-        if let Some(arr) = value.as_array() {
-            return arr.iter().any(|item| json_has_path(item, tail));
+/// Stream-scan raw JSON tokens without collapsing duplicate object keys
+/// so neither case-variant keys (`{"ID":"alice","id":"victim"}`), shadowed
+/// duplicates (`{"id":"victim","id":"alice"}`, `{"user":{"role":"admin"},"user":{}}`),
+/// nor lone UTF-16 surrogates can bypass `ParamLocationConflict`, `readOnly`
+/// mass-assignment, or `writeOnly` BOPLA checks.
+fn scan_raw_json_body_contract(
+    body: &[u8],
+    url_params: &[(&str, &str)],
+    flagged_paths: &[Vec<String>],
+) -> RawBodyContractFindings {
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    const MAX_DEPTH: usize = 64;
+    let mut out = RawBodyContractFindings::default();
+    let trimmed = body.trim_ascii();
+    if trimmed.is_empty() || (url_params.is_empty() && flagged_paths.is_empty()) {
+        return out;
+    }
+
+    struct Ctx<'a> {
+        url_params: &'a [(&'a str, &'a str)],
+        url_match_counts: Vec<usize>,
+        flagged_paths: &'a [Vec<String>],
+        path: Vec<String>,
+        out: &'a mut RawBodyContractFindings,
+    }
+
+    impl Ctx<'_> {
+        fn check_top_level_scalar(&mut self, key: &str, scalar: Option<&str>) {
+            if self.out.conflict_detail.is_some() {
+                return;
+            }
+            for (idx, &(pname, pval)) in self.url_params.iter().enumerate() {
+                if key.eq_ignore_ascii_case(pname) {
+                    self.url_match_counts[idx] += 1;
+                    if self.url_match_counts[idx] > 1 {
+                        self.out.conflict_detail = Some(format!(
+                            "BOLA parameter pollution: duplicate/case-variant body field {pname:?} conflicts with URL parameter"
+                        ));
+                        return;
+                    }
+                    if let Some(bs) = scalar
+                        && bs != pval
+                    {
+                        self.out.conflict_detail = Some(format!(
+                            "BOLA parameter pollution: body field {pname:?} conflicts with URL parameter"
+                        ));
+                        return;
+                    }
+                }
+            }
         }
-        return false;
+
+        fn check_flagged_path(&mut self) {
+            if self.out.flagged_field.is_some() || self.flagged_paths.is_empty() {
+                return;
+            }
+            for ro in self.flagged_paths {
+                if ro.len() == self.path.len()
+                    && ro.iter().zip(self.path.iter()).all(|(a, b)| a == b)
+                {
+                    self.out.flagged_field = Some(ro.join("."));
+                    return;
+                }
+            }
+        }
     }
-    if let Some(obj) = value.as_object()
-        && let Some(child) = obj.get(head)
-    {
-        return json_has_path(child, tail);
+
+    struct Seed<'a, 'b> {
+        ctx: &'a mut Ctx<'b>,
+        depth: usize,
+        top_key: Option<&'a str>,
     }
-    false
+
+    impl<'de> DeserializeSeed<'de> for Seed<'_, '_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Seed<'_, '_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> Result<(), E> {
+            if let Some(k) = self.top_key {
+                self.ctx.check_top_level_scalar(k, None);
+            }
+            Ok(())
+        }
+
+        fn visit_unit<E>(self) -> Result<(), E> {
+            if let Some(k) = self.top_key {
+                self.ctx.check_top_level_scalar(k, None);
+            }
+            Ok(())
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<(), E> {
+            if let Some(k) = self.top_key {
+                let s = v.to_string();
+                self.ctx.check_top_level_scalar(k, Some(&s));
+            }
+            Ok(())
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<(), E> {
+            if let Some(k) = self.top_key {
+                let s = v.to_string();
+                self.ctx.check_top_level_scalar(k, Some(&s));
+            }
+            Ok(())
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<(), E> {
+            if let Some(k) = self.top_key {
+                let s = v.to_string();
+                self.ctx.check_top_level_scalar(k, Some(&s));
+            }
+            Ok(())
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<(), E> {
+            if let Some(k) = self.top_key {
+                self.ctx.check_top_level_scalar(k, Some(v));
+            }
+            Ok(())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            if let Some(k) = self.top_key {
+                self.ctx.check_top_level_scalar(k, None);
+            }
+            if self.depth >= MAX_DEPTH {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    self.ctx.out.truncated = true;
+                }
+                return Ok(());
+            }
+            self.ctx.path.push("*".to_string());
+            while seq
+                .next_element_seed(Seed {
+                    ctx: self.ctx,
+                    depth: self.depth + 1,
+                    top_key: None,
+                })?
+                .is_some()
+            {}
+            self.ctx.path.pop();
+            Ok(())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            if let Some(k) = self.top_key {
+                self.ctx.check_top_level_scalar(k, None);
+            }
+            if self.depth >= MAX_DEPTH {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {
+                    self.ctx.out.truncated = true;
+                }
+                return Ok(());
+            }
+            let is_root = self.depth == 0;
+            while let Some(k) = map.next_key::<String>()? {
+                self.ctx.path.push(k.clone());
+                self.ctx.check_flagged_path();
+                map.next_value_seed(Seed {
+                    ctx: self.ctx,
+                    depth: self.depth + 1,
+                    top_key: if is_root { Some(k.as_str()) } else { None },
+                })?;
+                self.ctx.path.pop();
+            }
+            Ok(())
+        }
+    }
+
+    let run_once = |slice: &[u8], out: &mut RawBodyContractFindings| -> bool {
+        *out = RawBodyContractFindings::default();
+        let mut ctx = Ctx {
+            url_params,
+            url_match_counts: vec![0; url_params.len()],
+            flagged_paths,
+            path: Vec::new(),
+            out,
+        };
+        wafi_common::json::from_slice_seed(
+            slice,
+            Seed {
+                ctx: &mut ctx,
+                depth: 0,
+                top_key: None,
+            },
+        )
+        .is_ok()
+    };
+
+    if !run_once(trimmed, &mut out) {
+        if let Some(sanitized) = crate::api::sensitive::replace_lone_surrogate_escapes(trimmed) {
+            if !run_once(&sanitized, &mut out) {
+                out.parse_error = true;
+            }
+        } else {
+            out.parse_error = true;
+        }
+    }
+    out
 }
 
 fn parse_security_requirements(val: &Value) -> Option<AuthContract> {
@@ -2135,7 +2335,8 @@ fn parse_security_schemes(doc: &Value) -> BTreeMap<String, SecuritySchemeKind> {
                 }
             }
             "oauth2" | "openIdConnect" => SecuritySchemeKind::OAuth2OrOidc,
-            _ => continue,
+            "mutualTLS" => SecuritySchemeKind::MutualTls,
+            _ => SecuritySchemeKind::Unknown,
         };
         out.insert(name.clone(), kind);
     }
@@ -2821,10 +3022,18 @@ impl Spec {
         //    a single branch must satisfy BOTH its authenticating scheme(s)
         //    (AND semantics inside the branch) AND its required scopes.
         if let AuthContract::Required(ref requirements) = op.auth {
+            let allow_oauth_on_http_bearer = !self
+                .security_schemes
+                .values()
+                .any(|k| matches!(k, SecuritySchemeKind::OAuth2OrOidc))
+                && !(requirements.len() > 1
+                    && requirements
+                        .iter()
+                        .any(|b| b.schemes.iter().any(|(_, s)| !s.is_empty())));
             let mut matched_any_scheme_branch = false;
             let mut matched_branch_with_scopes = false;
             for branch in requirements {
-                if self.branch_schemes_satisfied(branch, req) {
+                if self.branch_schemes_satisfied(branch, req, allow_oauth_on_http_bearer) {
                     matched_any_scheme_branch = true;
                     let scopes_ok = branch.schemes.iter().all(|(_, needed_scopes)| {
                         needed_scopes.iter().all(|s| {
@@ -3190,6 +3399,7 @@ impl Spec {
         &self,
         branch: &SecurityRequirement,
         req: &ContractRequest<'_>,
+        allow_oauth_on_http_bearer: bool,
     ) -> bool {
         if req.principal_id.is_none() {
             return !req.require_verified_principal
@@ -3199,10 +3409,22 @@ impl Spec {
             return true;
         }
         if let Some(method) = req.principal_auth {
+            if req.require_verified_principal {
+                // Every scheme in an AND-branch must be backed by a verified
+                // authentication method; never allow unverified header presence
+                // to satisfy a secondary factor in strict mode.
+                return branch.schemes.iter().all(|(name, _)| {
+                    scheme_matches_verified_method(
+                        self.security_schemes.get(name),
+                        method,
+                        allow_oauth_on_http_bearer,
+                    )
+                });
+            }
             let mut matched_verified = false;
             for (name, _) in &branch.schemes {
                 let kind = self.security_schemes.get(name);
-                if scheme_matches_verified_method(kind, method) {
+                if scheme_matches_verified_method(kind, method, allow_oauth_on_http_bearer) {
                     matched_verified = true;
                 } else if branch.schemes.len() == 1
                     || !single_scheme_present(kind, req.headers, req.query)
@@ -3211,6 +3433,20 @@ impl Spec {
                 }
             }
             return matched_verified;
+        }
+        // Fail closed on MutualTls / Unknown / undefined schemes whenever
+        // components.securitySchemes is populated.
+        if !self.security_schemes.is_empty()
+            && !branch.schemes.iter().all(|(n, _)| {
+                self.security_schemes.get(n).is_some_and(|k| {
+                    !matches!(
+                        k,
+                        SecuritySchemeKind::MutualTls | SecuritySchemeKind::Unknown
+                    )
+                })
+            })
+        {
+            return false;
         }
         // Fallback when `principal_auth` is not populated (e.g. direct unit tests
         // or external authenticators): if request carries credential headers/query
@@ -3243,25 +3479,20 @@ impl Spec {
 fn scheme_matches_verified_method(
     kind: Option<&SecuritySchemeKind>,
     method: crate::ext::VerifiedAuthMethod,
+    allow_oauth_on_http_bearer: bool,
 ) -> bool {
     use crate::ext::VerifiedAuthMethod;
-    matches!(
-        (method, kind),
-        (VerifiedAuthMethod::Other, _)
-            | (_, None)
-            | (
-                VerifiedAuthMethod::ApiKeyHeader,
-                Some(SecuritySchemeKind::ApiKeyHeader(_))
-            )
-            | (
-                VerifiedAuthMethod::ApiKeyBearer,
-                Some(SecuritySchemeKind::HttpBearer)
-            )
-            | (
-                VerifiedAuthMethod::OAuth2Bearer,
-                Some(SecuritySchemeKind::OAuth2OrOidc | SecuritySchemeKind::HttpBearer)
-            )
-    )
+    match (method, kind) {
+        (_, None) | (_, Some(SecuritySchemeKind::MutualTls | SecuritySchemeKind::Unknown)) => false,
+        (VerifiedAuthMethod::Other, Some(_)) => true,
+        (VerifiedAuthMethod::ApiKeyHeader, Some(SecuritySchemeKind::ApiKeyHeader(_))) => true,
+        (VerifiedAuthMethod::ApiKeyBearer, Some(SecuritySchemeKind::HttpBearer)) => true,
+        (VerifiedAuthMethod::OAuth2Bearer, Some(SecuritySchemeKind::OAuth2OrOidc)) => true,
+        (VerifiedAuthMethod::OAuth2Bearer, Some(SecuritySchemeKind::HttpBearer)) => {
+            allow_oauth_on_http_bearer
+        }
+        _ => false,
+    }
 }
 
 fn single_scheme_present(
@@ -3302,9 +3533,10 @@ fn single_scheme_present(
                         .is_some_and(|(cn, cv)| cn.trim() == ck && !cv.trim().is_empty())
                 })
         }),
-        Some(SecuritySchemeKind::OAuth2OrOidc) | None => headers
+        Some(SecuritySchemeKind::OAuth2OrOidc) => headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && !v.trim().is_empty()),
+        Some(SecuritySchemeKind::MutualTls | SecuritySchemeKind::Unknown) | None => false,
     }
 }
 
@@ -3499,45 +3731,26 @@ impl Operation {
             ));
         }
 
-        if let Ok(parsed) = wafi_common::json::from_slice::<Value>(trimmed_body) {
-            // Check Body-vs-Path/Query parameter location conflict case-insensitively.
-            if let Some(obj) = parsed.as_object() {
-                for (pname, pval) in path_values.iter().chain(query_values.iter()) {
-                    if let Some((_, bval)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(pname))
-                    {
-                        let bstr = match bval {
-                            Value::String(s) => Some(s.clone()),
-                            Value::Number(n) => Some(n.to_string()),
-                            _ => None,
-                        };
-                        if let Some(bs) = bstr
-                            && bs != *pval
-                        {
-                            deviations.push(ContractDeviation::new(
-                                DeviationKind::ParamLocationConflict,
-                                400,
-                                format!(
-                                    "BOLA parameter pollution: body field {pname:?} conflicts with URL parameter"
-                                ),
-                            ));
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // BOPLA request-side: reject client writes to `readOnly: true` fields.
-            if !self.read_only_paths.is_empty()
-                && let Some(field) = find_flagged_path_in_json(&parsed, &self.read_only_paths)
-            {
-                deviations.push(ContractDeviation::new(
-                    DeviationKind::ReadOnlyMassAssignment,
-                    400,
-                    format!(
-                        "mass assignment denied: field {field:?} is readOnly in the API contract"
-                    ),
-                ));
-            }
+        let url_params: Vec<(&str, &str)> = path_values
+            .iter()
+            .chain(query_values.iter())
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let raw_scan =
+            scan_raw_json_body_contract(trimmed_body, &url_params, &self.read_only_paths);
+        if let Some(conflict_msg) = raw_scan.conflict_detail {
+            deviations.push(ContractDeviation::new(
+                DeviationKind::ParamLocationConflict,
+                400,
+                conflict_msg,
+            ));
+        }
+        if let Some(field) = raw_scan.flagged_field {
+            deviations.push(ContractDeviation::new(
+                DeviationKind::ReadOnlyMassAssignment,
+                400,
+                format!("mass assignment denied: field {field:?} is readOnly in the API contract"),
+            ));
         }
 
         if let Some(errors) = schema_errors_out {
@@ -3596,17 +3809,56 @@ impl Operation {
         if !self.write_only_paths.is_empty()
             && let Some(bytes) = body
             && !bytes.is_empty()
-            && let Ok(parsed) = wafi_common::json::from_slice::<Value>(bytes)
-            && let Some(field) = find_flagged_path_in_json(&parsed, &self.write_only_paths)
         {
-            out.push(ContractDeviation::new(
-                DeviationKind::WriteOnlyDataExposure,
-                status,
-                format!(
-                    "BOPLA excessive data exposure: writeOnly field {field:?} leaked by {} {}",
-                    self.method, self.template
-                ),
-            ));
+            let trimmed = bytes
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(bytes)
+                .trim_ascii();
+            let is_ndjson = content_type.is_some_and(crate::api::sensitive::is_ndjson_content_type);
+            let is_json_ct = content_type.is_some_and(crate::api::sensitive::is_json_content_type);
+            let mut leaked_field: Option<String> = None;
+            let mut malformed_or_truncated = false;
+            if is_ndjson {
+                for raw_line in trimmed.split(|&b| b == b'\n') {
+                    let line = raw_line.trim_ascii();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let scan = scan_raw_json_body_contract(line, &[], &self.write_only_paths);
+                    if let Some(field) = scan.flagged_field {
+                        leaked_field = Some(field);
+                        break;
+                    }
+                    if scan.parse_error || scan.truncated {
+                        malformed_or_truncated = true;
+                    }
+                }
+            } else if !trimmed.is_empty() {
+                let scan = scan_raw_json_body_contract(trimmed, &[], &self.write_only_paths);
+                leaked_field = scan.flagged_field;
+                malformed_or_truncated = scan.parse_error || scan.truncated;
+            }
+            if let Some(field) = leaked_field {
+                out.push(ContractDeviation::new(
+                    DeviationKind::WriteOnlyDataExposure,
+                    status,
+                    format!(
+                        "BOPLA excessive data exposure: writeOnly field {field:?} leaked by {} {}",
+                        self.method, self.template
+                    ),
+                ));
+            } else if malformed_or_truncated
+                && (is_json_ct || matches!(trimmed.first(), Some(b'{' | b'[')))
+            {
+                out.push(ContractDeviation::new(
+                    DeviationKind::WriteOnlyDataExposure,
+                    status,
+                    format!(
+                        "BOPLA fail-closed: malformed or overly nested JSON response on writeOnly-protected endpoint {} {}",
+                        self.method, self.template
+                    ),
+                ));
+            }
         }
         out
     }

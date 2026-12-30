@@ -615,10 +615,13 @@ pub fn scan(detectors: &[Detector], text: &str) -> Vec<Finding> {
                 continue;
             }
             let len = m.end() - m.start();
+            if len == 0 {
+                continue;
+            }
             candidates.push((
                 d.class != Class::Secret,
-                det_idx,
                 usize::MAX - len,
+                det_idx,
                 Finding {
                     kind: d.name.clone(),
                     class: d.class,

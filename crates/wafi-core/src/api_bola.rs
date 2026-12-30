@@ -380,6 +380,12 @@ pub struct ActorIdentity {
     pub hash: u64,
     /// Deterministic cross-node SHA-256 hash for distributed Redis BOLA keys.
     pub cluster_hash: u64,
+    /// Secondary session-cookie hashes populated only when conflicting session
+    /// cookies appear on the same request, so attackers cannot evade active
+    /// BOLA blocks or ProvenanceBloom checks by prepending a decoy cookie.
+    pub alt_hashes: Vec<u64>,
+    /// Name of a duplicated/conflicting session cookie detected on this request.
+    pub duplicate_session_cookie: Option<String>,
     pub principal_id: Option<String>,
     pub ip: IpAddr,
 }
@@ -404,25 +410,58 @@ impl ActorIdentity {
                 label: format!("principal:{pid}"),
                 hash,
                 cluster_hash: chash,
+                alt_hashes: Vec::new(),
+                duplicate_session_cookie: None,
                 principal_id: Some(pid.to_string()),
                 ip: canonical,
             };
         }
+        let mut alt_hashes = Vec::new();
+        let mut duplicate_session_cookie = None;
         if let Some(raw_cookies) = cookie_header
             && !session_cookie_names.is_empty()
-            && let Some((name, value)) = find_session_cookie(raw_cookies, session_cookie_names)
         {
-            let parts: [&[u8]; 4] = [b"session:", name.as_bytes(), b"=", value.as_bytes()];
-            let hash = keyed_hash(&parts);
-            let chash = cluster_hash(&parts);
-            return Self {
-                kind: "session",
-                label: format!("session:{name}:{hash:016x}"),
-                hash,
-                cluster_hash: chash,
-                principal_id: None,
-                ip: canonical,
-            };
+            match find_session_cookies(raw_cookies, session_cookie_names) {
+                SessionCookieMatch::Single(name, value) => {
+                    let norm_name = name.to_ascii_lowercase();
+                    let parts: [&[u8]; 4] =
+                        [b"session:", norm_name.as_bytes(), b"=", value.as_bytes()];
+                    let hash = keyed_hash(&parts);
+                    let chash = cluster_hash(&parts);
+                    return Self {
+                        kind: "session",
+                        label: format!("session:{norm_name}:{hash:016x}"),
+                        hash,
+                        cluster_hash: chash,
+                        alt_hashes: Vec::new(),
+                        duplicate_session_cookie: None,
+                        principal_id: None,
+                        ip: canonical,
+                    };
+                }
+                SessionCookieMatch::Conflict {
+                    conflict_name,
+                    candidates,
+                } => {
+                    // Conflicting duplicate session cookies (same name with differing
+                    // values or multiple configured session cookie names): fall back
+                    // to the verified client IP so rotating a decoy cookie cannot
+                    // mint fresh actor identities, while keeping every candidate's
+                    // session hash in `alt_hashes` so existing blocks / provenance
+                    // sessions cannot be evaded.
+                    duplicate_session_cookie = Some(conflict_name.to_string());
+                    for (name, value) in candidates.into_iter().take(16) {
+                        let norm_name = name.to_ascii_lowercase();
+                        let parts: [&[u8]; 4] =
+                            [b"session:", norm_name.as_bytes(), b"=", value.as_bytes()];
+                        let h = keyed_hash(&parts);
+                        if !alt_hashes.contains(&h) {
+                            alt_hashes.push(h);
+                        }
+                    }
+                }
+                SessionCookieMatch::None => {}
+            }
         }
         let ip_s = canonical.to_string();
         if let Some(fp) = ja4.filter(|s| !s.is_empty()) {
@@ -434,6 +473,8 @@ impl ActorIdentity {
                 label: format!("{ip_s}|{fp}"),
                 hash,
                 cluster_hash: chash,
+                alt_hashes,
+                duplicate_session_cookie,
                 principal_id: None,
                 ip: canonical,
             }
@@ -446,6 +487,8 @@ impl ActorIdentity {
                 label: ip_s,
                 hash,
                 cluster_hash: chash,
+                alt_hashes,
+                duplicate_session_cookie,
                 principal_id: None,
                 ip: canonical,
             }
@@ -475,7 +518,19 @@ pub fn collect_cookie_header(headers: &wafi_http_types::HeaderMap) -> Option<Str
     }
 }
 
-fn find_session_cookie<'a>(header: &'a str, names: &[String]) -> Option<(&'a str, &'a str)> {
+enum SessionCookieMatch<'a> {
+    None,
+    Single(&'a str, &'a str),
+    Conflict {
+        conflict_name: &'a str,
+        candidates: Vec<(&'a str, &'a str)>,
+    },
+}
+
+fn find_session_cookies<'a>(header: &'a str, names: &[String]) -> SessionCookieMatch<'a> {
+    let mut first: Option<(&'a str, &'a str)> = None;
+    let mut conflict_name: Option<&'a str> = None;
+    let mut candidates: Vec<(&'a str, &'a str)> = Vec::new();
     for part in header.split(';') {
         let part = part.trim();
         let Some((k, v)) = part.split_once('=') else {
@@ -483,11 +538,34 @@ fn find_session_cookie<'a>(header: &'a str, names: &[String]) -> Option<(&'a str
         };
         let k = k.trim();
         let v = v.trim();
-        if !v.is_empty() && names.iter().any(|w| w.eq_ignore_ascii_case(k)) {
-            return Some((k, v));
+        if v.is_empty() || !names.iter().any(|w| w.eq_ignore_ascii_case(k)) {
+            continue;
+        }
+        match first {
+            None => {
+                first = Some((k, v));
+                candidates.push((k, v));
+            }
+            Some((fk, fv)) => {
+                if !fk.eq_ignore_ascii_case(k) || fv != v {
+                    if conflict_name.is_none() {
+                        conflict_name = Some(k);
+                    }
+                    candidates.push((k, v));
+                }
+            }
         }
     }
-    None
+    if let Some(cname) = conflict_name {
+        SessionCookieMatch::Conflict {
+            conflict_name: cname,
+            candidates,
+        }
+    } else if let Some((k, v)) = first {
+        SessionCookieMatch::Single(k, v)
+    } else {
+        SessionCookieMatch::None
+    }
 }
 
 /// Extracted contract-level object access from a single HTTP request.
@@ -513,19 +591,40 @@ pub struct ObjectAccess {
 }
 
 /// Parse a numeric value from a pure integer or `prefix_123` / `prefix-123`.
+/// Strip leading `'0'`s from pure ASCII-digit numeric object IDs so padded
+/// integers (`"000...101"`) canonicalize to the same object identity as `"101"`.
+fn canonicalize_object_id(raw: &str) -> &str {
+    if raw.len() > 1 && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let trimmed = raw.trim_start_matches('0');
+        if trimmed.is_empty() { "0" } else { trimmed }
+    } else {
+        raw
+    }
+}
+
+#[inline]
+fn object_id_matches_principal(principal_id: Option<&str>, raw: &str, canon: &str) -> bool {
+    principal_id.is_some_and(|pid| {
+        pid == raw
+            || (pid.bytes().all(|b| b.is_ascii_digit()) && canonicalize_object_id(pid) == canon)
+    })
+}
+
 pub(crate) fn parse_numeric_object_id(raw: &str) -> Option<u64> {
-    if raw.is_empty() || raw.len() > 32 {
+    if raw.is_empty() {
         return None;
     }
     if raw.bytes().all(|b| b.is_ascii_digit()) {
-        return raw.parse::<u64>().ok();
+        return canonicalize_object_id(raw).parse::<u64>().ok();
     }
-    if let Some((_, suffix)) = raw.rsplit_once(['_', '-', ':'])
+    if let Some((prefix, suffix)) = raw.rsplit_once(['_', '-', ':'])
+        && !prefix.is_empty()
+        && prefix.len() <= 16
+        && prefix.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
         && !suffix.is_empty()
-        && suffix.len() <= 20
         && suffix.bytes().all(|b| b.is_ascii_digit())
     {
-        return suffix.parse::<u64>().ok();
+        return canonicalize_object_id(suffix).parse::<u64>().ok();
     }
     None
 }
@@ -536,7 +635,6 @@ fn is_prefixed_object_segment(segment: &str) -> bool {
             && prefix.len() <= 16
             && prefix.bytes().all(|b| b.is_ascii_alphabetic())
             && !suffix.is_empty()
-            && suffix.len() <= 20
             && suffix.bytes().all(|b| b.is_ascii_digit())
     } else {
         false
@@ -605,9 +703,10 @@ pub fn extract_object_access(
                 };
                 let mut slot_matched = false;
                 for val in vals {
-                    if val.is_empty() || val.len() > 128 {
+                    if val.is_empty() {
                         continue;
                     }
+                    let canon = canonicalize_object_id(&val);
                     if !slot_matched {
                         slot_names.push(&slot.name);
                         if slot.location == ParamLocation::Query {
@@ -623,14 +722,14 @@ pub fn extract_object_access(
                         }
                         slot_matched = true;
                     }
-                    if let Some(n) = parse_numeric_object_id(&val) {
+                    if let Some(n) = parse_numeric_object_id(canon) {
                         last_numeric = Some(n);
                     }
-                    if !principal_id.is_some_and(|pid| pid == val) {
+                    if !object_id_matches_principal(principal_id, &val, canon) {
                         all_match_principal = false;
                     }
                     any_val = true;
-                    owned_vals.push((slot.name.clone(), val));
+                    owned_vals.push((slot.name.clone(), canon.to_string()));
                 }
             }
 
@@ -671,14 +770,15 @@ pub fn extract_object_access(
         let t = template_segment(seg);
         if t != seg || is_prefixed_object_segment(seg) {
             let placeholder = if t != seg { t } else { "{id}" };
+            let canon = canonicalize_object_id(seg);
             built_template.push_str(placeholder);
             hash_parts.push(b"id");
             hash_parts.push(b"=");
-            hash_parts.push(seg.as_bytes());
-            if let Some(n) = parse_numeric_object_id(seg) {
+            hash_parts.push(canon.as_bytes());
+            if let Some(n) = parse_numeric_object_id(canon) {
                 last_numeric = Some(n);
             }
-            if !principal_id.is_some_and(|pid| pid == seg) {
+            if !object_id_matches_principal(principal_id, seg, canon) {
                 all_match_principal = false;
             }
         } else {
@@ -707,7 +807,7 @@ pub fn extract_object_access(
         for param in extra_query_params {
             let vals: Vec<String> = find_query_values(query, param)
                 .into_iter()
-                .filter(|v| !v.is_empty() && v.len() <= 128)
+                .filter(|v| !v.is_empty())
                 .collect();
             if !vals.is_empty() {
                 let norm = param.to_ascii_lowercase();
@@ -715,13 +815,14 @@ pub fn extract_object_access(
                 let mut last_num = None;
                 let mut all_match = principal_id.is_some();
                 for val in &vals {
+                    let canon = canonicalize_object_id(val);
                     hash_parts.push(norm.as_bytes());
                     hash_parts.push(b"=");
-                    hash_parts.push(val.as_bytes());
-                    if let Some(n) = parse_numeric_object_id(val) {
+                    hash_parts.push(canon.as_bytes());
+                    if let Some(n) = parse_numeric_object_id(canon) {
                         last_num = Some(n);
                     }
-                    if !principal_id.is_some_and(|pid| pid == val) {
+                    if !object_id_matches_principal(principal_id, val, canon) {
                         all_match = false;
                     }
                 }
@@ -1296,7 +1397,8 @@ impl BolaTracker {
             sess.reset(window_end);
         }
         for (slot, id_val) in extracted {
-            sess.provenance.insert_object(&slot, id_val.as_bytes());
+            let canon = canonicalize_object_id(&id_val);
+            sess.provenance.insert_object(&slot, canon.as_bytes());
             sess.issued_count = sess.issued_count.saturating_add(1);
         }
     }
@@ -1313,15 +1415,21 @@ impl BolaTracker {
         if !self.config.provenance || access.matches_principal || self.is_allowlisted(actor) {
             return false;
         }
-        let Some(sess) = self.sessions.get(&actor.hash) else {
-            return false;
-        };
-        if sess.window_end <= now || sess.issued_count == 0 {
-            return false;
+        for hash in std::iter::once(actor.hash).chain(actor.alt_hashes.iter().copied()) {
+            let Some(sess) = self.sessions.get(&hash) else {
+                continue;
+            };
+            if sess.window_end <= now || sess.issued_count == 0 {
+                continue;
+            }
+            if !sess
+                .provenance
+                .contains_pair(access.id_hash, access.id_hash_alt)
+            {
+                return true;
+            }
         }
-        !sess
-            .provenance
-            .contains_pair(access.id_hash, access.id_hash_alt)
+        false
     }
 
     /// Seed or update an endpoint's normal per-actor baseline (also called
@@ -1348,22 +1456,28 @@ impl BolaTracker {
         if !self.config.enabled || self.is_allowlisted(actor) {
             return None;
         }
-        let key = (actor.hash, format!("{} {}", access.method, access.resource));
-        let entry = self.entries.get(&key)?;
-        if entry.window_end <= now || !entry.blocked {
-            return None;
+        let res_key = format!("{} {}", access.method, access.resource);
+        for hash in std::iter::once(actor.hash).chain(actor.alt_hashes.iter().copied()) {
+            let key = (hash, res_key.clone());
+            let Some(entry) = self.entries.get(&key) else {
+                continue;
+            };
+            if entry.window_end <= now || !entry.blocked {
+                continue;
+            }
+            self.blocks_total.fetch_add(1, Ordering::Relaxed);
+            let why = entry.last_reason.map_or("bola_suspect", BolaReason::as_str);
+            return Some(BolaBlock {
+                reason: format!(
+                    "BOLA traversal blocked ({why}): {} {} (~{} distinct IDs)",
+                    access.method,
+                    access.resource,
+                    entry.hll.estimate()
+                ),
+                retry_after: entry.window_end.saturating_sub(now).max(1),
+            });
         }
-        self.blocks_total.fetch_add(1, Ordering::Relaxed);
-        let why = entry.last_reason.map_or("bola_suspect", BolaReason::as_str);
-        Some(BolaBlock {
-            reason: format!(
-                "BOLA traversal blocked ({why}): {} {} (~{} distinct IDs)",
-                access.method,
-                access.resource,
-                entry.hll.estimate()
-            ),
-            retry_after: entry.window_end.saturating_sub(now).max(1),
-        })
+        None
     }
 
     pub fn observe(

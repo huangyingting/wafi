@@ -692,7 +692,7 @@ pub fn is_json_content_type(content_type: &str) -> bool {
             || e.eq_ignore_ascii_case("application/x-ndjson")
             || e.eq_ignore_ascii_case("application/ndjson")
             || e.eq_ignore_ascii_case("application/jsonl")
-            || (e.len() > 5 && e[e.len() - 5..].eq_ignore_ascii_case("+json"))
+            || (e.len() > 5 && e.as_bytes()[e.len() - 5..].eq_ignore_ascii_case(b"+json"))
     })
 }
 
@@ -766,7 +766,7 @@ pub(crate) fn normalize_json_encoding<'a>(
 /// Replace unpaired UTF-16 surrogate escapes (`\uD800`..`\uDFFF`) inside JSON
 /// string literals with `\uFFFD` so strict UTF-8 JSON parsing succeeds on
 /// payloads that lenient browser/JS JSON parsers accept.
-fn replace_lone_surrogate_escapes(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn replace_lone_surrogate_escapes(bytes: &[u8]) -> Option<Vec<u8>> {
     let parse_hex4 = |s: &[u8]| -> Option<u16> {
         if s.len() < 4 {
             return None;

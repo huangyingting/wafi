@@ -1412,6 +1412,50 @@ async fn guarded_inner(
             );
             let now = crate::security::state::now();
 
+            if let Some(ref dup_cookie) = actor.duplicate_session_cookie {
+                let act = api_ref
+                    .config
+                    .action_for(crate::api::DeviationKind::ParamLocationConflict);
+                if act != crate::api::PolicyAction::Ignore {
+                    ensure_request_id(&mut ctx);
+                    let block = act == crate::api::PolicyAction::Block;
+                    let reason = format!(
+                        "BOLA cookie smuggling: conflicting duplicate session cookie {dup_cookie:?}"
+                    );
+                    let event = SecurityEvent::new(
+                        &ctx,
+                        req.method().as_str(),
+                        req.uri(),
+                        req.headers(),
+                        if block { "block" } else { "detect" },
+                        "api",
+                        if block { 400 } else { 0 },
+                    )
+                    .rule("param_location_conflict")
+                    .detail(reason.clone());
+                    app.security.refused(event, ip, false).await;
+                    if block {
+                        let body = wafi_http::router::Json(wafi_common::json!({
+                            "error": "API request violated contract",
+                            "kind": "param_location_conflict",
+                            "detail": reason,
+                        }));
+                        let response = refused(
+                            gw,
+                            handler,
+                            &ctx,
+                            &req,
+                            (StatusCode::BAD_REQUEST, body).into_response(),
+                            "api",
+                            None,
+                            None,
+                            started,
+                        );
+                        return Err(as_grpc(grpc, response, "API request violated contract"));
+                    }
+                }
+            }
+
             if let Some(op) = &matched_op_for_bola
                 && !op.requires_ops.is_empty()
                 && !bola.check_sequence(&actor, &op.requires_ops, now)
