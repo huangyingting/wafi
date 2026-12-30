@@ -154,7 +154,9 @@ describes its own. All of them:
 
 **cli.**
 - A value starting with `-` must be written `--opt=-x`.
-- After `--`, ours still reads a subcommand name.
+- After `--`, ours still reads a subcommand name (but no option, the
+  subcommand's either: `guard -- fetch-model --dir=/srv` is a usage error
+  in both).
 - When a line both asks for help and has a usage error, ours reports what
   comes first.
 - `help help` is not help to ours.

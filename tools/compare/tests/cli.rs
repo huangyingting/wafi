@@ -10,7 +10,9 @@
 //! starts with `-` unless written `--opt=-x` (clap takes `-1` and other
 //! negative numbers too, and `--opt -` the same as ours); a lone `-`
 //! value is a value in both. After `--`, ours still reads a subcommand's
-//! name (clap reads only positional arguments). Where a line both asks
+//! name (clap reads only positional arguments); what follows it is no
+//! option either, so `guard -- fetch-model --dir=/srv` is a usage error
+//! in both. Where a line both asks
 //! for help and has a usage error, ours reports whichever comes first,
 //! clap the help (and `help help` is help to clap, an unknown subcommand
 //! to ours). Help and error texts are not compared, only their kind. (A positional argument declared
