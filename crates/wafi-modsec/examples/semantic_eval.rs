@@ -243,16 +243,18 @@ fn extract_fields(rec: &EvalRecord, doc_langs: LanguageSet) -> Vec<ExtractedFiel
 
     // How `detect_request` sees a parsed body argument.
     let mut body_arg_surface = CtxSurface::FormField;
+    let mut body_parse_failed = false;
     if !body_bytes.is_empty() {
         req.append_body(&body_bytes);
         let ct_lower = content_type.to_ascii_lowercase();
         if ct_lower.contains("multipart/form-data") {
-            let _ = req.parse_multipart_body(&content_type);
+            body_parse_failed =
+                !req.parse_multipart_body(&content_type) || req.body_error.is_some();
         } else if ct_lower.contains("application/json") || ct_lower.contains("+json") {
             body_arg_surface = CtxSurface::JsonField;
-            let _ = req.parse_json_body(false);
+            body_parse_failed = req.parse_json_body(false).is_err();
         } else if ct_lower.contains("xml") {
-            let _ = req.parse_xml_body(XmlArgsMode::Off);
+            body_parse_failed = req.parse_xml_body(XmlArgsMode::Off).is_err();
         } else if ct_lower.contains("application/x-www-form-urlencoded") {
             req.parse_form_body();
         } else {
@@ -264,10 +266,10 @@ fn extract_fields(rec: &EvalRecord, doc_langs: LanguageSet) -> Vec<ExtractedFiel
             match trimmed {
                 Some(b'{') | Some(b'[') => {
                     body_arg_surface = CtxSurface::JsonField;
-                    let _ = req.parse_json_body(false);
+                    body_parse_failed = req.parse_json_body(false).is_err();
                 }
                 Some(b'<') => {
-                    let _ = req.parse_xml_body(XmlArgsMode::Off);
+                    body_parse_failed = req.parse_xml_body(XmlArgsMode::Off).is_err();
                 }
                 _ if body_bytes.contains(&b'=') && !body_bytes.contains(&b'<') => {
                     req.parse_form_body();
@@ -381,11 +383,13 @@ fn extract_fields(rec: &EvalRecord, doc_langs: LanguageSet) -> Vec<ExtractedFiel
     //    - Always run rule 210003's languages (XXE DOCTYPE/ENTITY, JSON object
     //      operators, serialization streams, code tags) on raw XML/JSON bodies
     //      because flattened args discard that structure.
-    //    - If no structured body processor extracted any args, inspect raw body with ALL languages.
+    //    - If no structured body processor extracted any args, or parsing failed
+    //      (mirroring rule 210011 on REQBODY_ERROR != 0), inspect raw body with
+    //      ALL languages.
     if !req.body.is_empty() {
         let cap = req.body.len().min(MAX_RAW_BODY_INSPECT);
         let raw_slice = &req.body[..cap];
-        if !had_structured_body {
+        if !had_structured_body || body_parse_failed {
             out.push(ExtractedField {
                 surface: Surface::RawBody,
                 key: "body".to_string(),

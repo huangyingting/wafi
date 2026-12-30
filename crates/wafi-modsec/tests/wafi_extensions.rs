@@ -600,4 +600,21 @@ fn canonical_semantic_rules_inspect_protocol_values() {
     // A JSON body the processor could not read: GQL_VARS is inspected.
     let matched = run_with_values(&json, "application/json", "{", &[("GQL_VAR:q", sqli)]);
     assert!(has(&matched, "210005"), "{matched:?}");
+
+    // Rule 210011: malformed JSON carrying unquoted template/injection syntax
+    // sets REQBODY_ERROR=1 and is inspected with all semantic languages on the
+    // raw REQUEST_BODY without needing template parsing inside json.rs.
+    for malformed in ["{{7*7}}", r#"{"a": {{7*7}}}"#, r#"{"a": ${7*7}}"#] {
+        let matched = run(&json, Some("application/json"), malformed);
+        assert!(
+            has(&matched, "210011") && has(&matched, "210005"),
+            "malformed JSON {malformed:?} should match 210011+210005: {matched:?}"
+        );
+    }
+    // Valid JSON has REQBODY_ERROR=0, so rule 210011 does not run.
+    let valid = run(&json, Some("application/json"), r#"{"a":"hello world"}"#);
+    assert!(
+        !has(&valid, "210011") && !has(&valid, "210005"),
+        "valid JSON must skip 210011: {valid:?}"
+    );
 }

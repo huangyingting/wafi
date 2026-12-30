@@ -145,15 +145,17 @@ fn extract_fields(rec: &EvalRecord, body_bytes: &[u8]) -> Vec<ExtractedField> {
         req.add_header(k, v);
     }
 
+    let mut body_parse_failed = false;
     if !body_bytes.is_empty() {
         req.append_body(body_bytes);
         let ct_lower = content_type.to_ascii_lowercase();
         if ct_lower.contains("multipart/form-data") {
-            let _ = req.parse_multipart_body(&content_type);
+            body_parse_failed =
+                !req.parse_multipart_body(&content_type) || req.body_error.is_some();
         } else if ct_lower.contains("application/json") || ct_lower.contains("+json") {
-            let _ = req.parse_json_body(false);
+            body_parse_failed = req.parse_json_body(false).is_err();
         } else if ct_lower.contains("xml") {
-            let _ = req.parse_xml_body(XmlArgsMode::Off);
+            body_parse_failed = req.parse_xml_body(XmlArgsMode::Off).is_err();
         } else if ct_lower.contains("application/x-www-form-urlencoded") {
             req.parse_form_body();
         } else {
@@ -163,10 +165,10 @@ fn extract_fields(rec: &EvalRecord, body_bytes: &[u8]) -> Vec<ExtractedField> {
                 .find(|b| !b.is_ascii_whitespace());
             match trimmed {
                 Some(b'{') | Some(b'[') => {
-                    let _ = req.parse_json_body(false);
+                    body_parse_failed = req.parse_json_body(false).is_err();
                 }
                 Some(b'<') => {
-                    let _ = req.parse_xml_body(XmlArgsMode::Off);
+                    body_parse_failed = req.parse_xml_body(XmlArgsMode::Off).is_err();
                 }
                 _ if body_bytes.contains(&b'=') && !body_bytes.contains(&b'<') => {
                     req.parse_form_body();
@@ -226,7 +228,7 @@ fn extract_fields(rec: &EvalRecord, body_bytes: &[u8]) -> Vec<ExtractedField> {
 
     if !body_bytes.is_empty() {
         let raw_slice = &body_bytes[..body_bytes.len().min(MAX_RAW_BODY_INSPECT)];
-        if !had_structured_body {
+        if !had_structured_body || body_parse_failed {
             out.push(ExtractedField {
                 value: raw_slice.to_vec(),
                 langs: LanguageSet::ALL,
