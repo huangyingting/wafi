@@ -48,12 +48,13 @@ pub const BUILTIN: &[(&str, &str)] = &[
     // The LLM API: prompts are free text, so the injection rules and the
     // semantic rules leave the completion and embedding inputs to the LLM
     // guard (the WAF's LLM relaxation, from the kind); the guard looks for
-    // injection, personal data and credentials.
+    // injection, personal data and credentials in prompts. Completions are
+    // not scanned by default: scanning a stream holds its tokens back for a
+    // window (an attachment turns `output` on).
     (
         "llm",
         "[llm]\n\
-         input = { pii = \"detect\", secrets = \"detect\", injection = \"detect\" }\n\
-         output = { pii = \"detect\", secrets = \"detect\" }\n",
+         input = { pii = \"detect\", secrets = \"detect\", injection = \"detect\" }\n",
     ),
     // Protocol endpoints whose values a guard of the site's `api` extracts
     // (`api.grpc`, `api.graphql`): the CRS's protocol rules; the semantic

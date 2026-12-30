@@ -129,7 +129,7 @@ async fn install() -> Install {
     std::fs::write(
         &config,
         format!(
-            "admin_listen = \"{admin_addr}\"\nadmin_token_file = \"{r}/admin.token\"\nkeys_file = \"{r}/keys.json\"\n\n[waf]\nmode = \"block\"\ncrs = \"{d}\"\n",
+            "admin_listen = \"{admin_addr}\"\nadmin_token_file = \"{r}/admin.token\"\nkeys_file = \"{r}/keys.json\"\n\n[waf]\ncrs = \"{d}\"\n",
             r = root.display(),
             d = dir.display()
         ),
