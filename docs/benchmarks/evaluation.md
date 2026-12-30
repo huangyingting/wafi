@@ -760,6 +760,15 @@ docs/waf/declarative-engine.md, labelled).
 The rule file is measured through `replay_raw`, which leaves out one
 attack request (30,888 of 30,889).
 
+**After the shell analyser's fix** (a `(` after a word is no subshell;
+[Where the default's false positives on v2.1 came from](#where-the-defaults-false-positives-on-v21-came-from-and-what-was-fixed)),
+the same run at `8a74b78`: recall unchanged on every row and language
+(86.600% / 79.264%); engine FPR `benign_hard` 0.371% / 0.310% and
+`benign_full` 0.263% / 0.137% (M+ / H); the rule file refuses 0.359% (123)
+of `benign_hard` and 0.302% (322) of `benign_full`. `wafi_hard_benign` fell
+from 59.70% to 27.00% (`benign_full`, M+); without it the engine's FPR is
+0.21% and 0.20%, as before.
+
 Attack recall counts every in-scope request, `minimal_probe` ones too
 (2,028 requests, 21.40% M+); `strong_construct` alone is 91.18% / 83.50%
 M+ / H. Per language, on strict single-language `strong_construct` attacks
@@ -1091,7 +1100,8 @@ The default through the real rule set, `crs_regression` left out as in
 | --- | --- | --- |
 | v1.0, as measured for the study | 93.63 / 96.69 / 44.49 | 0.65 / 1.08 |
 | v1.0, every body judged whole | 93.63 / 96.69 / 44.49 | 0.63 / 1.07 |
-| **v2.1** | **93.41 / 96.38 / 44.65** | **1.02 / 1.49** |
+| v2.1 | 93.41 / 96.38 / 44.65 | 1.02 / 1.49 |
+| **v2.1, after the false-positive fixes ([below](#where-the-defaults-false-positives-on-v21-came-from-and-what-was-fixed); `waf_verdicts`)** | **93.40 / 96.38 / 44.59** | **0.82 / 1.39** |
 
 - The second row corrects the first: `combo_dump` cut request bodies at
   256 KiB, and a cut JSON body is a parse error (rule 200002) that the
@@ -1115,6 +1125,119 @@ The default through the real rule set, `crs_regression` left out as in
 - The sources are the same kinds of traffic, but other sites and days
   (the new split salt), so a rate on one source can move by a fraction of
   a point between snapshots without any change in the WAF.
+
+### Where the default's false positives on v2.1 came from, and what was fixed
+
+The rise on v2.1 was diagnosed request by request on the benign slices of
+`val` (and `eval_temporal/benign_full`): for each request the default
+refused, which rule refused it, on which variable and value, grouped by
+cause. The verdicts come from the regression check's measurement
+(`waf_verdicts`, [below](#the-detection-regression-check)); the rule,
+variable and matched value from the messages of the same rule set
+(`combo.py conf`). `train` and `locked_holdout` were not read.
+
+Of the 1,596 `benign_full` requests the default refused before the fixes
+(the regression check counts `crs_regression` too, so this is 11 more
+than the 1,585 above), the causes were (a request can have several):
+
+| Cause | Requests | What the requests are |
+| --- | ---: | --- |
+| 920420, content type not in the list | 466 | Chrome usage statistics (`application/vnd.chrome.uma`) 123, Oblivious HTTP (`message/ohttp-req`) 112, protobuf (`application/x-protobuf` and spellings) 126, the misspelt `url-encoded` 57 (one site, on GET requests without a body), `text/ping` 15, CSV, JavaScript, octet streams |
+| 200002, a body the parser could not read | 202 | multipart bodies whose Content-Type has no boundary (protobuf sent as `multipart/form-data`, one vendor) 93; JSON bodies that are not UTF-8 (Latin-1 bytes in bodies browsers send as UTF-8) about 60; gzip-compressed JSON 47 |
+| semantic rules, SQL and shell | 289 | `wafi_hard_benign` prose ending in a revision tag, `(rev 3)`, read as a subshell running `rev` (about 100); scanner requests labelled normal in `wamm`, mostly time-based SQL probes (`/blog" / sleep(15) / "/...`; 132 with the other semantic findings of that source); binary bodies parsed as forms (38) |
+| 911100, method TRACE | 159 | one test site of `wamm` |
+| 920450, restricted header | 117 | `X-HTTP-Method-Override` 69 (56 from Chrome's Safe Browsing client), `Content-Encoding` 48 |
+| 931120, URL ending in `?` | 90 | analytics beacons whose page-location argument is a URL ending in `?` |
+| the LFI rules 930100–930130 | 172 | `config.json` and `/../` in telemetry values, files named `config.json` or `.env` |
+| semantic rules, SSRF and XSS | 71 | a CSP report whose `blocked-uri` is `wss://127.0.0.1:...` (32); recorded HTML with `</script>` in session-replay bodies; a triply URL-encoded `javascript:` link |
+| 920480, charset | 57 | `charset=gzip+enc` (one vendor) |
+| 200003, multipart that backends read differently | 37 | `hf_aiwaf` multipart bodies with bare LF line endings |
+
+Three causes were wrong in general and were fixed (each with a unit test
+for the false positive and one that the attack class it could hide is
+still caught):
+
+1. **A `(` after a word is no subshell** (`wafi-semantic`, shell
+   analyser). `notes (rev 3)` is a syntax error in every POSIX shell
+   (bash: "syntax error near unexpected token `('"), so nothing in the
+   group runs there; the analyser restarted after the error as if the
+   value began at the `(`, and judged `rev 3` a command chain (High).
+   Only PowerShell runs such a group, as an argument expression, so a
+   command inside one now counts only if PowerShell can run it: commands
+   no stock Windows has (`rev`, `sed`, `grep`, `tac`, ...) are dropped
+   there, while `cat`, `rm`, `curl`, `whoami` and every group a shell
+   opens (at the start, after a separator or `if`/`then`/`do`, glued to
+   the word) are judged as before. The same holds after a closed group
+   (`print('ok') (rev 6)`) and where a redirection's target must be
+   (`</p> (rev 11)`).
+2. **`text/ping` is accepted** on proxy sites: browsers send `<a ping>`
+   hyperlink-auditing requests (HTML Living Standard) as POST with this
+   type and the body `PING` to the URL the page names. The body is
+   inspected like `text/plain`.
+3. **`Content-Encoding` is no longer a restricted header** on proxy
+   sites. The CRS restricts it because WAF engines cannot read a
+   compressed body; the gateway decodes gzip, deflate, br and zstd bodies
+   for the WAF (and refuses other codings and corrupt streams), so the
+   header refused every compressed request without the body being
+   judged. The regression check's measurement now decodes bodies as the
+   proxy does. Most compressed bodies in the dataset are cut short (three
+   bytes of a gzip header), which the proxy refuses as corrupt, so this
+   frees only 3 requests here.
+
+| Slice | Before | After |
+| --- | ---: | ---: |
+| `val/attacks_in_scope` TPR | 92.816% | 92.810% |
+| `strong_construct` | 96.282% | 96.275% |
+| `minimal_probe` | 43.491% | 43.491% |
+| `val/benign_hard` FPR | 1.017% (348) | 0.821% (281) |
+| `api` / `cookies` / `prose` | 0.688 / 0.554 / 3.960% | 0.688 / 0.554 / 2.371% |
+| `val/benign_full` FPR | 1.498% (1,596) | 1.402% (1,494) |
+| `eval_temporal/attacks_in_scope` TPR | 77.259% | 77.259% |
+| `eval_temporal/benign_full` FPR | 60.215% (112) | 24.731% (46) |
+| `api_security/cves_api_security` TPR | 12.123% | 12.123% |
+
+(Every source counted, as the regression check counts. Without
+`crs_regression`, as in the table above: 93.40 / 96.38 / 44.59% TPR,
+0.82 / 1.39% FPR.) The two attacks no longer refused were refused only
+because they carried `Content-Encoding`: an SQL injection in the URL path
+(`.../139.0.4'(select*from(select(sleep(20)))a)'/...`) that the semantic
+rules miss, and a record without a payload. `wafi_hard_benign` went from
+59.70% to 27.76% of its `benign_full` requests.
+
+What was left, and why:
+- **Literal attack strings in prose** (`' OR 1=1--`, `<script>alert(1)
+  </script>`, `${jndi:ldap://...}`, `{{7*7}}`, `'; cat /etc/passwd'`, an
+  XXE entity declaration), most of what `wafi_hard_benign` still has
+  refused: the same bytes are the attack, and Log4Shell fires wherever the
+  string is logged.
+- **URLs pointing at loopback** in a JSON field or a CSP report: what an
+  SSRF looks like; an exemption keyed on a field name is written by the
+  attacker too (the engine's rule: an exemption may demote, never drop
+  High).
+- **Malformed bodies** (no multipart boundary, JSON that is not UTF-8,
+  bare-LF multipart): refused by design (fail closed). The Latin-1 JSON
+  bodies are likely an artifact of how the dataset stored them.
+- **Content types and charsets of one vendor or service**
+  (`vnd.chrome.uma`, `message/ohttp-req`, `url-encoded`, `gzip+enc`) and
+  protobuf (opaque binary the rules cannot read): sites that take them
+  add them with `allowed_content_types`.
+- **TRACE** and **`X-HTTP-Method-Override`**: refused by decision (above).
+- **Time-based SQL probes labelled normal** in `wamm`: attacks; a label
+  error of the dataset.
+- **Binary bodies parsed as forms** (SQL comment findings in protobuf or
+  gzip bytes sent as `text/plain` or without a type): a body the rules
+  cannot read; telling binary from text by its bytes is an exemption the
+  attacker controls.
+- **931120 blocking alone** (the structure of the combination was not
+  changed). Measured: on `val` it is the only rule refusing 1 attack
+  request and 90 `benign_full` requests (4 `benign_hard`), and none of
+  `eval_temporal` or `api_security`; no other 931 rule refuses alone. Of
+  the other rules that block alone, refusing alone on `val` attacks /
+  `benign_full`: the LFI rules 930 614 / 57 (930130 340 / 27, 930120 61 /
+  21), Java 944 72 / 0, 920420 6 / 448, 911100 0 / 159, 920450 0 / 68,
+  920480 0 / 57, 920440 5 / 24. Letting 931120 score and log only would
+  cost one attack for 90 false positives; that is a change of the
+  combination's structure, left for a decision.
 
 ### Reproducing it
 
@@ -1573,9 +1696,12 @@ Every source is counted (`crs_regression` too).
 | `api_security/cves_api_security_temporal` | 681 | TPR | 8.664% |
 
 - These are the combination's default (above) measured through the
-  gateway's code; on `val`, `combo_dump` with `combo.py conf` gives the
-  same verdict on every request but one (a record with a malformed header, which
-  `combo_dump` passes to the engine).
+  gateway's code. At `9ad67c6`, `combo_dump` with `combo.py conf` gave
+  the same verdict on every `val` request but one (a record with a
+  malformed header, which `combo_dump` passes to the engine); the
+  measurement now also decodes a compressed body as the proxy does, which
+  `combo_dump` does not, so the two can differ on requests with a
+  `Content-Encoding`.
 - `eval_temporal/benign_full` is `wafi_hard_benign` only: requests built
   to be hard, so its rate is high; it is a regression signal, not a
   deployment's FPR.

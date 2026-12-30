@@ -674,11 +674,13 @@ normalised, leakage-free splits of public attack and benign traffic);
 the splits, the slices (`attacks_in_scope`, `benign_hard`, `benign_full`),
 the report and the holdout rule. The current numbers are there, in
 "Baseline on wafi-datasets (2026-12-30)": on the `val` split of snapshot
-v2.1, engine at `9ad67c6`, the engine detects 86.6% of in-scope attack
-requests at Medium+ with 0.52% false positives on hard benign traffic
+v2.1, engine at `8a74b78`, the engine detects 86.6% of in-scope attack
+requests at Medium+ with 0.37% false positives on hard benign traffic
 (0.21% without the dataset's own deliberately hard source,
 `wafi_hard_benign`), and the shipped rule file refuses 88.3% of attacks
-and 0.51% / 0.38% of `benign_hard` / `benign_full` requests. Quote the rule file's numbers for what a
+and 0.36% / 0.30% of `benign_hard` / `benign_full` requests (at `9ad67c6`,
+before the shell analyser stopped reading a group after a word as a
+subshell: 0.52%, and 0.51% / 0.38%). Quote the rule file's numbers for what a
 deployment sees, and the engine's for the analysers.
 
 Tools:
