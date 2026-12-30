@@ -80,6 +80,13 @@ const LLM_SEMANTIC: &[&str] = &[
 const WEB_METHODS: &str = "|GET| |HEAD| |POST| |OPTIONS| |PUT| |PATCH| |DELETE|";
 const WEB_CONTENT_TYPES: &str = "|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json| |text/plain| |text/ping| |application/csp-report| |application/reports+json|";
 const WEB_CHARSETS: &str = "|utf-8| |utf8| |iso-8859-1| |iso-8859-15| |windows-1252|";
+/// The CRS's restricted headers (`restricted_headers_basic`, CRS rule
+/// 901165) less `Content-Encoding`, which the CRS restricts because WAF
+/// engines cannot read a compressed request body: the gateway decodes one
+/// (gzip, deflate, br, zstd; any other coding is refused) and the WAF
+/// inspects it decoded (crates/wafi-core/src/coding.rs), so proxy scopes
+/// take compressed bodies (telemetry, SDKs, OTLP exporters send them).
+const WEB_RESTRICTED_HEADERS: &str = "/proxy/ /lock-token/ /content-range/ /if/ /x-http-method-override/ /x-http-method/ /x-method-override/ /x-middleware-subrequest/ /expect/";
 /// Content types of gRPC requests (sites with `grpc`).
 const GRPC_CONTENT_TYPES: &[&str] = &[
     "application/grpc",
@@ -254,6 +261,9 @@ impl Body {
         if scope.llm.is_none() {
             actions.push(format!(
                 "setvar:'tx.allowed_request_content_type_charset={WEB_CHARSETS}'"
+            ));
+            actions.push(format!(
+                "setvar:'tx.restricted_headers_basic={WEB_RESTRICTED_HEADERS}'"
             ));
         }
         match p.crs {
@@ -782,6 +792,53 @@ mod tests {
             scope: Some(&app),
         };
         assert!(waf.check_body(&head, b"").is_some());
+        // A compressed body (`Content-Encoding`, which the gateway decodes
+        // for the WAF: crates/wafi-gateway/tests/sites.rs,
+        // compressed_bodies_are_inspected_decoded) passes on the proxy
+        // site; the LLM site keeps the CRS's restriction.
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "app.example.com".parse().unwrap());
+        headers.insert("content-type", "application/json".parse().unwrap());
+        headers.insert("content-encoding", "gzip".parse().unwrap());
+        headers.insert("content-length", "11".parse().unwrap());
+        for (site, refused) in [(&app, false), (&llm, true)] {
+            let head = RequestHead {
+                method: "POST",
+                uri: "/v1/items",
+                version: "HTTP/1.1",
+                headers: &headers,
+                authority: None,
+                peer: "203.0.113.7:5000".parse().unwrap(),
+                scope: Some(site),
+            };
+            assert_eq!(
+                waf.check_body(&head, br#"{"name":1}"#).is_some(),
+                refused,
+                "{site:?}"
+            );
+            // A compressed attack is refused once decoded.
+            assert!(
+                waf.check_body(&head, br#"{"q":"1' UNION SELECT password FROM users--"}"#)
+                    .is_some()
+            );
+        }
+    }
+
+    /// The proxy scopes' restricted headers are the CRS's (rule 901165)
+    /// less `Content-Encoding`, so that a CRS update to the list is seen.
+    #[test]
+    fn web_restricted_headers_follow_the_crs() {
+        let init = std::fs::read_to_string(
+            root().join("third_party/coreruleset/rules/REQUEST-901-INITIALIZATION.conf"),
+        )
+        .unwrap();
+        let at = init.find("setvar:'tx.restricted_headers_basic=").unwrap();
+        let rest = &init[at + "setvar:'tx.restricted_headers_basic=".len()..];
+        let crs = &rest[..rest.find('\'').unwrap()];
+        assert_eq!(
+            crs.replace("/content-encoding/ ", ""),
+            WEB_RESTRICTED_HEADERS
+        );
     }
 
     /// A site's settings act on its scopes alone, a route's on its route

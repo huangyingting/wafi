@@ -707,10 +707,10 @@ Proxy behaviour:
   (WAF, schema, OpenAPI checks, antivirus), so compression does not hide
   an attack from them; the upstream gets the bytes as sent. A body that
   decodes past `max_body_bytes` gets 413, one in a coding the gateway cannot
-  decode 415, a corrupt one 400. (CRS itself refuses `Content-Encoding` on
-  requests, rule 920450; sites that accept compressed uploads turn that
-  rule off in their attachment's `waf.disable_rules`, which a floor whose
-  `crs_classes` includes `protocol` refuses.)
+  decode 415, a corrupt one 400. (The CRS refuses `Content-Encoding` on
+  requests, rule 920450, because WAF engines cannot read a compressed
+  body; the gateway can, so the default lists of proxy and file scopes
+  leave it out of the restricted headers. LLM sites keep the CRS's list.)
 * Upstream redirects are returned to the client, never followed.
 * Upstreams are used round-robin unless `lb` says otherwise (below). An
   upstream that refuses connections or times out, or answers 502–504 to a
@@ -1488,10 +1488,13 @@ Proxy and file scopes' default lists are the CRS's widened with what browsers an
 send as a matter of course: methods GET, HEAD, POST, OPTIONS, PUT, PATCH,
 DELETE (TRACE refused); content types the CRS's (forms, multipart, XML, JSON)
 and `text/plain`, `text/ping` (`<a ping>` hyperlink auditing),
-`application/csp-report`, `application/reports+json`; charsets `utf-8`, `utf8`, `iso-8859-1`, `iso-8859-15`, `windows-1252`. A body
-of a type no processor takes is still inspected (parsed into arguments, as
-JSON if it is one document, else as a form). `allowed_methods` and
-`allowed_content_types` replace them.
+`application/csp-report`, `application/reports+json`; charsets `utf-8`,
+`utf8`, `iso-8859-1`, `iso-8859-15`, `windows-1252`; restricted headers
+the CRS's less `Content-Encoding`, as the gateway decodes compressed
+bodies for the WAF (above). A body of a type no processor takes is still
+inspected (parsed into arguments, as JSON if it is one document, else as
+a form). `allowed_methods` and `allowed_content_types` replace the
+methods and content types.
 
 Requests without a body are inspected before routing to the handler (the
 edge guard resolves the route first); bodies are inspected after

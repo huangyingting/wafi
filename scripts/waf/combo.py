@@ -59,7 +59,7 @@ def cmd_conf(args):
         "SecRequestBodyLimit 67108864",
         f'Include "{crs}/crs-setup.conf.example"',
         # waf_tuning.rs's web-site defaults (WEB_METHODS, WEB_CONTENT_TYPES,
-        # WEB_CHARSETS); `--crs-defaults`: the CRS's own lists.
+        # WEB_CHARSETS, WEB_RESTRICTED_HEADERS); `--crs-defaults`: the CRS's own lists.
         "SecAction \"id:9000100,phase:1,pass,nolog,t:none,"
         + ("setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS|',"
            "setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| "
@@ -71,7 +71,11 @@ def cmd_conf(args):
            "|multipart/form-data| |text/xml| |application/xml| |application/soap+xml| "
            "|application/json| |text/plain| |text/ping| |application/csp-report| |application/reports+json|',"
            "setvar:'tx.allowed_request_content_type_charset=|utf-8| |utf8| |iso-8859-1| "
-           "|iso-8859-15| |windows-1252|'\""),
+           "|iso-8859-15| |windows-1252|',"
+           # WEB_RESTRICTED_HEADERS: the CRS's less /content-encoding/.
+           "setvar:'tx.restricted_headers_basic=/proxy/ /lock-token/ /content-range/ /if/ "
+           "/x-http-method-override/ /x-http-method/ /x-method-override/ "
+           "/x-middleware-subrequest/ /expect/'\""),
     ]
     if not args.no_combination:
         out.append(f'Include "{waf}/crs-semantic.conf"')

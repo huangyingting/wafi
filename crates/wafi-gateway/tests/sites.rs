@@ -708,17 +708,13 @@ async fn a_decompression_bomb_is_refused_early() {
 async fn compressed_bodies_are_inspected_decoded() {
     use std::io::Write;
     let up = upstream("app").await;
-    // CRS refuses Content-Encoding on requests (920450); sites that accept
-    // compressed uploads lift that, and then the body must still be read.
-    let dir = wafi_common::scratch::Scratch::dir("wafi-coding");
-    std::fs::create_dir_all(&dir).unwrap();
-    let lift = dir.join("allow-compressed.conf");
-    std::fs::write(&lift, "SecRuleRemoveById 920450\n").unwrap();
-    let mut waf = waf();
-    waf.rules.push(lift);
+    // The CRS restricts Content-Encoding on requests (920450) because WAF
+    // engines cannot read a compressed body; proxy sites' defaults lift
+    // that because the gateway decodes the body for the WAF, which must
+    // then still read it.
     let gw = gateway(with_modes(
         Config {
-            waf: Some(waf),
+            waf: Some(waf()),
             sites: vec![
                 proxy_site("block.test", vec![format!("http://{up}")], vec![]),
                 proxy_site("off.test", vec![format!("http://{up}")], vec![]),

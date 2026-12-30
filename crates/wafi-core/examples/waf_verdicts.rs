@@ -4,7 +4,9 @@
 //! `[waf] crs`, the security policy (`--policy`, default:
 //! none, so the defaults), the tuning the gateway generates from them
 //! (`waf_tuning::render`) and `Waf::load`, then `Waf::check_body` with the
-//! site's scope, as a proxy site checks a request. It is the detection
+//! site's scope and the body decoded from its `Content-Encoding`, as a
+//! proxy site checks a request (a coding the gateway cannot decode is
+//! refused, rule `content_coding`). It is the detection
 //! regression check's measurement (scripts/waf/regression.sh,
 //! docs/benchmarks/evaluation.md "The detection regression check").
 //!
@@ -129,15 +131,32 @@ fn run(waf: &Waf, scope: &ScopeKey, rec: &Record) -> String {
         peer: "127.0.0.1:40000".parse().unwrap(),
         scope: Some(scope),
     };
-    let verdict = waf.check_body(&head, &body);
+    // The body as the WAF sees it: decoded from its Content-Encoding, as
+    // the proxy does when there is one (a coding the gateway cannot decode
+    // is refused).
+    let inspected = if body.is_empty() {
+        Ok(std::borrow::Cow::Borrowed(&body[..]))
+    } else {
+        wafi_core::coding::decoded(&headers, &body, MAX_BODY)
+    };
+    let (refused, rules) = match inspected {
+        Ok(inspected) => {
+            let verdict = waf.check_body(&head, &inspected);
+            (
+                verdict.is_some(),
+                verdict.map(|v| v.rules).unwrap_or_default(),
+            )
+        }
+        Err(_) => (true, vec!["content_coding".to_string()]),
+    };
     let line = Line {
         id: &rec.id,
         source: &rec.source,
         grade: &rec.construct_grade,
         subtype: rec.benign_hard_subtype.as_deref(),
         eval_split: rec.eval_split.as_deref(),
-        refused: verdict.is_some(),
-        rules: verdict.map(|v| v.rules).unwrap_or_default(),
+        refused,
+        rules,
         dropped_headers: dropped,
     };
     wafi_common::json::to_string(&line).expect("serialize")

@@ -998,8 +998,11 @@ How the configuration implements it:
   auditing, `<a ping>`; added after the study), `application/csp-report`,
   `application/reports+json`; methods PUT, PATCH, DELETE (TRACE stays
   refused); the charset spelling `utf8`. `X-HTTP-Method-Override` stays
-  restricted (it would carry a method past the method list). The LLM sites
-  keep their narrow settings.
+  restricted (it would carry a method past the method list);
+  `Content-Encoding` is no longer restricted (added after the study: the
+  CRS restricts it because WAF engines cannot read a compressed body, and
+  the gateway decodes one for the WAF). The LLM sites keep their narrow
+  settings.
 
 To go back to the OR, set `anomaly_threshold = 5` in the site's WAF policy
 or `disable_rules = ["210008-210010"]`; explicit `allowed_methods` and
@@ -1416,8 +1419,10 @@ gateway's rule set; it builds it with the gateway's own code:
   with `Waf::load` in the gateway's order (engine settings, CRS setup,
   tuning, `crs-semantic.conf`, the CRS rules with `semantic.conf` before
   REQUEST-949);
-- each request judged by `Waf::check_body` with the site as its scope,
-  as the proxy does. A request counts as refused when the WAF returns a
+- each request judged by `Waf::check_body` with the site as its scope
+  and its body decoded from its `Content-Encoding`, as the proxy does (a
+  body the gateway cannot decode, such as a truncated gzip stream, is
+  refused as the proxy refuses it, rule `content_coding`). A request counts as refused when the WAF returns a
   verdict: what a site whose `waf.mode` is `block` refuses.
 
 Two things differ from a live gateway, on purpose. The site's body limit
